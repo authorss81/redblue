@@ -216,11 +216,11 @@ Whenever an agent identifies an engine bug or spec-drift defect outside its assi
 2. **Phase Report**: Document the finding with an executable reproduction snippet in `phases/phase-XXX/FINDINGS.md`.
 3. **Master Ledger**: Append the finding to [`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`](docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md) with status `[OPEN]` so it is automatically queued for remediation in Section 14 (Phases 167–175).
 
-## Ecosystem Repositories Standing Directive (Phase 126 & Staged Spin-Up)
+## Ecosystem Repositories Standing Directive (Phase 130 & Staged Spin-Up)
 
-When Phase 126 lands on `main`, the ecosystem expands beyond the core compiler into **paired repositories (Code Targets + Dedicated Ops Orchestrators)** to maintain gate security, 24/7 CI concurrency, and clean git histories:
+When Phase 130 lands on `main`, the ecosystem expands beyond the core compiler into **paired repositories (Code Targets + Dedicated Ops Orchestrators)** to maintain gate security, 24/7 CI concurrency, and clean git histories:
 
-### Wave 1: Immediate Spin-Up at Phase 126 Landing (6 Repositories / 3 Paired Tracks)
+### Wave 1: Immediate Spin-Up at Phase 130 Landing (6 Repositories / 3 Paired Tracks)
 1. **OS Track**: `authorss81/rbos` (kernel & desktop) + `authorss81/rbos-ops` (autonomous pipeline & QEMU runner).
    - **Delivery Architecture**: Delivered via a strict 6-layer bottom-up dependency pipeline:
      1. Bare-metal multiboot stub, GDT, IDT & serial console.
@@ -253,8 +253,8 @@ When Phase 126 lands on `main`, the ecosystem expands beyond the core compiler i
    - **Security & Ergonomics**: Human-friendly imports (`import sqlite`), backed by automated Blake3/SHA-256 cryptographic subresource integrity in `rb.lock`, signed registry provenance, and Levenshtein typosquatting protection.
 4. **Formal Math & Proof Track**: `rb-lean/rean` (Lean 4 $\leftrightarrow$ Redblue Plain-English Mathematical Bridge) + `rb-lean/rean-ops` (autonomous pipeline cloned from `rb-pkg-ops`).
    - **Scope & Architecture**: Preserves 100% mathematical soundness by using Lean 4's verified kernel as the source of truth while providing a deterministic AST & InfoTree-to-Plain-English Redblue translator (`Rean`). Allows non-technical mathematicians to read theorem statements and goal-state deductions in unambiguous natural English, and audit formalization fidelity.
-   - **Status**: **[INITIALIZED & STAGED]** (Initial repository scaffolds pushed to `rb-lean/rean` with translation engine and verified theorems, full `ops-core` autonomous pipeline and workflows cloned from `rb-pkg-ops` into `rb-lean/rean-ops`, 18-worker concurrency verified, locked pending Phase 126 core freeze).
-   - **Spin-Up Action at Phase 126**: Unlock autonomous workers across 5-way parallelism (capped at 18 workers, 2 reserved CI slots) to build out Mathlib4 theorems through iterative multi-round review cycles.
+   - **Status**: **[INITIALIZED & STAGED]** (Initial repository scaffolds pushed to `rb-lean/rean` with translation engine and verified theorems, full `ops-core` autonomous pipeline and workflows cloned from `rb-pkg-ops` into `rb-lean/rean-ops`, 18-worker concurrency verified, locked pending Phase 130 core freeze).
+   - **Spin-Up Action at Phase 130**: Unlock autonomous workers across 5-way parallelism (capped at 18 workers, 2 reserved CI slots) to build out Mathlib4 theorems through iterative multi-round review cycles.
 
 ### Wave 2: Staged Tooling Spin-Up at Dogfooding Milestone (2 Repositories / 1 Paired Track)
 5. **Tooling & IDE Track**: `authorss81/rb-ide` + `authorss81/rb-ide-ops`
@@ -273,10 +273,10 @@ When Phase 126 lands on `main`, the ecosystem expands beyond the core compiler i
   - In `rb-apps-ops`, gates test *only* the modified application (`apps/<app>/tests/`).
   - In `rbops` (compiler core), full test suite execution (3,243+ tests) is mandatory because core compiler changes affect the entire grammar and VM.
   - In `rbos`, bottom-up regression tests validate the modified kernel layer and its upper dependencies.
-- **Post-126 SemVer Differentiation & `v1.0.0` Gate (Phase 127+)**: Automated semantic versioning begins at `phase-127` atop the `v0.2.0` baseline. `rbops.yml` differentiates **PATCH** (`0.2.1` for bug fixes/warnings/docs), **MINOR** (`0.3.0` for new modules, keywords, VM upgrades, or pre-1.0 milestones), and **MAJOR** (`1.0.0` explicitly unlocked once **10,000+ native packages** and real-world flagship apps pass nightly sweeps cleanly with frozen core ABI), tagging every release snapshot for instant rollback.
+- **Post-130 SemVer Differentiation & `v1.0.0` Gate (Phase 131+)**: Automated semantic versioning begins at `phase-131` atop the `v0.2.0` baseline. `rbops.yml` differentiates **PATCH** (`0.2.1` for bug fixes/warnings/docs), **MINOR** (`0.3.0` for new modules, keywords, VM upgrades, or pre-1.0 milestones), and **MAJOR** (`1.0.0` explicitly unlocked once **10,000+ native packages** and real-world flagship apps pass nightly sweeps cleanly with frozen core ABI), tagging every release snapshot for instant rollback.
 - **Production Backends & Real-World Apps Engine**: Rather than simple code snippets, the apps track (`rb-apps-org`) focuses on full-scale, working open-source applications and production servers ported natively into pure Redblue (Redis-compatible in-memory caching server, Express/FastAPI-grade REST backends, reverse proxies, embedded KV stores, terminal Git clients like lazygit, and system monitors like htop) powered by 200+ pooled OpenCode API keys.
 - **Multi-Organization Parallelism Scaling & MIT Porting Engine (Strict 18 AI Runner Cap / 180 AI Workers + 20 Reserved CI Slots)**: Standard GitHub accounts enforce a verified limit of 20 concurrent runner jobs across an account/organization. AI worker concurrency is strictly capped at **18 concurrent runners per organization** (scaling to 180 concurrent AI workers across the 10 domain organizations, elastic to 360 with secondary key pools). This strictly guarantees that **2 runner slots in every organization (20 slots total across the ecosystem) are permanently reserved for nightly regression sweeps, automated PR gates, and compiler test runs**, ensuring continuous test verification is never starved or stuck in queues. Autonomous workers accelerate package generation by porting battle-tested open-source MIT/Apache-2.0 libraries (e.g. NumPy algorithms in `rb-pkg-math`, Express routers in `rb-pkg-web`, Lodash collections in `rb-pkg-data`) with strict licensing attribution in `rb.toml`.
-- **Hybrid Gradual Typing Roadmap**: To combine the readability of dynamic typing with the robustness of static type systems, a hybrid gradual typing model (optional type annotations) is slated for Milestone 2.0 (Phase 155+), ensuring core VM stability remains unblocked through Phase 126.
+- **Hybrid Gradual Typing Roadmap**: To combine the readability of dynamic typing with the robustness of static type systems, a hybrid gradual typing model (optional type annotations) is slated for Milestone 2.0 (Phase 155+), ensuring core VM stability remains unblocked through Phase 130.
 - **CodeRabbit AI Review Integration**: All ecosystem repositories integrate the CodeRabbit GitHub App (`.coderabbit.yaml`) to perform automated AI-assisted code reviews on pull requests, enforcing Redblue idioms, zero-shim policy, test adequacy, and gate criteria before merging.
 - **Resumable 6-Hour Nightly Regression Sweeps & Adaptive Cadence**:
   - A sweep tests all packages and applications against the latest `redblue` compiler release.
@@ -291,9 +291,9 @@ When Phase 126 lands on `main`, the ecosystem expands beyond the core compiler i
   - When sweep tests fail, an automated evaluator bisects against prior compiler releases ($C_{prior}$ vs $C_{new}$) and classifies the failure.
   - If intentional compiler safety/hardening broke unsound package code, it attributes the failure as `[PACKAGE_OBSOLESCENCE]`, dispatches an autonomous `package-fix` (or `app-fix`, `kernel-fix`) worker, and triggers a deep fleet audit scanning the entire registry for identical antipatterns to queue proactive batch migrations.
   - If valid syntax or execution regressed unexpectedly, it attributes the failure as `[COMPILER_REGRESSION]` and logs an isolated reproduction to `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` for `rbops`.
-- **Pre-126 Staging vs. Post-126 Dispatch Playbook**:
+- **Pre-130 Staging vs. Post-130 Dispatch Playbook**:
   - Organizations, repository shells, CI workflow files, and organization-level secrets (`OPENCODE_KEY_1..5`) are staged and verified in advance via dry-run smoke tests.
-  - Production phase workers remain locked (`pending == 0`) until Phase 126 lands on `main` to ensure code is synthesized against a frozen, verified language core.
+  - Production phase workers remain locked (`pending == 0`) until Phase 130 lands on `main` to ensure code is synthesized against a frozen, verified language core.
 
 
 ## Resources

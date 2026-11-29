@@ -491,9 +491,9 @@ While Redblue solves major developer frustrations, **it also introduces real fri
 - **The Pain Point**: In pure functional immutable languages, updating a nested field (`user.company.address.city`) requires tedious manual copying at each nesting level.
 - **The Remediation (Phase 152 & Phase 168)**: Perceus Functional-But-In-Place (FBIP) analysis allows direct path mutation syntax (`set user.company.address.city to "Tokyo"`). When the reference count is 1, the engine mutates the nested memory in-place with zero allocation and native C speed.
 
-### 12.2 Post-126 Architectural Partitioning & Decoupling Ledger
+### 12.2 Post-130 Architectural Partitioning & Decoupling Ledger
 
-To permanently prevent monolithic pipeline stalls (such as Phase 075's 75-hour freeze), the following architectural guardrails are codified for all post-126 phase specifications:
+To permanently prevent monolithic pipeline stalls (such as Phase 075's 75-hour freeze), the following architectural guardrails are codified for all post-130 phase specifications:
 
 | Capability Track | Original Monolithic Risk | Shifted Sequential Integer Phase Mapping | Target Repository |
 |---|---|---|---|
@@ -1418,13 +1418,13 @@ Running 3,000+ tests from scratch on every tiny change or testing all 10,000 pac
   - Package test execution finishes in **0.1 to 0.3 seconds**.
   - A background scheduled integration workflow runs multi-package integration sweeps asynchronously. If any package fails in the background, it is sent to the non-blocking remediation queue.
 
-### 26.5 Staged Implementation Timeline: Phase 126 Boundary
-- **Active Core Pipeline (`rbops` Phases 001–126)**:
-  - Phase 117 and Phase 118 are successfully merged into `main`!
-  - `rbops` is currently executing Phase 119 with only **6 functional base phases remaining** to Phase 126 (Phases 119–125, with Phase 126 already `.done`).
-  - To guarantee zero disruption, zero regression risk, and 100% historical continuity, the active `rbops` harness remains strictly locked until Phase 126 lands on `main`.
-- **Immediate Post-126 Ecosystem Rollout**:
-  - The moment Phase 126 lands, all 4 paired ecosystem repositories (`rb-pkg-ops`, `rb-apps-ops`, `rbos-ops`, `rb-ide-ops`) and post-126 core operations launch with this decoupled async architecture from Day 1:
+### 26.5 Staged Implementation Timeline: Phase 130 Boundary
+- **Active Core Pipeline (`rbops` Phases 001–130)**:
+  - Phase 123 and Phase 124 are successfully merged into `main`!
+  - `rbops` is currently executing with only the final core stabilization phases remaining to Phase 130 (Phase 125, Phase 126 `.done`, and Phases 127–130).
+  - To guarantee zero disruption, zero regression risk, and 100% historical continuity, the active `rbops` harness finishes through Phase 130 before spinning up broad package synthesis.
+- **Immediate Post-130 Ecosystem Rollout**:
+  - The moment Phase 130 lands, all 4 paired ecosystem repositories (`rb-pkg-ops`, `rb-apps-ops`, `rbos-ops`, `rb-ide-ops`, `rb-lean-ops`) and post-130 core operations launch with this decoupled async architecture from Day 1:
     1. Local fast targeted test only (1–5s).
     2. Cloud asynchronous CodeRabbit AST review with zero model wait time.
     3. Heavy integration suites offloaded to decoupled background CI runners.
@@ -1807,10 +1807,10 @@ Instead of manually typing secrets into hundreds of repositories, configure secr
 
 ---
 
-### 31.3 Pre-126 Staging vs. Post-126 Dispatch Playbook
+### 31.3 Pre-130 Staging vs. Post-130 Dispatch Playbook
 
-#### Phase A: What to Setup NOW (Pre-126 Staging & Verification)
-1. **Create Repository Shells**: Initialize the paired repositories (`rb-pkg`, `rb-pkg-ops`, `rb-apps`, `rb-apps-ops`, `rbos`, `rbos-ops`) across the organizations.
+#### Phase A: What to Setup NOW (Pre-130 Staging & Verification)
+1. **Create Repository Shells**: Initialize the paired repositories (`rb-pkg`, `rb-pkg-ops`, `rb-apps`, `rb-apps-ops`, `rbos`, `rbos-ops`, `rb-lean`, `rb-lean-ops`) across the organizations.
 2. **Deploy Workflow Templates**: Copy the battle-tested autonomous CI workflows (`dispatch.yml`, `worker.yml`, `verify.yml`) from `rbops`.
 3. **Execute Dry-Run Smoke Tests**: Run a single synthetic smoke test in each repository (e.g. creating a dummy package `packages/hello_test`) to verify:
    - Organization secrets ingestion (`OPENCODE_KEY_1..5`).
@@ -1819,9 +1819,9 @@ Instead of manually typing secrets into hundreds of repositories, configure secr
    - Atomic Git lease locking.
 4. **Benefit**: Eliminates configuration bugs, secret typos, and runner permission issues in advance.
 
-#### Phase B: What MUST Wait for Phase 126 Landing
-1. **Production Worker Dispatch (`pending > 0`)**: Do not start generating actual packages or kernel code until Phase 126 lands on `main`.
-2. **Why Wait?**: Phase 126 marks the freeze of the core Redblue language syntax, bytecode VM instructions, and package import grammar. Generating thousands of packages against a pre-126 moving target would require costly mass rewrites.
+#### Phase B: What MUST Wait for Phase 130 Landing
+1. **Production Worker Dispatch (`pending > 0`)**: Do not start generating actual packages or kernel code until Phase 130 lands on `main`.
+2. **Why Wait?**: Phase 130 marks the freeze of the core Redblue language syntax, bytecode VM instructions, and package import grammar (after Phases 127–130 complete early return unwinding, closure captures, and bytecode guards). Generating thousands of packages against a pre-130 moving target would require costly mass rewrites.
 
 ---
 
@@ -2272,12 +2272,12 @@ Every ported package must adhere to open-source governance:
 
 ---
 
-## 37. Immediate Post-126 Versioning Inauguration & Real-World Production Apps & Backends
+## 37. Immediate Post-130 Versioning Inauguration & Real-World Production Apps & Backends
 
-### 37.1 Post-126 Strict Language Versioning (Inaugurated in Phase 127)
+### 37.1 Post-130 Strict Language Versioning (Inaugurated in Phase 127)
 
 #### The Mandate:
-Prior to Phase 126, the language core underwent rapid pre-1.0 grammar stabilization. Immediately upon the completion of Phase 126, formal language versioning is officially inaugurated starting in **Phase 127**:
+Prior to Phase 126, the language core underwent rapid pre-1.0 grammar stabilization. Immediately upon the completion of Phase 126, formal language versioning is officially inaugurated starting in **Phase 127** through **Phase 130**:
 
 1. **The `v0.2.0` Baseline & Phase 127 Automated SemVer Differentiation**:
    - The base stabilization (`phase-123`) synchronized `Cargo.toml`, `rb version`, and `SPEC.md` at `0.2.0`.
