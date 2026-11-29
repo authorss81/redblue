@@ -1682,3 +1682,118 @@ fn edge_spec_unless_example_is_a_fragment_with_unbound_name() {
         compiled.first_error_line
     );
 }
+
+/// The four keys the finding named must no longer be recorded as failing on a
+/// missing `then`. They may point at a different block after the documents were
+/// edited, so the check is on the recorded error, not on the bare key: a legacy
+/// key that has since moved is allowed to be a known failure for a different
+/// reason, but it may never carry the parser error this phase removed.
+#[test]
+fn edge_legacy_missing_then_known_fail_keys_are_gone() {
+    let audit = Audit::load();
+    const LEGACY: &[&str] = &[
+        "SPEC.md:610",
+        "SPEC.md:1017",
+        "HANDOUT.md:42",
+        "HANDOUT.md:140",
+    ];
+
+    for key in LEGACY {
+        if let Some(row) = audit.known_fail.iter().find(|row| row.key == *key) {
+            assert!(
+                !row.value.contains("Expected 'then'"),
+                "{key} is still recorded as failing on a missing `then`: {}",
+                row.value
+            );
+        }
+    }
+
+    let offenders = missing_then_offenders(&audit.known_fail);
+    assert!(
+        offenders.is_empty(),
+        "no KNOWN-FAIL row may record the missing-`then` parser error:\n{}",
+        list(&offenders)
+    );
+}
+
+/// The missing-`then` failure has to be a clean parser error that names the
+/// token it found and the line it is on, not a panic or a bare "invalid
+/// syntax". A reader who meets the example and omits `then` needs to be told
+/// both what is missing and where the parser stopped.
+#[test]
+fn edge_missing_then_error_names_the_offending_token_and_line() {
+    let error = redblue::run_source("if 1 > 0\n    say \"positive\"\nend\n")
+        .expect_err("a bare `if` must be rejected");
+    match error {
+        redblue::Error::Parser(message, span) => {
+            assert!(
+                message.contains("Expected 'then'"),
+                "the parser must say `then` is missing, got: {message}"
+            );
+            assert!(
+                message.contains("say"),
+                "the parser must name the token it found, got: {message}"
+            );
+            assert_eq!(
+                span.line, 2,
+                "the failure must point at the body line the parser stopped on, got: {span:?}"
+            );
+        }
+        other => panic!("a bare `if` must be a parser error, got: {other:?}"),
+    }
+}
+
+/// A conditional nested inside a loop is still a conditional: the parser must
+/// demand `then` on the inner header too, and the same form with `then` must
+/// run. Nesting is where a parser that only special-cases the top-level
+/// statement would silently accept the bare spelling.
+#[test]
+fn edge_then_is_required_for_nested_if_inside_loop() {
+    let missing = redblue::run_source(
+        "set total to 0\n\
+         for each n in [1, 2, 3]\n\
+             if n > 1\n\
+                 set total to total + n\n\
+             end\n\
+         end\n\
+         say total\n",
+    );
+    let error = missing.expect_err("a nested `if` without `then` must not run");
+    assert!(
+        error.to_string().contains("Expected 'then'"),
+        "the nested failure must be the missing-`then` parser error, got: {error}"
+    );
+
+    let value = redblue::run_source_value(
+        "set total to 0\n\
+         for each n in [1, 2, 3]\n\
+             if n > 1 then\n\
+                 set total to total + n\n\
+             end\n\
+         end\n\
+         total\n",
+    )
+    .expect("the same nested form with `then` must run");
+    assert_eq!(
+        value,
+        redblue::Value::Number(5.0),
+        "the nested loop must sum 2 + 3, got: {value:?}"
+    );
+}
+
+/// `then` is a word in the grammar, not an ASCII heuristic: a condition made of
+/// non-ASCII text must still be rejected without `then` and accepted with it.
+/// This keeps the requirement from silently depending on the condition's
+/// spelling.
+#[test]
+fn edge_then_is_required_after_a_unicode_condition() {
+    let missing = redblue::run_source("if \"héllo\" is \"héllo\"\n    say \"ok\"\nend\n");
+    let error = missing.expect_err("a bare `if` with a unicode condition must not run");
+    assert!(
+        error.to_string().contains("Expected 'then'"),
+        "the unicode condition must fail on the missing `then`, got: {error}"
+    );
+
+    redblue::run_source("if \"héllo\" is \"héllo\" then\n    say \"ok\"\nend\n")
+        .expect("the same unicode condition with `then` must run");
+}

@@ -28,12 +28,35 @@ prose, and § When is marked **Not implemented**, matching `async`.
 | SPEC.md | +33 −21 | adds `then` to every `if`/`unless` example that lacked it; states in prose that `then` is required on `if`, `else if` and `unless`; marks `§ When (Pattern Matching)` **Not implemented** |
 | HANDOUT.md | +3 −2 | adds `then` to the `if name is "World"` and `if files.exists("config.txt")` examples, and makes the file example create the `data.txt` it reads so it is a self-contained program |
 | docs/GRAMMAR.md | +1 −1 | adds `then` to the `If Statement` example, so the defining grammar document no longer teaches the invalid spelling |
-| tests/doc_blocks_test.rs | +827 −3 | the phase tests below; the resumed run added three `when`-behaviour tests, three tests pinning the moved control-flow examples, and three tests pinning the moved `break`, `files` and `unless` blocks |
+| tests/doc_blocks_test.rs | +827 −3 | the phase tests below; the resumed run added three `when`-behaviour tests, three tests pinning the moved control-flow examples, and three tests pinning the moved `break`, `files` and `unless` blocks, plus the four resumed-tree tests listed under "Tests added" |
 | tests/doc_blocks_runs.txt | +47 −42 | the four missing-`then` blocks are gone; `SPEC.md:627`, `SPEC.md:1109`, `HANDOUT.md:42`, `HANDOUT.md:140` and the zip/tar block (`SPEC.md:1696`) are RUNS; every key after an inserted line is re-anchored |
 | tests/doc_blocks_fragments.txt | +18 −21 | the `when` block (`SPEC.md:457`) stays a FRAGMENT with an updated reason; the `break` and `files` blocks moved out to KNOWN-FAIL; every SPEC key after the inserted prose is re-anchored at `+12` |
 | tests/doc_blocks_known_fail.txt | +9 −11 | the four `Expected 'then'` entries are gone; `SPEC.md:591` (`break`) and `SPEC.md:1529` (`files`) join it with their real errors; `HANDOUT.md:140` moved to RUNS because it now creates its own input |
 | docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +1 row | records `F-122-01`, the stale roadmap citation repaired only so the full suite can run |
 | phases/phase-122/FINDINGS.md | new | the executable reproduction for `F-122-01` |
+| tests/unreviewed_work_ack_test.rs | +4 −1 | drops the SHA pin for `ee9f298`, phase-122's delivery commit: while 122 is the phase under review the subject rule acknowledges it, and the delivery-rule test refuses a SHA that overlaps it |
+
+### Merge-conflict resolution (resumed tree)
+
+The parked attempt was merged onto newer `main`, which had already landed the
+same phase as `97c916c` plus the `HANDOUT.md` change that makes the file
+example write `data.txt`. Conflicts in `tests/doc_blocks_test.rs`,
+`tests/doc_blocks_runs.txt`, `tests/doc_blocks_known_fail.txt` and this report
+were resolved in favour of `main`'s newer classification: the parked attempt
+still expected `HANDOUT.md:140` to be a KNOWN-FAIL on the missing input, but
+`main` had already made that block self-contained and RUNS. Keeping the stale
+KNOWN-FAIL row (and the parked `edge_handout_files_example_is_a_known_failure`
+test) would have made the suite fail against the current document. Every SPEC
+key from `main` survives, and the four phase tests added by this resumed run
+are below; the only entry not carried over is the stale `HANDOUT.md:140`
+KNOWN-FAIL row, which no longer describes the block.
+
+`tests/unreviewed_work_ack_test.rs` also conflicted semantically with
+`RBOPS_PHASE=phase-122`: `536ef7f` had pinned the delivery commit `ee9f298` by
+SHA on the assumption that phase-122 had left review, but this re-dispatch puts
+it back under review, where the subject rule already acknowledges it. The SHA
+pin is removed for this run; the sanctioned next-phase handoff re-pins it once
+122 is no longer under review.
 
 ### Resumed-run correction
 
@@ -86,12 +109,17 @@ coordinate correction is applied so the full suite can run; it is recorded in
 | `edge_spec_break_example_is_a_known_failure` | failure channel / loop-control: a bare `break` must be KNOWN-FAIL with the documented `RuntimeError`, and `run_source` must return `Err` |
 | `edge_spec_files_example_is_a_known_failure_on_the_missing_input` | resource limit / failure channel: the `files` block must be KNOWN-FAIL with an `IoError` on the missing `data.rb` |
 | `edge_spec_unless_example_is_a_fragment_with_unbound_name` | malformed input / classification: the `unless` block must stay a FRAGMENT naming the unbound `is_valid`, and `rb compile` must refuse it |
+| `edge_legacy_missing_then_known_fail_keys_are_gone` | malformed input / documentation drift: the four keys the finding named may no longer record `Expected 'then'`, and no KNOWN-FAIL row may |
+| `edge_missing_then_error_names_the_offending_token_and_line` | malformed input / failure channel: a bare `if` is a `Parser` error naming the found token `say` and the body line 2, not a panic |
+| `edge_then_is_required_for_nested_if_inside_loop` | nesting: an `if` nested in `for each` must still require `then`, and the same form with `then` sums to 5 |
+| `edge_then_is_required_after_a_unicode_condition` | unicode: a non-ASCII condition is rejected without `then` and accepted with it |
 
 Edge-case matrix: empty, singleton, out-of-bounds, type mismatch, numeric
-boundary, unicode, nesting, duplicate keys are **N/A** — this phase changes
-documentation classification and adds no runtime code path. The applicable rows
-are malformed input (missing `then`, unimplemented `when` form), missing
-documentation text, and the missing-input resource case, all covered above.
+boundary and duplicate keys are **N/A** — this phase changes documentation
+classification and adds no runtime code path. The applicable rows are malformed
+input (missing `then`, unimplemented `when` form), missing documentation text,
+the missing-input resource case, unicode (non-ASCII condition) and nesting (an
+`if` inside a loop), all covered above.
 
 ## Gates
 
@@ -99,7 +127,7 @@ documentation text, and the missing-input resource case, all covered above.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --all-targets` | 3327 passed, 0 failed |
+| `cargo test --all-targets` | 3331 passed, 0 failed |
 | `../rbops/verify.sh phase-122` | pass |
 
 ## Invariants touched
