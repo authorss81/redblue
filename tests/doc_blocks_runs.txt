@@ -25,8 +25,8 @@
 # than quietly losing its bucket.
 #
 # COUNTS, as of the run that wrote this file
-#   SPEC.md 50 · docs/GRAMMAR.md 7 · README.md 7 · HANDOUT.md 5 · PHILOSOPHY.md 0
-#   69 of 117 blocks. The other 48 are 37 fragments and 11 known failures.
+#   SPEC.md 50 · docs/GRAMMAR.md 7 · README.md 7 · HANDOUT.md 6 · PHILOSOPHY.md 0
+#   70 of 117 blocks. The other 47 are 37 fragments and 10 known failures.
 # --- SPEC.md ---------------------------------------------------------------
 # --- docs/GRAMMAR.md-----------------------------------------------------
 docs/GRAMMAR.md:571
@@ -40,9 +40,10 @@ docs/GRAMMAR.md:670
 # --- README.md-----------------------------------------------------------
 HANDOUT.md:42
 HANDOUT.md:126
-HANDOUT.md:149
-HANDOUT.md:156
-HANDOUT.md:250
+HANDOUT.md:140
+HANDOUT.md:150
+HANDOUT.md:157
+HANDOUT.md:251
 README.md:9
 README.md:33
 README.md:46

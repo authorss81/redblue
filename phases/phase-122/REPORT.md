@@ -26,12 +26,12 @@ prose, and § When is marked **Not implemented**, matching `async`.
 | File | Lines | What |
 |---|---|---|
 | SPEC.md | +33 −21 | adds `then` to every `if`/`unless` example that lacked it; states in prose that `then` is required on `if`, `else if` and `unless`; marks `§ When (Pattern Matching)` **Not implemented** |
-| HANDOUT.md | +2 −2 | adds `then` to the `if name is "World"` and `if files.exists("config.txt")` examples |
+| HANDOUT.md | +3 −2 | adds `then` to the `if name is "World"` and `if files.exists("config.txt")` examples, and makes the file example create the `data.txt` it reads so it is a self-contained program |
 | docs/GRAMMAR.md | +1 −1 | adds `then` to the `If Statement` example, so the defining grammar document no longer teaches the invalid spelling |
-| tests/doc_blocks_test.rs | +788 −3 | the phase tests below; the resumed run added three `when`-behaviour tests, three tests pinning the moved control-flow examples, and three tests pinning the moved `break`, `files` and `unless` blocks |
-| tests/doc_blocks_runs.txt | +43 −39 | the four missing-`then` blocks are gone; `SPEC.md:627`, `SPEC.md:1109`, `HANDOUT.md:42` and the zip/tar block (`SPEC.md:1696`) are RUNS; every SPEC key after the inserted prose is re-anchored at the correct `+12` offset |
+| tests/doc_blocks_test.rs | +827 −3 | the phase tests below; the resumed run added three `when`-behaviour tests, three tests pinning the moved control-flow examples, and three tests pinning the moved `break`, `files` and `unless` blocks |
+| tests/doc_blocks_runs.txt | +47 −42 | the four missing-`then` blocks are gone; `SPEC.md:627`, `SPEC.md:1109`, `HANDOUT.md:42`, `HANDOUT.md:140` and the zip/tar block (`SPEC.md:1696`) are RUNS; every key after an inserted line is re-anchored |
 | tests/doc_blocks_fragments.txt | +18 −21 | the `when` block (`SPEC.md:457`) stays a FRAGMENT with an updated reason; the `break` and `files` blocks moved out to KNOWN-FAIL; every SPEC key after the inserted prose is re-anchored at `+12` |
-| tests/doc_blocks_known_fail.txt | +9 −10 | the four `Expected 'then'` entries are gone; `HANDOUT.md:140` is a whole program that fails on its missing input file; `SPEC.md:591` (`break`) and `SPEC.md:1529` (`files`) join it with their real errors |
+| tests/doc_blocks_known_fail.txt | +9 −11 | the four `Expected 'then'` entries are gone; `SPEC.md:591` (`break`) and `SPEC.md:1529` (`files`) join it with their real errors; `HANDOUT.md:140` moved to RUNS because it now creates its own input |
 | docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +1 row | records `F-122-01`, the stale roadmap citation repaired only so the full suite can run |
 | phases/phase-122/FINDINGS.md | new | the executable reproduction for `F-122-01` |
 
@@ -50,7 +50,7 @@ Every moved entry, with its final location:
 | `SPEC.md:615` | `SPEC.md:627` | RUNS | `to add` / `to max` now carry `then`; `rb run` and `rb compile` both exit 0 |
 | `SPEC.md:1097` | `SPEC.md:1109` | RUNS | `if config is nothing then`; exits 0 |
 | `HANDOUT.md:42` | `HANDOUT.md:42` | RUNS | `if name is "World" then`; exits 0 |
-| `HANDOUT.md:140` | `HANDOUT.md:140` | KNOWN-FAIL | now carries `then`; it is a whole program that compiles and fails at runtime because `data.txt` is never created, so it is not a fragment |
+| `HANDOUT.md:140` | `HANDOUT.md:140` | RUNS | now carries `then` and writes the `data.txt` it reads, so it is a self-contained program; `rb run` and `rb compile` both exit 0 |
 | `SPEC.md:579` (fragment) | `SPEC.md:591` | KNOWN-FAIL | a bare `break` compiles and fails with `RuntimeError: 'break' is only valid inside a loop` |
 | `SPEC.md:1517` (fragment) | `SPEC.md:1529` | KNOWN-FAIL | a whole program that compiles and fails with `IoError` on the missing `data.rb` |
 | `SPEC.md:1684` (fragment) | `SPEC.md:1696` | RUNS | the zip/tar block creates the archives it reads; `rb run` and `rb compile` both exit 0 |
@@ -74,7 +74,7 @@ coordinate correction is applied so the full suite can run; it is recorded in
 | `spec_states_that_then_is_required_after_if_and_unless` | missing prose: SPEC.md must state the rule in words |
 | `edge_spec_when_section_is_marked_not_implemented` | missing marker: the `when` section must say `Not implemented` and explain that `when` is an ordinary identifier |
 | `edge_every_conditional_header_in_documents_carries_then` | malformed input: scans every `if`/`else if`/`unless` header in SPEC.md, HANDOUT.md and docs/GRAMMAR.md blocks and counts them so it cannot pass vacuously |
-| `edge_handout_files_example_is_a_known_failure_on_the_missing_input` | resource limit / failure channel: the file example must run and fail with `IoError`, not the parser error, and be in KNOWN-FAIL |
+| `edge_handout_files_example_is_self_contained_and_its_write_is_load_bearing` | resource limit / failure channel: the file example must be RUNS and both run and compile; deleting the write that creates `data.txt` must reproduce the `IoError`, so the write is load-bearing |
 | `edge_spec_zip_and_tar_block_is_runs` | boundary / success: the zip/tar block must be RUNS and must both run and compile |
 | `edge_then_is_required_after_else_if` | malformed input / failure channel: an `else if` without `then` must return `Err` containing `Expected 'then'`, while the same form with `then` runs |
 | `edge_when_is_an_ordinary_identifier_and_its_form_does_not_parse` | malformed input / failure channel: `when` binds as an ordinary identifier, while the unimplemented pattern-matching form is a parser error |
@@ -99,13 +99,14 @@ documentation text, and the missing-input resource case, all covered above.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --all-targets` | 3326 passed, 0 failed |
+| `cargo test --all-targets` | 3327 passed, 0 failed |
 | `../rbops/verify.sh phase-122` | pass |
 
 ## Invariants touched
 
-- None. The grammar still requires `then`; no keyword, `Value` variant, error
-  type, `.rb` extension or example behaviour changed.
+- None in the language. The grammar still requires `then`; no keyword, `Value`
+  variant, error type or `.rb` extension changed. The HANDOUT file example now
+  writes the `data.txt` it reads, so the documentation block is self-contained.
 
 ## Known gaps / follow-ups
 

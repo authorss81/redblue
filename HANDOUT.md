@@ -138,6 +138,7 @@ set rounded to math.round(3.7)
 
 ### files - File I/O
 ```redblue
+files.write("data.txt", "Hello!")
 set content to files.read("data.txt")
 files.write("output.txt", "Hello!")
 if files.exists("config.txt") then

@@ -1309,14 +1309,15 @@ fn edge_every_conditional_header_in_documents_carries_then() {
     );
 }
 
-/// The HANDOUT file example reads an input the document never provides, so it
-/// is a whole program that fails and belongs in KNOWN-FAIL — not RUNS, and not
-/// the fragment bucket, which is for blocks that are not programs at all.
+/// The HANDOUT file example writes the input it reads, so it is a whole,
+/// self-contained program and must stay RUNS.
 ///
-/// This is the failure channel for the block that used to be excused on the
-/// missing `then`: it must fail with the file error, not the parser error.
+/// The write is load-bearing: removing it from the same program must bring the
+/// missing-file failure back, so the example cannot quietly stop providing its
+/// own input. This is also the failure channel for the block that used to be
+/// excused on the missing `then`.
 #[test]
-fn edge_handout_files_example_is_a_known_failure_on_the_missing_input() {
+fn edge_handout_files_example_is_self_contained_and_its_write_is_load_bearing() {
     let audit = Audit::load();
     let (key, block) = audit
         .blocks
@@ -1326,29 +1327,43 @@ fn edge_handout_files_example_is_a_known_failure_on_the_missing_input() {
         })
         .expect("the HANDOUT file example is still in the document");
 
-    let (bucket, row) = audit
+    let (bucket, _) = audit
         .bucket_of(key)
         .unwrap_or_else(|| panic!("{key} is in no bucket; classify it"));
     assert_eq!(
-        bucket, "KNOWN-FAIL",
-        "{key} reads a file the document never creates, so it is a program \
-         that fails; it belongs in KNOWN-FAIL"
+        bucket, "RUNS",
+        "{key} creates the file it reads, so it is a runnable program"
     );
 
     let outcome = run_block("edge-handout-files", key, block);
     assert!(
-        !outcome.exit_ok,
-        "{key} is recorded as failing and it ran to completion"
-    );
-    assert!(
-        outcome.first_error_line.contains("IoError"),
-        "{key} must fail on the missing input file, got: {}",
+        outcome.exit_ok,
+        "{key} is classified RUNS and did not run: {}",
         outcome.first_error_line
     );
-    assert_eq!(
-        row.expect("a KNOWN-FAIL row").value,
-        outcome.first_error_line,
-        "{key} records a different first line of stderr than it prints"
+    let compiled = compile_block("edge-handout-files", key, block);
+    assert!(
+        compiled.compiled,
+        "{key} is classified RUNS and `rb compile` refused it: {}",
+        compiled.first_error_line
+    );
+
+    let without_write = block
+        .body
+        .replace("files.write(\"data.txt\", \"Hello!\")\n", "");
+    assert_ne!(
+        without_write, block.body,
+        "the example must still contain the write that creates `data.txt`"
+    );
+    let result = redblue::run_source(&without_write);
+    assert!(
+        result.is_err(),
+        "removing the write that creates `data.txt` must not run"
+    );
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("IoError") && error.contains("data.txt"),
+        "the failure must be the missing-file error, got: {error}"
     );
 }
 

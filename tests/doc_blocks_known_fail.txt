@@ -22,8 +22,8 @@
 #   <doc>:<line><TAB><first line of stderr>
 #
 # COUNTS, as of the run that wrote this file
-#   SPEC.md 7 · PHILOSOPHY.md 1 · HANDOUT.md 3 · docs/GRAMMAR.md 0 · README.md 0
-#   11 of 117 blocks.
+#   SPEC.md 7 · PHILOSOPHY.md 1 · HANDOUT.md 2 · docs/GRAMMAR.md 0 · README.md 0
+#   10 of 117 blocks.
 
 # --- SPEC.md ---------------------------------------------------------------
 
@@ -41,5 +41,4 @@ PHILOSOPHY.md:132	Error: ParserError: Expected variable name, found reserved wor
 
 # --- HANDOUT.md -------------------------------------------------------------
 HANDOUT.md:133	Error: RuntimeError: Module 'math' has no function 'random'
-HANDOUT.md:140	Error: IoError: Failed to read 'data.txt': No such file or directory (os error 2)
-HANDOUT.md:162	Error: AnalyzerError: Unknown variable 'ask'; did you mean 'as'?
+HANDOUT.md:163	Error: AnalyzerError: Unknown variable 'ask'; did you mean 'as'?
