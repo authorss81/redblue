@@ -31,8 +31,8 @@
 # and a moved block fails this suite rather than quietly losing its bucket.
 #
 # COUNTS, as of the run that wrote this file
-#   SPEC.md 28 · docs/GRAMMAR.md 2 · PHILOSOPHY.md 8 · README.md 0 · HANDOUT.md 0
-#   38 of 117 blocks. The other 79 are 69 RUNS and 10 KNOWN-FAIL.
+#   SPEC.md 27 · docs/GRAMMAR.md 2 · PHILOSOPHY.md 8 · README.md 0 · HANDOUT.md 0
+#   37 of 117 blocks. The other 80 are 69 RUNS and 11 KNOWN-FAIL.
 
 # --- SPEC.md ---------------------------------------------------------------
 
@@ -62,7 +62,6 @@ SPEC.md:1023	network - `network.get("https://api.example.com")` is a live HTTP r
 SPEC.md:1032	excerpt - `process` is bound nowhere in the block, and `files.open`/`files.close` are illustrative names
 SPEC.md:1122	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
 SPEC.md:1444	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
-SPEC.md:1526	excerpt - placeholder body (`// ...`) on the closing `if`, and the block reads and rewrites files it never creates
 SPEC.md:1622	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
 
 # --- docs/GRAMMAR.md --------------------------------------------------------

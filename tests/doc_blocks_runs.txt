@@ -26,7 +26,7 @@
 #
 # COUNTS, as of the run that wrote this file
 #   SPEC.md 50 · docs/GRAMMAR.md 7 · README.md 7 · HANDOUT.md 5 · PHILOSOPHY.md 0
-#   69 of 117 blocks. The other 48 are 38 fragments and 10 known failures.
+#   69 of 117 blocks. The other 48 are 37 fragments and 11 known failures.
 # --- SPEC.md ---------------------------------------------------------------
 # --- docs/GRAMMAR.md-----------------------------------------------------
 docs/GRAMMAR.md:571

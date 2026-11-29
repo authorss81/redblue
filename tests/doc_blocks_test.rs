@@ -487,6 +487,20 @@ fn fragment_reason_names_non_program(reason: &str) -> bool {
     MARKERS.iter().any(|marker| reason.contains(marker))
 }
 
+/// Whether a fragment body carries no executable statement: every non-blank
+/// line is a comment.
+///
+/// A placeholder such as `// ...` or `// statements` is a comment, so a body
+/// that is nothing but a placeholder is not a program. A placeholder line
+/// beside executable statements does not make those statements disappear, so
+/// this deliberately asks about the whole body rather than any one line.
+fn body_is_only_comments(body: &str) -> bool {
+    body.lines().all(|line| {
+        let trimmed = line.trim();
+        trimmed.is_empty() || trimmed.starts_with("//")
+    })
+}
+
 /// The KNOWN-FAIL rows whose recorded first stderr line is the missing-`then`
 /// parser error.
 ///
@@ -604,15 +618,18 @@ fn every_documentation_block_is_classified_exactly_once() {
 /// the prose beside it.
 ///
 /// The reason has to name a real non-program property, and — the root cause of a
-/// whole program being parked here — `rb compile` has to refuse the block. A
-/// program that compiles is a program, even when it then fails at runtime on a
-/// file it never creates, so it belongs in RUNS or KNOWN-FAIL. The only exception
-/// is a placeholder body (`// ...`), which compiles because it is a comment but
-/// is not the program the surrounding prose promises.
+/// whole program being parked here — a block with executable statements has to be
+/// refused by `rb compile`. A program that compiles is a program, even when it
+/// then fails at runtime on a file it never creates, so it belongs in RUNS or
+/// KNOWN-FAIL. The only exception is a body that is *entirely* comments or a
+/// placeholder (`// ...`), which compiles because it is a comment but is not the
+/// program the surrounding prose promises. A placeholder line beside real
+/// statements is not an exception: the statements are still executable.
 #[test]
 fn edge_a_fragment_is_not_a_self_contained_program() {
     let audit = Audit::load();
-    let mut compiled = 0usize;
+    let mut checked = 0usize;
+    let mut only_comments = 0usize;
 
     for row in &audit.fragments {
         // `network` is the other kind of fragment: a program deliberately not
@@ -638,29 +655,35 @@ fn edge_a_fragment_is_not_a_self_contained_program() {
             .get(&row.key)
             .unwrap_or_else(|| panic!("{} lists {}, which is not a block", row.file, row.key));
         let outcome = compile_block("fragment", &row.key, block);
-        if outcome.compiled {
-            compiled += 1;
-            assert!(
-                row.value.to_ascii_lowercase().contains("placeholder"),
-                "{}:{} ({}) is classified FRAGMENT, but `rb compile` accepts it \
-                 as a whole program.\n\
-                 reason: {}\n\
-                 body:\n{}\n\
-                 A block that compiles is a program: move it to RUNS if it runs, \
-                 or to KNOWN-FAIL with the first line of stderr it prints. Do not \
-                 call a whole program a fragment.",
-                row.file,
-                row.line,
-                row.key,
-                row.value,
-                block.body
-            );
+        checked += 1;
+
+        if body_is_only_comments(&block.body) {
+            only_comments += 1;
+            continue;
         }
+
+        assert!(
+            !outcome.compiled,
+            "{}:{} ({}) is classified FRAGMENT, but `rb compile` accepts it as a \
+             whole program.\n\
+             reason: {}\n\
+             body:\n{}\n\
+             A block with executable statements that compiles is a program: move \
+             it to RUNS if it runs, or to KNOWN-FAIL with the first line of stderr \
+             it prints. Only a body that is entirely comments or placeholders may \
+             stay here.",
+            row.file, row.line, row.key, row.value, block.body
+        );
     }
 
     assert!(
-        compiled > 0,
-        "no non-network fragment was compiled, so this test asserts nothing"
+        checked > 0,
+        "no non-network fragment was compile-checked, so this test asserts nothing"
+    );
+    assert!(
+        only_comments < checked,
+        "every non-network fragment is only comments, so the compile check \
+         asserts nothing"
     );
 }
 
@@ -1061,14 +1084,19 @@ fn edge_missing_then_is_a_parser_error_not_silently_accepted() {
 fn spec_states_that_then_is_required_after_if_and_unless() {
     let spec = read_doc(&root(), "SPEC.md").expect("SPEC.md is in the checkout");
     assert!(
-        spec.contains("`then` is required on both the `if` and the `unless` header"),
+        spec.contains("`then` is required after the condition on both the `if` and the `unless`"),
         "SPEC.md must state that `then` is required after `if` and after `unless`"
     );
     let spec_words = spec.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        spec_words.contains("`else if` header as well"),
+        spec_words.contains("after an `else if` condition as well"),
         "SPEC.md must say that `then` is required after `else if` too, not only \
          after `if` and `unless`"
+    );
+    assert!(
+        spec_words.contains("on the following line"),
+        "SPEC.md must not claim `then` has to share the header line: the parser \
+         also accepts it on the following line, and the prose has to say so"
     );
 }
 
@@ -1112,9 +1140,11 @@ fn edge_when_is_an_ordinary_identifier_and_its_form_does_not_parse() {
     let form = redblue::run_source(
         "when value\n    case 1 then say \"one\"\n    case 2 then say \"two\"\n    else say \"other\"\nend\n",
     );
+    let error =
+        form.expect_err("the unimplemented `when` form must be rejected, not silently accepted");
     assert!(
-        form.is_err(),
-        "the unimplemented `when` form must be rejected, not silently accepted"
+        matches!(error, redblue::Error::Parser(..)),
+        "the unimplemented `when` form must be a parser error, got: {error:?}"
     );
 }
 
@@ -1209,9 +1239,12 @@ fn edge_grammar_productions_require_then_and_mark_when_not_implemented() {
 /// example that omits `then` is caught even if it happens to sit in a block
 /// that is not currently executed. It covers `SPEC.md`, `HANDOUT.md` and
 /// `docs/GRAMMAR.md`, the three documents whose examples teach the conditional
-/// syntax; `PHILOSOPHY.md` is deliberately excluded because its blocks are
-/// pseudo-code, not Redblue. It counts the headers it checked, so an extraction
-/// bug that finds none cannot make it pass vacuously.
+/// syntax. `PHILOSOPHY.md` is deliberately excluded because it also shows code
+/// that is not Redblue on purpose — the Rust comparison at `:17` and the
+/// `object` / `this purchase count` pseudo-code in the `:198` block — so
+/// scanning it would flag prose the language never claims to parse. Its Redblue
+/// conditional examples already carry `then`. It counts the headers it checked,
+/// so an extraction bug that finds none cannot make it pass vacuously.
 #[test]
 fn edge_every_conditional_header_in_documents_carries_then() {
     const DOCS_WITH_EXAMPLES: &[&str] = &["SPEC.md", "HANDOUT.md", "docs/GRAMMAR.md"];
@@ -1352,4 +1385,124 @@ fn edge_then_is_required_after_else_if() {
 
     redblue::run_source("if 1 > 2 then\n    say \"a\"\nelse if 1 > 0 then\n    say \"b\"\nend\n")
         .expect("the same form with `then` must run");
+}
+
+/// The `to max(a, b)` block is one of the examples this phase moved out of the
+/// missing-`then` bucket. It must stay RUNS and must both run and compile; if it
+/// drifts back to a bare `if a > b`, the parser error would come back with it.
+#[test]
+fn edge_spec_function_return_example_is_runs() {
+    let audit = Audit::load();
+    let (key, block) = audit
+        .blocks
+        .iter()
+        .find(|(_, block)| {
+            block.doc == "SPEC.md"
+                && block.body.contains("to max(a, b)")
+                && block.body.contains("if a > b then")
+        })
+        .expect("the function return example is still in SPEC.md");
+
+    let (bucket, _) = audit
+        .bucket_of(key)
+        .unwrap_or_else(|| panic!("{key} is in no bucket; classify it"));
+    assert_eq!(
+        bucket, "RUNS",
+        "{key} carries `then`, so it is a runnable program"
+    );
+
+    let outcome = run_block("edge-spec-function-return", key, block);
+    assert!(
+        outcome.exit_ok,
+        "{key} is classified RUNS and did not run: {}",
+        outcome.first_error_line
+    );
+    let compiled = compile_block("edge-spec-function-return", key, block);
+    assert!(
+        compiled.compiled,
+        "{key} is classified RUNS and `rb compile` refused it: {}",
+        compiled.first_error_line
+    );
+}
+
+/// The `might fail` block is the other SPEC.md example this phase moved out of
+/// the missing-`then` bucket. It reads a file the document never creates, but
+/// `might fail` discards that failure, so it is a runnable program.
+#[test]
+fn edge_spec_might_fail_example_is_runs() {
+    let audit = Audit::load();
+    let (key, block) = audit
+        .blocks
+        .iter()
+        .find(|(_, block)| {
+            block.doc == "SPEC.md" && block.body.contains(r#"might fail files.read("config.rb")"#)
+        })
+        .expect("the `might fail` example is still in SPEC.md");
+
+    let (bucket, _) = audit
+        .bucket_of(key)
+        .unwrap_or_else(|| panic!("{key} is in no bucket; classify it"));
+    assert_eq!(
+        bucket, "RUNS",
+        "{key} discards the missing-file failure, so it is a runnable program"
+    );
+
+    let outcome = run_block("edge-spec-might-fail", key, block);
+    assert!(
+        outcome.exit_ok,
+        "{key} is classified RUNS and did not run: {}",
+        outcome.first_error_line
+    );
+    let compiled = compile_block("edge-spec-might-fail", key, block);
+    assert!(
+        compiled.compiled,
+        "{key} is classified RUNS and `rb compile` refused it: {}",
+        compiled.first_error_line
+    );
+}
+
+/// The HANDOUT conditional example is the fourth block this phase unblocked. It
+/// must stay RUNS, and the `then` in it must be load-bearing: deleting that one
+/// word from the very same program must reproduce the parser error, so the
+/// example cannot silently lose it again.
+#[test]
+fn edge_handout_conditional_example_is_runs_and_its_then_is_load_bearing() {
+    let audit = Audit::load();
+    let (key, block) = audit
+        .blocks
+        .iter()
+        .find(|(_, block)| {
+            block.doc == "HANDOUT.md" && block.body.contains(r#"if name is "World" then"#)
+        })
+        .expect("the HANDOUT conditional example is still in the document");
+
+    let (bucket, _) = audit
+        .bucket_of(key)
+        .unwrap_or_else(|| panic!("{key} is in no bucket; classify it"));
+    assert_eq!(bucket, "RUNS", "{key} carries `then`, so it is runnable");
+
+    let outcome = run_block("edge-handout-conditional", key, block);
+    assert!(
+        outcome.exit_ok,
+        "{key} is classified RUNS and did not run: {}",
+        outcome.first_error_line
+    );
+
+    let without_then = block
+        .body
+        .replace(r#"if name is "World" then"#, r#"if name is "World""#);
+    assert_ne!(
+        without_then, block.body,
+        "the example must still contain the `then` this test removes"
+    );
+    let result = redblue::run_source(&without_then);
+    assert!(
+        result.is_err(),
+        "removing `then` from the HANDOUT example must not run"
+    );
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("Expected 'then'"),
+        "the failure must be the missing-`then` parser error, got: {error}"
+    );
 }
