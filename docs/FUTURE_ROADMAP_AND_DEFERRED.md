@@ -14,32 +14,26 @@ A comparison against [`authorss81/Ipp`](https://github.com/authorss81/Ipp) and [
 
 ### Phases 127–130: Auditor Core Stabilization & SemVer Inauguration (`rbops` Active Queue)
 
+These are the exact 4 phases planned and queued by the `rbops` auditor in `rbops/phases.json`:
+
 - **Version Marking Active from Phase 127**: Starting at `phase-127`, `rbops` automatically bumps Redblue's SemVer patch version (`0.2.0` → `0.2.1`, `0.2.2`...) in `Cargo.toml` and tags every landed phase on `main`.
 
-#### Phase 127: Core Control-Flow Unwinding — Function-Level Early Return & `give back` across Nested Blocks (`if`, `while`, `for each`)
-- **Goal**: Ensure both `return <expr>` and `give back <expr>` immediately exit the enclosing function activation frame, unwinding through any depth of nested `if`, `while`, `until`, `repeat`, or `for each` blocks.
-- **Problem Statement (F-006-05 & Rean Translator Finding)**: In the tree-walking interpreter (`src/interpreter.rs`) and VM compiler (`src/compiler.rs`), evaluating `give back` or `return` inside an `if` branch or loop previously set the block expression result without terminating the function frame, causing execution to fall through to subsequent statements or the end of the function.
-- **Requirements & Semantics**:
-  - `give back <expr>` and `return <expr>` are syntactically and semantically identical function-exit statements in Redblue.
-  - Upon evaluating either statement inside any block nesting depth, the runtime must propagate a function return signal (e.g. `ControlFlow::Return(Value)`) up to the active function frame boundary, terminating execution of all intervening blocks immediately.
-  - Loop cleanup, break-level state, and local scopes are safely unwound.
-  - Works identically in both the tree-walking interpreter (`interpreter.rs`) and the bytecode VM (`bytecode/vm.rs`).
+#### Phase 127: Make `give back` and `return` leave the function from any nested block
+- **Goal**: Make `give back <expr>` and `return <expr>` unwind to the function's caller from any `if`, `unless`, loop (`for each`, `while`, `repeat`), `try`, `catch` or `finally` body on both engines (`rb run` and `rb vm`), so SPEC.md section Return Values is true, recursive functions can put their base case in an `if`, and Redblue programs can use natural early returns instead of the compute-into-a-variable workaround.
+- **Audit Finding**: `src/interpreter.rs:2552` and `src/interpreter.rs:2279` only evaluate the statement value without propagating an early-exit signal. Master ledger finding `F-006-05`, `F-011-01`, `F-073-01`.
 - **Target Version Bump**: `PATCH` (`0.2.0` → `0.2.1`).
-- **Resolves**: Master ledger finding `F-006-05`.
 
-#### Phase 128: VM Closure Capture & Loop Variable Scoping Fix
-- **Goal**: Fix VM closure capture semantics so functions closed over loop iteration variables capture the per-iteration binding rather than sharing a mutated cell across all iterations.
+#### Phase 128: Capture `for each` and `for ... from` loop variables in closures that escape the loop on the bytecode VM
+- **Goal**: Fix VM closure capture semantics so functions closed over loop iteration variables capture the per-iteration binding rather than sharing a mutated cell across all iterations. Master ledger finding `F-034-03`.
 - **Target Version Bump**: `PATCH` (`0.2.1` → `0.2.2`).
 
-#### Phase 129: Self-Hosted Stage 2 Parser 1,000+ Statement Performance & Loop Cliff
-- **Goal**: Optimize self-hosted Stage 2 parser AST allocations and symbol table lookups to eliminate quadratic execution slowdown on large files (>1,000 statements).
+#### Phase 129: Make the self-hosted compiler parse a flat program of 1,000+ statements
+- **Goal**: Make the self-hosted compiler's statement parser iterative, or otherwise bounded independently of statement count, so the compiler can compile a flat program larger than its own call-depth limit without raising `Maximum call depth`. Master ledger finding `F-074-01`.
 - **Target Version Bump**: `PATCH` (`0.2.2` → `0.2.3`).
-- **Resolves**: Master ledger finding `F-074-01`.
 
-#### Phase 130: Bytecode Format Version Guard & `docs/BYTECODE.md` Sync
-- **Goal**: Synchronize `docs/BYTECODE.md` normative header with the current engine format version (`Format version: 6`), and add an automated version-guard test in CI.
+#### Phase 130: Correct docs/BYTECODE.md's stale format version and its claim that nothing runs a `.rbc`
+- **Goal**: Make `docs/BYTECODE.md`'s opening state the current format version (6) and the fact that `rb vm` runs bytecode, and add an automated version-guard test in CI. Master ledger finding `F-109-01`.
 - **Target Version Bump**: `PATCH` (`0.2.3` → `0.2.4`).
-- **Resolves**: Master ledger finding `F-109-01`.
 
 ### Phase 131: Core Freeze Gate & Ecosystem Wave 1 Launch
 - **Goal**: Final verification checkpoint after `Phases 127–130` (and `113`/`115`/`122`) land cleanly on `main`. Unlocks Wave 1 ecosystem orchestrators (`rbos-ops`, `rb-apps-org/ops`, `rb-pkg-*/ops`) and deploys `rb-lean/rean` + `rb-lean/rean-ops`.
