@@ -1171,12 +1171,12 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         // ever running. There is now one arm, in `runtime::builtin`, and
         // `tests/text_length_characters_test.rs` fails if a second grows here.
 
-        // `pop` and `shift` return the element they removed and leave the list they
+        // `pop` and `shift` answer the element at an end and leave the list they
         // were given as it was. Redblue's lists are copy-on-write, so a program
         // that wants the shorter list writes `set xs to pop(xs)` — and a
         // program that wants only the element gets only the element. An empty
-        // list has nothing to remove, which is `Value::Nothing` rather than a
-        // fabricated element.
+        // list has no item to read and a value that is not a list has no ends,
+        // so both are refused by name rather than answered as `nothing`.
         "pop" => match args.first()? {
             Value::List(items) => items.last().cloned(),
             _ => None,
@@ -2524,15 +2524,15 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     ),
     (
         "append",
-        "append(value, list) -> the list with the value at its start",
+        "append(\"name\", value) -> nothing; the list bound to name gains value at its start",
     ),
     (
         "pop",
-        "pop(list) -> the last item, or nothing for an empty list",
+        "pop(list) -> the last item; an empty list is refused by name",
     ),
     (
         "shift",
-        "shift(list) -> the first item, or nothing for an empty list",
+        "shift(list) -> the first item; an empty list is refused by name",
     ),
     (
         "map",
@@ -2645,7 +2645,7 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     ("to_text", "to_text(any) -> text"),
     (
         "to_number",
-        "to_number(text) -> number, or nothing when it is not one",
+        "to_number(text) -> number, or a runtime error naming the text it cannot read",
     ),
     (
         "to_list",
