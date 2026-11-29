@@ -72,6 +72,7 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | **F-003-08** | `phase-003/FINDINGS.md` §8 | `src/stdlib.rs` (`text`) | `length("👨‍👩‍👧‍👦")` returns byte length instead of Unicode Extended Grapheme Clusters count. | **Phase 167** | `[OPEN]` |
 | **F-020-03** | `phase-020/FINDINGS.md` §3 | `src/stdlib.rs` (`text`) | Substring slicing on multi-byte UTF-8 boundaries panics on slice index boundary splits. | **Phase 167** | `[OPEN]` |
 | **F-043-05** | `phase-043/FINDINGS.md` §5 | `src/value.rs` | Recursive record equality `rec_a == rec_b` enters infinite recursion on circular references. | **Phase 170** | `[OPEN]` |
+| **F-REAN-01** | `rean/modules/Rean.rb` §3 | `src/parser.rs:3042` | Record literal parser (`TokenKind::LeftBrace`) does not skip leading newlines before first field; multi-line `{ \n key: val }` fails with `Expected field name`. | **Phase 132** | `[OPEN]` |
 
 ### E. Systems, Files, VFS & Sockets (Assigned to Phase 166 & 165)
 
