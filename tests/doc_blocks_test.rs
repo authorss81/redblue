@@ -1078,6 +1078,29 @@ fn edge_missing_then_is_a_parser_error_not_silently_accepted() {
     );
 }
 
+/// SPEC.md says `then` may sit on the line after the condition, so that claim
+/// has to be pinned to the parser rather than only to the prose. If the parser
+/// stops skipping the newline before `then`, the sentence becomes false and this
+/// test fails.
+#[test]
+fn edge_then_on_the_following_line_is_accepted() {
+    let value = redblue::run_source_value("if 1 > 0\nthen\n    say \"x\"\nend\n")
+        .expect("`then` on the line after an `if` condition must be accepted");
+    assert_eq!(
+        value,
+        redblue::Value::Nothing,
+        "the split-header `if` must run to completion, got: {value:?}"
+    );
+
+    let value = redblue::run_source_value("unless 1 is nothing\nthen\n    say \"x\"\nend\n")
+        .expect("`then` on the line after an `unless` condition must be accepted");
+    assert_eq!(
+        value,
+        redblue::Value::Nothing,
+        "the split-header `unless` must run to completion, got: {value:?}"
+    );
+}
+
 /// SPEC.md must say in prose that `then` is required, so a reader who meets the
 /// examples knows the word is not optional decoration.
 #[test]
@@ -1237,9 +1260,10 @@ fn edge_grammar_productions_require_then_and_mark_when_not_implemented() {
 /// The phase removed the four missing-`then` entries from the KNOWN-FAIL list by
 /// editing the examples. This test scans the documents themselves, so a new
 /// example that omits `then` is caught even if it happens to sit in a block
-/// that is not currently executed. It covers `SPEC.md`, `HANDOUT.md` and
-/// `docs/GRAMMAR.md`, the three documents whose examples teach the conditional
-/// syntax. `PHILOSOPHY.md` is deliberately excluded because it also shows code
+/// that is not currently executed. It covers `SPEC.md`, `HANDOUT.md`,
+/// `docs/GRAMMAR.md` and `README.md`, the four documents whose examples teach
+/// the conditional syntax. `PHILOSOPHY.md` is deliberately excluded because it
+/// also shows code
 /// that is not Redblue on purpose — the Rust comparison at `:17` and the
 /// `object` / `this purchase count` pseudo-code in the `:198` block — so
 /// scanning it would flag prose the language never claims to parse. Its Redblue
@@ -1247,7 +1271,7 @@ fn edge_grammar_productions_require_then_and_mark_when_not_implemented() {
 /// so an extraction bug that finds none cannot make it pass vacuously.
 #[test]
 fn edge_every_conditional_header_in_documents_carries_then() {
-    const DOCS_WITH_EXAMPLES: &[&str] = &["SPEC.md", "HANDOUT.md", "docs/GRAMMAR.md"];
+    const DOCS_WITH_EXAMPLES: &[&str] = &["SPEC.md", "HANDOUT.md", "docs/GRAMMAR.md", "README.md"];
     let audit = Audit::load();
     let mut headers = 0usize;
     let mut offenders = Vec::new();
@@ -1504,5 +1528,142 @@ fn edge_handout_conditional_example_is_runs_and_its_then_is_load_bearing() {
     assert!(
         error.contains("Expected 'then'"),
         "the failure must be the missing-`then` parser error, got: {error}"
+    );
+}
+
+/// The bare `break` example is a whole program that fails for a documented
+/// reason, so it belongs in KNOWN-FAIL rather than being excused as a fragment.
+///
+/// This is the failure channel for that moved block: a bare `break` must be a
+/// clean `RuntimeError`, not a panic and not silent success.
+#[test]
+fn edge_spec_break_example_is_a_known_failure() {
+    let audit = Audit::load();
+    let (key, block) = audit
+        .blocks
+        .iter()
+        .find(|(_, block)| block.doc == "SPEC.md" && block.body.trim() == "break")
+        .expect("the bare `break` example is still in SPEC.md");
+
+    let (bucket, row) = audit
+        .bucket_of(key)
+        .unwrap_or_else(|| panic!("{key} is in no bucket; classify it"));
+    assert_eq!(
+        bucket, "KNOWN-FAIL",
+        "{key} is a whole program that fails, so it belongs in KNOWN-FAIL, not {bucket}"
+    );
+
+    let outcome = run_block("edge-spec-break", key, block);
+    assert!(
+        !outcome.exit_ok,
+        "{key} is recorded as failing and it ran to completion"
+    );
+    assert!(
+        outcome
+            .first_error_line
+            .contains("'break' is only valid inside a loop"),
+        "{key} must fail on the loop-control rule, got: {}",
+        outcome.first_error_line
+    );
+    assert_eq!(
+        row.expect("a KNOWN-FAIL row").value,
+        outcome.first_error_line,
+        "{key} records a different first line of stderr than it prints"
+    );
+
+    let direct = redblue::run_source("break\n");
+    assert!(
+        direct.is_err(),
+        "a bare `break` outside a loop must not run to completion"
+    );
+    assert!(
+        direct
+            .unwrap_err()
+            .to_string()
+            .contains("only valid inside a loop"),
+        "a bare `break` must be the documented loop-control error"
+    );
+}
+
+/// The `files and path` example reads `data.rb`, which the document never
+/// creates, so it is a whole program that fails with `IoError`. It moved out of
+/// the fragment bucket for that reason and must not drift back.
+#[test]
+fn edge_spec_files_example_is_a_known_failure_on_the_missing_input() {
+    let audit = Audit::load();
+    let (key, block) = audit
+        .blocks
+        .iter()
+        .find(|(_, block)| {
+            block.doc == "SPEC.md"
+                && block.body.contains(r#"files.read("data.rb")"#)
+                && block
+                    .body
+                    .contains(r#"files.rename("copy.rb", "moved.rb")"#)
+        })
+        .expect("the files and path example is still in SPEC.md");
+
+    let (bucket, row) = audit
+        .bucket_of(key)
+        .unwrap_or_else(|| panic!("{key} is in no bucket; classify it"));
+    assert_eq!(
+        bucket, "KNOWN-FAIL",
+        "{key} reads a file the document never creates, so it belongs in \
+         KNOWN-FAIL, not {bucket}"
+    );
+
+    let outcome = run_block("edge-spec-files", key, block);
+    assert!(
+        !outcome.exit_ok,
+        "{key} is recorded as failing and it ran to completion"
+    );
+    assert!(
+        outcome.first_error_line.contains("IoError")
+            && outcome.first_error_line.contains("data.rb"),
+        "{key} must fail on the missing `data.rb`, got: {}",
+        outcome.first_error_line
+    );
+    assert_eq!(
+        row.expect("a KNOWN-FAIL row").value,
+        outcome.first_error_line,
+        "{key} records a different first line of stderr than it prints"
+    );
+}
+
+/// The `unless` example is not a program: `is_valid` is bound nowhere in the
+/// block, so it stays a FRAGMENT whose reason names the unbound name, even
+/// after the phase added its required `then`.
+#[test]
+fn edge_spec_unless_example_is_a_fragment_with_unbound_name() {
+    let audit = Audit::load();
+    let (key, block) = audit
+        .blocks
+        .iter()
+        .find(|(_, block)| block.doc == "SPEC.md" && block.body.contains("unless is_valid then"))
+        .expect("the unless example is still in SPEC.md");
+
+    let (bucket, row) = audit
+        .bucket_of(key)
+        .unwrap_or_else(|| panic!("{key} is in no bucket; classify it"));
+    assert_eq!(
+        bucket, "FRAGMENT",
+        "{key} has an unbound name, so it belongs in FRAGMENT, not {bucket}"
+    );
+
+    let reason = row.expect("a FRAGMENT row").value.to_ascii_lowercase();
+    assert!(
+        reason.contains("is_valid"),
+        "{key} must name the unbound `is_valid`, got: {reason}"
+    );
+    assert!(
+        reason.contains("bound nowhere") || reason.contains("unbound"),
+        "{key} must say the name is unbound, got: {reason}"
+    );
+
+    let compiled = compile_block("edge-spec-unless", key, block);
+    assert!(
+        !compiled.compiled,
+        "{key} is classified FRAGMENT but `rb compile` accepts it: {}",
+        compiled.first_error_line
     );
 }

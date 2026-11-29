@@ -179,7 +179,7 @@ say content
 | `for each i from A to B … end` | range loop |
 | `while … end`, `repeat … until …` | loops |
 | `break` / `skip` | leave / skip one iteration |
-| `unless … end` | negated conditional |
+| `unless … then … end` | negated conditional |
 | `x is 5`, `x is not 5` | equality (also `==`, `!=`) |
 | `x is greater than 4` | comparison (also `<`, `<=`, `>`, `>=`) |
 | `a and b`, `a or b`, `not x` | logic |

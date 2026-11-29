@@ -47,22 +47,22 @@ SPEC.md:340	excerpt - `name`, `x` and `y` are introduced by the prose about inte
 SPEC.md:347	excerpt - `person` and `point` are introduced by the prose about field access and bound nowhere in the block
 SPEC.md:361	excerpt - `items` and `words` are bound nowhere, and the closing `if "hello" is in words` has no body and no `end`. The `items at 0` and `length of items` forms this block documents are covered one at a time by tests/index_words_test.rs; the block as written is not a program
 SPEC.md:418	excerpt - placeholder bodies (`// statements`, `// then branch`) and an unbound `condition`
-SPEC.md:454	excerpt - `when` is documented as NOT IMPLEMENTED in docs/GRAMMAR.md § 4.3, where `when` is an ordinary identifier; `value` is also bound nowhere
-SPEC.md:464	excerpt - `is_valid` is introduced by the prose about `unless` and bound nowhere in the block
-SPEC.md:472	excerpt - `items` is introduced by the prose about `for each ... in` and bound nowhere in the block
-SPEC.md:518	excerpt - `x` is introduced by the prose about `while` and bound nowhere in the block
-SPEC.md:526	excerpt - `x` is introduced by the prose about `repeat`/`until` and bound nowhere in the block
-SPEC.md:534	excerpt - `items` and `process` are bound nowhere in the block
-SPEC.md:571	excerpt - `names` and `record` are bound nowhere in the block
-SPEC.md:640	excerpt - placeholder body (`// parameters`) plus `default`, which the parser does not accept in a parameter list
-SPEC.md:653	excerpt - a type-annotated signature; `a as number` and `as number` are not forms the parser accepts
-SPEC.md:752	excerpt - `Employee extends Person` with no `Person` in the block; the parent is declared elsewhere
-SPEC.md:895	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
-SPEC.md:1023	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
-SPEC.md:1032	excerpt - `process` is bound nowhere in the block, and `files.open`/`files.close` are illustrative names
-SPEC.md:1122	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
-SPEC.md:1444	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
-SPEC.md:1622	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
+SPEC.md:457	excerpt - `when` is documented as NOT IMPLEMENTED in docs/GRAMMAR.md § 4.3, where `when` is an ordinary identifier; `value` is also bound nowhere
+SPEC.md:467	excerpt - `is_valid` is introduced by the prose about `unless` and bound nowhere in the block
+SPEC.md:475	excerpt - `items` is introduced by the prose about `for each ... in` and bound nowhere in the block
+SPEC.md:521	excerpt - `x` is introduced by the prose about `while` and bound nowhere in the block
+SPEC.md:529	excerpt - `x` is introduced by the prose about `repeat`/`until` and bound nowhere in the block
+SPEC.md:537	excerpt - `items` and `process` are bound nowhere in the block
+SPEC.md:574	excerpt - `names` and `record` are bound nowhere in the block
+SPEC.md:643	excerpt - placeholder body (`// parameters`) plus `default`, which the parser does not accept in a parameter list
+SPEC.md:656	excerpt - a type-annotated signature; `a as number` and `as number` are not forms the parser accepts
+SPEC.md:755	excerpt - `Employee extends Person` with no `Person` in the block; the parent is declared elsewhere
+SPEC.md:898	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
+SPEC.md:1026	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
+SPEC.md:1035	excerpt - `process` is bound nowhere in the block, and `files.open`/`files.close` are illustrative names
+SPEC.md:1125	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
+SPEC.md:1447	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
+SPEC.md:1625	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
 
 # --- docs/GRAMMAR.md --------------------------------------------------------
 

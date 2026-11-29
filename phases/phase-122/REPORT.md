@@ -12,46 +12,58 @@ Error: ParserError: Expected 'then' but got 'say'
 exit=1
 ```
 
-Four documentation blocks were recorded in `tests/doc_blocks_known_fail.txt`
-with that exact error. `SPEC.md` § When also had no `Not implemented` marker
-while the grammar already treats `when` as an ordinary identifier.
+The four documentation blocks the finding names were recorded in
+`tests/doc_blocks_known_fail.txt` with that exact error. `SPEC.md` § When also
+had no `Not implemented` marker while the grammar treats `when` as an ordinary
+identifier.
 
-Decision: `then` stays **required** on `if`, `else if` and `unless`. No grammar change.
-The documents are made to agree with the parser, and the rule is stated in
-prose. `§ When` is kept and marked `Not implemented`, matching `async`.
+Decision: `then` stays **required** on `if`, `else if` and `unless`. No grammar
+change. The documents are made to agree with the parser, the rule is stated in
+prose, and § When is marked **Not implemented**, matching `async`.
 
 ## What changed
 
 | File | Lines | What |
 |---|---|---|
-| SPEC.md | +30 −21 | adds `then` to every `if`/`unless` example that lacked it; states in prose that `then` is required on `if`, `else if` and `unless` headers; marks `§ When (Pattern Matching)` **Not implemented** |
+| SPEC.md | +33 −21 | adds `then` to every `if`/`unless` example that lacked it; states in prose that `then` is required on `if`, `else if` and `unless`; marks `§ When (Pattern Matching)` **Not implemented** |
 | HANDOUT.md | +2 −2 | adds `then` to the `if name is "World"` and `if files.exists("config.txt")` examples |
 | docs/GRAMMAR.md | +1 −1 | adds `then` to the `If Statement` example, so the defining grammar document no longer teaches the invalid spelling |
-| tests/doc_blocks_test.rs | +498 −3 | the phase tests below, plus a repaired format string whose missing `{}` made the file fail to compile; the resumed run added three `when`-behaviour tests (+104) so § When's prose and bucket are backed by the parser and the grammar document, and three tests pinning the moved control-flow examples (+108) |
-| tests/doc_blocks_runs.txt | +44 −41 | `SPEC.md:624`, `SPEC.md:1106`, `HANDOUT.md:42` moved from KNOWN-FAIL to RUNS; `SPEC.md:1693` (zip/tar) classified RUNS; all keys renumbered after the document edits |
-| tests/doc_blocks_fragments.txt | +24 −21 | entries renumbered after the edits; no entry excuses a block on a missing `then`; `SPEC.md:1526` moved out because it compiles and fails only at runtime |
-| tests/doc_blocks_known_fail.txt | +7 −10 | the four `Expected 'then'` entries are gone; `HANDOUT.md:140` is recorded honestly as a whole program that fails on its missing input file, not as a fragment; `SPEC.md:1526` joins it with its real `IoError` |
+| tests/doc_blocks_test.rs | +788 −3 | the phase tests below; the resumed run added three `when`-behaviour tests, three tests pinning the moved control-flow examples, and three tests pinning the moved `break`, `files` and `unless` blocks |
+| tests/doc_blocks_runs.txt | +43 −39 | the four missing-`then` blocks are gone; `SPEC.md:627`, `SPEC.md:1109`, `HANDOUT.md:42` and the zip/tar block (`SPEC.md:1696`) are RUNS; every SPEC key after the inserted prose is re-anchored at the correct `+12` offset |
+| tests/doc_blocks_fragments.txt | +18 −21 | the `when` block (`SPEC.md:457`) stays a FRAGMENT with an updated reason; the `break` and `files` blocks moved out to KNOWN-FAIL; every SPEC key after the inserted prose is re-anchored at `+12` |
+| tests/doc_blocks_known_fail.txt | +9 −10 | the four `Expected 'then'` entries are gone; `HANDOUT.md:140` is a whole program that fails on its missing input file; `SPEC.md:591` (`break`) and `SPEC.md:1529` (`files`) join it with their real errors |
+| docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +1 row | records `F-122-01`, the stale roadmap citation repaired only so the full suite can run |
+| phases/phase-122/FINDINGS.md | new | the executable reproduction for `F-122-01` |
 
-### Out-of-scope gate repair
+### Resumed-run correction
 
-A pre-existing citation drift in `NATIVE.md` and `src/bytecode/format.rs` — two
-stale `docs/FUTURE_ROADMAP_AND_DEFERRED.md` line numbers left by a roadmap
-renumbering (`:119`→`:139`, `:122`→`:142`) — made
-`native_study_records_a_recommendation_and_the_components_it_cites` fail before
-this phase changed anything. The minimal coordinate correction is applied here
-only so the full suite can run, and it is recorded as `F-122-01` in
-`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` for the owner phase to verify. It is not
-part of this phase's concern.
+The preserved work re-anchored the SPEC block keys by `+9` lines, but the prose
+paragraph inserted before § When adds `+12`. Every SPEC key at or after the
+insertion therefore pointed at a line that is not a block, which is why
+`doc_blocks_test` failed on the resumed tree. This run re-anchored all of them at
+the correct `+12` offset; no classification changed except the intended moves.
 
-Every moved entry, with its new location:
+Every moved entry, with its final location:
 
 | Old key | New key | Moved to | Why |
 |---|---|---|---|
-| `SPEC.md:615` | `SPEC.md:624` | RUNS | `to add` / `to max` now carry `then`; `rb run` and `rb compile` both exit 0 |
-| `SPEC.md:1097` | `SPEC.md:1106` | RUNS | `if config is nothing then`; exits 0 |
+| `SPEC.md:615` | `SPEC.md:627` | RUNS | `to add` / `to max` now carry `then`; `rb run` and `rb compile` both exit 0 |
+| `SPEC.md:1097` | `SPEC.md:1109` | RUNS | `if config is nothing then`; exits 0 |
 | `HANDOUT.md:42` | `HANDOUT.md:42` | RUNS | `if name is "World" then`; exits 0 |
 | `HANDOUT.md:140` | `HANDOUT.md:140` | KNOWN-FAIL | now carries `then`; it is a whole program that compiles and fails at runtime because `data.txt` is never created, so it is not a fragment |
-| — | `SPEC.md:1693` | RUNS | zip/tar block creates the archives it reads; `rb run` and `rb compile` both exit 0 |
+| `SPEC.md:579` (fragment) | `SPEC.md:591` | KNOWN-FAIL | a bare `break` compiles and fails with `RuntimeError: 'break' is only valid inside a loop` |
+| `SPEC.md:1517` (fragment) | `SPEC.md:1529` | KNOWN-FAIL | a whole program that compiles and fails with `IoError` on the missing `data.rb` |
+| `SPEC.md:1684` (fragment) | `SPEC.md:1696` | RUNS | the zip/tar block creates the archives it reads; `rb run` and `rb compile` both exit 0 |
+| `SPEC.md:445` | `SPEC.md:457` | FRAGMENT | § When's unimplemented form; reason now names the missing feature and `when` |
+
+### Out-of-scope gate repair
+
+`F-122-01`: unrelated roadmap commits shifted the performance table in
+`docs/FUTURE_ROADMAP_AND_DEFERRED.md`, so the citations in `NATIVE.md` and
+`src/bytecode/format.rs` named lines that no longer hold the symbols the test
+expects. This pre-existing failure predates the phase. Only the two-line
+coordinate correction is applied so the full suite can run; it is recorded in
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` and `phases/phase-122/FINDINGS.md`.
 
 ## Tests added
 
@@ -65,12 +77,15 @@ Every moved entry, with its new location:
 | `edge_handout_files_example_is_a_known_failure_on_the_missing_input` | resource limit / failure channel: the file example must run and fail with `IoError`, not the parser error, and be in KNOWN-FAIL |
 | `edge_spec_zip_and_tar_block_is_runs` | boundary / success: the zip/tar block must be RUNS and must both run and compile |
 | `edge_then_is_required_after_else_if` | malformed input / failure channel: an `else if` without `then` must return `Err` containing `Expected 'then'`, while the same form with `then` runs |
-| `edge_when_is_an_ordinary_identifier_and_its_form_does_not_parse` | malformed input / failure channel (resumed run): `when` binds as an ordinary identifier, while the unimplemented pattern-matching form is a parser error |
-| `edge_spec_when_block_is_a_fragment_because_the_form_is_unimplemented` | malformed input / classification (resumed run): the `when` block must be a FRAGMENT whose reason says `not implemented` and names `when` |
-| `edge_grammar_productions_require_then_and_mark_when_not_implemented` | malformed input / grammar drift (resumed run): `if_statement` and `unless_statement` must require `'then'`, and the `when_statement` production must stay marked `NOT IMPLEMENTED` |
-| `edge_spec_function_return_example_is_runs` | boundary / success (resumed run): the moved `to max(a, b)` block must stay RUNS and must both run and compile |
-| `edge_spec_might_fail_example_is_runs` | resource limit / success (resumed run): the moved `might fail` block must stay RUNS and run despite the missing file |
-| `edge_handout_conditional_example_is_runs_and_its_then_is_load_bearing` | malformed input / failure channel (resumed run): the moved HANDOUT conditional must stay RUNS, and deleting its `then` must reproduce the parser error |
+| `edge_when_is_an_ordinary_identifier_and_its_form_does_not_parse` | malformed input / failure channel: `when` binds as an ordinary identifier, while the unimplemented pattern-matching form is a parser error |
+| `edge_spec_when_block_is_a_fragment_because_the_form_is_unimplemented` | malformed input / classification: the `when` block must be a FRAGMENT whose reason says `not implemented` and names `when` |
+| `edge_grammar_productions_require_then_and_mark_when_not_implemented` | malformed input / grammar drift: `if_statement` and `unless_statement` must require `'then'`, and the `when_statement` production must stay marked `NOT IMPLEMENTED` |
+| `edge_spec_function_return_example_is_runs` | boundary / success: the moved `to max(a, b)` block must stay RUNS and must both run and compile |
+| `edge_spec_might_fail_example_is_runs` | resource limit / success: the moved `might fail` block must stay RUNS and run despite the missing file |
+| `edge_handout_conditional_example_is_runs_and_its_then_is_load_bearing` | malformed input / failure channel: the moved HANDOUT conditional must stay RUNS, and deleting its `then` must reproduce the parser error |
+| `edge_spec_break_example_is_a_known_failure` | failure channel / loop-control: a bare `break` must be KNOWN-FAIL with the documented `RuntimeError`, and `run_source` must return `Err` |
+| `edge_spec_files_example_is_a_known_failure_on_the_missing_input` | resource limit / failure channel: the `files` block must be KNOWN-FAIL with an `IoError` on the missing `data.rb` |
+| `edge_spec_unless_example_is_a_fragment_with_unbound_name` | malformed input / classification: the `unless` block must stay a FRAGMENT naming the unbound `is_valid`, and `rb compile` must refuse it |
 
 Edge-case matrix: empty, singleton, out-of-bounds, type mismatch, numeric
 boundary, unicode, nesting, duplicate keys are **N/A** — this phase changes
@@ -84,7 +99,7 @@ documentation text, and the missing-input resource case, all covered above.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --all-targets` | 3323 passed, 0 failed |
+| `cargo test --all-targets` | 3326 passed, 0 failed |
 | `../rbops/verify.sh phase-122` | pass |
 
 ## Invariants touched
@@ -95,12 +110,11 @@ documentation text, and the missing-input resource case, all covered above.
 ## Known gaps / follow-ups
 
 - Pre-existing KNOWN-FAIL blocks unrelated to `then` remain (e.g.
-  `SPEC.md:685` `Expected 'end' but got Eof`, `SPEC.md:1144` call-depth guard).
+  `SPEC.md:688` `Expected 'end' but got Eof`, `SPEC.md:1147` call-depth guard).
   They are outside this phase's single concern and stay recorded.
 - `PHILOSOPHY.md` still contains `if` spellings without `then`, but those
   blocks are explicitly illustrative pseudo-code whose reasons name a different
   construct; they are left for a future documentation phase.
-- The `NATIVE.md` citation drift above was not caused by this phase; it was a
-  pre-existing suite failure found while running the resumed gates. It is fixed
-  as a two-line coordinate correction, not a behaviour change, so the full
-  suite could be green. No other stale citation was found in the same list.
+- `F-122-01` (stale roadmap citations in `NATIVE.md` and
+  `src/bytecode/format.rs`) is repaired here only to unblock the suite and is
+  recorded for the owner phase to verify.
