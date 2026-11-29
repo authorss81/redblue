@@ -1752,10 +1752,28 @@ fn yields(source: &str, expected: &str) {
     assert_eq!(value.to_string(), expected, "wrong answer for:\n{source}");
 }
 
-/// The failure `source` produces on the tree-walker.
+/// The failure `source` produces, asserted on both engines.
+///
+/// A source the compiler rejects never reaches the bytecode VM, and both engines
+/// answer the same compile error, so only the tree-walker is asked. A source
+/// that compiles is also run on the bytecode VM, and the two refusals must name
+/// the same thing: an error path that is right in one engine and wrong (or
+/// absent) in the other cannot pass.
 #[track_caller]
 fn fails(source: &str) -> Error {
-    run_source_value(source).expect_err("source should fail")
+    let walked = run_source_value(source).expect_err("source should fail");
+    if let Ok(chunk) = compile_source(source) {
+        let mut vm = BytecodeVm::new();
+        let compiled = vm
+            .run(&chunk)
+            .expect_err("the bytecode VM should fail on the same source");
+        assert_eq!(
+            walked.message(),
+            compiled.message(),
+            "the two engines disagree about the failure of:\n{source}"
+        );
+    }
+    walked
 }
 
 fn message(error: &Error) -> String {
@@ -2824,16 +2842,6 @@ fn edge_zip_refuses_a_non_list_among_its_arguments() {
 
 // ============================================================ documented surface
 
-/// Whether `needle` occurs in `haystack` as a whole identifier.
-fn contains_whole_word(haystack: &str, needle: &str) -> bool {
-    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    haystack.match_indices(needle).any(|(index, _)| {
-        let before = haystack[..index].chars().next_back();
-        let after = haystack[index + needle.len()..].chars().next();
-        !before.is_some_and(is_word) && !after.is_some_and(is_word)
-    })
-}
-
 /// Whether `haystack` calls `name`: `name` as a whole identifier followed by `(`.
 ///
 /// The dot before `decimal.to_number(` is not a call to the flat `to_number`, so
@@ -2873,17 +2881,28 @@ fn documented_spellings(name: &str) -> Vec<String> {
             spellings.push(format!("{module}.{member}"));
         }
     }
+    // A flat builtin is also reachable under the dotted spelling of any module
+    // that lists it as a member. A module with its own `<module>_<member>` entry
+    // is a different function, though: `files.append` is not the flat `append`.
+    for (module, members) in redblue::stdlib::MODULE_MEMBERS {
+        let qualified = format!("{module}_{name}");
+        if members.contains(&name) && !redblue::stdlib::BUILTIN_NAMES.contains(&qualified.as_str())
+        {
+            spellings.push(format!("{module}.{name}"));
+        }
+    }
     spellings
 }
 
-/// Every name `BUILTIN_NAMES` registers has a home in a document.
+/// Every name `BUILTIN_NAMES` registers has a documented call.
 ///
 /// This is the check that found `is_number`, `is_text`, `is_list`, `is_record`
 /// and `to_list` living only in `src/stdlib.rs`, and it is what keeps the next
 /// registered name from doing the same: a builtin a program can call but no
-/// document names is surface nobody agreed to. A qualified name is looked for
-/// under its dotted spelling (`files_read` is `files.read`), which is how the
-/// documents write it.
+/// document writes as a call is surface nobody agreed to. A qualified name is
+/// looked for under its dotted spelling (`files_read` is `files.read`), which is
+/// how the documents write it, and a dotted mention of a different module's
+/// member does not count as a call to a flat name.
 #[test]
 fn edge_every_registered_builtin_name_is_documented() {
     let documents = format!(
@@ -2896,7 +2915,7 @@ fn edge_every_registered_builtin_name_is_documented() {
     for name in redblue::stdlib::BUILTIN_NAMES {
         let documented = documented_spellings(name)
             .iter()
-            .any(|spelling| contains_whole_word(&documents, spelling));
+            .any(|spelling| contains_call(&documents, spelling));
         if !documented {
             missing.push(*name);
         }
@@ -2905,8 +2924,9 @@ fn edge_every_registered_builtin_name_is_documented() {
     assert!(
         missing.is_empty(),
         "these builtins are registered in stdlib::BUILTIN_NAMES and no program \
-         document names them: {missing:?}. Give each one a documented call in \
-         SPEC.md or README.md, or remove it from the registry if it does not answer."
+         document writes them as a call: {missing:?}. Give each one a documented \
+         call in SPEC.md or README.md, or remove it from the registry if it does \
+         not answer."
     );
 }
 
@@ -3140,4 +3160,64 @@ fn edge_to_list_splits_text_and_refuses_other_kinds() {
         "the bytecode VM should refuse a record by name, it said: {}",
         compiled.message()
     );
+}
+
+// ============================================================ conversion boundaries
+
+/// `to_number` keeps a non-whole number, including scientific notation, and a
+/// yes/no is not text it can read.
+#[test]
+fn edge_to_number_reads_a_non_whole_number_and_refuses_a_yes_no() {
+    yields(r#"to_number("3.5")"#, "3.5");
+    yields(r#"to_number("2.5e3")"#, "2500");
+    yields(r#"to_number("0.0")"#, "0");
+    let refusal = message(&fails("to_number(yes)"));
+    assert!(
+        refusal.contains("requires a text argument"),
+        "to_number should refuse a yes/no by name, it said: {refusal}"
+    );
+}
+
+/// `to_text` writes a non-whole number as its number, and a standard-library
+/// object by its type, rather than failing or printing nothing.
+#[test]
+fn edge_to_text_writes_a_fraction_and_an_object() {
+    yields("to_text(3.5)", "3.5");
+    yields("to_text(-0.5)", "-0.5");
+    yields("to_text({a: 1})", "{a: 1}");
+    yields("to_text(collections.deque())", "<object>");
+    let refusal = message(&fails("to_text()"));
+    assert!(
+        refusal.contains("to_text requires an argument"),
+        "to_text should refuse an argumentless call by name, it said: {refusal}"
+    );
+}
+
+/// `to_list` splits on every kind of whitespace, not only a space, and trims the
+/// padding around a single word.
+#[test]
+fn edge_to_list_splits_on_tabs_and_newlines() {
+    yields("to_list(\"a\\tb\\nc\")", "[a, b, c]");
+    yields(r#"to_list("  ab  ")"#, "[ab]");
+    yields(r#"to_list("\t")"#, "[]");
+}
+
+/// Each conversion refuses the kinds it cannot read; the refusal is an error,
+/// never a fabricated value.
+#[test]
+fn edge_conversions_refuse_the_kinds_they_do_not_read() {
+    for (source, expected) in [
+        ("to_number([1, 2])", "requires a text argument"),
+        ("to_number({a: 1})", "requires a text argument"),
+        ("to_list(3)", "to_list"),
+        ("to_list(yes)", "to_list"),
+        (r#"pop("x")"#, "pop"),
+        ("shift({a: 1})", "shift"),
+    ] {
+        let refusal = message(&fails(source));
+        assert!(
+            refusal.contains(expected),
+            "`{source}` should be refused with `{expected}`, not answered, it said: {refusal}"
+        );
+    }
 }

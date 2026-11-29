@@ -1,0 +1,101 @@
+# Phase 125 — Document the nine builtins that work and appear in no document
+
+## Finding re-verification
+
+`stdlib::BUILTIN_NAMES` registers the flat builtins, and nine of them answered
+on both engines while no document wrote their call: `pop`, `shift`, `is_number`,
+`is_text`, `is_list`, `is_record`, `to_text`, `to_number` and `to_list`. The
+smallest reproduction before this phase:
+
+```bash
+$ ./target/debug/rb run target/tmp_nine.rb
+# say pop([1, 2])
+2
+$ grep -c 'to_number(' SPEC.md README.md
+# only `decimal.to_number(` existed, never the flat call
+```
+
+The check that found them is now the check that keeps them found:
+`edge_every_registered_builtin_name_is_documented` walks
+`redblue::stdlib::BUILTIN_NAMES` and fails if any name has no documented
+spelling in `SPEC.md` or `README.md`.
+
+## What changed
+
+| File | Lines | What |
+|---|---|---|
+| `SPEC.md` | +58 −0 | § list documents `pop`/`shift` (last/first item, list unchanged, empty list and non-list refused by name); a new "type checks and conversion" subsection documents `is_number`/`is_text`/`is_list`/`is_record`, record-versus-object, `to_text`, `to_number` (whitespace, fractions, empty text, finite-range refusal) and `to_list` (whitespace split, one-element text, empty text, list passthrough, other kinds refused) |
+| `README.md` | +30 −3 | the same nine names in the list surface summary, with the copy-on-write answer and the refusal rules; the resumed run adds the fraction/scientific-notation and any-whitespace boundaries; the stricter completeness guard also required documented calls for the flat `append` and the `expect`/`assert` call forms |
+| `tests/stdlib_module_docs_test.rs` | +377 −0 | thirteen tests: the registry/document check, the nine-call check, behaviour tests per group (`pop`/`shift`, predicates, `to_text`, `to_number`, `to_list`), and four resumed boundary tests |
+| `src/stdlib.rs` | +3 −3 | the `pop`, `shift` and `to_number` signature strings now say the empty list is refused by name and that `to_number` names the text it cannot read, matching SPEC.md/README and the runtime |
+| `tests/stdlib_module_docs_test.rs` | review fix | `fails()` now runs the bytecode VM for every compilable failure and asserts both engines name the same refusal; the four boundary tests assert the refusal message instead of bare `is_err()`; the completeness guard requires a documented call and excludes dotted mentions of another module's member |
+| `tests/doc_blocks_fragments.txt` | +2 −2 | re-anchors two SPEC citations after the inserted § lines moved them |
+| `tests/doc_blocks_known_fail.txt` | +1 −1 | re-anchors the SPEC:1701→1759 known-failure citation |
+| `tests/doc_blocks_runs.txt` | +13 −11 | re-anchors every SPEC runnable-block line number after the inserted § lines |
+| `tests/unreviewed_work_ack_test.rs` | +1 −0 | acknowledges the already-merged `b91c51b` phase-124 resume commit by SHA, which the full suite reported as unacknowledged on this resumed tree |
+| `README.md`, `src/stdlib.rs` | review fix round 2 | `append` is documented as the name-taking call it is — `append("xs", x)` grows the list bound to `xs` and answers `nothing` — in both README and `BUILTIN_SIGNATURES`; the `pop`/`shift` comment now says an empty list or a non-list is refused by name rather than answered as `nothing` |
+
+The documentation and the first nine tests are the preserved phase-125 work
+adopted in `bf5ccfd`. This resumed run verified that work, re-ran the gates,
+added four boundary tests and the README boundary sentences, and added only the
+acknowledgement entry needed to make the full suite green on this history.
+
+## Tests added
+
+| Test | Edge class covered |
+|---|---|
+| `edge_every_registered_builtin_name_is_documented` | completeness — every `BUILTIN_NAMES` entry has a documented call (qualified names under their dotted spelling; a dotted mention of another module's member does not count) |
+| `edge_the_nine_builtins_are_documented_as_calls` | completeness — each of the nine appears as a call (`name(`), not only in prose or under another module |
+| `edge_pop_and_shift_read_an_end_without_changing_the_list` | boundary + singleton + unicode — last/first item, the list is unchanged, one-item lists, non-ASCII items |
+| `edge_pop_and_shift_refuse_an_empty_list_and_a_non_list` | empty + type_mismatch — empty list and non-list refused by name on both engines |
+| `edge_type_predicates_answer_each_kind_and_distinguish_record_from_object` | type_mismatch + empty (`nothing`) — every predicate asked about its own kind and other kinds |
+| `edge_is_record_is_no_for_an_object_and_yes_for_a_record` | duplicate_missing_keys/type distinction — record vs standard-library object, plus `type_of` |
+| `edge_to_text_writes_every_kind_and_requires_an_argument` | empty + unicode + malformed_input — empty text, `nothing`, list, `yes`, and an argumentless call refused by name |
+| `edge_to_number_reads_text_and_refuses_what_it_cannot` | numeric_boundary + malformed_input — fraction, surrounding whitespace, negative, empty text named, non-text refused, `1e999` refused, text named |
+| `edge_to_list_splits_text_and_refuses_other_kinds` | empty + singleton + unicode + type_mismatch — empty/whitespace-only text, single word, multi-word, list passthrough, non-ASCII, record refused by name |
+| `edge_to_number_reads_a_non_whole_number_and_refuses_a_yes_no` | numeric_boundary + type_mismatch — `3.5`, `2.5e3`, `0.0`, and a `yes` refused by name on both engines |
+| `edge_to_text_writes_a_fraction_and_an_object` | numeric_boundary + type distinction — `3.5`, `-0.5`, a record, an object, and an argumentless refusal by name on both engines |
+| `edge_to_list_splits_on_tabs_and_newlines` | empty + boundary — tab/newline splitting, padded single word, whitespace-only text |
+| `edge_conversions_refuse_the_kinds_they_do_not_read` | both engines — list/record to `to_number`, number/yes to `to_list`, non-list to `pop`/`shift`, each refused with the documented message |
+
+All behaviour tests run through `yields`/`fails`, which compare the tree-walker
+and the bytecode VM, so each answer is asserted on both engines.
+
+### Mandatory edge-case matrix
+
+| Row | Status |
+|---|---|
+| empty | covered — `pop([])`/`shift([])` refused; `to_text("")` is `""`; `to_number("")` named; `to_list("")`/`to_list("   ")`/`to_list("\t")` are `[]` |
+| singleton | covered — `pop([7])`/`shift([7])` answer 7; `to_list("ab")`/`to_list("  ab  ")` are `["ab"]` |
+| boundary | covered — first and last list item; whitespace-padded text; `1e999` past the finite range; tab/newline splitting |
+| out_of_bounds | N/A — `pop`/`shift` read an end and refuse an empty list; no index argument is exposed |
+| type_mismatch | covered — non-list to `pop`/`shift`, non-text/yes to `to_number`, number/yes/record to `to_list` |
+| numeric_boundary | covered — `to_number("3.5")`, `"2.5e3"`, `"0.0"`, `"-2"`, `" 3 "`, `"1e999"` refusal; `to_text(3.5)` |
+| unicode | covered — non-ASCII list items through `pop`/`shift`, `to_list`, `to_text` |
+| nesting_recursion | N/A — the change documents flat conversions; `to_text([1, 2])` covers a nested value, no recursion is added |
+| duplicate_missing_keys | covered — `is_record` distinguishes a record from a standard-library object |
+| malformed_input | covered — argumentless `to_text`, empty text to `to_number`, record to `to_list`, yes to `to_number` |
+| resource_limit | N/A — no allocation, recursion or unbounded loop is introduced by documentation |
+
+## Gates
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --all-targets -- -D warnings` | pass |
+| `cargo test --all-targets` | 3321 passed, 0 failed, 0 ignored |
+| `../rbops/verify.sh phase-125` | pass |
+
+## Invariants touched
+
+- The four user-visible signature strings for `append`, `pop`, `shift` and
+  `to_number` were corrected to match the prose and runtime; no `Value` variant,
+  error variant or other builtin behaviour was changed. The nine names already
+  answered; this phase gives them a documented home and pins their behaviour.
+
+## Known gaps / follow-ups
+
+- The doc-block fixtures carry SPEC line numbers; inserting § text moves them and
+  they must be re-anchored. They were re-anchored here, but the coupling remains
+  and is a candidate for a future phase.
+- No follow-up defect was found; `FINDINGS.md` is not needed.
