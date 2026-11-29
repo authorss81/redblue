@@ -13,11 +13,37 @@ These phases are **deliberately held back from `rbops/phases.json`** to allow th
 A comparison against [`authorss81/Ipp`](https://github.com/authorss81/Ipp) and [`authorss81/inscript`](https://github.com/authorss81/inscript) reveals that Redblue's current REPL is functional but visually plain (unbordered plaintext, single hardcoded palette, manual-only timing). The following visual enhancements are planned:
 
 ### Phases 127–130: Auditor Core Stabilization & SemVer Inauguration (`rbops` Active Queue)
-- **Phases 127–130** (`phase-127` through `phase-130`) are the 4 core stabilization phases queued automatically by `rbops audit` (nested `give back` unwinding, VM closure loop capture, self-hosted parser 1,000+ statements, and `docs/BYTECODE.md` version guard).
+
 - **Version Marking Active from Phase 127**: Starting at `phase-127`, `rbops` automatically bumps Redblue's SemVer patch version (`0.2.0` → `0.2.1`, `0.2.2`...) in `Cargo.toml` and tags every landed phase on `main`.
+
+#### Phase 127: Core Control-Flow Unwinding — Function-Level Early Return & `give back` across Nested Blocks (`if`, `while`, `for each`)
+- **Goal**: Ensure both `return <expr>` and `give back <expr>` immediately exit the enclosing function activation frame, unwinding through any depth of nested `if`, `while`, `until`, `repeat`, or `for each` blocks.
+- **Problem Statement (F-006-05 & Rean Translator Finding)**: In the tree-walking interpreter (`src/interpreter.rs`) and VM compiler (`src/compiler.rs`), evaluating `give back` or `return` inside an `if` branch or loop previously set the block expression result without terminating the function frame, causing execution to fall through to subsequent statements or the end of the function.
+- **Requirements & Semantics**:
+  - `give back <expr>` and `return <expr>` are syntactically and semantically identical function-exit statements in Redblue.
+  - Upon evaluating either statement inside any block nesting depth, the runtime must propagate a function return signal (e.g. `ControlFlow::Return(Value)`) up to the active function frame boundary, terminating execution of all intervening blocks immediately.
+  - Loop cleanup, break-level state, and local scopes are safely unwound.
+  - Works identically in both the tree-walking interpreter (`interpreter.rs`) and the bytecode VM (`bytecode/vm.rs`).
+- **Target Version Bump**: `PATCH` (`0.2.0` → `0.2.1`).
+- **Resolves**: Master ledger finding `F-006-05`.
+
+#### Phase 128: VM Closure Capture & Loop Variable Scoping Fix
+- **Goal**: Fix VM closure capture semantics so functions closed over loop iteration variables capture the per-iteration binding rather than sharing a mutated cell across all iterations.
+- **Target Version Bump**: `PATCH` (`0.2.1` → `0.2.2`).
+
+#### Phase 129: Self-Hosted Stage 2 Parser 1,000+ Statement Performance & Loop Cliff
+- **Goal**: Optimize self-hosted Stage 2 parser AST allocations and symbol table lookups to eliminate quadratic execution slowdown on large files (>1,000 statements).
+- **Target Version Bump**: `PATCH` (`0.2.2` → `0.2.3`).
+- **Resolves**: Master ledger finding `F-074-01`.
+
+#### Phase 130: Bytecode Format Version Guard & `docs/BYTECODE.md` Sync
+- **Goal**: Synchronize `docs/BYTECODE.md` normative header with the current engine format version (`Format version: 6`), and add an automated version-guard test in CI.
+- **Target Version Bump**: `PATCH` (`0.2.3` → `0.2.4`).
+- **Resolves**: Master ledger finding `F-109-01`.
 
 ### Phase 131: Core Freeze Gate & Ecosystem Wave 1 Launch
 - **Goal**: Final verification checkpoint after `Phases 127–130` (and `113`/`115`/`122`) land cleanly on `main`. Unlocks Wave 1 ecosystem orchestrators (`rbos-ops`, `rb-apps-org/ops`, `rb-pkg-*/ops`) and deploys `rb-lean/rean` + `rb-lean/rean-ops`.
+- **Target Version Bump**: `MINOR` (`0.2.4` → `0.3.0`).
 
 ### Phase 132: Rich Box-Drawing Cards & Frame Layouts
 - **Goal**: Frame `.help` menus, `.vars`/`.inspect` listings, command tables, and error diagnostics inside clean Unicode box-drawing cards (`╔════╗`, `║`, `╚════╝`, `────`), with clear column alignment and ASCII fallbacks.
