@@ -25,8 +25,8 @@
 # than quietly losing its bucket.
 #
 # COUNTS, as of the run that wrote this file
-#   SPEC.md 46 · docs/GRAMMAR.md 7 · README.md 7 · HANDOUT.md 4 · PHILOSOPHY.md 0
-#   64 of 115 blocks. The other 51 are 39 fragments and 12 known failures.
+#   SPEC.md 50 · docs/GRAMMAR.md 7 · README.md 7 · HANDOUT.md 5 · PHILOSOPHY.md 0
+#   69 of 117 blocks. The other 48 are 37 fragments and 11 known failures.
 # --- SPEC.md ---------------------------------------------------------------
 # --- docs/GRAMMAR.md-----------------------------------------------------
 docs/GRAMMAR.md:571
@@ -38,6 +38,7 @@ docs/GRAMMAR.md:655
 docs/GRAMMAR.md:670
 # --- HANDOUT.md----------------------------------------------------------
 # --- README.md-----------------------------------------------------------
+HANDOUT.md:42
 HANDOUT.md:126
 HANDOUT.md:149
 HANDOUT.md:156
@@ -57,42 +58,45 @@ SPEC.md:203
 SPEC.md:235
 SPEC.md:246
 SPEC.md:354
-SPEC.md:471
-SPEC.md:501
-SPEC.md:607
-SPEC.md:652
+SPEC.md:483
+SPEC.md:513
+SPEC.md:619
+SPEC.md:627
 SPEC.md:664
-SPEC.md:692
-SPEC.md:715
-SPEC.md:726
-SPEC.md:794
-SPEC.md:811
-SPEC.md:825
-SPEC.md:833
+SPEC.md:676
+SPEC.md:704
+SPEC.md:727
+SPEC.md:738
+SPEC.md:806
+SPEC.md:823
+SPEC.md:837
 SPEC.md:845
-SPEC.md:898
-SPEC.md:924
-SPEC.md:967
-SPEC.md:1005
-SPEC.md:1039
-SPEC.md:1063
-SPEC.md:1150
-SPEC.md:1165
-SPEC.md:1200
-SPEC.md:1236
-SPEC.md:1289
-SPEC.md:1368
-SPEC.md:1496
-SPEC.md:1530
-SPEC.md:1580
-SPEC.md:1624
-SPEC.md:1715
-SPEC.md:1734
-SPEC.md:1748
-SPEC.md:1764
-SPEC.md:1839
-SPEC.md:1863
-SPEC.md:1912
-SPEC.md:2031
-SPEC.md:2157
-SPEC.md:2183
+SPEC.md:857
+SPEC.md:910
+SPEC.md:936
+SPEC.md:979
+SPEC.md:1017
+SPEC.md:1051
+SPEC.md:1075
+SPEC.md:1109
+SPEC.md:1162
+SPEC.md:1177
+SPEC.md:1212
+SPEC.md:1248
+SPEC.md:1301
+SPEC.md:1380
+SPEC.md:1508
+SPEC.md:1542
+SPEC.md:1592
+SPEC.md:1636
+SPEC.md:1696
+SPEC.md:1727
+SPEC.md:1746
+SPEC.md:1760
+SPEC.md:1776
+SPEC.md:1851
+SPEC.md:1875
+SPEC.md:1924
+SPEC.md:2043
+SPEC.md:2169
+SPEC.md:2195

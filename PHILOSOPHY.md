@@ -46,7 +46,7 @@ Target: 28-32 keywords (vs Python's 35, JavaScript's 50+)
 set, to, is, are, becomes, nothing
 
 // Control Flow
-if, then, else, end, when, unless
+if, then, else, end, unless
 for, each, in, from, times, while
 repeat, until, break, skip, return
 
@@ -72,7 +72,7 @@ has, can, this, that, new, extends, every
 async, wait, parallel, until done
 ```
 
-**Total: 32 keywords**
+**Total: 31 keywords**
 
 ### 4. Maximum Capability
 Never sacrifice power for simplicity. Every feature must be capable.
