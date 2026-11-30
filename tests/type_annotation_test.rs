@@ -24,8 +24,8 @@
 //! 2. every production that carries the note really does carry it, in the shape
 //!    §4.3 established (a `//` comment directly above the production);
 //! 3. every word a marked production spells as a literal is either a reserved
-//!    keyword or inside a marked production, so `needs` and `gives` can never
-//!    creep back into the grammar as words nothing reads.
+//!    keyword or named by the note that marks its production, so `needs` and
+//!    `gives` can never creep back into the grammar as words nothing reads.
 //!
 //! The bare form of every one of the five constructs is run as well, because a
 //! note that says "the annotation does not parse" is a lie if the *declaration*
@@ -196,14 +196,24 @@ fn note_governs(lines: &[&str], index: usize) -> bool {
 }
 
 /// The note and the prose a reader sees about the production at `index`: the run
-/// of `//` comments immediately above it, plus the Markdown section it sits in.
-/// A word the grammar spells as a literal has to be named in one of the two —
-/// a note that says "Not implemented" without saying which words are affected
-/// leaves a reader thinking `needs` is a keyword.
+/// of `//` comments immediately above it, plus the Markdown prose in the section
+/// it sits in.
+///
+/// The fenced code lines are deliberately excluded: they spell the very words
+/// this text is searched for, so reading them back would make every literal
+/// appear "named in its note" and the check could never fail.
 fn note_text(lines: &[&str], index: usize) -> String {
     let mut text = String::new();
-    for line in &lines[section_bounds(lines, index)] {
-        text.push_str(line);
+    let mut fenced = false;
+    for at in section_bounds(lines, index) {
+        if lines[at].trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        text.push_str(lines[at]);
         text.push('\n');
     }
     if let Some(comment) = comment_run(lines, index) {
@@ -532,18 +542,7 @@ fn every_word_a_marked_production_spells_as_a_literal_is_reserved_or_named_in_it
     // keyword — §1.3's rule, that a word is listed only while the parser has a
     // rule that reads it — or it is named by the note that marks its production,
     // so a reader meets the word and the sentence that says it is not a keyword.
-    let mut unnamed: Vec<String> = Vec::new();
-    for (index, whole_block) in regions {
-        let note = note_text(&lines, index);
-        for at in marked_region(&lines, index, whole_block) {
-            for word in literals(lines[at]) {
-                if reserved.contains(&word) || contains_word(&note, &word) {
-                    continue;
-                }
-                unnamed.push(format!("'{}' on line {}", word, at + 1));
-            }
-        }
-    }
+    let unnamed = unmarked_literal_words(&lines, &reserved, &regions);
 
     assert!(
         unnamed.is_empty(),
@@ -568,6 +567,65 @@ fn every_word_a_marked_production_spells_as_a_literal_is_reserved_or_named_in_it
             word
         );
     }
+}
+
+/// The words every marked production in `regions` spells as a literal that is
+/// neither reserved in §1.3 nor named by the note that marks it. Empty means
+/// the documents keep their promise.
+fn unmarked_literal_words(
+    lines: &[&str],
+    reserved: &[String],
+    regions: &[(usize, bool)],
+) -> Vec<String> {
+    let mut unnamed = Vec::new();
+    for &(index, whole_block) in regions {
+        let note = note_text(lines, index);
+        for at in marked_region(lines, index, whole_block) {
+            for word in literals(lines[at]) {
+                if reserved.contains(&word) || contains_word(&note, &word) {
+                    continue;
+                }
+                unnamed.push(format!("'{}' on line {}", word, at + 1));
+            }
+        }
+    }
+    unnamed
+}
+
+/// The drift check is only worth its runtime if a stray literal makes it fail.
+/// Feed it a synthetic marked production spelling `bogusword`, which its note
+/// does not name: it must be reported, while `needs`, which the note does name,
+/// must not. If `note_text` read the fenced production lines back, `bogusword`
+/// would satisfy itself and this test would go red.
+#[test]
+fn edge_an_unnamed_literal_in_a_marked_production_is_reported() {
+    let lines = vec![
+        "### 9.9 Synthetic",
+        "",
+        "```",
+        "// NOT IMPLEMENTED. `needs` is an ordinary identifier, not a keyword.",
+        "synthetic_decl   = 'needs' 'bogusword'",
+        "```",
+        "",
+    ];
+    let index = lines
+        .iter()
+        .position(|line| line.contains("synthetic_decl"))
+        .expect("the synthetic production must be present");
+    let reserved: Vec<String> = Vec::new();
+
+    let unnamed = unmarked_literal_words(&lines, &reserved, &[(index, false)]);
+
+    assert!(
+        unnamed.iter().any(|entry| entry.contains("bogusword")),
+        "an unmarked literal must be reported, got: {:?}",
+        unnamed
+    );
+    assert!(
+        !unnamed.iter().any(|entry| entry.contains("needs")),
+        "a literal named in the note must not be reported, got: {:?}",
+        unnamed
+    );
 }
 
 /// The words a grammar line spells as a single-quoted literal: `'set'`, `'needs'`,
@@ -733,6 +791,49 @@ fn edge_a_malformed_annotation_returns_an_error_rather_than_panicking() {
     assert_eq!(
         error.span().map(|span| (span.line, span.column)),
         Some((1, 7))
+    );
+}
+
+/// CRLF line endings do not change the refusal: the annotation is still not a
+/// form the parser reads, and the position still points at the colon.
+#[test]
+fn edge_annotation_is_refused_with_crlf_line_endings() {
+    let error = expect_refusal("set x : number to 1\r\nsay x\r\n", "a CRLF annotation");
+    assert!(
+        error.to_string().contains("Expected 'to' but got Colon"),
+        "the CRLF refusal must name the colon, got: {}",
+        error
+    );
+    assert_eq!(error.span().map(|span| span.line), Some(1));
+}
+
+/// A Unicode identifier is still an identifier, so annotating it is refused at
+/// the colon exactly as an ASCII name is — the server is the type form, not the
+/// name.
+#[test]
+fn edge_annotation_on_a_unicode_identifier_is_refused() {
+    let error = expect_refusal(
+        "set café : number to 1\nsay café\n",
+        "a Unicode name's annotation",
+    );
+    assert_eq!(error.span().map(|span| span.column), Some(10));
+    assert!(
+        !error.to_string().is_empty(),
+        "a Unicode name's annotation must carry a message"
+    );
+}
+
+/// The `constant` annotation is refused by `parser::parse` returning an error,
+/// the same failure channel as `set`, so a caller receives it rather than the
+/// process aborting.
+#[test]
+fn edge_a_constant_annotation_returns_an_error() {
+    let tokens = Lexer::tokenize("constant C : text to 1\n").expect("the source should lex");
+    let parsed = redblue::parser::parse(tokens);
+    assert!(
+        parsed.is_err(),
+        "a constant annotation must be refused, not accepted: {:?}",
+        parsed.map(|_| "accepted")
     );
 }
 

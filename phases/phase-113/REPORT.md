@@ -5,7 +5,7 @@
 |---|---|---|
 | docs/GRAMMAR.md | +42 −3 | §2.1 and the five annotation-bearing productions (`declaration` for `set`/`constant`, `function_decl`, `parameter`, `property_decl`) now carry Not-implemented notes in the same shape §4.3 uses for `when_statement`. The notes name `needs`, `gives`, `default`, `list`, `record` and `function` as ordinary identifiers. |
 | SPEC.md | +42 | "Complex Types", "Explicit Types" and "Type Annotations" now say they are not implemented, name the exact refusals, and point at the grammar notes and the pinning test. |
-| tests/type_annotation_test.rs | +824 (new) | Pins the notes and the refusals: every annotated form is refused with a position, every marked production carries its note, every literal word in a marked production is either reserved or named in its note, and the bare forms still run. |
+| tests/type_annotation_test.rs | +925 (new) | Pins the notes and the refusals: every annotated form is refused with a position, every marked production carries its note, every literal word in a marked production is either reserved or named in its note, and the bare forms still run. A negative test injects an unnamed literal and requires the drift check to report it. |
 | tests/doc_blocks_runs.txt, tests/doc_blocks_fragments.txt, tests/doc_blocks_known_fail.txt | line numbers | Blocks moved by the added prose; each entry moved with its block, and the classification is unchanged. |
 | tests/doc_blocks_test.rs | +4 −2 | The `when` marker check now finds the nearest `NOT IMPLEMENTED` note before the production instead of assuming the first marker in the whole document is `when`'s. |
 | phases/phase-113/FINDINGS.md | +82 (new) | Adjacent, out-of-scope grammar/doc drift (`record` literal, `isnt`, `SPEC.md` type-annotated signature). |
@@ -23,10 +23,14 @@ changed.
 | `every_annotated_production_carries_a_not_implemented_note` | documentation drift: each of the five productions still carries its note |
 | `the_type_expression_block_carries_a_not_implemented_note` | documentation drift: §2.1 and its chapter carry the note |
 | `every_word_a_marked_production_spells_as_a_literal_is_reserved_or_named_in_its_note` | documentation drift: `needs`/`gives`/`default` cannot reappear as unmarked literals |
+| `edge_an_unnamed_literal_in_a_marked_production_is_reported` | failure / negative control: the drift check reports a bogus literal the note does not name |
 | `every_spec_section_that_shows_type_syntax_says_it_is_not_implemented` | documentation drift: SPEC type sections and every whole-form promise say Not implemented |
 | `edge_the_bare_form_of_every_annotated_declaration_still_runs` | singleton / boundary: the same five hosts without annotations still parse and print the expected value |
 | `edge_annotation_absent_present_malformed_and_doubled_on_all_five_hosts` | malformed / doubled / type-boundary matrix across `set`, `constant`, `parameter`, `has`, function declaration |
 | `edge_a_malformed_annotation_returns_an_error_rather_than_panicking` | failure: `parser::parse` returns `Err` with the exact message and position instead of accepting or aborting |
+| `edge_annotation_is_refused_with_crlf_line_endings` | malformed input / line endings: CRLF does not change the refusal or its line |
+| `edge_annotation_on_a_unicode_identifier_is_refused` | unicode: a Unicode name is still an identifier, and its annotation is refused at the colon |
+| `edge_a_constant_annotation_returns_an_error` | failure: the `constant` annotation is a returned `Err`, not an abort |
 
 The doc-block suite keeps every documentation block classified exactly once and
 runs every RUNS block, so the moved blocks remain verified.
@@ -40,7 +44,7 @@ runs every RUNS block, so the moved blocks remain verified.
 | out_of_bounds | N/A — no index or collection behaviour changes. |
 | type_mismatch | covered by the annotated-vs-bare matrix; a type annotation is itself the type-mismatch channel here. |
 | numeric_boundary | N/A — no numeric behaviour changes. |
-| unicode | N/A — no lexer/string behaviour changes; existing suite covers it. |
+| unicode | covered by `edge_annotation_on_a_unicode_identifier_is_refused` (a Unicode identifier keeps its annotation refusal). |
 | nesting_recursion | N/A — no call or nesting behaviour changes. |
 | duplicate_missing_keys | N/A — no record/object lookup behaviour changes; `has` is covered only as syntax refusal. |
 | malformed_input | covered by the malformed and doubled annotations on all five hosts. |
@@ -51,8 +55,8 @@ runs every RUNS block, so the moved blocks remain verified.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --all-targets` | pass: 3341 passed, 0 failed |
-| `../rbops/verify.sh phase-113` | pass: cargo test 3340 passed, 0 failed; test policy and report checks pass |
+| `cargo test --all-targets` | pass: 3345 passed, 0 failed |
+| `../rbops/verify.sh phase-113` | pass: its own `cargo test --all-targets` run reported 3345 passed, 0 failed; test policy and report checks pass |
 
 ## Invariants touched
 - None. No `.rb` grammar, value variant, error variant or existing test was changed; the documents now state the type syntax is unimplemented.
