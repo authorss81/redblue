@@ -52,7 +52,7 @@ catch err
 end
 ```
 
-**Testing built in, not bolted on.** Test blocks use `expect ... to be ...` and every test must be able to fail:
+**Testing built in, not bolted on.** Test blocks use `expect ... to be ...`, and the calls `expect(actual, expected)` and `assert(actual, expected)` assert the same thing, and every test must be able to fail:
 
 ```redblue
 test "empty list index is an error"
@@ -428,7 +428,42 @@ list.reverse([1, 2, 3])                // [3, 2, 1]
 list.zip([1, 2], ["a", "b"])           // [[1, a], [2, b]]
 list.enumerate(["a", "b"])             // [[0, a], [1, b]]
 length(xs), push(xs, x)                // flat list builtins
+append("xs", x)                        // grows the list bound to xs; answers nothing
+pop(xs), shift(xs)                     // last / first item; the list is unchanged
 ```
+
+`pop` answers the last item and `shift` the first, and neither removes it: the
+list is copy-on-write, so `xs` is the same list after the call. An empty list
+has no item to read and is refused by name with `the list is empty`, as is a
+value that is not a list.
+
+`append` is the one list call that takes a name rather than a list: the first
+argument is the text name of a binding, `append("xs", 1)` grows the list bound to
+`xs` at its end, and the call answers `nothing` rather than a new list. A name
+that is unbound, or bound to something other than a list, is refused by name.
+
+#### Type checks and conversion
+```
+is_number(x), is_text(x), is_list(x), is_record(x)  // yes or no for any value
+to_text(x)             // any value in its usual text form; "" stays empty
+to_number("3.5")       // 3.5; " 3 " is 3; "x" is refused by name
+to_list("a b")         // ["a", "b"]; to_list("ab") is ["ab"]; [] stays a list
+```
+
+`is_record` answers `yes` for a record (`{a: 1}`) and `no` for an object such as
+`collections.deque()` or `path.join("a", "b")`; `type_of` names the difference.
+`to_number` requires a text and names the text it cannot read, including the
+empty text and a text past the finite `number` range. A fraction stays a
+fraction, so `to_number("3.5")` is `3.5`, and scientific notation is read too:
+`to_number("2.5e3")` is `2500`. A leading plus is read as well, so
+`to_number("+3")` is `3`, but a text with anything left over after the number is
+refused whole: `to_number("3x")` names `'3x'` rather than answering `3`, and a
+whitespace-only text is refused the same way. `to_list` splits text on any
+whitespace — spaces, tabs and newlines — so `to_list("a b")` is `["a", "b"]`, a
+single word (even one character) is a one-element list, and an empty text is the
+empty list; a list is answered unchanged and any other kind is refused. The
+predicates never coerce: `is_number("1")` is `no` because the value is text, and
+`is_text(1)` is `no` for the same reason.
 
 ### Regex
 ```
