@@ -659,6 +659,7 @@ fn contains_word(text: &str, word: &str) -> bool {
 fn every_spec_section_that_shows_type_syntax_says_it_is_not_implemented() {
     for heading in [
         "### Complex Types",
+        "### Type Inference",
         "### Explicit Types",
         "### Type Annotations",
     ] {
@@ -692,6 +693,49 @@ fn every_spec_section_that_shows_type_syntax_says_it_is_not_implemented() {
                 );
             }
         }
+    }
+}
+
+/// The "Complex Types" section does not only say "Not implemented" — it names
+/// the exact refusal each example produces. Those messages are documentation
+/// too, so they are pinned here: if the parser or analyzer starts accepting one
+/// of the examples, or renames the failure, the note it is filed under becomes
+/// wrong and this test goes red with it. Each example also pins the column of
+/// its refusal, which is real behaviour even though SPEC.md does not spell the
+/// column out.
+#[test]
+fn edge_the_complex_type_examples_are_refused_exactly_as_spec_says() {
+    for (source, message, column) in [
+        (
+            "set numbers to list of number\n",
+            "Unknown variable 'list'",
+            16,
+        ),
+        ("set names to list of text\n", "Unknown variable 'list'", 14),
+        (
+            "set Point to record { x: number, y: number }\n",
+            "Unknown variable 'record'",
+            14,
+        ),
+        ("set Person to object\n", "Unexpected token 'object'", 15),
+    ] {
+        let error = expect_refusal(
+            source,
+            &format!("the documented example {:?}", source.trim()),
+        );
+        assert!(
+            error.to_string().contains(message),
+            "the documented example `{}` must fail with `{}`, got: {}",
+            source.trim(),
+            message,
+            error
+        );
+        assert_eq!(
+            error.span().map(|span| span.column),
+            Some(column),
+            "the documented example `{}` must be refused at the column this test pins",
+            source.trim()
+        );
     }
 }
 
@@ -821,6 +865,52 @@ fn edge_annotation_on_a_unicode_identifier_is_refused() {
         !error.to_string().is_empty(),
         "a Unicode name's annotation must carry a message"
     );
+}
+
+/// With no static types there is nothing to enforce, so a bare name is free to
+/// hold a number, then text, then a boolean, then nothing — the honest
+/// consequence of "the annotation is not implemented". The result is printed at
+/// each step, so a future phase that adds checking has to remove the note and
+/// this test in the same change.
+#[test]
+fn edge_a_bare_name_is_not_type_checked_across_runtime_types() {
+    let printed = run("set x to 1\nsay x\n\
+         set x to \"text\"\nsay x\n\
+         set x to yes\nsay x\n\
+         set x to nothing\nsay x\n");
+
+    assert_eq!(
+        printed,
+        vec!["1", "text", "yes", "nothing"],
+        "a bare name must keep holding whatever value it is given, because no \
+         type annotation is implemented"
+    );
+}
+
+/// An annotation on a later line is refused at that line, not at the first line
+/// of the program. Positions are part of the promise the notes make, and the
+/// `set` / `constant` / `has` hosts each count lines differently because they
+/// sit in different constructs.
+#[test]
+fn edge_an_annotation_on_a_later_line_reports_its_own_line() {
+    for (source, (line, column)) in [
+        ("\nsay \"a\"\n\nset x : number to 1\n", (4, 7)),
+        (
+            "to f(a)\n    give back a\nend\n\nconstant C : text to 1\n",
+            (5, 12),
+        ),
+        ("object P\n    has x\n    has y : number\nend\n", (3, 11)),
+    ] {
+        let error = expect_refusal(source, "an annotation on a later line");
+        let span = error.span().expect("the refusal must carry a position");
+        assert_eq!(
+            (span.line, span.column),
+            (line, column),
+            "the refusal of `{}` must point at the annotation, got: {}",
+            source.trim(),
+            error
+        );
+    }
 }
 
 /// The `constant` annotation is refused by `parser::parse` returning an error,

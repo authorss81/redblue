@@ -226,11 +226,13 @@ set Person to object
 
 ### Type Inference
 
-Redblue infers types automatically:
+Not implemented. Redblue does not infer types: there is no static type for a
+variable to be inferred. The comments below name the kind of value a variable
+holds at runtime, not a type the analyzer works out:
 
 ```redblue
-set x to 10        // x is number
-set name to "Hi"   // name is text
+set x to 10        // x holds a number value
+set name to "Hi"   // name holds a text value
 ```
 
 ### Explicit Types

@@ -67,15 +67,3 @@ the grammar spells as literals and that *are* implemented but are *not* in
 own stated rule ("A word is listed here only while the parser has a rule that
 reads it") and needs no change; it is recorded so the next audit does not
 re-derive it.
-
-## 4. `SPEC.md:698` still shows a type-annotated signature
-
-`tests/doc_blocks_fragments.txt:58` classifies the block at `SPEC.md:698` as an
-excerpt with the reason "a type-annotated signature; `a as number` and `as
-number` are not forms the parser accepts". The note added by this phase is in
-"Complex Types" and "Explicit Types"; this third block sits in the Functions
-section and is a fourth promise of the same unimplemented syntax. It is
-classified correctly (a fragment, not a promise the suite runs), so no gate is
-red — but a reader who lands there meets no note. Promoting the "Explicit Types"
-note's wording to that section is a one-line change for whoever owns the
-Functions section.

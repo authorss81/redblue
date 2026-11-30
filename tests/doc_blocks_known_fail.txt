@@ -28,12 +28,12 @@
 # --- SPEC.md ---------------------------------------------------------------
 
 SPEC.md:89	Error: ParserError: Expected field name
-SPEC.md:625	Error: RuntimeError: 'break' is only valid inside a loop
-SPEC.md:730	Error: ParserError: Expected 'end' but got Eof
-SPEC.md:1189	Error: RuntimeError: Maximum call depth of 1000 reached while calling 'endless'
-SPEC.md:1240	Error: AnalyzerError: Unknown variable 'async'
-SPEC.md:1571	Error: IoError: Failed to read 'data.rb': No such file or directory (os error 2)
-SPEC.md:1755	Error: ParserError: Expected variable name, found reserved word 'back'
+SPEC.md:627	Error: RuntimeError: 'break' is only valid inside a loop
+SPEC.md:732	Error: ParserError: Expected 'end' but got Eof
+SPEC.md:1191	Error: RuntimeError: Maximum call depth of 1000 reached while calling 'endless'
+SPEC.md:1242	Error: AnalyzerError: Unknown variable 'async'
+SPEC.md:1573	Error: IoError: Failed to read 'data.rb': No such file or directory (os error 2)
+SPEC.md:1757	Error: ParserError: Expected variable name, found reserved word 'back'
 
 # --- PHILOSOPHY.md ----------------------------------------------------------
 
