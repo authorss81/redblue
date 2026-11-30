@@ -1,0 +1,65 @@
+# Phase 113 — Mark the type system as not implemented, or implement the annotations GRAMMAR.md §2 promises
+
+## What changed
+| File | Lines | What |
+|---|---|---|
+| docs/GRAMMAR.md | +42 −3 | §2.1 and the five annotation-bearing productions (`declaration` for `set`/`constant`, `function_decl`, `parameter`, `property_decl`) now carry Not-implemented notes in the same shape §4.3 uses for `when_statement`. The notes name `needs`, `gives`, `default`, `list`, `record` and `function` as ordinary identifiers. |
+| SPEC.md | +42 | "Complex Types", "Explicit Types" and "Type Annotations" now say they are not implemented, name the exact refusals, and point at the grammar notes and the pinning test. |
+| tests/type_annotation_test.rs | +788 (new) | Pins the notes and the refusals: every annotated form is refused with a position, every marked production carries its note, every literal word in a marked production is either reserved or named in its note, and the bare forms still run. |
+| tests/doc_blocks_runs.txt, tests/doc_blocks_fragments.txt, tests/doc_blocks_known_fail.txt | line numbers | Blocks moved by the added prose; each entry moved with its block, and the classification is unchanged. |
+| tests/doc_blocks_test.rs | +4 −2 | The `when` marker check now finds the nearest `NOT IMPLEMENTED` note before the production instead of assuming the first marker in the whole document is `when`'s. |
+| phases/phase-113/FINDINGS.md | +82 (new) | Adjacent, out-of-scope grammar/doc drift (`record` literal, `isnt`, `SPEC.md` type-annotated signature). |
+
+Nothing in `src/` changed: this phase chose the honest documentation route
+offered by its goal, so no annotation was implemented and no language behaviour
+changed.
+
+## Tests added
+| Test | Edge class covered |
+|---|---|
+| `every_type_annotation_the_grammar_promises_is_refused` | failure / malformed input: present, malformed and doubled annotations on all five hosts are refused with a position |
+| `the_rejection_of_an_annotation_names_what_it_wanted` | failure / error-message drift: exact message and line/column pinned |
+| `edge_needs_gives_and_list_of_are_ordinary_identifiers_the_analyzer_names` | boundary / naming: `needs`, `gives`, `list`, `record`, `number`, `text` are bindable identifiers, while the type forms are refused |
+| `every_annotated_production_carries_a_not_implemented_note` | documentation drift: each of the five productions still carries its note |
+| `the_type_expression_block_carries_a_not_implemented_note` | documentation drift: §2.1 and its chapter carry the note |
+| `every_word_a_marked_production_spells_as_a_literal_is_reserved_or_named_in_its_note` | documentation drift: `needs`/`gives`/`default` cannot reappear as unmarked literals |
+| `every_spec_section_that_shows_type_syntax_says_it_is_not_implemented` | documentation drift: SPEC type sections and every whole-form promise say Not implemented |
+| `edge_the_bare_form_of_every_annotated_declaration_still_runs` | singleton / boundary: the same five hosts without annotations still parse and print the expected value |
+| `edge_annotation_absent_present_malformed_and_doubled_on_all_five_hosts` | malformed / doubled / type-boundary matrix across `set`, `constant`, `parameter`, `has`, function declaration |
+
+The doc-block suite keeps every documentation block classified exactly once and
+runs every RUNS block, so the moved blocks remain verified.
+
+## Test requirement matrix
+| Row | Covered / N/A |
+|---|---|
+| empty | N/A — the change is documentation plus refusal pinning; an empty annotation is covered by `edge_annotation_absent_present_malformed_and_doubled_on_all_five_hosts` (malformed `set x : to 1`). |
+| singleton | covered by `edge_the_bare_form_of_every_annotated_declaration_still_runs` (one declaration/parameter/property each). |
+| boundary | covered by `the_rejection_of_an_annotation_names_what_it_wanted` (line/column of the annotation). |
+| out_of_bounds | N/A — no index or collection behaviour changes. |
+| type_mismatch | covered by the annotated-vs-bare matrix; a type annotation is itself the type-mismatch channel here. |
+| numeric_boundary | N/A — no numeric behaviour changes. |
+| unicode | N/A — no lexer/string behaviour changes; existing suite covers it. |
+| nesting_recursion | N/A — no call or nesting behaviour changes. |
+| duplicate_missing_keys | N/A — no record/object lookup behaviour changes; `has` is covered only as syntax refusal. |
+| malformed_input | covered by the malformed and doubled annotations on all five hosts. |
+| resource_limit | N/A — no resource-producing behaviour changes. |
+
+## Gates
+| Gate | Result |
+|---|---|
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --all-targets -- -D warnings` | pass |
+| `cargo test --all-targets` | pass: 3340 passed, 0 failed |
+| `../rbops/verify.sh phase-113` | pass: cargo test 3340 passed, 0 failed; test policy and report checks pass |
+
+## Invariants touched
+- None. No `.rb` grammar, value variant, error variant or existing test was changed; the documents now state the type syntax is unimplemented.
+
+## Known gaps / follow-ups
+- `record_literal` in `docs/GRAMMAR.md` §1.4 has the same defect and is out of
+  scope here → `phases/phase-113/FINDINGS.md` §1.
+- `isnt` in §1.5/§5.6 is grammatically spelled but not read by the parser →
+  `FINDINGS.md` §2.
+- `SPEC.md`'s function section still shows a type-annotated signature →
+  `FINDINGS.md` §4.

@@ -1245,11 +1245,11 @@ fn edge_grammar_productions_require_then_and_mark_when_not_implemented() {
     let when_start = grammar
         .find("when_statement    = 'when'")
         .expect("GRAMMAR still defines when_statement");
-    let marker = grammar
-        .find("NOT IMPLEMENTED")
+    let marker = grammar[..when_start]
+        .rfind("NOT IMPLEMENTED")
         .expect("the when production is marked NOT IMPLEMENTED");
     assert!(
-        marker < when_start && when_start - marker < 400,
+        when_start - marker < 400,
         "the NOT IMPLEMENTED note must sit immediately above the when_statement production"
     );
 }
