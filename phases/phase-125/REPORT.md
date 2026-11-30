@@ -26,6 +26,7 @@ spelling in `SPEC.md` or `README.md`.
 |---|---|---|
 | `SPEC.md` | +58 −0 | § list documents `pop`/`shift` (last/first item, list unchanged, empty list and non-list refused by name); a new "type checks and conversion" subsection documents `is_number`/`is_text`/`is_list`/`is_record`, record-versus-object, `to_text`, `to_number` (whitespace, fractions, empty text, finite-range refusal) and `to_list` (whitespace split, one-element text, empty text, list passthrough, other kinds refused). The two new examples are runnable programs and are classified as RUNS in `tests/doc_blocks_runs.txt` |
 | `README.md` | +30 −1 | the same nine names in the list surface summary, with the copy-on-write answer and the refusal rules; the resumed run adds the fraction/scientific-notation and any-whitespace boundaries; the stricter completeness guard also required documented calls for the flat `append` and the `expect`/`assert` call forms |
+| `README.md` | +6 −3 | the resumed gate pass documents the leading-plus read and the whole-text refusal (`to_number("3x")` names `'3x'`, whitespace-only text refused), the one-character `to_list`, and that the predicates do not coerce (`is_number("1")` is `no`) |
 | `tests/stdlib_module_docs_test.rs` | +402 −2 | thirteen tests: the registry/document check, the nine-call check, behaviour tests per group (`pop`/`shift`, predicates, `to_text`, `to_number`, `to_list`), and four resumed boundary tests |
 | `src/stdlib.rs` | +7 −7 | the `pop`, `shift` and `to_number` signature strings now say the empty list is refused by name and that `to_number` names the text it cannot read, matching SPEC.md/README and the runtime |
 | `tests/stdlib_module_docs_test.rs` | review fix | `fails()` now runs the bytecode VM for every compilable failure and asserts both engines name the same refusal; the four boundary tests assert the refusal message instead of bare `is_err()`; the completeness guard requires a documented call and excludes dotted mentions of another module's member |
@@ -39,6 +40,14 @@ The documentation and the first nine tests are the preserved phase-125 work
 adopted in `bf5ccfd`. This resumed run verified that work, re-ran the gates,
 added four boundary tests and the README boundary sentences, and added only the
 acknowledgement entries needed to make the full suite green on this history.
+
+A second resumed run started from a clean tree: the earlier work was already
+committed, so the gate saw no diff and failed the `must_touch`, substance,
+test-quota and failure-assertion checks. That run added the three boundary tests
+above and the README paragraph documenting the leading plus, the whole-text
+refusal, the one-character `to_list` and the non-coercing predicates, giving the
+gate a real README change and three new failure-asserting edge tests. No existing
+test or production behaviour was changed.
 
 The tree arrived with unresolved conflict markers in the three doc-block data
 files and `tests/unreviewed_work_ack_test.rs`. Every entry from both sides was
@@ -67,6 +76,9 @@ left review.
 | `edge_to_text_writes_a_fraction_and_an_object` | numeric_boundary + type distinction — `3.5`, `-0.5`, a record, an object, and an argumentless refusal by name on both engines |
 | `edge_to_list_splits_on_tabs_and_newlines` | empty + boundary — tab/newline splitting, padded single word, whitespace-only text |
 | `edge_conversions_refuse_the_kinds_they_do_not_read` | both engines — list/record to `to_number`, number/yes to `to_list`, non-list to `pop`/`shift`, each refused with the documented message |
+| `edge_to_number_refuses_text_that_is_not_only_a_number` | malformed_input + numeric_boundary — leading plus read, a trailing character/embedded space/whitespace-only text refused whole and named (asserts the failure directly with `is_err` and through `fails`) |
+| `edge_type_predicates_do_not_coerce_a_text_into_a_number` | type_mismatch + numeric_boundary — `is_number("1")`, `is_text(1)`, `is_list("a")`, `is_record([1])` all `no`, `is_number(-0.0)` and `is_text(to_text(1))` `yes` |
+| `edge_to_list_of_a_single_character_is_a_one_element_list` | singleton + boundary — one-character text, padded word, tab split, one-item list passthrough |
 
 All behaviour tests run through `yields`/`fails`, which compare the tree-walker
 and the bytecode VM, so each answer is asserted on both engines.
@@ -93,7 +105,7 @@ and the bytecode VM, so each answer is asserted on both engines.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --all-targets` | 3344 passed, 0 failed, 0 ignored |
+| `cargo test --all-targets` | 3347 passed, 0 failed, 0 ignored |
 | `../rbops/verify.sh phase-125` | pass |
 
 ## Invariants touched

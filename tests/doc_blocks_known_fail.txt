@@ -32,7 +32,7 @@ SPEC.md:688	Error: ParserError: Expected 'end' but got Eof
 SPEC.md:1147	Error: RuntimeError: Maximum call depth of 1000 reached while calling 'endless'
 SPEC.md:1198	Error: AnalyzerError: Unknown variable 'async'
 SPEC.md:1529	Error: IoError: Failed to read 'data.rb': No such file or directory (os error 2)
-SPEC.md:1771	Error: ParserError: Expected variable name, found reserved word 'back'
+SPEC.md:1772	Error: ParserError: Expected variable name, found reserved word 'back'
 # --- PHILOSOPHY.md -------------------------------------------------------------
 PHILOSOPHY.md:132	Error: ParserError: Expected variable name, found reserved word 'is'
 # --- HANDOUT.md ----------------------------------------------------------------

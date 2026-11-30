@@ -1175,8 +1175,10 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         // were given as it was. Redblue's lists are copy-on-write, so a program
         // that wants the shorter list writes `set xs to pop(xs)` — and a
         // program that wants only the element gets only the element. An empty
-        // list has no item to read and a value that is not a list has no ends,
-        // so both are refused by name rather than answered as `nothing`.
+        // list has no item to read and a value that is not a list has no ends.
+        // [`builtin`] refuses the empty list with its own message before this
+        // function runs; a value that is not a list falls through to the
+        // argument refusal below.
         "pop" => match args.first()? {
             Value::List(items) => items.last().cloned(),
             _ => None,
@@ -1233,6 +1235,18 @@ pub fn builtin(
     }
     if let Some(value) = text_utility_builtin(span, name, args)? {
         return Ok(Some(value));
+    }
+    // `pop([])` and `shift([])` are not a type error: the list is exactly the
+    // kind these builtins accept, it simply has no item at the end being read.
+    // The generic argument refusal would tell the reader the type was wrong,
+    // which is false, so the empty list gets its own message naming the reason.
+    if matches!(name, "pop" | "shift")
+        && matches!(args.first(), Some(Value::List(items)) if items.is_empty())
+    {
+        return Err(crate::error::Error::Runtime(
+            format!("{name} has no item: the list is empty"),
+            span,
+        ));
     }
     match builtin_function(name, args.to_vec()) {
         // `Value::Nothing` out of `builtin_function` means the builtin ran and
@@ -2524,7 +2538,7 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     ),
     (
         "append",
-        "append(\"name\", value) -> nothing; the list bound to name gains value at its start",
+        "append(\"name\", value) -> nothing; the list bound to name gains value at its end",
     ),
     (
         "pop",

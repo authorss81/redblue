@@ -1624,7 +1624,8 @@ spelling; a variable receiver names a list method only for `map`.
 answers the last item and `shift` the first. Neither removes the item, because
 Redblue's lists are copy-on-write, so the list bound to `xs` is the same list
 after the call. An empty list has no item at either end, so `pop([])` and
-`shift([])` are catchable `RuntimeError`s naming the function rather than a
+`shift([])` are catchable `RuntimeError`s naming the function and saying the
+list is empty (for example, `pop has no item: the list is empty`) rather than a
 fabricated value. A singleton answers its only item from both, and anything
 that is not a list is refused by name.
 

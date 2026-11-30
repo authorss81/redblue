@@ -2988,20 +2988,33 @@ fn edge_pop_and_shift_read_an_end_without_changing_the_list() {
 }
 
 /// An empty list has no item at either end, and a value that is not a list has
-/// no end at all. Each refusal names the function on both engines rather than
-/// answering a fabricated `nothing` or panicking.
+/// no end at all. Each refusal names the function on both engines, says why it
+/// could not answer, and is never mistaken for `Unknown function` — which also
+/// contains the function's name and would let an unregistered `pop` pass.
 #[test]
 fn edge_pop_and_shift_refuse_an_empty_list_and_a_non_list() {
-    for (source, name) in [
-        ("pop([])", "pop"),
-        ("shift([])", "shift"),
-        (r#"pop("x")"#, "pop"),
-        ("shift({a: 1})", "shift"),
+    for (source, name, reason) in [
+        ("pop([])", "pop", "has no item: the list is empty"),
+        ("shift([])", "shift", "has no item: the list is empty"),
+        (
+            r#"pop("x")"#,
+            "pop",
+            "was called with arguments it cannot use",
+        ),
+        (
+            "shift({a: 1})",
+            "shift",
+            "was called with arguments it cannot use",
+        ),
     ] {
         let walked = message(&fails(source));
         assert!(
-            walked.contains(name),
-            "the tree-walker should refuse `{source}` by name, it said: {walked}"
+            walked.contains(name) && walked.contains(reason),
+            "the tree-walker should refuse `{source}` with `{reason}`, it said: {walked}"
+        );
+        assert!(
+            !walked.contains("Unknown function"),
+            "`{source}` exists, so its refusal must not say `Unknown function`: {walked}"
         );
 
         let chunk = compile_source(source).expect("the failing program should compile");
@@ -3010,8 +3023,13 @@ fn edge_pop_and_shift_refuse_an_empty_list_and_a_non_list() {
             .run(&chunk)
             .expect_err("the bytecode VM should refuse the same call");
         assert!(
-            compiled.message().contains(name),
-            "the bytecode VM should refuse `{source}` by name, it said: {}",
+            compiled.message().contains(name) && compiled.message().contains(reason),
+            "the bytecode VM should refuse `{source}` with `{reason}`, it said: {}",
+            compiled.message()
+        );
+        assert!(
+            !compiled.message().contains("Unknown function"),
+            "`{source}` exists, so its refusal must not say `Unknown function`: {}",
             compiled.message()
         );
     }
@@ -3146,8 +3164,12 @@ fn edge_to_list_splits_text_and_refuses_other_kinds() {
 
     let walked = message(&fails("to_list({a: 1})"));
     assert!(
-        walked.contains("to_list"),
-        "to_list should refuse a record by name, it said: {walked}"
+        walked.contains("to_list was called with arguments it cannot use"),
+        "to_list should refuse a record by name and reason, it said: {walked}"
+    );
+    assert!(
+        !walked.contains("Unknown function"),
+        "to_list exists, so its refusal must not say `Unknown function`: {walked}"
     );
 
     let chunk = compile_source("to_list({a: 1})").expect("the failing program should compile");
@@ -3156,8 +3178,15 @@ fn edge_to_list_splits_text_and_refuses_other_kinds() {
         .run(&chunk)
         .expect_err("the bytecode VM should refuse a record");
     assert!(
-        compiled.message().contains("to_list"),
-        "the bytecode VM should refuse a record by name, it said: {}",
+        compiled
+            .message()
+            .contains("to_list was called with arguments it cannot use"),
+        "the bytecode VM should refuse a record by name and reason, it said: {}",
+        compiled.message()
+    );
+    assert!(
+        !compiled.message().contains("Unknown function"),
+        "to_list exists, so its refusal must not say `Unknown function`: {}",
         compiled.message()
     );
 }
@@ -3220,4 +3249,50 @@ fn edge_conversions_refuse_the_kinds_they_do_not_read() {
             "`{source}` should be refused with `{expected}`, not answered, it said: {refusal}"
         );
     }
+}
+
+/// `to_number` reads a leading sign but refuses text with anything left over
+/// after the number, naming the whole text rather than a truncated prefix. A
+/// whitespace-only text is not the empty text and is refused the same way.
+#[test]
+fn edge_to_number_refuses_text_that_is_not_only_a_number() {
+    yields(r#"to_number("+3")"#, "3");
+    yields(r#"to_number("-0.5")"#, "-0.5");
+
+    assert!(
+        run_source_value(r#"to_number("3x")"#).is_err(),
+        "text with a trailing character must be refused, not truncated"
+    );
+
+    for text in ["3x", "3 4", "  "] {
+        let source = format!("to_number(\"{text}\")");
+        let refusal = message(&fails(&source));
+        assert!(
+            refusal.contains("Cannot read") && refusal.contains(&format!("'{text}'")),
+            "to_number should name the whole text it could not read, `{source}` said: {refusal}"
+        );
+    }
+}
+
+/// The predicates never coerce: a number written as text is still text, and a
+/// list is not a record. Each predicate is asked about a kind that is not its
+/// own, so a predicate that answered `yes` for everything fails here.
+#[test]
+fn edge_type_predicates_do_not_coerce_a_text_into_a_number() {
+    yields(r#"is_number("1")"#, "no");
+    yields("is_text(1)", "no");
+    yields(r#"is_list("a")"#, "no");
+    yields("is_record([1])", "no");
+    yields("is_number(-0.0)", "yes");
+    yields("is_text(to_text(1))", "yes");
+}
+
+/// `to_list` of a single character is a one-element list, and padding around a
+/// word does not add an empty item; a one-item list is answered unchanged.
+#[test]
+fn edge_to_list_of_a_single_character_is_a_one_element_list() {
+    yields(r#"to_list("a")"#, "[a]");
+    yields(r#"to_list(" a ")"#, "[a]");
+    yields("to_list(\"a\\tb\")", "[a, b]");
+    yields("to_list([7])", "[7]");
 }
