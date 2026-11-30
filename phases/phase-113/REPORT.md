@@ -5,7 +5,7 @@
 |---|---|---|
 | docs/GRAMMAR.md | +42 −3 | §2.1 and the five annotation-bearing productions (`declaration` for `set`/`constant`, `function_decl`, `parameter`, `property_decl`) now carry Not-implemented notes in the same shape §4.3 uses for `when_statement`. The notes name `needs`, `gives`, `default`, `list`, `record` and `function` as ordinary identifiers. |
 | SPEC.md | +42 | "Complex Types", "Explicit Types" and "Type Annotations" now say they are not implemented, name the exact refusals, and point at the grammar notes and the pinning test. |
-| tests/type_annotation_test.rs | +788 (new) | Pins the notes and the refusals: every annotated form is refused with a position, every marked production carries its note, every literal word in a marked production is either reserved or named in its note, and the bare forms still run. |
+| tests/type_annotation_test.rs | +824 (new) | Pins the notes and the refusals: every annotated form is refused with a position, every marked production carries its note, every literal word in a marked production is either reserved or named in its note, and the bare forms still run. |
 | tests/doc_blocks_runs.txt, tests/doc_blocks_fragments.txt, tests/doc_blocks_known_fail.txt | line numbers | Blocks moved by the added prose; each entry moved with its block, and the classification is unchanged. |
 | tests/doc_blocks_test.rs | +4 −2 | The `when` marker check now finds the nearest `NOT IMPLEMENTED` note before the production instead of assuming the first marker in the whole document is `when`'s. |
 | phases/phase-113/FINDINGS.md | +82 (new) | Adjacent, out-of-scope grammar/doc drift (`record` literal, `isnt`, `SPEC.md` type-annotated signature). |
@@ -26,6 +26,7 @@ changed.
 | `every_spec_section_that_shows_type_syntax_says_it_is_not_implemented` | documentation drift: SPEC type sections and every whole-form promise say Not implemented |
 | `edge_the_bare_form_of_every_annotated_declaration_still_runs` | singleton / boundary: the same five hosts without annotations still parse and print the expected value |
 | `edge_annotation_absent_present_malformed_and_doubled_on_all_five_hosts` | malformed / doubled / type-boundary matrix across `set`, `constant`, `parameter`, `has`, function declaration |
+| `edge_a_malformed_annotation_returns_an_error_rather_than_panicking` | failure: `parser::parse` returns `Err` with the exact message and position instead of accepting or aborting |
 
 The doc-block suite keeps every documentation block classified exactly once and
 runs every RUNS block, so the moved blocks remain verified.
@@ -50,7 +51,7 @@ runs every RUNS block, so the moved blocks remain verified.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --all-targets` | pass: 3340 passed, 0 failed |
+| `cargo test --all-targets` | pass: 3341 passed, 0 failed |
 | `../rbops/verify.sh phase-113` | pass: cargo test 3340 passed, 0 failed; test policy and report checks pass |
 
 ## Invariants touched

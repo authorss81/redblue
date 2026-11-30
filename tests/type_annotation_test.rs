@@ -714,6 +714,28 @@ fn edge_annotation_absent_present_malformed_and_doubled_on_all_five_hosts() {
     }
 }
 
+/// The malformed annotation is a failure the caller receives, not a panic and
+/// not an accepted declaration. This pins the failure channel directly with
+/// `is_err`, so a parser that started aborting the process instead of returning
+/// an `Error` would fail here rather than take the test runner with it.
+#[test]
+fn edge_a_malformed_annotation_returns_an_error_rather_than_panicking() {
+    let tokens = Lexer::tokenize("set x : to 1\n").expect("the source should lex");
+    let parsed = redblue::parser::parse(tokens);
+
+    assert!(
+        parsed.is_err(),
+        "a malformed annotation must be refused, not accepted: {:?}",
+        parsed.map(|_| "accepted")
+    );
+    let error = parsed.unwrap_err();
+    assert!(error.to_string().contains("Expected 'to' but got Colon"));
+    assert_eq!(
+        error.span().map(|span| (span.line, span.column)),
+        Some((1, 7))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Section helpers
 // ---------------------------------------------------------------------------
