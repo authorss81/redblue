@@ -30,10 +30,10 @@
 // Nothing here reads a clock, a hash-map order or a path: the same source gives
 // the same bytes on every run.
 //
-// One property of Redblue shapes every function below, and is why they are
-// written the way they are: `give back` inside an `if` or `while` body returns
-// from that body, not from the function. So every function computes into a
-// variable and returns once, at its own level.
+// Every function below computes into a variable and returns once, at its own
+// level. `give back` and `return` now leave the function from a nested block, so
+// that shape is a style choice rather than a workaround; keeping it makes this
+// compiler read the same way it did when the pair was two statements.
 
 // ---------------------------------------------------------------------------
 // The reserved operands of `src/bytecode/format.rs`. `NO_CONST` and `NO_BLOCK`
@@ -1068,14 +1068,22 @@ end
 
 // `give back` with no value, or the expression after it. Split out because a
 // branch of `parse_statement` cannot return from it.
+//
+// `give` and `back` are each a `giveback` token, so the pair is two tokens and
+// one statement. Reading only the first left the second to start a statement of
+// its own, which made `give back 5` a valueless return plus the expression `5`.
 to parse_return(tokens, pos, line)
     set parse_return_out to nothing
-    if is_expression_start(tokens, pos + 1) then
-        set parse_return_r to parse_expression(tokens, pos + 1, 0, 0)
+    set parse_return_pos to pos + 1
+    if token_kind(tokens, pos) is "giveback" and token_kind(tokens, parse_return_pos) is "giveback" then
+        set parse_return_pos to parse_return_pos + 1
+    end
+    if is_expression_start(tokens, parse_return_pos) then
+        set parse_return_r to parse_expression(tokens, parse_return_pos, 0, 0)
         set parse_return_out to [{s: "return", l: line, e: parse_return_r[0]}, parse_return_r[1]]
     end
     if type_of(parse_return_out) is "nothing" then
-        set parse_return_out to [{s: "return", l: line, e: nothing}, pos + 1]
+        set parse_return_out to [{s: "return", l: line, e: nothing}, parse_return_pos]
     end
     give back parse_return_out
 end

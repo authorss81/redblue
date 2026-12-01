@@ -5828,7 +5828,7 @@ mod tests {
                 "both failures are named, one per engine: {joined}"
             );
             assert!(
-                joined.contains("2:10") && joined.contains("2:1"),
+                joined.contains("2:5") && joined.contains("2:1"),
                 "the difference is the position: the tree-walker names the call's \
                  column and a bytecode instruction cannot: {joined}"
             );
@@ -10380,7 +10380,7 @@ mod tests {
                 "the tree-walker is named beside its failure: {walker}"
             );
             assert!(
-                walker.contains("2:10"),
+                walker.contains("2:5"),
                 "and it places the call's column where the other engine cannot: {walker}"
             );
             assert_ne!(bytecode, walker, "the two engines really did diverge");
