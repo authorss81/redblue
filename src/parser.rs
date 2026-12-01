@@ -647,6 +647,15 @@ impl Parser {
             }
             TokenKind::GiveBack => {
                 self.advance();
+                // `give back` is two words and therefore two tokens; the pair
+                // is one statement. Reading only the first left the second to
+                // start a statement of its own, so `give back 5` became a
+                // valueless `give back` followed by the expression `5` — the
+                // value was the block's last statement rather than the
+                // function's answer.
+                if matches!(self.current(), Some(token) if token.kind == TokenKind::GiveBack) {
+                    self.advance();
+                }
                 let expr = if self.is_expression_start() {
                     Some(self.parse_expression()?)
                 } else {
