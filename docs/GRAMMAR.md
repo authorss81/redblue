@@ -135,7 +135,7 @@ or_op        = 'or' | '||'
 not_op       = 'not' | '!'
 
 // Special operators
-in_op        = 'in'
+in_op        = 'is in'
 has_op       = 'has'
 of_op        = 'of'
 to_op        = 'to'
@@ -507,7 +507,7 @@ is not.
 
 ```
 prefix           = postfix
-                 | 'not' prefix
+                 | not_op prefix
                  | '-' prefix                          // negation
 ```
 
@@ -515,44 +515,44 @@ prefix           = postfix
 
 ```
 multiplicative   = prefix
-                 | multiplicative '*' prefix           // multiply
-                 | multiplicative '/' prefix           // divide
-                 | multiplicative 'mod' prefix         // modulo (same as '%')
+                 | multiplicative mul_op prefix        // multiply
+                 | multiplicative div_op prefix        // divide
+                 | multiplicative mod_op prefix        // modulo
 ```
 
 ### 5.5 Additive Expressions
 
 ```
 additive         = multiplicative
-                 | additive '+' multiplicative         // add
-                 | additive '-' multiplicative        // subtract
+                 | additive add_op multiplicative      // add
+                 | additive sub_op multiplicative      // subtract
 ```
 
 ### 5.6 Comparison Expressions
 
 ```
 comparison       = additive
-                 | comparison 'is equal to' additive   // ==
-                 | comparison 'is not' additive       // !=
-                 | comparison 'is less than' additive // <
-                 | comparison 'is greater than' additive // >
-                 | comparison 'is less than or equal to' additive // <=
-                 | comparison 'is greater than or equal to' additive // >=
-                 | comparison 'is in' additive         // in (list membership)
+                 | comparison eq_op additive            // equality
+                 | comparison neq_op additive           // inequality
+                 | comparison lt_op additive            // less than
+                 | comparison lte_op additive           // less than or equal
+                 | comparison gt_op additive            // greater than
+                 | comparison gte_op additive           // greater than or equal
+                 | comparison in_op additive            // list membership
 ```
 
 ### 5.7 Logical AND Expressions
 
 ```
 logical_and      = comparison
-                 | logical_and 'and' comparison
+                 | logical_and and_op comparison
 ```
 
 ### 5.8 Logical OR Expressions
 
 ```
 logical_or       = logical_and
-                 | logical_or 'or' logical_and
+                 | logical_or or_op logical_and
 ```
 
 ### 5.9 Conditional Expression (Ternary)
