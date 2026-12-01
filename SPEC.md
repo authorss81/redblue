@@ -674,6 +674,11 @@ to max(a, b)
 end
 ```
 
+`max(9, 2)` answers `9` and `max(3, 5)` answers `5`: a `give back`
+leaves the function from inside the branch it is written in, not only the block.
+The same is true of `return`, and of a `give back` inside a loop, `try`, `catch`
+or `finally` body.
+
 ### Parameters
 
 ```redblue

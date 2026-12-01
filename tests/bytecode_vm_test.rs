@@ -2288,10 +2288,10 @@ fn edge_a_module_export_is_charged_the_same_step_on_both_engines() {
 
     // One step under the cost of the program: both engines stop it, and both say
     // it was the budget rather than anything about the module.
-    let (tree, byte) = assert_agrees_bounded(module, 1000, 9);
+    let (tree, byte) = assert_agrees_bounded(module, 1000, 7);
     assert_eq!(
         tree.result,
-        Err("RuntimeError: Step budget of 9 reached before the program finished".to_string()),
+        Err("RuntimeError: Step budget of 7 reached before the program finished".to_string()),
         "one step short is what stops this program, on both engines"
     );
     assert_eq!(byte.result, tree.result, "and both engines say so");
@@ -2299,7 +2299,7 @@ fn edge_a_module_export_is_charged_the_same_step_on_both_engines() {
     // Exactly the cost of the program: both engines run it to the end. This is
     // the case that failed before — the tree VM finished here while the bytecode
     // VM, one `export` later, reported the budget spent.
-    let (tree, byte) = assert_agrees_bounded(module, 1000, 10);
+    let (tree, byte) = assert_agrees_bounded(module, 1000, 8);
     assert_eq!(
         tree.result,
         Ok("nothing".to_string()),
@@ -3335,19 +3335,15 @@ fn edge_a_break_stops_the_loop_at_the_same_turn_on_both_vms() {
     }
 }
 
-/// A `break` outside a loop is a malformed program, and the bytecode VM says so
-/// instead of leaving the block it is in.
+/// A `give back` or `return` leaves the function, so the rest of the block does
+/// not run. The bytecode VM has to say the same thing as the tree-walker.
 #[test]
 fn edge_a_return_that_is_not_the_blocks_last_statement_does_not_end_the_block() {
-    // `return` in Redblue yields a value; it is not an escape. The tree-walking
-    // VM runs the statements after it, and the bytecode VM has to as well or the
-    // two disagree about what a function means.
     assert_agrees("to f()\n    give back 1\n    say \"after\"\nend\nsay f()\n");
     assert_eq!(
         bytecode("to f()\n    give back 1\n    say \"after\"\nend\nsay f()\n").output,
-        vec!["after".to_string(), "nothing".to_string()],
-        "the statement after a `return` runs, and the block's value is the last \
-         statement's, both as in the tree-walker"
+        vec!["1".to_string()],
+        "the statement after a `return` does not run, on either engine"
     );
 }
 
