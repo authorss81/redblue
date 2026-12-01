@@ -33,12 +33,13 @@ Error: AnalyzerError: Unknown variable 'record'
 
 ## 2. `isnt` is still documented as an inequality spelling
 
-`docs/GRAMMAR.md` §1.5 and §5.6 list `'isnt'` among the inequality spellings.
+`docs/GRAMMAR.md` §1.5 lists `'isnt'` among the inequality spellings.
 `isnt` is not reserved and the parser has no arm for it, so `say 1 isnt 2` is
-`AnalyzerError: Unknown variable 'isnt'`. The conformance guard pins the
-alternative with a refused sample, so it is exercised rather than silently
-skipped, but the parser still does not implement it; this remains an open
-promise. Phase-113 recorded the same gap in
+`AnalyzerError: Unknown variable 'isnt'`. The grammar now carries a structured
+partial Not Implemented note naming the spelling, and the conformance guard
+pins the alternative with a refused sample and requires that note, so it is
+exercised rather than silently skipped; the parser still does not implement it,
+which remains an open promise. Phase-113 recorded the same gap in
 `phases/phase-113/FINDINGS.md` §2.
 
 Reproduction:
@@ -70,4 +71,24 @@ Reproduction:
 ```
 $ printf 'set r to {\n    a: 1\n}\n' > t.rb && rb run t.rb
 Error: ParserError: Expected field name
+```
+
+## 4. `&&` and `||` are still documented as logical operator spellings
+
+`docs/GRAMMAR.md` §1.5 lists `'&&'` under `and_op` and `'||'` under `or_op`.
+Neither spelling is read by the lexer, so `say yes && no` and `say yes || no`
+are refused. The grammar now carries a structured partial Not Implemented note
+naming each spelling, and the conformance guard pins both with refused samples
+and requires a note for every refused standalone alternative; the parser still
+does not implement them. Phase-115 records the gap rather than changing the
+lexer. Recorded as F-115-04 in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+
+Reproduction:
+
+```
+$ printf 'say yes && no\n' > t.rb && rb run t.rb
+Error: LexerError: Unexpected character '&'
+
+$ printf 'say yes || no\n' > t.rb && rb run t.rb
+Error: LexerError: Unexpected character '|'
 ```

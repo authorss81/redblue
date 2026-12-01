@@ -29,13 +29,13 @@
 #   70 of 117 blocks. The other 47 are 37 fragments and 10 known failures.
 # --- SPEC.md ---------------------------------------------------------------
 # --- docs/GRAMMAR.md-----------------------------------------------------
-docs/GRAMMAR.md:616
-docs/GRAMMAR.md:663
-docs/GRAMMAR.md:668
-docs/GRAMMAR.md:684
-docs/GRAMMAR.md:691
-docs/GRAMMAR.md:700
-docs/GRAMMAR.md:715
+docs/GRAMMAR.md:619
+docs/GRAMMAR.md:666
+docs/GRAMMAR.md:671
+docs/GRAMMAR.md:687
+docs/GRAMMAR.md:694
+docs/GRAMMAR.md:703
+docs/GRAMMAR.md:718
 # --- HANDOUT.md----------------------------------------------------------
 # --- README.md-----------------------------------------------------------
 HANDOUT.md:42

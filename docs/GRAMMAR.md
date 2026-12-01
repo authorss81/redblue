@@ -120,6 +120,7 @@ mod_op       = 'mod'
 
 // Comparison
 eq_op        = 'is equal to' | '=='
+// NOT IMPLEMENTED (partial): the `isnt` spelling is not read; write `is not` or `!=`.
 neq_op       = 'is not' | 'isnt' | '!='
 lt_op        = 'is less than' | '<'
 lte_op       = 'is less than or equal to' | '<='
@@ -127,7 +128,9 @@ gt_op        = 'is greater than' | '>'
 gte_op       = 'is greater than or equal to' | '>='
 
 // Logical
+// NOT IMPLEMENTED (partial): the `&&` spelling is not read; write `and`.
 and_op       = 'and' | '&&'
+// NOT IMPLEMENTED (partial): the `||` spelling is not read; write `or`.
 or_op        = 'or' | '||'
 not_op       = 'not' | '!'
 
@@ -215,7 +218,7 @@ script           = { statement }
 ### 4.1 Declaration Statements
 
 ```
-// Variable declaration — NOT IMPLEMENTED in the annotated form: the
+// Variable declaration — NOT IMPLEMENTED (partial) in the annotated form: the
 // `':' type_expression` bracket is a §2.1 type expression and the parser does
 // not read one, so `set x : number to 1` is a parser error and `set x to 1` is
 // the whole of what parses today. The multiple-assignment form below, which
@@ -225,7 +228,7 @@ declaration      = 'set' identifier [ ':' type_expression ] 'to' expression
 // Multiple assignment; the name and value lists have equal length and each name appears once
 declaration      = 'set' identifier { ',' identifier } 'to' expression { ',' expression }
 
-// Constant declaration — NOT IMPLEMENTED in the annotated form, for the reason
+// Constant declaration — NOT IMPLEMENTED (partial) in the annotated form, for the reason
 // the `set` declaration above gives: `constant C : number to 1` is a parser
 // error, and `constant C to 1` is the whole of what parses today.
 declaration      = 'constant' identifier [ ':' type_expression ] 'to' expression
@@ -333,7 +336,7 @@ it, so a `break` in one is refused too. See SPEC.md, "Break and Skip".
 ### 4.5 Function Declaration
 
 ```
-// NOT IMPLEMENTED in the annotated forms. `needs` and `gives` are not reserved
+// NOT IMPLEMENTED (partial) in the annotated forms. `needs` and `gives` are not reserved
 // words: they are ordinary identifiers, so `to f(a) needs number` parses as two
 // expressions in a row and is refused by the analyzer with `Unknown variable
 // 'needs'`. A bare `to f(a)` is the whole of what parses today. The parameter
@@ -344,7 +347,7 @@ function_decl    = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
                    { statement }
                    'end'
 
-// NOT IMPLEMENTED in both forms. Neither `to f(x : number)` nor `to f(x of
+// NOT IMPLEMENTED (partial) in the annotated forms. Neither `to f(x : number)` nor `to f(x of
 // number)` parses: the first is a parser error at the colon, the second at the
 // word `of`. `to f(x)` is the whole of what parses today.
 parameter        = identifier [ ':' type_expression ]
@@ -358,7 +361,7 @@ object_decl      = 'object' identifier [ 'extends' identifier ]
                     { property_decl | method_decl }
                     'end'
 
-// NOT IMPLEMENTED in the annotated form: `has x : number` is a parser error.
+// NOT IMPLEMENTED (partial) in the annotated form: `has x : number` is a parser error.
 // `has x` and `has x default 1` both parse; a property with no default is given
 // its value by writing to the declaration — see SPEC.md, "Lookup order and
 // shadowing".
