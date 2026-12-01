@@ -814,7 +814,7 @@ fn a_freed_word_is_only_spelled_as_a_keyword_under_a_not_implemented_note() {
 // ---------------------------------------------------------------------------
 
 mod grammar_conformance {
-    use redblue::lexer::Lexer;
+    use redblue::lexer::{Lexer, TokenKind};
     use redblue::Error;
 
     // Every production `docs/GRAMMAR.md` writes down is either exercised by a
@@ -1060,14 +1060,19 @@ mod grammar_conformance {
         name: "mod_op",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["say 5 mod 2\n"],
+        accepted: &["say 5 mod 2\n", "say 5 % 2\n"],
         refused: &[],
     },
     Spec {
         name: "eq_op",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["say 1 is equal to 1\n", "say 1 == 1\n"],
+        accepted: &[
+            "say 1 is 1\n",
+            "say 1 is equal to 1\n",
+            "say 1 == 1\n",
+            "say 1 = 1\n",
+        ],
         refused: &[],
     },
     Spec {
@@ -1542,7 +1547,7 @@ mod grammar_conformance {
         name: "multiplicative",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["say 2 * 3\n", "say 6 / 2\n", "say 5 mod 2\n"],
+        accepted: &["say 2 * 3\n", "say 6 / 2\n", "say 5 mod 2\n", "say 5 % 2\n"],
         refused: &[],
     },
     // §5.5 Additive Expressions
@@ -1566,6 +1571,12 @@ mod grammar_conformance {
             "say 1 is less than or equal to 1\n",
             "say 1 is greater than or equal to 1\n",
             "say 1 is in [1]\n",
+            "say 1 == 1\n",
+            "say 1 != 2\n",
+            "say 1 < 2\n",
+            "say 1 > 0\n",
+            "say 1 <= 1\n",
+            "say 1 >= 1\n",
         ],
         refused: &[],
     },
@@ -1744,6 +1755,93 @@ mod grammar_conformance {
         line
     }
 
+    /// The trailing `//` comment of a line, ignoring a `//` inside an EBNF
+    /// quoted literal.
+    fn trailing_comment(line: &str) -> Option<&str> {
+        let mut in_quote = false;
+
+        for (index, c) in line.char_indices() {
+            if c == '\'' {
+                in_quote = !in_quote;
+            } else if !in_quote && c == '/' && line.as_bytes().get(index + 1) == Some(&b'/') {
+                return Some(&line[index + 2..]);
+            }
+        }
+
+        None
+    }
+
+    fn trailing_operator_char(c: char) -> bool {
+        matches!(
+            c,
+            '+' | '-' | '*' | '/' | '%' | '=' | '!' | '<' | '>' | '&' | '|' | '^' | '~' | '?' | ':'
+        )
+    }
+
+    /// The operator spellings a trailing `//` comment shows as an equivalent of
+    /// the production (`// ==`, `// &&`, `// modulo (same as '%')`). A comment is
+    /// part of the document's promise, so the guard reads it rather than
+    /// stripping it and letting a refused spelling hide there.
+    fn trailing_comment_spellings(line: &str) -> Vec<String> {
+        let Some(comment) = trailing_comment(line) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        let mut in_quote = false;
+        let mut quoted_start = 0;
+
+        for (index, c) in comment.char_indices() {
+            if c != '\'' {
+                continue;
+            }
+            if in_quote {
+                let literal = &comment[quoted_start..index];
+                if !literal.is_empty() && !literal.contains('\\') {
+                    out.push(literal.to_string());
+                }
+            } else {
+                quoted_start = index + 1;
+            }
+            in_quote = !in_quote;
+        }
+
+        let mut run = String::new();
+        let mut in_quote = false;
+
+        for c in comment.chars() {
+            if c == '\'' {
+                in_quote = !in_quote;
+                if !run.is_empty() {
+                    out.push(std::mem::take(&mut run));
+                }
+                continue;
+            }
+            if !in_quote && trailing_operator_char(c) {
+                run.push(c);
+            } else if !run.is_empty() {
+                out.push(std::mem::take(&mut run));
+            }
+        }
+        if !run.is_empty() {
+            out.push(run);
+        }
+
+        out.retain(|spelling| !spelling.is_empty());
+        out.dedup();
+        out
+    }
+
+    fn with_trailing_spellings(rhs: &str, line: &str) -> String {
+        let mut out = rhs.to_string();
+        for spelling in trailing_comment_spellings(line) {
+            out.push_str(" '");
+            out.push_str(&spelling);
+            out.push('\'');
+        }
+        out
+    }
+
     /// The production a line starts, if it starts one: `name = rhs`.
     fn production_start(line: &str) -> Option<(String, String)> {
         let code = strip_comment(line);
@@ -1759,7 +1857,7 @@ mod grammar_conformance {
             return None;
         }
 
-        Some((name.to_string(), rhs.trim().to_string()))
+        Some((name.to_string(), with_trailing_spellings(rhs.trim(), line)))
     }
 
     /// Whether a line in a fence looks like it was meant to start a production,
@@ -1800,6 +1898,222 @@ mod grammar_conformance {
     /// the line above it the same way however it is indented.
     fn normalize(rhs: &str) -> String {
         rhs.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Nonterminals the grammar uses but does not define with its own
+    /// production. They are prose-level placeholders ("any character except a
+    /// newline") or slots described beside the rule rather than as EBNF.
+    const EXTERNAL_NONTERMINALS: &[&str] = &[
+        "any_character_except_newline",
+        "any_unicode_character_except_quote",
+        "argument",
+        "call",
+        "literal",
+        "pattern",
+        "statement",
+        "unicode_letter",
+    ];
+
+    /// The lowercase names a right-hand side references, with quoted literals
+    /// removed so `'is equal to'` does not contribute four references.
+    fn nonterminal_references(rhs: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut current = String::new();
+        let mut in_quote = false;
+
+        for c in rhs.chars() {
+            if c == '\'' {
+                in_quote = !in_quote;
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+                continue;
+            }
+            if in_quote {
+                continue;
+            }
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+                current.push(c);
+            } else if !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+
+        out.retain(|token| token.starts_with(|c: char| c.is_ascii_lowercase()));
+        out
+    }
+
+    /// The nonterminal references that name neither a production nor one of the
+    /// known-external placeholders. A typo such as `set_statement` used to sit
+    /// here without a definition, and nothing noticed.
+    fn unresolved_references(document: &str) -> Vec<String> {
+        let productions = documented_productions(document);
+        let defined: Vec<&str> = productions
+            .iter()
+            .map(|production| production.name.as_str())
+            .collect();
+        let mut out = Vec::new();
+
+        for production in &productions {
+            for reference in nonterminal_references(&production.rhs) {
+                if defined.contains(&reference.as_str())
+                    || EXTERNAL_NONTERMINALS.contains(&reference.as_str())
+                    || out.contains(&reference)
+                {
+                    continue;
+                }
+                out.push(reference);
+            }
+        }
+
+        out
+    }
+
+    /// Operator spellings whose home production is known, paired with that
+    /// production. The literal check walks document to samples; this pins the
+    /// *specific* production for the spellings a reader would look up (the `%`
+    /// and bare `is` omissions were exactly that). The completeness set is
+    /// [`lexer_operator_spellings`], not this table, so a new punctuation
+    /// operator cannot escape the guard by being absent here too.
+    const PARSER_OPERATORS: &[(&str, &str)] = &[
+        ("+", "add_op"),
+        ("-", "sub_op"),
+        ("*", "mul_op"),
+        ("/", "div_op"),
+        ("%", "mod_op"),
+        ("mod", "mod_op"),
+        ("is", "eq_op"),
+        ("is equal to", "eq_op"),
+        ("==", "eq_op"),
+        ("=", "eq_op"),
+        ("is not", "neq_op"),
+        ("!=", "neq_op"),
+        ("<", "lt_op"),
+        ("is less than", "lt_op"),
+        ("<=", "lte_op"),
+        ("is less than or equal to", "lte_op"),
+        (">", "gt_op"),
+        ("is greater than", "gt_op"),
+        (">=", "gte_op"),
+        ("is greater than or equal to", "gte_op"),
+        ("and", "and_op"),
+        ("or", "or_op"),
+        ("not", "not_op"),
+        ("!", "not_op"),
+        ("in", "in_op"),
+        ("has", "has_op"),
+        ("of", "of_op"),
+        ("to", "to_op"),
+    ];
+
+    /// Whether a lexer token kind is an operator rather than a delimiter,
+    /// literal or keyword. The lexer is the source of the accepted spelling
+    /// set for punctuation; this is the class of tokens that must be written
+    /// down as an operator spelling somewhere in the grammar.
+    fn is_operator_token(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::Plus
+                | TokenKind::Minus
+                | TokenKind::Star
+                | TokenKind::Slash
+                | TokenKind::Mod
+                | TokenKind::Equal
+                | TokenKind::NotEqual
+                | TokenKind::Less
+                | TokenKind::LessEqual
+                | TokenKind::Greater
+                | TokenKind::GreaterEqual
+                | TokenKind::Not
+        )
+    }
+
+    /// Every punctuation spelling the lexer turns into a single operator token.
+    ///
+    /// The candidates are generated from the printable, non-alphanumeric ASCII
+    /// characters and every one- and two-character combination of them; a
+    /// spelling counts only when it lexes to exactly one non-`Eof` token of an
+    /// operator kind. Nothing here is a hand-written operator list, so adding a
+    /// punctuation operator to the lexer and the parser but not the grammar
+    /// fails [`undocumented_tokens`] instead of passing silently.
+    fn lexer_operator_spellings() -> Vec<String> {
+        let alphabet: Vec<char> = (b'!'..=b'~')
+            .map(|byte| byte as char)
+            .filter(|c| !c.is_ascii_alphanumeric())
+            .collect();
+        let mut candidates: Vec<String> = alphabet.iter().map(|c| c.to_string()).collect();
+        for first in &alphabet {
+            for second in &alphabet {
+                candidates.push(format!("{}{}", first, second));
+            }
+        }
+
+        let mut spellings = Vec::new();
+        for candidate in candidates {
+            let Ok(tokens) = Lexer::tokenize(&candidate) else {
+                continue;
+            };
+            let mut significant = tokens.iter().filter(|token| token.kind != TokenKind::Eof);
+            let Some(token) = significant.next() else {
+                continue;
+            };
+            if significant.next().is_some() || !is_operator_token(&token.kind) {
+                continue;
+            }
+            if !spellings.contains(&candidate) {
+                spellings.push(candidate);
+            }
+        }
+
+        spellings.sort();
+        spellings
+    }
+
+    /// The parser-accepted operators and lexer keywords that no production
+    /// writes down, so the documentation cannot under-describe the language.
+    fn undocumented_tokens(document: &str) -> Vec<String> {
+        let productions = documented_productions(document);
+        let documented: Vec<&str> = productions
+            .iter()
+            .flat_map(|production| exercised_literals(&production.rhs))
+            .collect();
+        let mut problems = Vec::new();
+
+        for keyword in Lexer::keywords() {
+            if !documented.contains(keyword) {
+                problems.push(format!(
+                    "the lexer keyword `{}` is not written in any production",
+                    keyword
+                ));
+            }
+        }
+
+        for spelling in lexer_operator_spellings() {
+            if !documented.contains(&spelling.as_str()) {
+                problems.push(format!(
+                    "the lexer reads `{}` as an operator but no production documents it",
+                    spelling
+                ));
+            }
+        }
+
+        for (spelling, production_name) in PARSER_OPERATORS {
+            let written = productions.iter().any(|production| {
+                production.name == *production_name
+                    && exercised_literals(&production.rhs).contains(spelling)
+            });
+            if !written {
+                problems.push(format!(
+                    "the front end reads `{}` but no `{}` production documents it",
+                    spelling, production_name
+                ));
+            }
+        }
+
+        problems
     }
 
     /// Every quoted literal in a right-hand side that a sample has to exercise.
@@ -2213,6 +2527,11 @@ mod grammar_conformance {
                         rhs.push(' ');
                         rhs.push_str(continuation);
                     }
+                    for spelling in trailing_comment_spellings(trimmed) {
+                        rhs.push_str(" '");
+                        rhs.push_str(&spelling);
+                        rhs.push('\'');
+                    }
                 }
             } else {
                 local_context.push_str(line);
@@ -2458,6 +2777,106 @@ mod grammar_conformance {
     }
 
     #[test]
+    fn every_parser_operator_and_keyword_is_documented() {
+        let problems = undocumented_tokens(GRAMMAR);
+        assert!(
+            problems.is_empty(),
+            "{} token(s) the front end accepts are missing from docs/GRAMMAR.md:\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn every_production_reference_resolves() {
+        let unresolved = unresolved_references(GRAMMAR);
+        assert!(
+            unresolved.is_empty(),
+            "docs/GRAMMAR.md references nonterminal(s) with no production and no external note: \
+         {:?}",
+            unresolved
+        );
+    }
+
+    #[test]
+    fn edge_an_accepted_operator_missing_from_its_production_is_reported() {
+        let doctored = GRAMMAR.replace("mod_op       = 'mod' | '%'", "mod_op       = 'mod'");
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the mod_op production the negative case edits must still be in the document"
+        );
+
+        let problems = undocumented_tokens(&doctored);
+        assert!(
+            problems.iter().any(|problem| problem.contains('`')
+                && problem.contains('%')
+                && problem.contains("mod_op")),
+            "an operator the front end accepts but the document omits must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_missing_bare_is_spelling_is_reported() {
+        let doctored = GRAMMAR.replace(
+            "eq_op        = 'is' | 'is equal to' | '==' | '='",
+            "eq_op        = 'is equal to' | '==' | '='",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the eq_op production the negative case edits must still be in the document"
+        );
+
+        let problems = undocumented_tokens(&doctored);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("`is`") && problem.contains("eq_op")),
+            "bare `is`, which the front end accepts, must be required in `eq_op`, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_refused_trailing_comment_spelling_is_reported() {
+        let doctored = GRAMMAR.replace(
+            "                 | logical_and 'and' comparison\n",
+            "                 | logical_and 'and' comparison       // &&\n",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the logical_and production the negative case edits must still be in the document"
+        );
+
+        let problems = problems(&doctored, SPECS);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("logical_and") && problem.contains("'&&'")),
+            "a trailing `//` spelling no sample exercises must be reported rather than stripped, \
+         got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_an_undefined_nonterminal_in_a_production_is_reported() {
+        let doctored =
+            GRAMMAR.replace("logical_and      = comparison", "logical_and      = wibble");
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the logical_and production the negative case edits must still be in the document"
+        );
+
+        let unresolved = unresolved_references(&doctored);
+        assert!(
+            unresolved.contains(&"wibble".to_string()),
+            "a nonterminal with no production must be reported, got: {:?}",
+            unresolved
+        );
+    }
+
+    #[test]
     fn edge_every_not_implemented_production_is_refused() {
         let productions = documented_productions(GRAMMAR);
         let mut checked = 0;
@@ -2495,9 +2914,10 @@ mod grammar_conformance {
             }
         }
 
-        assert!(
-            checked >= 20,
-            "only {} Not Implemented sample(s) were checked; the guard is not reading the table",
+        assert_eq!(
+            checked, 25,
+            "checked {} Not Implemented sample(s); the conformance table carries 25, so the \
+         report's evidence line must say 25",
             checked
         );
     }
@@ -2756,6 +3176,227 @@ mod grammar_conformance {
                 );
             }
         }
+    }
+
+    const REQUIRED_GRAMMAR_SECTIONS: &[&str] = &[
+        "1.1", "1.2", "1.3", "1.4", "1.5", "2.1", "3.1", "3.2", "4.1", "4.2", "4.3", "4.4", "4.5",
+        "4.6", "4.7", "4.8", "4.9", "5.1", "5.2", "5.3", "5.4", "5.5", "5.6", "5.7", "5.8", "5.9",
+        "5.10", "5.11", "6", "7",
+    ];
+
+    /// The number of EBNF productions each section must still write.
+    ///
+    /// A section can lose a production together with its `Spec` and stay
+    /// non-empty: `break_statement` can disappear from §4.4 while
+    /// `skip_statement` and `return_statement` remain, so `problems()` is empty
+    /// (no orphan entry and no undocumented production) and the section guard
+    /// above sees a section that still has productions. This count is
+    /// independent of `SPECS`, so deleting both still leaves a mismatch here.
+    const EXPECTED_PRODUCTION_COUNTS: &[(&str, usize)] = &[
+        ("1.1", 3),
+        ("1.2", 4),
+        ("1.3", 1),
+        ("1.4", 10),
+        ("1.5", 18),
+        ("2.1", 9),
+        ("3.1", 3),
+        ("3.2", 1),
+        ("4.1", 3),
+        ("4.2", 1),
+        ("4.3", 8),
+        ("4.4", 3),
+        ("4.5", 2),
+        ("4.6", 4),
+        ("4.7", 2),
+        ("4.8", 3),
+        ("4.9", 1),
+        ("5.1", 1),
+        ("5.2", 1),
+        ("5.3", 1),
+        ("5.4", 1),
+        ("5.5", 1),
+        ("5.6", 1),
+        ("5.7", 1),
+        ("5.8", 1),
+        ("5.9", 1),
+        ("5.10", 1),
+        ("5.11", 1),
+        ("6", 1),
+        ("7", 1),
+    ];
+
+    fn section_key(section: &str) -> Option<String> {
+        for token in section.split_whitespace() {
+            if token.starts_with(|c: char| c.is_ascii_digit()) {
+                let key = token.trim_end_matches('.');
+                if !key.is_empty() {
+                    return Some(key.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn missing_required_sections(productions: &[Production]) -> Vec<&'static str> {
+        let present: Vec<String> = productions
+            .iter()
+            .filter_map(|production| section_key(&production.section))
+            .collect();
+
+        REQUIRED_GRAMMAR_SECTIONS
+            .iter()
+            .copied()
+            .filter(|required| !present.iter().any(|key| key == required))
+            .collect()
+    }
+
+    fn production_count_problems(productions: &[Production]) -> Vec<String> {
+        let mut problems = Vec::new();
+
+        for (section, expected) in EXPECTED_PRODUCTION_COUNTS {
+            let actual = productions
+                .iter()
+                .filter(|production| section_key(&production.section).as_deref() == Some(*section))
+                .count();
+            if actual != *expected {
+                problems.push(format!(
+                    "section {} writes {} EBNF production(s); it must keep {}",
+                    section, actual, expected
+                ));
+            }
+        }
+
+        problems
+    }
+
+    #[test]
+    fn every_grammar_section_keeps_its_expected_production_count() {
+        let productions = documented_productions(GRAMMAR);
+        let problems = production_count_problems(&productions);
+        assert!(
+            problems.is_empty(),
+            "{} section(s) no longer write the expected number of productions; a production \
+         deleted together with its conformance entry would otherwise pass every other check:\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn every_grammar_section_with_productions_has_a_conformance_entry() {
+        let productions = documented_productions(GRAMMAR);
+        let missing = missing_required_sections(&productions);
+        assert!(
+            missing.is_empty(),
+            "docs/GRAMMAR.md no longer writes a production under section(s) {:?}; deleting a \
+         whole section and its conformance entries must fail the guard",
+            missing
+        );
+
+        for required in REQUIRED_GRAMMAR_SECTIONS {
+            let in_section: Vec<&Production> = productions
+                .iter()
+                .filter(|production| section_key(&production.section).as_deref() == Some(*required))
+                .collect();
+            assert!(
+                !in_section.is_empty(),
+                "no EBNF production found under section {} in docs/GRAMMAR.md",
+                required
+            );
+
+            for production in in_section {
+                let matches = SPECS
+                    .iter()
+                    .filter(|spec| spec_matches(spec, production))
+                    .count();
+                assert_eq!(
+                    matches, 1,
+                    "`{}` in {} is matched by {} conformance entries; it needs exactly one",
+                    production.name, production.section, matches
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edge_a_grammar_section_deleted_with_its_conformance_entry_is_reported() {
+        let start = GRAMMAR
+            .find("## 6. Function Literals")
+            .expect("section 6 must still be in docs/GRAMMAR.md");
+        let end = GRAMMAR
+            .find("## 7. Object Literals")
+            .expect("section 7 must still be in docs/GRAMMAR.md");
+        let doctored = format!("{}{}", &GRAMMAR[..start], &GRAMMAR[end..]);
+        assert_ne!(doctored, GRAMMAR);
+
+        let mut specs = cloned_specs();
+        specs.retain(|spec| spec.name != "function_literal");
+        assert!(
+            problems(&doctored, &specs).is_empty(),
+            "removing section 6 and its entry must leave the other checks green, otherwise this \
+         negative case is testing the wrong guard"
+        );
+
+        let productions = documented_productions(&doctored);
+        let missing = missing_required_sections(&productions);
+        assert!(
+            missing.contains(&"6"),
+            "deleting a whole section and its conformance entry must be reported, got: {:?}",
+            missing
+        );
+    }
+
+    #[test]
+    fn edge_a_production_deleted_with_its_conformance_entry_is_reported() {
+        let line = "break_statement  = 'break'\n";
+        let start = GRAMMAR
+            .find(line)
+            .expect("the break_statement production must still be in docs/GRAMMAR.md");
+        let doctored = format!("{}{}", &GRAMMAR[..start], &GRAMMAR[start + line.len()..]);
+        assert_ne!(doctored, GRAMMAR);
+
+        let mut specs = cloned_specs();
+        specs.retain(|spec| spec.name != "break_statement");
+        assert!(
+            problems(&doctored, &specs).is_empty(),
+            "deleting a production with its conformance entry must leave the per-production \
+         checks green, otherwise this negative case is testing the wrong guard: {:?}",
+            problems(&doctored, &specs)
+        );
+
+        let productions = documented_productions(&doctored);
+        let counts = production_count_problems(&productions);
+        assert!(
+            counts.iter().any(|problem| problem.contains("4.4")),
+            "deleting a production together with its conformance entry must be reported by the \
+         per-section production count, got: {:?}",
+            counts
+        );
+    }
+
+    #[test]
+    fn edge_a_new_production_documenting_a_refused_spelling_is_reported() {
+        let doctored = GRAMMAR.replace(
+            "### 1.2 Identifiers\n",
+            "### 1.2 Identifiers\n\n```\nwibble = 'wibble'\n```\n",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the insertion point for the negative case must still exist"
+        );
+
+        assert!(
+            refused("say wibble\n").is_err(),
+            "the spelling the new production documents must be refused by the front end"
+        );
+
+        let problems = problems(&doctored, SPECS);
+        assert!(
+            problems.iter().any(|problem| problem.contains("wibble")),
+            "a production documenting a refused spelling and carrying no entry must be \
+         reported, got: {:?}",
+            problems
+        );
     }
 
     #[test]

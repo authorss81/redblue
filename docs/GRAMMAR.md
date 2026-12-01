@@ -116,10 +116,10 @@ add_op       = '+'
 sub_op       = '-'
 mul_op       = '*'
 div_op       = '/'
-mod_op       = 'mod'
+mod_op       = 'mod' | '%'
 
 // Comparison
-eq_op        = 'is equal to' | '=='
+eq_op        = 'is' | 'is equal to' | '==' | '='
 // NOT IMPLEMENTED (partial): the `isnt` spelling is not read; write `is not` or `!=`.
 neq_op       = 'is not' | 'isnt' | '!='
 lt_op        = 'is less than' | '<'
@@ -432,16 +432,16 @@ Two things in that `finally` are not the failure being reported:
 ### 4.8 Async Statements
 
 Not implemented. `async`, `wait`, `parallel` and `done` are ordinary
-identifiers — the lexer reserved them with no rule in the parser to read them.
-The productions are kept here as the shape a future implementation has to match;
+identifiers now — the lexer once reserved them, but no rule in the parser reads
+them. The productions are kept here as the shape a future implementation has to match;
 nothing below parses today.
 
 ```
 async_function   = 'async' function_decl
-async_call       = 'async' set_statement
+async_call       = 'async' declaration
 
 parallel_block   = 'parallel'
-                    { set_statement with 'wait' }
+                    { declaration 'wait' }
                     'until' 'done'
 ```
 
@@ -545,14 +545,14 @@ comparison       = additive
 
 ```
 logical_and      = comparison
-                 | logical_and 'and' comparison       // &&
+                 | logical_and 'and' comparison
 ```
 
 ### 5.8 Logical OR Expressions
 
 ```
 logical_or       = logical_and
-                 | logical_or 'or' logical_and       // ||
+                 | logical_or 'or' logical_and
 ```
 
 ### 5.9 Conditional Expression (Ternary)
