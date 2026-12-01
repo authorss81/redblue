@@ -101,7 +101,7 @@ nothing_literal   = 'nothing'
 list_literal       = '[' [ expression { ',' expression } ] ']'
 
 // Record literal
-record_literal     = 'record' '{' [ property { ',' property } ] '}'
+record_literal     = '{' [ property { ',' property } ] '}'
 property           = identifier ':' expression
 ```
 
@@ -245,6 +245,8 @@ when it is called.
 ### 4.2 Assignment Statements
 
 ```
+// NOT IMPLEMENTED. Assignment is written with `set` (§4.1); a bare `x to 1`,
+// `r.a to 1` or `xs[0] to 1` is a parser error.
 assignment       = identifier 'to' expression
                  | identifier '.' identifier 'to' expression
                  | identifier '[' expression ']' 'to' expression
@@ -353,10 +355,10 @@ object_decl      = 'object' identifier [ 'extends' identifier ]
                     { property_decl | method_decl }
                     'end'
 
-// NOT IMPLEMENTED in the annotated form: `has x : number` and `has x default 1`
-// are both parser errors, and `has x` is the whole of what parses today. A
-// property is given its value by writing to the declaration — see SPEC.md,
-// "Lookup order and shadowing".
+// NOT IMPLEMENTED in the annotated form: `has x : number` is a parser error.
+// `has x` and `has x default 1` both parse; a property with no default is given
+// its value by writing to the declaration — see SPEC.md, "Lookup order and
+// shadowing".
 property_decl    = 'has' identifier [ ':' type_expression ] [ 'default' expression ]
 
 method_decl      = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
@@ -550,6 +552,8 @@ logical_or       = logical_and
 ### 5.9 Conditional Expression (Ternary)
 
 ```
+// NOT IMPLEMENTED. There is no `? :` operator and no worded conditional
+// expression; both forms are refused.
 conditional      = logical_or
                  | logical_or '?' expression ':' conditional
                  | logical_or 'if' expression 'else' conditional
@@ -558,6 +562,8 @@ conditional      = logical_or
 ### 5.10 Assignment Expression
 
 ```
+// NOT IMPLEMENTED. `x to 2` is not an expression either; assignment is the
+// `set` declaration of §4.1.
 assignment_expr  = conditional
                  | identifier 'to' assignment_expr    // assignment
 ```

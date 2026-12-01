@@ -1,0 +1,69 @@
+# phase-115 FINDINGS
+
+Work found while adding the grammar conformance guard that does **not** belong
+to this phase. Recorded for the auditor, per AGENTS.md § 1.7. Nothing below was
+fixed.
+
+## 1. `SPEC.md` still shows the `record { … }` spelling
+
+`SPEC.md:112` writes:
+
+```redblue
+set person to record {
+    name: "Alice",
+    age: 30
+}
+```
+
+The parser reads a record literal as `{ … }`, with no leading word:
+`set person to record {` is `AnalyzerError: Unknown variable 'record'`.
+`docs/GRAMMAR.md` §1.4 has been corrected in this phase to
+`record_literal = '{' [ property { ',' property } ] '}'`; `SPEC.md` was left
+alone because it is outside this phase's `docs/` scope and because changing it
+would shift every `doc_blocks_*` key for `SPEC.md`.
+
+Reproduction:
+
+```
+$ printf 'set person to record {\n    name: "Alice"\n}\n' > t.rb && rb run t.rb
+Error: AnalyzerError: Unknown variable 'record'
+```
+
+## 2. `isnt` is still documented as an inequality spelling
+
+`docs/GRAMMAR.md` §1.5 and §5.6 list `'isnt'` among the inequality spellings.
+`isnt` is not reserved and the parser has no arm for it, so `say 1 isnt 2` is
+`AnalyzerError: Unknown variable 'isnt'`. The conformance guard pins the
+alternative with a refused sample, so it is exercised rather than silently
+skipped, but the parser still does not implement it; this remains an open
+promise. Phase-113 recorded the same gap in
+`phases/phase-113/FINDINGS.md` §2.
+
+Reproduction:
+
+```
+$ printf 'say 1 isnt 2\n' > t.rb && rb run t.rb
+Error: AnalyzerError: Unknown variable 'isnt'
+```
+
+## 3. Record literals only parse when the braces and fields share a line
+
+`set r to {a: 1}` parses, but
+
+```redblue
+set r to {
+    a: 1
+}
+```
+
+is `ParserError: Expected field name` at the opening brace. The grammar does not
+state the one-line restriction, and the corrected production now matches the
+same-line form. This is a parser limitation, not a documentation one, and a
+fix belongs to whoever owns record literals.
+
+Reproduction:
+
+```
+$ printf 'set r to {\n    a: 1\n}\n' > t.rb && rb run t.rb
+Error: ParserError: Expected field name
+```
