@@ -100,8 +100,11 @@ nothing_literal   = 'nothing'
 // List literal
 list_literal       = '[' [ expression { ',' expression } ] ']'
 
-// Record literal
-record_literal     = 'record' '{' [ property { ',' property } ] '}'
+// Record literal. The opening brace, every field and the closing brace must
+// share one line: a newline after `{` is refused with
+// `ParserError: Expected field name`, so write `{a: 1}` rather than spreading
+// the fields over several lines.
+record_literal     = '{' [ property { ',' property } ] '}'
 property           = identifier ':' expression
 ```
 
@@ -117,6 +120,7 @@ mod_op       = 'mod'
 
 // Comparison
 eq_op        = 'is equal to' | '=='
+// NOT IMPLEMENTED (partial): the `isnt` spelling is not read; write `is not` or `!=`.
 neq_op       = 'is not' | 'isnt' | '!='
 lt_op        = 'is less than' | '<'
 lte_op       = 'is less than or equal to' | '<='
@@ -124,7 +128,9 @@ gt_op        = 'is greater than' | '>'
 gte_op       = 'is greater than or equal to' | '>='
 
 // Logical
+// NOT IMPLEMENTED (partial): the `&&` spelling is not read; write `and`.
 and_op       = 'and' | '&&'
+// NOT IMPLEMENTED (partial): the `||` spelling is not read; write `or`.
 or_op        = 'or' | '||'
 not_op       = 'not' | '!'
 
@@ -212,7 +218,7 @@ script           = { statement }
 ### 4.1 Declaration Statements
 
 ```
-// Variable declaration — NOT IMPLEMENTED in the annotated form: the
+// Variable declaration — NOT IMPLEMENTED (partial) in the annotated form: the
 // `':' type_expression` bracket is a §2.1 type expression and the parser does
 // not read one, so `set x : number to 1` is a parser error and `set x to 1` is
 // the whole of what parses today. The multiple-assignment form below, which
@@ -222,7 +228,7 @@ declaration      = 'set' identifier [ ':' type_expression ] 'to' expression
 // Multiple assignment; the name and value lists have equal length and each name appears once
 declaration      = 'set' identifier { ',' identifier } 'to' expression { ',' expression }
 
-// Constant declaration — NOT IMPLEMENTED in the annotated form, for the reason
+// Constant declaration — NOT IMPLEMENTED (partial) in the annotated form, for the reason
 // the `set` declaration above gives: `constant C : number to 1` is a parser
 // error, and `constant C to 1` is the whole of what parses today.
 declaration      = 'constant' identifier [ ':' type_expression ] 'to' expression
@@ -245,6 +251,8 @@ when it is called.
 ### 4.2 Assignment Statements
 
 ```
+// NOT IMPLEMENTED. Assignment is written with `set` (§4.1); a bare `x to 1`,
+// `r.a to 1` or `xs[0] to 1` is a parser error.
 assignment       = identifier 'to' expression
                  | identifier '.' identifier 'to' expression
                  | identifier '[' expression ']' 'to' expression
@@ -328,7 +336,7 @@ it, so a `break` in one is refused too. See SPEC.md, "Break and Skip".
 ### 4.5 Function Declaration
 
 ```
-// NOT IMPLEMENTED in the annotated forms. `needs` and `gives` are not reserved
+// NOT IMPLEMENTED (partial) in the annotated forms. `needs` and `gives` are not reserved
 // words: they are ordinary identifiers, so `to f(a) needs number` parses as two
 // expressions in a row and is refused by the analyzer with `Unknown variable
 // 'needs'`. A bare `to f(a)` is the whole of what parses today. The parameter
@@ -339,7 +347,7 @@ function_decl    = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
                    { statement }
                    'end'
 
-// NOT IMPLEMENTED in both forms. Neither `to f(x : number)` nor `to f(x of
+// NOT IMPLEMENTED (partial) in the annotated forms. Neither `to f(x : number)` nor `to f(x of
 // number)` parses: the first is a parser error at the colon, the second at the
 // word `of`. `to f(x)` is the whole of what parses today.
 parameter        = identifier [ ':' type_expression ]
@@ -353,10 +361,10 @@ object_decl      = 'object' identifier [ 'extends' identifier ]
                     { property_decl | method_decl }
                     'end'
 
-// NOT IMPLEMENTED in the annotated form: `has x : number` and `has x default 1`
-// are both parser errors, and `has x` is the whole of what parses today. A
-// property is given its value by writing to the declaration — see SPEC.md,
-// "Lookup order and shadowing".
+// NOT IMPLEMENTED (partial) in the annotated form: `has x : number` is a parser error.
+// `has x` and `has x default 1` both parse; a property with no default is given
+// its value by writing to the declaration — see SPEC.md, "Lookup order and
+// shadowing".
 property_decl    = 'has' identifier [ ':' type_expression ] [ 'default' expression ]
 
 method_decl      = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
@@ -550,6 +558,8 @@ logical_or       = logical_and
 ### 5.9 Conditional Expression (Ternary)
 
 ```
+// NOT IMPLEMENTED. There is no `? :` operator and no worded conditional
+// expression; both forms are refused.
 conditional      = logical_or
                  | logical_or '?' expression ':' conditional
                  | logical_or 'if' expression 'else' conditional
@@ -558,6 +568,8 @@ conditional      = logical_or
 ### 5.10 Assignment Expression
 
 ```
+// NOT IMPLEMENTED. `x to 2` is not an expression either; assignment is the
+// `set` declaration of §4.1.
 assignment_expr  = conditional
                  | identifier 'to' assignment_expr    // assignment
 ```
