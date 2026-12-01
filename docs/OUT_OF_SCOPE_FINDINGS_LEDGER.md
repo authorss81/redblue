@@ -95,6 +95,8 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **F-109-01** | `phase-109/FINDINGS.md` §1 | `docs/BYTECODE.md:3` | The normative bytecode document's opening line says "Format version: 4", while `docs/BYTECODE.md:56` and `src/bytecode/format.rs:81` say version 6 and the decoder refuses any other version. A reader can believe version 4 is current while the encoder writes 6. Phase 109 records the drift rather than changing the format or its normative documentation. | **Phase 130** | `[OPEN]` |
+| **F-115-01** | `phase-115/FINDINGS.md` §1 | `SPEC.md:112` | `SPEC.md` still shows the record-literal spelling `set person to record { … }`, while the parser reads a record literal as `{ … }` with no leading word (`AnalyzerError: Unknown variable 'record'`). Phase 115 corrected `docs/GRAMMAR.md` §1.4 but left `SPEC.md` alone because it is outside the phase's `docs/` scope and changing it would shift every `doc_blocks_*` key for `SPEC.md`. | **Phase 130** | `[OPEN]` |
+| **F-115-02** | `phase-115/FINDINGS.md` §2 | `docs/GRAMMAR.md:120`, §5.6 | `neq_op` and the comparison prose still list `isnt` as an inequality spelling, but `isnt` is not reserved and the parser has no arm for it, so `say 1 isnt 2` is `AnalyzerError: Unknown variable 'isnt'`. Phase 113 recorded the same gap; phase 115 pins the refusal with a refused conformance sample rather than changing the parser. | **Phase 130** | `[OPEN]` |
 
 ---
 

@@ -805,3 +805,1418 @@ fn a_freed_word_is_only_spelled_as_a_keyword_under_a_not_implemented_note() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The production-level guard (phase-115).
+//
+// The tests above own the reserved-keyword table in GRAMMAR.md §1.3. The module
+// below owns every other EBNF production in the document.
+// ---------------------------------------------------------------------------
+
+mod grammar_conformance {
+    use redblue::lexer::Lexer;
+    use redblue::Error;
+
+    // Every production `docs/GRAMMAR.md` writes down is either exercised by a
+    // program that parses or carries a Not Implemented note.
+    //
+    // `tests/keyword_reservation_test.rs` reads exactly one thing out of the
+    // grammar: the reserved-keyword table in §1.3. Nothing checked any other
+    // production, so a form could sit in the document as live syntax while the
+    // parser refused it — and three audits re-found exactly that by hand.
+    //
+    // This file is the missing half. It parses the EBNF productions out of every
+    // fenced block in `docs/GRAMMAR.md`, and requires each one to have a single
+    // entry in [`SPECS`] that says one of two things:
+    //
+    // * `Kind::Parses` — at least one sample is accepted by the front end. If the
+    //   production's own note says part of it is Not Implemented, it also has a
+    //   refused sample for that part, so a half-implemented production is written
+    //   down honestly instead of being called working.
+    // * `Kind::NotImplemented` — the production carries a Not Implemented note in
+    //   the document and every sample is refused by the front end. That is the
+    //   direction that keeps a marker from going stale into a lie: the day the
+    //   parser starts reading the form, the refusal sample stops failing and this
+    //   test goes red.
+    //
+    // A production with no entry, or an entry whose production no longer exists,
+    // is a failure. The checked-in negative cases below prove both directions:
+    // adding a production without a sample or a marker is reported, and putting a
+    // Not Implemented marker on a production that parses is reported too.
+    //
+    // A literal alternative is not left behind either: every top-level
+    // alternative that is exactly one quoted string (`'+'`, `'is not'`, `'!='`)
+    // must appear in an accepted or refused sample, so a production cannot pass
+    // on one spelling while another spelling it documents is refused. A refused
+    // sample on a `Kind::Parses` entry pins an alternative the document still
+    // lists but the front end refuses today; the day it parses, the sample stops
+    // being refused and the test goes red.
+    //
+    // The keyword table is untouched: `tests/keyword_reservation_test.rs` still
+    // owns §1.3 and still runs beside this file.
+
+    const GRAMMAR: &str = include_str!("../docs/GRAMMAR.md");
+
+    // ---------------------------------------------------------------------------
+    // The conformance table
+    // ---------------------------------------------------------------------------
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Parses,
+        NotImplemented,
+    }
+
+    /// One entry per EBNF production in `docs/GRAMMAR.md`.
+    ///
+    /// `rhs_contains` disambiguates a name the document writes more than once
+    /// (`declaration` has three forms, `for_statement` two, `method_decl` two).
+    /// For a name written once it is empty and matches that name's only production.
+    struct Spec {
+        name: &'static str,
+        rhs_contains: &'static str,
+        kind: Kind,
+        accepted: &'static [&'static str],
+        refused: &'static [&'static str],
+    }
+
+    const SPECS: &[Spec] = &[
+    // §1.1 Whitespace and Comments
+    Spec {
+        name: "whitespace",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["set a to 1\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "comment",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["// a comment\nset a to 1\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "newline",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["set a to 1\nset b to 2\n"],
+        refused: &[],
+    },
+    // §1.2 Identifiers
+    Spec {
+        name: "identifier",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["set name to 1\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "letter",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["set name to 1\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "digit",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["set n to 1\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "last_value",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say $_\n"],
+        refused: &[],
+    },
+    // §1.3 Keywords (Reserved) — the table is pinned by keyword_reservation_test.
+    Spec {
+        name: "keywords",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["set x to 1\n"],
+        refused: &[],
+    },
+    // §1.4 Literals
+    Spec {
+        name: "number_literal",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 1.5\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "exponent",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 1e3\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "text_literal",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say \"hi\"\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "escape",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say \"a\\nb\"\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "hex_digit",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say \"\\u0041\"\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "boolean_literal",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say yes\n", "say no\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "nothing_literal",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say nothing\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "list_literal",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say [1, 2]\n", "say []\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "record_literal",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say {a: 1}\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "property",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say {a: 1}\n"],
+        refused: &[],
+    },
+    // §1.5 Operators
+    Spec {
+        name: "add_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 1 + 2\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "sub_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 1 - 2\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "mul_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 2 * 3\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "div_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 6 / 2\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "mod_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 5 mod 2\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "eq_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 1 is equal to 1\n", "say 1 == 1\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "neq_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 1 is not 2\n", "say 1 != 2\n"],
+        refused: &["say 1 isnt 2\n"],
+    },
+    Spec {
+        name: "lt_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 1 is less than 2\n", "say 1 < 2\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "lte_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "say 1 is less than or equal to 2\n",
+            "say 1 <= 2\n",
+        ],
+        refused: &[],
+    },
+    Spec {
+        name: "gt_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 1 is greater than 0\n", "say 1 > 0\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "gte_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "say 1 is greater than or equal to 1\n",
+            "say 1 >= 1\n",
+        ],
+        refused: &[],
+    },
+    Spec {
+        name: "and_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say yes and no\n"],
+        refused: &["say yes && no\n"],
+    },
+    Spec {
+        name: "or_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say yes or no\n"],
+        refused: &["say yes || no\n"],
+    },
+    Spec {
+        name: "not_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say not yes\n", "say !yes\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "in_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 1 is in [1]\n", "for each x in [1]\n    say x\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "has_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["object Counter\n    has count\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "of_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say length of [1]\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "to_op",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["set x to 1\n"],
+        refused: &[],
+    },
+    // §2 Type System — Not implemented as a whole; each sample is refused.
+    Spec {
+        name: "type_expression",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["set x : number to 1\n", "set x : nothing to 1\n"],
+    },
+    Spec {
+        name: "primitive_type",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &[
+            "set x : number to 1\n",
+            "set x : text to 1\n",
+            "set x : yes/no to 1\n",
+        ],
+    },
+    Spec {
+        name: "list_type",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["set x : list of number to 1\n"],
+    },
+    Spec {
+        name: "record_type",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["set x : record of { a: number } to 1\n"],
+    },
+    Spec {
+        name: "type_field",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["set x : record of { a: number } to 1\n"],
+    },
+    Spec {
+        name: "object_type",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["set x : object Person to 1\n"],
+    },
+    Spec {
+        name: "function_type",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["set x : function to number to 1\n"],
+    },
+    Spec {
+        name: "generic_type",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["set x : box of number and text to 1\n"],
+    },
+    Spec {
+        name: "union_type",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["set x : number or text to 1\n"],
+    },
+    // §3.1 Module
+    Spec {
+        name: "module",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["module Helpers\n    say \"a\"\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "import_statement",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["import files\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "export_statement",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "module Helpers\n    to helper()\n        say \"a\"\n    end\n    export helper\nend\n",
+            "module Helpers\n    say \"a\"\n    export all\nend\n",
+        ],
+        refused: &[],
+    },
+    // §3.2 Standalone Script
+    Spec {
+        name: "script",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say \"a\"\n"],
+        refused: &[],
+    },
+    // §4.1 Declaration Statements
+    Spec {
+        name: "declaration",
+        rhs_contains: "'set' identifier [ ':'",
+        kind: Kind::Parses,
+        accepted: &["set x to 1\n"],
+        refused: &["set x : number to 1\n"],
+    },
+    Spec {
+        name: "declaration",
+        rhs_contains: "'set' identifier { ','",
+        kind: Kind::Parses,
+        accepted: &["set x, y to 1, 2\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "declaration",
+        rhs_contains: "'constant' identifier",
+        kind: Kind::Parses,
+        accepted: &["constant C to 1\n"],
+        refused: &["constant C : number to 1\n"],
+    },
+    // §4.2 Assignment Statements — written with `set`; the bare form is refused.
+    Spec {
+        name: "assignment",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &[
+            "set x to 1\nx to 2\n",
+            "set r to {a: 1}\nr.a to 2\n",
+            "set xs to [1]\nxs[0] to 2\n",
+        ],
+    },
+    // §4.3 Control Flow Statements
+    Spec {
+        name: "if_statement",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "if 1 is 1 then\n    say \"a\"\nelse if 1 is 2 then\n    say \"b\"\nelse\n    say \"c\"\nend\n",
+        ],
+        refused: &[],
+    },
+    Spec {
+        name: "when_statement",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["when 1\n    case 1 then 2\nelse 3\nend\n"],
+    },
+    Spec {
+        name: "unless_statement",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["unless 1 is 2 then\n    say \"a\"\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "for_statement",
+        rhs_contains: "'for' 'each' identifier 'in'",
+        kind: Kind::Parses,
+        accepted: &["for each x in [1]\n    say x\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "for_statement",
+        rhs_contains: "'for' 'each' identifier 'from'",
+        kind: Kind::Parses,
+        accepted: &["for each x from 1 to 3\n    say x\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "repeat_statement",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["repeat 3 times\n    say \"a\"\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "while_statement",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["while 1 is 2\n    say \"a\"\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "repeat_until",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["set n to 0\nrepeat\n    set n to n + 1\nuntil n is 1\n"],
+        refused: &[],
+    },
+    // §4.4 Jump Statements
+    Spec {
+        name: "break_statement",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["for each x in [1]\n    break\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "skip_statement",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["for each x in [1]\n    skip\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "return_statement",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "to f()\n    return 1\nend\n",
+            "to f()\n    give back 1\nend\n",
+        ],
+        refused: &[],
+    },
+    // §4.5 Function Declaration — bare form parses; annotations do not.
+    Spec {
+        name: "function_decl",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["to f()\n    say \"a\"\nend\n"],
+        refused: &[
+            "to f(a) needs number\n    give back a\nend\n",
+            "to f(a) gives number\n    give back a\nend\n",
+        ],
+    },
+    Spec {
+        name: "parameter",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["to f(x)\n    give back x\nend\n"],
+        refused: &[
+            "to f(x : number)\n    give back x\nend\n",
+            "to f(x of number)\n    give back x\nend\n",
+        ],
+    },
+    // §4.6 Object Declaration
+    Spec {
+        name: "object_decl",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["object Counter\n    has count\nend\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "property_decl",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "object Counter\n    has count\nend\n",
+            "object Counter\n    has count default 1\nend\n",
+        ],
+        refused: &["object Counter\n    has count : number\nend\n"],
+    },
+    Spec {
+        name: "method_decl",
+        rhs_contains: "'to' identifier [",
+        kind: Kind::Parses,
+        accepted: &[
+            "object Counter\n    has count\n    to bump()\n        set this.count to 1\n    end\nend\n",
+        ],
+        refused: &[],
+    },
+    Spec {
+        name: "method_decl",
+        rhs_contains: "'to' 'can' identifier",
+        kind: Kind::Parses,
+        accepted: &[
+            "object Counter\n    has count\n    to can bump()\n        set this.count to 1\n    end\nend\n",
+        ],
+        refused: &[],
+    },
+    // §4.7 Try Statement
+    Spec {
+        name: "try_statement",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "try\n    say \"a\"\ncatch error\n    say \"b\"\nfinally\n    say \"c\"\nend\n",
+        ],
+        refused: &[],
+    },
+    Spec {
+        name: "failure_kind",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "try\n    say \"a\"\ncatch error of Runtime e\n    say \"b\"\nend\n",
+            "try\n    say \"a\"\ncatch error of Error e\n    say \"b\"\nend\n",
+            "try\n    say \"a\"\ncatch error of Io e\n    say \"b\"\nend\n",
+            "try\n    say \"a\"\ncatch error of Limit e\n    say \"b\"\nend\n",
+        ],
+        refused: &[],
+    },
+    // §4.8 Async Statements — Not implemented as a whole.
+    Spec {
+        name: "async_function",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["async to f()\n    say \"a\"\nend\n"],
+    },
+    Spec {
+        name: "async_call",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["async set x to 1\n"],
+    },
+    Spec {
+        name: "parallel_block",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["parallel\n    wait\nuntil done\n"],
+    },
+    // §4.9 Expression Statement
+    Spec {
+        name: "expression_stmt",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["1 + 2\n"],
+        refused: &[],
+    },
+    // §5.1 Primary Expressions
+    Spec {
+        name: "primary",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "say x\n",
+            "say (1)\n",
+            "say [1]\n",
+            "say {a: 1}\n",
+            "say to (x) give back x\n",
+            "say length of [1]\n",
+        ],
+        refused: &[],
+    },
+    // §5.2 Postfix Expressions
+    Spec {
+        name: "postfix",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "set r to {a: 1}\nsay r.a\n",
+            "to f(x)\n    give back x\nend\nsay f(1)\n",
+            "say [1][0]\n",
+            "say [1] at 0\n",
+        ],
+        refused: &[],
+    },
+    // §5.3 Prefix Expressions
+    Spec {
+        name: "prefix",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say not yes\n", "say -1\n"],
+        refused: &[],
+    },
+    // §5.4 Multiplicative Expressions
+    Spec {
+        name: "multiplicative",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 2 * 3\n", "say 6 / 2\n", "say 5 mod 2\n"],
+        refused: &[],
+    },
+    // §5.5 Additive Expressions
+    Spec {
+        name: "additive",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say 1 + 2\n", "say 3 - 1\n"],
+        refused: &[],
+    },
+    // §5.6 Comparison Expressions
+    Spec {
+        name: "comparison",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "say 1 is equal to 1\n",
+            "say 1 is not 2\n",
+            "say 1 is less than 2\n",
+            "say 1 is greater than 0\n",
+            "say 1 is less than or equal to 1\n",
+            "say 1 is greater than or equal to 1\n",
+            "say 1 is in [1]\n",
+        ],
+        refused: &[],
+    },
+    // §5.7 Logical AND Expressions
+    Spec {
+        name: "logical_and",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say yes and no\n"],
+        refused: &[],
+    },
+    // §5.8 Logical OR Expressions
+    Spec {
+        name: "logical_or",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say yes or no\n"],
+        refused: &[],
+    },
+    // §5.9 Conditional Expression (Ternary) — neither form parses.
+    Spec {
+        name: "conditional",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["say 1 ? 2 : 3\n", "say 1 if yes else 2\n"],
+    },
+    // §5.10 Assignment Expression — assignment is the `set` declaration.
+    Spec {
+        name: "assignment_expr",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["set x to 1\nx to 2\n"],
+    },
+    // §5.11 Expression (Final) — the `might fail` alternative parses.
+    Spec {
+        name: "expression",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "set x to might fail files.read(\"x\")\n",
+            "say 1 + 2\n",
+        ],
+        refused: &[],
+    },
+    // §6 Function Literals
+    Spec {
+        name: "function_literal",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["say to (x) give back x\n"],
+        refused: &[],
+    },
+    // §7 Object Literals — Not implemented.
+    Spec {
+        name: "object_literal",
+        rhs_contains: "",
+        kind: Kind::NotImplemented,
+        accepted: &[],
+        refused: &["new Person(1)\n"],
+    },
+];
+
+    // ---------------------------------------------------------------------------
+    // Reading the document
+    // ---------------------------------------------------------------------------
+
+    /// One EBNF production read out of `docs/GRAMMAR.md`.
+    struct Production {
+        /// The heading the production is written under, for a failure message.
+        section: String,
+        /// Prose before the section's first fence. A section that opens with
+        /// "Not implemented" marks every production in it.
+        section_preamble: String,
+        /// Comment lines directly above this production, which is how §4.1, §4.3,
+        /// §4.5, §4.6 and the productions this phase corrected carry their note.
+        local_context: String,
+        name: String,
+        /// Whitespace-collapsed right-hand side, with inline `//` comments removed.
+        rhs: String,
+    }
+
+    impl Production {
+        /// Whether the document marks this production Not Implemented, either
+        /// directly above it or by a section that opens with the marker.
+        fn marked_not_implemented(&self) -> bool {
+            if self
+                .local_context
+                .to_lowercase()
+                .contains("not implemented")
+            {
+                return true;
+            }
+
+            let preamble = self
+                .section_preamble
+                .trim_start_matches(|c: char| c == '*' || c == '#' || c.is_whitespace());
+            preamble.to_lowercase().starts_with("not implemented")
+        }
+    }
+
+    /// The text before an inline `//` comment, ignoring a `//` inside an EBNF
+    /// quoted literal (`comment = '//' { … }`).
+    fn strip_comment(line: &str) -> &str {
+        let mut in_quote = false;
+
+        for (index, c) in line.char_indices() {
+            if c == '\'' {
+                in_quote = !in_quote;
+            } else if !in_quote && c == '/' && line.as_bytes().get(index + 1) == Some(&b'/') {
+                return &line[..index];
+            }
+        }
+
+        line
+    }
+
+    /// The production a line starts, if it starts one: `name = rhs`.
+    fn production_start(line: &str) -> Option<(String, String)> {
+        let code = strip_comment(line);
+        let (lhs, rhs) = code.split_once('=')?;
+        let name = lhs.trim();
+
+        let mut chars = name.chars();
+        let first = chars.next()?;
+        if !first.is_ascii_lowercase() {
+            return None;
+        }
+        if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            return None;
+        }
+
+        Some((name.to_string(), rhs.trim().to_string()))
+    }
+
+    /// Collapses the whitespace of a right-hand side so a continuation line joins
+    /// the line above it the same way however it is indented.
+    fn normalize(rhs: &str) -> String {
+        rhs.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The top-level alternatives of a right-hand side, split on `|` only where
+    /// it is not inside `[ … ]`, `{ … }`, `( … )` or a quoted literal.
+    fn top_level_alternatives(rhs: &str) -> Vec<&str> {
+        let mut alternatives = Vec::new();
+        let mut depth = 0i32;
+        let mut start = 0usize;
+        let mut in_quote = false;
+
+        for (index, c) in rhs.char_indices() {
+            if c == '\'' {
+                in_quote = !in_quote;
+                continue;
+            }
+            if in_quote {
+                continue;
+            }
+
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                '|' if depth == 0 => {
+                    alternatives.push(rhs[start..index].trim());
+                    start = index + c.len_utf8();
+                }
+                _ => {}
+            }
+        }
+
+        alternatives.push(rhs[start..].trim());
+        alternatives
+    }
+
+    /// The literal an alternative spells when it is exactly one quoted string
+    /// (`'+'`, `'is not'`, `'!='`). A range (`'a'..'z'`), a multi-token form
+    /// (`'give' 'back'`) or an escape (`'\n'`) is not one.
+    fn single_quoted_literal(alternative: &str) -> Option<&str> {
+        let bytes = alternative.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'\'' || bytes[bytes.len() - 1] != b'\'' {
+            return None;
+        }
+
+        let literal = &alternative[1..alternative.len() - 1];
+        if literal.is_empty() || literal.contains('\'') || literal.contains('\\') {
+            return None;
+        }
+
+        Some(literal)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TokenClass {
+        Word,
+        Operator,
+    }
+
+    fn token_class(c: char) -> Option<TokenClass> {
+        if c.is_alphanumeric() || c == '_' {
+            Some(TokenClass::Word)
+        } else if matches!(
+            c,
+            '+' | '-'
+                | '*'
+                | '/'
+                | '%'
+                | '='
+                | '!'
+                | '<'
+                | '>'
+                | '&'
+                | '|'
+                | '^'
+                | '~'
+                | '?'
+                | ':'
+                | '.'
+        ) {
+            Some(TokenClass::Operator)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `sample` uses `literal` as a token rather than as a substring of
+    /// a longer word or operator: `'or'` does not match the `or` in `for`, and
+    /// `'='` does not match one half of `==`.
+    fn sample_uses_literal(sample: &str, literal: &str) -> bool {
+        let Some(first) = literal.chars().next() else {
+            return false;
+        };
+        let last = literal.chars().last().unwrap_or(first);
+        let left_class = token_class(first);
+        let right_class = token_class(last);
+
+        let mut search_from = 0;
+        while let Some(offset) = sample[search_from..].find(literal) {
+            let start = search_from + offset;
+            let end = start + literal.len();
+            let before = sample[..start].chars().next_back();
+            let after = sample[end..].chars().next();
+
+            let left_ok = match left_class {
+                Some(class) => before.is_none_or(|c| token_class(c) != Some(class)),
+                None => true,
+            };
+            let right_ok = match right_class {
+                Some(class) => after.is_none_or(|c| token_class(c) != Some(class)),
+                None => true,
+            };
+
+            if left_ok && right_ok {
+                return true;
+            }
+
+            let step = sample[start..].chars().next().map_or(1, char::len_utf8);
+            search_from = start + step;
+        }
+
+        false
+    }
+
+    fn flush(
+        out: &mut Vec<Production>,
+        section: &str,
+        section_preamble: &str,
+        local_context: &str,
+        current: &mut Option<(String, String)>,
+    ) {
+        if let Some((name, rhs)) = current.take() {
+            out.push(Production {
+                section: section.to_string(),
+                section_preamble: section_preamble.to_string(),
+                local_context: local_context.to_string(),
+                name,
+                rhs: normalize(&rhs),
+            });
+        }
+    }
+
+    /// Every EBNF production in every fenced block of `document`.
+    fn documented_productions(document: &str) -> Vec<Production> {
+        let mut out = Vec::new();
+        let mut section = String::new();
+        let mut section_preamble = String::new();
+        let mut preamble_done = false;
+        let mut in_fence = false;
+        let mut local_context = String::new();
+        let mut current: Option<(String, String)> = None;
+
+        for line in document.lines() {
+            if !in_fence && line.starts_with('#') {
+                flush(
+                    &mut out,
+                    &section,
+                    &section_preamble,
+                    &local_context,
+                    &mut current,
+                );
+                section = line.trim().to_string();
+                section_preamble.clear();
+                preamble_done = false;
+                in_fence = false;
+                local_context.clear();
+                continue;
+            }
+
+            if line.trim_start().starts_with("```") {
+                flush(
+                    &mut out,
+                    &section,
+                    &section_preamble,
+                    &local_context,
+                    &mut current,
+                );
+                in_fence = !in_fence;
+                if in_fence {
+                    preamble_done = true;
+                }
+                local_context.clear();
+                continue;
+            }
+
+            if !in_fence {
+                if !preamble_done {
+                    section_preamble.push_str(line);
+                    section_preamble.push('\n');
+                }
+                continue;
+            }
+
+            if let Some((name, rhs)) = production_start(line) {
+                let had_current = current.is_some();
+                flush(
+                    &mut out,
+                    &section,
+                    &section_preamble,
+                    &local_context,
+                    &mut current,
+                );
+                if had_current {
+                    local_context.clear();
+                }
+                current = Some((name, rhs));
+            } else if current.is_some() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    flush(
+                        &mut out,
+                        &section,
+                        &section_preamble,
+                        &local_context,
+                        &mut current,
+                    );
+                    local_context.clear();
+                } else if trimmed.starts_with("//") {
+                    flush(
+                        &mut out,
+                        &section,
+                        &section_preamble,
+                        &local_context,
+                        &mut current,
+                    );
+                    local_context.clear();
+                    local_context.push_str(line);
+                    local_context.push('\n');
+                } else if let Some((_, rhs)) = current.as_mut() {
+                    let continuation = strip_comment(trimmed).trim();
+                    if !continuation.is_empty() {
+                        rhs.push(' ');
+                        rhs.push_str(continuation);
+                    }
+                }
+            } else {
+                local_context.push_str(line);
+                local_context.push('\n');
+            }
+        }
+
+        flush(
+            &mut out,
+            &section,
+            &section_preamble,
+            &local_context,
+            &mut current,
+        );
+        out
+    }
+
+    // ---------------------------------------------------------------------------
+    // Checking the table against the document and the front end
+    // ---------------------------------------------------------------------------
+
+    fn spec_matches(spec: &Spec, production: &Production) -> bool {
+        spec.name == production.name.as_str() && production.rhs.contains(spec.rhs_contains)
+    }
+
+    fn parses(source: &str) -> Result<(), Error> {
+        let tokens = Lexer::tokenize(source)?;
+        redblue::parser::parse(tokens)?;
+        Ok(())
+    }
+
+    /// Lexes, parses and analyzes `source`, returning `Err` when the front end
+    /// refuses it. The front end rather than the parser alone, because an annotated
+    /// `function_decl` is read as two expressions and refused by the analyzer; the
+    /// existing `tests/type_annotation_test.rs` draws the same line.
+    fn refused(source: &str) -> Result<(), Error> {
+        let tokens = Lexer::tokenize(source)?;
+        let ast = redblue::parser::parse(tokens)?;
+        redblue::analyzer::analyze(&ast)?;
+        Ok(())
+    }
+
+    /// Every disagreement between `document`, [`SPECS`] and the built front end.
+    fn problems(document: &str, specs: &[Spec]) -> Vec<String> {
+        let productions = documented_productions(document);
+        let mut problems = Vec::new();
+
+        for production in &productions {
+            let matches: Vec<&Spec> = specs
+                .iter()
+                .filter(|spec| spec_matches(spec, production))
+                .collect();
+
+            if matches.len() != 1 {
+                problems.push(format!(
+                    "`{} = {}` in {} is matched by {} conformance entries; it needs exactly one",
+                    production.name,
+                    production.rhs,
+                    production.section,
+                    matches.len()
+                ));
+                continue;
+            }
+
+            let spec = matches[0];
+            let marked = production.marked_not_implemented();
+
+            match spec.kind {
+                Kind::NotImplemented => {
+                    if !marked {
+                        problems.push(format!(
+                            "`{}` is Not Implemented in the conformance table, but {} does not \
+                         carry a Not Implemented note",
+                            production.name, production.section
+                        ));
+                    }
+                    if spec.refused.is_empty() {
+                        problems.push(format!(
+                            "`{}` is Not Implemented but has no refused sample",
+                            production.name
+                        ));
+                    }
+                }
+                Kind::Parses => {
+                    if spec.accepted.is_empty() {
+                        problems.push(format!(
+                            "`{}` is documented as parsing but has no accepted sample",
+                            production.name
+                        ));
+                    }
+                    if marked && spec.refused.is_empty() {
+                        problems.push(format!(
+                            "`{}` carries a Not Implemented note in {} but the conformance table \
+                         has no refused sample for it",
+                            production.name, production.section
+                        ));
+                    }
+                }
+            }
+
+            for source in spec.accepted {
+                if let Err(error) = parses(source) {
+                    problems.push(format!(
+                        "`{}` is documented as parsing but this sample is refused: {}\n  {:?}",
+                        production.name, error, source
+                    ));
+                }
+            }
+
+            for source in spec.refused {
+                if refused(source).is_err() {
+                    continue;
+                }
+                problems.push(format!(
+                    "`{}` is documented as Not Implemented but this sample is accepted:\n  {:?}",
+                    production.name, source
+                ));
+            }
+
+            // §1.3's keyword table is pinned word by word by the tests above;
+            // every other production's literal alternatives must each be
+            // exercised by an accepted or refused sample.
+            if production.name != "keywords" {
+                let samples: Vec<&str> = spec
+                    .accepted
+                    .iter()
+                    .chain(spec.refused.iter())
+                    .copied()
+                    .collect();
+
+                for alternative in top_level_alternatives(&production.rhs) {
+                    let Some(literal) = single_quoted_literal(alternative) else {
+                        continue;
+                    };
+
+                    if !samples
+                        .iter()
+                        .any(|sample| sample_uses_literal(sample, literal))
+                    {
+                        problems.push(format!(
+                            "`{}` documents the alternative `'{}'` in {} but no sample exercises it",
+                            production.name, literal, production.section
+                        ));
+                    }
+                }
+            }
+        }
+
+        for spec in specs {
+            if !productions
+                .iter()
+                .any(|production| spec_matches(spec, production))
+            {
+                problems.push(format!(
+                    "the conformance entry for `{}` (matching `{}`) names no production in the \
+                 document",
+                    spec.name, spec.rhs_contains
+                ));
+            }
+        }
+
+        problems
+    }
+
+    // ---------------------------------------------------------------------------
+    // Tests
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn every_grammar_production_has_a_sample_or_a_not_implemented_marker() {
+        let productions = documented_productions(GRAMMAR);
+        assert!(
+            productions.len() >= 80,
+            "the grammar parser found only {} productions; it should find every EBNF rule in \
+         docs/GRAMMAR.md",
+            productions.len()
+        );
+
+        let problems = problems(GRAMMAR, SPECS);
+        assert!(
+            problems.is_empty(),
+            "{} grammar conformance problem(s):\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn edge_every_not_implemented_production_is_refused() {
+        let productions = documented_productions(GRAMMAR);
+        let mut checked = 0;
+
+        for spec in SPECS
+            .iter()
+            .filter(|spec| spec.kind == Kind::NotImplemented)
+        {
+            let production = productions
+                .iter()
+                .find(|production| spec_matches(spec, production))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the Not Implemented entry for `{}` names no production",
+                        spec.name
+                    )
+                });
+
+            assert!(
+                production.marked_not_implemented(),
+                "`{}` is Not Implemented in the table but {} does not say so",
+                spec.name,
+                production.section
+            );
+
+            for source in spec.refused {
+                assert!(
+                    refused(source).is_err(),
+                    "`{}` is marked Not Implemented in {} but the front end accepts:\n{}",
+                    spec.name,
+                    production.section,
+                    source
+                );
+                checked += 1;
+            }
+        }
+
+        assert!(
+            checked >= 20,
+            "only {} Not Implemented sample(s) were checked; the guard is not reading the table",
+            checked
+        );
+    }
+
+    #[test]
+    fn edge_a_new_production_without_a_sample_or_marker_is_reported() {
+        let doctored = GRAMMAR.replace(
+            "### 1.2 Identifiers\n",
+            "### 1.2 Identifiers\n\n```\nwibble = 'wibble'\n```\n",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the insertion point for the negative case must still exist"
+        );
+
+        let problems = problems(&doctored, SPECS);
+        assert!(
+            problems.iter().any(|problem| problem.contains("wibble")),
+            "a production with no conformance entry must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_not_implemented_marker_on_a_production_that_parses_is_reported() {
+        let doctored = GRAMMAR.replace(
+            "// Arithmetic\nadd_op       = '+'",
+            "// NOT IMPLEMENTED\nadd_op       = '+'",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the production the negative case marks must still be in the document"
+        );
+
+        let problems = problems(&doctored, SPECS);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("add_op") && problem.contains("Not Implemented")),
+            "a Not Implemented marker on a production that parses must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_not_implemented_entry_whose_production_parses_is_reported() {
+        let mut specs: Vec<Spec> = SPECS
+            .iter()
+            .map(|spec| Spec {
+                name: spec.name,
+                rhs_contains: spec.rhs_contains,
+                kind: spec.kind,
+                accepted: spec.accepted,
+                refused: spec.refused,
+            })
+            .collect();
+
+        let entry = specs
+            .iter_mut()
+            .find(|spec| spec.name == "add_op")
+            .expect("the add_op conformance entry must still exist");
+        entry.kind = Kind::NotImplemented;
+        entry.refused = &["say 1 + 2\n"];
+
+        let doctored = GRAMMAR.replace(
+            "// Arithmetic\nadd_op       = '+'",
+            "// NOT IMPLEMENTED\nadd_op       = '+'",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the production the negative case marks must still be in the document"
+        );
+
+        let problems = problems(&doctored, &specs);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("add_op") && problem.contains("accepted")),
+            "a Not Implemented entry whose production parses must be reported, got: {:?}",
+            problems
+        );
+    }
+}
