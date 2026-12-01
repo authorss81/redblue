@@ -1141,8 +1141,8 @@ mod grammar_conformance {
         name: "in_op",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["say 1 is in [1]\n", "for each x in [1]\n    say x\nend\n"],
-        refused: &[],
+        accepted: &["say 1 is in [1]\n"],
+        refused: &["say 1 in [1]\n"],
     },
     Spec {
         name: "has_op",
@@ -1539,7 +1539,7 @@ mod grammar_conformance {
         name: "prefix",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["say not yes\n", "say -1\n"],
+        accepted: &["say not yes\n", "say !yes\n", "say -1\n"],
         refused: &[],
     },
     // §5.4 Multiplicative Expressions
@@ -1564,7 +1564,9 @@ mod grammar_conformance {
         rhs_contains: "",
         kind: Kind::Parses,
         accepted: &[
+            "say 1 is 1\n",
             "say 1 is equal to 1\n",
+            "say 1 = 1\n",
             "say 1 is not 2\n",
             "say 1 is less than 2\n",
             "say 1 is greater than 0\n",
@@ -1578,7 +1580,7 @@ mod grammar_conformance {
             "say 1 <= 1\n",
             "say 1 >= 1\n",
         ],
-        refused: &[],
+        refused: &["say 1 in [1]\n"],
     },
     // §5.7 Logical AND Expressions
     Spec {
@@ -1692,23 +1694,35 @@ mod grammar_conformance {
             })
         }
 
-        /// The literals a partial note names in backticks, restricted to the
+        /// The literals a partial note says are not read, restricted to the
         /// production's own literals so prose cannot excuse an unrelated token.
+        ///
+        /// Only the spelling the note reports as unread (`isnt`, `&&`, `||`) is
+        /// exempt. A token the note merely tells the reader to write instead
+        /// (`is not`, `!=`, `and`, `or`) is an implemented spelling and must
+        /// still be exercised by an accepted sample.
         fn noted_literals(&self) -> Vec<&str> {
             let literals = exercised_literals(&self.rhs);
             let mut out = Vec::new();
-            let mut rest = self.local_context.as_str();
 
-            while let Some(start) = rest.find('`') {
-                let after_open = &rest[start + 1..];
-                let Some(end) = after_open.find('`') else {
-                    break;
+            for line in self.local_context.lines() {
+                let lower = line.to_lowercase();
+                let Some(unread_at) = lower.find("not read") else {
+                    continue;
                 };
-                let candidate = &after_open[..end];
-                if literals.contains(&candidate) {
-                    out.push(candidate);
+                let mut rest = &line[..unread_at];
+
+                while let Some(start) = rest.find('`') {
+                    let after_open = &rest[start + 1..];
+                    let Some(end) = after_open.find('`') else {
+                        break;
+                    };
+                    let candidate = &after_open[..end];
+                    if literals.contains(&candidate) && !out.contains(&candidate) {
+                        out.push(candidate);
+                    }
+                    rest = &after_open[end + 1..];
                 }
-                rest = &after_open[end + 1..];
             }
 
             out
@@ -2003,7 +2017,8 @@ mod grammar_conformance {
         ("or", "or_op"),
         ("not", "not_op"),
         ("!", "not_op"),
-        ("in", "in_op"),
+        ("is in", "in_op"),
+        ("in", "for_statement"),
         ("has", "has_op"),
         ("of", "of_op"),
         ("to", "to_op"),
@@ -2110,6 +2125,117 @@ mod grammar_conformance {
                     "the front end reads `{}` but no `{}` production documents it",
                     spelling, production_name
                 ));
+            }
+        }
+
+        problems
+    }
+
+    /// The expression production that must compose each operator production.
+    ///
+    /// A spelling belongs to one operator production (§1.5), and the expression
+    /// grammar above must reference that production rather than restating a
+    /// subset of its spellings. This is the direction that let bare `is` go
+    /// missing from `comparison`: `eq_op` documented it, nothing referenced
+    /// `eq_op`, and the literal scan was satisfied by the orphaned production.
+    const EXPRESSION_OPERATOR_CONSUMERS: &[(&str, &str)] = &[
+        ("add_op", "additive"),
+        ("sub_op", "additive"),
+        ("mul_op", "multiplicative"),
+        ("div_op", "multiplicative"),
+        ("mod_op", "multiplicative"),
+        ("eq_op", "comparison"),
+        ("neq_op", "comparison"),
+        ("lt_op", "comparison"),
+        ("lte_op", "comparison"),
+        ("gt_op", "comparison"),
+        ("gte_op", "comparison"),
+        ("in_op", "comparison"),
+        ("and_op", "logical_and"),
+        ("or_op", "logical_or"),
+        ("not_op", "prefix"),
+    ];
+
+    /// Every operator production an expression production must compose, and
+    /// every accepted spelling of that operator that the expression production
+    /// must accept in one of its own samples.
+    fn operator_composition_problems(document: &str, specs: &[Spec]) -> Vec<String> {
+        let productions = documented_productions(document);
+        let spellings = documented_operator_spellings(&productions);
+        let mut problems = Vec::new();
+
+        for (operator, consumer) in EXPRESSION_OPERATOR_CONSUMERS {
+            let Some(operator_production) = productions
+                .iter()
+                .find(|production| production.name == *operator)
+            else {
+                problems.push(format!(
+                    "the expression operator `{}` has no production in docs/GRAMMAR.md",
+                    operator
+                ));
+                continue;
+            };
+            let Some(operator_spec) = specs.iter().find(|spec| spec.name == *operator) else {
+                problems.push(format!(
+                    "the expression operator `{}` has no conformance entry",
+                    operator
+                ));
+                continue;
+            };
+            let Some(consumer_spec) = specs.iter().find(|spec| spec.name == *consumer) else {
+                problems.push(format!(
+                    "`{}` consumes `{}` but has no conformance entry",
+                    consumer, operator
+                ));
+                continue;
+            };
+
+            let consumers: Vec<&Production> = productions
+                .iter()
+                .filter(|production| production.name == *consumer)
+                .collect();
+            if consumers.is_empty() {
+                problems.push(format!(
+                    "`{}` consumes `{}` but has no production in docs/GRAMMAR.md",
+                    consumer, operator
+                ));
+                continue;
+            }
+
+            let composed = consumers.iter().any(|production| {
+                nonterminal_references(&production.rhs)
+                    .iter()
+                    .any(|reference| reference == operator)
+            });
+            if !composed {
+                problems.push(format!(
+                    "`{}` does not reference the `{}` production, so it restates or drops the \
+                 operator's spellings instead of composing them",
+                    consumer, operator
+                ));
+            }
+
+            for literal in exercised_literals(&operator_production.rhs) {
+                let accepted_literal = operator_spec
+                    .accepted
+                    .iter()
+                    .any(|sample| sample_uses_operator_spelling(sample, literal, &spellings));
+                if !accepted_literal {
+                    // A refused or partial spelling is accounted for by the
+                    // operator's own note; the consumer cannot accept it.
+                    continue;
+                }
+                let consumer_accepts = consumer_spec
+                    .accepted
+                    .iter()
+                    .any(|sample| sample_uses_operator_spelling(sample, literal, &spellings));
+                if !consumer_accepts {
+                    problems.push(format!(
+                        "`{}` documents `'{}'` in `{}` but the `{}` expression production never \
+                     accepts that spelling",
+                        operator, literal, operator, consumer
+                    ));
+                }
             }
         }
 
@@ -2379,35 +2505,56 @@ mod grammar_conformance {
         }
     }
 
-    /// Whether `sample` uses `literal` as a token rather than as a substring of
-    /// a longer word or operator: `'or'` does not match the `or` in `for`, and
-    /// `'='` does not match one half of `==`.
-    fn sample_uses_literal(sample: &str, literal: &str) -> bool {
+    /// Whether `sample[start..end]` sits on token boundaries for `literal`.
+    fn literal_on_token_boundaries(sample: &str, start: usize, end: usize, literal: &str) -> bool {
         let Some(first) = literal.chars().next() else {
             return false;
         };
         let last = literal.chars().last().unwrap_or(first);
-        let left_class = token_class(first);
-        let right_class = token_class(last);
+        let before = sample[..start].chars().next_back();
+        let after = sample[end..].chars().next();
 
+        let left_ok = match token_class(first) {
+            Some(class) => before.is_none_or(|c| token_class(c) != Some(class)),
+            None => true,
+        };
+        let right_ok = match token_class(last) {
+            Some(class) => after.is_none_or(|c| token_class(c) != Some(class)),
+            None => true,
+        };
+
+        left_ok && right_ok
+    }
+
+    /// Whether `sample` uses exactly `literal` as an operator, rather than as
+    /// the start of a longer operator spelling such as `is` in `is not` or
+    /// `is in`.
+    ///
+    /// The candidate spellings are matched longest first: an occurrence of
+    /// `literal` on token boundaries is shadowed when a longer spelling that
+    /// starts with it also matches at the same position. Free-text containment
+    /// alone would let a longer operator stand in for a shorter one.
+    fn sample_uses_operator_spelling(sample: &str, literal: &str, spellings: &[String]) -> bool {
         let mut search_from = 0;
         while let Some(offset) = sample[search_from..].find(literal) {
             let start = search_from + offset;
             let end = start + literal.len();
-            let before = sample[..start].chars().next_back();
-            let after = sample[end..].chars().next();
 
-            let left_ok = match left_class {
-                Some(class) => before.is_none_or(|c| token_class(c) != Some(class)),
-                None => true,
-            };
-            let right_ok = match right_class {
-                Some(class) => after.is_none_or(|c| token_class(c) != Some(class)),
-                None => true,
-            };
-
-            if left_ok && right_ok {
-                return true;
+            if literal_on_token_boundaries(sample, start, end, literal) {
+                let shadowed = spellings.iter().any(|spelling| {
+                    spelling.len() > literal.len()
+                        && spelling.starts_with(literal)
+                        && sample[start..].starts_with(spelling.as_str())
+                        && literal_on_token_boundaries(
+                            sample,
+                            start,
+                            start + spelling.len(),
+                            spelling,
+                        )
+                });
+                if !shadowed {
+                    return true;
+                }
             }
 
             let step = sample[start..].chars().next().map_or(1, char::len_utf8);
@@ -2415,6 +2562,24 @@ mod grammar_conformance {
         }
 
         false
+    }
+
+    /// Every operator spelling the document's expression productions accept,
+    /// longest first so a shorter spelling can tell it is being shadowed.
+    fn documented_operator_spellings(productions: &[Production]) -> Vec<String> {
+        let mut spellings: Vec<String> = productions
+            .iter()
+            .filter(|production| {
+                EXPRESSION_OPERATOR_CONSUMERS
+                    .iter()
+                    .any(|(operator, _)| production.name == *operator)
+            })
+            .flat_map(|production| exercised_literals(&production.rhs))
+            .map(str::to_string)
+            .collect();
+        spellings.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        spellings.dedup();
+        spellings
     }
 
     fn flush(
@@ -2557,13 +2722,12 @@ mod grammar_conformance {
         spec.name == production.name.as_str() && production.rhs.contains(spec.rhs_contains)
     }
 
-    /// Lexes and parses `source`, returning `Err` when the syntactic front end
-    /// refuses it. Accepted samples are syntax checks; see [`refused`] for the
-    /// full front end that refused samples go through.
+    /// Lexes, parses and analyzes `source`, returning `Err` when the front end
+    /// refuses it. Accepted samples clear the same full front end that refused
+    /// samples go through, so a sample that parses but is refused by the
+    /// analyzer cannot be counted as exercised.
     fn parses(source: &str) -> Result<(), Error> {
-        let tokens = Lexer::tokenize(source)?;
-        redblue::parser::parse(tokens)?;
-        Ok(())
+        refused(source)
     }
 
     /// Lexes, parses and analyzes `source`, returning `Err` when the front end
@@ -2577,9 +2741,25 @@ mod grammar_conformance {
         Ok(())
     }
 
+    /// The front end for an accepted sample. A production other than
+    /// `last_value` is analyzed as a standalone program; `last_value` is the
+    /// session's `$_`, so its sample runs through the session front end with
+    /// that name bound, exactly as a REPL line would.
+    fn accepted(source: &str, production: &str) -> Result<(), Error> {
+        if production != "last_value" {
+            return refused(source);
+        }
+
+        let tokens = Lexer::tokenize(source)?;
+        let ast = redblue::parser::parse(tokens)?;
+        redblue::analyzer::analyze_with_bound_names(&ast, &["$_".to_string()])?;
+        Ok(())
+    }
+
     /// Every disagreement between `document`, [`SPECS`] and the built front end.
     fn problems(document: &str, specs: &[Spec]) -> Vec<String> {
         let productions = documented_productions(document);
+        let spellings = documented_operator_spellings(&productions);
         let mut problems = Vec::new();
 
         for production in &productions {
@@ -2640,8 +2820,10 @@ mod grammar_conformance {
                         ));
                     }
                     if production.blanket_not_implemented() {
-                        if let Some(source) =
-                            spec.accepted.iter().find(|source| parses(source).is_ok())
+                        if let Some(source) = spec
+                            .accepted
+                            .iter()
+                            .find(|source| accepted(source, &production.name).is_ok())
                         {
                             problems.push(format!(
                                 "`{}` carries a blanket Not Implemented note in {} but this \
@@ -2654,7 +2836,7 @@ mod grammar_conformance {
             }
 
             for source in spec.accepted {
-                if let Err(error) = parses(source) {
+                if let Err(error) = accepted(source, &production.name) {
                     problems.push(format!(
                         "`{}` is documented as parsing but this sample is refused: {}\n  {:?}",
                         production.name, error, source
@@ -2690,11 +2872,11 @@ mod grammar_conformance {
                     let accepted_uses = spec
                         .accepted
                         .iter()
-                        .any(|sample| sample_uses_literal(sample, literal));
+                        .any(|sample| sample_uses_operator_spelling(sample, literal, &spellings));
                     let refused_uses = spec
                         .refused
                         .iter()
-                        .any(|sample| sample_uses_literal(sample, literal));
+                        .any(|sample| sample_uses_operator_spelling(sample, literal, &spellings));
                     let is_standalone = standalone.contains(&literal);
                     let note_names_literal =
                         annotated.contains(&literal) || noted.contains(&literal);
@@ -2739,6 +2921,8 @@ mod grammar_conformance {
                 ));
             }
         }
+
+        problems.extend(operator_composition_problems(document, specs));
 
         problems
     }
@@ -2838,10 +3022,96 @@ mod grammar_conformance {
     }
 
     #[test]
+    fn every_expression_operator_is_composed_by_its_expression_production() {
+        let problems = operator_composition_problems(GRAMMAR, SPECS);
+        assert!(
+            problems.is_empty(),
+            "{} expression operator(s) are not composed by the expression production that \
+         consumes them:\n{}",
+            problems.len(),
+            problems.join("\n")
+        );
+    }
+
+    #[test]
+    fn edge_an_operator_production_not_composed_by_its_expression_is_reported() {
+        let doctored = GRAMMAR.replace(
+            "                 | comparison eq_op additive            // equality\n",
+            "                 | comparison 'is equal to' additive    // equality\n",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the comparison production the negative case edits must still be in the document"
+        );
+
+        let problems = operator_composition_problems(&doctored, SPECS);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("comparison") && problem.contains("eq_op")),
+            "an expression production that stops referencing its operator production must be \
+         reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_composed_comparison_operator_without_an_operand_is_refused() {
+        for source in ["say 1 is\n", "say 1 <\n", "say 1 is in\n"] {
+            assert!(
+                parses(source).is_err(),
+                "a comparison operator must take its right-hand additive operand, but this \
+             sample parsed:\n  {:?}",
+                source
+            );
+        }
+    }
+
+    #[test]
+    fn edge_an_expression_production_that_drops_an_accepted_operator_spelling_is_reported() {
+        let mut specs = cloned_specs();
+        let comparison = specs
+            .iter_mut()
+            .find(|spec| spec.name == "comparison")
+            .expect("the comparison conformance entry must still exist");
+        comparison.accepted = &["say 1 == 1\n"];
+
+        let problems = operator_composition_problems(GRAMMAR, &specs);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("eq_op") && problem.contains("'is'")),
+            "an expression production whose samples no longer accept a spelling its operator \
+         production documents must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_bare_is_masked_by_longer_operators_is_reported() {
+        let mut specs = cloned_specs();
+        let comparison = specs
+            .iter_mut()
+            .find(|spec| spec.name == "comparison")
+            .expect("the comparison conformance entry must still exist");
+        comparison.accepted = &["say 1 is not 2\n"];
+
+        let problems = operator_composition_problems(GRAMMAR, &specs);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("eq_op") && problem.contains("'is'")),
+            "a sample that only spells `is` inside `is not` must not stand in for the bare `is` \
+         spelling, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
     fn edge_a_refused_trailing_comment_spelling_is_reported() {
         let doctored = GRAMMAR.replace(
-            "                 | logical_and 'and' comparison\n",
-            "                 | logical_and 'and' comparison       // &&\n",
+            "                 | logical_and and_op comparison\n",
+            "                 | logical_and and_op comparison       // &&\n",
         );
         assert_ne!(
             doctored, GRAMMAR,
@@ -3407,8 +3677,8 @@ mod grammar_conformance {
         for spec in SPECS {
             for source in spec.accepted {
                 assert!(
-                    parses(source).is_ok(),
-                    "`{}` lists an accepted sample the parser refuses:\n{:?}",
+                    accepted(source, spec.name).is_ok(),
+                    "`{}` lists an accepted sample the front end refuses:\n{:?}",
                     spec.name,
                     source
                 );
@@ -3639,6 +3909,67 @@ mod grammar_conformance {
                     && problem.contains("Not Implemented note does not name it")
             }),
             "a refused standalone alternative with no note naming it must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_malformed_refusal_cannot_exempt_an_implemented_spelling() {
+        let mut specs = cloned_specs();
+        let entry = specs
+            .iter_mut()
+            .find(|spec| spec.name == "neq_op")
+            .expect("the neq_op conformance entry must still exist");
+        entry.accepted = &["say 1 is not 2\n"];
+        entry.refused = &["say 1 isnt 2\n", "say 1 != \n"];
+
+        assert!(
+            refused("say 1 != \n").is_err(),
+            "the malformed inequality must be refused, so the refusal channel cannot hide it"
+        );
+
+        let problems = problems(GRAMMAR, &specs);
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("neq_op")
+                    && problem.contains("'!='")
+                    && (problem.contains("only a refused sample")
+                        || problem.contains("no accepted sample reads it"))
+            }),
+            "an implemented spelling pinned only by a malformed refused sample must be reported, \
+         got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_an_accepted_sample_the_analyzer_refuses_is_reported() {
+        let source = "say missing_name\n";
+        let tokens = Lexer::tokenize(source).expect("the sample must tokenize");
+        assert!(
+            redblue::parser::parse(tokens).is_ok(),
+            "the sample must parse so only the analyzer can refuse it"
+        );
+        assert!(
+            refused(source).is_err(),
+            "the analyzer must refuse the sample so the full front end is exercised"
+        );
+
+        let mut specs = cloned_specs();
+        let entry = specs
+            .iter_mut()
+            .find(|spec| spec.name == "add_op")
+            .expect("the add_op conformance entry must still exist");
+        entry.accepted = &["say missing_name\n"];
+
+        let problems = problems(GRAMMAR, &specs);
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("add_op")
+                    && problem.contains("documented as parsing")
+                    && problem.contains("refused")
+            }),
+            "an accepted sample the analyzer refuses must be reported, got: {:?}",
             problems
         );
     }
