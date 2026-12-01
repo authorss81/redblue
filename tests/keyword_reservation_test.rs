@@ -829,28 +829,35 @@ mod grammar_conformance {
     // fenced block in `docs/GRAMMAR.md`, and requires each one to have a single
     // entry in [`SPECS`] that says one of two things:
     //
-    // * `Kind::Parses` — at least one sample is accepted by the front end. If the
+    // * `Kind::Parses` — at least one sample is accepted by the parser. If the
     //   production's own note says part of it is Not Implemented, it also has a
     //   refused sample for that part, so a half-implemented production is written
     //   down honestly instead of being called working.
     // * `Kind::NotImplemented` — the production carries a Not Implemented note in
-    //   the document and every sample is refused by the front end. That is the
-    //   direction that keeps a marker from going stale into a lie: the day the
-    //   parser starts reading the form, the refusal sample stops failing and this
-    //   test goes red.
+    //   the document, has no accepted samples, and every refused sample is
+    //   refused by the front end. That is the direction that keeps a marker from
+    //   going stale into a lie: the day the parser starts reading the form, the
+    //   refusal sample stops failing and this test goes red. An accepted sample
+    //   on such an entry is reported even if some other sample is refused,
+    //   because the entry claims the whole production is unavailable.
     //
     // A production with no entry, or an entry whose production no longer exists,
     // is a failure. The checked-in negative cases below prove both directions:
     // adding a production without a sample or a marker is reported, and putting a
-    // Not Implemented marker on a production that parses is reported too.
+    // Not Implemented marker on a production that parses is reported too. A
+    // blanket marker is reported even when the entry also carries a refused
+    // alternative; only a note that names a refused form ("in the annotated
+    // form") is treated as a partial note on a production that parses.
     //
-    // A literal alternative is not left behind either: every top-level
-    // alternative that is exactly one quoted string (`'+'`, `'is not'`, `'!='`)
-    // must appear in an accepted or refused sample, so a production cannot pass
-    // on one spelling while another spelling it documents is refused. A refused
-    // sample on a `Kind::Parses` entry pins an alternative the document still
-    // lists but the front end refuses today; the day it parses, the sample stops
-    // being refused and the test goes red.
+    // A literal is not left behind either: every quoted word of two or more
+    // characters anywhere in a production (`'record'`, `'give back'`, `'extends'`)
+    // and every quoted literal at the top level (`'+'`, `'!='`, `'{'`) must
+    // appear in an accepted or refused sample, so a production cannot pass on
+    // one spelling while another spelling it documents is refused, nor carry a
+    // word the front end does not read. A refused sample on a `Kind::Parses`
+    // entry pins an alternative the document still lists but the front end
+    // refuses today; the day it parses, the sample stops being refused and the
+    // test goes red.
     //
     // The keyword table is untouched: `tests/keyword_reservation_test.rs` still
     // owns §1.3 and still runs beside this file.
@@ -925,6 +932,8 @@ mod grammar_conformance {
         accepted: &["set n to 1\n"],
         refused: &[],
     },
+    // `$_` is the session's last value, so the analyzer refuses it outside a
+    // session; this sample pins the lexer and parser spelling only.
     Spec {
         name: "last_value",
         rhs_contains: "",
@@ -1002,7 +1011,10 @@ mod grammar_conformance {
         rhs_contains: "",
         kind: Kind::Parses,
         accepted: &["say {a: 1}\n"],
-        refused: &[],
+        refused: &[
+            "set r to {\n    a: 1\n}\n",
+            "set r to record {x: 1}\n",
+        ],
     },
     Spec {
         name: "property",
@@ -1189,14 +1201,20 @@ mod grammar_conformance {
         rhs_contains: "",
         kind: Kind::NotImplemented,
         accepted: &[],
-        refused: &["set x : object Person to 1\n"],
+        refused: &[
+            "set x : object Person to 1\n",
+            "set x : object Person extends Base to 1\n",
+        ],
     },
     Spec {
         name: "function_type",
         rhs_contains: "",
         kind: Kind::NotImplemented,
         accepted: &[],
-        refused: &["set x : function to number to 1\n"],
+        refused: &[
+            "set x : function to number to 1\n",
+            "set x : function(number) to number to 1\n",
+        ],
     },
     Spec {
         name: "generic_type",
@@ -1224,7 +1242,7 @@ mod grammar_conformance {
         name: "import_statement",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["import files\n"],
+        accepted: &["import files\n", "import files as f\n"],
         refused: &[],
     },
     Spec {
@@ -1314,7 +1332,10 @@ mod grammar_conformance {
         name: "for_statement",
         rhs_contains: "'for' 'each' identifier 'from'",
         kind: Kind::Parses,
-        accepted: &["for each x from 1 to 3\n    say x\nend\n"],
+        accepted: &[
+            "for each x from 1 to 3\n    say x\nend\n",
+            "for each x from 1 to 3 by 1\n    say x\nend\n",
+        ],
         refused: &[],
     },
     Spec {
@@ -1389,7 +1410,10 @@ mod grammar_conformance {
         name: "object_decl",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["object Counter\n    has count\nend\n"],
+        accepted: &[
+            "object Counter\n    has count\nend\n",
+            "object Base\n    has n\nend\nobject Tally extends Base\n    has total\nend\n",
+        ],
         refused: &[],
     },
     Spec {
@@ -1427,6 +1451,7 @@ mod grammar_conformance {
         kind: Kind::Parses,
         accepted: &[
             "try\n    say \"a\"\ncatch error\n    say \"b\"\nfinally\n    say \"c\"\nend\n",
+            "try\n    say \"a\"\ncatch error of Runtime e\n    say \"b\"\nend\n",
         ],
         refused: &[],
     },
@@ -1478,7 +1503,7 @@ mod grammar_conformance {
         rhs_contains: "",
         kind: Kind::Parses,
         accepted: &[
-            "say x\n",
+            "set x to 1\nsay x\n",
             "say (1)\n",
             "say [1]\n",
             "say {a: 1}\n",
@@ -1588,7 +1613,10 @@ mod grammar_conformance {
         name: "function_literal",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["say to (x) give back x\n"],
+        accepted: &[
+            "say to (x) give back x\n",
+            "say to (x) give back x end\n",
+        ],
         refused: &[],
     },
     // §7 Object Literals — Not implemented.
@@ -1637,6 +1665,34 @@ mod grammar_conformance {
                 .trim_start_matches(|c: char| c == '*' || c == '#' || c.is_whitespace());
             preamble.to_lowercase().starts_with("not implemented")
         }
+
+        /// Whether the note names a form it refuses ("in the annotated form")
+        /// rather than refusing the whole production.
+        fn names_a_refused_form(&self) -> bool {
+            let note = format!(
+                "{}\n{}",
+                self.local_context.to_lowercase(),
+                self.section_preamble.to_lowercase()
+            );
+            note.contains("in the annotated form") || note.contains("in both forms")
+        }
+
+        /// Whether the note refuses the whole production rather than naming one
+        /// form (for example "in the annotated form") that is not read. A
+        /// partial note is honest on a production whose unannotated form parses;
+        /// a blanket marker on the same production is stale and must be reported
+        /// even when a refused alternative keeps the entry alive. The note must
+        /// name the refused form *and* the entry must pin both a form that
+        /// parses and one that is refused, so a stale marker that merely uses
+        /// the words "both forms" cannot pass as a partial note.
+        fn blanket_not_implemented(&self, spec: &Spec) -> bool {
+            if !self.marked_not_implemented() {
+                return false;
+            }
+
+            let pins_both_forms = !spec.accepted.is_empty() && !spec.refused.is_empty();
+            !(self.names_a_refused_form() && pins_both_forms)
+        }
     }
 
     /// The text before an inline `//` comment, ignoring a `//` inside an EBNF
@@ -1673,16 +1729,116 @@ mod grammar_conformance {
         Some((name.to_string(), rhs.trim().to_string()))
     }
 
+    /// Whether a line in a fence looks like it was meant to start a production,
+    /// even if [`production_start`] would not accept its name. This catches a
+    /// rule written with an uppercase letter, a hyphen or another `name = rhs`
+    /// spelling that the reader would otherwise drop silently.
+    fn production_candidate(line: &str) -> bool {
+        let code = strip_comment(line).trim();
+        let Some(first) = code.chars().next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return false;
+        }
+        code.contains('=')
+    }
+
+    /// The lines inside fenced blocks that look like productions, so the guard
+    /// can prove [`documented_productions`] did not skip one.
+    fn production_candidates(document: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut in_fence = false;
+
+        for line in document.lines() {
+            if line.trim_start().starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence && production_candidate(line) {
+                out.push(line.trim().to_string());
+            }
+        }
+
+        out
+    }
+
     /// Collapses the whitespace of a right-hand side so a continuation line joins
     /// the line above it the same way however it is indented.
     fn normalize(rhs: &str) -> String {
         rhs.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// The top-level alternatives of a right-hand side, split on `|` only where
-    /// it is not inside `[ … ]`, `{ … }`, `( … )` or a quoted literal.
-    fn top_level_alternatives(rhs: &str) -> Vec<&str> {
-        let mut alternatives = Vec::new();
+    /// Every quoted literal in a right-hand side that a sample has to exercise.
+    ///
+    /// A word of two or more characters is checked wherever it appears
+    /// (`'record'`, `'give back'`, `'extends'`), so a production cannot list a
+    /// word the parser does not read. At the top level every quoted literal is
+    /// checked, including a single punctuation mark (`'{'`, `'+'`, `'|'`), which
+    /// is where an alternative spelling lives. A single-letter word inside a
+    /// grouping (`'e'` in `exponent`, `'n'` in `escape`) is not a token a sample
+    /// can be expected to name on its own, and a range endpoint (`'a'..'z'`) is
+    /// not a token at all.
+    fn exercised_literals(rhs: &str) -> Vec<&str> {
+        let bytes = rhs.as_bytes();
+        let mut out = Vec::new();
+        let mut depth = 0i32;
+        let mut i = 0;
+
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    i += 1;
+                    continue;
+                }
+                b')' | b']' | b'}' => {
+                    depth -= 1;
+                    i += 1;
+                    continue;
+                }
+                b'\'' => {}
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            }
+
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end] != b'\'' {
+                end += 1;
+            }
+            if end >= bytes.len() {
+                break;
+            }
+
+            let literal = &rhs[start..end];
+            let before = rhs[..i].trim_end();
+            let after = rhs[end + 1..].trim_start();
+            let is_range = before.ends_with("..") || after.starts_with("..");
+            let is_multi_word = literal.chars().filter(|c| c.is_alphabetic()).count() > 1;
+
+            if !literal.is_empty()
+                && !literal.contains('\\')
+                && !is_range
+                && (is_multi_word || depth == 0)
+            {
+                out.push(literal);
+            }
+
+            i = end + 1;
+        }
+
+        out
+    }
+
+    /// The literals that are an entire top-level alternative of a right-hand
+    /// side (`'+'`, `'is not'`, `'!='`). A literal inside a larger alternative
+    /// is not one of these, so it cannot be dismissed as an unimplemented
+    /// spelling of the whole production.
+    fn standalone_alternatives(rhs: &str) -> Vec<&str> {
+        let mut out = Vec::new();
         let mut depth = 0i32;
         let mut start = 0usize;
         let mut in_quote = false;
@@ -1700,32 +1856,27 @@ mod grammar_conformance {
                 '(' | '[' | '{' => depth += 1,
                 ')' | ']' | '}' => depth -= 1,
                 '|' if depth == 0 => {
-                    alternatives.push(rhs[start..index].trim());
+                    push_standalone(&rhs[start..index], &mut out);
                     start = index + c.len_utf8();
                 }
                 _ => {}
             }
         }
 
-        alternatives.push(rhs[start..].trim());
-        alternatives
+        push_standalone(&rhs[start..], &mut out);
+        out
     }
 
-    /// The literal an alternative spells when it is exactly one quoted string
-    /// (`'+'`, `'is not'`, `'!='`). A range (`'a'..'z'`), a multi-token form
-    /// (`'give' 'back'`) or an escape (`'\n'`) is not one.
-    fn single_quoted_literal(alternative: &str) -> Option<&str> {
-        let bytes = alternative.as_bytes();
-        if bytes.len() < 2 || bytes[0] != b'\'' || bytes[bytes.len() - 1] != b'\'' {
-            return None;
+    fn push_standalone<'a>(alternative: &'a str, out: &mut Vec<&'a str>) {
+        let trimmed = alternative.trim();
+        if trimmed.len() < 2 || !trimmed.starts_with('\'') || !trimmed.ends_with('\'') {
+            return;
         }
 
-        let literal = &alternative[1..alternative.len() - 1];
-        if literal.is_empty() || literal.contains('\'') || literal.contains('\\') {
-            return None;
+        let literal = &trimmed[1..trimmed.len() - 1];
+        if !literal.is_empty() && !literal.contains('\'') && !literal.contains('\\') {
+            out.push(literal);
         }
-
-        Some(literal)
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1991,6 +2142,13 @@ mod grammar_conformance {
                             production.name
                         ));
                     }
+                    if !spec.accepted.is_empty() {
+                        problems.push(format!(
+                            "`{}` is Not Implemented but carries accepted sample(s); every \
+                         sample must be refused",
+                            production.name
+                        ));
+                    }
                 }
                 Kind::Parses => {
                     if spec.accepted.is_empty() {
@@ -2005,6 +2163,17 @@ mod grammar_conformance {
                          has no refused sample for it",
                             production.name, production.section
                         ));
+                    }
+                    if production.blanket_not_implemented(spec) {
+                        if let Some(source) =
+                            spec.accepted.iter().find(|source| parses(source).is_ok())
+                        {
+                            problems.push(format!(
+                                "`{}` carries a blanket Not Implemented note in {} but this \
+                             accepted sample parses:\n  {:?}",
+                                production.name, production.section, source
+                            ));
+                        }
                     }
                 }
             }
@@ -2029,27 +2198,37 @@ mod grammar_conformance {
             }
 
             // §1.3's keyword table is pinned word by word by the tests above;
-            // every other production's literal alternatives must each be
-            // exercised by an accepted or refused sample.
+            // every other production's documented literals must each be
+            // exercised by a sample, and a token inside a parsed production
+            // cannot be pinned only by a refusal.
             if production.name != "keywords" {
-                let samples: Vec<&str> = spec
-                    .accepted
-                    .iter()
-                    .chain(spec.refused.iter())
-                    .copied()
-                    .collect();
+                let standalone = standalone_alternatives(&production.rhs);
+                let partial_note = production.names_a_refused_form();
 
-                for alternative in top_level_alternatives(&production.rhs) {
-                    let Some(literal) = single_quoted_literal(alternative) else {
-                        continue;
-                    };
-
-                    if !samples
+                for literal in exercised_literals(&production.rhs) {
+                    let accepted_uses = spec
+                        .accepted
                         .iter()
-                        .any(|sample| sample_uses_literal(sample, literal))
+                        .any(|sample| sample_uses_literal(sample, literal));
+                    let refused_uses = spec
+                        .refused
+                        .iter()
+                        .any(|sample| sample_uses_literal(sample, literal));
+                    let is_standalone = standalone.contains(&literal);
+
+                    if !accepted_uses && !refused_uses {
+                        problems.push(format!(
+                            "`{}` documents the literal `'{}'` in {} but no sample exercises it",
+                            production.name, literal, production.section
+                        ));
+                    } else if !accepted_uses
+                        && spec.kind == Kind::Parses
+                        && !partial_note
+                        && !is_standalone
                     {
                         problems.push(format!(
-                            "`{}` documents the alternative `'{}'` in {} but no sample exercises it",
+                            "`{}` documents the literal `'{}'` in {} but only a refused sample \
+                         exercises it; a token inside a parsed production must be accepted",
                             production.name, literal, production.section
                         ));
                     }
@@ -2080,11 +2259,21 @@ mod grammar_conformance {
     #[test]
     fn every_grammar_production_has_a_sample_or_a_not_implemented_marker() {
         let productions = documented_productions(GRAMMAR);
+        let candidates = production_candidates(GRAMMAR);
         assert!(
             productions.len() >= 80,
             "the grammar parser found only {} productions; it should find every EBNF rule in \
          docs/GRAMMAR.md",
             productions.len()
+        );
+        assert_eq!(
+            productions.len(),
+            candidates.len(),
+            "the grammar parser read {} of the {} production-looking lines in docs/GRAMMAR.md; \
+         a line it does not recognize would otherwise be dropped without a conformance entry:\n{}",
+            productions.len(),
+            candidates.len(),
+            candidates.join("\n")
         );
 
         let problems = problems(GRAMMAR, SPECS);
@@ -2199,7 +2388,7 @@ mod grammar_conformance {
             .find(|spec| spec.name == "add_op")
             .expect("the add_op conformance entry must still exist");
         entry.kind = Kind::NotImplemented;
-        entry.refused = &["say 1 + 2\n"];
+        entry.refused = &["say 1 +\n"];
 
         let doctored = GRAMMAR.replace(
             "// Arithmetic\nadd_op       = '+'",
@@ -2216,6 +2405,248 @@ mod grammar_conformance {
                 .iter()
                 .any(|problem| problem.contains("add_op") && problem.contains("accepted")),
             "a Not Implemented entry whose production parses must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_blanket_not_implemented_marker_with_a_refused_alternative_is_reported() {
+        let doctored = GRAMMAR.replace(
+            "neq_op       = 'is not'",
+            "// NOT IMPLEMENTED\nneq_op       = 'is not'",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the production the negative case marks must still be in the document"
+        );
+
+        let problems = problems(&doctored, SPECS);
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("neq_op")
+                    && problem.contains("blanket Not Implemented")
+                    && problem.contains("accepted sample")
+            }),
+            "a blanket Not Implemented marker on a production whose accepted samples parse \
+         must be reported even when it also has a refused alternative, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_stale_marker_that_merely_says_both_forms_is_reported() {
+        let doctored = GRAMMAR.replace(
+            "// Arithmetic\nadd_op       = '+'",
+            "// NOT IMPLEMENTED: both forms are refused\nadd_op       = '+'",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the production the negative case marks must still be in the document"
+        );
+
+        let problems = problems(&doctored, SPECS);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("add_op") && problem.contains("Not Implemented")),
+            "a stale marker that uses the words `both forms` without naming the form it refuses \
+         must still be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_record_prefix_restored_to_the_document_is_reported() {
+        let doctored = GRAMMAR.replace(
+            "record_literal     = '{' [ property { ',' property } ] '}'",
+            "record_literal     = 'record' '{' [ property { ',' property } ] '}'",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the record literal production must still be in the document"
+        );
+
+        let problems = problems(&doctored, SPECS);
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("record_literal") && problem.contains("'record'")
+            }),
+            "a restored `record` prefix that no accepted sample reads must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_production_the_parser_does_not_recognize_is_reported() {
+        let doctored = GRAMMAR.replace(
+            "### 1.2 Identifiers\n",
+            "### 1.2 Identifiers\n\n```\nWibble = 'wibble'\n```\n",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the insertion point for the negative case must still exist"
+        );
+
+        let productions = documented_productions(&doctored);
+        let candidates = production_candidates(&doctored);
+        assert!(
+            candidates.iter().any(|line| line.contains("Wibble")),
+            "the candidate scan must see the production spelling the grammar parser drops"
+        );
+        assert_ne!(
+            productions.len(),
+            candidates.len(),
+            "a production written in a spelling the grammar parser does not recognize must be \
+         reported rather than silently skipped"
+        );
+    }
+
+    fn cloned_specs() -> Vec<Spec> {
+        SPECS
+            .iter()
+            .map(|spec| Spec {
+                name: spec.name,
+                rhs_contains: spec.rhs_contains,
+                kind: spec.kind,
+                accepted: spec.accepted,
+                refused: spec.refused,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_required_grammar_section_has_a_conformance_entry() {
+        let productions = documented_productions(GRAMMAR);
+
+        // The phase's definition of done names these four sections. A section
+        // that loses all of its productions, or a production that stops being
+        // matched by exactly one entry, is reported here rather than hiding
+        // behind the whole-document count in the test above.
+        for prefix in ["2.", "4.1", "4.3", "5."] {
+            let in_section: Vec<&Production> = productions
+                .iter()
+                .filter(|production| production.section.contains(prefix))
+                .collect();
+
+            assert!(
+                !in_section.is_empty(),
+                "no EBNF production found under section {} in docs/GRAMMAR.md",
+                prefix
+            );
+
+            for production in in_section {
+                let matches = SPECS
+                    .iter()
+                    .filter(|spec| spec_matches(spec, production))
+                    .count();
+                assert_eq!(
+                    matches, 1,
+                    "`{}` in {} is matched by {} conformance entries; it needs exactly one",
+                    production.name, production.section, matches
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edge_every_conformance_sample_matches_its_claim() {
+        let mut accepted_checked = 0;
+        let mut refused_checked = 0;
+
+        for spec in SPECS {
+            for source in spec.accepted {
+                assert!(
+                    parses(source).is_ok(),
+                    "`{}` lists an accepted sample the parser refuses:\n{:?}",
+                    spec.name,
+                    source
+                );
+                accepted_checked += 1;
+            }
+
+            for source in spec.refused {
+                assert!(
+                    refused(source).is_err(),
+                    "`{}` lists a refused sample the front end accepts:\n{:?}",
+                    spec.name,
+                    source
+                );
+                refused_checked += 1;
+            }
+        }
+
+        assert!(
+            accepted_checked >= 60,
+            "only {} accepted sample(s) were checked; the table is not being read",
+            accepted_checked
+        );
+        assert!(
+            refused_checked >= 20,
+            "only {} refused sample(s) were checked; the table is not being read",
+            refused_checked
+        );
+    }
+
+    #[test]
+    fn edge_an_accepted_sample_the_parser_refuses_is_reported() {
+        let mut specs = cloned_specs();
+        let entry = specs
+            .iter_mut()
+            .find(|spec| spec.name == "add_op")
+            .expect("the add_op conformance entry must still exist");
+        entry.accepted = &["say 1 +\n"];
+
+        assert!(
+            parses("say 1 +\n").is_err(),
+            "the replacement sample must actually be refused by the parser"
+        );
+
+        let problems = problems(GRAMMAR, &specs);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("add_op") && problem.contains("refused")),
+            "an accepted sample the parser refuses must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_an_entry_naming_no_production_is_reported() {
+        let mut specs = cloned_specs();
+        specs.push(Spec {
+            name: "wibble",
+            rhs_contains: "",
+            kind: Kind::Parses,
+            accepted: &["say 1\n"],
+            refused: &[],
+        });
+
+        let problems = problems(GRAMMAR, &specs);
+        assert!(
+            problems.iter().any(
+                |problem| problem.contains("wibble") && problem.contains("names no production")
+            ),
+            "an entry that names no production must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_a_not_implemented_entry_without_a_refused_sample_is_reported() {
+        let mut specs = cloned_specs();
+        let entry = specs
+            .iter_mut()
+            .find(|spec| spec.kind == Kind::NotImplemented)
+            .expect("a Not Implemented conformance entry must still exist");
+        entry.refused = &[];
+
+        let problems = problems(GRAMMAR, &specs);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("has no refused sample")),
+            "a Not Implemented entry with no refused sample must be reported, got: {:?}",
             problems
         );
     }

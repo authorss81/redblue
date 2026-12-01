@@ -100,7 +100,10 @@ nothing_literal   = 'nothing'
 // List literal
 list_literal       = '[' [ expression { ',' expression } ] ']'
 
-// Record literal
+// Record literal. The opening brace, every field and the closing brace must
+// share one line: a newline after `{` is refused with
+// `ParserError: Expected field name`, so write `{a: 1}` rather than spreading
+// the fields over several lines.
 record_literal     = '{' [ property { ',' property } ] '}'
 property           = identifier ':' expression
 ```

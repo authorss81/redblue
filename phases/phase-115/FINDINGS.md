@@ -2,7 +2,9 @@
 
 Work found while adding the grammar conformance guard that does **not** belong
 to this phase. Recorded for the auditor, per AGENTS.md § 1.7. Nothing below was
-fixed.
+fixed in the parser or `SPEC.md`; §3's documentation drift is now stated
+truthfully and pinned by the guard, while the underlying parser limitation
+remains open.
 
 ## 1. `SPEC.md` still shows the `record { … }` spelling
 
@@ -56,10 +58,12 @@ set r to {
 }
 ```
 
-is `ParserError: Expected field name` at the opening brace. The grammar does not
-state the one-line restriction, and the corrected production now matches the
-same-line form. This is a parser limitation, not a documentation one, and a
-fix belongs to whoever owns record literals.
+is `ParserError: Expected field name` at the opening brace. The grammar now states
+the one-line restriction beside `record_literal` and the conformance guard pins
+the multiline refusal with a refused sample, so the document no longer claims a
+form the parser refuses. The parser limitation itself is unchanged and a fix
+belongs to whoever owns record literals. Recorded as F-115-03 in
+`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 
 Reproduction:
 
