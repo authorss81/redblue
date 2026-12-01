@@ -371,6 +371,141 @@ fn edge_break_and_skip_still_control_only_their_loop_on_both_engines() {
 }
 
 #[test]
+fn give_back_leaves_the_remaining_blocks_on_both_engines() {
+    let unless_branch = "to f(flag)\n\
+         \x20   unless flag then\n\
+         \x20       give back \"unless\"\n\
+         \x20   end\n\
+         \x20   give back \"no\"\n\
+         end\n\
+         say f(no)\n\
+         say f(yes)\n";
+    both_print(unless_branch, &["unless", "no"]);
+
+    let catch_body = "to f()\n\
+         \x20   try\n\
+         \x20       set x to 1 / 0\n\
+         \x20   catch e\n\
+         \x20       give back \"catch\"\n\
+         \x20   end\n\
+         \x20   give back \"no\"\n\
+         end\n\
+         say f()\n";
+    both_print(catch_body, &["catch"]);
+
+    let finally_body = "to f()\n\
+         \x20   try\n\
+         \x20       say \"body\"\n\
+         \x20   finally\n\
+         \x20       give back \"finally\"\n\
+         \x20   end\n\
+         \x20   give back \"no\"\n\
+         end\n\
+         say f()\n";
+    both_print(finally_body, &["body", "finally"]);
+}
+
+#[test]
+fn return_leaves_each_loop_on_both_engines() {
+    let for_each = "to f()\n\
+         \x20   for each x in [1, 2, 3]\n\
+         \x20       if x is 2 then\n\
+         \x20           return x\n\
+         \x20       end\n\
+         \x20   end\n\
+         \x20   return 0\n\
+         end\n\
+         say f()\n";
+    both_print(for_each, &["2"]);
+
+    let for_range = "to f()\n\
+         \x20   for each i from 1 to 5\n\
+         \x20       if i is 3 then\n\
+         \x20           return i\n\
+         \x20       end\n\
+         \x20   end\n\
+         \x20   return 0\n\
+         end\n\
+         say f()\n";
+    both_print(for_range, &["3"]);
+
+    let while_loop = "to f()\n\
+         \x20   set i to 0\n\
+         \x20   while i < 10\n\
+         \x20       set i to i + 1\n\
+         \x20       if i is 4 then\n\
+         \x20           return i\n\
+         \x20       end\n\
+         \x20   end\n\
+         \x20   return 0\n\
+         end\n\
+         say f()\n";
+    both_print(while_loop, &["4"]);
+
+    let repeat = "to f()\n\
+         \x20   set i to 0\n\
+         \x20   repeat 10 times\n\
+         \x20       set i to i + 1\n\
+         \x20       if i is 5 then\n\
+         \x20           return i\n\
+         \x20       end\n\
+         \x20   end\n\
+         \x20   return 0\n\
+         end\n\
+         say f()\n";
+    both_print(repeat, &["5"]);
+}
+
+#[test]
+fn edge_give_back_in_a_catch_still_runs_the_finally_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   try\n\
+         \x20       set x to 1 / 0\n\
+         \x20   catch e\n\
+         \x20       give back \"catch\"\n\
+         \x20   finally\n\
+         \x20       say \"cleanup\"\n\
+         \x20   end\n\
+         \x20   give back \"after\"\n\
+         end\n\
+         say f()\n",
+        &["cleanup", "catch"],
+    );
+}
+
+#[test]
+fn edge_a_failing_return_expression_is_a_clean_error_on_both_engines() {
+    let source = "to f()\n\
+         \x20   if yes then\n\
+         \x20       give back 1 / 0\n\
+         \x20   end\n\
+         \x20   give back 0\n\
+         end\n\
+         say f()\n";
+    let tree = tree_walk(source);
+    let byte = bytecode(source);
+    assert!(
+        tree.value.is_err(),
+        "a failing return expression must be reported, not swallowed"
+    );
+    assert!(
+        byte.value.is_err(),
+        "the bytecode VM must report the same failure"
+    );
+    for (engine, outcome) in [("tree-walking", &tree), ("bytecode", &byte)] {
+        let error = outcome
+            .value
+            .as_ref()
+            .expect_err("the outcome was checked to be a failure");
+        assert!(
+            error.contains("Division by zero"),
+            "{engine} should name the failure: {error}"
+        );
+    }
+}
+
+#[test]
 fn recursive_function_without_a_base_case_still_reports_the_limit() {
     let source = "to forever(n)\n\
          \x20   give back forever(n + 1)\n\

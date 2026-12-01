@@ -4131,6 +4131,44 @@ mod tests {
     }
 
     #[test]
+    fn edge_give_back_is_one_statement_but_a_newline_separates_two() {
+        let program = parse(Lexer::tokenize("give back 5").expect("the source should lex"))
+            .expect("the pair should parse");
+        assert_eq!(
+            program.statements.len(),
+            1,
+            "the two words are one statement"
+        );
+        assert!(
+            matches!(
+                &program.statements[0].statement,
+                Statement::GiveBack(Some(_))
+            ),
+            "the value belongs to the `give back`, not to a following statement"
+        );
+
+        let program =
+            parse(Lexer::tokenize("give back\ngive back 5").expect("the source should lex"))
+                .expect("the two lines should parse");
+        assert_eq!(
+            program.statements.len(),
+            2,
+            "a newline keeps the two returns apart"
+        );
+        assert!(
+            matches!(&program.statements[0].statement, Statement::GiveBack(None)),
+            "the first line is a valueless return"
+        );
+        assert!(
+            matches!(
+                &program.statements[1].statement,
+                Statement::GiveBack(Some(_))
+            ),
+            "the second line keeps its value"
+        );
+    }
+
+    #[test]
     fn edge_dotted_import_is_a_parser_error() {
         let tokens = Lexer::tokenize("import math.sqrt as s").expect("the source should lex");
         assert!(matches!(parse(tokens), Err(Error::Parser(_, _))));

@@ -28,12 +28,12 @@ escape machinery would not have fixed the reproduction.
 
 | File | Lines | What |
 |---|---|---|
-| `src/parser.rs` | +9 | A `giveback` statement consumes an immediately following `giveback` token before reading the optional expression, so the two-word spelling is one `Statement::GiveBack`. |
+| `src/parser.rs` | +38 | A `giveback` statement consumes an immediately following `giveback` token before reading the optional expression, so the two-word spelling is one `Statement::GiveBack`. The resumed pass adds a parser unit test that pins one same-line pair as one statement and a newline-separated pair as two. |
 | `src/interpreter.rs` | +65 −? | Added `return_value: Option<Value>`; tells expression statements and every loop form to stop unwinding once a return is pending; `run_finally_body` saves, restores or supersedes a pending return; `call_user_function` saves the caller's return slot, captures the function's own return, restores the caller's slot, and answers the captured value. |
 | `src/bytecode/vm.rs` | +188 −? | Added `pending_return`, `return_target` and `Exit::Returned`; `drive` surfaces a pending return, `step_frames` unwinds before continuing, `finish_top_for_return` runs `finally` bodies innermost-first and delivers to the nearest call frame, and `return_value` now finds that frame. A return in `finally` overrides the suspended one; `handle_failure` propagates `Exit::Returned` unchanged. |
 | `src/formatter.rs` | +? −56 | Removed the old two-statement pair workaround and its split lines. A return now formats as one `give back` line at every nesting level, so the formatter settles on the new tree. |
 | `bootstrap/compiler.rb` | +14 −5 | The stage-2 parser consumes the second `giveback` token with the first, keeping stage 1 and stage 2 byte-identical on the compiler itself and on every corpus program. Stale workaround comments were corrected. |
-| `tests/return_unwind_test.rs` | new +390 | Nine tests, each run through both engines. |
+| `tests/return_unwind_test.rs` | new +525 | Thirteen tests, each run through both engines. |
 | `tests/bytecode_vm_test.rs` | +18 −? | Step budgets corrected for the now-single `give back` statement; the return test asserts the rest of the block does not run. |
 | `tests/formatter_test.rs` | +18 −? | The one-word `give`/`back 1` spellings are asserted to normalise to the two-word statement instead of being listed as self-formatting singletons. |
 | `src/repl/mod.rs` | +2 −2 | Tree-walker failure column moves from `2:10` to `2:5`, where the call statement now begins; bytecode's `2:1` stays. |
@@ -61,6 +61,11 @@ tree-walker contract. A valueless `give back`/`return` leaves the function with
 | `edge_return_in_both_branches_and_finally_on_both_engines` | a return in `finally` overrides the suspended return |
 | `edge_valueless_return_from_nested_block_is_nothing_on_both_engines` | valueless return from a nested block |
 | `edge_break_and_skip_still_control_only_their_loop_on_both_engines` | `break`/`skip` are not mistaken for returns |
+| `give_back_leaves_the_remaining_blocks_on_both_engines` | `give back` from `unless`, `catch` and `finally` |
+| `return_leaves_each_loop_on_both_engines` | `return` from `for each`, `for ... from`, `while` and `repeat` |
+| `edge_give_back_in_a_catch_still_runs_the_finally_on_both_engines` | a return out of `catch` still owes and runs `finally` |
+| `edge_a_failing_return_expression_is_a_clean_error_on_both_engines` | a failing return expression is reported, not swallowed |
+| `edge_give_back_is_one_statement_but_a_newline_separates_two` | parser: one same-line pair vs. two newline-separated returns |
 | `recursive_function_without_a_base_case_still_reports_the_limit` | runaway recursion still reports the depth limit |
 
 ## Gates
@@ -69,8 +74,8 @@ tree-walker contract. A valueless `give back`/`return` leaves the function with
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --lib` | 724 passed, 0 failed |
-| `cargo test --test return_unwind_test` | 9 passed, 0 failed |
+| `cargo test --lib` | 725 passed, 0 failed |
+| `cargo test --test return_unwind_test` | 13 passed, 0 failed |
 | `cargo test --test bytecode_vm_test` | 72 passed, 0 failed |
 | `cargo test --test differential_test every_corpus_program` | 3 passed, 0 failed |
 | `cargo test --test bootstrap_selfhost_test` | 32 passed, 0 failed |
@@ -79,9 +84,14 @@ tree-walker contract. A valueless `give back`/`return` leaves the function with
 | Tooling suites (`formatter`, `tooling_grammar`, `redblue_suite`) | 269 passed, 0 failed |
 | `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-127"` | clean |
 
-The full `cargo test --all-targets` suite was not run, per the task instruction to
-use targeted suites; every suite whose documented behaviour mentioned the old
-return semantics was run and updated only where it asserted the old answer.
+The resumed pass re-ran `cargo fmt`, `cargo clippy`, `cargo test --lib`,
+`cargo test --test return_unwind_test`, `cargo test --test differential_test
+every_corpus_program`, both bootstrap suites and the preflight. The impacted and
+tooling suite counts above are from the first pass and were not re-run in the
+resumed pass. The full `cargo test --all-targets` suite was not run, per the task
+instruction to use targeted suites; every suite whose documented behaviour
+mentioned the old return semantics was run and updated only where it asserted the
+old answer.
 
 ## Invariants touched
 
