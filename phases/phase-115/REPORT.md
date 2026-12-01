@@ -102,12 +102,11 @@ The new test fails on any production that has neither an accepted sample nor a N
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 724 passed, 0 failed |
-| cargo test --lib --bins + all 168 fast integration suites | 3247 passed, 0 failed |
 | cargo test --test keyword_reservation_test | 47 passed, 0 failed |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-115 | pass |
+| RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=027ebad ../rbops/verify.sh phase-115 | preflight clean |
 
-The three long-pole suites (`differential_test`, `bootstrap_selfhost_test`, `bootstrap_ship_test`) and the doc tests are left to the dispatcher, which runs the canonical gate immediately after this phase; the counts above are the exact observed output of the suites run here. The preflight was run with `RBOPS_BASE_REF=027ebad` (the parent of this work) so the diff-hygiene checks see the phase diff rather than an empty one.
+The remaining integration suites (including the long-pole `differential_test`, `bootstrap_selfhost_test` and `bootstrap_ship_test`) and the doc tests are left to the dispatcher, which runs the canonical gate immediately after this phase; the counts above are the exact observed output of the suites run here. The preflight was run with `RBOPS_BASE_REF=027ebad` (the parent of this work) so the diff-hygiene checks see the phase diff rather than an empty one.
 
 `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-115` passed the manifest, report and diff-hygiene checks; the dispatcher harvests `phases/phase-115/REPORT.md` into the pipeline root before the canonical gate.
 
