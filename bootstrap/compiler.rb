@@ -1300,7 +1300,9 @@ end
 // token that ends the block, with the newlines between them skipped. A loop, for
 // the same reason as `parse_statements`: the body can hold more statements than
 // the compiler's call-depth limit. `done` is a parameter alongside the position
-// and the body so a nested block's parse has its own loop state.
+// and the body so a nested block's parse has its own loop state, and the loop
+// counts nothing, so only block nesting consumes call depth, never the number
+// of statements in the body.
 to parse_block_body(tokens, pos, depth, stops)
     give back parse_block_statements(tokens, pos, depth, stops, [], no)
 end

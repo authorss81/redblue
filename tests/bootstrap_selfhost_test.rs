@@ -2890,3 +2890,116 @@ fn edge_a_flat_program_with_a_malformed_tail_is_refused() {
         run.stderr
     );
 }
+
+/// Past the call-depth limit, a loop that advanced by the wrong amount could
+/// drop a statement or emit two in the wrong order and still produce a file of
+/// the right shape. Each statement here prints its own index, so the output
+/// pins both the count and the order across the boundary.
+#[test]
+fn edge_a_flat_program_above_the_limit_keeps_every_statement_in_order() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for i in 0..count {
+        source.push_str(&format!("say {i}\n"));
+    }
+
+    let run = stage2("edge_flat_statement_order", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile {count} numbered statements:\n{}",
+        run.stderr
+    );
+
+    let path = scratch("edge_flat_statement_order.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run the {count}-statement program:\n{}",
+        ran.stderr
+    );
+    let actual: Vec<String> = ran.stdout.lines().map(str::to_owned).collect();
+    let expected: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+    assert_eq!(
+        actual, expected,
+        "the {count}-statement program did not print every index in order"
+    );
+}
+
+/// The last statement is itself a block. A loop that stopped after a block's
+/// closing token, instead of after `eof`, would lose nothing before the block
+/// but would still have to keep going past its many preceding statements.
+#[test]
+fn edge_a_flat_program_above_the_limit_ending_in_a_nested_block_compiles() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("if yes then\nsay 2\nend\n");
+
+    let run = stage2("edge_flat_ends_with_block", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile {count} statements ending in a block:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for {count} statements ending in a block"
+    );
+
+    let path = scratch("edge_flat_ends_with_block.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run the program ending in a block:\n{}",
+        ran.stderr
+    );
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        count + 1,
+        "the program ending in a block printed the wrong number of lines"
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some("2"),
+        "the block after {count} statements did not run"
+    );
+}
+
+/// A long valid prefix followed by an unclosed block must still be refused as a
+/// whole. The iterative loop may not accept the prefix and then treat `eof` as
+/// the block's missing `end`, and it may not write a partial `.rbc`.
+#[test]
+fn edge_a_flat_program_above_the_limit_with_an_unclosed_tail_block_is_refused() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("if yes then\nsay 2\n");
+
+    assert!(
+        redblue::compile_source(&source).is_err(),
+        "stage 1 accepted an unclosed block after {count} statements"
+    );
+
+    let run = stage2("edge_flat_unclosed_tail_block", &source);
+    assert!(
+        !run.succeeded,
+        "stage 2 accepted an unclosed block after {count} statements"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote a {} byte .rbc for a refused program",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused the program without saying so:\n{}",
+        run.stderr
+    );
+}
