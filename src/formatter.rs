@@ -224,56 +224,14 @@ impl Formatter {
     }
 
     /// Writes each statement on its own line, and the comments that precede it.
-    ///
-    /// `give back x` is one line of source but two statements in the tree: the
-    /// lexer reads `give` and `back` as the same token, so `give back` is a bare
-    /// `give` and the pair only reads back as the pair it was. A pair is
-    /// therefore printed on one line; a lone one is printed as the single token
-    /// it re-reads as (`give` or `back x`), because `give back` on a line of
-    /// its own would read back as two statements and the formatter would never
-    /// settle.
     fn format_statements(&mut self, body: &[Stmt]) {
-        let mut i = 0;
-        while i < body.len() {
-            let stmt = &body[i];
-            let bare = matches!(stmt.statement, Statement::GiveBack(None));
-            let next_give_back = if bare {
-                body.get(i + 1)
-                    .map(|next| matches!(next.statement, Statement::GiveBack(_)))
-                    .unwrap_or(false)
-            } else {
-                false
-            };
-
+        for stmt in body {
             self.emit_comments(stmt.span.line);
             self.last_line = self.last_line.max(stmt.span.line);
-
-            if bare && next_give_back {
-                self.write_indent();
-                self.write("give back");
-                if let Statement::GiveBack(Some(expr)) = &body[i + 1].statement {
-                    self.write(" ");
-                    self.format_expression(expr);
-                }
-                self.write_trailing_comment(stmt.span.line);
-                self.newline();
-                i += 2;
-                continue;
-            }
-
             self.write_indent();
-            match &stmt.statement {
-                // One token, so it reads back as the one statement it is.
-                Statement::GiveBack(None) => self.write("give"),
-                Statement::GiveBack(Some(expr)) => {
-                    self.write("back ");
-                    self.format_expression(expr);
-                }
-                _ => self.format_statement(stmt),
-            }
+            self.format_statement(stmt);
             self.write_trailing_comment(stmt.span.line);
             self.newline();
-            i += 1;
         }
     }
 
@@ -425,12 +383,10 @@ impl Formatter {
                     self.format_expression(e);
                 }
             }
-            Statement::GiveBack(expr) => {
-                self.write("give back");
-                if let Some(e) = expr {
-                    self.write(" ");
-                    self.format_expression(e);
-                }
+            Statement::GiveBack(None) => self.write("give back"),
+            Statement::GiveBack(Some(e)) => {
+                self.write("give back ");
+                self.format_expression(e);
             }
             Statement::Function {
                 name,

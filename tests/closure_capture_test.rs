@@ -18,9 +18,9 @@
 //!   escaped its defining activation reads its own environment, never a
 //!   same-named binding of whoever called it.
 //!
-//! Note on the programs below: `give back` does not leave a function, so a
-//! conditional result is computed into a variable and returned after the block.
-//! See FINDINGS.md.
+//! The programs below compute a conditional result into a variable and return
+//! once after the block. `give back` now leaves the function from inside the
+//! block too; the explicit single return keeps each closure body's answer clear.
 
 use redblue::Error;
 use redblue::Value;
