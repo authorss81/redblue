@@ -49,9 +49,11 @@ call frame still answers the value of the last statement, matching the previous
 tree-walker contract. A valueless `give back`/`return` leaves the function with
 `nothing`.
 
-The final resumed pass added three interpreter unit tests in `src/interpreter.rs`
-for the branch and nesting edge cases below, which also keeps the phase's
-`must_touch: [src/]` change in the working diff.
+This resumed pass added three interpreter unit tests in `src/interpreter.rs` for
+a nested function returning inside a `finally`, a valueless return out of a
+`repeat`, and a failing return expression inside a loop. Together with the
+earlier unit tests they cover the branch and nesting edge cases below and keep
+the phase's `must_touch: [src/]` change in the working diff.
 
 ## Tests added
 
@@ -84,6 +86,9 @@ for the branch and nesting edge cases below, which also keeps the phase's
 | `edge_a_return_in_either_branch_leaves_the_trailing_return_unreached` | both branches of one `if`, plus the trailing return that must not run |
 | `edge_a_give_back_inside_two_loops_returns_the_outer_answer` | nesting: a return two loops deep leaves both loops |
 | `edge_a_give_back_with_a_failing_expression_is_reported_at_the_call` | failure: a return expression that faults is reported at the call |
+| `edge_a_return_from_a_nested_function_inside_a_finally_leaves_only_that_function` | nesting: an inner function's return inside a `finally` does not replace the outer answer |
+| `edge_a_valueless_return_from_a_repeat_loop_answers_nothing` | empty: a valueless return out of a loop answers `nothing`, not the trailing value |
+| `edge_a_return_with_a_failing_expression_inside_a_loop_is_reported` | failure: a return expression that faults inside a loop is reported |
 
 ## Gates
 
@@ -91,7 +96,7 @@ for the branch and nesting edge cases below, which also keeps the phase's
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --lib` | 728 passed, 0 failed |
+| `cargo test --lib` | 731 passed, 0 failed |
 | `cargo test --test return_unwind_test` | 23 passed, 0 failed |
 | `cargo test --test bytecode_vm_test` | 72 passed, 0 failed |
 | `cargo test --test loop_control_test` | 70 passed, 0 failed |
@@ -101,7 +106,7 @@ for the branch and nesting edge cases below, which also keeps the phase's
 | `cargo test --test closure_capture_test` | 26 passed, 0 failed |
 | `cargo test --test bootstrap_selfhost_test` | 32 passed, 0 failed |
 | `cargo test --test bootstrap_ship_test` | 16 passed, 0 failed |
-| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-127"` | clean |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-127"` | pass (exit 0; printed `PREFLIGHT NOTHING TO JUDGE` because the preserved work was already committed) |
 
 The counts above are the ones observed by this resumed pass, which ran `cargo fmt
 --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test
@@ -110,8 +115,8 @@ bytecode_vm_test`, `cargo test --test loop_control_test`, `cargo test --test
 formatter_test`, `cargo test --test differential_test` (85 passed, 0 failed),
 `cargo test --test call_depth_test` (11 passed, 0 failed), `cargo test --test
 closure_capture_test` (26 passed, 0 failed), `cargo test --test
-bootstrap_selfhost_test` (32 passed, 0 failed, 650.73s), `cargo test --test
-bootstrap_ship_test` (16 passed, 0 failed, 779.31s), and the preflight. The full
+bootstrap_selfhost_test` (32 passed, 0 failed, 657.12s), `cargo test --test
+bootstrap_ship_test` (16 passed, 0 failed, 806.88s), and the preflight. The full
 `cargo test --all-targets` suite was not run locally, per the task instruction
 to use targeted suites; the dispatcher's full gate remains the authority.
 

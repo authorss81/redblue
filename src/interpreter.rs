@@ -3789,4 +3789,63 @@ classify({})
             "the failure should name the division, not be swallowed: {error:?}"
         );
     }
+
+    #[test]
+    fn edge_a_return_from_a_nested_function_inside_a_finally_leaves_only_that_function() {
+        let value = crate::run_source_value(
+            "to outer()\n\
+             \x20   try\n\
+             \x20       give back 1\n\
+             \x20   finally\n\
+             \x20       set inner to to () give back 99\n\
+             \x20       set unused to inner()\n\
+             \x20   end\n\
+             end\n\
+             outer()\n",
+        )
+        .expect("the nested-function program runs");
+        assert!(
+            matches!(value, Value::Number(answer) if answer == 1.0),
+            "the inner function's return must stay inside the finally, not replace the outer answer: {value:?}"
+        );
+    }
+
+    #[test]
+    fn edge_a_valueless_return_from_a_repeat_loop_answers_nothing() {
+        let value = crate::run_source_value(
+            "to nothing_from_loop()\n\
+             \x20   set i to 0\n\
+             \x20   repeat 3 times\n\
+             \x20       set i to i + 1\n\
+             \x20       if i is 2 then\n\
+             \x20           give back\n\
+             \x20       end\n\
+             \x20   end\n\
+             \x20   give back 42\n\
+             end\n\
+             nothing_from_loop()\n",
+        )
+        .expect("the valueless-return program runs");
+        assert!(
+            matches!(value, Value::Nothing),
+            "a valueless return from a loop must answer nothing, not the trailing answer: {value:?}"
+        );
+    }
+
+    #[test]
+    fn edge_a_return_with_a_failing_expression_inside_a_loop_is_reported() {
+        let error = crate::run_source_value(
+            "to f()\n\
+             \x20   repeat 1 times\n\
+             \x20       give back 1 / 0\n\
+             \x20   end\n\
+             end\n\
+             f()\n",
+        )
+        .expect_err("a failing return expression inside a loop must be reported");
+        assert!(
+            error.message().contains("Division by zero"),
+            "the loop return's failure should name the division, not be swallowed: {error:?}"
+        );
+    }
 }
