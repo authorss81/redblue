@@ -1495,8 +1495,6 @@ fn edge_singleton_inputs() {
         "return\n",
         "give back 1\n",
         "give back\n",
-        "give\n",
-        "back 1\n",
         "import files\n",
         "import files, network to net\n",
         "say [1]\n",
@@ -1513,6 +1511,22 @@ fn edge_singleton_inputs() {
         assert_eq!(
             formatted, source,
             "a singleton statement must format to itself"
+        );
+    }
+
+    // The two one-word spellings read as the same statement the two-word
+    // spelling does, so the formatter normalises them to it rather than leaving
+    // a spelling only the lexer ever wrote.
+    for source in ["give\n", "back 1\n"] {
+        let normalized = formatter::format(source).expect("the spelling should format");
+        assert_eq!(
+            normalized,
+            if source == "give\n" {
+                "give back\n"
+            } else {
+                "give back 1\n"
+            },
+            "a one-word spelling normalises to the two-word statement"
         );
     }
 }

@@ -11,8 +11,8 @@
 // * the captured scopes sit above the caller's frames, so an escaped closure
 //   reads its own environment and not a same-named binding of its caller
 //
-// `give back` does not leave a function in this build, so a conditional result
-// is computed into a variable and returned after the block.
+// These bodies compute a conditional result into a variable and return once
+// after the block, which keeps the closure body's answer explicit.
 
 test "closures: a nested declaration reads the enclosing binding"
     to make_adder(x)
