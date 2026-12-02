@@ -52,6 +52,29 @@ fn assert_yields(source: &str, expected: &str) {
     assert_eq!(eval(source).to_string(), expected, "\nprogram:\n{source}");
 }
 
+/// Runs `source` through the bytecode compiler and then the bytecode VM.
+#[track_caller]
+fn eval_bytecode(source: &str) -> Result<Value, Error> {
+    let chunk = redblue::compile_source(source)?;
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    vm.set_echo(false);
+    vm.run(&chunk)
+}
+
+/// Asserts both engines read the program's last statement as `expected`.
+///
+/// The capture policy is the language's, not one engine's: a tree-walker pass
+/// alone cannot see a bytecode divergence, which is how loop capture shipped
+/// broken on `rb vm` while `rb run` answered correctly.
+#[track_caller]
+fn assert_both_yield(source: &str, expected: &str) {
+    assert_eq!(eval(source).to_string(), expected, "\nprogram:\n{source}");
+    let bytecode = eval_bytecode(source).unwrap_or_else(|error| {
+        panic!("bytecode should have run, failed with {error:?}\n{source}")
+    });
+    assert_eq!(bytecode.to_string(), expected, "\nprogram:\n{source}");
+}
+
 /// A caller's own bindings must not leak into a closure's body.
 ///
 /// This is the case that pins the order of the scope stack: `x` is live in the
@@ -577,7 +600,7 @@ fn edge_unbounded_closure_recursion_is_a_caught_error() {
 /// `60` rather than `90` (all three iterations reading the last `n`).
 #[test]
 fn edge_a_closure_declared_in_a_loop_captures_that_iteration() {
-    assert_yields(
+    assert_both_yield(
         "
         set total to 0
         for each n in [10, 20, 30]
@@ -589,6 +612,203 @@ fn edge_a_closure_declared_in_a_loop_captures_that_iteration() {
         give back total
         ",
         "60",
+    );
+}
+
+/// The `for ... from` form binds its variable the same way, so its closure must
+/// keep the turn it was written in rather than read the last value after the
+/// loop ends.
+#[test]
+fn edge_a_for_range_closure_captures_that_iteration() {
+    assert_both_yield(
+        "
+        set f to nothing
+        for each i from 1 to 2
+            set f to to () give back i end
+        end
+        give back f()
+        ",
+        "2",
+    );
+}
+
+/// Two closures written in different turns are two different captures, not two
+/// names for the final value.
+#[test]
+fn edge_two_closures_from_different_iterations_keep_their_own_values() {
+    assert_both_yield(
+        "
+        set first to nothing
+        set second to nothing
+        for each i in [1, 2]
+            if i is 1 then
+                set first to to () give back i end
+            else
+                set second to to () give back i end
+            end
+        end
+        set one to first()
+        set two to second()
+        give back [one, two]
+        ",
+        "[1, 2]",
+    );
+}
+
+/// Assigning to a captured loop variable changes the call's own copy, as it
+/// does for every other captured name, so a second call does not see the first
+/// call's write.
+#[test]
+fn edge_a_closure_assigns_only_its_own_captured_loop_variable() {
+    assert_both_yield(
+        "
+        set first to nothing
+        set second to nothing
+        for each i in [1, 2]
+            if i is 1 then
+                set first to to ()
+                    set i to i + 10
+                    give back i
+                end
+            else
+                set second to to ()
+                    set i to i + 10
+                    give back i
+                end
+            end
+        end
+        set once to first()
+        set twice to second()
+        set again to first()
+        give back [once, twice, again]
+        ",
+        "[11, 12, 11]",
+    );
+}
+
+/// An empty iterable runs no turn, so it declares no closure at all.
+#[test]
+fn edge_an_empty_iterable_declares_no_loop_closure() {
+    assert_both_yield(
+        "
+        set f to nothing
+        for each i in []
+            set f to to () give back i end
+        end
+        give back f
+        ",
+        "nothing",
+    );
+}
+
+/// A `break` before the closure is declared leaves no closure behind, and the
+/// turn it stopped does not leak its variable into the next one.
+#[test]
+fn edge_a_break_before_the_closure_is_declared_leaves_no_capture() {
+    assert_both_yield(
+        "
+        set calls to 0
+        for each i in [1, 2]
+            if i is 2 then break end
+            set f to to () give back i end
+            set calls to calls + f()
+        end
+        give back calls
+        ",
+        "1",
+    );
+}
+
+/// A module body's loop is a loop like any other: the loop variable is the
+/// turn's own, so assigning it changes that turn rather than a name the module
+/// reads after the loop.
+#[test]
+fn edge_a_module_loop_that_assigns_its_own_variable_keeps_the_turn() {
+    assert_both_yield(
+        "
+        module Counter
+            set total to 0
+            for each i in [1, 2, 3]
+                set i to i * 10
+                set total to total + i
+            end
+            to get_total()
+                give back total
+            end
+            export get_total
+        end
+        give back Counter.get_total()
+        ",
+        "60",
+    );
+}
+
+/// A `skip` starts the next turn without running the rest of this one, so it
+/// replaces the per-turn scope just as a completed turn does: the closure from
+/// the turn that skipped keeps nothing, and the next turn's closure keeps its
+/// own value.
+#[test]
+fn edge_a_skip_replaces_the_iteration_scope() {
+    assert_both_yield(
+        "
+        set first to nothing
+        set second to nothing
+        for each i in [1, 2, 3]
+            if i is 2 then skip end
+            if i is 1 then
+                set first to to () give back i end
+            else
+                set second to to () give back i end
+            end
+        end
+        set a to first()
+        set b to second()
+        give back [a, b]
+        ",
+        "[1, 3]",
+    );
+}
+
+/// The loop variable belongs to its turn, so it is not a name the program reads
+/// after the loop on either engine.
+#[test]
+fn edge_a_loop_variable_is_not_visible_after_the_loop() {
+    let source = "
+        for each i in [1, 2]
+        end
+        give back i
+    ";
+    let tree_walker = eval_err(source);
+    assert!(
+        tree_walker.to_string().contains("Unknown variable 'i'"),
+        "tree-walker: {tree_walker}"
+    );
+    let bytecode = eval_bytecode(source).expect_err("the bytecode VM should not know 'i'");
+    assert!(
+        bytecode.to_string().contains("Unknown variable 'i'"),
+        "bytecode: {bytecode}"
+    );
+}
+
+/// A name first assigned inside a loop body is not the loop's variable. Both
+/// engines write it where it already lives — the enclosing or global scope —
+/// so a closure over it reads the last write rather than a per-turn copy. The
+/// per-turn scope holds only the variable the loop statement binds.
+#[test]
+fn edge_a_body_local_set_is_read_live_by_both_engines() {
+    assert_both_yield(
+        "
+        set f to nothing
+        for each i in [1, 2]
+            set body_only to i
+            if i is 1 then
+                set f to to () give back body_only end
+            end
+        end
+        set body_only to 99
+        give back f()
+        ",
+        "99",
     );
 }
 

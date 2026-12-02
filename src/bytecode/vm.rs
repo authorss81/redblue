@@ -105,13 +105,27 @@ struct Loop {
     /// The binding this loop's variable shadowed when the loop started, put back
     /// when the loop is left, or `None` for a loop that binds no variable.
     ///
-    /// The tree-walking VM pushes a scope for each turn of a `for each`, declares
-    /// the variable in it and pops the scope when the turn ends, so the variable
-    /// belongs to the loop and a name of the same name outside it is untouched.
-    /// This VM compiles the body inline and so has one binding for the whole loop;
-    /// recording what it displaced is what makes leaving the loop restore the
-    /// outer name.
+    /// A `repeat` compiles its synthetic counter inline and so has one binding
+    /// for the whole loop; recording what it displaced is what makes leaving the
+    /// loop restore the outer name.
     variable: Option<LoopVariable>,
+    /// Where the scope of this turn's loop variable begins in
+    /// [`BytecodeVm::locals`], or `None` before the first turn.
+    ///
+    /// A `for each` and a `for ... from` bind their variable in a fresh scope
+    /// each turn, the way the tree-walking VM does, so a closure declared in one
+    /// turn captures *that* turn's value. The scope is cleared at the top of the
+    /// next turn, and removed when the loop is left.
+    iteration_scope: Option<usize>,
+}
+
+/// Whether a loop binds its variable in a fresh scope each turn.
+///
+/// The two forms that name a variable do, so a closure that escapes a turn keeps
+/// that turn's value. A `repeat` binds only its synthetic counter and a `while`
+/// binds nothing, so neither has a per-turn scope to drop.
+fn binds_iteration_scope(kind: &str) -> bool {
+    matches!(kind, "for each" | "for each from")
 }
 
 /// The name a loop binds, and what it was bound to before.
@@ -900,6 +914,9 @@ pub struct BytecodeVm {
     /// Loop-variable bindings waiting for the failure handling that owes them —
     /// see [`BytecodeVm::put_back_binding`].
     deferred_bindings: Vec<LoopVariable>,
+    /// Per-turn loop scopes waiting for the failure handling that owes them, for
+    /// the same reason and by the same rule as [`BytecodeVm::deferred_bindings`].
+    deferred_scopes: Vec<usize>,
     /// The plain stores of the multiple assignment being executed, oldest
     /// first. Cleared when the run ends or rolled back when a later store in
     /// the run refuses. See [`PendingStore`].
@@ -986,6 +1003,7 @@ impl BytecodeVm {
             abrupt_exit: false,
             handling_failure: false,
             deferred_bindings: Vec::new(),
+            deferred_scopes: Vec::new(),
             pending_stores: Vec::new(),
             import_undo_log: Vec::new(),
             import_marks: Vec::new(),
@@ -2547,8 +2565,30 @@ impl BytecodeVm {
             frame,
             stack_base,
             variable: None,
+            iteration_scope: None,
         });
         self.advance(frame);
+    }
+
+    /// The index in [`BytecodeVm::locals`] of the live per-turn scope of a loop
+    /// in `frame` that binds `name`, innermost first.
+    ///
+    /// A file module runs in a `globals_only` frame, where a plain write reaches
+    /// the globals — except for a `for each` / `for each from` variable, which
+    /// each turn binds in a local scope. Reads resolve locals first, so a write
+    /// to that variable has to land in the same scope or a `set` would change a
+    /// global the loop's own reads never see.
+    fn iteration_scope_holding(&self, frame: usize, name: &str) -> Option<usize> {
+        self.loops.iter().rev().find_map(|entry| {
+            if entry.frame != frame {
+                return None;
+            }
+            let index = entry.iteration_scope?;
+            self.locals
+                .get(index)
+                .is_some_and(|scope| scope.contains_key(name))
+                .then_some(index)
+        })
     }
 
     /// Where a plain `STORE` will write, resolved exactly as [`BytecodeVm::bind`]
@@ -2556,7 +2596,10 @@ impl BytecodeVm {
     /// table the write landed in.
     fn store_target(&self, frame: usize, name: &str) -> StoreTarget {
         if self.frames[frame].globals_only {
-            return StoreTarget::Global;
+            return match self.iteration_scope_holding(frame, name) {
+                Some(index) => StoreTarget::Local(index),
+                None => StoreTarget::Global,
+            };
         }
         for (index, scope) in self.locals.iter().enumerate().rev() {
             if scope.contains_key(name) {
@@ -2716,13 +2759,45 @@ impl BytecodeVm {
             return Err(no_sequence(kind, span));
         };
         let value = take(sequence, span)?.unwrap_or(Value::Nothing);
-        self.bind(frame, &name, value);
+        if binds_iteration_scope(kind) {
+            // The turn that just ended keeps its variable only in the closures it
+            // handed one to, because those captured a copy of the scope. This
+            // turn reuses the scope, clearing what the last turn bound, so a
+            // closure declared in it captures this value rather than the one the
+            // next turn will write — and a turn that captures nothing costs no
+            // new map.
+            match self.loops[index].iteration_scope {
+                Some(base) if base < self.locals.len() => {
+                    self.locals.truncate(base + 1);
+                    let scope = &mut self.locals[base];
+                    scope.clear();
+                    scope.insert(name.clone(), value);
+                }
+                _ => {
+                    let base = self.locals.len();
+                    self.locals.push(CapturedScope::new());
+                    self.locals[base].insert(name.clone(), value);
+                    self.loops[index].iteration_scope = Some(base);
+                }
+            }
+        } else {
+            self.bind(frame, &name, value);
+        }
         self.advance(frame);
         Ok(())
     }
 
     fn bind(&mut self, frame: usize, name: &str, value: Value) {
         if self.frames[frame].globals_only {
+            // A per-turn loop scope is a local even in a module file, so a write
+            // to the loop's own variable has to land there rather than in the
+            // globals a read of the same name would look past.
+            if let Some(index) = self.iteration_scope_holding(frame, name) {
+                if let Some(scope) = self.locals.get_mut(index) {
+                    scope.insert(name.to_string(), value);
+                    return;
+                }
+            }
             self.set_global(name.to_string(), value);
         } else {
             self.set_var(name, value);
@@ -2744,7 +2819,7 @@ impl BytecodeVm {
             // anything. Recording the shadow here, on the first turn, is what puts
             // back the binding that was there *before* the loop rather than the
             // one the loop itself wrote.
-            if self.loops[index].variable.is_none() {
+            if self.loops[index].variable.is_none() && !binds_iteration_scope(site.kind) {
                 let shadowed = self.shadow_of(site, frame);
                 self.loops[index].variable = shadowed;
             }
@@ -2772,7 +2847,12 @@ impl BytecodeVm {
             iterations: 0,
             frame,
             stack_base: self.frames[frame].stack_base,
-            variable: self.shadow_of(site, frame),
+            variable: if binds_iteration_scope(site.kind) {
+                None
+            } else {
+                self.shadow_of(site, frame)
+            },
+            iteration_scope: None,
         });
         self.loops.len() - 1
     }
@@ -2821,6 +2901,13 @@ impl BytecodeVm {
         let exit = loop_entry.exit;
         let base = loop_entry.stack_base;
         self.stack.truncate(base);
+        if let Some(scope) = loop_entry.iteration_scope {
+            if self.handling_failure {
+                self.deferred_scopes.push(scope);
+            } else {
+                self.locals.truncate(scope);
+            }
+        }
         if let Some(variable) = loop_entry.variable {
             self.put_back_binding(variable);
         }
@@ -2851,6 +2938,9 @@ impl BytecodeVm {
         for variable in std::mem::take(&mut self.deferred_bindings) {
             self.restore_shadowed(variable);
         }
+        for scope in std::mem::take(&mut self.deferred_scopes) {
+            self.locals.truncate(scope);
+        }
     }
 
     /// Drops the loops above `base`, innermost first, putting back the bindings
@@ -2867,6 +2957,9 @@ impl BytecodeVm {
             let Some(loop_entry) = self.loops.pop() else {
                 break;
             };
+            if let Some(scope) = loop_entry.iteration_scope {
+                self.locals.truncate(scope);
+            }
             if let Some(variable) = loop_entry.variable {
                 self.restore_shadowed(variable);
             }
@@ -4942,3 +5035,59 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = MAX_CALL_DEPTH;
 pub const DEFAULT_MAX_ITERATIONS: usize = MAX_ITERATIONS;
 /// See [`DEFAULT_MAX_CALL_DEPTH`].
 pub const DEFAULT_MAX_STEPS: usize = MAX_STEPS;
+
+#[cfg(test)]
+mod globals_only_loop_tests {
+    use super::*;
+
+    /// A file module runs in a `globals_only` frame. Its loop variable is still
+    /// per-turn, so a `set` of that variable must land in the turn's scope
+    /// rather than in the globals the loop's own reads look past.
+    #[test]
+    fn a_globals_only_loop_variable_write_stays_in_the_turn_scope() {
+        let chunk = crate::bytecode::compile_source(
+            "set seen to nothing\nfor each i in [1, 2]\n    set i to i + 10\n    set seen to i\nend\n",
+        )
+        .expect("source should compile");
+        let chunk = Arc::new(chunk);
+        let mut vm = BytecodeVm::new();
+        let mut frame = vm.frame_for(&chunk, Vec::new());
+        frame.globals_only = true;
+        vm.frames.push(frame);
+        vm.drive(0).expect("the program should run");
+
+        assert_eq!(
+            vm.globals.get("seen"),
+            Some(&Value::Number(12.0)),
+            "the last turn must add 10 to its own loop variable"
+        );
+        assert!(
+            !vm.globals.contains_key("i"),
+            "the loop variable must not leak into the globals"
+        );
+    }
+
+    /// A closure declared in a `globals_only` loop captures that turn's loop
+    /// variable, so the closures from two different turns keep their own values.
+    /// This is the module-file branch of the capture path, where the turn scope
+    /// is a local even though the frame writes through to the globals.
+    #[test]
+    fn a_globals_only_loop_closure_captures_the_turn() {
+        let chunk = crate::bytecode::compile_source(
+            "set first to nothing\nset second to nothing\nfor each i in [1, 2]\n    if i is 1 then\n        set first to to () give back i end\n    else\n        set second to to () give back i end\n    end\nend\nset out to [first(), second()]\n",
+        )
+        .expect("source should compile");
+        let chunk = Arc::new(chunk);
+        let mut vm = BytecodeVm::new();
+        let mut frame = vm.frame_for(&chunk, Vec::new());
+        frame.globals_only = true;
+        vm.frames.push(frame);
+        vm.drive(0).expect("the program should run");
+
+        assert_eq!(
+            vm.globals.get("out"),
+            Some(&Value::list(vec![Value::Number(1.0), Value::Number(2.0)])),
+            "each turn's closure must keep its own loop variable"
+        );
+    }
+}

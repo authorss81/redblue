@@ -47,7 +47,8 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | **F-011-01** | `phase-011/FINDINGS.md` §1 | `src/interpreter.rs` | `give back` or `return` inside `for`, `while`, or `try` body yields discarded value; does not unwind enclosing loops. | **Phase 127** | `[OPEN]` |
 | **F-073-01** | `phase-073/FINDINGS.md` §1 | `src/interpreter.rs:2253` | Early return yields statement arm instead of exiting call frame; ignores return value in `Statement::If`. | **Phase 127** | `[OPEN]` |
 | **F-018-04** | `phase-018/FINDINGS.md` §4 | `src/interpreter.rs:1106` | Pending `loop_control` (`break`/`skip`) can leak across function call boundaries if raised inside finally blocks. | **Phase 168** | `[OPEN]` |
-| **F-034-03** | `phase-034/FINDINGS.md` §3 | `src/interpreter.rs` | Closures created inside loops share a single mutating lexical frame (Go/Python late-binding bug). | **Phase 128** | `[OPEN]` |
+| **F-034-03** | `phase-034/FINDINGS.md` §3 | `src/interpreter.rs` | Closures created inside loops share a single mutating lexical frame (Go/Python late-binding bug). | **Phase 128** | `[RESOLVED by phase-128]` |
+| **F-128-01** | `phase-128/FINDINGS.md` §1 | `src/bytecode/vm.rs` (`bind`, `iteration_scope`) | The per-turn scope holds only the loop variable. A name first assigned inside a loop body with `set` resolves to the enclosing/global scope on both engines at top level, so parity holds there. In a `globals_only` module-file frame the VM writes such a body-local name to the globals instead of the turn scope; module-file top-level loops are currently filtered out by both module loaders, so the divergence is latent rather than observable. If module-file loops are executed, the `globals_only` body-local needs the same per-turn treatment as the loop variable. | **Phase 168** | `[OPEN]` |
 
 ### B. Self-Hosted Compiler (`bootstrap/compiler.rb`) (Assigned to Phases 129, 168 & 164)
 
