@@ -551,6 +551,15 @@ pub struct Vm {
     /// not a failure: it has to unwind past `if` statements and `try` bodies
     /// that have no idea a loop is around them.
     loop_control: Option<LoopControl>,
+    /// The value a `give back` or `return` in a function body is unwinding with,
+    /// held until the call it belongs to consumes it.
+    ///
+    /// A flag with a value rather than a returned error for the same reason
+    /// [`Vm::loop_control`] is a flag: a return is not a failure, and it has to
+    /// pass out through `if`, loop and `try` bodies that are not the call it
+    /// belongs to. The call saves and restores the caller's value around its
+    /// body, so a return inside a `finally` can replace the one it was unwinding.
+    return_value: Option<Value>,
     /// Per-source-line self time, while `.profile` is measuring a block.
     ///
     /// `None` for every ordinary run, so the only cost a program pays for this
@@ -834,6 +843,7 @@ impl Vm {
             max_iterations: resolve_max_iterations(),
             loop_depth: 0,
             loop_control: None,
+            return_value: None,
             line_timer: None,
         }
     }
@@ -2502,6 +2512,7 @@ impl Vm {
                         self.charge_iteration(&mut loop_iterations, "for each")?;
                         if self.run_iteration(Some(variable), Some(item.clone()), body)?
                             == Some(LoopControl::Break)
+                            || self.return_value.is_some()
                         {
                             break;
                         }
@@ -2542,6 +2553,7 @@ impl Vm {
                     // the loop's variable is bound and released on every path.
                     if self.run_iteration(Some(variable), Some(value), body)?
                         == Some(LoopControl::Break)
+                        || self.return_value.is_some()
                     {
                         break;
                     }
@@ -2562,7 +2574,9 @@ impl Vm {
                 let mut loop_iterations = 0;
                 for _ in 0..turns {
                     self.charge_iteration(&mut loop_iterations, "repeat")?;
-                    if self.run_iteration(None, None, body)? == Some(LoopControl::Break) {
+                    if self.run_iteration(None, None, body)? == Some(LoopControl::Break)
+                        || self.return_value.is_some()
+                    {
                         break;
                     }
                 }
@@ -2591,6 +2605,9 @@ impl Vm {
                         Some(LoopControl::Skip) => continue,
                         None => {}
                     }
+                    if self.return_value.is_some() {
+                        break;
+                    }
                     if self.evaluate_at(condition, *condition_span)?.is_truthy() {
                         break;
                     }
@@ -2601,7 +2618,9 @@ impl Vm {
                 let mut loop_iterations = 0;
                 while self.evaluate(condition)?.is_truthy() {
                     self.charge_iteration(&mut loop_iterations, "while")?;
-                    if self.run_iteration(None, None, body)? == Some(LoopControl::Break) {
+                    if self.run_iteration(None, None, body)? == Some(LoopControl::Break)
+                        || self.return_value.is_some()
+                    {
                         break;
                     }
                 }
@@ -2617,10 +2636,21 @@ impl Vm {
                 self.raise_loop_control("skip", LoopControl::Skip)?;
                 Ok(Value::Nothing)
             }
-            Statement::Return(expr) | Statement::GiveBack(expr) => match expr {
-                Some(e) => self.evaluate(e),
-                None => Ok(Value::Nothing),
-            },
+            Statement::Return(expr) | Statement::GiveBack(expr) => {
+                let value = match expr {
+                    Some(e) => self.evaluate(e)?,
+                    None => Value::Nothing,
+                };
+                // At the top level there is no function to leave, so the value
+                // stays the statement's own and the program carries on exactly
+                // as it did before this statement could unwind.
+                if self.call_depth > 0 {
+                    self.return_value = Some(value);
+                    Ok(Value::Nothing)
+                } else {
+                    Ok(value)
+                }
+            }
             Statement::Function {
                 name,
                 params,
@@ -2721,7 +2751,11 @@ impl Vm {
                         // abrupt exit in place of a failure: the signal is
                         // pending exactly when the cleanup raised one, because a
                         // body that raised one instead of failing never got here.
-                        if self.loop_control.is_none() {
+                        // A `give back` or `return` in the cleanup leaves the
+                        // region the same way, so it drops the failure too: the
+                        // return is owed to the caller and the failure has no
+                        // region left to be reported in.
+                        if self.loop_control.is_none() && self.return_value.is_none() {
                             return Err(failure);
                         }
                         return Ok(Value::Nothing);
@@ -2871,11 +2905,28 @@ impl Vm {
     /// consume.
     fn run_finally_body(&mut self, finally_body: &[Stmt]) -> Result<()> {
         let pending = self.loop_control.take();
+        // A `return` unwinding out of the protected region is held while the
+        // cleanup runs, so the cleanup's statements all run; one written in the
+        // cleanup itself replaces the value being carried, which is what "the
+        // nearest statement to it asked for that" means for a return too.
+        let pending_return = self.return_value.take();
         let outcome = self.run_block(finally_body);
-        // A signal the `finally` raised replaces the one it was holding rather
-        // than joining it: there is one loop to act on it, and the nearest
-        // statement to it asked for that.
-        self.loop_control = self.loop_control.or(pending);
+        if outcome.is_ok() {
+            // A signal the `finally` raised replaces the one it was holding rather
+            // than joining it: there is one loop to act on it, and the nearest
+            // statement to it asked for that.
+            self.loop_control = self.loop_control.or(pending);
+            if self.return_value.is_none() {
+                self.return_value = pending_return;
+            }
+        } else {
+            // A cleanup that fails replaces whatever was unwinding: the return
+            // or loop control that sent the program through the `finally` never
+            // completed, so it must not resume after an enclosing `catch` takes
+            // the failure. The failure itself is what leaves the region below.
+            self.loop_control = None;
+            self.return_value = None;
+        }
         outcome?;
         Ok(())
     }
@@ -2891,7 +2942,7 @@ impl Vm {
         let mut result = Value::Nothing;
         for stmt in statements {
             result = self.execute_statement(stmt)?;
-            if self.loop_control.is_some() {
+            if self.loop_control.is_some() || self.return_value.is_some() {
                 return Ok(result);
             }
         }
@@ -3538,6 +3589,10 @@ impl Vm {
         // the loop's caller and the call must not touch it.
         let caller_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
         let caller_loop_control = self.loop_control.take();
+        // A `return` pending outside this call belongs to whoever made the call
+        // — a `finally` running on the way out of its function, say — so it is
+        // held across the body and put back below, exactly as the loop signal is.
+        let caller_return = self.return_value.take();
         // A function value the bytecode VM built names a compiled block instead
         // of statements, and cannot be run by this walker. `rb run` only ever
         // builds statements itself, so reaching this is a caller mixing the two
@@ -3546,6 +3601,7 @@ impl Vm {
             self.call_depth -= 1;
             self.loop_depth = caller_loop_depth;
             self.loop_control = caller_loop_control;
+            self.return_value = caller_return;
             self.locals.truncate(caller_depth);
             self.frame_scope_base = caller_scope_base;
             self.frame_writes.pop();
@@ -3558,10 +3614,12 @@ impl Vm {
                 self.span(),
             ));
         };
-        let result = self.execute_statements(body);
+        let outcome = self.execute_statements(body);
+        let returned = self.return_value.take();
         self.call_depth -= 1;
         self.loop_depth = caller_loop_depth;
         self.loop_control = caller_loop_control;
+        self.return_value = caller_return;
         // Truncated rather than popped one at a time, so the stack is balanced
         // even when the body failed part way through and left a scope behind.
         self.locals.truncate(caller_depth);
@@ -3569,6 +3627,10 @@ impl Vm {
         self.frame_writes.pop();
         self.call_stack.pop();
 
+        let result = match outcome {
+            Ok(value) => Ok(returned.unwrap_or(value)),
+            Err(error) => Err(error),
+        };
         if let Ok(value) = &result {
             function.remember(args, value.clone());
         }
@@ -3666,5 +3728,65 @@ set answer to add_up(20000)
                 timings
             );
         }
+    }
+
+    #[test]
+    fn edge_a_return_in_either_branch_leaves_the_trailing_return_unreached() {
+        let source = "\
+to classify(n)
+    if n > 0 then
+        return \"positive\"
+    else
+        return \"other\"
+    end
+    return \"unreachable\"
+end
+classify({})
+";
+        for (argument, expected) in [(5, "positive"), (-1, "other")] {
+            let value = crate::run_source_value(&source.replace("{}", &argument.to_string()))
+                .expect("the classified program runs");
+            assert!(
+                matches!(value, Value::Text(ref text) if text == expected),
+                "classify({argument}) should answer {expected:?}, not {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_a_give_back_inside_two_loops_returns_the_outer_answer() {
+        let value = crate::run_source_value(
+            "to first_match(xs, target)\n\
+             \x20   for each a in xs\n\
+             \x20       for each b in xs\n\
+             \x20           if b is target then\n\
+             \x20               give back a + b\n\
+             \x20           end\n\
+             \x20       end\n\
+             \x20   end\n\
+             \x20   give back 0\n\
+             end\n\
+             first_match([1, 2, 3], 2)\n",
+        )
+        .expect("the nested-loop program runs");
+        assert!(
+            matches!(value, Value::Number(answer) if answer == 3.0),
+            "the return should leave both loops with 1 + 2, not {value:?}"
+        );
+    }
+
+    #[test]
+    fn edge_a_give_back_with_a_failing_expression_is_reported_at_the_call() {
+        let error = crate::run_source_value(
+            "to f()\n\
+             \x20   give back 1 / 0\n\
+             end\n\
+             f()\n",
+        )
+        .expect_err("a failing return expression must be reported");
+        assert!(
+            error.message().contains("Division by zero"),
+            "the failure should name the division, not be swallowed: {error:?}"
+        );
     }
 }

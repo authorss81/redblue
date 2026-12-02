@@ -647,6 +647,15 @@ impl Parser {
             }
             TokenKind::GiveBack => {
                 self.advance();
+                // `give back` is two words and therefore two tokens; the pair
+                // is one statement. Reading only the first left the second to
+                // start a statement of its own, so `give back 5` became a
+                // valueless `give back` followed by the expression `5` — the
+                // value was the block's last statement rather than the
+                // function's answer.
+                if matches!(self.current(), Some(token) if token.kind == TokenKind::GiveBack) {
+                    self.advance();
+                }
                 let expr = if self.is_expression_start() {
                     Some(self.parse_expression()?)
                 } else {
@@ -4119,6 +4128,44 @@ mod tests {
             }
             other => panic!("expected a parser error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn edge_give_back_is_one_statement_but_a_newline_separates_two() {
+        let program = parse(Lexer::tokenize("give back 5").expect("the source should lex"))
+            .expect("the pair should parse");
+        assert_eq!(
+            program.statements.len(),
+            1,
+            "the two words are one statement"
+        );
+        assert!(
+            matches!(
+                &program.statements[0].statement,
+                Statement::GiveBack(Some(_))
+            ),
+            "the value belongs to the `give back`, not to a following statement"
+        );
+
+        let program =
+            parse(Lexer::tokenize("give back\ngive back 5").expect("the source should lex"))
+                .expect("the two lines should parse");
+        assert_eq!(
+            program.statements.len(),
+            2,
+            "a newline keeps the two returns apart"
+        );
+        assert!(
+            matches!(&program.statements[0].statement, Statement::GiveBack(None)),
+            "the first line is a valueless return"
+        );
+        assert!(
+            matches!(
+                &program.statements[1].statement,
+                Statement::GiveBack(Some(_))
+            ),
+            "the second line keeps its value"
+        );
     }
 
     #[test]
