@@ -435,7 +435,8 @@ pop(xs), shift(xs)                     // last / first item; the list is unchang
 `pop` answers the last item and `shift` the first, and neither removes it: the
 list is copy-on-write, so `xs` is the same list after the call. An empty list
 has no item to read and is refused by name with `the list is empty`, as is a
-value that is not a list.
+value that is not a list. An item that is itself `nothing` is still an item:
+`pop([nothing])` and `shift([nothing])` answer `nothing` rather than a refusal.
 
 `append` is the one list call that takes a name rather than a list: the first
 argument is the text name of a binding, `append("xs", 1)` grows the list bound to

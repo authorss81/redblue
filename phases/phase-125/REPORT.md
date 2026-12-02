@@ -1,5 +1,22 @@
 # Phase 125 — Document the nine builtins that work and appear in no document
 
+## Review base and this round's delta
+
+The review was pinned at `ff1cb033`, whose history already contains the phase
+delivery commit `2be75c5`:
+
+```bash
+$ git rev-parse HEAD
+ff1cb033659ae94cbb2ea8ef318b7ca781111c48
+$ git merge-base --is-ancestor 2be75c5 ff1cb033 && echo ancestor
+ancestor
+```
+
+The committed range `ff1cb033..HEAD` is therefore empty, and that is not a
+completion claim: the documentation and behaviour tests described below landed
+in `2be75c5` and its preserved-work ancestors before this review began. Look at
+the "Review-fix round 5 delta" section for the work this round actually adds.
+
 ## Finding re-verification
 
 `stdlib::BUILTIN_NAMES` registers the flat builtins, and nine of them answered
@@ -21,7 +38,13 @@ keys of `stdlib::builtins()` — the table both engines dispatch — asserts tha
 set is identical to `stdlib::BUILTIN_NAMES`, and fails if any name has no
 documented spelling in `SPEC.md` or `README.md`.
 
-## What changed
+## What changed — phase delivery already in history (not this round's delta)
+
+The rows in this table describe the phase-125 delivery in `2be75c5`, which is an
+ancestor of the review base `ff1cb033`. They are the phase's recorded history,
+not the delta of this review round: `ff1cb033..HEAD` is empty because the
+delivery landed before the review was pinned. The delta this round actually
+adds is the "Review-fix round 5 delta" section below.
 
 | File | Lines | What |
 |---|---|---|
@@ -75,6 +98,15 @@ above. It also added a SPEC paragraph and three edge tests so the working diff
 itself carries the implementation and test-quota evidence the preflight gate
 requires.
 
+## Review-fix round 5 delta (against `ff1cb033`)
+
+| File | Lines | What |
+|---|---|---|
+| `src/stdlib.rs` | +11 −16 | deletes the duplicate `pop`/`shift` arms from `builtin_function`; `stdlib::builtin` is now the single implementation, as `length` already is. The list item can be `nothing`, so the answer has to be produced before `builtin_function`'s "no answer" sentinel; the non-list case still reaches the same argument refusal. |
+| `tests/stdlib_module_docs_test.rs` | +69 −2 | three tests: `pop`/`shift` have no second `builtin_function` arm, `builtin` refuses an empty list and a non-list directly, and `contains_call` requires the `(` on the same line it finds the name (spaces or tabs only). |
+| `README.md` | +2 −1 | documents that an item which is itself `nothing` is still an item: `pop([nothing])` and `shift([nothing])` answer `nothing` rather than a refusal. |
+| `phases/phase-125/REPORT.md` | review fix | records the review base `ff1cb033` and the already-committed delivery `2be75c5`, so this table is no longer presented as the current round's delta. |
+
 ## Tests added
 
 | Test | Edge class covered |
@@ -101,6 +133,9 @@ requires.
 | `edge_to_number_reads_a_signed_fraction_and_refuses_radix_text` | numeric_boundary + malformed_input — signed fraction, `-0.0`, and `0x10`/`1_000`/`3x` refused whole and named; the failure is asserted directly with `is_err()` |
 | `edge_to_list_splits_crlf_and_a_lone_carriage_return` | boundary + empty — CRLF, a lone carriage return, doubled newlines, and whitespace-only text |
 | `edge_to_text_and_is_record_keep_unicode_and_nested_values` | unicode + nesting — non-ASCII text, nested lists and records, and `is_record` over a nested list against a record |
+| `edge_contains_call_requires_the_paren_on_the_same_line` | review fix — a name in prose followed by a parenthetical on the next line is not a call; spaces and tabs before `(` are accepted, a newline is not |
+| `edge_pop_and_shift_have_one_implementation` | review fix — `builtin_function` no longer answers `pop`/`shift`, so the list implementation in `builtin` is the only one |
+| `edge_stdlib_builtin_refuses_an_empty_list_and_a_non_list` | review fix — the single `builtin` path refuses an empty list by reason and a non-list by name, directly asserting the failure |
 
 All behaviour tests run through `yields`/`fails`, which compare the tree-walker
 and the bytecode VM, so each answer is asserted on both engines.
@@ -129,9 +164,14 @@ and the bytecode VM, so each answer is asserted on both engines.
 | `cargo clippy --all-targets -- -D warnings` | pass |
 | `cargo test --lib` | 724 passed, 0 failed |
 | `cargo test --test doc_blocks_test` | 30 passed, 0 failed |
-| `cargo test --test stdlib_module_docs_test` | 87 passed, 0 failed |
-| `cargo test --test unreviewed_work_ack_test` | 31 passed, 0 failed |
+| `cargo test --test stdlib_module_docs_test` | 90 passed, 0 failed |
+| `cargo test --test unreviewed_work_ack_test` | 31 passed, 0 failed (previous delivery run; not touched this round) |
 | `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-125` | preflight clean (diff-based checks); the full gate runs in the dispatcher |
+
+The `doc_blocks_test` (30 passed) and `unreviewed_work_ack_test` (31 passed)
+rows record the previous delivery run. This round re-ran `cargo fmt`, `cargo
+clippy`, `cargo test --lib` and `cargo test --test stdlib_module_docs_test`; it
+did not change any `redblue` code block or acknowledgement entry.
 
 ## Invariants touched
 

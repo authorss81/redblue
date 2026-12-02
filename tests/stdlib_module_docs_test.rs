@@ -2883,8 +2883,16 @@ fn contains_call(haystack: &str, name: &str) -> bool {
     while let Some(offset) = haystack[from..].find(name) {
         let index = from + offset;
         let before = haystack[..index].chars().next_back();
-        let after = haystack[index + name.len()..].chars().next();
-        let after_call = haystack[index + name.len()..].trim_start().starts_with('(');
+        let rest = &haystack[index + name.len()..];
+        let after = rest.chars().next();
+        // Only spaces and tabs may sit between the name and the `(`. A newline
+        // ends the line, so a name mentioned in prose followed by a
+        // parenthetical on the next line is not a call spelling.
+        let leading: String = rest
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let after_call = rest[leading.len()..].starts_with('(');
         if before != Some('.')
             && !before.is_some_and(is_word)
             && !after.is_some_and(is_word)
@@ -3053,6 +3061,65 @@ fn edge_pop_and_shift_answer_a_nothing_item() {
     yields("shift([nothing, 1])", "nothing");
     yields("pop([nothing, 1])", "1");
     yields("shift([1, nothing])", "1");
+}
+
+/// A call spelling does not survive a line break. `pop` may be mentioned in a
+/// sentence and a parenthetical may open the next line, but that is prose, not
+/// `pop(`. Only spaces and tabs are allowed between the name and its `(`.
+#[test]
+fn edge_contains_call_requires_the_paren_on_the_same_line() {
+    assert!(contains_call("pop([1, 2])", "pop"));
+    assert!(contains_call("pop ([1, 2])", "pop"));
+    assert!(contains_call("pop\t([1, 2])", "pop"));
+    assert!(!contains_call(
+        "a pop answers the last item\n(see the list section)",
+        "pop"
+    ));
+    assert!(!contains_call("pop\n([1, 2])", "pop"));
+    assert!(!contains_call("pop \n([1, 2])", "pop"));
+    assert!(!contains_call("decimal.to_number(1)", "to_number"));
+}
+
+/// `pop` and `shift` have exactly one implementation, in [`builtin`]. The old
+/// `builtin_function` arms were unreachable once the list case moved earlier,
+/// and a second copy is how a valid `nothing` item was nearly lost.
+#[test]
+fn edge_pop_and_shift_have_one_implementation() {
+    let list = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
+    assert!(
+        redblue::stdlib::builtin_function("pop", vec![list.clone()]).is_none(),
+        "pop must be answered by stdlib::builtin alone; a second arm in \
+         builtin_function is unreachable and can disagree with it"
+    );
+    assert!(
+        redblue::stdlib::builtin_function("shift", vec![list]).is_none(),
+        "shift must be answered by stdlib::builtin alone"
+    );
+}
+
+/// The single `builtin` path refuses an empty list by naming the reason, and a
+/// value that is not a list by naming the function. Both are failures, not the
+/// `Value::Nothing` sentinel that means "no answer".
+#[test]
+fn edge_stdlib_builtin_refuses_an_empty_list_and_a_non_list() {
+    let span = redblue::Span::new(1, 1);
+    let empty = redblue::stdlib::builtin(span, "pop", &[Value::list(vec![])])
+        .expect_err("an empty list has no item at the end being read");
+    assert!(
+        empty.message().contains("pop") && empty.message().contains("the list is empty"),
+        "an empty list refusal should name pop and the reason, it said: {}",
+        empty.message()
+    );
+    let non_list = redblue::stdlib::builtin(span, "shift", &[Value::Number(1.0)])
+        .expect_err("a number has no first item");
+    assert!(
+        non_list.message().contains("shift")
+            && non_list
+                .message()
+                .contains("was called with arguments it cannot use"),
+        "a non-list refusal should name shift and the argument problem, it said: {}",
+        non_list.message()
+    );
 }
 
 /// An empty list has no item at either end, and a value that is not a list has

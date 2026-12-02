@@ -1171,22 +1171,17 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         // ever running. There is now one arm, in `runtime::builtin`, and
         // `tests/text_length_characters_test.rs` fails if a second grows here.
 
-        // `pop` and `shift` answer the element at an end and leave the list they
-        // were given as it was. Redblue's lists are copy-on-write, so `pop(xs)`
-        // answers the last item and does not shorten the list bound to `xs`;
-        // `append("xs", value)` is the call that grows it. An empty list has no
-        // item to read and a value that is not a list has no ends.
-        // [`builtin`] refuses the empty list with its own message before this
-        // function runs; a value that is not a list falls through to the
-        // argument refusal below.
-        "pop" => match args.first()? {
-            Value::List(items) => items.last().cloned(),
-            _ => None,
-        },
-        "shift" => match args.first()? {
-            Value::List(items) => items.first().cloned(),
-            _ => None,
-        },
+        // `pop` and `shift` have no arm here, for the same reason `length`
+        // does not: [`builtin`] answers them for every list before this
+        // function is consulted. Redblue's lists are copy-on-write, so
+        // `pop(xs)` answers the last item without shortening the list bound to
+        // `xs`; `append("xs", value)` grows it. A valid item can itself be
+        // `Value::Nothing`, so the answer is produced in [`builtin`] before the
+        // "no answer" sentinel below can rewrite it. An empty list is refused
+        // there with its own message, and a value that is not a list falls
+        // through to the argument refusal, which is also in [`builtin`]. A
+        // second arm here would be unreachable, which is exactly how the old
+        // duplicate `length` drifted out of agreement.
         "to_list" => match args.first()? {
             Value::List(_) => Some(args[0].clone()),
             Value::Text(text) => Some(Value::list(
