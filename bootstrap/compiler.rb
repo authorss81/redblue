@@ -850,24 +850,21 @@ to parse_program(tokens)
     give back parse_program_body[0]
 end
 
-// The statement list of a program or of a block body, built by tail recursion so
-// that the list it is building is a parameter rather than a name every nested
-// statement would overwrite.
+// The statement list of a program or of a block body, built by a loop rather
+// than a call per statement: the compiler runs under a call-depth limit, and a
+// generated program can hold more statements than that limit. The position and
+// the list are parameters so a nested block's parse cannot overwrite the loop
+// state of the block that contains it.
 to parse_statements(tokens, pos, depth, body)
-    set parse_statements_p to skip_newlines(tokens, pos)
-    set parse_statements_out to nothing
-    if token_kind(tokens, parse_statements_p) is "eof" then
-        set parse_statements_out to [body, parse_statements_p]
-    end
-    if type_of(parse_statements_out) is "nothing" then
-        set parse_statements_r to parse_statement(tokens, parse_statements_p, depth, token_line(tokens, parse_statements_p))
-        set parse_statements_next to body
+    set pos to skip_newlines(tokens, pos)
+    while token_kind(tokens, pos) is not "eof"
+        set parse_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos))
         if parse_statements_r[0] is not nothing then
-            set parse_statements_next to push(body, parse_statements_r[0])
+            set body to push(body, parse_statements_r[0])
         end
-        set parse_statements_out to parse_statements(tokens, parse_statements_r[1], depth, parse_statements_next)
+        set pos to skip_newlines(tokens, parse_statements_r[1])
     end
-    give back parse_statements_out
+    give back [body, pos]
 end
 
 // The statement dispatch of `Parser::parse_statement_inner`, one flat branch per
@@ -1297,32 +1294,32 @@ to parse_import_more(tokens, pos, items)
 end
 
 // The `{ statement } end` tail every block form shares: every statement up to the
-// token that ends the block, with the newlines between them skipped. Built by
-// tail recursion, with the body it is building a parameter.
+// token that ends the block, with the newlines between them skipped. A loop, for
+// the same reason as `parse_statements`: the body can hold more statements than
+// the compiler's call-depth limit. `done` is a parameter alongside the position
+// and the body so a nested block's parse has its own loop state.
 to parse_block_body(tokens, pos, depth, stops)
-    give back parse_block_statements(tokens, pos, depth, stops, [])
+    give back parse_block_statements(tokens, pos, depth, stops, [], no)
 end
 
-to parse_block_statements(tokens, pos, depth, stops, body)
-    set parse_block_statements_p to skip_newlines(tokens, pos)
-    set parse_block_statements_out to nothing
-    if token_kind(tokens, parse_block_statements_p) is "eof" then
-        set parse_block_statements_out to [body, parse_block_statements_p]
-    end
-    if type_of(parse_block_statements_out) is "nothing" then
-        if contains(stops, token_kind(tokens, parse_block_statements_p)) then
-            set parse_block_statements_out to [body, parse_block_statements_p]
+to parse_block_statements(tokens, pos, depth, stops, body, done)
+    set pos to skip_newlines(tokens, pos)
+    while done is no
+        if token_kind(tokens, pos) is "eof" then
+            set done to yes
+        else
+            if contains(stops, token_kind(tokens, pos)) then
+                set done to yes
+            else
+                set parse_block_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos))
+                if parse_block_statements_r[0] is not nothing then
+                    set body to push(body, parse_block_statements_r[0])
+                end
+                set pos to skip_newlines(tokens, parse_block_statements_r[1])
+            end
         end
     end
-    if type_of(parse_block_statements_out) is "nothing" then
-        set parse_block_statements_r to parse_statement(tokens, parse_block_statements_p, depth, token_line(tokens, parse_block_statements_p))
-        set parse_block_statements_next to body
-        if parse_block_statements_r[0] is not nothing then
-            set parse_block_statements_next to push(body, parse_block_statements_r[0])
-        end
-        set parse_block_statements_out to parse_block_statements(tokens, parse_block_statements_r[1], depth, stops, parse_block_statements_next)
-    end
-    give back parse_block_statements_out
+    give back [body, pos]
 end
 
 // `if <expr> then ... else ... end`.
