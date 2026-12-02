@@ -260,6 +260,11 @@ enum Exit {
     /// to has been left with it, so a caller that would carry on past that region
     /// does not.
     Left,
+    /// A `give back` or `return` is unwinding to a call frame the driver that
+    /// stopped does not own. The value is still in
+    /// [`BytecodeVm::pending_return`], and the caller stops rather than carrying
+    /// on past the region the return left.
+    Returned,
 }
 
 impl Exit {
@@ -889,6 +894,26 @@ pub struct BytecodeVm {
     /// region it was going to resume is one the program has already gone past.
     /// See [`Exit::Left`].
     abrupt_exit: bool,
+    /// The value a `give back` or `return` is unwinding with, and the call frame
+    /// it belongs to. `None` for an ordinary run.
+    ///
+    /// Held here rather than handed straight to the target frame so a block
+    /// body — a `catch`, `finally`, `test` or `object` — can stop one frame at a
+    /// time, run the `finally` bodies it passes through, and let the driver that
+    /// owns the target deliver the value. See [`Exit::Returned`].
+    pending_return: Option<Value>,
+    /// The index of the call frame [`BytecodeVm::pending_return`] belongs to.
+    return_target: Option<usize>,
+    /// The frames running `finally` bodies right now, outermost first.
+    ///
+    /// A failure that a handler *below* a cleanup takes discards the cleanup's
+    /// frame without finishing it. The return the cleanup was holding must then
+    /// be abandoned with it rather than restored afterwards, or it resumes and
+    /// skips the code after the `catch`. See [`BytecodeVm::run_finally`].
+    active_cleanups: Vec<usize>,
+    /// The cleanup frames a handled failure has discarded, so the `run_finally`
+    /// that pushed one knows its cleanup did not complete.
+    aborted_cleanups: Vec<usize>,
     /// Whether a failure is between [`BytecodeVm::handle_failure`] and the `catch`
     /// or `finally` body it is running.
     ///
@@ -984,6 +1009,10 @@ impl BytecodeVm {
             max_iterations: resolve_max_iterations(),
             echo: true,
             abrupt_exit: false,
+            pending_return: None,
+            return_target: None,
+            active_cleanups: Vec::new(),
+            aborted_cleanups: Vec::new(),
             handling_failure: false,
             deferred_bindings: Vec::new(),
             pending_stores: Vec::new(),
@@ -1188,6 +1217,10 @@ impl BytecodeVm {
         }
         self.outcome = Value::Nothing;
         self.abrupt_exit = false;
+        self.pending_return = None;
+        self.return_target = None;
+        self.active_cleanups.clear();
+        self.aborted_cleanups.clear();
 
         // The program's own manifest is checked before it runs, whatever its
         // instructions are: an `import` in a branch that is never taken, or a
@@ -1827,7 +1860,12 @@ impl BytecodeVm {
     /// driver happened to stop first. See [`Exit::Left`].
     fn drive(&mut self, base: usize) -> Result<Exit> {
         self.step_frames(base).map(|ran_out| {
-            if ran_out && self.abrupt_exit {
+            if ran_out && self.pending_return.is_some() {
+                // A return that has reached a driver below its own target is
+                // the target's to deliver, so this driver reports the exit
+                // rather than carrying on past the region.
+                Exit::Returned
+            } else if ran_out && self.abrupt_exit {
                 Exit::Left
             } else {
                 Exit::Finished
@@ -1839,6 +1877,24 @@ impl BytecodeVm {
     /// because the frames ran out rather than because of a failure.
     fn step_frames(&mut self, base: usize) -> Result<bool> {
         loop {
+            // A `give back` or `return` finishes one frame per turn so that the
+            // `finally` bodies between the statement and the call it leaves run
+            // in nesting order. A driver that does not own the target stops and
+            // hands the pending value to the driver that does.
+            if self.pending_return.is_some() {
+                if self.frames.len() <= base {
+                    return Ok(true);
+                }
+                match self.finish_top_for_return() {
+                    Ok(()) => continue,
+                    Err(error) => {
+                        if !self.handle_failure(&error)? {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                }
+            }
             // Unwinding is a place a failure can come from as much as stepping
             // is: an `object` body registers its type on the way out, so a
             // self-extending declaration faults here rather than at its
@@ -2183,10 +2239,17 @@ impl BytecodeVm {
                 };
                 let handler = handler.clone();
                 self.handlers.pop();
-                if self.run_finally(&handler)?.is_left() {
+                let outcome = self.run_finally(&handler)?;
+                if outcome.is_left() {
                     // A `break` or a `skip` in the `finally` has already moved
                     // this frame — or unwound it — so the instruction after the
                     // region is not where the program goes next.
+                    return Ok(());
+                }
+                if outcome == Exit::Returned {
+                    // A `give back` or `return` in the `finally` is unwinding
+                    // out of the function, so the rest of the block does not run
+                    // and the instruction loop finishes the frames on the way.
                     return Ok(());
                 }
                 self.advance(frame);
@@ -3234,35 +3297,93 @@ impl BytecodeVm {
 
     /// `RETURN`.
     ///
-    /// A `return` inside a `try` does not leave the function in the tree-walking
-    /// VM — it yields a value and the next statement runs — so a bytecode `RETURN`
-    /// with a handler installed above this frame does the same rather than
-    /// quietly abandoning the handlers.
+    /// A `give back` or `return` leaves the function from any block it is
+    /// written in, so the value is held in [`BytecodeVm::pending_return`] and
+    /// the frame that executed it stops. The instruction loop finishes one frame
+    /// at a time from there, running the `finally` bodies on the way, and the
+    /// call frame named by [`BytecodeVm::return_target`] delivers the value.
+    ///
+    /// A return in the program's outermost block has no call to leave, so it
+    /// keeps its original meaning: the value is the block's last statement's
+    /// value, and a return in the middle is an ordinary statement.
     fn return_value(&mut self, frame: usize) -> Result<()> {
         let value = self.pop()?;
-        if self.handlers.len() > self.frames[frame].handler_base {
-            self.advance(frame);
+        let target = (0..=frame).rev().find(|index| self.frames[*index].is_call);
+        let Some(target) = target else {
+            let last = self.frames[frame].ip + 1 >= self.code_len(frame);
+            self.stack.truncate(self.frames[frame].stack_base);
+            if last {
+                if let Some((function, args)) = self.frames[frame].cache.clone() {
+                    function.remember(&args, value.clone());
+                }
+                self.stack.push(value);
+                self.frames[frame].ip = usize::MAX;
+            } else {
+                self.advance(frame);
+            }
+            return Ok(());
+        };
+        // A return written in a `finally` replaces the one it was unwinding:
+        // the nearest statement to it asked for that, exactly as the
+        // tree-walking VM's held signal does.
+        self.pending_return = Some(value);
+        self.return_target = Some(target);
+        self.frames[frame].ip = usize::MAX;
+        Ok(())
+    }
+
+    /// Finishes the top frame while a `give back` or `return` is unwinding.
+    ///
+    /// Every `finally` installed in the frame runs first, innermost first,
+    /// because the return is leaving the regions they protect. A frame above the
+    /// target is then finished without a value; the target call frame is given
+    /// the pending value and finished normally, which hands it to the caller.
+    fn finish_top_for_return(&mut self) -> Result<()> {
+        let Some(target) = self.return_target else {
+            // A pending value with no target is a state the VM cannot reach,
+            // but leaving it set would spin this loop forever.
+            self.pending_return = None;
+            return Ok(());
+        };
+        if target >= self.frames.len() {
+            self.pending_return = None;
+            self.return_target = None;
             return Ok(());
         }
-        // `return` is an ordinary statement in Redblue, not an escape: the
-        // tree-walking VM evaluates it and the block carries on to the next
-        // statement, and only the block's *last* statement is its value. So the
-        // value survives only when this return is the block's final
-        // instruction, which is exactly when the tree-walker would return it.
-        //
-        // The operand stack is cut back to where the frame started either way,
-        // because a `return` in the middle of a block leaves nothing behind:
-        // the tree-walker has no stack to leave a stray value on.
-        let last = self.frames[frame].ip + 1 >= self.code_len(frame);
-        self.stack.truncate(self.frames[frame].stack_base);
-        if last {
-            if let Some((function, args)) = self.frames[frame].cache.clone() {
-                function.remember(&args, value.clone());
+        let top = self.frames.len() - 1;
+        while self
+            .handlers
+            .last()
+            .is_some_and(|handler| handler.frame == top)
+        {
+            let handler = self.handlers.pop().expect("a handler");
+            self.unwind_loops(handler.loop_base);
+            self.stack.truncate(handler.stack_base);
+            let outcome = self.run_finally(&handler)?;
+            if outcome.is_left() {
+                // A `break` or `skip` in the finally has already moved the
+                // program, and its driver knows where it goes next.
+                return Ok(());
             }
+            // A return in the finally has replaced the pending value, and the
+            // outer regions are still owed their cleanup.
+        }
+        if self.pending_return.is_none() {
+            // A cleanup that failed and was handled below this frame abandoned
+            // the return it was holding, and the handler has already put the
+            // frame where execution carries on. Forcing the target to finish
+            // here would discard that position and answer `nothing` instead.
+            return Ok(());
+        }
+        if top == target {
+            let value = self.pending_return.take().unwrap_or(Value::Nothing);
+            self.return_target = None;
+            self.stack.truncate(self.frames[top].stack_base);
             self.stack.push(value);
-            self.frames[frame].ip = usize::MAX;
+            self.frames[top].ip = usize::MAX;
+            self.unwind_frame()?;
         } else {
-            self.advance(frame);
+            self.finish_top_frame()?;
         }
         Ok(())
     }
@@ -4264,23 +4385,30 @@ impl BytecodeVm {
                 None => false,
             };
             let bodies = if declined {
-                self.run_finally(&handler).map(|finally| finally.is_left())
+                self.run_finally(&handler)
             } else {
-                self.run_catch(&handler, error).and_then(|caught| {
-                    self.run_finally(&handler)
-                        .map(|finally| caught.is_left() || finally.is_left())
-                })
+                match self.run_catch(&handler, error)? {
+                    Exit::Finished => self.run_finally(&handler),
+                    // A return out of the `catch` still owes the `finally`, and
+                    // a return out of the `finally` is the one leaving. Either
+                    // way the region is left with the return pending.
+                    caught => match self.run_finally(&handler)? {
+                        Exit::Finished | Exit::Left => Ok(caught),
+                        Exit::Returned => Ok(Exit::Returned),
+                    },
+                }
             };
             self.handling_failure = enclosing;
             self.restore_deferred_bindings();
             // The `finally` is owed whether the `catch` handled the failure or not,
             // and whether or not the `catch` left the region: an abrupt exit out of a
             // `catch` body is not a failure either, and the cleanup is still owed.
-            if bodies? {
-                // A `break` or a `skip` in the `catch` or the `finally` has already
-                // told the frame that owns the region where to go — or taken it away
-                // entirely — so the instruction pointer is not put back where the
-                // region would have carried on from. See [`Exit::Left`].
+            if bodies? != Exit::Finished {
+                // A `break`, `skip`, `give back` or `return` in the `catch` or the
+                // `finally` has already told the program where to go — or taken the
+                // target frame away — so the instruction pointer is not put back
+                // where the region would have carried on from. See [`Exit::Left`]
+                // and [`Exit::Returned`].
                 return Ok(true);
             }
 
@@ -4331,6 +4459,14 @@ impl BytecodeVm {
     /// handed to whoever catches it — the tree-walking VM drops them with the
     /// frames when `?` leaves a call.
     fn discard_frames_above(&mut self, keep: usize) {
+        // A cleanup frame this failure deletes did not finish, so the return it
+        // was holding is abandoned rather than restored when its `run_finally`
+        // unwinds. See [`BytecodeVm::run_finally`].
+        for index in self.active_cleanups.iter().copied() {
+            if index > keep && !self.aborted_cleanups.contains(&index) {
+                self.aborted_cleanups.push(index);
+            }
+        }
         // A guard lives inside the expression it guards, so it cannot outlive the
         // frame it was installed in: everything above `keep` is going, and a
         // guard pointing into it is not a guard any more.
@@ -4439,13 +4575,46 @@ impl BytecodeVm {
         let Some((chunk, path)) = &handler.finally else {
             return Ok(Exit::Finished);
         };
+        // A pending return is *held* across the cleanup rather than left in
+        // place while it runs: the cleanup is owed, so every statement of it
+        // runs, and a return written in the cleanup itself replaces the value
+        // being carried rather than being mistaken for the outer one.
+        let pending_return = self.pending_return.take();
+        let return_target = self.return_target.take();
         let locals_base = self.locals.len();
         let mut finally_frame = self.frame_for(chunk, path.clone());
         finally_frame.locals_base = locals_base;
         finally_frame.stack_base = handler.stack_base;
         finally_frame.loop_owner = self.handler_body_loop(handler);
         self.frames.push(finally_frame);
-        self.drive(self.frames.len() - 1)
+        let cleanup_frame = self.frames.len() - 1;
+        self.active_cleanups.push(cleanup_frame);
+        self.aborted_cleanups
+            .retain(|index| *index != cleanup_frame);
+        let outcome = self.drive(cleanup_frame);
+        self.active_cleanups.retain(|index| *index != cleanup_frame);
+        let aborted = match self
+            .aborted_cleanups
+            .iter()
+            .position(|index| *index == cleanup_frame)
+        {
+            Some(position) => {
+                self.aborted_cleanups.remove(position);
+                true
+            }
+            None => false,
+        };
+        // A cleanup that fails replaces whatever was unwinding: the return that
+        // sent the program through the `finally` never completed, so it must not
+        // resume after an enclosing `catch` takes the failure. Restoring it is
+        // only right when the cleanup itself finished and nothing newer — a
+        // return written in the cleanup or in the `catch` that took its failure
+        // — has already claimed the unwind.
+        if outcome.is_ok() && !aborted && self.pending_return.is_none() {
+            self.pending_return = pending_return;
+            self.return_target = return_target;
+        }
+        outcome
     }
 
     /// The loop a `catch` or a `finally` body was written inside, looked up in the
