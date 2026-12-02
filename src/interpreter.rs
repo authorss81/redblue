@@ -2751,7 +2751,11 @@ impl Vm {
                         // abrupt exit in place of a failure: the signal is
                         // pending exactly when the cleanup raised one, because a
                         // body that raised one instead of failing never got here.
-                        if self.loop_control.is_none() {
+                        // A `give back` or `return` in the cleanup leaves the
+                        // region the same way, so it drops the failure too: the
+                        // return is owed to the caller and the failure has no
+                        // region left to be reported in.
+                        if self.loop_control.is_none() && self.return_value.is_none() {
                             return Err(failure);
                         }
                         return Ok(Value::Nothing);

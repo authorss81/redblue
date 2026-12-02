@@ -1116,10 +1116,10 @@ nothing around it stops with it as its own.
 
 Two things in a `finally` are not that failure being reported. A `finally` that
 *fails* replaces it, so the failure that reaches the `try` around this one is the
-cleanup's own. And a `finally` that leaves its region abruptly — a `break` or a
-`skip` — drops it: the region was left by the jump rather than by the failure, so
-there is nothing for a `catch` written around this `try` to handle, and the
-statements after the `finally` do not run.
+cleanup's own. And a `finally` that leaves its region abruptly — a `break`, a
+`skip`, a `give back` or a `return` — drops it: the region was left by the jump
+rather than by the failure, so there is nothing for a `catch` written around this
+`try` to handle, and the statements after the `finally` do not run.
 
 ```redblue
 set log to ""

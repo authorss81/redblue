@@ -613,3 +613,79 @@ fn recursive_function_without_a_base_case_still_reports_the_limit() {
         "both engines should name the same recursion limit failure"
     );
 }
+
+#[test]
+fn edge_give_back_in_finally_overrides_an_active_failure_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   try\n\
+         \x20       set x to 1 / 0\n\
+         \x20   finally\n\
+         \x20       give back 42\n\
+         \x20   end\n\
+         end\n\
+         say f()\n",
+        &["42"],
+    );
+    both_print(
+        "to f()\n\
+         \x20   try\n\
+         \x20       set x to 1 / 0\n\
+         \x20   finally\n\
+         \x20       return 42\n\
+         \x20   end\n\
+         end\n\
+         say f()\n",
+        &["42"],
+    );
+}
+
+#[test]
+fn edge_give_back_in_finally_overrides_a_failure_inside_a_loop_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   for each i in [7, 8]\n\
+         \x20       try\n\
+         \x20           set x to 1 / 0\n\
+         \x20       finally\n\
+         \x20           give back i\n\
+         \x20       end\n\
+         \x20   end\n\
+         \x20   give back 0\n\
+         end\n\
+         say f()\n",
+        &["7"],
+    );
+}
+
+#[test]
+fn edge_a_finally_that_falls_through_reports_the_active_failure_on_both_engines() {
+    let source = "to f()\n\
+         \x20   try\n\
+         \x20       set x to 1 / 0\n\
+         \x20   finally\n\
+         \x20       set y to 2\n\
+         \x20   end\n\
+         end\n\
+         say f()\n";
+    let tree = tree_walk(source);
+    let byte = bytecode(source);
+    assert!(
+        tree.value.is_err(),
+        "a finally that does not return must not swallow the failure"
+    );
+    assert!(
+        byte.value.is_err(),
+        "the bytecode VM must report the same active failure"
+    );
+    for (engine, outcome) in [("tree-walking", &tree), ("bytecode", &byte)] {
+        let error = outcome
+            .value
+            .as_ref()
+            .expect_err("the outcome was checked to be a failure");
+        assert!(
+            error.contains("Division by zero"),
+            "{engine} should name the active failure: {error}"
+        );
+    }
+}
