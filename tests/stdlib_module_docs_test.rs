@@ -3040,6 +3040,21 @@ fn edge_pop_and_shift_read_an_end_without_changing_the_list() {
     yields(r#"shift(["é", "日"])"#, "é");
 }
 
+/// `nothing` is a valid item, so reading it from an end is an answer and not a
+/// refusal. `builtin_function` uses `Value::Nothing` as its "no answer"
+/// sentinel, so `pop`/`shift` must answer the list directly rather than let
+/// that sentinel turn `pop([nothing])` into `pop has no answer for these
+/// arguments`.
+#[test]
+fn edge_pop_and_shift_answer_a_nothing_item() {
+    yields("pop([nothing])", "nothing");
+    yields("shift([nothing])", "nothing");
+    yields("pop([1, nothing])", "nothing");
+    yields("shift([nothing, 1])", "nothing");
+    yields("pop([nothing, 1])", "1");
+    yields("shift([1, nothing])", "1");
+}
+
 /// An empty list has no item at either end, and a value that is not a list has
 /// no end at all. Each refusal names the function on both engines, says why it
 /// could not answer, and is never mistaken for `Unknown function` — which also
@@ -3086,6 +3101,40 @@ fn edge_pop_and_shift_refuse_an_empty_list_and_a_non_list() {
             compiled.message()
         );
     }
+}
+
+// ============================================================ append
+
+/// `append` is the one list call that takes a name: `append("xs", value)` grows
+/// the list bound to `xs` at its end and answers `nothing`. The binding and the
+/// answer are both observable, so a call that answered a new list without
+/// touching `xs`, or grew `xs` and answered the list, fails here.
+#[test]
+fn edge_append_grows_the_named_binding_and_answers_nothing() {
+    yields(
+        "set xs to [1, 2]\nset answer to append(\"xs\", 3)\n[xs, answer]",
+        "[[1, 2, 3], nothing]",
+    );
+    yields("set xs to []\nappend(\"xs\", \"é\")\nxs", "[é]");
+    yields("set xs to [1]\nappend(\"xs\", [2, 3])\nxs", "[1, [2, 3]]");
+}
+
+/// A name that is not bound to a list is refused by name rather than bound over,
+/// and both engines say the same thing.
+#[test]
+fn edge_append_refuses_an_unbound_name_and_a_non_list() {
+    let unbound = message(&fails("append(\"nope\", 1)"));
+    assert!(
+        unbound.contains("Cannot append to 'nope'") && unbound.contains("no name 'nope' is bound"),
+        "an unbound name should be refused by name, it said: {unbound}"
+    );
+
+    let non_list = message(&fails("set n to 5\nappend(\"n\", 1)"));
+    assert!(
+        non_list.contains("Cannot append to 'n'")
+            && non_list.contains("holds a number, not a list"),
+        "a non-list should be refused rather than replaced, it said: {non_list}"
+    );
 }
 
 // ============================================================ type predicates
@@ -3350,4 +3399,60 @@ fn edge_to_list_of_a_single_character_is_a_one_element_list() {
     yields(r#"to_list(" a ")"#, "[a]");
     yields("to_list(\"a\\tb\")", "[a, b]");
     yields("to_list([7])", "[7]");
+}
+
+/// `to_number` reads a leading sign on a fraction, but it reads a decimal
+/// number and nothing else: text written for another radix, or with separators,
+/// is refused whole and named rather than read as a prefix.
+#[test]
+fn edge_to_number_reads_a_signed_fraction_and_refuses_radix_text() {
+    yields(r#"to_number("+3")"#, "3");
+    yields(r#"to_number(" +3 ")"#, "3");
+    yields(r#"to_number("-3.5")"#, "-3.5");
+    yields(r#"to_number("-0.0")"#, "0");
+
+    for text in ["0x10", "1_000", "3x"] {
+        let source = format!("to_number(\"{text}\")");
+        let refusal = message(&fails(&source));
+        assert!(
+            refusal.contains("Cannot read") && refusal.contains(&format!("'{text}'")),
+            "to_number should name the whole text it could not read, `{source}` said: {refusal}"
+        );
+    }
+
+    // The failure is an error value, not a panic and not a fabricated number,
+    // and it names the whole text it refused rather than a prefix.
+    let result = redblue::run_source_value("to_number(\"0x10\")");
+    assert!(
+        result.is_err(),
+        "to_number of a radix text should be an error"
+    );
+    let refusal = message(&result.unwrap_err());
+    assert!(
+        refusal.contains("Cannot read") && refusal.contains("'0x10'"),
+        "to_number should name the whole text it could not read, it said: {refusal}"
+    );
+}
+
+/// `to_list` splits on every whitespace character, including the carriage
+/// return of a CRLF line ending; whitespace-only text is the empty list rather
+/// than a list of empty words.
+#[test]
+fn edge_to_list_splits_crlf_and_a_lone_carriage_return() {
+    yields("to_list(\"a\\r\\nb\")", "[a, b]");
+    yields("to_list(\"a\\rb\")", "[a, b]");
+    yields("to_list(\"a\\n\\nb\")", "[a, b]");
+    yields("to_list(\"\\r\\n\")", "[]");
+}
+
+/// `to_text` keeps the text of a non-ASCII value and writes nested lists and
+/// records in their usual form; `is_record` still says `no` for a nested list
+/// and `yes` for a record whose fields are records.
+#[test]
+fn edge_to_text_and_is_record_keep_unicode_and_nested_values() {
+    yields(r#"to_text("é日")"#, "é日");
+    yields("to_text([[1], [2]])", "[[1], [2]]");
+    yields("to_text({a: [1]})", "{a: [1]}");
+    yields("is_record({a: {b: 1}})", "yes");
+    yields("is_record([[1]])", "no");
 }

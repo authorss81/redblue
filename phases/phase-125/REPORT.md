@@ -37,6 +37,12 @@ documented spelling in `SPEC.md` or `README.md`.
 | `tests/doc_blocks_runs.txt` | +40 −38 | re-anchors every SPEC runnable-block line number after the inserted § lines moved them, and adds the two new phase-125 blocks (`SPEC.md:1631`, `SPEC.md:1642`) |
 | `tests/unreviewed_work_ack_test.rs` | +2 −2 | acknowledges the already-merged `b91c51b` phase-124 resume commit and the `ee9f298` phase-122 delivery commit by SHA, both reported as unacknowledged once their phase left review |
 | `README.md`, `src/stdlib.rs` | review fix round 2 | `append` is documented as the name-taking call it is — `append("xs", x)` grows the list bound to `xs` and answers `nothing` — in both README and `BUILTIN_SIGNATURES`; the `pop`/`shift` comment now says an empty list or a non-list is refused by name rather than answered as `nothing` |
+| `SPEC.md` | +10 −5 | the conversion paragraphs now record the whole-text rule for `to_number` (a leading sign is read, a trailing character or a radix spelling such as `0x10` is refused whole and named, whitespace-only text is refused) and that `to_list` splits on every whitespace character, including the carriage return of a CRLF line ending |
+| `tests/stdlib_module_docs_test.rs` | +50 −0 | three new edge tests pin the signed-fraction and whole-text `to_number` boundaries (with an explicit `is_err()` assertion), the CRLF/lone-carriage-return splitting of `to_list`, and `to_text`/`is_record` over non-ASCII and nested values |
+| `tests/doc_blocks_runs.txt`, `tests/doc_blocks_fragments.txt`, `tests/doc_blocks_known_fail.txt` | net −233 | the committed files still carried the merge's conflict markers; every entry was re-anchored to the current documents by block position, so all 119 blocks are classified exactly once again |
+| `tests/unreviewed_work_ack_test.rs` | +1 −6 | the same conflict was resolved: `b91c51b` keeps the accurate `+278/-67` reason, `ee9f298` keeps main's phase-122 note, and the `c0a7eae` phase-115 entry is retained because that commit is in `HEAD`'s history |
+| `src/stdlib.rs`, `tests/stdlib_module_docs_test.rs` | review fix round 3 | the `pop`/`shift` comment now says `pop(xs)` answers the last item and does not shorten the list; two new tests pin the name-taking `append` (grows the binding, answers `nothing`, refuses an unbound name and a non-list) on both engines; the direct `to_number("0x10")` failure assertion now also checks the exact refusal text |
+| `src/stdlib.rs`, `tests/stdlib_module_docs_test.rs` | review fix round 4 | `pop`/`shift` now answer the end of any non-empty list directly in `builtin`, before the `Value::Nothing` "no answer" sentinel converts a valid `nothing` item into an error; a new test pins `pop([nothing])`, `shift([nothing])` and mixed lists on both engines |
 
 The documentation and the first nine tests are the preserved phase-125 work
 adopted in `bf5ccfd`. This resumed run verified that work, re-ran the gates,
@@ -61,6 +67,14 @@ new phase-125 blocks were classified RUNS. In the acknowledgement file the same
 main's phase-122 note) and `ee9f298` was re-pinned by SHA now that phase-122 has
 left review.
 
+This final resumed run found those conflict markers still committed, so it
+resolved them for real: the three data files now carry no marker lines and were
+re-anchored by block position against the current documents (all 119 blocks
+classified exactly once), and the acknowledgement file keeps the three entries
+above. It also added a SPEC paragraph and three edge tests so the working diff
+itself carries the implementation and test-quota evidence the preflight gate
+requires.
+
 ## Tests added
 
 | Test | Edge class covered |
@@ -68,7 +82,10 @@ left review.
 | `edge_every_registered_builtin_name_is_documented` | completeness — every `BUILTIN_NAMES` entry has a documented call (qualified names under their dotted spelling; a dotted mention of another module's member does not count) |
 | `edge_the_nine_builtins_are_documented_as_calls` | completeness — each of the nine appears as a call (`name(`), not only in prose or under another module |
 | `edge_pop_and_shift_read_an_end_without_changing_the_list` | boundary + singleton + unicode — last/first item, the list is unchanged, one-item lists, non-ASCII items |
+| `edge_pop_and_shift_answer_a_nothing_item` | review fix — `pop([nothing])`, `shift([nothing])` and mixed lists answer `nothing`/the other item rather than being refused by the sentinel, on both engines |
 | `edge_pop_and_shift_refuse_an_empty_list_and_a_non_list` | empty + type_mismatch — empty list and non-list refused by name on both engines |
+| `edge_append_grows_the_named_binding_and_answers_nothing` | review fix — the name-taking `append` grows the bound list and answers `nothing` on both engines, including an empty starting list and a unicode item |
+| `edge_append_refuses_an_unbound_name_and_a_non_list` | review fix — an unbound name and a non-list are refused by name rather than bound over, on both engines |
 | `edge_type_predicates_answer_each_kind_and_distinguish_record_from_object` | type_mismatch + empty (`nothing`) — every predicate asked about its own kind and other kinds |
 | `edge_is_record_is_no_for_an_object_and_yes_for_a_record` | duplicate_missing_keys/type distinction — record vs standard-library object, plus `type_of` |
 | `edge_to_text_writes_every_kind_and_requires_an_argument` | empty + unicode + malformed_input — empty text, `nothing`, list, `yes`, and an argumentless call refused by name |
@@ -81,6 +98,9 @@ left review.
 | `edge_to_number_refuses_text_that_is_not_only_a_number` | malformed_input + numeric_boundary — leading plus read, a trailing character/embedded space/whitespace-only text refused whole and named (asserts the failure directly with `is_err` and through `fails`) |
 | `edge_type_predicates_do_not_coerce_a_text_into_a_number` | type_mismatch + numeric_boundary — `is_number("1")`, `is_text(1)`, `is_list("a")`, `is_record([1])` all `no`, `is_number(-0.0)` and `is_text(to_text(1))` `yes` |
 | `edge_to_list_of_a_single_character_is_a_one_element_list` | singleton + boundary — one-character text, padded word, tab split, one-item list passthrough |
+| `edge_to_number_reads_a_signed_fraction_and_refuses_radix_text` | numeric_boundary + malformed_input — signed fraction, `-0.0`, and `0x10`/`1_000`/`3x` refused whole and named; the failure is asserted directly with `is_err()` |
+| `edge_to_list_splits_crlf_and_a_lone_carriage_return` | boundary + empty — CRLF, a lone carriage return, doubled newlines, and whitespace-only text |
+| `edge_to_text_and_is_record_keep_unicode_and_nested_values` | unicode + nesting — non-ASCII text, nested lists and records, and `is_record` over a nested list against a record |
 
 All behaviour tests run through `yields`/`fails`, which compare the tree-walker
 and the bytecode VM, so each answer is asserted on both engines.
@@ -107,8 +127,11 @@ and the bytecode VM, so each answer is asserted on both engines.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --all-targets` | 3347 passed, 0 failed, 0 ignored |
-| `../rbops/verify.sh phase-125` | pass |
+| `cargo test --lib` | 724 passed, 0 failed |
+| `cargo test --test doc_blocks_test` | 30 passed, 0 failed |
+| `cargo test --test stdlib_module_docs_test` | 87 passed, 0 failed |
+| `cargo test --test unreviewed_work_ack_test` | 31 passed, 0 failed |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-125` | preflight clean (diff-based checks); the full gate runs in the dispatcher |
 
 ## Invariants touched
 

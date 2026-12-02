@@ -1715,13 +1715,18 @@ by a `RuntimeError` that names the text it could not read, so `to_number("x")`
 says `Cannot read 'x' as a number`, and the empty text says
 `Cannot read '' as a number`. A text whose value leaves the finite `number`
 range, such as `to_number("1e999")`, is refused rather than answered as
-infinity.
+infinity. A leading sign is read, so `to_number("+3")` is `3` and
+`to_number("-3.5")` is `-3.5`, but the whole text has to be the number: text
+with anything left over, such as `to_number("3x")` or `to_number("0x10")`, is
+refused and named rather than read as a prefix or a different radix. A
+whitespace-only text is not the empty text, and is refused the same way.
 
 `to_list(value)` turns text into its words: a text is split on whitespace, so
-`to_list("a b")` is `["a", "b"]` and `to_list("")` is the empty list. A single
-word with no whitespace, such as `to_list("ab")`, is a one-element list
-`["ab"]`. A list is answered unchanged, and any other kind of value is refused
-by name.
+`to_list("a b")` is `["a", "b"]` and `to_list("")` is the empty list. Any
+whitespace separates words, including tabs and the carriage return of a CRLF
+line ending, so `to_list("a\tb\r\nc")` is `["a", "b", "c"]`. A single word with
+no whitespace, such as `to_list("ab")`, is a one-element list `["ab"]`. A list
+is answered unchanged, and any other kind of value is refused by name.
 
 ### network
 

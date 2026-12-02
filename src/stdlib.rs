@@ -1172,10 +1172,10 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         // `tests/text_length_characters_test.rs` fails if a second grows here.
 
         // `pop` and `shift` answer the element at an end and leave the list they
-        // were given as it was. Redblue's lists are copy-on-write, so a program
-        // that wants the shorter list writes `set xs to pop(xs)` — and a
-        // program that wants only the element gets only the element. An empty
-        // list has no item to read and a value that is not a list has no ends.
+        // were given as it was. Redblue's lists are copy-on-write, so `pop(xs)`
+        // answers the last item and does not shorten the list bound to `xs`;
+        // `append("xs", value)` is the call that grows it. An empty list has no
+        // item to read and a value that is not a list has no ends.
         // [`builtin`] refuses the empty list with its own message before this
         // function runs; a value that is not a list falls through to the
         // argument refusal below.
@@ -1236,17 +1236,29 @@ pub fn builtin(
     if let Some(value) = text_utility_builtin(span, name, args)? {
         return Ok(Some(value));
     }
-    // `pop([])` and `shift([])` are not a type error: the list is exactly the
-    // kind these builtins accept, it simply has no item at the end being read.
-    // The generic argument refusal would tell the reader the type was wrong,
-    // which is false, so the empty list gets its own message naming the reason.
-    if matches!(name, "pop" | "shift")
-        && matches!(args.first(), Some(Value::List(items)) if items.is_empty())
-    {
-        return Err(crate::error::Error::Runtime(
-            format!("{name} has no item: the list is empty"),
-            span,
-        ));
+    // `pop` and `shift` answer the item at an end of any non-empty list. They
+    // are handled here rather than in `builtin_function` because a valid answer
+    // can itself be `Value::Nothing`: `pop([nothing])` answers `nothing`, and
+    // the sentinel below would rewrite that valid answer as "has no answer".
+    // An empty list is not a type error — the list is exactly the kind these
+    // builtins accept, it simply has no item at the end being read. The generic
+    // argument refusal would tell the reader the type was wrong, which is false,
+    // so the empty list gets its own message naming the reason.
+    if matches!(name, "pop" | "shift") {
+        if let Some(Value::List(items)) = args.first() {
+            let item = if name == "pop" {
+                items.last()
+            } else {
+                items.first()
+            };
+            return match item {
+                Some(item) => Ok(Some(item.clone())),
+                None => Err(crate::error::Error::Runtime(
+                    format!("{name} has no item: the list is empty"),
+                    span,
+                )),
+            };
+        }
     }
     match builtin_function(name, args.to_vec()) {
         // `Value::Nothing` out of `builtin_function` means the builtin ran and
