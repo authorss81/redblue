@@ -2559,3 +2559,447 @@ fn edge_this_heads_an_expression_on_both_engines() {
         "object Thing\n    has xs default [1, 2, 3]\n    to can pick()\n        give back this.xs[0]\n    end\nend\nsay Thing.pick()\n",
     );
 }
+
+/// A flat program whose statement count is past the compiler VM's call-depth
+/// limit.
+///
+/// `parse_statements` used to tail-recurse once per statement, so a program with
+/// more statements than `MAX_CALL_DEPTH` made the self-hosted compiler die with
+/// `Maximum call depth ... while calling 'token_kind'` instead of compiling.
+/// The limit is unchanged; the parser no longer consumes a call frame per
+/// statement.
+#[test]
+fn edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+
+    let run = stage2("edge_flat_above_call_depth", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile {count} flat statements above the call-depth \
+         limit:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote an empty .rbc for {count} flat statements"
+    );
+    assert!(
+        run.bytes.starts_with(b"RED\x1a"),
+        "stage 2's output for {count} flat statements is not a bytecode file"
+    );
+
+    let path = scratch("edge_flat_above_call_depth.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run the {count}-statement program:\n{}",
+        ran.stderr
+    );
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        count,
+        "the {count}-statement program printed {} lines instead of {count}",
+        lines.len()
+    );
+    assert!(
+        lines.iter().all(|line| *line == "1"),
+        "the {count}-statement program did not print only 1s"
+    );
+}
+
+/// A generated program can be empty; the statement loop must stop at `eof`
+/// without needing a statement to stop on.
+#[test]
+fn edge_an_empty_program_compiles_to_a_runnable_file() {
+    let run = stage2("edge_empty_program", "");
+    assert!(
+        run.succeeded,
+        "stage 2 refused an empty program:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for an empty program"
+    );
+    assert!(
+        run.bytes.starts_with(b"RED\x1a"),
+        "stage 2's output for an empty program is not a bytecode file"
+    );
+
+    let path = scratch("edge_empty_program.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run the empty program:\n{}",
+        ran.stderr
+    );
+    assert_eq!(
+        ran.stdout, "",
+        "an empty program printed something:\n{}",
+        ran.stdout
+    );
+}
+
+/// Exactly as many statements as the compiler VM's call-depth limit. The parser
+/// may use frames for nesting, but not one per statement.
+#[test]
+fn edge_a_flat_program_at_the_call_depth_limit_compiles() {
+    let count = redblue::MAX_CALL_DEPTH;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+
+    let run = stage2("edge_flat_at_call_depth", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile {count} flat statements, one per call-depth \
+         limit:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for {count} flat statements"
+    );
+}
+
+/// Exactly one statement past the compiler VM's call-depth limit: the smallest
+/// flat program that used to reach the limit. The parser may use frames for
+/// nesting, but the boundary must not be one statement wide.
+#[test]
+fn edge_a_flat_program_one_past_the_call_depth_limit_compiles() {
+    let count = redblue::MAX_CALL_DEPTH + 1;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+
+    let run = stage2("edge_flat_one_past_call_depth", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile {count} flat statements, one past the \
+         call-depth limit:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for {count} flat statements"
+    );
+    assert!(
+        run.bytes.starts_with(b"RED\x1a"),
+        "stage 2's output for {count} flat statements is not a bytecode file"
+    );
+}
+
+/// A nested block whose body is exactly one statement past the call-depth
+/// limit. The block loop carries its own state, so the program loop's boundary
+/// must not be the only one that is independent of statement count.
+#[test]
+fn edge_a_nested_block_one_statement_past_the_limit_compiles() {
+    let count = redblue::MAX_CALL_DEPTH + 1;
+    let mut source = String::from("if yes then\n");
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("end\n");
+
+    let run = stage2("edge_nested_one_past_limit", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile a nested block holding {count} statements, \
+         one past the call-depth limit:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for a nested block holding {count} statements"
+    );
+    assert!(
+        run.bytes.starts_with(b"RED\x1a"),
+        "stage 2's output for a nested block is not a bytecode file"
+    );
+}
+
+/// A valid flat prefix exactly at the call-depth limit followed by a malformed
+/// statement must be refused as a whole. The loop must not reach a stopping
+/// rule that accepts a bad tail merely because the prefix filled the limit.
+#[test]
+fn edge_a_flat_program_with_a_malformed_tail_at_the_limit_is_refused() {
+    let count = redblue::MAX_CALL_DEPTH;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("say \"unterminated\n");
+
+    assert!(
+        redblue::compile_source(&source).is_err(),
+        "stage 1 accepted an unterminated string after {count} statements"
+    );
+
+    let run = stage2("edge_malformed_tail_at_limit", &source);
+    assert!(
+        !run.succeeded,
+        "stage 2 accepted a malformed statement after {count} valid ones"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote a {} byte .rbc for a refused program",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused the program without saying so:\n{}",
+        run.stderr
+    );
+}
+
+/// The last statement is inside a nested block, and the block body is itself
+/// longer than the call-depth limit. This is the block-body loop, not the
+/// program loop, so both have to be independent of statement count.
+#[test]
+fn edge_last_statement_inside_a_nested_block_compiles() {
+    let count = 1_100usize;
+    let mut source = String::from("if yes then\n");
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("end\n");
+
+    let run = stage2("edge_nested_last_statement", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile a nested block holding {count} statements:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for a nested block holding {count} statements"
+    );
+
+    let path = scratch("edge_nested_last_statement.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run the nested-block program:\n{}",
+        ran.stderr
+    );
+    assert_eq!(
+        ran.stdout.lines().count(),
+        count,
+        "the nested-block program printed the wrong number of lines"
+    );
+}
+
+/// The iterative block loop still stops at a closing token, so a block with no
+/// `end` is refused rather than read to the end of the file as if it were a
+/// program.
+#[test]
+fn edge_an_unclosed_nested_block_is_refused() {
+    let source = "if yes then\nsay 1\n";
+    let frontend = redblue::compile_source(source);
+    assert!(
+        frontend.is_err(),
+        "stage 1 accepted a block with no `end`, so the refusal below is not shared"
+    );
+
+    let run = stage2("edge_unclosed_nested_block", source);
+    assert!(!run.succeeded, "stage 2 accepted a block with no `end`");
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote a {} byte .rbc for a refused block",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused the block without saying so:\n{}",
+        run.stderr
+    );
+}
+
+/// Compiling a flat program above the call-depth limit must not merely produce
+/// *a* file: it must produce the Rust frontend's file, statement for statement.
+/// A loop that dropped or reordered a statement would still pass a smoke test.
+#[test]
+fn edge_a_flat_program_above_the_limit_is_byte_identical_to_stage_one() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+
+    assert_identical("edge_flat_byte_identical", &source);
+}
+
+/// The smallest non-empty program: one statement must still take the loop path
+/// once and stop cleanly at `eof`, not spin or skip the body.
+#[test]
+fn edge_a_single_statement_program_compiles() {
+    assert_identical("edge_single_statement", "say 1\n");
+}
+
+/// Skipped newlines and comments are not statements, so the loop must advance
+/// past them without consuming a statement or losing the ones around them.
+#[test]
+fn edge_a_flat_program_with_comments_and_blank_lines_compiles() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("// generated statement\n\nsay 1\n\n");
+    }
+
+    assert_identical("edge_flat_with_comments", &source);
+}
+
+/// A flat program that starts well and then goes wrong must still be refused as
+/// a whole; the loop may not write a partial `.rbc` for the valid prefix.
+#[test]
+fn edge_a_flat_program_with_a_malformed_tail_is_refused() {
+    let mut source = String::new();
+    for _ in 0..50 {
+        source.push_str("say 1\n");
+    }
+    source.push_str("say \"unterminated\n");
+
+    assert!(
+        redblue::compile_source(&source).is_err(),
+        "stage 1 accepted an unterminated string, so the refusal below is not shared"
+    );
+
+    let run = stage2("edge_flat_malformed_tail", &source);
+    assert!(
+        !run.succeeded,
+        "stage 2 accepted a flat program with an unterminated string"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote a {} byte .rbc for a refused program",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused the program without saying so:\n{}",
+        run.stderr
+    );
+}
+
+/// Past the call-depth limit, a loop that advanced by the wrong amount could
+/// drop a statement or emit two in the wrong order and still produce a file of
+/// the right shape. Each statement here prints its own index, so the output
+/// pins both the count and the order across the boundary.
+#[test]
+fn edge_a_flat_program_above_the_limit_keeps_every_statement_in_order() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for i in 0..count {
+        source.push_str(&format!("say {i}\n"));
+    }
+
+    let run = stage2("edge_flat_statement_order", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile {count} numbered statements:\n{}",
+        run.stderr
+    );
+
+    let path = scratch("edge_flat_statement_order.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run the {count}-statement program:\n{}",
+        ran.stderr
+    );
+    let actual: Vec<String> = ran.stdout.lines().map(str::to_owned).collect();
+    let expected: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+    assert_eq!(
+        actual, expected,
+        "the {count}-statement program did not print every index in order"
+    );
+}
+
+/// The last statement is itself a block. A loop that stopped after a block's
+/// closing token, instead of after `eof`, would lose nothing before the block
+/// but would still have to keep going past its many preceding statements.
+#[test]
+fn edge_a_flat_program_above_the_limit_ending_in_a_nested_block_compiles() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("if yes then\nsay 2\nend\n");
+
+    let run = stage2("edge_flat_ends_with_block", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile {count} statements ending in a block:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for {count} statements ending in a block"
+    );
+
+    let path = scratch("edge_flat_ends_with_block.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run the program ending in a block:\n{}",
+        ran.stderr
+    );
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        count + 1,
+        "the program ending in a block printed the wrong number of lines"
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some("2"),
+        "the block after {count} statements did not run"
+    );
+}
+
+/// A long valid prefix followed by an unclosed block must still be refused as a
+/// whole. The iterative loop may not accept the prefix and then treat `eof` as
+/// the block's missing `end`, and it may not write a partial `.rbc`.
+#[test]
+fn edge_a_flat_program_above_the_limit_with_an_unclosed_tail_block_is_refused() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("if yes then\nsay 2\n");
+
+    assert!(
+        redblue::compile_source(&source).is_err(),
+        "stage 1 accepted an unclosed block after {count} statements"
+    );
+
+    let run = stage2("edge_flat_unclosed_tail_block", &source);
+    assert!(
+        !run.succeeded,
+        "stage 2 accepted an unclosed block after {count} statements"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote a {} byte .rbc for a refused program",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused the program without saying so:\n{}",
+        run.stderr
+    );
+}
