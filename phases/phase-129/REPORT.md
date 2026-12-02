@@ -18,8 +18,8 @@ Error: RuntimeError: Maximum call depth of 1000 reached while calling 'token_kin
 
 | File | Lines | What |
 |---|---|---|
-| bootstrap/compiler.rb | +37 −35 | `parse_statements` and `parse_block_statements` loop over statements instead of tail-recursing once per statement; the position/body (and `done` for blocks) stay parameters so a nested parse cannot overwrite the containing block's loop state. The comment states that the loop is count-independent, at the limit and beyond it. |
-| tests/bootstrap_selfhost_test.rs | +444 | Pins flat programs above/at/one-past/below the call-depth limit, an empty program, comments and blank lines, nested blocks whose body is above and one-past the limit, byte identity with stage 1, statement order across the boundary, malformed tails that must be refused, and a last statement that is itself a block. |
+| bootstrap/compiler.rb | +39 −35 | `parse_statements` and `parse_block_statements` loop over statements instead of tail-recursing once per statement; the position/body (and `done` for blocks) stay parameters so a nested parse cannot overwrite the containing block's loop state. The comment states that every iteration advances `pos`, so the loop is count-independent and terminates at `eof`, at the limit and beyond it. |
+| tests/bootstrap_selfhost_test.rs | +554 | Pins flat programs above/at/one-past/below the call-depth limit, an empty program, comments and blank lines, nested blocks whose body is above and one-past the limit, byte identity with stage 1, statement order across the boundary, malformed tails that must be refused, a last statement that is itself a block, a block before the flat tail, sibling blocks after the limit, and a stray `end`. |
 
 `MAX_CALL_DEPTH` and `REDBLUE_MAX_CALL_DEPTH` are unchanged. No call-depth limit
 was raised or removed; the recursion is gone.
@@ -43,6 +43,9 @@ was raised or removed; the recursion is gone.
 | edge_a_flat_program_above_the_limit_keeps_every_statement_in_order | boundary / resource_limit: 1,100 numbered statements compile and `rb vm` prints every index in order |
 | edge_a_flat_program_above_the_limit_ending_in_a_nested_block_compiles | nesting_recursion: 1,100 flat statements followed by a block as the last statement compile and run |
 | edge_a_flat_program_above_the_limit_with_an_unclosed_tail_block_is_refused | malformed_input / failure: an unclosed block after 1,100 statements is refused and writes no file |
+| edge_a_block_before_the_flat_tail_does_not_truncate_the_program | nesting_recursion / boundary: a block before 1,100 flat statements does not stop the tail from being parsed or run |
+| edge_two_sibling_blocks_after_the_limit_keep_each_body | nesting_recursion / loop state: two sibling blocks after 1,100 statements each keep their own body and run in order |
+| edge_a_stray_end_after_statements_is_refused | malformed_input / failure: a stray `end` after valid statements is refused and writes no file |
 
 ## Required matrix
 
@@ -55,7 +58,7 @@ was raised or removed; the recursion is gone.
 | type_mismatch | N/A: no type surface changed |
 | numeric_boundary | N/A: no numeric surface changed |
 | unicode | N/A: lexer/text handling untouched; existing byte-identity corpus covers source text |
-| nesting_recursion | covered (`edge_last_statement_inside_a_nested_block_compiles`) |
+| nesting_recursion | covered (`edge_last_statement_inside_a_nested_block_compiles`, `edge_a_block_before_the_flat_tail_does_not_truncate_the_program`, `edge_two_sibling_blocks_after_the_limit_keep_each_body`) |
 | duplicate_missing_keys | N/A: records/keys untouched |
 | malformed_input | covered (`edge_an_unclosed_nested_block_is_refused`) |
 | resource_limit | covered (statement count past `MAX_CALL_DEPTH`) |
@@ -67,7 +70,7 @@ was raised or removed; the recursion is gone.
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 724 passed, 0 failed |
-| cargo test --test bootstrap_selfhost_test | 47 passed, 0 failed (includes stage1 == stage2 self-compilation) |
+| cargo test --test bootstrap_selfhost_test | 50 passed, 0 failed (includes stage1 == stage2 self-compilation) |
 | cargo test --test bootstrap_ship_test | 16 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-129 | pass |
 

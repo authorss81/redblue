@@ -3003,3 +3003,113 @@ fn edge_a_flat_program_above_the_limit_with_an_unclosed_tail_block_is_refused() 
         run.stderr
     );
 }
+
+/// A block before a long flat tail must not truncate the program. The program
+/// loop resumes after a nested parse returns, so statements after the block are
+/// still parsed even when the tail is longer than the call-depth limit.
+#[test]
+fn edge_a_block_before_the_flat_tail_does_not_truncate_the_program() {
+    let count = 1_100usize;
+    let mut source = String::from("if yes then\nsay 0\nend\n");
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+
+    let run = stage2("edge_block_before_flat_tail", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile a block followed by {count} statements:\n{}",
+        run.stderr
+    );
+
+    let path = scratch("edge_block_before_flat_tail.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run a block followed by {count} statements:\n{}",
+        ran.stderr
+    );
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        count + 1,
+        "the block before the flat tail printed the wrong number of lines"
+    );
+    assert_eq!(
+        lines.first().copied(),
+        Some("0"),
+        "the block before the flat tail did not run first"
+    );
+    assert!(
+        lines[1..].iter().all(|line| *line == "1"),
+        "the flat tail after the block did not print only 1s"
+    );
+}
+
+/// Two sibling blocks after a flat prefix longer than the call-depth limit must
+/// each keep their own loop state. A rewrite that reused a program-wide `done`
+/// or `body` name would let the first block's exit stop the second.
+#[test]
+fn edge_two_sibling_blocks_after_the_limit_keep_each_body() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("if yes then\nsay 2\nend\n");
+    source.push_str("if yes then\nsay 3\nend\n");
+
+    let run = stage2("edge_sibling_blocks_after_limit", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile two sibling blocks after {count} statements:\n{}",
+        run.stderr
+    );
+
+    let path = scratch("edge_sibling_blocks_after_limit.rbc");
+    let path = path.to_str().expect("the scratch path is UTF-8");
+    let ran = vm(&[path]);
+    assert!(
+        ran.succeeded,
+        "rb vm could not run two sibling blocks after {count} statements:\n{}",
+        ran.stderr
+    );
+    let lines: Vec<&str> = ran.stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        count + 2,
+        "two sibling blocks after {count} statements printed the wrong number of lines"
+    );
+    assert_eq!(
+        &lines[count..],
+        ["2", "3"],
+        "the sibling blocks after {count} statements did not both run in order"
+    );
+}
+
+/// A stray `end` after otherwise valid statements is malformed and must be
+/// refused. The iterative loop must not mistake a closing token for the end of
+/// the program and silently drop it.
+#[test]
+fn edge_a_stray_end_after_statements_is_refused() {
+    let source = "say 1\nsay 2\nsay 3\nend\n";
+
+    assert!(
+        redblue::compile_source(source).is_err(),
+        "stage 1 accepted a stray `end`, so the refusal below is not shared"
+    );
+
+    let run = stage2("edge_stray_end", source);
+    assert!(!run.succeeded, "stage 2 accepted a stray `end`");
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote a {} byte .rbc for a refused program",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused the stray `end` without saying so:\n{}",
+        run.stderr
+    );
+}
