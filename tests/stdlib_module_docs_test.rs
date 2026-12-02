@@ -1611,6 +1611,42 @@ fn edge_no_registered_builtin_is_unreachable_from_a_program() {
     server.join().expect("the loopback server thread");
 }
 
+/// An entry that is deliberately *not* a gap.
+///
+/// [`known_gaps`] is empty today, so [`edge_a_known_gap_is_still_a_gap`] would
+/// have an empty loop and could not fail. This fixture proves the guard still
+/// bites: `pop` answers `3`, so the checker must report the entry as stale.
+const ANSWERABLE_GAP_FIXTURE: (&str, &str) = ("pop", "say pop([1, 2, 3])");
+
+/// Why `(name, source)` is not a gap, or `Ok(())` when it still is.
+///
+/// The three ways a gap entry goes stale: its program answers, its refusal
+/// does not name the call, or the name was dropped instead of implemented.
+fn gap_is_still_a_gap(name: &str, source: &str) -> Result<(), String> {
+    let (ok, _, stderr) = run_named(&format!("gap_{name}"), source);
+    if ok {
+        return Err(format!(
+            "`{name}` is listed as unreachable in KNOWN_GAPS and answered:\n{source}\n\
+             It is implemented, so it must come out of the list rather than go on \
+             skipping a builtin that works."
+        ));
+    }
+    if !stderr.contains(name) {
+        return Err(format!(
+            "the refusal does not name '{name}', so it cannot say which call was \
+             wrong:\n{source}\n--- stderr\n{stderr}"
+        ));
+    }
+    if stderr.contains("Unknown function") {
+        return Err(format!(
+            "`{name}` was dropped rather than implemented — nothing implements it \
+             any more, and its entry in stdlib::builtins should go with it.\n\
+             --- stderr\n{stderr}"
+        ));
+    }
+    Ok(())
+}
+
 /// Every name in [`known_gaps`] is still a gap.
 ///
 /// Without this the skip-list is a claim rather than a check: `edge_no_registered_
@@ -1621,31 +1657,24 @@ fn edge_no_registered_builtin_is_unreachable_from_a_program() {
 ///
 /// The eleven names that came out of this list were not found answering during
 /// this phase — they had been answering for some time, and the list had simply
-/// stopped asking. Putting one back is the check: `("pop", "say pop([1, 2, 3])")`
-/// added to [`known_gaps`] answers `3` and fails here with *"`pop` is listed as
-/// unreachable in KNOWN_GAPS and answered"*.
+/// stopped asking. Because the list is now empty, the test also feeds the
+/// checker [`ANSWERABLE_GAP_FIXTURE`], an entry that answers, and requires the
+/// staleness report: the guard can fail, rather than passing over an empty slice.
 #[test]
 fn edge_a_known_gap_is_still_a_gap() {
     for (name, source) in known_gaps() {
-        let (ok, _, stderr) = run_named(&format!("gap_{name}"), source);
-        assert!(
-            !ok,
-            "`{name}` is listed as unreachable in KNOWN_GAPS and answered:\n{source}\n\
-             It is implemented, so it must come out of the list rather than go on \
-             skipping a builtin that works."
-        );
-        assert!(
-            stderr.contains(name),
-            "the refusal does not name '{name}', so it cannot say which call was \
-             wrong:\n{source}\n--- stderr\n{stderr}"
-        );
-        assert!(
-            !stderr.contains("Unknown function"),
-            "`{name}` was dropped rather than implemented — nothing implements it \
-             any more, and its entry in stdlib::builtins should go with it.\n\
-             --- stderr\n{stderr}"
-        );
+        if let Err(reason) = gap_is_still_a_gap(name, source) {
+            panic!("{reason}");
+        }
     }
+
+    let (name, source) = ANSWERABLE_GAP_FIXTURE;
+    let stale = gap_is_still_a_gap(name, source)
+        .expect_err("the known-gap guard must flag an entry that answers as stale");
+    assert!(
+        stale.contains("answered"),
+        "the staleness report should say the builtin answered, it said: {stale}"
+    );
 }
 
 // ============================================================ regex spelling
@@ -1752,10 +1781,28 @@ fn yields(source: &str, expected: &str) {
     assert_eq!(value.to_string(), expected, "wrong answer for:\n{source}");
 }
 
-/// The failure `source` produces on the tree-walker.
+/// The failure `source` produces, asserted on both engines.
+///
+/// A source the compiler rejects never reaches the bytecode VM, and both engines
+/// answer the same compile error, so only the tree-walker is asked. A source
+/// that compiles is also run on the bytecode VM, and the two refusals must name
+/// the same thing: an error path that is right in one engine and wrong (or
+/// absent) in the other cannot pass.
 #[track_caller]
 fn fails(source: &str) -> Error {
-    run_source_value(source).expect_err("source should fail")
+    let walked = run_source_value(source).expect_err("source should fail");
+    if let Ok(chunk) = compile_source(source) {
+        let mut vm = BytecodeVm::new();
+        let compiled = vm
+            .run(&chunk)
+            .expect_err("the bytecode VM should fail on the same source");
+        assert_eq!(
+            walked.message(),
+            compiled.message(),
+            "the two engines disagree about the failure of:\n{source}"
+        );
+    }
+    walked
 }
 
 fn message(error: &Error) -> String {
@@ -2820,4 +2867,487 @@ fn edge_zip_refuses_a_non_list_among_its_arguments() {
             compiled.message()
         );
     }
+}
+
+// ============================================================ documented surface
+
+/// Whether `haystack` calls `name`: `name` as a whole identifier followed by `(`.
+///
+/// The dot before `decimal.to_number(` is not a call to the flat `to_number`, so
+/// a dotted mention does not count. That distinction is the difference between
+/// "the word appears in a sentence about something else" and "the builtin has a
+/// documented call".
+fn contains_call(haystack: &str, name: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(name) {
+        let index = from + offset;
+        let before = haystack[..index].chars().next_back();
+        let after = haystack[index + name.len()..].chars().next();
+        let after_call = haystack[index + name.len()..].trim_start().starts_with('(');
+        if before != Some('.')
+            && !before.is_some_and(is_word)
+            && !after.is_some_and(is_word)
+            && after_call
+        {
+            return true;
+        }
+        from = index + name.len();
+    }
+    false
+}
+
+/// The spellings a program may write for a registered builtin name.
+///
+/// A qualified name such as `files_read` is written `files.read`; a flat name is
+/// written as itself. Both are added so the check asks about the spelling a
+/// reader copies from a document rather than the internal registry key.
+fn documented_spellings(name: &str) -> Vec<String> {
+    let mut spellings = vec![name.to_string()];
+    for module in redblue::stdlib::MODULES {
+        let prefix = format!("{module}_");
+        if let Some(member) = name.strip_prefix(&prefix) {
+            spellings.push(format!("{module}.{member}"));
+        }
+    }
+    // A flat builtin is also reachable under the dotted spelling of any module
+    // that lists it as a member. A module with its own `<module>_<member>` entry
+    // is a different function, though: `files.append` is not the flat `append`.
+    for (module, members) in redblue::stdlib::MODULE_MEMBERS {
+        let qualified = format!("{module}_{name}");
+        if members.contains(&name) && !redblue::stdlib::BUILTIN_NAMES.contains(&qualified.as_str())
+        {
+            spellings.push(format!("{module}.{name}"));
+        }
+    }
+    spellings
+}
+
+/// Every name the runtime registry registers has a documented call.
+///
+/// The registry this walks is `stdlib::builtins()`, the table both engines
+/// actually dispatch: `BUILTIN_NAMES` is a parallel list, so a name inserted in
+/// one and not the other would be invisible here. The two sets are also asserted
+/// identical, so neither can grow a name the other does not have.
+///
+/// This is the check that found `is_number`, `is_text`, `is_list`, `is_record`
+/// and `to_list` living only in `src/stdlib.rs`, and it is what keeps the next
+/// registered name from doing the same: a builtin a program can call but no
+/// document writes as a call is surface nobody agreed to. A qualified name is
+/// looked for under its dotted spelling (`files_read` is `files.read`), which is
+/// how the documents write it, and a dotted mention of a different module's
+/// member does not count as a call to a flat name.
+#[test]
+fn edge_every_registered_builtin_name_is_documented() {
+    let registry = redblue::stdlib::builtins();
+    let mut registered: Vec<&str> = registry
+        .iter()
+        .filter_map(|(name, value)| match value {
+            Value::Builtin(_) => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    registered.sort_unstable();
+
+    let mut declared: Vec<&str> = redblue::stdlib::BUILTIN_NAMES.to_vec();
+    declared.sort_unstable();
+    assert_eq!(
+        declared, registered,
+        "stdlib::builtins() and stdlib::BUILTIN_NAMES name different builtins, so \
+         the completeness check would walk a registry that is not the one the \
+         engines dispatch. Add the missing name to both, or remove it from both."
+    );
+
+    let documents = format!(
+        "{}\n{}",
+        include_str!("../SPEC.md"),
+        include_str!("../README.md")
+    );
+
+    let mut missing = Vec::new();
+    for name in &registered {
+        let documented = documented_spellings(name)
+            .iter()
+            .any(|spelling| contains_call(&documents, spelling));
+        if !documented {
+            missing.push(*name);
+        }
+    }
+
+    assert!(
+        missing.is_empty(),
+        "these builtins are registered in stdlib::builtins and no program \
+         document writes them as a call: {missing:?}. Give each one a documented \
+         call in SPEC.md or README.md, or remove it from the registry if it does \
+         not answer."
+    );
+}
+
+/// The nine builtins this phase found were documented as words but not as calls.
+///
+/// `pop`, `shift`, `is_number`, `is_text`, `is_list`, `is_record`, `to_text`,
+/// `to_number` and `to_list` all answer, and before this phase several appeared
+/// only inside sentences about something else (`A pop answers …`) or under a
+/// different module (`decimal.to_number`). A call spelling is what a reader can
+/// copy, so each of the nine must appear as a call in a document.
+#[test]
+fn edge_the_nine_builtins_are_documented_as_calls() {
+    let documents = format!(
+        "{}\n{}",
+        include_str!("../SPEC.md"),
+        include_str!("../README.md")
+    );
+
+    for name in [
+        "pop",
+        "shift",
+        "is_number",
+        "is_text",
+        "is_list",
+        "is_record",
+        "to_text",
+        "to_number",
+        "to_list",
+    ] {
+        assert!(
+            contains_call(&documents, name),
+            "`{name}` answers but no document writes `{name}(…)`. Document the call, \
+             its answer and what it refuses in SPEC.md or README.md."
+        );
+    }
+}
+
+// ============================================================ pop and shift
+
+/// `pop` reads the last item and `shift` the first, and neither changes the
+/// list it was given. The list is the observable half: a mutating `pop` would
+/// leave `[1, 2]`, and the test pins `[1, 2, 3]` instead.
+#[test]
+fn edge_pop_and_shift_read_an_end_without_changing_the_list() {
+    yields("pop([1, 2, 3])", "3");
+    yields("shift([1, 2, 3])", "1");
+    yields("pop([7])", "7");
+    yields("shift([7])", "7");
+    yields(
+        "set xs to [1, 2, 3]\nset last to pop(xs)\n[xs, last]",
+        "[[1, 2, 3], 3]",
+    );
+    yields(
+        "set xs to [1, 2, 3]\nset first to shift(xs)\n[xs, first]",
+        "[[1, 2, 3], 1]",
+    );
+    yields(r#"pop(["é", "日"])"#, "日");
+    yields(r#"shift(["é", "日"])"#, "é");
+}
+
+/// An empty list has no item at either end, and a value that is not a list has
+/// no end at all. Each refusal names the function on both engines, says why it
+/// could not answer, and is never mistaken for `Unknown function` — which also
+/// contains the function's name and would let an unregistered `pop` pass.
+#[test]
+fn edge_pop_and_shift_refuse_an_empty_list_and_a_non_list() {
+    for (source, name, reason) in [
+        ("pop([])", "pop", "has no item: the list is empty"),
+        ("shift([])", "shift", "has no item: the list is empty"),
+        (
+            r#"pop("x")"#,
+            "pop",
+            "was called with arguments it cannot use",
+        ),
+        (
+            "shift({a: 1})",
+            "shift",
+            "was called with arguments it cannot use",
+        ),
+    ] {
+        let walked = message(&fails(source));
+        assert!(
+            walked.contains(name) && walked.contains(reason),
+            "the tree-walker should refuse `{source}` with `{reason}`, it said: {walked}"
+        );
+        assert!(
+            !walked.contains("Unknown function"),
+            "`{source}` exists, so its refusal must not say `Unknown function`: {walked}"
+        );
+
+        let chunk = compile_source(source).expect("the failing program should compile");
+        let mut vm = BytecodeVm::new();
+        let compiled = vm
+            .run(&chunk)
+            .expect_err("the bytecode VM should refuse the same call");
+        assert!(
+            compiled.message().contains(name) && compiled.message().contains(reason),
+            "the bytecode VM should refuse `{source}` with `{reason}`, it said: {}",
+            compiled.message()
+        );
+        assert!(
+            !compiled.message().contains("Unknown function"),
+            "`{source}` exists, so its refusal must not say `Unknown function`: {}",
+            compiled.message()
+        );
+    }
+}
+
+// ============================================================ type predicates
+
+/// Each predicate is asked about every kind, including the kind it is for and
+/// `nothing`. A predicate that answered `yes` for everything would pass a
+/// happy-path test and fail this one.
+#[test]
+fn edge_type_predicates_answer_each_kind_and_distinguish_record_from_object() {
+    yields("is_number(1)", "yes");
+    yields(r#"is_number("1")"#, "no");
+    yields(r#"is_text("hi")"#, "yes");
+    yields("is_text(1)", "no");
+    yields("is_list([1])", "yes");
+    yields(r#"is_list("hi")"#, "no");
+    yields("is_record({a: 1})", "yes");
+    yields("is_record([1])", "no");
+    yields("is_number(nothing)", "no");
+    yields("is_text(nothing)", "no");
+    yields("is_list(nothing)", "no");
+    yields("is_record(nothing)", "no");
+}
+
+/// A record and an object are different values, and `is_record` says so. The
+/// object here is one the standard library makes, because a declared
+/// `object … end` binds a record rather than an object.
+#[test]
+fn edge_is_record_is_no_for_an_object_and_yes_for_a_record() {
+    yields("is_record({a: 1})", "yes");
+    yields("is_record(collections.deque())", "no");
+    yields(r#"is_record(path.join("a", "b"))"#, "no");
+    yields("type_of(collections.deque())", "object");
+    yields(r#"type_of(path.join("a", "b"))"#, "path");
+    yields("object P\n    has n default 1\nend\nis_record(P)", "yes");
+}
+
+// ============================================================ to_text
+
+/// `to_text` writes every kind in its usual form, including the empty text and
+/// `nothing`, and a call with no argument is refused by name.
+#[test]
+fn edge_to_text_writes_every_kind_and_requires_an_argument() {
+    yields("to_text(1)", "1");
+    yields(r#"to_text("a")"#, "a");
+    yields(r#"to_text("")"#, "");
+    yields("to_text(nothing)", "nothing");
+    yields("to_text([1, 2])", "[1, 2]");
+    yields("to_text(yes)", "yes");
+
+    let walked = message(&fails("to_text()"));
+    assert!(
+        walked.contains("to_text requires an argument"),
+        "an argumentless to_text should be refused by name, it said: {walked}"
+    );
+
+    let chunk = compile_source("to_text()").expect("the failing program should compile");
+    let mut vm = BytecodeVm::new();
+    let compiled = vm
+        .run(&chunk)
+        .expect_err("the bytecode VM should refuse an argumentless to_text");
+    assert!(
+        compiled.message().contains("to_text requires an argument"),
+        "the bytecode VM should refuse an argumentless to_text by name, it said: {}",
+        compiled.message()
+    );
+}
+
+// ============================================================ to_number
+
+/// `to_number` reads text, keeps a fraction, ignores surrounding whitespace, and
+/// names the text it cannot read. The empty text and a text past the finite
+/// range are boundaries, not exceptions to the rule.
+#[test]
+fn edge_to_number_reads_text_and_refuses_what_it_cannot() {
+    yields(r#"to_number("3")"#, "3");
+    yields(r#"to_number(" 3 ")"#, "3");
+    yields(r#"to_number("3.5")"#, "3.5");
+    yields(r#"to_number("-2")"#, "-2");
+
+    let not_a_number = message(&fails(r#"to_number("x")"#));
+    assert!(
+        not_a_number.contains("Cannot read") && not_a_number.contains("'x'"),
+        "to_number should name the text it could not read, it said: {not_a_number}"
+    );
+
+    let empty = message(&fails(r#"to_number("")"#));
+    assert!(
+        empty.contains("Cannot read ''"),
+        "to_number of the empty text should name the empty text, it said: {empty}"
+    );
+
+    let non_text = message(&fails("to_number(3)"));
+    assert!(
+        non_text.contains("requires a text argument"),
+        "to_number should require a text, it said: {non_text}"
+    );
+
+    let infinite = message(&fails(r#"to_number("1e999")"#));
+    assert!(
+        infinite.contains("finite"),
+        "to_number should refuse a value past the finite range, it said: {infinite}"
+    );
+
+    let chunk = compile_source(r#"to_number("x")"#).expect("the failing program should compile");
+    let mut vm = BytecodeVm::new();
+    let compiled = vm
+        .run(&chunk)
+        .expect_err("the bytecode VM should refuse text that is not a number");
+    assert!(
+        compiled.message().contains("Cannot read") && compiled.message().contains("'x'"),
+        "the bytecode VM should name the text it could not read, it said: {}",
+        compiled.message()
+    );
+}
+
+// ============================================================ to_list
+
+/// `to_list` splits text on whitespace: the empty text is the empty list, a
+/// single word is a one-element list, and a list is answered unchanged. Another
+/// kind is refused by name.
+#[test]
+fn edge_to_list_splits_text_and_refuses_other_kinds() {
+    yields(r#"to_list("ab")"#, "[ab]");
+    yields(r#"to_list("a b")"#, "[a, b]");
+    yields(r#"to_list("")"#, "[]");
+    yields(r#"to_list("   ")"#, "[]");
+    yields("to_list([1, 2])", "[1, 2]");
+    yields(r#"to_list(["é"])"#, "[é]");
+
+    let walked = message(&fails("to_list({a: 1})"));
+    assert!(
+        walked.contains("to_list was called with arguments it cannot use"),
+        "to_list should refuse a record by name and reason, it said: {walked}"
+    );
+    assert!(
+        !walked.contains("Unknown function"),
+        "to_list exists, so its refusal must not say `Unknown function`: {walked}"
+    );
+
+    let chunk = compile_source("to_list({a: 1})").expect("the failing program should compile");
+    let mut vm = BytecodeVm::new();
+    let compiled = vm
+        .run(&chunk)
+        .expect_err("the bytecode VM should refuse a record");
+    assert!(
+        compiled
+            .message()
+            .contains("to_list was called with arguments it cannot use"),
+        "the bytecode VM should refuse a record by name and reason, it said: {}",
+        compiled.message()
+    );
+    assert!(
+        !compiled.message().contains("Unknown function"),
+        "to_list exists, so its refusal must not say `Unknown function`: {}",
+        compiled.message()
+    );
+}
+
+// ============================================================ conversion boundaries
+
+/// `to_number` keeps a non-whole number, including scientific notation, and a
+/// yes/no is not text it can read.
+#[test]
+fn edge_to_number_reads_a_non_whole_number_and_refuses_a_yes_no() {
+    yields(r#"to_number("3.5")"#, "3.5");
+    yields(r#"to_number("2.5e3")"#, "2500");
+    yields(r#"to_number("0.0")"#, "0");
+    let refusal = message(&fails("to_number(yes)"));
+    assert!(
+        refusal.contains("requires a text argument"),
+        "to_number should refuse a yes/no by name, it said: {refusal}"
+    );
+}
+
+/// `to_text` writes a non-whole number as its number, and a standard-library
+/// object by its type, rather than failing or printing nothing.
+#[test]
+fn edge_to_text_writes_a_fraction_and_an_object() {
+    yields("to_text(3.5)", "3.5");
+    yields("to_text(-0.5)", "-0.5");
+    yields("to_text({a: 1})", "{a: 1}");
+    yields("to_text(collections.deque())", "<object>");
+    let refusal = message(&fails("to_text()"));
+    assert!(
+        refusal.contains("to_text requires an argument"),
+        "to_text should refuse an argumentless call by name, it said: {refusal}"
+    );
+}
+
+/// `to_list` splits on every kind of whitespace, not only a space, and trims the
+/// padding around a single word.
+#[test]
+fn edge_to_list_splits_on_tabs_and_newlines() {
+    yields("to_list(\"a\\tb\\nc\")", "[a, b, c]");
+    yields(r#"to_list("  ab  ")"#, "[ab]");
+    yields(r#"to_list("\t")"#, "[]");
+}
+
+/// Each conversion refuses the kinds it cannot read; the refusal is an error,
+/// never a fabricated value.
+#[test]
+fn edge_conversions_refuse_the_kinds_they_do_not_read() {
+    for (source, expected) in [
+        ("to_number([1, 2])", "requires a text argument"),
+        ("to_number({a: 1})", "requires a text argument"),
+        ("to_list(3)", "to_list"),
+        ("to_list(yes)", "to_list"),
+        (r#"pop("x")"#, "pop"),
+        ("shift({a: 1})", "shift"),
+    ] {
+        let refusal = message(&fails(source));
+        assert!(
+            refusal.contains(expected),
+            "`{source}` should be refused with `{expected}`, not answered, it said: {refusal}"
+        );
+    }
+}
+
+/// `to_number` reads a leading sign but refuses text with anything left over
+/// after the number, naming the whole text rather than a truncated prefix. A
+/// whitespace-only text is not the empty text and is refused the same way.
+#[test]
+fn edge_to_number_refuses_text_that_is_not_only_a_number() {
+    yields(r#"to_number("+3")"#, "3");
+    yields(r#"to_number("-0.5")"#, "-0.5");
+
+    let trailing = message(&fails(r#"to_number("3x")"#));
+    assert!(
+        trailing.contains("Cannot read") && trailing.contains("'3x'"),
+        "text with a trailing character must be refused whole and named, not \
+         truncated, it said: {trailing}"
+    );
+
+    for text in ["3x", "3 4", "  "] {
+        let source = format!("to_number(\"{text}\")");
+        let refusal = message(&fails(&source));
+        assert!(
+            refusal.contains("Cannot read") && refusal.contains(&format!("'{text}'")),
+            "to_number should name the whole text it could not read, `{source}` said: {refusal}"
+        );
+    }
+}
+
+/// The predicates never coerce: a number written as text is still text, and a
+/// list is not a record. Each predicate is asked about a kind that is not its
+/// own, so a predicate that answered `yes` for everything fails here.
+#[test]
+fn edge_type_predicates_do_not_coerce_a_text_into_a_number() {
+    yields(r#"is_number("1")"#, "no");
+    yields("is_text(1)", "no");
+    yields(r#"is_list("a")"#, "no");
+    yields("is_record([1])", "no");
+    yields("is_number(-0.0)", "yes");
+    yields("is_text(to_text(1))", "yes");
+}
+
+/// `to_list` of a single character is a one-element list, and padding around a
+/// word does not add an empty item; a one-item list is answered unchanged.
+#[test]
+fn edge_to_list_of_a_single_character_is_a_one_element_list() {
+    yields(r#"to_list("a")"#, "[a]");
+    yields(r#"to_list(" a ")"#, "[a]");
+    yields("to_list(\"a\\tb\")", "[a, b]");
+    yields("to_list([7])", "[7]");
 }

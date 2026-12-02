@@ -32,11 +32,11 @@
 #
 # COUNTS, as of the run that wrote this file
 #   SPEC.md 27 · docs/GRAMMAR.md 2 · PHILOSOPHY.md 8 · README.md 0 · HANDOUT.md 0
-#   37 of 117 blocks. The other 80 are 69 RUNS and 11 KNOWN-FAIL.
+#   37 of 119 blocks. The other 82 are 72 RUNS and 10 KNOWN-FAIL.
 
-# --- SPEC.md ---------------------------------------------------------------
-
+# --- SPEC.md -------------------------------------------------------------------
 SPEC.md:146	excerpt - a catalogue of five refusals, one per line, each of which is a separate program that fails on purpose; run as one program it is neither a program nor a promise about a single outcome
+<<<<<<< HEAD
 SPEC.md:215	excerpt - a type-declaration catalogue: `list of number` and `record { x: number, y: number }` are not Redblue syntax, and SPEC.md's own keyword table lists no type keywords
 SPEC.md:246	excerpt - an "Explicit Types" illustration; `as number` is not a form the parser accepts, and the block above it says the same thing without it
 SPEC.md:257	excerpt - `value` is introduced by the prose about rebinding and bound nowhere in the block
@@ -71,6 +71,35 @@ docs/GRAMMAR.md:678	excerpt - `age` is bound in the preceding block and not in t
 
 # --- PHILOSOPHY.md ----------------------------------------------------------
 
+=======
+SPEC.md:187	excerpt - a type-declaration catalogue: `list of number` and `record { x: number, y: number }` are not Redblue syntax, and SPEC.md's own keyword table lists no type keywords
+SPEC.md:210	excerpt - an "Explicit Types" illustration; `as number` is not a form the parser accepts, and the block above it says the same thing without it
+SPEC.md:221	excerpt - `value` is introduced by the prose about rebinding and bound nowhere in the block
+SPEC.md:229	excerpt - `new_value` is introduced by the prose and bound nowhere in the block
+SPEC.md:315	excerpt - a comparison catalogue: ten bare `if` headers, no bodies and no `end`; this is a table of spellings, not a program
+SPEC.md:332	excerpt - a boolean-operator catalogue: three bare `if` headers, no bodies and no `end`; the operators `and`, `or` and `not` are spelled correctly, only the statements around them are not there
+SPEC.md:340	excerpt - `name`, `x` and `y` are introduced by the prose about interpolation and bound nowhere in the block
+SPEC.md:347	excerpt - `person` and `point` are introduced by the prose about field access and bound nowhere in the block
+SPEC.md:361	excerpt - `items` and `words` are bound nowhere, and the closing `if "hello" is in words` has no body and no `end`. The `items at 0` and `length of items` forms this block documents are covered one at a time by tests/index_words_test.rs; the block as written is not a program
+SPEC.md:418	excerpt - placeholder bodies (`// statements`, `// then branch`) and an unbound `condition`
+SPEC.md:457	excerpt - `when` is documented as NOT IMPLEMENTED in docs/GRAMMAR.md § 4.3, where `when` is an ordinary identifier; `value` is also bound nowhere
+SPEC.md:467	excerpt - `is_valid` is introduced by the prose about `unless` and bound nowhere in the block
+SPEC.md:475	excerpt - `items` is introduced by the prose about `for each ... in` and bound nowhere in the block
+SPEC.md:521	excerpt - `x` is introduced by the prose about `while` and bound nowhere in the block
+SPEC.md:529	excerpt - `x` is introduced by the prose about `repeat`/`until` and bound nowhere in the block
+SPEC.md:537	excerpt - `items` and `process` are bound nowhere in the block
+SPEC.md:574	excerpt - `names` and `record` are bound nowhere in the block
+SPEC.md:643	excerpt - placeholder body (`// parameters`) plus `default`, which the parser does not accept in a parameter list
+SPEC.md:656	excerpt - a type-annotated signature; `a as number` and `as number` are not forms the parser accepts
+SPEC.md:755	excerpt - `Employee extends Person` with no `Person` in the block; the parent is declared elsewhere
+SPEC.md:898	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
+SPEC.md:1026	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
+SPEC.md:1035	excerpt - `process` is bound nowhere in the block, and `files.open`/`files.close` are illustrative names
+SPEC.md:1125	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
+SPEC.md:1447	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
+SPEC.md:1684	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
+# --- PHILOSOPHY.md -------------------------------------------------------------
+>>>>>>> origin/rbops-recovery/phase-125
 PHILOSOPHY.md:9	excerpt - illustrative pseudo-English, not Redblue: `allow user to vote` and `user age` are not forms the parser accepts, and `user` is bound nowhere
 PHILOSOPHY.md:16	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: braces, `;` and `vote()` from another language
 PHILOSOPHY.md:142	excerpt - `temperature` is introduced by the prose about `else if` and bound nowhere in the block
@@ -79,3 +108,6 @@ PHILOSOPHY.md:177	excerpt - illustrative pseudo-code: `to calculate total(items)
 PHILOSOPHY.md:198	excerpt - `has purchase history`, `to can email others(message)` and `this purchase count` are not Redblue spellings; `to can email others` also has a placeholder body (`// Implementation`)
 PHILOSOPHY.md:228	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: `async`, `wait`, `parallel` and `until done`
 PHILOSOPHY.md:246	excerpt - `process` and `close connections` are bound nowhere in the block
+# --- docs/GRAMMAR.md -----------------------------------------------------------
+docs/GRAMMAR.md:550	excerpt - the guarded read is bound to `report`, but the third line reads `body`, which is bound nowhere. The first two lines are the forms this block documents
+docs/GRAMMAR.md:630	excerpt - `age` is bound in the preceding block and not in this one, so the two are one fragment written as two

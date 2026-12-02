@@ -25,6 +25,7 @@
 # than quietly losing its bucket.
 #
 # COUNTS, as of the run that wrote this file
+<<<<<<< HEAD
 #   SPEC.md 50 · docs/GRAMMAR.md 7 · README.md 7 · HANDOUT.md 6 · PHILOSOPHY.md 0
 #   70 of 117 blocks. The other 47 are 37 fragments and 10 known failures.
 # --- SPEC.md ---------------------------------------------------------------
@@ -51,10 +52,16 @@ README.md:57
 README.md:139
 README.md:150
 README.md:162
+=======
+#   SPEC.md 52 · docs/GRAMMAR.md 7 · README.md 7 · HANDOUT.md 6 · PHILOSOPHY.md 0
+#   72 of 119 blocks. The other 47 are 37 fragments and 10 known failures.
+# --- SPEC.md -------------------------------------------------------------------
+>>>>>>> origin/rbops-recovery/phase-125
 SPEC.md:40
 SPEC.md:58
 SPEC.md:132
 SPEC.md:160
+<<<<<<< HEAD
 SPEC.md:233
 SPEC.md:271
 SPEC.md:282
@@ -101,3 +108,76 @@ SPEC.md:1968
 SPEC.md:2087
 SPEC.md:2213
 SPEC.md:2239
+=======
+SPEC.md:203
+SPEC.md:235
+SPEC.md:246
+SPEC.md:354
+SPEC.md:483
+SPEC.md:513
+SPEC.md:619
+SPEC.md:627
+SPEC.md:664
+SPEC.md:676
+SPEC.md:704
+SPEC.md:727
+SPEC.md:738
+SPEC.md:806
+SPEC.md:823
+SPEC.md:837
+SPEC.md:845
+SPEC.md:857
+SPEC.md:910
+SPEC.md:936
+SPEC.md:979
+SPEC.md:1017
+SPEC.md:1051
+SPEC.md:1075
+SPEC.md:1109
+SPEC.md:1162
+SPEC.md:1177
+SPEC.md:1212
+SPEC.md:1248
+SPEC.md:1301
+SPEC.md:1380
+SPEC.md:1508
+SPEC.md:1542
+SPEC.md:1592
+SPEC.md:1632
+SPEC.md:1643
+SPEC.md:1695
+SPEC.md:1755
+SPEC.md:1786
+SPEC.md:1805
+SPEC.md:1819
+SPEC.md:1835
+SPEC.md:1910
+SPEC.md:1934
+SPEC.md:1983
+SPEC.md:2102
+SPEC.md:2228
+SPEC.md:2254
+# --- README.md -----------------------------------------------------------------
+README.md:9
+README.md:33
+README.md:46
+README.md:57
+README.md:139
+README.md:150
+README.md:162
+# --- HANDOUT.md ----------------------------------------------------------------
+HANDOUT.md:42
+HANDOUT.md:126
+HANDOUT.md:140
+HANDOUT.md:150
+HANDOUT.md:157
+HANDOUT.md:251
+# --- docs/GRAMMAR.md -----------------------------------------------------------
+docs/GRAMMAR.md:571
+docs/GRAMMAR.md:618
+docs/GRAMMAR.md:623
+docs/GRAMMAR.md:639
+docs/GRAMMAR.md:646
+docs/GRAMMAR.md:655
+docs/GRAMMAR.md:670
+>>>>>>> origin/rbops-recovery/phase-125

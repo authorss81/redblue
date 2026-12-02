@@ -23,11 +23,11 @@
 #
 # COUNTS, as of the run that wrote this file
 #   SPEC.md 7 · PHILOSOPHY.md 1 · HANDOUT.md 2 · docs/GRAMMAR.md 0 · README.md 0
-#   10 of 117 blocks.
+#   10 of 119 blocks.
 
-# --- SPEC.md ---------------------------------------------------------------
-
+# --- SPEC.md -------------------------------------------------------------------
 SPEC.md:89	Error: ParserError: Expected field name
+<<<<<<< HEAD
 SPEC.md:627	Error: RuntimeError: 'break' is only valid inside a loop
 SPEC.md:732	Error: ParserError: Expected 'end' but got Eof
 SPEC.md:1191	Error: RuntimeError: Maximum call depth of 1000 reached while calling 'endless'
@@ -37,8 +37,16 @@ SPEC.md:1757	Error: ParserError: Expected variable name, found reserved word 'ba
 
 # --- PHILOSOPHY.md ----------------------------------------------------------
 
+=======
+SPEC.md:591	Error: RuntimeError: 'break' is only valid inside a loop
+SPEC.md:688	Error: ParserError: Expected 'end' but got Eof
+SPEC.md:1147	Error: RuntimeError: Maximum call depth of 1000 reached while calling 'endless'
+SPEC.md:1198	Error: AnalyzerError: Unknown variable 'async'
+SPEC.md:1529	Error: IoError: Failed to read 'data.rb': No such file or directory (os error 2)
+SPEC.md:1772	Error: ParserError: Expected variable name, found reserved word 'back'
+# --- PHILOSOPHY.md -------------------------------------------------------------
+>>>>>>> origin/rbops-recovery/phase-125
 PHILOSOPHY.md:132	Error: ParserError: Expected variable name, found reserved word 'is'
-
-# --- HANDOUT.md -------------------------------------------------------------
+# --- HANDOUT.md ----------------------------------------------------------------
 HANDOUT.md:133	Error: RuntimeError: Module 'math' has no function 'random'
 HANDOUT.md:163	Error: AnalyzerError: Unknown variable 'ask'; did you mean 'as'?
