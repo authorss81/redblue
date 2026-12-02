@@ -3456,3 +3456,63 @@ fn edge_to_text_and_is_record_keep_unicode_and_nested_values() {
     yields("is_record({a: {b: 1}})", "yes");
     yields("is_record([[1]])", "no");
 }
+
+/// The documents name the conversion refusals a reader can hit, not only the
+/// happy path. A non-finite spelling has to be refused rather than stored as a
+/// `number`, and a radix spelling has to be refused whole; neither rule is
+/// discoverable from the call table alone, so it is written beside the calls.
+#[test]
+fn edge_readme_documents_the_conversion_refusals() {
+    let readme = include_str!("../README.md");
+    let start = readme
+        .find("#### Type checks and conversion")
+        .expect("README must keep the conversion section this test reads");
+    let section = &readme[start..];
+    for needle in ["NaN", "finite", "0x10"] {
+        assert!(
+            section.contains(needle),
+            "the conversion section must document `{needle}` beside to_number, \
+             so a reader can learn what the call refuses"
+        );
+    }
+}
+
+/// A `number` is always finite, so `to_number` refuses the spellings a float
+/// parser accepts but Redblue cannot store. The refusal is an error value that
+/// names non-finiteness, not a fabricated number and not a panic.
+#[test]
+fn edge_to_number_refuses_non_finite_spellings() {
+    for text in ["NaN", "nan", "inf", "-inf", "infinity", "-infinity"] {
+        let source = format!("to_number(\"{text}\")");
+        let result = run_source_value(&source);
+        assert!(
+            result.is_err(),
+            "to_number should refuse the non-finite spelling `{text}`, it answered a value"
+        );
+        let refusal = message(result.as_ref().unwrap_err());
+        assert!(
+            refusal.contains("not a finite number"),
+            "to_number should refuse `{text}` as non-finite, it said: {refusal}"
+        );
+    }
+}
+
+/// `to_text` writes a text exactly as it is: it does not trim surrounding
+/// spaces, and a text that is only whitespace stays that whitespace.
+#[test]
+fn edge_to_text_keeps_surrounding_whitespace() {
+    yields(r#"to_text("  a  ")"#, "  a  ");
+    yields("to_text(\"\\t\")", "\t");
+    yields("length(to_text(\"  a  \"))", "5");
+    yields(r#"to_text("a b")"#, "a b");
+}
+
+/// `to_list` splits on Unicode whitespace, not only the ASCII space, and keeps
+/// a non-ASCII word or emoji whole rather than splitting its characters.
+#[test]
+fn edge_to_list_splits_unicode_whitespace_and_keeps_words_whole() {
+    yields("to_list(\"a\u{a0}b\")", "[a, b]");
+    yields("to_list(\"日本語 テスト\")", "[日本語, テスト]");
+    yields("to_list(\"👋🏽hi\")", "[👋🏽hi]");
+    yields("to_list(\"a\u{2003}b\")", "[a, b]");
+}

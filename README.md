@@ -465,6 +465,12 @@ empty list; a list is answered unchanged and any other kind is refused. The
 predicates never coerce: `is_number("1")` is `no` because the value is text, and
 `is_text(1)` is `no` for the same reason.
 
+`to_number` reads only a finite decimal number: the non-finite spellings
+`NaN`, `inf` and `infinity` are refused rather than stored, and a radix
+spelling such as `0x10` is refused whole like any other text that is not the
+number. `to_text` writes a text exactly as it is, surrounding spaces included,
+so `to_text("  a  ")` keeps them.
+
 ### Regex
 ```
 regex.match(text, pattern)             // a match record, or nothing
