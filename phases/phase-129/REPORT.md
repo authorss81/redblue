@@ -18,9 +18,8 @@ Error: RuntimeError: Maximum call depth of 1000 reached while calling 'token_kin
 
 | File | Lines | What |
 |---|---|---|
-| bootstrap/compiler.rb | +34 −33 | `parse_statements` loops over statements instead of tail-recursing once per statement; the position and body stay parameters so a nested parse cannot overwrite the containing block's loop state. |
-| bootstrap/compiler.rb | +33 −34 | `parse_block_statements` loops for the same reason, with `done` added as a per-frame parameter so the block loop is independent of statement count. |
-| tests/bootstrap_selfhost_test.rs | +167 | Pins flat programs above/boundary/the call-depth limit, an empty program, and a nested block whose body is above the limit. |
+| bootstrap/compiler.rb | +33 −35 | `parse_statements` and `parse_block_statements` loop over statements instead of tail-recursing once per statement; the position/body (and `done` for blocks) stay parameters so a nested parse cannot overwrite the containing block's loop state. |
+| tests/bootstrap_selfhost_test.rs | +240 | Pins flat programs above/at/below the call-depth limit, an empty program, comments and blank lines, a nested block whose body is above the limit, byte identity with stage 1, and a malformed tail that must be refused. |
 
 `MAX_CALL_DEPTH` and `REDBLUE_MAX_CALL_DEPTH` are unchanged. No call-depth limit
 was raised or removed; the recursion is gone.
@@ -34,6 +33,10 @@ was raised or removed; the recursion is gone.
 | edge_last_statement_inside_a_nested_block_compiles | nesting_recursion: 1,100 statements inside `if yes then ... end` |
 | edge_an_empty_program_compiles_to_a_runnable_file | empty: zero statements terminates at `eof` and runs |
 | edge_an_unclosed_nested_block_is_refused | malformed_input / failure: missing `end` is refused and writes no file |
+| edge_a_flat_program_above_the_limit_is_byte_identical_to_stage_one | boundary / byte identity: 1,100 flat statements emit exactly the Rust frontend's `.rbc` |
+| edge_a_single_statement_program_compiles | singleton: one statement takes the loop once and stops at `eof` |
+| edge_a_flat_program_with_comments_and_blank_lines_compiles | malformed/lexer-adjacent: 1,100 statements separated by comments and blank lines stay byte-identical |
+| edge_a_flat_program_with_a_malformed_tail_is_refused | malformed_input / failure: an unterminated string after 50 statements is refused and writes no file |
 
 ## Required matrix
 
@@ -58,7 +61,7 @@ was raised or removed; the recursion is gone.
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 724 passed, 0 failed |
-| cargo test --test bootstrap_selfhost_test | 37 passed, 0 failed (includes stage1 == stage2 self-compilation) |
+| cargo test --test bootstrap_selfhost_test | 41 passed, 0 failed (includes stage1 == stage2 self-compilation) |
 | cargo test --test bootstrap_ship_test | 16 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-129 | pass |
 

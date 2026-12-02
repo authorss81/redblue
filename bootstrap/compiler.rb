@@ -854,7 +854,8 @@ end
 // than a call per statement: the compiler runs under a call-depth limit, and a
 // generated program can hold more statements than that limit. The position and
 // the list are parameters so a nested block's parse cannot overwrite the loop
-// state of the block that contains it.
+// state of the block that contains it. Each statement parse advances `pos`, so
+// the loop reaches `eof` after the last statement.
 to parse_statements(tokens, pos, depth, body)
     set pos to skip_newlines(tokens, pos)
     while token_kind(tokens, pos) is not "eof"

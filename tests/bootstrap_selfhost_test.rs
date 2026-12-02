@@ -2733,3 +2733,69 @@ fn edge_an_unclosed_nested_block_is_refused() {
         run.stderr
     );
 }
+
+/// Compiling a flat program above the call-depth limit must not merely produce
+/// *a* file: it must produce the Rust frontend's file, statement for statement.
+/// A loop that dropped or reordered a statement would still pass a smoke test.
+#[test]
+fn edge_a_flat_program_above_the_limit_is_byte_identical_to_stage_one() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+
+    assert_identical("edge_flat_byte_identical", &source);
+}
+
+/// The smallest non-empty program: one statement must still take the loop path
+/// once and stop cleanly at `eof`, not spin or skip the body.
+#[test]
+fn edge_a_single_statement_program_compiles() {
+    assert_identical("edge_single_statement", "say 1\n");
+}
+
+/// Skipped newlines and comments are not statements, so the loop must advance
+/// past them without consuming a statement or losing the ones around them.
+#[test]
+fn edge_a_flat_program_with_comments_and_blank_lines_compiles() {
+    let count = 1_100usize;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("// generated statement\n\nsay 1\n\n");
+    }
+
+    assert_identical("edge_flat_with_comments", &source);
+}
+
+/// A flat program that starts well and then goes wrong must still be refused as
+/// a whole; the loop may not write a partial `.rbc` for the valid prefix.
+#[test]
+fn edge_a_flat_program_with_a_malformed_tail_is_refused() {
+    let mut source = String::new();
+    for _ in 0..50 {
+        source.push_str("say 1\n");
+    }
+    source.push_str("say \"unterminated\n");
+
+    assert!(
+        redblue::compile_source(&source).is_err(),
+        "stage 1 accepted an unterminated string, so the refusal below is not shared"
+    );
+
+    let run = stage2("edge_flat_malformed_tail", &source);
+    assert!(
+        !run.succeeded,
+        "stage 2 accepted a flat program with an unterminated string"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote a {} byte .rbc for a refused program",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused the program without saying so:\n{}",
+        run.stderr
+    );
+}
