@@ -42,7 +42,7 @@ escape machinery would not have fixed the reproduction.
 | `corpus/functions-0010.expected` | 1 output | `fact(5)` is `120` instead of a depth error. |
 | `corpus/nesting-0014.expected` | 1 output | Nested return answers `10` instead of a depth error. |
 | `SPEC.md` | +5 | Documents that `give back`/`return` leave the function from a branch, loop, `try`, `catch` or `finally`, gives the `max` answer examples, and names `give back`/`return` alongside `break`/`skip` as abrupt exits that drop a `finally`'s active failure. |
-| `NATIVE.md`, `src/bytecode/format.rs` | line pins | Citation line numbers follow the shifted `vm.rs` and `interpreter.rs`; no assertion changed. |
+| `NATIVE.md`, `src/bytecode/format.rs` | line pins | Citation line numbers follow the shifted `vm.rs` and `interpreter.rs`; no assertion changed. The final resumed pass corrected the `call_function` pin from `vm.rs:3915` to `vm.rs:3917` in both files, which was the one remaining `cargo test --lib` failure. |
 
 The top-level behaviour is deliberately unchanged: a `return` with no enclosing
 call frame still answers the value of the last statement, matching the previous

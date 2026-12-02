@@ -724,7 +724,7 @@ The concrete trigger for reversing the deferral is in
             ("src/bytecode/vm.rs", 746, "BytecodeVm"),
             ("src/bytecode/vm.rs", 1192, "run"),
             ("src/bytecode/vm.rs", 1406, "charge_step"),
-            ("src/bytecode/vm.rs", 3915, "call_function"),
+            ("src/bytecode/vm.rs", 3917, "call_function"),
             ("src/interpreter.rs", 371, "Vm"),
             ("src/interpreter.rs", 1809, "run"),
             ("src/interpreter.rs", 1900, "captured"),
