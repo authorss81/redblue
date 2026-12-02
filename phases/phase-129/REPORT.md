@@ -18,8 +18,8 @@ Error: RuntimeError: Maximum call depth of 1000 reached while calling 'token_kin
 
 | File | Lines | What |
 |---|---|---|
-| bootstrap/compiler.rb | +33 −35 | `parse_statements` and `parse_block_statements` loop over statements instead of tail-recursing once per statement; the position/body (and `done` for blocks) stay parameters so a nested parse cannot overwrite the containing block's loop state. |
-| tests/bootstrap_selfhost_test.rs | +240 | Pins flat programs above/at/below the call-depth limit, an empty program, comments and blank lines, a nested block whose body is above the limit, byte identity with stage 1, and a malformed tail that must be refused. |
+| bootstrap/compiler.rb | +36 −36 | `parse_statements` and `parse_block_statements` loop over statements instead of tail-recursing once per statement; the position/body (and `done` for blocks) stay parameters so a nested parse cannot overwrite the containing block's loop state. The comment now states the loop is count-independent, including the one-past-limit boundary. |
+| tests/bootstrap_selfhost_test.rs | +359 | Pins flat programs above/at/one-past/below the call-depth limit, an empty program, comments and blank lines, nested blocks whose body is above and one-past the limit, byte identity with stage 1, and malformed tails that must be refused. |
 
 `MAX_CALL_DEPTH` and `REDBLUE_MAX_CALL_DEPTH` are unchanged. No call-depth limit
 was raised or removed; the recursion is gone.
@@ -30,6 +30,9 @@ was raised or removed; the recursion is gone.
 |---|---|
 | edge_a_flat_program_above_the_call_depth_limit_compiles_and_runs | boundary / resource_limit: 1,100 flat `say 1` statements compile and `rb vm` prints 1,100 lines |
 | edge_a_flat_program_at_the_call_depth_limit_compiles | boundary: exactly `redblue::MAX_CALL_DEPTH` statements |
+| edge_a_flat_program_one_past_the_call_depth_limit_compiles | boundary: exactly `redblue::MAX_CALL_DEPTH + 1` statements, the smallest program that used to fail |
+| edge_a_nested_block_one_statement_past_the_limit_compiles | nesting_recursion / boundary: `MAX_CALL_DEPTH + 1` statements inside `if yes then ... end` |
+| edge_a_flat_program_with_a_malformed_tail_at_the_limit_is_refused | malformed_input / failure: an unterminated string after `MAX_CALL_DEPTH` valid statements is refused and writes no file |
 | edge_last_statement_inside_a_nested_block_compiles | nesting_recursion: 1,100 statements inside `if yes then ... end` |
 | edge_an_empty_program_compiles_to_a_runnable_file | empty: zero statements terminates at `eof` and runs |
 | edge_an_unclosed_nested_block_is_refused | malformed_input / failure: missing `end` is refused and writes no file |
@@ -61,7 +64,7 @@ was raised or removed; the recursion is gone.
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 724 passed, 0 failed |
-| cargo test --test bootstrap_selfhost_test | 41 passed, 0 failed (includes stage1 == stage2 self-compilation) |
+| cargo test --test bootstrap_selfhost_test | 44 passed, 0 failed (includes stage1 == stage2 self-compilation) |
 | cargo test --test bootstrap_ship_test | 16 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-129 | pass |
 

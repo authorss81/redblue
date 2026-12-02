@@ -855,7 +855,9 @@ end
 // generated program can hold more statements than that limit. The position and
 // the list are parameters so a nested block's parse cannot overwrite the loop
 // state of the block that contains it. Each statement parse advances `pos`, so
-// the loop reaches `eof` after the last statement.
+// the loop reaches `eof` after the last statement. The loop counts nothing, so
+// it behaves the same for one statement, exactly `MAX_CALL_DEPTH` statements,
+// and every count beyond that; only block nesting consumes call depth.
 to parse_statements(tokens, pos, depth, body)
     set pos to skip_newlines(tokens, pos)
     while token_kind(tokens, pos) is not "eof"

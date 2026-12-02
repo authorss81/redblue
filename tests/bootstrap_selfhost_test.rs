@@ -2670,6 +2670,97 @@ fn edge_a_flat_program_at_the_call_depth_limit_compiles() {
     );
 }
 
+/// Exactly one statement past the compiler VM's call-depth limit: the smallest
+/// flat program that used to reach the limit. The parser may use frames for
+/// nesting, but the boundary must not be one statement wide.
+#[test]
+fn edge_a_flat_program_one_past_the_call_depth_limit_compiles() {
+    let count = redblue::MAX_CALL_DEPTH + 1;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+
+    let run = stage2("edge_flat_one_past_call_depth", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile {count} flat statements, one past the \
+         call-depth limit:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for {count} flat statements"
+    );
+    assert!(
+        run.bytes.starts_with(b"RED\x1a"),
+        "stage 2's output for {count} flat statements is not a bytecode file"
+    );
+}
+
+/// A nested block whose body is exactly one statement past the call-depth
+/// limit. The block loop carries its own state, so the program loop's boundary
+/// must not be the only one that is independent of statement count.
+#[test]
+fn edge_a_nested_block_one_statement_past_the_limit_compiles() {
+    let count = redblue::MAX_CALL_DEPTH + 1;
+    let mut source = String::from("if yes then\n");
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("end\n");
+
+    let run = stage2("edge_nested_one_past_limit", &source);
+    assert!(
+        run.succeeded,
+        "stage 2 could not compile a nested block holding {count} statements, \
+         one past the call-depth limit:\n{}",
+        run.stderr
+    );
+    assert!(
+        !run.bytes.is_empty(),
+        "stage 2 wrote no .rbc for a nested block holding {count} statements"
+    );
+    assert!(
+        run.bytes.starts_with(b"RED\x1a"),
+        "stage 2's output for a nested block is not a bytecode file"
+    );
+}
+
+/// A valid flat prefix exactly at the call-depth limit followed by a malformed
+/// statement must be refused as a whole. The loop must not reach a stopping
+/// rule that accepts a bad tail merely because the prefix filled the limit.
+#[test]
+fn edge_a_flat_program_with_a_malformed_tail_at_the_limit_is_refused() {
+    let count = redblue::MAX_CALL_DEPTH;
+    let mut source = String::new();
+    for _ in 0..count {
+        source.push_str("say 1\n");
+    }
+    source.push_str("say \"unterminated\n");
+
+    assert!(
+        redblue::compile_source(&source).is_err(),
+        "stage 1 accepted an unterminated string after {count} statements"
+    );
+
+    let run = stage2("edge_malformed_tail_at_limit", &source);
+    assert!(
+        !run.succeeded,
+        "stage 2 accepted a malformed statement after {count} valid ones"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote a {} byte .rbc for a refused program",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused the program without saying so:\n{}",
+        run.stderr
+    );
+}
+
 /// The last statement is inside a nested block, and the block body is itself
 /// longer than the call-depth limit. This is the block-body loop, not the
 /// program loop, so both have to be independent of statement count.
