@@ -68,8 +68,8 @@ fn run_in_child(name: &str, source: &str, env: Option<(&str, &str)>) -> (i32, St
 /// `depth + 1`. Terminates on `n is 0`.
 ///
 /// `reached` is declared at the top level because the analyzer only accepts a
-/// variable it has already seen, and `give back` inside an `if` branch does not
-/// return from the function — so the recursive call is assigned, not returned.
+/// variable it has already seen. The recursive call is assigned rather than
+/// returned so the count is observable after the deepest frame finishes.
 fn countdown(depth: usize) -> String {
     format!(
         "set reached to 0\n\nto countdown(n)\n    if n is 0 then\n        set reached to 0\n    else\n        set reached to countdown(n - 1)\n    end\n    give back reached\nend\n\ncountdown({})\n",
