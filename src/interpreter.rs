@@ -3729,4 +3729,64 @@ set answer to add_up(20000)
             );
         }
     }
+
+    #[test]
+    fn edge_a_return_in_either_branch_leaves_the_trailing_return_unreached() {
+        let source = "\
+to classify(n)
+    if n > 0 then
+        return \"positive\"
+    else
+        return \"other\"
+    end
+    return \"unreachable\"
+end
+classify({})
+";
+        for (argument, expected) in [(5, "positive"), (-1, "other")] {
+            let value = crate::run_source_value(&source.replace("{}", &argument.to_string()))
+                .expect("the classified program runs");
+            assert!(
+                matches!(value, Value::Text(ref text) if text == expected),
+                "classify({argument}) should answer {expected:?}, not {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_a_give_back_inside_two_loops_returns_the_outer_answer() {
+        let value = crate::run_source_value(
+            "to first_match(xs, target)\n\
+             \x20   for each a in xs\n\
+             \x20       for each b in xs\n\
+             \x20           if b is target then\n\
+             \x20               give back a + b\n\
+             \x20           end\n\
+             \x20       end\n\
+             \x20   end\n\
+             \x20   give back 0\n\
+             end\n\
+             first_match([1, 2, 3], 2)\n",
+        )
+        .expect("the nested-loop program runs");
+        assert!(
+            matches!(value, Value::Number(answer) if answer == 3.0),
+            "the return should leave both loops with 1 + 2, not {value:?}"
+        );
+    }
+
+    #[test]
+    fn edge_a_give_back_with_a_failing_expression_is_reported_at_the_call() {
+        let error = crate::run_source_value(
+            "to f()\n\
+             \x20   give back 1 / 0\n\
+             end\n\
+             f()\n",
+        )
+        .expect_err("a failing return expression must be reported");
+        assert!(
+            error.message().contains("Division by zero"),
+            "the failure should name the division, not be swallowed: {error:?}"
+        );
+    }
 }

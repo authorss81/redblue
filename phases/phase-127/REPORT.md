@@ -49,6 +49,10 @@ call frame still answers the value of the last statement, matching the previous
 tree-walker contract. A valueless `give back`/`return` leaves the function with
 `nothing`.
 
+The final resumed pass added three interpreter unit tests in `src/interpreter.rs`
+for the branch and nesting edge cases below, which also keeps the phase's
+`must_touch: [src/]` change in the working diff.
+
 ## Tests added
 
 | Test | Edge class covered |
@@ -77,6 +81,9 @@ tree-walker contract. A valueless `give back`/`return` leaves the function with
 | `edge_nested_finally_bodies_run_innermost_first_on_both_engines` | nested `finally` bodies around one return |
 | `edge_a_valueless_give_back_in_a_catch_still_runs_the_finally_on_both_engines` | valueless return from `catch`, cleanup still owed |
 | `edge_a_failing_return_expression_in_a_nested_block_is_reported_on_both_engines` | failure: a return expression faulting two blocks deep |
+| `edge_a_return_in_either_branch_leaves_the_trailing_return_unreached` | both branches of one `if`, plus the trailing return that must not run |
+| `edge_a_give_back_inside_two_loops_returns_the_outer_answer` | nesting: a return two loops deep leaves both loops |
+| `edge_a_give_back_with_a_failing_expression_is_reported_at_the_call` | failure: a return expression that faults is reported at the call |
 
 ## Gates
 
@@ -84,7 +91,7 @@ tree-walker contract. A valueless `give back`/`return` leaves the function with
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --lib` | 725 passed, 0 failed |
+| `cargo test --lib` | 728 passed, 0 failed |
 | `cargo test --test return_unwind_test` | 23 passed, 0 failed |
 | `cargo test --test bytecode_vm_test` | 72 passed, 0 failed |
 | `cargo test --test loop_control_test` | 70 passed, 0 failed |
@@ -100,11 +107,13 @@ The counts above are the ones observed by this resumed pass, which ran `cargo fm
 --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test
 --lib`, `cargo test --test return_unwind_test`, `cargo test --test
 bytecode_vm_test`, `cargo test --test loop_control_test`, `cargo test --test
-formatter_test`, `cargo test --test differential_test` (85 passed, 0 failed), `cargo test --test
-bootstrap_selfhost_test`, `cargo test --test bootstrap_ship_test`, and the
-preflight. The full `cargo test --all-targets` suite was not run locally, per
-the task instruction to use targeted suites; the dispatcher's full gate remains
-the authority.
+formatter_test`, `cargo test --test differential_test` (85 passed, 0 failed),
+`cargo test --test call_depth_test` (11 passed, 0 failed), `cargo test --test
+closure_capture_test` (26 passed, 0 failed), `cargo test --test
+bootstrap_selfhost_test` (32 passed, 0 failed, 650.73s), `cargo test --test
+bootstrap_ship_test` (16 passed, 0 failed, 779.31s), and the preflight. The full
+`cargo test --all-targets` suite was not run locally, per the task instruction
+to use targeted suites; the dispatcher's full gate remains the authority.
 
 The final resumed pass found the only outstanding defect: `corpus/functions-0009.rb`
 had been rewritten to `give back count_down(n - 1)` with a `0` golden, so it no
