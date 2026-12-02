@@ -3356,7 +3356,9 @@ impl BytecodeVm {
             .last()
             .is_some_and(|handler| handler.frame == top)
         {
-            let handler = self.handlers.pop().expect("a handler");
+            let Some(handler) = self.handlers.pop() else {
+                break;
+            };
             self.unwind_loops(handler.loop_base);
             self.stack.truncate(handler.stack_base);
             let outcome = self.run_finally(&handler)?;

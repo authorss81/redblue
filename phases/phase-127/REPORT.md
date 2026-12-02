@@ -30,10 +30,10 @@ escape machinery would not have fixed the reproduction.
 |---|---|---|
 | `src/parser.rs` | +38 | A `giveback` statement consumes an immediately following `giveback` token before reading the optional expression, so the two-word spelling is one `Statement::GiveBack`. The resumed pass adds a parser unit test that pins one same-line pair as one statement and a newline-separated pair as two. |
 | `src/interpreter.rs` | +70 −? | Added `return_value: Option<Value>`; tells expression statements and every loop form to stop unwinding once a return is pending; `run_finally_body` saves, restores or supersedes a pending return, and drops it when the cleanup itself fails; `call_user_function` saves the caller's return slot, captures the function's own return, restores the caller's slot, and answers the captured value. The resumed pass makes an uncaught `try` propagate its active failure only when the cleanup raised neither a loop signal nor a return, so a `give back`/`return` in `finally` now drops the failure on the tree-walker exactly as it already did on the bytecode VM. |
-| `src/bytecode/vm.rs` | +188 −? | Added `pending_return`, `return_target` and `Exit::Returned`; `drive` surfaces a pending return, `step_frames` unwinds before continuing, `finish_top_for_return` runs `finally` bodies innermost-first and delivers to the nearest call frame, and `return_value` now finds that frame. A return in `finally` overrides the suspended one; a cleanup a failure deletes abandons its suspended return (`active_cleanups`/`aborted_cleanups`) instead of resuming it after an enclosing `catch`; `handle_failure` propagates `Exit::Returned` unchanged. |
+| `src/bytecode/vm.rs` | +188 −? | Added `pending_return`, `return_target` and `Exit::Returned`; `drive` surfaces a pending return, `step_frames` unwinds before continuing, `finish_top_for_return` runs `finally` bodies innermost-first and delivers to the nearest call frame, and `return_value` now finds that frame. A return in `finally` overrides the suspended one; a cleanup a failure deletes abandons its suspended return (`active_cleanups`/`aborted_cleanups`) instead of resuming it after an enclosing `catch`; `handle_failure` propagates `Exit::Returned` unchanged. The resumed pass replaces the `expect("a handler")` on the handler pop in `finish_top_for_return` with a non-panicking `let-else`, so the new unwind path introduces no panic. |
 | `src/formatter.rs` | +? −56 | Removed the old two-statement pair workaround and its split lines. A return now formats as one `give back` line at every nesting level, so the formatter settles on the new tree. |
 | `bootstrap/compiler.rb` | +14 −5 | The stage-2 parser consumes the second `giveback` token with the first, keeping stage 1 and stage 2 byte-identical on the compiler itself and on every corpus program. Stale workaround comments were corrected. |
-| `tests/return_unwind_test.rs` | new +690 | Nineteen tests, each run through both engines. |
+| `tests/return_unwind_test.rs` | new +690, +112 | Twenty-three tests, each run through both engines. The resumed pass adds four more: nested-function isolation, nested `finally` order, a valueless return out of `catch`, and a failing return expression in a nested block. |
 | `tests/bytecode_vm_test.rs` | +18 −? | Step budgets corrected for the now-single `give back` statement; the return test asserts the rest of the block does not run. |
 | `tests/formatter_test.rs` | +18 −? | The one-word `give`/`back 1` spellings are asserted to normalise to the two-word statement instead of being listed as self-formatting singletons. |
 | `src/repl/mod.rs` | +2 −2 | Tree-walker failure column moves from `2:10` to `2:5`, where the call statement now begins; bytecode's `2:1` stays. |
@@ -73,6 +73,10 @@ tree-walker contract. A valueless `give back`/`return` leaves the function with
 | `edge_give_back_in_finally_overrides_an_active_failure_on_both_engines` | a return in `finally` drops an in-flight failure, both engines |
 | `edge_give_back_in_finally_overrides_a_failure_inside_a_loop_on_both_engines` | a return in `finally` inside a loop drops the failure and leaves the function |
 | `edge_a_finally_that_falls_through_reports_the_active_failure_on_both_engines` | a `finally` with no abrupt exit still reports the failure |
+| `edge_a_return_across_nested_functions_does_not_leak_on_both_engines` | an inner function's return stays with its own call |
+| `edge_nested_finally_bodies_run_innermost_first_on_both_engines` | nested `finally` bodies around one return |
+| `edge_a_valueless_give_back_in_a_catch_still_runs_the_finally_on_both_engines` | valueless return from `catch`, cleanup still owed |
+| `edge_a_failing_return_expression_in_a_nested_block_is_reported_on_both_engines` | failure: a return expression faulting two blocks deep |
 
 ## Gates
 
@@ -81,7 +85,7 @@ tree-walker contract. A valueless `give back`/`return` leaves the function with
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
 | `cargo test --lib` | 725 passed, 0 failed |
-| `cargo test --test return_unwind_test` | 19 passed, 0 failed |
+| `cargo test --test return_unwind_test` | 23 passed, 0 failed |
 | `cargo test --test bytecode_vm_test` | 72 passed, 0 failed |
 | `cargo test --test loop_control_test` | 70 passed, 0 failed |
 | `cargo test --test formatter_test` | 76 passed, 0 failed |
@@ -99,6 +103,11 @@ formatter_test`, `cargo test --test differential_test every_corpus_program`,
 bootstrap_ship_test`, and the preflight. The full `cargo test --all-targets`
 suite was not run locally, per the task instruction to use targeted suites; the
 dispatcher's full gate remains the authority.
+
+After the final panic-path hardening in `finish_top_for_return`, the resumed
+pass re-ran `cargo fmt --all -- --check` (pass), `cargo clippy --all-targets --
+-D warnings` (pass), `cargo test --test return_unwind_test` (23 passed, 0
+failed) and `cargo test --test bytecode_vm_test` (72 passed, 0 failed).
 
 ## Invariants touched
 

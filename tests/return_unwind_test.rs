@@ -689,3 +689,99 @@ fn edge_a_finally_that_falls_through_reports_the_active_failure_on_both_engines(
         );
     }
 }
+
+#[test]
+fn edge_a_return_across_nested_functions_does_not_leak_on_both_engines() {
+    both_print(
+        "to inner(flag)\n\
+         \x20   if flag is yes then\n\
+         \x20       give back \"inner-yes\"\n\
+         \x20   end\n\
+         \x20   give back \"inner-no\"\n\
+         end\n\
+         to outer(flag)\n\
+         \x20   set a to inner(flag)\n\
+         \x20   if a is \"inner-yes\" then\n\
+         \x20       give back \"outer-yes\"\n\
+         \x20   end\n\
+         \x20   give back \"outer-no\"\n\
+         end\n\
+         say outer(yes)\n\
+         say outer(no)\n",
+        &["outer-yes", "outer-no"],
+    );
+}
+
+#[test]
+fn edge_nested_finally_bodies_run_innermost_first_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   try\n\
+         \x20       try\n\
+         \x20           give back 1\n\
+         \x20       finally\n\
+         \x20           say \"inner-cleanup\"\n\
+         \x20       end\n\
+         \x20   finally\n\
+         \x20       say \"outer-cleanup\"\n\
+         \x20   end\n\
+         end\n\
+         say f()\n",
+        &["inner-cleanup", "outer-cleanup", "1"],
+    );
+}
+
+#[test]
+fn edge_a_valueless_give_back_in_a_catch_still_runs_the_finally_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   try\n\
+         \x20       set x to 1 / 0\n\
+         \x20   catch error\n\
+         \x20       give back\n\
+         \x20   finally\n\
+         \x20       say \"clean\"\n\
+         \x20   end\n\
+         end\n\
+         say f()\n",
+        &["clean", "nothing"],
+    );
+}
+
+#[test]
+fn edge_a_failing_return_expression_in_a_nested_block_is_reported_on_both_engines() {
+    let source = "to f()\n\
+         \x20   for each i in [1, 2]\n\
+         \x20       if i is 2 then\n\
+         \x20           give back 1 / 0\n\
+         \x20       end\n\
+         \x20   end\n\
+         \x20   give back 0\n\
+         end\n\
+         say f()\n";
+    let tree = tree_walk(source);
+    let byte = bytecode(source);
+    assert!(
+        tree.value.is_err(),
+        "a return expression that faults must be reported, not answered"
+    );
+    assert!(
+        byte.value.is_err(),
+        "the bytecode VM must report the same failure"
+    );
+    assert_eq!(
+        tree.value.as_ref().err(),
+        byte.value.as_ref().err(),
+        "both engines should name the same failure"
+    );
+    for (engine, outcome) in [("tree-walking", &tree), ("bytecode", &byte)] {
+        let error = outcome
+            .value
+            .as_ref()
+            .expect_err("the outcome was checked to be a failure");
+        assert!(
+            error.contains("Division by zero"),
+            "{engine} should name the failing return expression: {error}"
+        );
+    }
+}
