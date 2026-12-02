@@ -506,6 +506,96 @@ fn edge_a_failing_return_expression_is_a_clean_error_on_both_engines() {
 }
 
 #[test]
+fn edge_a_failing_finally_discards_the_suspended_return_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   try\n\
+         \x20       try\n\
+         \x20           give back \"body\"\n\
+         \x20       finally\n\
+         \x20           set x to 1 / 0\n\
+         \x20       end\n\
+         \x20   catch e\n\
+         \x20       say \"caught\"\n\
+         \x20   end\n\
+         \x20   give back \"after\"\n\
+         end\n\
+         say f()\n",
+        &["caught", "after"],
+    );
+    both_print(
+        "to g()\n\
+         \x20   try\n\
+         \x20       try\n\
+         \x20           return \"body\"\n\
+         \x20       finally\n\
+         \x20           set x to 1 / 0\n\
+         \x20       end\n\
+         \x20   catch e\n\
+         \x20       say \"caught-g\"\n\
+         \x20   end\n\
+         \x20   return \"after-g\"\n\
+         end\n\
+         say g()\n",
+        &["caught-g", "after-g"],
+    );
+}
+
+#[test]
+fn edge_a_failing_finally_discards_a_suspended_loop_signal_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   try\n\
+         \x20       for each i in [1, 2, 3]\n\
+         \x20           try\n\
+         \x20               break\n\
+         \x20           finally\n\
+         \x20               set x to 1 / 0\n\
+         \x20           end\n\
+         \x20       end\n\
+         \x20   catch e\n\
+         \x20       say \"caught\"\n\
+         \x20   end\n\
+         \x20   give back \"after\"\n\
+         end\n\
+         say f()\n",
+        &["caught", "after"],
+    );
+}
+
+#[test]
+fn edge_a_failing_finally_reports_the_failure_instead_of_the_return_on_both_engines() {
+    let source = "to f()\n\
+         \x20   try\n\
+         \x20       give back \"body\"\n\
+         \x20   finally\n\
+         \x20       set x to 1 / 0\n\
+         \x20   end\n\
+         end\n\
+         say f()\n";
+    let tree = tree_walk(source);
+    let byte = bytecode(source);
+    assert!(
+        tree.value.is_err(),
+        "a cleanup failure must be reported, not replaced by the suspended return"
+    );
+    assert!(
+        byte.value.is_err(),
+        "the bytecode VM must report the same failure"
+    );
+    for (engine, outcome) in [("tree-walking", &tree), ("bytecode", &byte)] {
+        let error = outcome
+            .value
+            .as_ref()
+            .expect_err("the outcome was checked to be a failure");
+        assert!(
+            error.contains("Division by zero"),
+            "{engine} should name the cleanup failure: {error}"
+        );
+    }
+}
+
+#[test]
 fn recursive_function_without_a_base_case_still_reports_the_limit() {
     let source = "to forever(n)\n\
          \x20   give back forever(n + 1)\n\

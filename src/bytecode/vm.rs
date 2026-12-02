@@ -904,6 +904,16 @@ pub struct BytecodeVm {
     pending_return: Option<Value>,
     /// The index of the call frame [`BytecodeVm::pending_return`] belongs to.
     return_target: Option<usize>,
+    /// The frames running `finally` bodies right now, outermost first.
+    ///
+    /// A failure that a handler *below* a cleanup takes discards the cleanup's
+    /// frame without finishing it. The return the cleanup was holding must then
+    /// be abandoned with it rather than restored afterwards, or it resumes and
+    /// skips the code after the `catch`. See [`BytecodeVm::run_finally`].
+    active_cleanups: Vec<usize>,
+    /// The cleanup frames a handled failure has discarded, so the `run_finally`
+    /// that pushed one knows its cleanup did not complete.
+    aborted_cleanups: Vec<usize>,
     /// Whether a failure is between [`BytecodeVm::handle_failure`] and the `catch`
     /// or `finally` body it is running.
     ///
@@ -1001,6 +1011,8 @@ impl BytecodeVm {
             abrupt_exit: false,
             pending_return: None,
             return_target: None,
+            active_cleanups: Vec::new(),
+            aborted_cleanups: Vec::new(),
             handling_failure: false,
             deferred_bindings: Vec::new(),
             pending_stores: Vec::new(),
@@ -1207,6 +1219,8 @@ impl BytecodeVm {
         self.abrupt_exit = false;
         self.pending_return = None;
         self.return_target = None;
+        self.active_cleanups.clear();
+        self.aborted_cleanups.clear();
 
         // The program's own manifest is checked before it runs, whatever its
         // instructions are: an `import` in a branch that is never taken, or a
@@ -3354,6 +3368,13 @@ impl BytecodeVm {
             // A return in the finally has replaced the pending value, and the
             // outer regions are still owed their cleanup.
         }
+        if self.pending_return.is_none() {
+            // A cleanup that failed and was handled below this frame abandoned
+            // the return it was holding, and the handler has already put the
+            // frame where execution carries on. Forcing the target to finish
+            // here would discard that position and answer `nothing` instead.
+            return Ok(());
+        }
         if top == target {
             let value = self.pending_return.take().unwrap_or(Value::Nothing);
             self.return_target = None;
@@ -4438,6 +4459,14 @@ impl BytecodeVm {
     /// handed to whoever catches it — the tree-walking VM drops them with the
     /// frames when `?` leaves a call.
     fn discard_frames_above(&mut self, keep: usize) {
+        // A cleanup frame this failure deletes did not finish, so the return it
+        // was holding is abandoned rather than restored when its `run_finally`
+        // unwinds. See [`BytecodeVm::run_finally`].
+        for index in self.active_cleanups.iter().copied() {
+            if index > keep && !self.aborted_cleanups.contains(&index) {
+                self.aborted_cleanups.push(index);
+            }
+        }
         // A guard lives inside the expression it guards, so it cannot outlive the
         // frame it was installed in: everything above `keep` is going, and a
         // guard pointing into it is not a guard any more.
@@ -4558,8 +4587,30 @@ impl BytecodeVm {
         finally_frame.stack_base = handler.stack_base;
         finally_frame.loop_owner = self.handler_body_loop(handler);
         self.frames.push(finally_frame);
-        let outcome = self.drive(self.frames.len() - 1);
-        if self.pending_return.is_none() {
+        let cleanup_frame = self.frames.len() - 1;
+        self.active_cleanups.push(cleanup_frame);
+        self.aborted_cleanups
+            .retain(|index| *index != cleanup_frame);
+        let outcome = self.drive(cleanup_frame);
+        self.active_cleanups.retain(|index| *index != cleanup_frame);
+        let aborted = match self
+            .aborted_cleanups
+            .iter()
+            .position(|index| *index == cleanup_frame)
+        {
+            Some(position) => {
+                self.aborted_cleanups.remove(position);
+                true
+            }
+            None => false,
+        };
+        // A cleanup that fails replaces whatever was unwinding: the return that
+        // sent the program through the `finally` never completed, so it must not
+        // resume after an enclosing `catch` takes the failure. Restoring it is
+        // only right when the cleanup itself finished and nothing newer — a
+        // return written in the cleanup or in the `catch` that took its failure
+        // — has already claimed the unwind.
+        if outcome.is_ok() && !aborted && self.pending_return.is_none() {
             self.pending_return = pending_return;
             self.return_target = return_target;
         }

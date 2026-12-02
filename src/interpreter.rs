@@ -2907,12 +2907,21 @@ impl Vm {
         // nearest statement to it asked for that" means for a return too.
         let pending_return = self.return_value.take();
         let outcome = self.run_block(finally_body);
-        // A signal the `finally` raised replaces the one it was holding rather
-        // than joining it: there is one loop to act on it, and the nearest
-        // statement to it asked for that.
-        self.loop_control = self.loop_control.or(pending);
-        if self.return_value.is_none() {
-            self.return_value = pending_return;
+        if outcome.is_ok() {
+            // A signal the `finally` raised replaces the one it was holding rather
+            // than joining it: there is one loop to act on it, and the nearest
+            // statement to it asked for that.
+            self.loop_control = self.loop_control.or(pending);
+            if self.return_value.is_none() {
+                self.return_value = pending_return;
+            }
+        } else {
+            // A cleanup that fails replaces whatever was unwinding: the return
+            // or loop control that sent the program through the `finally` never
+            // completed, so it must not resume after an enclosing `catch` takes
+            // the failure. The failure itself is what leaves the region below.
+            self.loop_control = None;
+            self.return_value = None;
         }
         outcome?;
         Ok(())
