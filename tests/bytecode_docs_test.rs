@@ -52,23 +52,42 @@ fn validate_companion_docs(bootstrap: &str, readme: &str) -> Result<(), String> 
 }
 
 /// The version the document states in its opening `**Format version: N.**`.
+///
+/// Every `**Format version: N.**` marker must agree: a document that opens with
+/// the current version but repeats an older one later still tells a reader that
+/// the older version is in play, so it has drifted just as surely as a stale
+/// opening.
 fn stated_format_version(document: &str) -> Result<u16, String> {
     let marker = "**Format version: ";
-    let start = document.find(marker).ok_or_else(|| {
-        "docs/BYTECODE.md no longer states its format version as `**Format version: N.**`"
-            .to_string()
-    })?;
-    let after = &document[start + marker.len()..];
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    if digits.is_empty() {
+    let mut versions = Vec::new();
+    let mut rest = document;
+    while let Some(start) = rest.find(marker) {
+        let after = &rest[start + marker.len()..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return Err(format!(
+                "the format version statement has no number: {:?}",
+                after.chars().take(24).collect::<String>()
+            ));
+        }
+        let version = digits.parse::<u16>().map_err(|error| {
+            format!("the stated format version {digits:?} is not a u16: {error}")
+        })?;
+        versions.push(version);
+        rest = &after[digits.len()..];
+    }
+    let Some(&first) = versions.first() else {
+        return Err(
+            "docs/BYTECODE.md no longer states its format version as `**Format version: N.**`"
+                .to_string(),
+        );
+    };
+    if versions.iter().any(|version| *version != first) {
         return Err(format!(
-            "the format version statement has no number: {:?}",
-            after.chars().take(24).collect::<String>()
+            "docs/BYTECODE.md states more than one format version: {versions:?}"
         ));
     }
-    digits
-        .parse::<u16>()
-        .map_err(|error| format!("the stated format version {digits:?} is not a u16: {error}"))
+    Ok(first)
 }
 
 /// Checks every drift the normative document must not have. Returns the
@@ -200,6 +219,39 @@ fn edge_zero_documented_version_is_rejected() {
     assert!(
         error.contains("format version 0"),
         "the rejection should name version 0, got: {error}"
+    );
+}
+
+#[test]
+fn edge_second_stale_version_marker_is_rejected() {
+    let doctored = format!("{}\n**Format version: 4.**\n", document().trim_end());
+    let error = validate(&doctored)
+        .expect_err("a document repeating an older version after the opening must be rejected");
+    assert!(
+        error.contains("more than one format version") && error.contains('4'),
+        "the rejection should name the conflicting versions, got: {error}"
+    );
+}
+
+#[test]
+fn document_states_its_version_once() {
+    let markers = document().matches("**Format version: ").count();
+    assert_eq!(
+        markers, 1,
+        "docs/BYTECODE.md should state its version exactly once, found {markers} markers"
+    );
+}
+
+#[test]
+fn edge_repeated_current_version_marker_is_accepted() {
+    let doctored = format!(
+        "{}\n**Format version: {FORMAT_VERSION}.**\n",
+        document().trim_end()
+    );
+    assert_eq!(
+        validate(&doctored),
+        Ok(FORMAT_VERSION),
+        "repeating the current version must not be rejected as drift"
     );
 }
 

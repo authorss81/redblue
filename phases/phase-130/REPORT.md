@@ -5,7 +5,7 @@
 | File | Lines | What |
 |---|---|---|
 | `docs/BYTECODE.md` | +4 −4 | Opening states format version 6 (was 4); Stage S1a/S1b prose now says `rb vm file.rbc` runs bytecode |
-| `tests/bytecode_docs_test.rs` | +243 | New integration tests that read the normative document and compare it with `redblue::bytecode::FORMAT_VERSION`, plus companion-doc guards |
+| `tests/bytecode_docs_test.rs` | +295 | New integration tests that read the normative document and compare it with `redblue::bytecode::FORMAT_VERSION`, plus companion-doc guards; the version reader rejects a second contradictory marker |
 | `src/bytecode/mod.rs` | +6 −6 | Module docs no longer claim nothing runs a `.rbc` |
 | `NATIVE.md` | +3 −4 | Removed the obsolete review note that still called the corrected version-4 opening stale |
 | `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` | +1 −1 | F-109-01 marked resolved by phase-130 |
@@ -28,6 +28,9 @@ The two real citations in `NATIVE.md`/`src/bytecode/format.rs` (`docs/BYTECODE.m
 | `edge_native_study_does_not_repeat_the_stale_version` | stale copy in `NATIVE.md` claiming the opening still says version 4 is rejected |
 | `edge_future_documented_version_is_rejected` | boundary: `FORMAT_VERSION + 1`, a version this build does not know, is rejected |
 | `edge_zero_documented_version_is_rejected` | boundary: version `0` is rejected |
+| `edge_second_stale_version_marker_is_rejected` | malformed input: a second `**Format version: 4.**` after the current opening is rejected |
+| `document_states_its_version_once` | singleton: the real document carries exactly one version marker |
+| `edge_repeated_current_version_marker_is_accepted` | duplicate keys: repeating the current version is not rejected as drift |
 | `document_companions_agree_the_vm_runs_bytecode` | cross-document: `docs/BOOTSTRAP.md` links the normative doc and `README.md` names `format v6` |
 | `edge_companion_docs_repeating_the_stale_claim_are_rejected` | malformed input: a companion document repeating `Nothing runs a .rbc` is rejected |
 | `edge_companion_docs_missing_the_vm_are_rejected` | malformed input: a companion document that never names `rb vm` is rejected |
@@ -38,10 +41,10 @@ The two real citations in `NATIVE.md`/`src/bytecode/format.rs` (`docs/BYTECODE.m
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass (clean) |
-| `cargo test --test bytecode_docs_test` | 11 passed, 0 failed |
+| `cargo test --test bytecode_docs_test` | 14 passed, 0 failed |
 | `cargo test --lib` | 724 passed, 0 failed, 0 ignored |
 | `cargo test --lib native_study` | 6 passed, 718 filtered, 0 failed |
-| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-130` | PREFLIGHT CLEAN (must_touch `tests/`, test quota 11 rust, failure-asserting and edge tests present) |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-130` | diff-based checks pass: must_touch `tests/`, test quota 14 rust, 10 edge, 8 failure-asserting. Preflight's report-honesty line has no build log to compare because preflight skips the build; the full gate measures it. |
 
 The full `cargo test --all-targets` was not run locally per the dispatcher's budget instruction; the dispatcher runs the full `verify.sh` gate immediately after this phase stops.
 
@@ -54,14 +57,14 @@ The full `cargo test --all-targets` was not run locally per the dispatcher's bud
 | Row | Status |
 |---|---|
 | empty | Covered: `edge_missing_or_malformed_version_is_rejected` includes the empty document. |
-| singleton | N/A: this change reads one version number, not a collection. |
+| singleton | Covered: `document_states_its_version_once` requires exactly one version marker. |
 | boundary | N/A: no numeric boundary in a `u16` version declaration. |
 | out_of_bounds | N/A: no indexing or collection access. |
 | type_mismatch | Covered: non-numeric version (`six`) is rejected by the malformed-input test. |
 | numeric_boundary | N/A: version validity is equality with `FORMAT_VERSION`, not a range. |
 | unicode | N/A: ASCII-only version marker; no user text is parsed. |
 | nesting_recursion | N/A: no recursive structure is read. |
-| duplicate_missing_keys | Covered in part: a missing version marker is rejected; no keys exist in this document check. |
+| duplicate_missing_keys | Covered: a missing version marker is rejected, a repeated *current* marker is accepted, and a repeated *stale* marker is rejected. |
 | malformed_input | Covered: missing marker, empty number and non-numeric version are rejected; companion docs repeating the stale claim or omitting `rb vm` are rejected. |
 | resource_limit | N/A: the document is read once and bounded by the repository file. |
 
