@@ -1,13 +1,13 @@
 # The Redblue bytecode format (`.rbc`)
 
-**Format version: 4.** This document is the normative description of the file
+**Format version: 6.** This document is the normative description of the file
 `rb compile` writes and `rb dis` reads. The encoder and decoder that implement
 it are `src/bytecode/format.rs`; the instruction set is
 `src/bytecode/opcode.rs`.
 
-Stage **S1a** defines the format and the two tools. Nothing runs a `.rbc` yet
-— that is stage S1b — so this is a description of a file, not of an
-interpreter.
+Stage **S1a** defines the format and the two tools; stage **S1b** implements
+the bytecode VM, so `rb vm file.rbc` runs it. This is both the description of
+the file and the contract the interpreter executes.
 
 ## Reading this document
 
