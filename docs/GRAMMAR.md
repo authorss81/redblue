@@ -97,14 +97,17 @@ boolean_literal    = 'yes' | 'no'
 // Nothing
 nothing_literal   = 'nothing'
 
-// List literal
-list_literal       = '[' [ expression { ',' expression } ] ']'
+// List literal. A list may span lines: a newline is insignificant after the
+// opening `[`, after every comma, and before the closing `]`. Anywhere else a
+// newline is an error — a newline in the middle of an expression still fails,
+// and so does a newline where the comma between two items is missing.
+list_literal       = '[' [ newlines expression { ',' newlines expression } [ ',' ] newlines ] ']'
 
-// Record literal. The opening brace, every field and the closing brace must
-// share one line: a newline after `{` is refused with
-// `ParserError: Expected field name`, so write `{a: 1}` rather than spreading
-// the fields over several lines.
-record_literal     = '{' [ property { ',' property } ] '}'
+// Record literal. The same three newline positions are accepted: after the
+// opening `{`, after every comma, and before the closing `}`. A newline after
+// the colon, or where a comma is missing between fields, is still refused with
+// a positioned `ParserError`.
+record_literal     = '{' [ newlines property { ',' newlines property } [ ',' ] newlines ] '}'
 property           = identifier ':' expression
 ```
 

@@ -550,6 +550,18 @@ impl Parser {
         }
     }
 
+    /// Whether the next non-newline token is `kind`, without consuming anything.
+    /// A literal accepts a newline before its closing bracket and nowhere else
+    /// except after a comma, so this is how the parser tells "the item ended and
+    /// the literal is about to close" from "a comma is missing".
+    fn newlines_lead_to(&self, kind: &TokenKind) -> bool {
+        let mut offset = 0;
+        while self.current_at(offset) == Some(&TokenKind::Newline) {
+            offset += 1;
+        }
+        self.current_at(offset) == Some(kind)
+    }
+
     pub fn parse(&mut self) -> Result<Program> {
         let mut statements = Vec::new();
 
@@ -3036,17 +3048,36 @@ impl Parser {
                 let mut items = Vec::new();
 
                 self.enter_nesting()?;
-                while self.current().map(|t| &t.kind) != Some(&TokenKind::RightBracket)
-                    && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
-                {
+                // A newline is insignificant here, and after every comma, and
+                // before the closing bracket. It is not skipped anywhere else,
+                // so a newline in the middle of an item still fails.
+                self.skip_newlines();
+                loop {
+                    match self.current().map(|t| &t.kind) {
+                        Some(TokenKind::RightBracket) | Some(TokenKind::Eof) | None => break,
+                        _ => {}
+                    }
+
                     items.push(self.parse_expression()?);
 
-                    if let Some(Token {
-                        kind: TokenKind::Comma,
-                        ..
-                    }) = self.current()
-                    {
-                        self.advance();
+                    match self.current().map(|t| &t.kind) {
+                        Some(TokenKind::Comma) => {
+                            self.advance();
+                            self.skip_newlines();
+                        }
+                        Some(TokenKind::RightBracket) | Some(TokenKind::Eof) | None => break,
+                        Some(TokenKind::Newline)
+                            if self.newlines_lead_to(&TokenKind::RightBracket) =>
+                        {
+                            self.skip_newlines();
+                            break;
+                        }
+                        _ => {
+                            return Err(Error::Parser(
+                                "Expected ',' between list items".to_string(),
+                                self.span(),
+                            ))
+                        }
                     }
                 }
 
@@ -3059,9 +3090,15 @@ impl Parser {
                 let mut fields = Vec::new();
 
                 self.enter_nesting()?;
-                while self.current().map(|t| &t.kind) != Some(&TokenKind::RightBrace)
-                    && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
-                {
+                // The same three positions accept a newline as a list does: after
+                // the opening brace, after a comma, and before the closing brace.
+                self.skip_newlines();
+                loop {
+                    match self.current().map(|t| &t.kind) {
+                        Some(TokenKind::RightBrace) | Some(TokenKind::Eof) | None => break,
+                        _ => {}
+                    }
+
                     let key = match self.current() {
                         Some(Token {
                             kind: TokenKind::Identifier(name),
@@ -3083,12 +3120,24 @@ impl Parser {
                     let value = self.parse_expression()?;
                     fields.push((key, value));
 
-                    if let Some(Token {
-                        kind: TokenKind::Comma,
-                        ..
-                    }) = self.current()
-                    {
-                        self.advance();
+                    match self.current().map(|t| &t.kind) {
+                        Some(TokenKind::Comma) => {
+                            self.advance();
+                            self.skip_newlines();
+                        }
+                        Some(TokenKind::RightBrace) | Some(TokenKind::Eof) | None => break,
+                        Some(TokenKind::Newline)
+                            if self.newlines_lead_to(&TokenKind::RightBrace) =>
+                        {
+                            self.skip_newlines();
+                            break;
+                        }
+                        _ => {
+                            return Err(Error::Parser(
+                                "Expected ',' between record fields".to_string(),
+                                self.span(),
+                            ))
+                        }
                     }
                 }
 
