@@ -56,6 +56,14 @@ a nested function returning inside a `finally`, a valueless return out of a
 earlier unit tests they cover the branch and nesting edge cases below and keep
 the phase's `must_touch: [src/]` change in the working diff.
 
+The final resumed pass centralised the loops' post-turn check in
+`Vm::return_is_pending`, so every loop and the `finally` unwinder read "a return
+is pending" through one predicate, and added five cross-engine tests for the
+remaining `finally`/loop combinations below (a return overriding a suspended
+`break`, a `skip` discarding a suspended return, a return nested in a loop
+inside `finally`, a valueless return overriding a valued one, and a failing
+return expression in `finally`).
+
 ## Tests added
 
 | Test | Edge class covered |
@@ -90,6 +98,11 @@ the phase's `must_touch: [src/]` change in the working diff.
 | `edge_a_return_from_a_nested_function_inside_a_finally_leaves_only_that_function` | nesting: an inner function's return inside a `finally` does not replace the outer answer |
 | `edge_a_valueless_return_from_a_repeat_loop_answers_nothing` | empty: a valueless return out of a loop answers `nothing`, not the trailing value |
 | `edge_a_return_with_a_failing_expression_inside_a_loop_is_reported` | failure: a return expression that faults inside a loop is reported |
+| `edge_a_return_in_finally_overrides_a_suspended_break_on_both_engines` | a return in `finally` replaces a pending `break` on both engines |
+| `edge_a_skip_in_finally_discards_a_suspended_return_on_both_engines` | a `skip` in `finally` replaces a suspended return on both engines |
+| `edge_a_return_nested_in_a_loop_inside_finally_leaves_the_function_on_both_engines` | nesting: a return in a loop inside `finally` still leaves the function |
+| `edge_a_valueless_return_in_finally_overrides_a_valued_one_on_both_engines` | empty: a valueless return in `finally` overrides a valued one |
+| `edge_a_failing_return_expression_in_finally_is_reported_on_both_engines` | failure: a return expression in `finally` that faults is reported |
 
 ## Gates
 
@@ -97,8 +110,9 @@ the phase's `must_touch: [src/]` change in the working diff.
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --lib` | 731 passed, 0 failed |
-| `cargo test --test return_unwind_test` | 23 passed, 0 failed |
+| `cargo test` | 3441 passed, 0 failed |
+| library unit tests | 731 passed, 0 failed |
+| `cargo test --test return_unwind_test` | 29 passed, 0 failed |
 | `cargo test --test bytecode_vm_test` | 72 passed, 0 failed |
 | `cargo test --test loop_control_test` | 70 passed, 0 failed |
 | `cargo test --test formatter_test` | 76 passed, 0 failed |
@@ -110,17 +124,14 @@ the phase's `must_touch: [src/]` change in the working diff.
 | `cargo test --test bootstrap_ship_test` | 16 passed, 0 failed |
 | `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-127"` | pass (exit 0; `PREFLIGHT CLEAN`) |
 
-The counts above are the ones observed by this resumed pass, which ran `cargo fmt
---all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test
---lib`, `cargo test --test return_unwind_test`, `cargo test --test
-bytecode_vm_test`, `cargo test --test loop_control_test`, `cargo test --test
-formatter_test`, `cargo test --test differential_test`, `cargo test --test
-call_depth_test`, `cargo test --test closure_capture_test`, `cargo test --test
-doc_blocks_test` (30 passed, 0 failed), `cargo test --test
-bootstrap_selfhost_test` (32 passed, 0 failed, 627.76s), `cargo test --test
-bootstrap_ship_test` (16 passed, 0 failed, 812.09s), and the preflight. The full
-`cargo test --all-targets` suite was not run locally, per the task instruction
-to use targeted suites; the dispatcher's full gate remains the authority.
+The counts above are the ones observed by the final resumed pass, which ran
+`cargo fmt --all -- --check` (pass), `cargo clippy --all-targets -- -D warnings`
+(pass), the library unit tests (731), `cargo test --test
+return_unwind_test` (29 passed, 0 failed), `cargo test --test doc_blocks_test`
+(30 passed, 0 failed), and `../rbops/verify.sh "phase-127"`, whose `cargo test`
+step reported **3441 passed, 0 failed** and whose gate printed `VERIFY PASS`.
+The earlier preserved run recorded the per-suite counts for the other suites in
+the table above.
 
 The inherited branch failed `doc_blocks_test` because this phase inserts five
 lines into `SPEC.md` and every `SPEC.md:<line>` key below the insertion shifted
@@ -150,8 +161,8 @@ generator's `give back n + count_down(n - 1)` and the `6` golden made the whole
 
 - Top-level `return` intentionally keeps the old last-statement value; giving it
   a different meaning would be a separate language decision.
-- The task instruction scoped local verification to targeted suites, so the full
-  `cargo test --all-targets` aggregate is not reported here; the dispatcher's
-  full `verify.sh` run remains the authority.
+- The full aggregate reported here is the `cargo test` step inside
+  `../rbops/verify.sh "phase-127"` (3441 passed); the dispatcher's own full
+  `verify.sh` run remains the final authority.
 
 DONE

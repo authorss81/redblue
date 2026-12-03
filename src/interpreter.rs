@@ -2512,7 +2512,7 @@ impl Vm {
                         self.charge_iteration(&mut loop_iterations, "for each")?;
                         if self.run_iteration(Some(variable), Some(item.clone()), body)?
                             == Some(LoopControl::Break)
-                            || self.return_value.is_some()
+                            || self.return_is_pending()
                         {
                             break;
                         }
@@ -2553,7 +2553,7 @@ impl Vm {
                     // the loop's variable is bound and released on every path.
                     if self.run_iteration(Some(variable), Some(value), body)?
                         == Some(LoopControl::Break)
-                        || self.return_value.is_some()
+                        || self.return_is_pending()
                     {
                         break;
                     }
@@ -2575,7 +2575,7 @@ impl Vm {
                 for _ in 0..turns {
                     self.charge_iteration(&mut loop_iterations, "repeat")?;
                     if self.run_iteration(None, None, body)? == Some(LoopControl::Break)
-                        || self.return_value.is_some()
+                        || self.return_is_pending()
                     {
                         break;
                     }
@@ -2605,7 +2605,7 @@ impl Vm {
                         Some(LoopControl::Skip) => continue,
                         None => {}
                     }
-                    if self.return_value.is_some() {
+                    if self.return_is_pending() {
                         break;
                     }
                     if self.evaluate_at(condition, *condition_span)?.is_truthy() {
@@ -2619,7 +2619,7 @@ impl Vm {
                 while self.evaluate(condition)?.is_truthy() {
                     self.charge_iteration(&mut loop_iterations, "while")?;
                     if self.run_iteration(None, None, body)? == Some(LoopControl::Break)
-                        || self.return_value.is_some()
+                        || self.return_is_pending()
                     {
                         break;
                     }
@@ -2949,11 +2949,24 @@ impl Vm {
         let mut result = Value::Nothing;
         for stmt in statements {
             result = self.execute_statement(stmt)?;
-            if self.loop_control.is_some() || self.return_value.is_some() {
+            if self.loop_control.is_some() || self.return_is_pending() {
                 return Ok(result);
             }
         }
         Ok(result)
+    }
+
+    /// Whether a `give back`/`return` is unwinding towards the caller.
+    ///
+    /// Every loop asks this after a turn: the return was raised somewhere in
+    /// the body, so the rest of the loop's turns must not run and the pending
+    /// value has to keep travelling outwards until the call frame that owns it
+    /// takes it. Reading the field through one predicate keeps the loops and
+    /// the `finally` unwinder from drifting about what "a return is pending"
+    /// means, which is the whole reason a return can no longer be mistaken for
+    /// an ordinary statement value.
+    fn return_is_pending(&self) -> bool {
+        self.return_value.is_some()
     }
 
     fn evaluate(&mut self, expr: &Expr) -> Result<Value> {

@@ -838,3 +838,112 @@ fn edge_a_failing_return_expression_in_a_nested_block_is_reported_on_both_engine
         );
     }
 }
+
+#[test]
+fn edge_a_return_in_finally_overrides_a_suspended_break_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   for each x in [1, 2, 3]\n\
+         \x20       try\n\
+         \x20           break\n\
+         \x20       finally\n\
+         \x20           give back \"fin\"\n\
+         \x20       end\n\
+         \x20   end\n\
+         \x20   give back \"after\"\n\
+         end\n\
+         say f()\n",
+        &["fin"],
+    );
+}
+
+#[test]
+fn edge_a_skip_in_finally_discards_a_suspended_return_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   set n to 0\n\
+         \x20   while n < 3\n\
+         \x20       set n to n + 1\n\
+         \x20       try\n\
+         \x20           give back \"ret\"\n\
+         \x20       finally\n\
+         \x20           skip\n\
+         \x20       end\n\
+         \x20   end\n\
+         \x20   give back \"done\"\n\
+         end\n\
+         say f()\n",
+        &["done"],
+    );
+}
+
+#[test]
+fn edge_a_return_nested_in_a_loop_inside_finally_leaves_the_function_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   try\n\
+         \x20       give back \"try\"\n\
+         \x20   finally\n\
+         \x20       for each x in [1, 2, 3]\n\
+         \x20           if x is 2 then\n\
+         \x20               give back \"fin\"\n\
+         \x20           end\n\
+         \x20       end\n\
+         \x20   end\n\
+         end\n\
+         say f()\n",
+        &["fin"],
+    );
+}
+
+#[test]
+fn edge_a_valueless_return_in_finally_overrides_a_valued_one_on_both_engines() {
+    both_print(
+        "to f()\n\
+         \x20   try\n\
+         \x20       give back \"try\"\n\
+         \x20   finally\n\
+         \x20       give back nothing\n\
+         \x20   end\n\
+         end\n\
+         say f()\n",
+        &["nothing"],
+    );
+}
+
+#[test]
+fn edge_a_failing_return_expression_in_finally_is_reported_on_both_engines() {
+    let source = "to f()\n\
+         \x20   try\n\
+         \x20       give back \"body\"\n\
+         \x20   finally\n\
+         \x20       give back 1 / 0\n\
+         \x20   end\n\
+         end\n\
+         say f()\n";
+    let tree = tree_walk(source);
+    let byte = bytecode(source);
+    assert!(
+        tree.value.is_err(),
+        "a failing return expression in `finally` must be reported, not swallowed"
+    );
+    assert!(
+        byte.value.is_err(),
+        "the bytecode VM must report the same failure"
+    );
+    assert_eq!(
+        tree.value.as_ref().err(),
+        byte.value.as_ref().err(),
+        "both engines should name the same failure"
+    );
+    for (engine, outcome) in [("tree-walking", &tree), ("bytecode", &byte)] {
+        let error = outcome
+            .value
+            .as_ref()
+            .expect_err("the outcome was checked to be a failure");
+        assert!(
+            error.contains("Division by zero"),
+            "{engine} should name the failing return expression: {error}"
+        );
+    }
+}
