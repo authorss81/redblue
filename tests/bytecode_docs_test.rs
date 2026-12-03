@@ -17,6 +17,12 @@ fn document() -> String {
         .unwrap_or_else(|error| panic!("docs/BYTECODE.md should be readable: {error}"))
 }
 
+fn native_study() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("NATIVE.md");
+    fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("NATIVE.md should be readable: {error}"))
+}
+
 /// The version the document states in its opening `**Format version: N.**`.
 fn stated_format_version(document: &str) -> Result<u16, String> {
     let marker = "**Format version: ";
@@ -117,4 +123,54 @@ fn edge_nothing_runs_claim_is_rejected() {
             "the rejection should name the stale claim, got: {error}"
         );
     }
+}
+
+#[test]
+fn edge_native_study_does_not_repeat_the_stale_version() {
+    let study = native_study();
+    let stale = "still says \"Format\n  version: 4\"";
+    assert!(
+        !study.contains(stale),
+        "NATIVE.md must not repeat the corrected `docs/BYTECODE.md` version-4 claim"
+    );
+    assert!(
+        study.contains("Format\n  version: 6"),
+        "NATIVE.md should name the current documented format version, 6"
+    );
+}
+
+#[test]
+fn edge_future_documented_version_is_rejected() {
+    let current = format!("**Format version: {FORMAT_VERSION}.**");
+    let future = format!("**Format version: {}.**", FORMAT_VERSION + 1);
+    let doctored = document().replacen(&current, &future, 1);
+    assert_ne!(
+        document(),
+        doctored,
+        "the document should state its current version"
+    );
+
+    let error =
+        validate(&doctored).expect_err("a version newer than FORMAT_VERSION must be rejected");
+    assert!(
+        error.contains(&format!("FORMAT_VERSION = {FORMAT_VERSION}")),
+        "the rejection should name the encoder's version, got: {error}"
+    );
+}
+
+#[test]
+fn edge_zero_documented_version_is_rejected() {
+    let current = format!("**Format version: {FORMAT_VERSION}.**");
+    let doctored = document().replacen(&current, "**Format version: 0.**", 1);
+    assert_ne!(
+        document(),
+        doctored,
+        "the document should state its current version"
+    );
+
+    let error = validate(&doctored).expect_err("version 0 must be rejected");
+    assert!(
+        error.contains("format version 0"),
+        "the rejection should name version 0, got: {error}"
+    );
 }

@@ -4,14 +4,15 @@
 
 | File | Lines | What |
 |---|---|---|
-| `docs/BYTECODE.md` | +2 −2 | Opening states format version 6 (was 4); Stage S1a/S1b prose now says `rb vm file.rbc` runs bytecode |
-| `tests/bytecode_docs_test.rs` | +119 | New integration tests that read the normative document and compare it with `redblue::bytecode::FORMAT_VERSION` |
-| `src/bytecode/mod.rs` | +3 −3 | Module docs no longer claim nothing runs a `.rbc` |
+| `docs/BYTECODE.md` | +4 −4 | Opening states format version 6 (was 4); Stage S1a/S1b prose now says `rb vm file.rbc` runs bytecode |
+| `tests/bytecode_docs_test.rs` | +176 | New integration tests that read the normative document and compare it with `redblue::bytecode::FORMAT_VERSION` |
+| `src/bytecode/mod.rs` | +6 −6 | Module docs no longer claim nothing runs a `.rbc` |
+| `NATIVE.md` | +3 −4 | Removed the obsolete review note that still called the corrected version-4 opening stale |
 | `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` | +1 −1 | F-109-01 marked resolved by phase-130 |
 
 The two real citations in `NATIVE.md`/`src/bytecode/format.rs` (`docs/BYTECODE.md:22` and `docs/BYTECODE.md:56`) still resolve to the same lines: the edit kept the document's line count unchanged, and `cargo test --lib native_study` passes.
 
-`docs/BOOTSTRAP.md` (line 14) and `README.md` (line 556) already agree that `rb vm` runs `.rbc` and that the format is v6, so neither needed a change.
+`docs/BOOTSTRAP.md` (line 14) and `README.md` (line 556) already agree that `rb vm` runs `.rbc` and that the format is v6, so neither needed a change. `NATIVE.md` had a review note still asserting the opening said version 4; that obsolete sentence is corrected in the same change.
 
 ## Tests added
 
@@ -22,6 +23,9 @@ The two real citations in `NATIVE.md`/`src/bytecode/format.rs` (`docs/BYTECODE.m
 | `edge_stale_documented_version_is_rejected` | doctored copy that says version 4 must be rejected |
 | `edge_missing_or_malformed_version_is_rejected` | empty document, missing marker, empty number, non-numeric version |
 | `edge_nothing_runs_claim_is_rejected` | doctored copies with the literal `Nothing runs a .rbc` (plain and backticked) |
+| `edge_native_study_does_not_repeat_the_stale_version` | stale copy in `NATIVE.md` claiming the opening still says version 4 is rejected |
+| `edge_future_documented_version_is_rejected` | boundary: `FORMAT_VERSION + 1`, a version this build does not know, is rejected |
+| `edge_zero_documented_version_is_rejected` | boundary: version `0` is rejected |
 
 ## Gates
 
@@ -29,10 +33,10 @@ The two real citations in `NATIVE.md`/`src/bytecode/format.rs` (`docs/BYTECODE.m
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass (clean) |
-| `cargo test --test bytecode_docs_test` | 5 passed, 0 failed |
+| `cargo test --test bytecode_docs_test` | 8 passed, 0 failed |
 | `cargo test --lib` | 724 passed, 0 failed, 0 ignored |
 | `cargo test --lib native_study` | 6 passed, 718 filtered, 0 failed |
-| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-130` | PREFLIGHT CLEAN (diff checks, test quota 5 rust, 3 failure-asserting, 3 edge) |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-130` | PREFLIGHT CLEAN (diff checks, test quota 3 rust, 2 failure-asserting, 3 edge) |
 
 The full `cargo test --all-targets` was not run locally per the dispatcher's budget instruction; the dispatcher runs the full `verify.sh` gate immediately after this phase stops.
 

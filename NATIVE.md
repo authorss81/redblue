@@ -384,7 +384,6 @@ study. The deferral is wrong if any of them becomes true.
   differential tests plus the byte-identical self-hosted fixed point.
 - **Not part of this phase:** any code generator, any new dependency, any
   format change, any OS or GPU work.
-- **Review note:** the opening line of `docs/BYTECODE.md` still says "Format
-  version: 4" while `src/bytecode/format.rs:81` and `docs/BYTECODE.md:56` say
-  version 6. This study uses 6. The sentence is a documentation defect and is
-  not changed here because it is outside the phase's question.
+- **Review note:** the opening line of `docs/BYTECODE.md` now states "Format
+  version: 6", matching `src/bytecode/format.rs:81` and `docs/BYTECODE.md:56`.
+  Phase 130 corrected the former version-4 sentence and added a guard test.
