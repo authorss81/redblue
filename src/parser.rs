@@ -646,7 +646,27 @@ impl Parser {
                 Some(Statement::Return(expr))
             }
             TokenKind::GiveBack => {
+                let give_line = self.current().map(|token| token.line);
                 self.advance();
+                // `give back` is two words and therefore two tokens; the pair
+                // is one statement. Reading only the first left the second to
+                // start a statement of its own, so `give back 5` became a
+                // valueless `give back` followed by the expression `5` — the
+                // value was the block's last statement rather than the
+                // function's answer.
+                //
+                // The pair is one statement only when both words are on the
+                // same line. A `give` ending one line and a `back` starting the
+                // next are two returns, not one, and the line check keeps them
+                // apart even if the lexer ever stops emitting the newline
+                // between them.
+                if matches!(
+                    self.current(),
+                    Some(token)
+                        if token.kind == TokenKind::GiveBack && Some(token.line) == give_line
+                ) {
+                    self.advance();
+                }
                 let expr = if self.is_expression_start() {
                     Some(self.parse_expression()?)
                 } else {
@@ -4119,6 +4139,69 @@ mod tests {
             }
             other => panic!("expected a parser error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn edge_give_back_is_one_statement_but_a_newline_separates_two() {
+        let program = parse(Lexer::tokenize("give back 5").expect("the source should lex"))
+            .expect("the pair should parse");
+        assert_eq!(
+            program.statements.len(),
+            1,
+            "the two words are one statement"
+        );
+        assert!(
+            matches!(
+                &program.statements[0].statement,
+                Statement::GiveBack(Some(_))
+            ),
+            "the value belongs to the `give back`, not to a following statement"
+        );
+
+        let program =
+            parse(Lexer::tokenize("give back\ngive back 5").expect("the source should lex"))
+                .expect("the two lines should parse");
+        assert_eq!(
+            program.statements.len(),
+            2,
+            "a newline keeps the two returns apart"
+        );
+        assert!(
+            matches!(&program.statements[0].statement, Statement::GiveBack(None)),
+            "the first line is a valueless return"
+        );
+        assert!(
+            matches!(
+                &program.statements[1].statement,
+                Statement::GiveBack(Some(_))
+            ),
+            "the second line keeps its value"
+        );
+
+        // The boundary is between the two *words*, not only between two
+        // statements: `give` on one line and `back 5` on the next are a
+        // valueless return followed by a valued one. Without this case a
+        // parser that merged `give` with a `back` on the following line would
+        // still pass the paired test above, because the second `give back`
+        // supplies a pair of its own.
+        let program = parse(Lexer::tokenize("give\nback 5").expect("the source should lex"))
+            .expect("the two lines should parse");
+        assert_eq!(
+            program.statements.len(),
+            2,
+            "a newline between `give` and `back` keeps them apart"
+        );
+        assert!(
+            matches!(&program.statements[0].statement, Statement::GiveBack(None)),
+            "`give` alone is a valueless return"
+        );
+        assert!(
+            matches!(
+                &program.statements[1].statement,
+                Statement::GiveBack(Some(_))
+            ),
+            "`back 5` is a valued return of its own"
+        );
     }
 
     #[test]
