@@ -3,7 +3,7 @@
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/bytecode/vm.rs | +96 −8 | `Loop` now owns a per-turn scope for `for each` / `for each from`; each turn reuses that scope, clearing the previous turn's binding, and leaving the loop removes it (deferred while a `finally` the exit passed through still runs). A write to the loop variable in a `globals_only` module frame lands in that scope rather than in the globals its reads look past. The scope holds the loop variable only; a body-local `set` keeps the enclosing/global target both engines give it. |
+| src/bytecode/vm.rs | +163 −8 | `Loop` now owns a per-turn scope for `for each` / `for each from`; each turn reuses that scope, clearing the previous turn's binding, and leaving the loop removes it (deferred while a `finally` the exit passed through still runs). A write to the loop variable in a `globals_only` module frame lands in that scope rather than in the globals its reads look past. The scope holds the loop variable only; a body-local `set` keeps the enclosing/global target both engines give it. The last +67 lines are the `globals_only` edge tests. |
 | src/bytecode/format.rs | +4 −4 | Updated the line citations the native-study test checks after `vm.rs` moved. |
 | tests/closure_capture_test.rs | +172 −4 | Added a both-engine harness and the loop-capture edge cases, including a module-body loop that assigns its own variable, a `skip` that replaces the turn scope, and a body-local `set` that both engines read live. |
 | NATIVE.md | +5 −5 | Updated the `vm.rs` line citations the native-study test checks. |
@@ -23,21 +23,41 @@
 | edge_a_body_local_set_is_read_live_by_both_engines | body-local `set` stays live on both engines, so parity is pinned |
 | a_globals_only_loop_variable_write_stays_in_the_turn_scope (lib) | module-file `globals_only` frame writes the loop variable into its turn scope |
 | a_globals_only_loop_closure_captures_the_turn (lib) | module-file `globals_only` frame escapes closures over the turn's loop variable |
+| edge_a_globals_only_empty_loop_leaves_no_turn_scope (lib) | empty iterable in a `globals_only` frame binds no variable |
+| edge_a_globals_only_break_before_the_closure_leaves_no_capture (lib) | break before declaration in a `globals_only` frame |
+| edge_a_globals_only_loop_variable_is_unknown_after_the_loop (lib) | asserts a failure: the loop variable is rejected after the loop |
 
-Before the fix, three loop-capture tests failed
-(`edge_a_for_range_closure_captures_that_iteration`,
-`edge_two_closures_from_different_iterations_keep_their_own_values`,
-`edge_a_closure_assigns_only_its_own_captured_loop_variable`). After the fix the
-whole closure-capture suite is green.
+### Before / after
+
+With `src/bytecode/vm.rs` restored to the pre-phase version, the new tests fail
+on the bytecode engine:
+
+```
+$ git checkout 97404fa -- src/bytecode/vm.rs
+$ cargo test --test closure_capture_test
+test edge_a_closure_assigns_only_its_own_captured_loop_variable ... FAILED
+test edge_a_for_range_closure_captures_that_iteration ... FAILED
+test edge_a_skip_replaces_the_iteration_scope ... FAILED
+test edge_two_closures_from_different_iterations_keep_their_own_values ... FAILED
+test result: FAILED. 31 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out
+```
+
+After restoring the fix, the whole suite is green:
+
+```
+$ git checkout HEAD -- src/bytecode/vm.rs
+$ cargo test --test closure_capture_test
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+```
 
 ## Gates
 | Gate | Result |
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib --test closure_capture_test --test bytecode_vm_test --test loop_control_test --test for_range_test --test loop_instruction_test --test bytecode_test | 1004 passed, 0 failed |
+| cargo test --lib --test closure_capture_test --test bytecode_vm_test --test loop_control_test --test for_range_test --test loop_instruction_test --test bytecode_test | 1007 passed, 0 failed (lib 736; closure 35; bytecode_vm 72; loop_control 70; for_range 31; loop_instruction 12; bytecode 51) |
 | cargo test --test differential_test | 85 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-128 | pass |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-128 | pass — PREFLIGHT CLEAN (diff-based checks; build-based gates skipped by preflight) |
 
 ## Edge-case matrix
 | Row | Status |
