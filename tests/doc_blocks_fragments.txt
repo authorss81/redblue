@@ -41,5 +41,5 @@ PHILOSOPHY.md:177	excerpt - illustrative pseudo-code: `to calculate total(items)
 PHILOSOPHY.md:198	excerpt - `has purchase history`, `to can email others(message)` and `this purchase count` are not Redblue spellings; `to can email others` also has a placeholder body (`// Implementation`)
 PHILOSOPHY.md:228	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: `async`, `wait`, `parallel` and `until done`
 PHILOSOPHY.md:246	excerpt - `process` and `close connections` are bound nowhere in the block
-docs/GRAMMAR.md:598	excerpt - the guarded read is bound to `report`, but the third line reads `body`, which is bound nowhere. The first two lines are the forms this block documents
-docs/GRAMMAR.md:678	excerpt - `age` is bound in the preceding block and not in this one, so the two are one fragment written as two
+docs/GRAMMAR.md:601	excerpt - the guarded read is bound to `report`, but the third line reads `body`, which is bound nowhere. The first two lines are the forms this block documents
+docs/GRAMMAR.md:681	excerpt - `age` is bound in the preceding block and not in this one, so the two are one fragment written as two

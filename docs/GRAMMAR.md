@@ -101,13 +101,13 @@ nothing_literal   = 'nothing'
 // opening `[`, after every comma, and before the closing `]`. Anywhere else a
 // newline is an error — a newline in the middle of an expression still fails,
 // and so does a newline where the comma between two items is missing.
-list_literal       = '[' [ newlines expression { ',' newlines expression } [ ',' ] newlines ] ']'
+list_literal       = '[' { newline } [ expression { ',' { newline } expression } [ ',' ] { newline } ] ']'
 
 // Record literal. The same three newline positions are accepted: after the
 // opening `{`, after every comma, and before the closing `}`. A newline after
 // the colon, or where a comma is missing between fields, is still refused with
 // a positioned `ParserError`.
-record_literal     = '{' [ newlines property { ',' newlines property } [ ',' ] newlines ] '}'
+record_literal     = '{' { newline } [ property { ',' { newline } property } [ ',' ] { newline } ] '}'
 property           = identifier ':' expression
 ```
 

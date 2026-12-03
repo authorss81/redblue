@@ -1007,16 +1007,32 @@ mod grammar_conformance {
         name: "list_literal",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["say [1, 2]\n", "say []\n"],
-        refused: &[],
+        accepted: &[
+            "say [1, 2]\n",
+            "say []\n",
+            "say [\n  1,\n  2,\n]\n",
+            "say [\n]\n",
+        ],
+        refused: &[
+            "say [1\n2]\n",
+            "say [1 +\n2]\n",
+            "say [\n  1,\n",
+        ],
     },
     Spec {
         name: "record_literal",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["say {a: 1}\n"],
+        accepted: &[
+            "say {a: 1}\n",
+            "say {\n    a: 1\n}\n",
+            "say {\n  a: 1,\n  b: 2\n}\n",
+            "say {\n}\n",
+        ],
         refused: &[
-            "set r to {\n    a: 1\n}\n",
+            "say {a: 1\nb: 2}\n",
+            "say {a:\n1}\n",
+            "say {\n  a: 1\n",
             "set r to record {x: 1}\n",
         ],
     },
@@ -3088,8 +3104,8 @@ mod grammar_conformance {
     #[test]
     fn edge_a_record_prefix_restored_to_the_document_is_reported() {
         let doctored = GRAMMAR.replace(
-            "record_literal     = '{' [ property { ',' property } ] '}'",
-            "record_literal     = 'record' '{' [ property { ',' property } ] '}'",
+            "record_literal     = '{' { newline } [ property { ',' { newline } property } [ ',' ] { newline } ] '}'",
+            "record_literal     = 'record' '{' { newline } [ property { ',' { newline } property } [ ',' ] { newline } ] '}'",
         );
         assert_ne!(
             doctored, GRAMMAR,

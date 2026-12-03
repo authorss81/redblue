@@ -90,7 +90,7 @@ fn a_malformed_program_is_refused_by_the_stage_that_owns_it() {
             "unclosed list",
             "set xs to [1, 2, 3\nsay xs\n",
             |e| matches!(e, Error::Parser(..)),
-            "unexpected",
+            "between list items",
         ),
         (
             "adding text to a number",

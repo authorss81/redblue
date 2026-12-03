@@ -562,6 +562,18 @@ impl Parser {
         self.current_at(offset) == Some(kind)
     }
 
+    /// Whether a run of newlines reaches the end of the token stream. A literal
+    /// whose last item is followed by a newline and then the end of the input is
+    /// missing its closing bracket, not the comma between two items, so the
+    /// caller lets `expect` name the closer instead of blaming a comma.
+    fn newlines_lead_to_end(&self) -> bool {
+        let mut offset = 0;
+        while self.current_at(offset) == Some(&TokenKind::Newline) {
+            offset += 1;
+        }
+        matches!(self.current_at(offset), Some(TokenKind::Eof) | None)
+    }
+
     pub fn parse(&mut self) -> Result<Program> {
         let mut statements = Vec::new();
 
@@ -3067,7 +3079,8 @@ impl Parser {
                         }
                         Some(TokenKind::RightBracket) | Some(TokenKind::Eof) | None => break,
                         Some(TokenKind::Newline)
-                            if self.newlines_lead_to(&TokenKind::RightBracket) =>
+                            if self.newlines_lead_to(&TokenKind::RightBracket)
+                                || self.newlines_lead_to_end() =>
                         {
                             self.skip_newlines();
                             break;
@@ -3127,7 +3140,8 @@ impl Parser {
                         }
                         Some(TokenKind::RightBrace) | Some(TokenKind::Eof) | None => break,
                         Some(TokenKind::Newline)
-                            if self.newlines_lead_to(&TokenKind::RightBrace) =>
+                            if self.newlines_lead_to(&TokenKind::RightBrace)
+                                || self.newlines_lead_to_end() =>
                         {
                             self.skip_newlines();
                             break;

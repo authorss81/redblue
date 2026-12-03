@@ -7,7 +7,7 @@
 #
 # FORMAT
 #   <doc>:<line><TAB><first line of stderr>
-SPEC.md:89	Error: ParserError: Expected field name
+SPEC.md:89	Error: AnalyzerError: Unknown variable 'record'
 SPEC.md:627	Error: RuntimeError: 'break' is only valid inside a loop
 SPEC.md:737	Error: ParserError: Expected 'end' but got Eof
 SPEC.md:1196	Error: RuntimeError: Maximum call depth of 1000 reached while calling 'endless'
