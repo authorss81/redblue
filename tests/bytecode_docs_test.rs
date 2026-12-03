@@ -23,6 +23,34 @@ fn native_study() -> String {
         .unwrap_or_else(|error| panic!("NATIVE.md should be readable: {error}"))
 }
 
+fn companion_docs() -> (String, String) {
+    let bootstrap_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/BOOTSTRAP.md");
+    let readme_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
+    let bootstrap = fs::read_to_string(&bootstrap_path)
+        .unwrap_or_else(|error| panic!("docs/BOOTSTRAP.md should be readable: {error}"));
+    let readme = fs::read_to_string(&readme_path)
+        .unwrap_or_else(|error| panic!("README.md should be readable: {error}"));
+    (bootstrap, readme)
+}
+
+/// The companion documents must agree with `docs/BYTECODE.md`: they may not
+/// repeat the stale "nothing runs a `.rbc`" claim and must name the VM.
+fn validate_companion_docs(bootstrap: &str, readme: &str) -> Result<(), String> {
+    for (name, text) in [("docs/BOOTSTRAP.md", bootstrap), ("README.md", readme)] {
+        if text.contains("Nothing runs a .rbc") || text.contains("Nothing runs a `.rbc`") {
+            return Err(format!(
+                "{name} still claims `Nothing runs a .rbc`; `rb vm` runs one"
+            ));
+        }
+        if !text.contains("rb vm") {
+            return Err(format!(
+                "{name} does not name `rb vm` as the tool that runs a `.rbc`"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The version the document states in its opening `**Format version: N.**`.
 fn stated_format_version(document: &str) -> Result<u16, String> {
     let marker = "**Format version: ";
@@ -172,5 +200,44 @@ fn edge_zero_documented_version_is_rejected() {
     assert!(
         error.contains("format version 0"),
         "the rejection should name version 0, got: {error}"
+    );
+}
+
+#[test]
+fn document_companions_agree_the_vm_runs_bytecode() {
+    let (bootstrap, readme) = companion_docs();
+    validate_companion_docs(&bootstrap, &readme)
+        .expect("the companion docs should not have drifted");
+    assert!(
+        bootstrap.contains("[BYTECODE.md](BYTECODE.md)"),
+        "docs/BOOTSTRAP.md should point at the normative bytecode document"
+    );
+    assert!(
+        readme.contains(&format!("format v{FORMAT_VERSION}")),
+        "README.md should name the current bytecode format version, {FORMAT_VERSION}"
+    );
+}
+
+#[test]
+fn edge_companion_docs_repeating_the_stale_claim_are_rejected() {
+    let (bootstrap, readme) = companion_docs();
+    let stale = format!("{}\nNothing runs a `.rbc` yet.\n", bootstrap.trim_end());
+    let error = validate_companion_docs(&stale, &readme)
+        .expect_err("a companion document repeating the stale claim must be rejected");
+    assert!(
+        error.contains("Nothing runs a .rbc"),
+        "the rejection should name the stale claim, got: {error}"
+    );
+}
+
+#[test]
+fn edge_companion_docs_missing_the_vm_are_rejected() {
+    let (bootstrap, _) = companion_docs();
+    let readme_without_vm = "Bytecode exists, but no tool runs it.";
+    let error = validate_companion_docs(&bootstrap, readme_without_vm)
+        .expect_err("a companion document that never names `rb vm` must be rejected");
+    assert!(
+        error.contains("does not name `rb vm`"),
+        "the rejection should explain the missing VM, got: {error}"
     );
 }
