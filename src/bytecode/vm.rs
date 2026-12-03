@@ -3684,7 +3684,7 @@ impl BytecodeVm {
         let dotted = self.constant_text(instruction.arg)?;
         let args = self.pop_n(instruction.aux)?;
 
-        let Some((object_name, method)) = split_dotted(&dotted) else {
+        let Some((spelled_object_name, method)) = split_dotted(&dotted) else {
             // A receiver that was an expression rather than a name pushed its
             // value, and the file says so by carrying the bare method name.
             // `[1, 2, 3].map(f)` is the one such call the language answers: a
@@ -3718,19 +3718,43 @@ impl BytecodeVm {
                 )),
             };
         };
+        // `this.method()` resolves on the receiver the enclosing method was
+        // given, not on a module or object named `this`. The hidden binding a
+        // method call puts beside `this` names that receiver's object type, so
+        // the walk below is the same one a direct `Type.method()` takes.
+        let object_name = if spelled_object_name == "this" {
+            match self.get_var(crate::value::THIS_TYPE_NAME) {
+                Some(Value::Text(type_name)) => type_name,
+                _ => spelled_object_name.to_string(),
+            }
+        } else {
+            spelled_object_name.to_string()
+        };
         // A receiver that was a name pushed nothing: the name is the whole of
         // what a call resolves against. An object method still needs a `this`,
         // which is the *binding* the name holds rather than the type's declared
         // fields — `set Greeter.name to "Ada"` writes that binding, and the
         // method has to see it, which is why the tree-walking VM evaluates its
         // receiver as a variable.
-        let receiver = if self.objects.contains_key(object_name) {
-            Some(self.get_var(object_name).unwrap_or(Value::Nothing))
+        let receiver_name = if spelled_object_name == "this" {
+            "this"
+        } else {
+            object_name.as_str()
+        };
+        let receiver = if self.objects.contains_key(&object_name) {
+            Some(self.get_var(receiver_name).unwrap_or(Value::Nothing))
         } else {
             None
         };
 
-        let Some(object) = self.objects.get(object_name).cloned() else {
+        let Some(object) = self.objects.get(&object_name).cloned() else {
+            // A `this` receiver is always a type in `self.objects`, since the
+            // call can only come from a method of that type, so this branch is
+            // reached only by a name that is a module or holds a list. Both
+            // resolve through `receiver_name` — the spelling the call was made
+            // with, `"this"` for a self-call and the type name otherwise — so
+            // the remapping above stays in one place.
+            //
             // A module function, which a builtin namespace member is too. An
             // alias is resolved to the module it names first, so `import json
             // as J` then `J.stringify(..)` reaches the same function
@@ -3738,9 +3762,9 @@ impl BytecodeVm {
             // way; see [`crate::interpreter::Vm::call_method`].
             let module = self
                 .module_aliases
-                .get(object_name)
+                .get(receiver_name)
                 .cloned()
-                .unwrap_or_else(|| object_name.to_string());
+                .unwrap_or_else(|| receiver_name.to_string());
             let qualified = qualified_member(&module, method);
             // The whole rule for a receiver that is not an object lives in
             // `stdlib::dotted_call_reaches`, which the tree-walking VM asks
@@ -3774,7 +3798,7 @@ impl BytecodeVm {
                 // VM asks it in the same place; see
                 // [`crate::interpreter::Vm::call_method`].
                 if method == "map" {
-                    if let Some(Value::List(items)) = self.get_var(object_name) {
+                    if let Some(Value::List(items)) = self.get_var(receiver_name) {
                         let function = crate::stdlib::map_function(&args)
                             .map_err(|message| Error::Runtime(message, self.span()))?;
                         self.start_map(frame, items, function.clone())?;
@@ -3798,7 +3822,12 @@ impl BytecodeVm {
         // `this` is bound below the callee's captured scopes and its parameters,
         // so a parameter named `this` shadows the receiver the way it shadows a
         // captured binding in the tree-walking VM.
-        self.call_function(method, &function, &args, receiver)?;
+        self.call_function(
+            method,
+            &function,
+            &args,
+            receiver.map(|value| (value, object_name.clone())),
+        )?;
         self.advance(frame);
         Ok(())
     }
@@ -4013,7 +4042,7 @@ impl BytecodeVm {
         called_as: &str,
         function: &FunctionValue,
         args: &[Value],
-        this: Option<Value>,
+        this: Option<(Value, String)>,
     ) -> Result<()> {
         // A decorated function answers from memory wherever it is called from:
         // a direct `CALL`, a method call, or one element of a `map`. Keeping
@@ -4058,9 +4087,13 @@ impl BytecodeVm {
         // Taken before `this` is pushed, so the binding lives exactly as long as
         // the frame and is gone when the call returns.
         let locals_base = self.locals.len();
-        if let Some(receiver) = this {
+        if let Some((receiver, type_name)) = this {
             let mut scope = CapturedScope::new();
             scope.insert("this".to_string(), receiver);
+            scope.insert(
+                crate::value::THIS_TYPE_NAME.to_string(),
+                Value::Text(type_name),
+            );
             self.locals.push(scope);
         }
         let captured: Captured = (*function.captured).clone();

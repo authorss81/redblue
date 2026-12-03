@@ -4543,3 +4543,334 @@ say push(["kept"], nothing_at_all([]))
     );
     assert_eq!(byte.output, tree.output);
 }
+
+/// `this.method()` calls the method on the receiver, not a module called
+/// `this`.
+///
+/// An inherited method reached through `this` has to see the same receiver a
+/// direct `Type.method()` call does, and the bytecode VM has to answer the same
+/// way the tree-walker does.
+#[test]
+fn this_method_calls_the_receivers_method() {
+    let source = r#"
+object A
+    has x default 0
+    to can twice()
+        give back this.x * 2
+    end
+end
+object B extends A
+    to can quad()
+        give back this.twice() * 2
+    end
+end
+set B.x to 5
+say B.twice()
+say B.quad()
+"#;
+
+    let (tree, byte) = assert_agrees(source);
+    assert!(
+        tree.result.is_ok(),
+        "`this.twice()` must run, got {:?}",
+        tree.result
+    );
+    assert_eq!(tree.output, vec!["10".to_string(), "20".to_string()]);
+    assert_eq!(byte.output, tree.output);
+}
+
+/// Self-calls, inherited calls and a missing method through `this` are one
+/// answer on both engines.
+///
+/// The three programs are the same shape the goal names: a method calling a
+/// sibling on its own object, a child calling a method it inherited, and a call
+/// through `this` to a name the receiver does not have.
+#[test]
+fn this_self_calls_agree_on_both_engines() {
+    let programs = [
+        (
+            "self",
+            "object A\n    has x default 3\n    to can twice()\n        give back this.x * 2\n    end\n    to can via_this()\n        give back this.twice()\n    end\nend\nsay A.via_this()\n",
+            "6",
+        ),
+        (
+            "inherited",
+            "object A\n    has x default 4\n    to can twice()\n        give back this.x * 2\n    end\nend\nobject B extends A\n    to can via_this()\n        give back this.twice()\n    end\nend\nsay B.via_this()\n",
+            "8",
+        ),
+        (
+            "missing",
+            "object A\n    to can bad()\n        give back this.missing_helper()\n    end\nend\nsay A.bad()\n",
+            "",
+        ),
+    ];
+
+    for (name, source, expected) in programs {
+        let (tree, byte) = assert_agrees(source);
+        assert_eq!(byte, tree, "{name}: the engines must agree");
+        if expected.is_empty() {
+            assert!(
+                matches!(&tree.result, Err(message) if message.contains("missing_helper")),
+                "{name}: a missing method must fail by name, got {:?}",
+                tree.result
+            );
+        } else {
+            assert_eq!(tree.output, vec![expected.to_string()], "{name}");
+        }
+    }
+}
+
+/// A self-call on a two-level chain reaches the method declared at the root.
+#[test]
+fn edge_this_dispatches_through_a_two_level_chain() {
+    let source = r#"
+object A
+    has n default 1
+    to can base()
+        give back this.n
+    end
+end
+object B extends A
+end
+object C extends B
+    to can twice_base()
+        give back this.base() * 2
+    end
+end
+set C.n to 4
+say C.twice_base()
+"#;
+
+    let (tree, byte) = assert_agrees(source);
+    assert!(
+        tree.result.is_ok(),
+        "the call must run, got {:?}",
+        tree.result
+    );
+    assert_eq!(tree.output, vec!["8".to_string()]);
+    assert_eq!(byte.output, tree.output);
+}
+
+/// The nearest declaration answers when a child shadows a method.
+#[test]
+fn edge_this_dispatches_to_a_method_shadowed_by_the_child() {
+    let source = r#"
+object A
+    to can who()
+        give back "A"
+    end
+end
+object B extends A
+    to can who()
+        give back "B"
+    end
+    to can via_this()
+        give back this.who()
+    end
+end
+say B.who()
+say B.via_this()
+"#;
+
+    let (tree, byte) = assert_agrees(source);
+    assert!(
+        tree.result.is_ok(),
+        "the call must run, got {:?}",
+        tree.result
+    );
+    assert_eq!(tree.output, vec!["B".to_string(), "B".to_string()]);
+    assert_eq!(byte.output, tree.output);
+}
+
+/// A method declared by the parent dispatches `this` on the receiver's type,
+/// so an override declared by the child wins even though the calling method
+/// lives in the parent.
+#[test]
+fn edge_this_in_a_parent_method_dispatches_to_the_child_override() {
+    let source = r#"
+object A
+    to can who()
+        give back "A"
+    end
+    to can base()
+        give back this.who()
+    end
+end
+object B extends A
+    to can who()
+        give back "B"
+    end
+end
+say B.base()
+"#;
+
+    let (tree, byte) = assert_agrees(source);
+    assert!(
+        tree.result.is_ok(),
+        "the call must run, got {:?}",
+        tree.result
+    );
+    assert_eq!(tree.output, vec!["B".to_string()]);
+    assert_eq!(byte.output, tree.output);
+}
+
+/// `this.method()` inside a function literal still dispatches on the receiver
+/// the enclosing method was called with.
+#[test]
+fn edge_this_in_a_function_literal_dispatches_to_the_receiver() {
+    let source = r#"
+object Counter
+    has n default 2
+    to can twice()
+        give back this.n * 2
+    end
+    to can via_literal()
+        set f to to ()
+            give back this.twice()
+        end
+        give back f()
+    end
+end
+set Counter.n to 5
+say Counter.via_literal()
+"#;
+
+    let (tree, byte) = assert_agrees(source);
+    assert!(
+        tree.result.is_ok(),
+        "the call must run, got {:?}",
+        tree.result
+    );
+    assert_eq!(tree.output, vec!["10".to_string()]);
+    assert_eq!(byte.output, tree.output);
+}
+
+/// A function literal that escapes its method keeps the receiver's type, so
+/// `this.method()` still dispatches after the method frame is gone.
+#[test]
+fn edge_an_escaped_function_literal_dispatches_this_after_the_method_returns() {
+    let source = r#"
+object Counter
+    has n default 2
+    to can twice()
+        give back this.n * 2
+    end
+    to can make()
+        set f to to ()
+            give back this.twice()
+        end
+        give back f
+    end
+end
+set Counter.n to 5
+set escaped to Counter.make()
+say escaped()
+"#;
+
+    let (tree, byte) = assert_agrees(source);
+    assert!(
+        tree.result.is_ok(),
+        "the escaped call must run, got {:?}",
+        tree.result
+    );
+    assert_eq!(tree.output, vec!["10".to_string()]);
+    assert_eq!(byte.output, tree.output);
+}
+
+/// A field and a method of the same name stay separate through `this`.
+#[test]
+fn edge_this_keeps_a_field_and_a_method_of_one_name_apart() {
+    let source = r#"
+object Row
+    has name default "field"
+    to can name()
+        give back "method"
+    end
+    to can both()
+        give back this.name + "/" + this.name()
+    end
+end
+say Row.both()
+"#;
+
+    let (tree, byte) = assert_agrees(source);
+    assert!(
+        tree.result.is_ok(),
+        "the call must run, got {:?}",
+        tree.result
+    );
+    assert_eq!(tree.output, vec!["field/method".to_string()]);
+    assert_eq!(byte.output, tree.output);
+}
+
+/// A method may recurse through `this` and stop at a base case.
+#[test]
+fn edge_this_calls_itself_with_a_base_case() {
+    let source = r#"
+object Countdown
+    to can count(n)
+        if n is 0 then
+            give back "done"
+        end
+        give back this.count(n - 1)
+    end
+end
+say Countdown.count(3)
+"#;
+
+    let (tree, byte) = assert_agrees(source);
+    assert!(
+        tree.result.is_ok(),
+        "the call must run, got {:?}",
+        tree.result
+    );
+    assert_eq!(tree.output, vec!["done".to_string()]);
+    assert_eq!(byte.output, tree.output);
+}
+
+/// A missing method through `this` is a catchable runtime error that names the
+/// method, never `Module 'this' has no function`.
+#[test]
+fn edge_this_missing_method_names_the_missing_method() {
+    let direct = "object A\n    to can bad()\n        give back this.missing_helper()\n    end\nend\nsay A.bad()\n";
+    let (tree, byte) = assert_agrees(direct);
+    for (engine, outcome) in [("tree", &tree), ("bytecode", &byte)] {
+        let Err(message) = &outcome.result else {
+            panic!(
+                "{engine}: a missing method must fail, got {:?}",
+                outcome.result
+            );
+        };
+        assert!(
+            message.contains("missing_helper"),
+            "{engine}: the failure must name the missing method: {message}"
+        );
+        assert!(
+            !message.contains("Module 'this'"),
+            "{engine}: the failure must not blame a module called this: {message}"
+        );
+    }
+
+    let caught = r#"
+object A
+    to can bad()
+        give back this.missing_helper()
+    end
+end
+set caught to "none"
+try
+    A.bad()
+catch error
+    set caught to error
+end
+say caught
+"#;
+    let (tree, byte) = assert_agrees(caught);
+    assert!(
+        tree.result.is_ok(),
+        "the catch must handle the failure: {:?}",
+        tree.result
+    );
+    assert_eq!(tree.output.len(), 1, "the caught failure is reported once");
+    assert_eq!(byte.output, tree.output);
+}

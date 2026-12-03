@@ -489,6 +489,14 @@ impl PartialEq for Value {
 /// to make a change a program cannot see through the name it made it with.
 pub type Shared<T> = std::sync::Arc<T>;
 
+/// The hidden binding a method call puts beside `this`, holding the name of
+/// the object type the receiver is an instance of.
+///
+/// A declaration binds a record, so `this` alone does not say which object
+/// chain to resolve a self-call against. The name is not spellable in Redblue
+/// and the VMs keep it out of a session's user-visible names.
+pub(crate) const THIS_TYPE_NAME: &str = "\u{0}this_type";
+
 impl Value {
     /// A list holding `items`.
     pub fn list(items: Vec<Value>) -> Value {

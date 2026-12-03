@@ -12,7 +12,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::value::{CapturedScope, Value};
+use crate::value::{CapturedScope, Value, THIS_TYPE_NAME};
 
 /// Locks a session, ignoring a poisoned lock.
 ///
@@ -124,7 +124,9 @@ impl DebugEvent<'_> {
     /// Whether `name` is one the running program wrote, as opposed to something
     /// the VM was born holding.
     fn is_program_name(&self, name: &str) -> bool {
-        !self.builtins.contains(name) && !self.module_members.contains(name)
+        name != THIS_TYPE_NAME
+            && !self.builtins.contains(name)
+            && !self.module_members.contains(name)
     }
 
     /// The bindings of the frame this statement is running in, sorted by name.
@@ -157,7 +159,9 @@ impl DebugEvent<'_> {
             let scopes = self.scopes.get(self.scope_base..).unwrap_or(&[]);
             for scope in scopes.iter().rev() {
                 for (name, value) in scope.iter() {
-                    hold(name, value.clone());
+                    if name != THIS_TYPE_NAME {
+                        hold(name, value.clone());
+                    }
                 }
             }
             match self.frame_writes {
@@ -208,7 +212,9 @@ impl Frame {
         };
         for scope in event.scopes.iter().rev() {
             for (name, value) in scope.iter() {
-                hold(&mut bindings, name, value.clone());
+                if name != THIS_TYPE_NAME {
+                    hold(&mut bindings, name, value.clone());
+                }
             }
         }
         for (name, value) in event.globals {
@@ -433,5 +439,65 @@ impl DebugSession {
         }
         lines.extend(frame.lines());
         lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::CallContext;
+
+    fn event<'a>(
+        scopes: &'a [CapturedScope],
+        globals: &'a HashMap<String, Value>,
+        builtins: &'a HashSet<String>,
+        module_members: &'a HashSet<String>,
+        context: &'a CallContext,
+    ) -> DebugEvent<'a> {
+        DebugEvent {
+            line: 1,
+            depth: 1,
+            statement_depth: 1,
+            scopes,
+            globals,
+            builtins,
+            module_members,
+            context,
+            call_stack: &[],
+            scope_base: 0,
+            frame_writes: None,
+        }
+    }
+
+    #[test]
+    fn hidden_this_type_binding_is_not_a_frame_binding() {
+        let mut scope = CapturedScope::new();
+        scope.insert("this".to_string(), Value::Text("receiver".to_string()));
+        scope.insert(
+            THIS_TYPE_NAME.to_string(),
+            Value::Text("Counter".to_string()),
+        );
+        scope.insert("n".to_string(), Value::Number(1.0));
+        let scopes = vec![scope];
+        let globals = HashMap::new();
+        let builtins = HashSet::new();
+        let module_members = HashSet::new();
+        let context = CallContext::default();
+        let event = event(&scopes, &globals, &builtins, &module_members, &context);
+
+        let locals = event.frame_locals();
+        assert!(locals.iter().any(|(name, _)| name == "this"));
+        assert!(locals.iter().any(|(name, _)| name == "n"));
+        assert!(!locals.iter().any(|(name, _)| name == THIS_TYPE_NAME));
+        assert!(!locals.iter().any(|(name, _)| name.contains('\u{0}')));
+
+        let frame = Frame::capture(&event);
+        assert!(frame.bindings.iter().any(|(name, _)| name == "this"));
+        assert!(frame.bindings.iter().any(|(name, _)| name == "n"));
+        assert!(!frame
+            .bindings
+            .iter()
+            .any(|(name, _)| name == THIS_TYPE_NAME));
+        assert!(frame.lines().iter().all(|line| !line.contains('\u{0}')));
     }
 }

@@ -16,6 +16,7 @@ use crate::stdlib;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
     reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Value,
+    THIS_TYPE_NAME,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1335,6 +1336,7 @@ impl Vm {
         for scope in &self.locals {
             names.extend(scope.keys().cloned());
         }
+        names.retain(|name| name != THIS_TYPE_NAME);
         names.sort();
         names.dedup();
         names
@@ -3321,6 +3323,10 @@ impl Vm {
         let args = arg_values?;
 
         let name = match receiver {
+            Expr::Variable(name, _) if name == "this" => match self.get_var(THIS_TYPE_NAME) {
+                Some(Value::Text(type_name)) => type_name,
+                _ => name.clone(),
+            },
             Expr::Variable(name, _) => name.clone(),
             _ => {
                 let this = self.evaluate(receiver)?;
@@ -3427,6 +3433,8 @@ impl Vm {
         self.push_scope();
         self.declare("this");
         self.set_var("this", this)?;
+        self.declare(THIS_TYPE_NAME);
+        self.set_var(THIS_TYPE_NAME, Value::Text(name.clone()))?;
         let result = self.call_user_function(method, &function, &args);
         self.pop_scope();
         result
