@@ -5267,4 +5267,70 @@ mod globals_only_loop_tests {
             "each turn's closure must keep its own loop variable"
         );
     }
+
+    /// An empty iterable runs no turn, so the `globals_only` frame never opens a
+    /// per-turn scope and the loop variable never appears anywhere.
+    #[test]
+    fn edge_a_globals_only_empty_loop_leaves_no_turn_scope() {
+        let chunk = crate::bytecode::compile_source(
+            "set seen to nothing\nfor each i in []\n    set seen to i\nend\n",
+        )
+        .expect("source should compile");
+        let chunk = Arc::new(chunk);
+        let mut vm = BytecodeVm::new();
+        let mut frame = vm.frame_for(&chunk, Vec::new());
+        frame.globals_only = true;
+        vm.frames.push(frame);
+        vm.drive(0).expect("the program should run");
+
+        assert_eq!(vm.globals.get("seen"), Some(&Value::Nothing));
+        assert!(
+            !vm.globals.contains_key("i"),
+            "an empty loop must not bind its variable"
+        );
+        assert!(
+            vm.locals.iter().all(|scope| !scope.contains_key("i")),
+            "an empty loop must leave no per-turn scope behind"
+        );
+    }
+
+    /// The loop variable belongs to its turn, so it cannot be read after the
+    /// loop: the reference is a clean compile error, not a stale global.
+    #[test]
+    fn edge_a_globals_only_loop_variable_is_unknown_after_the_loop() {
+        let error = crate::bytecode::compile_source("for each i in [1, 2]\nend\nset out to i\n")
+            .expect_err("the loop variable should be unknown after the loop");
+
+        assert!(
+            error.to_string().contains("Unknown variable 'i'"),
+            "unexpected error: {error}"
+        );
+    }
+
+    /// A `break` before the closure is declared leaves no capture behind, and the
+    /// turn that did declare one keeps its own value in a `globals_only` frame.
+    #[test]
+    fn edge_a_globals_only_break_before_the_closure_leaves_no_capture() {
+        let chunk = crate::bytecode::compile_source(
+            "set calls to 0\nfor each i in [1, 2]\n    if i is 2 then break end\n    set f to to () give back i end\n    set calls to calls + f()\nend\nset out to f()\n",
+        )
+        .expect("source should compile");
+        let chunk = Arc::new(chunk);
+        let mut vm = BytecodeVm::new();
+        let mut frame = vm.frame_for(&chunk, Vec::new());
+        frame.globals_only = true;
+        vm.frames.push(frame);
+        vm.drive(0).expect("the program should run");
+
+        assert_eq!(vm.globals.get("calls"), Some(&Value::Number(1.0)));
+        assert_eq!(
+            vm.globals.get("out"),
+            Some(&Value::Number(1.0)),
+            "the closure declared in the surviving turn keeps that turn's value"
+        );
+        assert!(
+            !vm.globals.contains_key("i"),
+            "the loop variable must not leak into the globals"
+        );
+    }
 }
