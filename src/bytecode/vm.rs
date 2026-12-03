@@ -57,8 +57,8 @@ use crate::parser::{self, BinaryOp, Program, Statement, UnaryOp};
 use crate::runtime;
 use crate::stdlib;
 use crate::value::{
-    expect_range_number, expect_repeat_count, finite_number, range_has_next, reset_caches,
-    Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Shared, Value,
+    expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
+    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Shared, Value,
 };
 
 /// The block at `path` of `chunk`, or `None` when a name a file wrote points past
@@ -2547,15 +2547,16 @@ impl BytecodeVm {
     /// the `STORE` at the loop's `top` draws from the entry rather than the stack.
     fn start_loop(&mut self, sequence: Option<Sequence>, frame: usize) -> Result<()> {
         let value = self.pop()?;
-        let sequence = Some(sequence.unwrap_or(match value {
-            // Anything that is not a list has no values to draw, so the loop runs
-            // no times — the tree-walking VM does the same rather than failing.
-            Value::List(items) => Sequence::Each { items, index: 0 },
-            _ => Sequence::Each {
-                items: Shared::new(Vec::new()),
-                index: 0,
-            },
-        }));
+        let sequence = match sequence {
+            Some(sequence) => Some(sequence),
+            None => {
+                // A `for each` draws from a list and nothing else. The tree-walker
+                // refuses every other type through the same helper, so the two
+                // engines report the same Runtime error instead of zero turns.
+                let items = expect_for_each_list(value, self.span())?;
+                Some(Sequence::Each { items, index: 0 })
+            }
+        };
         self.push_loop(sequence, frame);
         Ok(())
     }

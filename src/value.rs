@@ -324,6 +324,26 @@ pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<
     }
 }
 
+/// The iterable of a `for each <variable> in <value>` loop, refused when it is
+/// not a list.
+///
+/// A record, number, text, yes/no, nothing, function or object has no items to
+/// draw, and skipping the loop would answer a question the program never asked.
+/// Both VMs call this, so a non-list iterable is the same clean `Runtime` error
+/// on either engine rather than zero silent turns.
+pub fn expect_for_each_list(value: Value, span: Span) -> Result<Shared<Vec<Value>>> {
+    match value {
+        Value::List(items) => Ok(items),
+        other => Err(Error::Runtime(
+            format!(
+                "The 'for each' loop needs a list to draw its values from, but it was given {}",
+                other.type_name()
+            ),
+            span,
+        )),
+    }
+}
+
 /// The number of turns a `repeat <count> times` loop takes.
 ///
 /// A loop needs a whole number of turns, so the count — an `f64` like every
@@ -332,9 +352,9 @@ pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<
 /// themselves agree only by accident, and the shapes a cast cannot answer are
 /// the ones where they had least reason to:
 ///
-/// - A count that is not a number is not a loop at all, and runs no times. That
-///   is the behaviour `for each x in 5` already has, and `repeat "five" times`
-///   is pinned to it.
+/// - A count that is not a number is not a loop at all, and runs no times.
+///   `for each` refuses a non-list iterable outright; `repeat` keeps zero turns
+///   because its count is an arity, not a collection to draw from.
 /// - A count is the number of *whole* turns before the fraction, so
 ///   `repeat 2.5 times` runs twice and `repeat -5 times` runs no times: there is
 ///   no turn before the first one for a negative count to be counted back from.

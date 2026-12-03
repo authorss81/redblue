@@ -893,3 +893,48 @@ test "loop_control_edge_a_repeat_count_with_no_turns_in_it_runs_nothing"
     end
     expect printed to be "after"
 end
+
+test "loop_control_edge_a_non_list_for_each_is_a_catchable_error"
+    // A record has no items to draw, so it is refused rather than skipped. The
+    // `try` catches the refusal and the program carries on.
+    set caught_record to no
+    try
+        for each key in {a: 1, b: 2}
+            set caught_record to no
+        end
+    catch error
+        set caught_record to yes
+    end
+    expect caught_record to be yes
+
+    // The same for a number, and no turn of the loop body ran.
+    set caught_number to no
+    set body_ran to no
+    try
+        for each x in 5
+            set body_ran to yes
+        end
+    catch error
+        set caught_number to yes
+    end
+    expect caught_number to be yes
+    expect body_ran to be no
+end
+
+test "loop_control_edge_a_nested_non_list_for_each_is_caught_without_a_turn"
+    // The outer list is fine; the inner iterable is the one refused, before any
+    // of its body runs, and the enclosing `for each` is left by the failure.
+    set caught to no
+    set turns to 0
+    try
+        for each a in [1, 2]
+            for each b in "not a list"
+                set turns to turns + 1
+            end
+        end
+    catch error
+        set caught to yes
+    end
+    expect caught to be yes
+    expect turns to be 0
+end

@@ -660,23 +660,68 @@ fn edge_singleton_list_runs_one_turn_and_ends() {
     );
 }
 
-/// A loop whose iterable is not a list is not a loop, so its body never runs and
-/// the `break` in it is never reached — no error either way. This is the
-/// pre-existing behaviour a working `break` must not turn into a failure.
+/// A `for each` whose iterable is not a list is refused before its body runs, so
+/// a `break` inside it never gets a chance to run. A non-numeric `repeat` count
+/// is still zero turns: a count is a different contract from an iterable.
 #[test]
-fn edge_break_in_a_loop_over_a_non_list_never_runs() {
-    for (name, source) in [
+fn edge_break_in_a_loop_over_a_non_list_is_refused() {
+    let error = run_capped(
+        "set n to 0\nfor each i in 5\n    break\nend\nset n to 1\nn",
+        5,
+    )
+    .expect_err("a non-list iterable must be refused");
+    let message = runtime_message(&error);
+    assert!(
+        message.contains("for each"),
+        "the refusal must name `for each`, got {message:?}"
+    );
+    assert!(
+        message.contains("number"),
+        "the refusal must name the type `number`, got {message:?}"
+    );
+
+    let value = run_capped(
+        "set n to 0\nrepeat \"five\" times\n    break\nend\nset n to 1\nn",
+        5,
+    )
+    .unwrap_or_else(|error| panic!("a non-numeric count must not run the body: {error:?}"));
+    assert_eq!(
+        value,
+        Value::Number(1.0),
+        "a non-numeric count must not run the body"
+    );
+}
+
+/// A `for each` whose iterable is not a list has no values to draw, and saying
+/// so beats quietly running zero times. Every non-list type is refused with a
+/// clean runtime error naming the loop and the type it was handed.
+#[test]
+fn edge_for_each_over_a_non_list_is_refused() {
+    for (name, source, ty) in [
+        ("a number", "for each x in 5\n    say x\nend", "number"),
+        ("text", "for each x in \"abc\"\n    say x\nend", "text"),
+        ("yes/no", "for each x in yes\n    say x\nend", "yes/no"),
         (
-            "a non-list iterable",
-            "set n to 0\nfor each i in 5\n    break\nend\nset n to 1\nn",
+            "nothing",
+            "for each x in nothing\n    say x\nend",
+            "nothing",
         ),
         (
-            "a non-numeric count",
-            "set n to 0\nrepeat \"five\" times\n    break\nend\nset n to 1\nn",
+            "a record",
+            "set r to {a: 1, b: 2}\nfor each x in r\n    say x\nend",
+            "record",
         ),
     ] {
-        let value = run_capped(source, 5).unwrap_or_else(|error| panic!("{name}: {:?}", error));
-        assert_eq!(value, Value::Number(1.0), "{name} must not run the body");
+        let error = say_lines(source).expect_err(&format!("{name} must be refused"));
+        let message = runtime_message(&error);
+        assert!(
+            message.contains("for each"),
+            "{name}: the refusal must name `for each`, got {message:?}"
+        );
+        assert!(
+            message.contains(ty),
+            "{name}: the refusal must name the type `{ty}`, got {message:?}"
+        );
     }
 }
 

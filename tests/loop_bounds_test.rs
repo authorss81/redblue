@@ -692,18 +692,33 @@ fn edge_type_mismatch_count_is_not_a_loop() {
     );
 }
 
-/// Edge: `for each` over something that is not a list is likewise not a loop,
-/// and cannot be made into a hang by the cap. Same `never`, same reason.
+/// Edge: `for each` over something that is not a list is refused instead of
+/// running zero times, so the body cannot be reached either way. The refusal is
+/// a clean `Runtime` error and cannot be made into a hang by the iteration cap.
 #[test]
-fn edge_type_mismatch_iterable_is_not_a_loop() {
+fn edge_type_mismatch_iterable_is_refused() {
     let mut vm = Vm::with_max_iterations(5);
 
-    vm.run(&parse("for each x in 5\n    say \"never\"\nend"))
-        .expect("a number is not a list, so the loop does not run");
+    let error = vm
+        .run(&parse("for each x in 5\n    say \"never\"\nend"))
+        .expect_err("a number is not a list, so the iterable must be refused");
+    match error {
+        Error::Runtime(message, _) => {
+            assert!(
+                message.contains("for each"),
+                "the refusal must name `for each`, got {message:?}"
+            );
+            assert!(
+                message.contains("number"),
+                "the refusal must name the type `number`, got {message:?}"
+            );
+        }
+        other => panic!("a non-list iterable must be a clean runtime error, got {other:?}"),
+    }
     assert_eq!(
         vm.take_output(),
         Vec::<String>::new(),
-        "a number is not a list, so the body must not run, and `never` is what would say so"
+        "the body must not run, and `never` is what would say so"
     );
 }
 

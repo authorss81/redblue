@@ -495,7 +495,7 @@ fn generated_corpus() -> Vec<(String, String)> {
     );
     add(
         "keys/field-order-is-declaration-order",
-        "set r to { z: 1, a: 2, m: 3 }\nfor each key in keys(r)\n    say key\nend\n".to_string(),
+        "set r to { z: 1, a: 2, m: 3 }\nsay json.stringify(r)\n".to_string(),
     );
 
     // -- malformed input ---------------------------------------------------
@@ -600,7 +600,7 @@ fn generated_corpus() -> Vec<(String, String)> {
     add("shape/for-each-over-a-list-of-records", "set xs to [{ n: 1 }, { n: 2 }]\nset total to 0\nfor each x in xs\n    set total to total + x.n\nend\nsay total\n".to_string());
     add(
         "shape/for-each-over-something-that-is-not-a-list",
-        "set n to 0\nfor each x in 5\n    set n to n + 1\nend\nsay n\n".to_string(),
+        "set caught to no\ntry\n    for each x in 5\n        say \"never\"\n    end\ncatch error\n    set caught to yes\nend\nsay caught\n".to_string(),
     );
     add(
         "shape/range-with-a-step",
@@ -860,11 +860,11 @@ fn generated_corpus() -> Vec<(String, String)> {
     );
     add(
         "flow/a-range-with-a-zero-step",
-        "set n to 0\nfor each i in 5\n    set n to n + 1\nend\nsay n\n".to_string(),
+        "set caught to no\ntry\n    for each i in 5\n        say \"never\"\n    end\ncatch error\n    set caught to yes\nend\nsay caught\n".to_string(),
     );
     add(
         "flow/a-range-with-non-numeric-bounds",
-        "set n to 0\nfor each i in \"not a list\"\n    set n to n + 1\nend\nsay n\n".to_string(),
+        "set caught to no\ntry\n    for each i in \"not a list\"\n        say \"never\"\n    end\ncatch error\n    set caught to yes\nend\nsay caught\n".to_string(),
     );
     add(
         "flow/a-return-from-inside-a-loop",
@@ -1063,11 +1063,11 @@ fn generated_corpus() -> Vec<(String, String)> {
     );
     add(
         "flow/for-each-over-nothing",
-        "set n to 0\nfor each x in nothing\n    set n to n + 1\nend\nsay n\n".to_string(),
+        "set caught to no\ntry\n    for each x in nothing\n        say \"never\"\n    end\ncatch error\n    set caught to yes\nend\nsay caught\n".to_string(),
     );
     add(
         "flow/for-each-over-something-that-is-not-a-list",
-        "set n to 0\nfor each x in 5\n    set n to n + 1\nend\nsay n\n".to_string(),
+        "set caught to no\ntry\n    for each x in 5\n        say \"never\"\n    end\ncatch error\n    set caught to yes\nend\nsay caught\n".to_string(),
     );
     add(
         "flow/nested-loops",
@@ -1658,7 +1658,7 @@ fn generated_corpus() -> Vec<(String, String)> {
     );
     add(
         "record/field-order-is-declaration-order",
-        "set r to { z: 1, a: 2, m: 3 }\nfor each key in r\n    say key\nend\n".to_string(),
+        "set r to { z: 1, a: 2, m: 3 }\nsay r\n".to_string(),
     );
     add(
         "record/indexing-with-a-missing-key",
@@ -2680,6 +2680,138 @@ fn edge_deeply_nested_data_does_not_overflow_the_bytecode_vm() {
         vec!["1".to_string()],
         "the innermost list holds one element"
     );
+}
+
+/// Every non-list iterable is refused with the same clean `Runtime` error on
+/// both VMs, naming `for each` and the offending type. A `for each` nested
+/// inside another loop is no exception: the inner iterable is the one refused.
+#[test]
+fn edge_for_each_over_a_non_list_is_refused_identically_on_both_vms() {
+    let cases = [
+        ("number", "for each x in 5\n    say x\nend", "number"),
+        ("text", "for each x in \"abc\"\n    say x\nend", "text"),
+        ("yes/no", "for each x in yes\n    say x\nend", "yes/no"),
+        (
+            "nothing",
+            "for each x in nothing\n    say x\nend",
+            "nothing",
+        ),
+        (
+            "record",
+            "set r to {a: 1, b: 2}\nfor each x in r\n    say x\nend",
+            "record",
+        ),
+        (
+            "object",
+            "for each x in collections.deque()\n    say x\nend",
+            "object",
+        ),
+        (
+            "function",
+            "set f to to () give back 1 end\nfor each x in f\n    say x\nend",
+            "function",
+        ),
+        (
+            "builtin",
+            "set f to uppercase\nfor each x in f\n    say x\nend",
+            "builtin",
+        ),
+        (
+            "nested",
+            "for each outer in [1, 2]\n    for each inner in 5\n        say inner\n    end\nend",
+            "number",
+        ),
+    ];
+
+    for (name, source, ty) in cases {
+        let (tree, byte) = assert_agrees(source);
+        assert_eq!(tree, byte, "{name}: the two VMs must agree");
+        assert!(
+            tree.output.is_empty(),
+            "{name}: the refused loop must print nothing, got {:?}",
+            tree.output
+        );
+        let message = tree
+            .result
+            .as_ref()
+            .expect_err(&format!("{name} must be refused"));
+        assert!(
+            message.contains("for each"),
+            "{name}: the refusal must name `for each`, got {message:?}"
+        );
+        assert!(
+            message.contains(ty),
+            "{name}: the refusal must name the type `{ty}`, got {message:?}"
+        );
+    }
+}
+
+/// A record prints its fields in declaration order on both engines. The old
+/// fixture iterated the record itself, whose silent zero turns are now a
+/// refusal, so this asserts the printed form instead of agreeing on nothing.
+#[test]
+fn edge_record_fields_keep_declaration_order_on_both_vms() {
+    let source = "set r to { z: 1, a: 2, m: 3 }\nsay r\n";
+    let (tree, byte) = assert_agrees(source);
+    let expected = vec!["{z: 1, a: 2, m: 3}".to_string()];
+    assert_eq!(
+        tree.output, expected,
+        "the tree-walker must print the declaration order"
+    );
+    assert_eq!(
+        byte.output, expected,
+        "the bytecode VM must print the declaration order"
+    );
+    assert!(tree.result.is_ok(), "printing a record must not be refused");
+}
+
+/// A list still iterates its items on both VMs: empty runs zero times,
+/// singleton runs once, a list of records yields each record, and nested lists
+/// walk every cell. The refusal above is about the type, not about loops.
+#[test]
+fn edge_for_each_over_lists_still_runs_identically_on_both_vms() {
+    let cases = [
+        (
+            "empty",
+            "set n to 0\nfor each x in []\n    set n to n + 1\nend\nsay n\n",
+            vec!["0"],
+        ),
+        (
+            "singleton",
+            "for each x in [7]\n    say x\nend\n",
+            vec!["7"],
+        ),
+        (
+            "records",
+            "set total to 0\nfor each r in [{n: 1}, {n: 2}]\n    set total to total + r.n\nend\nsay total\n",
+            vec!["3"],
+        ),
+        (
+            "nested lists",
+            "for each row in [[1, 2], [3, 4]]\n    for each cell in row\n        say cell\n    end\nend\n",
+            vec!["1", "2", "3", "4"],
+        ),
+        (
+            "bytes are a list",
+            "for each byte in bytes.from_text(\"Hi\")\n    say byte\nend\n",
+            vec!["72", "105"],
+        ),
+    ];
+
+    for (name, source, expected) in cases {
+        let (tree, byte) = assert_agrees(source);
+        assert_eq!(tree, byte, "{name}: the two VMs must agree");
+        assert_eq!(
+            tree.output,
+            expected.into_iter().map(str::to_string).collect::<Vec<_>>(),
+            "{name}: the list must still iterate"
+        );
+        assert!(
+            tree.result.is_ok(),
+            "{name}: a list iterable must not be refused, got {:?}",
+            tree.result
+        );
+    }
 }
 
 /// Every program in the corpus compiles to a `.rbc` that decodes back to the

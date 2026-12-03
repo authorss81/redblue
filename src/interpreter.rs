@@ -14,8 +14,8 @@ use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
 use crate::runtime;
 use crate::stdlib;
 use crate::value::{
-    expect_range_number, expect_repeat_count, finite_number, range_has_next, reset_caches,
-    Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Value,
+    expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
+    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Value,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -2505,17 +2505,15 @@ impl Vm {
                 iterable,
                 body,
             } => {
-                let iterable_value = self.evaluate(iterable)?;
-                if let Value::List(items) = iterable_value {
-                    let mut loop_iterations = 0;
-                    for item in items.iter() {
-                        self.charge_iteration(&mut loop_iterations, "for each")?;
-                        if self.run_iteration(Some(variable), Some(item.clone()), body)?
-                            == Some(LoopControl::Break)
-                            || self.return_is_pending()
-                        {
-                            break;
-                        }
+                let items = expect_for_each_list(self.evaluate(iterable)?, self.span())?;
+                let mut loop_iterations = 0;
+                for item in items.iter() {
+                    self.charge_iteration(&mut loop_iterations, "for each")?;
+                    if self.run_iteration(Some(variable), Some(item.clone()), body)?
+                        == Some(LoopControl::Break)
+                        || self.return_is_pending()
+                    {
+                        break;
                     }
                 }
                 Ok(Value::Nothing)
