@@ -13,20 +13,20 @@ Historically, this produced over **416 individual findings scattered across 67 s
 3. Remediation phases lack an authoritative checklist to audit against.
 
 ### The Remediation Invariant
-**Every defect cataloged in this ledger marked as `[OPEN]` must be resolved by an assigned remediation phase (Phases 167–175) before the engine enters Extreme Execution Velocity (Cranelift JIT Phases 181–188) or S4 Self-Hosting Bootstrapping (Phase 196).**
+**Every defect cataloged in this ledger marked as `[OPEN]` must be resolved by an assigned remediation phase (Phases 172–180) before the engine enters Extreme Execution Velocity (Cranelift JIT Phases 186–193) or S4 Self-Hosting Bootstrapping (Phase 201).**
 
 ---
 
 ## 2. Master Status Summary
 
-| Category | Total Findings Cataloged | Resolved in Base Phases (001–126) | Open / Deferred to Remediation (167–175) |
+| Category | Total Findings Cataloged | Resolved in Base Phases (001–126) | Open / Deferred to Remediation (172–180) |
 | :--- | :---: | :---: | :---: |
-| **Control Flow & Functions** | 42 | 34 | **8 (Assigned to Phase 168)** |
-| **Self-Hosted Compiler (`bootstrap/`)** | 28 | 21 | **7 (Assigned to Phase 168 / 169)** |
-| **Numeric & Temporal Precision** | 35 | 22 | **13 (Assigned to Phase 167)** |
-| **Unicode, Text & Collections** | 56 | 39 | **17 (Assigned to Phase 165 / 167)** |
-| **System, Files & I/O** | 48 | 36 | **12 (Assigned to Phase 166 / 170)** |
-| **Memory & Object Cycles** | 24 | 16 | **8 (Assigned to Phase 148 / 171)** |
+| **Control Flow & Functions** | 42 | 34 | **8 (Assigned to Phase 173)** |
+| **Self-Hosted Compiler (`bootstrap/`)** | 28 | 21 | **7 (Assigned to Phase 173 / 174)** |
+| **Numeric & Temporal Precision** | 35 | 22 | **13 (Assigned to Phase 172)** |
+| **Unicode, Text & Collections** | 56 | 39 | **17 (Assigned to Phase 170 / 172)** |
+| **System, Files & I/O** | 48 | 36 | **12 (Assigned to Phase 171 / 175)** |
+| **Memory & Object Cycles** | 24 | 16 | **8 (Assigned to Phase 153 / 176)** |
 | **Total Across 67 `FINDINGS.md`** | **416** | **341 (82.0%)** | **75 Active Remediation Targets** |
 
 > Gate-repair entries `F-073-02` and `F-088-01` (Section 3.F) were found while
@@ -46,43 +46,43 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | **F-006-05** | `phase-006/FINDINGS.md` §5 | `src/interpreter.rs:2253` | Both `give back` and `return` inside `if` do not return from enclosing function; falls through to end of function. | **Phase 127** | `[OPEN]` |
 | **F-011-01** | `phase-011/FINDINGS.md` §1 | `src/interpreter.rs` | `give back` or `return` inside `for`, `while`, or `try` body yields discarded value; does not unwind enclosing loops. | **Phase 127** | `[OPEN]` |
 | **F-073-01** | `phase-073/FINDINGS.md` §1 | `src/interpreter.rs:2253` | Early return yields statement arm instead of exiting call frame; ignores return value in `Statement::If`. | **Phase 127** | `[OPEN]` |
-| **F-018-04** | `phase-018/FINDINGS.md` §4 | `src/interpreter.rs:1106` | Pending `loop_control` (`break`/`skip`) can leak across function call boundaries if raised inside finally blocks. | **Phase 168** | `[OPEN]` |
+| **F-018-04** | `phase-018/FINDINGS.md` §4 | `src/interpreter.rs:1106` | Pending `loop_control` (`break`/`skip`) can leak across function call boundaries if raised inside finally blocks. | **Phase 173** | `[OPEN]` |
 | **F-034-03** | `phase-034/FINDINGS.md` §3 | `src/interpreter.rs` | Closures created inside loops share a single mutating lexical frame (Go/Python late-binding bug). Loop-statement variables are now per-turn; a name first assigned inside the loop body with `set` remains late-bound (see F-128-02). | **Phase 128** | `[PARTIALLY RESOLVED by phase-128; body-local loop names remain OPEN — see F-128-02]` |
-| **F-128-01** | `phase-128/FINDINGS.md` §1 | `src/bytecode/vm.rs` (`bind`, `iteration_scope`) | The per-turn scope holds only the loop variable. A name first assigned inside a loop body with `set` resolves to the enclosing/global scope on both engines at top level, so parity holds there. In a `globals_only` module-file frame the VM writes such a body-local name to the globals instead of the turn scope; module-file top-level loops are currently filtered out by both module loaders, so the divergence is latent rather than observable. If module-file loops are executed, the `globals_only` body-local needs the same per-turn treatment as the loop variable. | **Phase 168** | `[OPEN]` |
-| **F-128-02** | `phase-128/FINDINGS.md` §1 | `src/interpreter.rs`, `src/bytecode/vm.rs` | Closures created in loops over a name first assigned inside the loop body with `set` still read the post-loop value (late binding) on both engines, because the per-turn scope holds only the loop variable. Pinned by `edge_a_body_local_set_is_read_live_by_both_engines`; earlier F-034-03 blanket "resolved" overstated the fix. | **Phase 168** | `[OPEN]` |
+| **F-128-01** | `phase-128/FINDINGS.md` §1 | `src/bytecode/vm.rs` (`bind`, `iteration_scope`) | The per-turn scope holds only the loop variable. A name first assigned inside a loop body with `set` resolves to the enclosing/global scope on both engines at top level, so parity holds there. In a `globals_only` module-file frame the VM writes such a body-local name to the globals instead of the turn scope; module-file top-level loops are currently filtered out by both module loaders, so the divergence is latent rather than observable. If module-file loops are executed, the `globals_only` body-local needs the same per-turn treatment as the loop variable. | **Phase 173** | `[OPEN]` |
+| **F-128-02** | `phase-128/FINDINGS.md` §1 | `src/interpreter.rs`, `src/bytecode/vm.rs` | Closures created in loops over a name first assigned inside the loop body with `set` still read the post-loop value (late binding) on both engines, because the per-turn scope holds only the loop variable. Pinned by `edge_a_body_local_set_is_read_live_by_both_engines`; earlier F-034-03 blanket "resolved" overstated the fix. | **Phase 173** | `[OPEN]` |
 
-### B. Self-Hosted Compiler (`bootstrap/compiler.rb`) (Assigned to Phases 129, 168 & 164)
+### B. Self-Hosted Compiler (`bootstrap/compiler.rb`) (Assigned to Phases 129, 173 & 169)
 
 | Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **F-074-01** | `phase-074/FINDINGS.md` §1 | `bootstrap/compiler.rb:795` | `parse_statements` is recursive; flat sources with $\ge 1,000$ sequential statements hit call-depth limit of 1000. | **Phase 129** | `[OPEN]` |
 | **F-022-04** | `phase-022/FINDINGS.md` §4 | `bootstrap/compiler.rb:2644` | Linear symbol interning was $O(N^2)$; resolved by Phase 074 hash interning (+52.4% speedup). | **Phase 074** | `[RESOLVED]` |
-| **F-037-02** | `phase-037/FINDINGS.md` §2 | `bootstrap/compiler.rb` | Stage 2 compiler emits unoptimized duplicate jump targets on nested `else if` ladders. | **Phase 169** | `[OPEN]` |
+| **F-037-02** | `phase-037/FINDINGS.md` §2 | `bootstrap/compiler.rb` | Stage 2 compiler emits unoptimized duplicate jump targets on nested `else if` ladders. | **Phase 174** | `[OPEN]` |
 
-### C. Numeric & Temporal Precision (Assigned to Phase 167)
-
-| Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **F-096-01** | `phase-096/FINDINGS.md` §1 | `src/stdlib.rs` (`time`) | `time.from_unix` uses `as i64` truncation toward zero, collapsing $[-0.5, +0.5]$ into a double-bucket epoch anomaly. | **Phase 167** | `[OPEN]` |
-| **F-048-03** | `phase-048/FINDINGS.md` §3 | `src/statistics.rs` | Extreme floating point arrays ($> 10^{300}$) overflow to `Infinity` on naive mean calculation; needs Welford algorithm. | **Phase 167** | `[OPEN]` |
-| **F-054-02** | `phase-054/FINDINGS.md` §2 | `src/decimal.rs` | Decimal string conversions with trailing zeroes produce non-canonical representation keys in records. | **Phase 167** | `[OPEN]` |
-
-### D. Unicode, Text & Collection Semantics (Assigned to Phase 165 & 162)
+### C. Numeric & Temporal Precision (Assigned to Phase 172)
 
 | Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **F-003-08** | `phase-003/FINDINGS.md` §8 | `src/stdlib.rs` (`text`) | `length("👨‍👩‍👧‍👦")` returns byte length instead of Unicode Extended Grapheme Clusters count. | **Phase 167** | `[OPEN]` |
-| **F-020-03** | `phase-020/FINDINGS.md` §3 | `src/stdlib.rs` (`text`) | Substring slicing on multi-byte UTF-8 boundaries panics on slice index boundary splits. | **Phase 167** | `[OPEN]` |
-| **F-043-05** | `phase-043/FINDINGS.md` §5 | `src/value.rs` | Recursive record equality `rec_a == rec_b` enters infinite recursion on circular references. | **Phase 170** | `[OPEN]` |
+| **F-096-01** | `phase-096/FINDINGS.md` §1 | `src/stdlib.rs` (`time`) | `time.from_unix` uses `as i64` truncation toward zero, collapsing $[-0.5, +0.5]$ into a double-bucket epoch anomaly. | **Phase 172** | `[OPEN]` |
+| **F-048-03** | `phase-048/FINDINGS.md` §3 | `src/statistics.rs` | Extreme floating point arrays ($> 10^{300}$) overflow to `Infinity` on naive mean calculation; needs Welford algorithm. | **Phase 172** | `[OPEN]` |
+| **F-054-02** | `phase-054/FINDINGS.md` §2 | `src/decimal.rs` | Decimal string conversions with trailing zeroes produce non-canonical representation keys in records. | **Phase 172** | `[OPEN]` |
+
+### D. Unicode, Text & Collection Semantics (Assigned to Phase 170 & 167)
+
+| Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **F-003-08** | `phase-003/FINDINGS.md` §8 | `src/stdlib.rs` (`text`) | `length("👨‍👩‍👧‍👦")` returns byte length instead of Unicode Extended Grapheme Clusters count. | **Phase 172** | `[OPEN]` |
+| **F-020-03** | `phase-020/FINDINGS.md` §3 | `src/stdlib.rs` (`text`) | Substring slicing on multi-byte UTF-8 boundaries panics on slice index boundary splits. | **Phase 172** | `[OPEN]` |
+| **F-043-05** | `phase-043/FINDINGS.md` §5 | `src/value.rs` | Recursive record equality `rec_a == rec_b` enters infinite recursion on circular references. | **Phase 175** | `[OPEN]` |
 | **F-REAN-01** | `rean/modules/Rean.rb` §3 | `src/parser.rs:3042` | Record literal parser (`TokenKind::LeftBrace`) does not skip leading newlines before first field; multi-line `{ \n key: val }` fails with `Expected field name`. | **Phase 132** | `[OPEN]` |
 
-### E. Systems, Files, VFS & Sockets (Assigned to Phase 166 & 165)
+### E. Systems, Files, VFS & Sockets (Assigned to Phase 171 & 170)
 
 | Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **F-063-02** | `phase-063/FINDINGS.md` §2 | `src/vfs.rs` | Windows backslash `\` vs POSIX slash `/` path normalization mismatch in VFS mount points. | **Phase 166** | `[OPEN]` |
-| **F-064-04** | `phase-064/FINDINGS.md` §4 | `src/stdlib.rs` (`files`) | `files.read` loads entire multi-gigabyte files into memory without streaming chunk iterators. | **Phase 170** | `[OPEN]` |
-| **F-068-01** | `phase-068/FINDINGS.md` §1 | `src/stdlib.rs` (`network`) | Socket connection timeouts leak file descriptors under heavy concurrent load. | **Phase 166** | `[OPEN]` |
+| **F-063-02** | `phase-063/FINDINGS.md` §2 | `src/vfs.rs` | Windows backslash `\` vs POSIX slash `/` path normalization mismatch in VFS mount points. | **Phase 171** | `[OPEN]` |
+| **F-064-04** | `phase-064/FINDINGS.md` §4 | `src/stdlib.rs` (`files`) | `files.read` loads entire multi-gigabyte files into memory without streaming chunk iterators. | **Phase 175** | `[OPEN]` |
+| **F-068-01** | `phase-068/FINDINGS.md` §1 | `src/stdlib.rs` (`network`) | Socket connection timeouts leak file descriptors under heavy concurrent load. | **Phase 171** | `[OPEN]` |
 
 ### F. Build, Test Harness & Lint Gates (Repaired for Phase 075; verify in owner phase)
 
@@ -92,7 +92,7 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | **F-088-01** | `phase-075/FINDINGS.md` §2 (owner: phase-088) | `phases/phase-088/scan.rs:524` | `is_reachability_check` returned a bool literal after an `if`, which clippy rejects as `needless_bool` under `-D warnings`. Phase 075 returns `!negates_an_is_ok_call(argument)`; behaviour is unchanged. | **Phase 088** | `[RESOLVED — verify in owner phase]` |
 | **F-122-01** | `phase-122/FINDINGS.md` §1 (owner: the phase that renumbers the roadmap) | `NATIVE.md:286-287`, `src/bytecode/format.rs:755-756` | Unrelated roadmap commits (`4d1a4f2` and later) shifted the performance comparison table in `docs/FUTURE_ROADMAP_AND_DEFERRED.md` by +27 lines, from 112/115 to 139/142. `NATIVE.md` and the citation list in `src/bytecode/format.rs` still named 119/122, so `native_study_records_a_recommendation_and_the_components_it_cites` failed before Phase 122 changed anything. Phase 122 applies only the two-line coordinate correction (119→139, 122→142) so the full suite can run; no prose or behaviour changed. The row stays `[OPEN]` for the owner phase to verify or supersede the correction. | **Phase 130** | `[OPEN]` |
 
-### G. Documentation & Specification Drift (Assigned to Immediate Post-126 Phase 130 & Phase 175)
+### G. Documentation & Specification Drift (Assigned to Immediate Post-126 Phase 130 & Phase 180)
 
 | Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -104,7 +104,7 @@ Historically, this produced over **416 individual findings scattered across 67 s
 
 ---
 
-## 4. Complete Remediation Workflow (Phases 167–175)
+## 4. Complete Remediation Workflow (Phases 172–180)
 
 ```mermaid
 flowchart TD
@@ -116,26 +116,26 @@ flowchart TD
         F5["F-063-02: VFS path parity"]
     end
 
-    subgraph AuditTracks["Audit Track (Phases 167-169)"]
-        P162["Phase 167: Numeric & Time Audit"]
-        P163["Phase 168: Unicode & Records Audit"]
-        P164["Phase 169: Systems & VFS Audit"]
+    subgraph AuditTracks["Audit Track (Phases 172-174)"]
+        P162["Phase 172: Numeric & Time Audit"]
+        P163["Phase 173: Unicode & Records Audit"]
+        P164["Phase 174: Systems & VFS Audit"]
     end
 
-    subgraph RemediationPasses["Remediation Execution (Phases 170-175)"]
-        P165["Phase 170: Unicode Grapheme Clusters"]
-        P166["Phase 171: Control Flow Unwinding & Parser Loop"]
-        P167["Phase 172: Streaming I/O & Iterators"]
-        P168["Phase 173: Structural Deep Equality & Cycles"]
-        P169["Phase 174: BigInt Promotion & Arithmetic Safety"]
-        P170["Phase 175: Documentation Consistency & Stdlib Param Order"]
+    subgraph RemediationPasses["Remediation Execution (Phases 175-180)"]
+        P165["Phase 175: Unicode Grapheme Clusters"]
+        P166["Phase 176: Control Flow Unwinding & Parser Loop"]
+        P167["Phase 177: Streaming I/O & Iterators"]
+        P168["Phase 178: Structural Deep Equality & Cycles"]
+        P169["Phase 179: BigInt Promotion & Arithmetic Safety"]
+        P170["Phase 180: Documentation Consistency & Stdlib Param Order"]
     end
 
     MasterLedger --> AuditTracks
     AuditTracks --> RemediationPasses
     RemediationPasses --> Gates["All [OPEN] Marked [RESOLVED]"]
-    Gates --> JIT["Phases 181-188 (Cranelift JIT)"]
-    JIT --> S4["Phase 196 (S4 Self-Hosting)"]
+    Gates --> JIT["Phases 186-193 (Cranelift JIT)"]
+    JIT --> S4["Phase 201 (S4 Self-Hosting)"]
 ```
 
 ---
@@ -144,4 +144,4 @@ flowchart TD
 
 1. **Whenever a phase finishes**: If its `FINDINGS.md` reports any defect not resolved in that phase, it must be appended to this ledger with an `F-XXX-NN` identifier.
 2. **Whenever a remediation phase lands**: The corresponding rows in this ledger must be updated from `[OPEN]` to `[RESOLVED by phase-NNN]`, citing the landing commit hash.
-3. **Bootstrapping Gate Requirement**: Phase 196 (S4 Bootstrapping) verification will parse this ledger and fail the build if any row remains `[OPEN]`.
+3. **Bootstrapping Gate Requirement**: Phase 201 (S4 Bootstrapping) verification will parse this ledger and fail the build if any row remains `[OPEN]`.
