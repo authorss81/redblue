@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod bootstrap;
 pub mod bytecode;
 pub mod cli;
+pub mod debug_cli;
 pub mod debugger;
 pub mod decimal;
 mod error;
@@ -51,8 +52,9 @@ pub use bytecode::{compile_source, Chunk, Opcode};
 pub use interpreter::{
     resolve_max_iterations, resolve_max_iterations_from, resolve_max_steps, resolve_max_steps_from,
     run_isolated, run_isolated_in, run_isolated_with_depth, run_isolated_with_depth_in,
-    CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV, MAX_ITERATIONS, MAX_ITERATIONS_ENV,
-    MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS,
+    run_isolated_with_depth_in_hook, CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV,
+    MAX_ITERATIONS, MAX_ITERATIONS_ENV, MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS,
+    NETWORK_TIMEOUT_SECS,
 };
 pub use value::{expect_repeat_count, FunctionBody, FunctionValue, Value};
 
@@ -298,6 +300,21 @@ pub fn run_cli() {
                 }
             }
         }
+        // `rb debug <file> [--break <line>]...` — matched before the `3` arm,
+        // which would otherwise read `debug` as the file to run and print the
+        // help text for `rb debug foo.rb`.
+        n if n >= 3 && args[1] == "debug" => match debug_args(&args[2..]) {
+            Ok((path, breakpoints)) => {
+                if let Err(rendered) = debug_cli::run(&path, &breakpoints) {
+                    eprintln!("Error: {}", rendered);
+                    process::exit(1);
+                }
+            }
+            Err(message) => {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        },
         // `rb bootstrap <out-dir>` — before the `3` arm, which would read the
         // directory as a file to run. Bare `rb bootstrap` is the `bootstrap`
         // arm in the `2` match above.
@@ -496,6 +513,55 @@ pub fn run_cli() {
     }
 }
 
+/// `rb debug <file> [--break <line>]...` — the file to debug and the
+/// breakpoints to set before it starts.
+///
+/// A breakpoint is named with `--break`/`-b`, either as the next argument or as
+/// `--break=<line>`. The file is the one positional; a second positional is a
+/// mistake rather than a second program.
+fn debug_args(rest: &[String]) -> Result<(String, Vec<usize>), String> {
+    let mut path: Option<String> = None;
+    let mut breakpoints = Vec::new();
+    let mut index = 0;
+
+    while index < rest.len() {
+        let argument = &rest[index];
+        if argument == "--break" || argument == "-b" {
+            index += 1;
+            let line = rest
+                .get(index)
+                .ok_or_else(|| "--break needs a line number".to_string())?;
+            breakpoints.push(debug_break_line(line)?);
+        } else if let Some(line) = argument.strip_prefix("--break=") {
+            breakpoints.push(debug_break_line(line)?);
+        } else if argument.starts_with('-') && argument != "-" {
+            return Err(format!("rb debug does not take {argument}"));
+        } else if path.is_some() {
+            return Err(format!(
+                "rb debug takes one file to debug, and {argument} is a second"
+            ));
+        } else {
+            path = Some(argument.clone());
+        }
+        index += 1;
+    }
+
+    let path = path.ok_or_else(|| "rb debug needs a file to debug".to_string())?;
+    Ok((path, breakpoints))
+}
+
+/// A `--break` line number, or the reason the text is not one.
+fn debug_break_line(text: &str) -> Result<usize, String> {
+    let trimmed = text.trim();
+    let line: usize = trimmed
+        .parse()
+        .map_err(|_| format!("'{trimmed}' is not a line number"))?;
+    if line == 0 {
+        return Err("lines are counted from 1, so there is no line 0".to_string());
+    }
+    Ok(line)
+}
+
 /// `rb bootstrap [out-dir] [--compiler <file>] [--rollback]` — the S4 release
 /// build.
 ///
@@ -691,6 +757,9 @@ fn print_help() {
     println!("  rb format <file>  Format a Redblue file");
     println!("  rb format --check <file>  Check if file needs formatting");
     println!("  rb lint <file>  Lint a Redblue file");
+    println!(
+        "  rb debug <file> [--break <line>] [-b <line>] [--break=<line>]  Debug a Redblue file"
+    );
     println!("  rb compile <file> [-o out.rbc]  Compile to bytecode");
     println!("  rb dis <file.rbc>  Disassemble bytecode");
     println!("  rb vm <file.rbc>  Run bytecode");

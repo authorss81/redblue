@@ -321,6 +321,16 @@ impl DebugSession {
         self.breakpoints.iter().copied().collect()
     }
 
+    /// Sets a breakpoint on `line`, leaving one that was already there set.
+    ///
+    /// Returns whether this call inserted a new breakpoint. Pre-run
+    /// breakpoints are set rather than toggled so naming the same line twice
+    /// (`--break 2 -b 2`) still leaves line 2 armed instead of quietly clearing
+    /// it.
+    pub fn set_breakpoint(&mut self, line: usize) -> bool {
+        self.breakpoints.insert(line)
+    }
+
     /// Sets a breakpoint on `line`, or clears it if it was already set.
     ///
     /// Returns whether the line is a breakpoint afterwards, so `:break 3` twice

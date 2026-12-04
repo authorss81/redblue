@@ -188,40 +188,69 @@ pub fn run_isolated_with_depth_in(
     depth: usize,
     root: &std::path::Path,
 ) -> (Vm, Result<Value>) {
+    run_isolated_with_depth_in_hook(program, depth, root, None)
+}
+
+/// [`run_isolated_with_depth_in`] with a debugger hook installed on the VM
+/// before it runs.
+///
+/// The hook has to be installed on the thread that actually executes the
+/// program, because that thread's stack is the one sized for the call-depth
+/// limit. A caller that built a [`Vm`], set a hook and ran it on its own thread
+/// would bypass that sizing — and a program recursing near the limit could then
+/// overflow the caller's stack rather than stop with the catchable `Limit` the
+/// depth counter raises.
+pub fn run_isolated_with_depth_in_hook(
+    program: &Program,
+    depth: usize,
+    root: &std::path::Path,
+    hook: Option<DebugHook>,
+) -> (Vm, Result<Value>) {
     let limit = depth.max(1);
-    let threaded = program.clone();
     let root = root.to_path_buf();
-    let capture_member = crate::wasm::capture_member();
-    let builder = std::thread::Builder::new()
-        .name("redblue-vm".to_string())
-        .stack_size(limit.saturating_mul(STACK_BYTES_PER_CALL));
 
-    let joined = match builder.spawn({
-        let root = root.clone();
-        move || {
-            // The configuration is thread-local, so the reset has to happen on
-            // the thread that runs the program. The caller's reset only reaches
-            // the inline wasm path; this is the one this run actually uses.
-            crate::logging::reset();
-            crate::wasm::join_capture(capture_member);
-            let mut vm = Vm::new_in(&root);
-            let result = vm.run(&threaded);
-            (vm, result)
+    #[cfg(target_arch = "wasm32")]
+    {
+        return run_without_a_sized_thread(program, limit, root, hook);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threaded = program.clone();
+        let capture_member = crate::wasm::capture_member();
+        let builder = std::thread::Builder::new()
+            .name("redblue-vm".to_string())
+            .stack_size(limit.saturating_mul(STACK_BYTES_PER_CALL));
+
+        let joined = match builder.spawn({
+            let root = root.clone();
+            move || {
+                // The configuration is thread-local, so the reset has to happen
+                // on the thread that runs the program. The caller's reset only
+                // reaches the inline wasm path; this is the one this run
+                // actually uses.
+                crate::logging::reset();
+                crate::wasm::join_capture(capture_member);
+                let mut vm = Vm::new_in(&root);
+                vm.set_debug_hook(hook);
+                let result = vm.run(&threaded);
+                (vm, result)
+            }
+        }) {
+            Ok(handle) => handle.join(),
+            Err(_) => return run_without_a_sized_thread(program, limit, root, None),
+        };
+
+        match joined {
+            Ok(result) => result,
+            Err(_) => (
+                Vm::new(),
+                Err(Error::Runtime(
+                    "The interpreter thread stopped unexpectedly".to_string(),
+                    Span::unknown(),
+                )),
+            ),
         }
-    }) {
-        Ok(handle) => handle.join(),
-        Err(_) => return run_without_a_sized_thread(program, limit, root),
-    };
-
-    match joined {
-        Ok(result) => result,
-        Err(_) => (
-            Vm::new(),
-            Err(Error::Runtime(
-                "The interpreter thread stopped unexpectedly".to_string(),
-                Span::unknown(),
-            )),
-        ),
     }
 }
 
@@ -246,6 +275,7 @@ fn run_without_a_sized_thread(
     program: &Program,
     limit: usize,
     root: std::path::PathBuf,
+    hook: Option<DebugHook>,
 ) -> (Vm, Result<Value>) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -254,12 +284,13 @@ fn run_without_a_sized_thread(
         // here just as the spawned path does.
         crate::logging::reset();
         let mut vm = Vm::new_in(&root);
+        vm.set_debug_hook(hook);
         let result = vm.run(program);
         (vm, result)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (program, root);
+        let _ = (program, root, hook);
         (
             Vm::new(),
             Err(Error::Limit(
