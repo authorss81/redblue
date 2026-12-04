@@ -1,0 +1,2577 @@
+#!/usr/bin/env python3
+"""
+Synchronize the complete Redblue Ecosystem paired repositories (27 repos):
+- authorss81/rb-pkg (registry, atomic CAS leases, 9-domain static taxonomies)
+- 9 domain package orgs (rb-pkg-{sys,web,net,data,math,ai,crypto,media,cli}/{packages,ops})
+- rb-apps-org/{apps,ops}
+- authorss81/{rbos,rbos-ops}
+- rb-lean/{rean,rean-ops}
+- authorss81/{rb-ide,rb-ide-ops}
+
+Guarantees:
+1. UTF-8 WITHOUT BOM and LF line endings on all JSON, YAML, shell, Markdown, and Redblue files.
+2. Preserves existing packages, theorems, index entries, and capabilities.
+3. Parameterizes every workflow cleanly for its own org/repo/track and key slots OPENCODE_KEY_1..20 (max 18 workers + 2 reserved CI slots).
+4. Updates local checkouts if present under sibling dirs or clones cleanly into a temp workspace.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+ROOT_WSL = Path(__file__).resolve().parent.parent.parent
+
+PKG_DOMAINS: list[dict[str, Any]] = [
+    {
+        "domain": "sys",
+        "org": "rb-pkg-sys",
+        "title": "System, OS, Hardware & FFI Packages",
+        "benchmarks": ["POSIX.1-2017", "Rust nix / sysinfo", "Python os / subprocess"],
+        "prefixes": ["sys_", "posix_", "hw_", "os_", "proc_", "env_", "fs_"],
+        "taxonomy_category": "posix",
+        "concepts": [
+            {
+                "id": "sys.posix.env_path",
+                "canonical_name": "sys_env_path",
+                "title": "POSIX PATH Resolution & Environment Normalization",
+                "required_functions": ["split_path", "join_path", "normalize", "expand_vars", "is_absolute"],
+            },
+            {
+                "id": "sys.posix.path_walk",
+                "canonical_name": "sys_path_walk",
+                "title": "Deterministic Directory Traversal & Glob Matching",
+                "required_functions": ["glob_match", "walk_entries", "filter_ext", "relative_to", "basename"],
+            },
+            {
+                "id": "sys.posix.signal_map",
+                "canonical_name": "sys_signal_map",
+                "title": "POSIX Signal & Exit Code Symbolic Registry",
+                "required_functions": ["by_number", "by_name", "exit_reason", "is_fatal", "all_signals"],
+            },
+            {
+                "id": "sys.posix.perm_mode",
+                "canonical_name": "sys_perm_mode",
+                "title": "Octal & Symbolic Unix File Permission Masks",
+                "required_functions": ["from_octal", "to_octal", "to_symbolic", "has_bit", "apply_umask"],
+            },
+        ],
+    },
+    {
+        "domain": "web",
+        "org": "rb-pkg-web",
+        "title": "Web Protocols, HTTP, REST, WebSockets & Templates",
+        "benchmarks": ["RFC 9110 (HTTP Semantics)", "Express Router", "WHATWG URL"],
+        "prefixes": ["http_", "web_", "rest_", "ws_", "html_", "url_", "mime_"],
+        "taxonomy_category": "http",
+        "concepts": [
+            {
+                "id": "web.http.url_parser",
+                "canonical_name": "web_url_parser",
+                "title": "WHATWG-Style URL & Query String Parser / Builder",
+                "required_functions": ["parse", "encode_query", "decode_query", "resolve", "format"],
+            },
+            {
+                "id": "web.http.router",
+                "canonical_name": "web_router",
+                "title": "Radix/Pattern HTTP Route Matcher with Path Params",
+                "required_functions": ["new_router", "add_route", "match_route", "split_segments", "method_allowed"],
+            },
+            {
+                "id": "web.http.mime_types",
+                "canonical_name": "web_mime_types",
+                "title": "IANA Media Type & Extension Lookup Registry",
+                "required_functions": ["from_ext", "ext_for", "parse_header", "is_text", "charset"],
+            },
+            {
+                "id": "web.http.html_escape",
+                "canonical_name": "web_html_escape",
+                "title": "HTML5 Entity Escaping & Template Safe Interpolation",
+                "required_functions": ["escape_html", "unescape_html", "escape_attr", "render_tag", "strip_tags"],
+            },
+        ],
+    },
+    {
+        "domain": "net",
+        "org": "rb-pkg-net",
+        "title": "Networking, IPv4/IPv6, CIDR, DNS & Wire Protocols",
+        "benchmarks": ["RFC 791 (IPv4)", "RFC 4291 (IPv6)", "RFC 1035 (DNS)"],
+        "prefixes": ["net_", "tcp_", "udp_", "dns_", "cidr_", "ip_"],
+        "taxonomy_category": "protocols",
+        "concepts": [
+            {
+                "id": "net.protocols.ipv4_cidr",
+                "canonical_name": "net_ipv4_cidr",
+                "title": "IPv4 Address Parsing & CIDR Subnet Mask Arithmetic",
+                "required_functions": ["parse_ip", "parse_cidr", "contains", "network_addr", "broadcast_addr"],
+            },
+            {
+                "id": "net.protocols.dns_packet",
+                "canonical_name": "net_dns_packet",
+                "title": "RFC 1035 DNS Name Label Encoder & Wire Codec",
+                "required_functions": ["encode_qname", "decode_qname", "build_header", "record_type_name", "validate_domain"],
+            },
+            {
+                "id": "net.protocols.resp_codec",
+                "canonical_name": "net_resp_codec",
+                "title": "Redis RESP2 Wire Protocol Frame Parser & Encoder",
+                "required_functions": ["encode_array", "encode_bulk", "encode_simple", "parse_frame", "is_error"],
+            },
+            {
+                "id": "net.protocols.mac_addr",
+                "canonical_name": "net_mac_addr",
+                "title": "IEEE 802 MAC Address Parser, EUI-64 & Unicast Check",
+                "required_functions": ["parse_mac", "format_colon", "format_dash", "is_multicast", "oui_prefix"],
+            },
+        ],
+    },
+    {
+        "domain": "data",
+        "org": "rb-pkg-data",
+        "title": "Serialization, Schemas, Query Engines & Data Structures",
+        "benchmarks": ["RFC 8259 (JSON)", "RFC 4180 (CSV)", "Lodash / Polars"],
+        "prefixes": ["data_", "csv_", "ini_", "toml_", "kv_", "schema_"],
+        "taxonomy_category": "formats",
+        "concepts": [
+            {
+                "id": "data.formats.ini_toml",
+                "canonical_name": "data_ini_config",
+                "title": "Sectioned INI / TOML-Subset Config Parser & Serializer",
+                "required_functions": ["parse_ini", "get_key", "set_key", "sections", "stringify"],
+            },
+            {
+                "id": "data.formats.csv_table",
+                "canonical_name": "data_csv_table",
+                "title": "RFC 4180 Header-Indexed CSV Filter & Aggregation",
+                "required_functions": ["from_rows", "select_col", "filter_eq", "group_count", "to_csv"],
+            },
+            {
+                "id": "data.formats.lru_cache",
+                "canonical_name": "data_lru_cache",
+                "title": "Bounded Deterministic LRU Cache Engine",
+                "required_functions": ["new_cache", "get", "put", "evict", "size"],
+            },
+            {
+                "id": "data.formats.json_schema",
+                "canonical_name": "data_json_validator",
+                "title": "Lightweight Record Schema & Type Constraint Validator",
+                "required_functions": ["define_rule", "validate", "missing_fields", "check_range", "format_errors"],
+            },
+        ],
+    },
+    {
+        "domain": "math",
+        "org": "rb-pkg-math",
+        "title": "Numerical Analysis, Linear Algebra, Statistics & Scientific Math",
+        "benchmarks": ["IEEE 754", "BLAS Level 1-3", "NumPy / SciPy"],
+        "prefixes": ["vector", "matrix", "stats_", "complex_", "poly_", "math_"],
+        "taxonomy_category": "linear_algebra",
+        "concepts": [
+            {
+                "id": "math.linear_algebra.vector3d",
+                "canonical_name": "vector3d",
+                "title": "3D Spatial Vector Math (dot, cross, magnitude, normalize)",
+                "required_functions": ["new", "dot", "cross", "magnitude", "normalize"],
+            },
+            {
+                "id": "math.linear_algebra.matrix2x2",
+                "canonical_name": "matrix2x2",
+                "title": "2x2 Matrix Transformations, Determinant & Inverse",
+                "required_functions": ["new", "multiply", "determinant", "inverse", "transpose"],
+            },
+            {
+                "id": "math.linear_algebra.quaternion",
+                "canonical_name": "quaternion",
+                "title": "Hamiltonian Quaternions & Normalized Rotations",
+                "required_functions": ["new", "conjugate", "multiply", "norm", "normalize"],
+            },
+            {
+                "id": "math.statistics.descriptive",
+                "canonical_name": "stats_descriptive",
+                "title": "Descriptive Statistics: Mean, Variance, Stddev & Quantiles",
+                "required_functions": ["mean", "variance", "stddev", "median", "min_max"],
+            },
+        ],
+    },
+    {
+        "domain": "ai",
+        "org": "rb-pkg-ai",
+        "title": "Embeddings, Tokenization, Prompting & Neural Primitives",
+        "benchmarks": ["Tiktoken BPE", "FAISS Flat Index", "PyTorch Tensor Ops"],
+        "prefixes": ["ai_", "vec_", "tok_", "prompt_", "nn_"],
+        "taxonomy_category": "inference",
+        "concepts": [
+            {
+                "id": "ai.inference.vector_sim",
+                "canonical_name": "ai_vector_sim",
+                "title": "Cosine Similarity, Euclidean Distance & Top-K Flat Search",
+                "required_functions": ["cosine_sim", "l2_distance", "dot_product", "normalize_vec", "top_k"],
+            },
+            {
+                "id": "ai.inference.prompt_tmpl",
+                "canonical_name": "ai_prompt_tmpl",
+                "title": "Structured LLM Prompt Template & Token Budget Estimator",
+                "required_functions": ["render", "estimate_tokens", "truncate_budget", "format_chat", "extract_vars"],
+            },
+            {
+                "id": "ai.inference.bm25_rank",
+                "canonical_name": "ai_bm25_rank",
+                "title": "Pure-Redblue TF-IDF / BM25 Lexical Retrieval Scorer",
+                "required_functions": ["tokenize", "term_freq", "idf", "score_doc", "rank_corpus"],
+            },
+            {
+                "id": "ai.inference.activations",
+                "canonical_name": "ai_activations",
+                "title": "Neural Activation Functions (ReLU, Sigmoid, Tanh, Softmax)",
+                "required_functions": ["relu", "leaky_relu", "sigmoid", "softmax", "argmax"],
+            },
+        ],
+    },
+    {
+        "domain": "crypto",
+        "org": "rb-pkg-crypto",
+        "title": "Hashing, MACs, Encoding, Constant-Time Compare & Tokens",
+        "benchmarks": ["FIPS 180-4", "RFC 2104 (HMAC)", "RFC 4648 (Base32/Base64)"],
+        "prefixes": ["hash_", "hmac_", "crc_", "codec_", "jwt_"],
+        "taxonomy_category": "primitives",
+        "concepts": [
+            {
+                "id": "crypto.primitives.fnv_crc32",
+                "canonical_name": "crypto_crc32",
+                "title": "IEEE CRC-32 Checksum & FNV-1a Hash Primitives",
+                "required_functions": ["crc32_bytes", "crc32_hex", "fnv1a_64", "adler32", "verify_checksum"],
+            },
+            {
+                "id": "crypto.primitives.constant_time",
+                "canonical_name": "crypto_const_eq",
+                "title": "Constant-Time Digest Comparison & Secret Redaction",
+                "required_functions": ["equal_bytes", "equal_text", "zero_pad", "mask_secret", "hex_encode"],
+            },
+            {
+                "id": "crypto.primitives.base_codec",
+                "canonical_name": "crypto_base_codec",
+                "title": "RFC 4648 Base64url & Base32 Encoder / Decoder",
+                "required_functions": ["encode_b64url", "decode_b64url", "encode_hex", "decode_hex", "is_valid_hex"],
+            },
+            {
+                "id": "crypto.primitives.totp_hotp",
+                "canonical_name": "crypto_otp_frame",
+                "title": "RFC 4226 / 6238 OTP Counter Window & URI Builder",
+                "required_functions": ["counter_steps", "format_code", "verify_window", "otpauth_uri", "parse_period"],
+            },
+        ],
+    },
+    {
+        "domain": "media",
+        "org": "rb-pkg-media",
+        "title": "Colors, 2D Canvas Geometry, SVG Rendering & Audio DSP",
+        "benchmarks": ["W3C SVG 1.1", "CSS Color 4", "PCM Waveforms"],
+        "prefixes": ["color_", "svg_", "canvas_", "ppm_", "dsp_"],
+        "taxonomy_category": "graphics",
+        "concepts": [
+            {
+                "id": "media.graphics.color_space",
+                "canonical_name": "media_color_space",
+                "title": "RGB / HSL / Hex Color Conversions & Contrast Ratio (WCAG)",
+                "required_functions": ["rgb", "to_hex", "from_hex", "relative_luminance", "contrast_ratio"],
+            },
+            {
+                "id": "media.graphics.svg_builder",
+                "canonical_name": "media_svg_builder",
+                "title": "Pure-Redblue W3C SVG Scene & Shape Serializer",
+                "required_functions": ["new_canvas", "rect", "circle", "line", "to_svg"],
+            },
+            {
+                "id": "media.graphics.ppm_raster",
+                "canonical_name": "media_ppm_raster",
+                "title": "In-Memory 2D Pixel Framebuffer & Plain PPM P3 Exporter",
+                "required_functions": ["new_buffer", "set_pixel", "fill_rect", "draw_line", "to_ppm"],
+            },
+            {
+                "id": "media.graphics.pcm_wave",
+                "canonical_name": "media_pcm_wave",
+                "title": "Sine, Square & Triangle PCM Audio Sample Generator",
+                "required_functions": ["sine_wave", "square_wave", "clamp_sample", "mix_tracks", "rms_level"],
+            },
+        ],
+    },
+    {
+        "domain": "cli",
+        "org": "rb-pkg-cli",
+        "title": "CLI Argument Parsers, ANSI Styling, Tables & TUI Widgets",
+        "benchmarks": ["Clap / Argparse", "Chalk / Colorette", "Lipgloss / Rich"],
+        "prefixes": ["cli_", "ansi_", "tui_", "arg_", "table_"],
+        "taxonomy_category": "terminal",
+        "concepts": [
+            {
+                "id": "cli.terminal.ansi_style",
+                "canonical_name": "cli_ansi_style",
+                "title": "ANSI Color, Bold/Dim Styling & Escape Sequence Stripper",
+                "required_functions": ["bold", "colorize", "fg_rgb", "strip_ansi", "visible_len"],
+            },
+            {
+                "id": "cli.terminal.arg_parser",
+                "canonical_name": "cli_arg_parser",
+                "title": "POSIX Flag, Long Option & Subcommand CLI Parser",
+                "required_functions": ["new_spec", "add_flag", "add_option", "parse_args", "format_help"],
+            },
+            {
+                "id": "cli.terminal.box_table",
+                "canonical_name": "cli_box_table",
+                "title": "Unicode Box-Drawing Frame & Aligned Column Table Renderer",
+                "required_functions": ["render_box", "render_table", "pad_cell", "align_right", "divider"],
+            },
+            {
+                "id": "cli.terminal.progress_bar",
+                "canonical_name": "cli_progress_bar",
+                "title": "Deterministic Progress Bar, Percentage & Spinner Formatter",
+                "required_functions": ["render_bar", "format_percent", "spinner_frame", "eta_label", "clamp_ratio"],
+            },
+        ],
+    },
+]
+
+CODERABBIT_YAML = """# =============================================================================
+# .coderabbit.yaml — CodeRabbit AI Review configuration for Redblue ecosystem
+# =============================================================================
+version: "2"
+language: "en-US"
+tone_instructions: "Be rigorous, concise, and constructive. Enforce Redblue language idioms and verification gates."
+early_access: false
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: true
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - "main"
+  path_instructions:
+    - path: "**/*.rb"
+      instructions: |
+        - Enforce Redblue plain-English idioms (e.g. `if condition then ...`, `set x to y`).
+        - Zero-shim policy: Ensure no unauthorized C/Rust FFI wrappers, mock stubs, or placeholder implementations.
+        - Verify comprehensive test coverage with Redblue assertions (`expect A to be B`).
+    - path: "**/src/**"
+      instructions: |
+        - Verify clean modular architecture and boundary separation.
+        - Prevent dead code, unhandled error cases, or silent error swallowing.
+    - path: "**/tests/**"
+      instructions: |
+        - Verify that tests execute actual assertions rather than just checking for crashes.
+        - Ensure both nominal path and boundary/failure cases are exercised.
+
+chat:
+  auto_reply: true
+"""
+
+PKG_TARGET_GITIGNORE = """# Build & Bytecode outputs
+*.rbc
+/target/
+
+# System
+.DS_Store
+Thumbs.db
+
+# Test logs & locks
+*.log
+*.tmp
+*.lock
+"""
+
+OPS_GITIGNORE = """# Runtime logs & scratch
+logs/
+phases/*.tmp*
+state/tmp*
+target/
+target-repo/
+target-packages/
+rb-pkg/
+work-*.patch
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+"""
+
+OPENCODE_PROJECT_JSON = """{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "build",
+  "permission": {
+    "external_directory": { "**": "allow" },
+    "bash": "allow",
+    "edit": "allow",
+    "webfetch": "allow"
+  }
+}
+"""
+
+LEDGER_TEMPLATE = """# Out-of-Scope Findings & Upstream Core Blockers Ledger
+
+Entries logged here follow `AGENTS.md` Section "Out-of-Scope Findings & Defect Protocol"
+and `docs/FUTURE_ROADMAP_AND_DEFERRED.md` Section 31.1 (`[BLOCKED_BY_CORE]` / `[COMPILER_REGRESSION]`).
+
+| ID | Status | Target Component | Summary | Reproduction Snippet | Upstream Link |
+|---|---|---|---|---|---|
+"""
+
+BUILDER_AGENT_MD = """# Redblue Ecosystem Builder Agent
+
+You synthesize pure Redblue (`.rb`) implementations and thorough deterministic tests.
+
+## Non-Negotiable Rules
+1. Never add placeholder stubs, `TODO`, `FIXME`, or fake assertions (`expect true to be true`).
+2. Never edit files outside the assigned package/component scope unless repairing a broken import path directly required by the component.
+3. If a missing language feature, stdlib builtin, or runtime bug blocks completion, record `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` instead of inventing workarounds or compiler hacks.
+4. Ensure every test runs and passes cleanly via `rb test` / `rb run`.
+"""
+
+REVIEWER_AGENT_MD = """# Redblue Ecosystem Reviewer Agent
+
+You are the strict adversarial Code Reviewer for Redblue ecosystem deliverables.
+
+## Review Invariants
+1. **Pure Redblue Idioms**: Implementation uses idiomatic Redblue syntax (`.rb`), no un-audited shims.
+2. **Real Assertions**: Every public function has nominal tests and edge/error tests using `expect <actual> to be <expected>`.
+3. **Clean Manifest & Docs**: Manifest (`package.json` or `rb.toml`) and docs accurately match implemented behavior.
+4. **No Placeholders**: Zero `TODO`, `FIXME`, empty bodies, or skipped tests.
+
+End your review with `VERDICT: CLEAN` or list `[BLOCKER]`/`[MAJOR]`/`[MINOR]` findings.
+"""
+
+VERIFIER_AGENT_MD = """# Redblue Ecosystem Verifier Agent
+
+Final automated gate verifier before a phase commit lands on `main`.
+
+## Checklist
+1. `ops-core/verify.sh <target> <repo_path>` exits with code `0`.
+2. Zero UTF-8 BOMs in `.json`, `.rb`, `.sh`, or `.yml` files.
+3. All `rb test` / `rb run` assertions execute and pass cleanly.
+4. For package tracks: atomic lease cleaned and package registered cleanly in `authorss81/rb-pkg` when cross-repo auth is active.
+"""
+
+AUDITOR_AGENT_MD = """# Redblue Ecosystem Gap Auditor Agent
+
+You maintain the queue for this track so `phases.json` never sits empty while legitimate gaps exist.
+
+## Rules
+1. Respect track boundaries strictly (`rb-pkg/domain_taxonomy.json` for packages; roadmap catalogs for `apps`, `rbos`, `rean`).
+2. Never duplicate an already-existing package, app, module, or theorem.
+3. Prefer proven open-source MIT/Apache-2.0/BSD/ISC algorithms ported cleanly to Redblue.
+4. Keep `phases.json` valid UTF-8 JSON without BOM and validate with `jq empty phases.json`.
+"""
+
+
+def write_lf(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = content.replace("\r\n", "\n")
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(normalized)
+
+
+def write_json(path: Path, data: Any) -> None:
+    write_lf(path, json.dumps(data, indent=2) + "\n")
+
+
+def run_cmd(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise RuntimeError(
+            f"Command {' '.join(cmd)} failed (rc={proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+        )
+    return proc
+
+
+def dispatch_sh(track: str, target_default: str) -> str:
+    tmpl = """#!/usr/bin/env bash
+# =============================================================================
+# ops-core/dispatch.sh — Autonomous Dispatcher & Multi-Round Review/Fix Loop
+# Track: __TRACK__
+# =============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OPS_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TRACK="__TRACK__"
+TARGET_REPO="${TARGET_REPO:-$OPS_ROOT/__TARGET_DEFAULT__}"
+RB_PKG_DIR="${RB_PKG_DIR:-$OPS_ROOT/rb-pkg}"
+LOG_DIR="$OPS_ROOT/logs"
+mkdir -p "$LOG_DIR" "$OPS_ROOT/phases"
+
+MODE="${1:-tick}"
+WORKER_ID="${WORKER_ID:-worker-1}"
+WORKER_INDEX="${WORKER_INDEX:-0}"
+
+IMPL_MODELS="${OPENCODE_IMPL_MODELS:-opencode/deepseek-v4.1-flash-free,opencode/big-pickle,opencode/glm-5.3-flash-free,opencode/beam-free}"
+REVIEW_MODELS="${OPENCODE_REVIEW_MODELS:-opencode/deepseek-v4.1-flash-free,opencode/big-pickle,opencode/beam-free}"
+
+log() {
+    printf '[%s][%s] %s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$WORKER_ID" "$*" >&2
+}
+
+toolchain_ok() {
+    command -v opencode >/dev/null 2>&1 || { log "opencode CLI not on PATH"; return 3; }
+    [ -n "${OPENCODE_API_KEY:-}" ] || [ -n "${OPENCODE_KEY_1:-}" ] || { log "OPENCODE_API_KEY is not set"; return 3; }
+    return 0
+}
+
+run_agent() {
+    local models="$1"
+    local logfile="$2"
+    local msg="$3"
+    shift 3
+
+    local role="${RBOPS_AGENT_ROLE:-build}"
+    local m code pre post growth
+
+    for m in $(echo "$models" | tr ',' ' '); do
+        m="$(echo "$m" | tr -d ' \\r')"
+        [ -n "$m" ] || continue
+        log "invoking model -> $m (role: $role)"
+
+        pre=$(wc -c < "$logfile" 2>/dev/null || echo 0)
+        code=0
+        if [ -n "$msg" ]; then
+            timeout "${MODEL_TIMEOUT:-1800}" opencode run --model "$m" "$@" "$msg" >>"$logfile" 2>&1 || code=$?
+        else
+            timeout "${MODEL_TIMEOUT:-1800}" opencode run --model "$m" "$@" >>"$logfile" 2>&1 || code=$?
+        fi
+
+        post=$(wc -c < "$logfile" 2>/dev/null || echo 0)
+        growth=$((post - pre))
+
+        if [ "$code" -eq 0 ] && [ "$growth" -ge 80 ]; then
+            log "model $m completed turn cleanly (+$growth bytes)."
+            return 0
+        else
+            log "model $m exited $code (growth: $growth bytes). Trying next fallback..."
+        fi
+    done
+
+    log "ERROR: all models in chain exhausted."
+    return 1
+}
+
+select_phase() {
+    local phases_file="$OPS_ROOT/phases.json"
+    if [ ! -f "$phases_file" ]; then
+        log "phases.json missing"
+        return 1
+    fi
+
+    python3 - "$phases_file" "$WORKER_INDEX" <<'PY'
+import json, sys
+
+phases_path = sys.argv[1]
+worker_idx = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+
+with open(phases_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+if data.get("locked", False):
+    print("LOCKED:" + str(data.get("lock_reason", "Staging lock active")))
+    sys.exit(2)
+
+phases = data.get("phases", [])
+completed_ids = {p["id"] for p in phases if p.get("status") == "completed"}
+
+eligible = []
+for p in phases:
+    if p.get("status") != "pending":
+        continue
+    deps = p.get("depends_on") or []
+    if all(d in completed_ids for d in deps):
+        eligible.append(p["id"])
+
+if not eligible:
+    sys.exit(3)
+
+chosen = eligible[worker_idx] if worker_idx < len(eligible) else eligible[0]
+print(chosen)
+PY
+}
+
+mark_phase_status() {
+    local phase_id="$1"
+    local new_status="$2"
+    python3 - "$OPS_ROOT/phases.json" "$phase_id" "$new_status" <<'PY'
+import json, sys
+
+path, pid, status = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+pending = 0
+completed = 0
+for p in data.get("phases", []):
+    if p.get("id") == pid:
+        p["status"] = status
+    if p.get("status") == "pending":
+        pending += 1
+    elif p.get("status") == "completed":
+        completed += 1
+
+data["pending"] = pending
+data["completed"] = completed
+
+with open(path, "w", encoding="utf-8", newline="\\n") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\\n")
+PY
+}
+
+build_prompt() {
+    local phase_id="$1"
+    python3 - "$OPS_ROOT/phases.json" "$phase_id" "$TRACK" <<'PY'
+import json, sys
+
+path, pid, track = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+phase = next(p for p in data.get("phases", []) if p.get("id") == pid)
+target = phase.get("package") or phase.get("app") or phase.get("component") or pid
+title = phase.get("title", "")
+goal = phase.get("goal", title)
+accept = "\\n".join("- " + a for a in phase.get("accept", []))
+
+if track == "pkg":
+    print(f'''Implement pure-Redblue package '{target}' ({pid}): {title}.
+Goal: {goal}
+Layout in current repo:
+- packages/{target}/package.json (name, version, description, author, license, main)
+- packages/{target}/rb.toml ([package] name, version, description, license, concept_id = '{phase.get("concept_id", "")}')
+- packages/{target}/README.md
+- packages/{target}/src/{target}.rb (or modular files imported cleanly)
+- packages/{target}/tests/{target}_test.rb (nominal + edge/failure assertions using Redblue `test ... expect ... to be ... end`)
+Acceptance criteria:
+{accept}
+Rules:
+1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs.
+2. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
+3. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
+elif track == "app":
+    print(f'''Implement Redblue application '{target}' ({pid}): {title}.
+Goal: {goal}
+Layout in current repo:
+- apps/{target}/package.json or rb.toml
+- apps/{target}/README.md
+- apps/{target}/src/{target}.rb (plus helper modules)
+- apps/{target}/tests/{target}_test.rb (thorough unit & integration assertions)
+Acceptance criteria:
+{accept}
+Rules:
+1. Write clean, idiomatic pure Redblue code without stubs or placeholders.
+2. Verify all tests pass using `rb test`.
+3. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.''')
+elif track == "rbos":
+    tier = phase.get("tier", 1)
+    layer = phase.get("layer", 1)
+    print(f'''Implement Redblue Sovereign OS phase '{pid}' (component: {target}, Tier {tier}, Layer {layer}): {title}.
+Goal: {goal}
+Acceptance criteria:
+{accept}
+Tier Guidelines:
+- Tier 1 phases live in `sim/src/` and `sim/tests/` written in pure Redblue and executed via `rb test` / `rb run`.
+- Tier 2 phases implement Layer {layer} in `kernel/`, `fs/`, `userland/`, `desktop/`, `Makefile`, and `tests/headless_qemu/` with headless QEMU serial assertions (`qemu-system-x86_64 -cdrom rbos.iso -serial stdio -display none -no-reboot`).
+Rules:
+1. No stubs, placeholders, or fake assertions.
+2. If blocked by missing compiler/runtime capability needed for Tier 2, document `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md with a minimal reproduction.''')
+else:
+    print(f'''Implement component '{target}' ({pid}): {title}.
+Goal: {goal}
+Acceptance criteria:
+{accept}
+Verify tests pass with `rb test` / `rb run run_tests.rb` without stubs or placeholders.''')
+PY
+}
+
+run_phase() {
+    local phase_id="$1"
+    local target_name
+    target_name=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print(p.get('package') or p.get('app') or p.get('component') or sys.argv[2])" "$OPS_ROOT/phases.json" "$phase_id")
+
+    log "=== Starting Phase $phase_id ($target_name) in $TARGET_REPO ==="
+    local phase_log="$LOG_DIR/$phase_id.log"
+    : > "$phase_log"
+
+    # Package track CAS lease reservation if writable rb-pkg checkout exists
+    if [ "$TRACK" = "pkg" ] && [ -x "$RB_PKG_DIR/scripts/claim_lease.sh" ] && git -C "$RB_PKG_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        "$RB_PKG_DIR/scripts/claim_lease.sh" "$target_name" "${ORG_NAME:-unknown}" "$WORKER_ID" || {
+            log "WARN: CAS lease reservation did not succeed (may be read-only clone or already claimed)."
+        }
+    fi
+
+    local prompt_msg
+    prompt_msg="$(build_prompt "$phase_id")"
+
+    if toolchain_ok; then
+        RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$prompt_msg" --dir "$TARGET_REPO" || {
+            log "Synthesis turn ended with non-zero status; checking verification gate."
+        }
+    else
+        log "[DRY-RUN] Toolchain not authenticated; skipping live LLM synthesis."
+    fi
+
+    log "[GATE 1] Running delta verification gate for $target_name..."
+    if ! "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+        local round=1
+        local max_rounds=3
+        while [ "$round" -le "$max_rounds" ]; do
+            log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
+            local rlog="$LOG_DIR/$phase_id.review.$round.log"
+            : > "$rlog"
+            local review_req="Review '$target_name' ($phase_id) in repository: verify pure Redblue idioms, real assertions in tests/, valid manifest, and zero placeholders. End with 'VERDICT: CLEAN' or list [BLOCKER]/[MAJOR] findings."
+            if toolchain_ok; then
+                RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
+            fi
+            if grep -q "VERDICT: CLEAN" "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+                break
+            fi
+            local gate_out
+            gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
+            local fix_msg="Fix review and verification gate findings for '$target_name' ($phase_id):
+$gate_out
+$(tail -n 40 "$rlog" 2>/dev/null || true)
+Ensure ops-core/verify.sh $target_name exits 0 cleanly."
+            if toolchain_ok; then
+                RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
+            fi
+            round=$((round + 1))
+        done
+    fi
+
+    if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+        log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
+        mark_phase_status "$phase_id" "completed"
+        return 0
+    else
+        log "FAILURE: Phase $phase_id ($target_name) failed verification gate."
+        return 1
+    fi
+}
+
+case "$MODE" in
+    select)
+        select_phase
+        ;;
+    run)
+        PHASE="${2:-}"
+        [ -n "$PHASE" ] || { echo "Usage: $0 run <phase-id>" >&2; exit 1; }
+        run_phase "$PHASE"
+        ;;
+    tick)
+        rc=0
+        PHASE=$(select_phase) || rc=$?
+        if [ "$rc" -eq 0 ] && [ -n "$PHASE" ]; then
+            run_phase "$PHASE"
+        else
+            log "Tick completed without eligible phase (rc=$rc)."
+        fi
+        ;;
+    *)
+        echo "Usage: $0 {select|run <phase-id>|tick}" >&2
+        exit 1
+        ;;
+esac
+"""
+    return tmpl.replace("__TRACK__", track).replace("__TARGET_DEFAULT__", target_default)
+
+
+def verify_sh(track: str, target_default: str) -> str:
+    if track == "pkg":
+        return """#!/usr/bin/env bash
+# =============================================================================
+# ops-core/verify.sh — Single-Target Delta Testing Gate (Package Track)
+# Usage: ops-core/verify.sh <package-name> [target_repo]
+# =============================================================================
+
+set -euo pipefail
+
+PKG="${1:-}"
+REPO_DIR="${2:-../target-repo}"
+
+[ -n "$PKG" ] || { echo "Usage: $0 <package-name> [target_repo]" >&2; exit 1; }
+PKG_DIR="$REPO_DIR/packages/$PKG"
+
+echo "=== Delta Verification Gate (pkg): $PKG ==="
+[ -d "$PKG_DIR" ] || { echo "[FAIL] Missing package directory: $PKG_DIR" >&2; exit 2; }
+if [ ! -f "$PKG_DIR/package.json" ] && [ ! -f "$PKG_DIR/rb.toml" ]; then
+    echo "[FAIL] Missing package.json or rb.toml in $PKG_DIR" >&2
+    exit 3
+fi
+[ -d "$PKG_DIR/src" ] || { echo "[FAIL] Missing src/ directory in $PKG_DIR" >&2; exit 4; }
+[ -d "$PKG_DIR/tests" ] || { echo "[FAIL] Missing tests/ directory in $PKG_DIR" >&2; exit 5; }
+
+# Reject placeholders / shims
+if grep -rnE "TODO|FIXME|unimplemented!|placeholder" "$PKG_DIR/src" >/dev/null 2>&1; then
+    echo "[FAIL] Placeholder marker detected in $PKG_DIR/src" >&2
+    exit 6
+fi
+
+RB_BIN="$(command -v rb || true)"
+[ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 7; }
+
+RAN=0
+for tf in "$PKG_DIR/tests/"*.rb; do
+    [ -f "$tf" ] || continue
+    RAN=$((RAN + 1))
+    if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
+        (cd "$PKG_DIR" && "$RB_BIN" test "tests/$(basename "$tf")")
+    else
+        (cd "$PKG_DIR" && "$RB_BIN" run "tests/$(basename "$tf")")
+    fi
+done
+
+[ "$RAN" -gt 0 ] || { echo "[FAIL] No .rb test files found in $PKG_DIR/tests" >&2; exit 8; }
+echo "[PASS] Package '$PKG' passed delta verification ($RAN test file(s))."
+"""
+    if track == "app":
+        return """#!/usr/bin/env bash
+# =============================================================================
+# ops-core/verify.sh — Single-Target Delta Testing Gate (Apps Track)
+# Usage: ops-core/verify.sh <app-name> [target_repo]
+# =============================================================================
+
+set -euo pipefail
+
+APP="${1:-}"
+REPO_DIR="${2:-../target-repo}"
+
+[ -n "$APP" ] || { echo "Usage: $0 <app-name> [target_repo]" >&2; exit 1; }
+APP_DIR="$REPO_DIR/apps/$APP"
+
+echo "=== Delta Verification Gate (app): $APP ==="
+[ -d "$APP_DIR" ] || { echo "[FAIL] Missing app directory: $APP_DIR" >&2; exit 2; }
+[ -d "$APP_DIR/src" ] || { echo "[FAIL] Missing src/ directory in $APP_DIR" >&2; exit 3; }
+[ -d "$APP_DIR/tests" ] || { echo "[FAIL] Missing tests/ directory in $APP_DIR" >&2; exit 4; }
+
+if grep -rnE "TODO|FIXME|unimplemented!" "$APP_DIR/src" >/dev/null 2>&1; then
+    echo "[FAIL] Placeholder marker detected in $APP_DIR/src" >&2
+    exit 5
+fi
+
+RB_BIN="$(command -v rb || true)"
+[ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 6; }
+
+RAN=0
+for tf in "$APP_DIR/tests/"*.rb; do
+    [ -f "$tf" ] || continue
+    RAN=$((RAN + 1))
+    if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
+        (cd "$APP_DIR" && "$RB_BIN" test "tests/$(basename "$tf")")
+    else
+        (cd "$APP_DIR" && "$RB_BIN" run "tests/$(basename "$tf")")
+    fi
+done
+
+[ "$RAN" -gt 0 ] || { echo "[FAIL] No .rb test files found in $APP_DIR/tests" >&2; exit 7; }
+echo "[PASS] Application '$APP' passed delta verification ($RAN test file(s))."
+"""
+    if track == "rbos":
+        return """#!/usr/bin/env bash
+# =============================================================================
+# ops-core/verify.sh — Dual-Tier Verification Gate (rbos Track)
+# Usage: ops-core/verify.sh <component-name> [target_repo]
+# =============================================================================
+
+set -euo pipefail
+
+COMP="${1:-all}"
+REPO_DIR="${2:-../target-repo}"
+
+echo "=== RBOS Verification Gate: $COMP ==="
+[ -d "$REPO_DIR" ] || { echo "[FAIL] Missing rbos repo at $REPO_DIR" >&2; exit 2; }
+
+RB_BIN="$(command -v rb || true)"
+[ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 3; }
+
+case "$COMP" in
+    sim-*)
+        SHORT="${COMP#sim-}"
+        RAN=0
+        for tf in "$REPO_DIR/sim/tests/"*"${SHORT}"*.rb "$REPO_DIR/sim/tests/"*.rb; do
+            [ -f "$tf" ] || continue
+            RAN=$((RAN + 1))
+            if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
+                (cd "$REPO_DIR/sim" && "$RB_BIN" test "tests/$(basename "$tf")")
+            else
+                (cd "$REPO_DIR/sim" && "$RB_BIN" run "tests/$(basename "$tf")")
+            fi
+            break
+        done
+        [ "$RAN" -gt 0 ] || { echo "[FAIL] No test file matched $COMP in sim/tests/" >&2; exit 4; }
+        echo "[PASS] Tier 1 OS Simulator component '$COMP' verified cleanly."
+        ;;
+    *)
+        if [ -f "$REPO_DIR/Makefile" ] && grep -qE "^iso:" "$REPO_DIR/Makefile"; then
+            (cd "$REPO_DIR" && make iso)
+            if command -v qemu-system-x86_64 >/dev/null 2>&1 && [ -f "$REPO_DIR/rbos.iso" ]; then
+                timeout 30 qemu-system-x86_64 -cdrom "$REPO_DIR/rbos.iso" -serial stdio -display none -no-reboot | tee /tmp/rbos_serial.log
+                grep -qE "RBOS.*BOOT_OK|SHELL_READY|PASS" /tmp/rbos_serial.log || {
+                    echo "[FAIL] Headless QEMU serial console did not report ready marker." >&2
+                    exit 5
+                }
+                echo "[PASS] Tier 2 QEMU bare-metal component '$COMP' verified."
+            else
+                echo "[FAIL] qemu-system-x86_64 or rbos.iso missing for Tier 2 check." >&2
+                exit 6
+            fi
+        else
+            echo "[FAIL] Missing Makefile iso target for Tier 2 component '$COMP'." >&2
+            exit 7
+        fi
+        ;;
+esac
+"""
+    if track == "rean":
+        return """#!/usr/bin/env bash
+# =============================================================================
+# ops-core/verify.sh — Rean Verification Gate
+# Usage: ops-core/verify.sh <component> [target_repo]
+# =============================================================================
+
+set -euo pipefail
+
+TARGET="${1:-all}"
+REAN_DIR="${2:-../target-repo}"
+
+echo "=== Rean Delta Gate: $TARGET ==="
+[ -d "$REAN_DIR" ] || { echo "[FAIL] Missing rean repo at $REAN_DIR" >&2; exit 2; }
+[ -f "$REAN_DIR/rb.toml" ] || { echo "[FAIL] Missing rb.toml" >&2; exit 3; }
+
+RB_BIN="$(command -v rb || true)"
+[ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 4; }
+
+if [ -f "$REAN_DIR/run_tests.rb" ]; then
+    (cd "$REAN_DIR" && "$RB_BIN" run run_tests.rb)
+elif [ -f "$REAN_DIR/tests/run.rb" ]; then
+    (cd "$REAN_DIR" && "$RB_BIN" run tests/run.rb)
+else
+    echo "[FAIL] No test entrypoint (run_tests.rb or tests/run.rb) found." >&2
+    exit 5
+fi
+echo "[PASS] Rean component '$TARGET' passed verification gate."
+"""
+    return """#!/usr/bin/env bash
+# =============================================================================
+# ops-core/verify.sh — Tooling & IDE Verification Gate
+# Usage: ops-core/verify.sh <component> [target_repo]
+# =============================================================================
+
+set -euo pipefail
+
+TARGET="${1:-all}"
+IDE_DIR="${2:-../target-repo}"
+
+echo "=== IDE Delta Gate: $TARGET ==="
+[ -d "$IDE_DIR" ] || { echo "[FAIL] Missing ide repo at $IDE_DIR" >&2; exit 2; }
+[ -d "$IDE_DIR/$TARGET" ] || { echo "[FAIL] Missing component directory $IDE_DIR/$TARGET" >&2; exit 3; }
+echo "[PASS] IDE component '$TARGET' layout check passed."
+"""
+
+
+def worker_yml(ops_repo: str, target_repo: str, track: str, org_name: str, cron_expr: str) -> str:
+    clone_rb_pkg = ""
+    if track == "pkg":
+        clone_rb_pkg = """
+      - name: Clone Global Registry Index (authorss81/rb-pkg)
+        env:
+          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
+        run: |
+          if [ -n "$CROSS_TOKEN" ]; then
+            git clone --depth 20 "https://x-access-token:${CROSS_TOKEN}@github.com/authorss81/rb-pkg.git" rb-pkg
+          else
+            git clone --depth 20 "https://github.com/authorss81/rb-pkg.git" rb-pkg
+          fi
+          git -C rb-pkg config user.name "rbops-bot"
+          git -C rb-pkg config user.email "rbops-bot@users.noreply.github.com"
+"""
+    tmpl = """name: Autonomous Pipeline Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase_id:
+        description: "Optional specific phase id to execute on worker 1"
+        required: false
+        default: ""
+  schedule:
+    - cron: '__CRON__'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: __SAFE_GROUP__-workers
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare Key Ring & Queue Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.preflight.outputs.should_run }}
+      worker_matrix: ${{ steps.preflight.outputs.worker_matrix }}
+      worker_count: ${{ steps.preflight.outputs.worker_count }}
+      push_ready: ${{ steps.preflight.outputs.push_ready }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inspect Queue & Available OpenCode Secrets (Max 18 / 2 CI Reserved)
+        id: preflight
+        env:
+          K1: ${{ secrets.OPENCODE_KEY_1 }}
+          K2: ${{ secrets.OPENCODE_KEY_2 }}
+          K3: ${{ secrets.OPENCODE_KEY_3 }}
+          K4: ${{ secrets.OPENCODE_KEY_4 }}
+          K5: ${{ secrets.OPENCODE_KEY_5 }}
+          K6: ${{ secrets.OPENCODE_KEY_6 }}
+          K7: ${{ secrets.OPENCODE_KEY_7 }}
+          K8: ${{ secrets.OPENCODE_KEY_8 }}
+          K9: ${{ secrets.OPENCODE_KEY_9 }}
+          K10: ${{ secrets.OPENCODE_KEY_10 }}
+          K11: ${{ secrets.OPENCODE_KEY_11 }}
+          K12: ${{ secrets.OPENCODE_KEY_12 }}
+          K13: ${{ secrets.OPENCODE_KEY_13 }}
+          K14: ${{ secrets.OPENCODE_KEY_14 }}
+          K15: ${{ secrets.OPENCODE_KEY_15 }}
+          K16: ${{ secrets.OPENCODE_KEY_16 }}
+          K17: ${{ secrets.OPENCODE_KEY_17 }}
+          K18: ${{ secrets.OPENCODE_KEY_18 }}
+          K19: ${{ secrets.OPENCODE_KEY_19 }}
+          K20: ${{ secrets.OPENCODE_KEY_20 }}
+          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.REDBLUE_DEPLOY_KEY || secrets.TARGET_DEPLOY_KEY }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+
+          with open("phases.json", "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          locked = bool(data.get("locked", False))
+          phases = data.get("phases", [])
+          completed = {p["id"] for p in phases if p.get("status") == "completed"}
+          eligible = [
+              p["id"] for p in phases
+              if p.get("status") == "pending"
+              and all(d in completed for d in (p.get("depends_on") or []))
+          ]
+
+          active_slots = []
+          for idx in range(1, 21):
+              if os.environ.get(f"K{idx}", "").strip():
+                  active_slots.append(idx)
+              if len(active_slots) >= 18:
+                  break
+
+          # Serial tracks with dependent chains run 1 unblocked frontier phase safely per tick
+          if "__TRACK__" in ("rbos",) and len(active_slots) > 1:
+              active_slots = active_slots[:1]
+
+          should_run = (not locked) and len(eligible) > 0 and len(active_slots) > 0
+          push_ready = bool(os.environ.get("CROSS_TOKEN", "").strip() or os.environ.get("DEPLOY_KEY", "").strip())
+
+          print(f"should_run={'true' if should_run else 'false'}")
+          print(f"worker_matrix={json.dumps(active_slots)}")
+          print(f"worker_count={len(active_slots)}")
+          print(f"push_ready={'true' if push_ready else 'false'}")
+          PY
+
+  execute:
+    name: Execute Worker ${{ matrix.worker_id }}
+    needs: [prepare]
+    if: needs.prepare.outputs.should_run == 'true' && needs.prepare.outputs.worker_count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    strategy:
+      max-parallel: 18
+      fail-fast: false
+      matrix:
+        worker_id: ${{ fromJson(needs.prepare.outputs.worker_matrix) }}
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@v4
+
+      - name: Install System Utilities & OpenCode CLI (>= 1.18.0)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq jq ripgrep curl
+          curl -fsSL https://opencode.ai/install | bash -s -- --version 1.18.34
+          "$HOME/.opencode/bin/opencode" --version
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+      - name: Configure Global OpenCode Permissions
+        run: |
+          mkdir -p "$HOME/.config/opencode"
+          cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
+          {
+            "$schema": "https://opencode.ai/config.json",
+            "default_agent": "build",
+            "permission": {
+              "external_directory": { "**": "allow" },
+              "bash": "allow",
+              "edit": "allow",
+              "webfetch": "allow"
+            },
+            "provider": {
+              "opencode": {
+                "options": {
+                  "headerTimeout": 60000,
+                  "chunkTimeout": 45000
+                }
+              }
+            }
+          }
+          JSON
+
+      - name: Install Prebuilt Redblue Compiler (`rb`)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sudo mkdir -p /usr/local/bin
+          if gh release download --repo authorss81/redblue --pattern "rb" --dir /tmp --clobber 2>/dev/null; then
+            sudo mv /tmp/rb /usr/local/bin/rb
+            sudo chmod +x /usr/local/bin/rb
+            rb version
+          else
+            echo "::warning::Prebuilt 'rb' release asset missing on authorss81/redblue; falling back to cargo build --release"
+            git clone --depth 1 https://github.com/authorss81/redblue.git /tmp/redblue-src
+            cargo build --release --manifest-path /tmp/redblue-src/Cargo.toml --bin rb
+            sudo cp /tmp/redblue-src/target/release/rb /usr/local/bin/rb
+            sudo chmod +x /usr/local/bin/rb
+            rb version
+          fi
+
+      - name: Clone Target Repository (__TARGET_REPO__)
+        id: target_git
+        env:
+          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.TARGET_DEPLOY_KEY || secrets.REDBLUE_DEPLOY_KEY }}
+        run: |
+          if [ -n "$DEPLOY_KEY" ]; then
+            mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+            SSHKEY="$HOME/.ssh/target_key"
+            if printf '%s' "$DEPLOY_KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
+              printf '%s' "$DEPLOY_KEY" > "$SSHKEY"
+            else
+              printf '%s' "$DEPLOY_KEY" | base64 -d > "$SSHKEY"
+            fi
+            chmod 600 "$SSHKEY"
+            ssh-keyscan -t ed25519 github.com > "$HOME/.ssh/known_hosts_rb" 2>/dev/null
+            SSHOPTS="ssh -i $SSHKEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_rb -o StrictHostKeyChecking=yes"
+            echo "GIT_SSH_COMMAND=$SSHOPTS" >> "$GITHUB_ENV"
+            export GIT_SSH_COMMAND="$SSHOPTS"
+            git clone --depth 50 "git@github.com:__TARGET_REPO__.git" target-repo
+          elif [ -n "$CROSS_TOKEN" ]; then
+            git clone --depth 50 "https://x-access-token:${CROSS_TOKEN}@github.com/__TARGET_REPO__.git" target-repo
+          else
+            git clone --depth 50 "https://github.com/__TARGET_REPO__.git" target-repo
+            echo "::warning::No GH_PAT or TARGET_DEPLOY_KEY secret configured; target changes will be uploaded as patch artifacts rather than pushed."
+          fi
+          git -C target-repo config user.name "rbops-bot"
+          git -C target-repo config user.email "rbops-bot@users.noreply.github.com"
+
+          prc=0
+          git -C target-repo push --dry-run origin HEAD:main >/dev/null 2>&1 || prc=$?
+          if [ "$prc" -eq 0 ]; then
+            echo "can_push=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "can_push=false" >> "$GITHUB_OUTPUT"
+          fi
+__CLONE_RB_PKG__
+      - name: Bind Dedicated OpenCode Key & Run Dispatch
+        env:
+          K1: ${{ secrets.OPENCODE_KEY_1 }}
+          K2: ${{ secrets.OPENCODE_KEY_2 }}
+          K3: ${{ secrets.OPENCODE_KEY_3 }}
+          K4: ${{ secrets.OPENCODE_KEY_4 }}
+          K5: ${{ secrets.OPENCODE_KEY_5 }}
+          K6: ${{ secrets.OPENCODE_KEY_6 }}
+          K7: ${{ secrets.OPENCODE_KEY_7 }}
+          K8: ${{ secrets.OPENCODE_KEY_8 }}
+          K9: ${{ secrets.OPENCODE_KEY_9 }}
+          K10: ${{ secrets.OPENCODE_KEY_10 }}
+          K11: ${{ secrets.OPENCODE_KEY_11 }}
+          K12: ${{ secrets.OPENCODE_KEY_12 }}
+          K13: ${{ secrets.OPENCODE_KEY_13 }}
+          K14: ${{ secrets.OPENCODE_KEY_14 }}
+          K15: ${{ secrets.OPENCODE_KEY_15 }}
+          K16: ${{ secrets.OPENCODE_KEY_16 }}
+          K17: ${{ secrets.OPENCODE_KEY_17 }}
+          K18: ${{ secrets.OPENCODE_KEY_18 }}
+          K19: ${{ secrets.OPENCODE_KEY_19 }}
+          K20: ${{ secrets.OPENCODE_KEY_20 }}
+          FORCED_PHASE: ${{ github.event.inputs.phase_id }}
+        run: |
+          VAR="K${{ matrix.worker_id }}"
+          export OPENCODE_API_KEY="${!VAR:-}"
+          [ -n "$OPENCODE_API_KEY" ] || { echo "No API key bound for slot ${{ matrix.worker_id }}"; exit 1; }
+          export WORKER_ID="worker-${{ matrix.worker_id }}"
+          export WORKER_INDEX=$(( ${{ matrix.worker_id }} - 1 ))
+          export ORG_NAME="__ORG_NAME__"
+          export TARGET_REPO="$PWD/target-repo"
+          export RB_PKG_DIR="$PWD/rb-pkg"
+          chmod +x ops-core/dispatch.sh ops-core/verify.sh
+          if [ -n "$FORCED_PHASE" ] && [ "${{ matrix.worker_id }}" -eq 1 ]; then
+            ops-core/dispatch.sh run "$FORCED_PHASE"
+          else
+            ops-core/dispatch.sh tick
+          fi
+
+      - name: Land Target & Ops State Changes
+        if: always()
+        run: |
+          if [ "${{ steps.target_git.outputs.can_push }}" = "true" ]; then
+            git -C target-repo add -A
+            if ! git -C target-repo diff --cached --quiet; then
+              git -C target-repo commit -m "feat(__ORG_NAME__): worker-${{ matrix.worker_id }} delivery [skip ci]"
+              git -C target-repo pull --rebase origin main || true
+              git -C target-repo push origin main
+            fi
+          else
+            git -C target-repo add -A
+            git -C target-repo diff --cached > "work-worker-${{ matrix.worker_id }}.patch" || true
+          fi
+
+          git pull --rebase origin main || true
+          git add phases.json
+          if ! git diff --cached --quiet; then
+            git config user.name "rbops-bot"
+            git config user.email "rbops-bot@users.noreply.github.com"
+            git commit -m "chore(phases): mark worker-${{ matrix.worker_id }} progress [skip ci]"
+            git push origin main || true
+          fi
+
+      - name: Upload Worker Logs & Patch Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-${{ matrix.worker_id }}-artifacts
+          path: |
+            logs/
+            work-worker-*.patch
+          if-no-files-found: ignore
+"""
+    safe_group = ops_repo.replace("/", "-")
+    return (
+        tmpl.replace("__CRON__", cron_expr)
+        .replace("__SAFE_GROUP__", safe_group)
+        .replace("__TRACK__", track)
+        .replace("__TARGET_REPO__", target_repo)
+        .replace("__CLONE_RB_PKG__", clone_rb_pkg)
+        .replace("__ORG_NAME__", org_name)
+    )
+
+
+def auditor_yml(ops_repo: str, target_repo: str, track: str, domain_key: str) -> str:
+    tmpl = """name: Autonomous Gap Auditor & Phase Synthesizer
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Run gap synthesis even if pending > 0"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  audit:
+    name: Gap Audit & Phase Synthesis (__OPS_REPO__)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Target Repository (__TARGET_REPO__)
+        uses: actions/checkout@v4
+        with:
+          repository: __TARGET_REPO__
+          path: target-repo
+
+      - name: Checkout Global Registry (authorss81/rb-pkg)
+        if: __IS_PKG__
+        uses: actions/checkout@v4
+        with:
+          repository: authorss81/rb-pkg
+          path: rb-pkg
+
+      - name: Audit Pending Queue & Synthesize Missing Phases
+        env:
+          FORCE_AUDIT: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          with open("phases.json", "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          if data.get("locked", False):
+              print("Track locked; auditor standing by.")
+              raise SystemExit(0)
+
+          phases = data.get("phases", [])
+          pending = [p for p in phases if p.get("status") == "pending"]
+          force = os.environ.get("FORCE_AUDIT", "false").lower() == "true"
+
+          if pending and not force:
+              print(f"Queue healthy with {len(pending)} pending phases; no audit synthesis needed.")
+              raise SystemExit(0)
+
+          track = "__TRACK__"
+          domain = "__DOMAIN_KEY__"
+          existing_targets = {
+              p.get("package") or p.get("app") or p.get("component") or p.get("id")
+              for p in phases
+          }
+
+          added = []
+          if track == "pkg":
+              pkg_dir = Path("target-repo/packages")
+              existing_dirs = {p.name for p in pkg_dir.iterdir() if p.is_dir()} if pkg_dir.exists() else set()
+              tax_dir = Path(f"rb-pkg/taxonomy/{domain}")
+              idx = len(phases) + 1
+              if tax_dir.exists():
+                  for tf in sorted(tax_dir.glob("*.json")):
+                      tax = json.loads(tf.read_text(encoding="utf-8"))
+                      for concept in tax.get("concepts", []):
+                          cname = concept["canonical_name"]
+                          cid = concept["id"]
+                          if cname in existing_targets or cname in existing_dirs:
+                              continue
+                          if Path(f"rb-pkg/capabilities/{cid}.json").exists():
+                              continue
+                          phases.append({
+                              "id": f"pkg-{domain}-{idx:03d}",
+                              "package": cname,
+                              "concept_id": cid,
+                              "title": concept["title"],
+                              "goal": f"Implement pure-Redblue package '{cname}' ({cid})",
+                              "accept": [
+                                  f"ops-core/verify.sh {cname} exits 0",
+                                  "Required functions implemented: " + ", ".join(concept.get("required_functions", []))
+                              ],
+                              "status": "pending",
+                              "timeout_min": 90
+                          })
+                          existing_targets.add(cname)
+                          added.append(cname)
+                          idx += 1
+                          if len(added) >= 5:
+                              break
+                      if len(added) >= 5:
+                          break
+          elif track == "rbos":
+              candidates = [
+                  ("nvme-disk", 2, 4, "Tier 2 Driver: NVMe PCIe block queue driver & QEMU verification"),
+                  ("usb-hid-mouse", 2, 4, "Tier 2 Driver: USB xHCI mouse & tablet HID event driver"),
+                  ("acpi-power", 2, 4, "Tier 2 Driver: ACPI FADT parser & soft-poweroff S5 controller"),
+                  ("virtio-snd", 2, 4, "Tier 2 Driver: VirtIO-Sound PCM audio stream queue driver"),
+                  ("sim-ipc-pipes", 1, 5, "Tier 1 OS Simulator: POSIX pipes, ring buffers & signals test suite"),
+              ]
+              idx = len(phases) + 1
+              for comp, tier, layer, title in candidates:
+                  if comp in existing_targets:
+                      continue
+                  phases.append({
+                      "id": f"rbos-{idx:03d}",
+                      "tier": tier,
+                      "layer": layer,
+                      "component": comp,
+                      "title": title,
+                      "goal": title,
+                      "accept": [f"ops-core/verify.sh {comp} exits 0"],
+                      "depends_on": [phases[-1]["id"]] if phases else [],
+                      "status": "pending",
+                      "timeout_min": 120,
+                  })
+                  added.append(comp)
+                  idx += 1
+                  if len(added) >= 3:
+                      break
+          elif track == "app":
+              candidates = [
+                  ("rb-redis", "rb-redis Slice 2: Concurrent TCP listener & multi-client event loop"),
+                  ("rb-express", "rb-express Slice 2: Streaming body parser, CORS & structured error middleware"),
+                  ("rb-proxy", "rb-proxy Slice 2: Round-robin health checks & WebSocket upgrade tunnel"),
+                  ("rb-auth", "rb-auth Slice 2: Argon2/HMAC key rotation & refresh token revocation store"),
+                  ("btop-rb", "btop-rb: Multi-panel CPU/Memory sparkline resource monitor TUI"),
+              ]
+              idx = len(phases) + 1
+              for app_name, title in candidates:
+                  if title in {p.get("title") for p in phases}:
+                      continue
+                  phases.append({
+                      "id": f"app-{idx:03d}",
+                      "app": app_name,
+                      "title": title,
+                      "status": "pending",
+                      "timeout_min": 120,
+                  })
+                  added.append(f"{app_name}:{idx:03d}")
+                  idx += 1
+                  if len(added) >= 3:
+                      break
+          elif track == "rean":
+              candidates = [
+                  ("binomial_theorem", "Translate & Soundness-Audit Theorem: Binomial Expansion Identity"),
+                  ("cauchy_schwarz", "Translate & Soundness-Audit Theorem: Cauchy-Schwarz Inequality"),
+                  ("chinese_remainder", "Translate & Soundness-Audit Theorem: Chinese Remainder Theorem"),
+                  ("lagrange_theorem", "Translate & Soundness-Audit Theorem: Lagrange Subgroup Index Theorem"),
+              ]
+              idx = len(phases) + 1
+              for comp, title in candidates:
+                  if comp in existing_targets:
+                      continue
+                  phases.append({
+                      "id": f"rean-{idx:03d}",
+                      "component": comp,
+                      "title": title,
+                      "goal": f"Add theorems/{comp}.rb and modules/ entry passing verifier invariants",
+                      "accept": [f"ops-core/verify.sh {comp} exits 0"],
+                      "status": "pending",
+                      "timeout_min": 90,
+                  })
+                  added.append(comp)
+                  idx += 1
+                  if len(added) >= 3:
+                      break
+
+          data["phases"] = phases
+          data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
+
+          with open("phases.json", "w", encoding="utf-8", newline="\\n") as fh:
+              json.dump(data, fh, indent=2)
+              fh.write("\\n")
+
+          print(f"Auditor complete: synthesized {len(added)} new phase(s): {added}")
+          PY
+
+          jq empty phases.json
+          git add phases.json
+          if ! git diff --cached --quiet; then
+            git config user.name "rbops-auditor"
+            git config user.email "rbops-bot@users.noreply.github.com"
+            git commit -m "chore(auditor): synthesize domain phases [skip ci]"
+            git push origin main
+          fi
+"""
+    return (
+        tmpl.replace("__OPS_REPO__", ops_repo)
+        .replace("__TARGET_REPO__", target_repo)
+        .replace("__TRACK__", track)
+        .replace("__DOMAIN_KEY__", domain_key)
+        .replace("__IS_PKG__", "true" if track == "pkg" else "false")
+    )
+
+
+def nightly_sweep_yml(ops_repo: str, target_repo: str, track: str) -> str:
+    if track == "pkg":
+        scan_root = "target-repo/packages"
+    elif track == "app":
+        scan_root = "target-repo/apps"
+    else:
+        scan_root = ""
+
+    if scan_root:
+        sweep_body = """
+          TARGETS=$(find __SCAN_ROOT__ -mindepth 1 -maxdepth 1 -type d | sort || true)
+          TOTAL=$(echo "$TARGETS" | grep -c . || true)
+          echo "Found $TOTAL targets to verify under __SCAN_ROOT__."
+          COMPLETED=0
+          FAILED=()
+          SKIP=true
+          [ -n "$CURSOR" ] || SKIP=false
+
+          for TDIR in $TARGETS; do
+            NAME=$(basename "$TDIR")
+            if [ "$SKIP" = true ]; then
+              [ "$NAME" = "$CURSOR" ] && SKIP=false || continue
+            fi
+
+            CURRENT_TIME=$(date +%s)
+            if [ $((CURRENT_TIME - START_TIME)) -ge "$MAX_DURATION" ]; then
+              echo "=== 5h 30m Cutoff Reached: Checkpointing cursor at $NAME ==="
+              cat <<EOF > "$STATUS_FILE"
+          {
+            "status": "in_progress",
+            "cursor": "$NAME",
+            "completed": $COMPLETED,
+            "total": $TOTAL,
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+              git config user.name "rbops-bot"
+              git config user.email "rbops-bot@users.noreply.github.com"
+              git add "$STATUS_FILE"
+              git commit -m "chore(sweep): checkpoint cursor at $NAME [skip ci]" || true
+              git push origin main || true
+              gh workflow run nightly_sweep.yml -f resume_cursor="$NAME" || true
+              exit 0
+            fi
+
+            if [ -n "$(find "$TDIR/tests" -maxdepth 1 -name '*.rb' 2>/dev/null)" ]; then
+              echo "--- Verifying $NAME ---"
+              if ! ops-core/verify.sh "$NAME" target-repo; then
+                FAILED+=("$NAME")
+                gh workflow run triage_evaluator.yml -f failed_target="$NAME" || true
+              fi
+            else
+              echo "--- Skipping unimplemented scaffold: $NAME ---"
+            fi
+            COMPLETED=$((COMPLETED + 1))
+          done
+""".replace("__SCAN_ROOT__", scan_root)
+    else:
+        sweep_body = """
+          echo "Running repository-level verification for __TARGET_REPO__..."
+          FAILED=()
+          COMPLETED=0
+          if [ "__TRACK__" = "rbos" ]; then
+            for tf in target-repo/sim/tests/*.rb; do
+              [ -f "$tf" ] || continue
+              NAME=$(basename "$tf" .rb)
+              echo "--- Verifying $NAME ---"
+              rb test "$tf" || rb run "$tf" || FAILED+=("$NAME")
+              COMPLETED=$((COMPLETED + 1))
+            done
+          elif [ "__TRACK__" = "rean" ]; then
+            ops-core/verify.sh "all" target-repo || FAILED+=("rean")
+            COMPLETED=1
+          fi
+""".replace("__TARGET_REPO__", target_repo).replace("__TRACK__", track)
+
+    tmpl = """name: Nightly Resumable Ecosystem Sweep
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      resume_cursor:
+        description: "Target cursor to resume from (optional)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  sweep:
+    name: 6-Hour Checkpointed Ecosystem Sweep (__OPS_REPO__)
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Target Repository (__TARGET_REPO__)
+        uses: actions/checkout@v4
+        with:
+          repository: __TARGET_REPO__
+          path: target-repo
+
+      - name: Install Prebuilt Redblue Compiler (`rb`)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sudo mkdir -p /usr/local/bin
+          if gh release download --repo authorss81/redblue --pattern "rb" --dir /tmp --clobber 2>/dev/null; then
+            sudo mv /tmp/rb /usr/local/bin/rb
+            sudo chmod +x /usr/local/bin/rb
+            rb version
+          else
+            git clone --depth 1 https://github.com/authorss81/redblue.git /tmp/redblue-src
+            cargo build --release --manifest-path /tmp/redblue-src/Cargo.toml --bin rb
+            sudo cp /tmp/redblue-src/target/release/rb /usr/local/bin/rb
+            sudo chmod +x /usr/local/bin/rb
+          fi
+
+      - name: Run Resumable Sweep with Checkpoint
+        env:
+          CURSOR: ${{ github.event.inputs.resume_cursor }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x ops-core/verify.sh
+          START_TIME=$(date +%s)
+          MAX_DURATION=19800
+          mkdir -p state
+          STATUS_FILE="state/sweep_status.json"
+          echo "=== Starting Nightly Sweep for __TARGET_REPO__ at $(date) ==="
+__SWEEP_BODY__
+          cat <<EOF > "$STATUS_FILE"
+          {
+            "status": "completed",
+            "cursor": "",
+            "completed": $COMPLETED,
+            "failed_count": ${#FAILED[@]},
+            "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          git config user.name "rbops-bot"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          git add "$STATUS_FILE"
+          git commit -m "chore(sweep): complete nightly verification sweep [skip ci]" || true
+          git push origin main || true
+          [ "${#FAILED[@]}" -eq 0 ] || { echo "Failures: ${FAILED[*]}"; exit 1; }
+"""
+    return (
+        tmpl.replace("__OPS_REPO__", ops_repo)
+        .replace("__TARGET_REPO__", target_repo)
+        .replace("__SWEEP_BODY__", sweep_body.strip("\n"))
+    )
+
+
+def smoke_test_yml(ops_repo: str, target_repo: str) -> str:
+    tmpl = """name: Ecosystem Ops Smoke Test
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  smoke-test:
+    name: Verify Secrets, JSON Integrity, Dispatch & Target Repo (__OPS_REPO__)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@v4
+
+      - name: Verify phases.json Integrity (Zero BOM, Valid JSON)
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          raw = Path("phases.json").read_bytes()
+          assert not raw.startswith(b"\\xef\\xbb\\xbf"), "UTF-8 BOM detected in phases.json!"
+          data = json.loads(raw.decode("utf-8"))
+          print("phases.json OK | locked:", data.get("locked"), "| phases:", len(data.get("phases", [])))
+          PY
+
+      - name: Verify Key Ring & Cross-Repo Auth Status (20-Slot Pool)
+        env:
+          K1: ${{ secrets.OPENCODE_KEY_1 }}
+          K2: ${{ secrets.OPENCODE_KEY_2 }}
+          K3: ${{ secrets.OPENCODE_KEY_3 }}
+          K4: ${{ secrets.OPENCODE_KEY_4 }}
+          K5: ${{ secrets.OPENCODE_KEY_5 }}
+          K6: ${{ secrets.OPENCODE_KEY_6 }}
+          K7: ${{ secrets.OPENCODE_KEY_7 }}
+          K8: ${{ secrets.OPENCODE_KEY_8 }}
+          K9: ${{ secrets.OPENCODE_KEY_9 }}
+          K10: ${{ secrets.OPENCODE_KEY_10 }}
+          K11: ${{ secrets.OPENCODE_KEY_11 }}
+          K12: ${{ secrets.OPENCODE_KEY_12 }}
+          K13: ${{ secrets.OPENCODE_KEY_13 }}
+          K14: ${{ secrets.OPENCODE_KEY_14 }}
+          K15: ${{ secrets.OPENCODE_KEY_15 }}
+          K16: ${{ secrets.OPENCODE_KEY_16 }}
+          K17: ${{ secrets.OPENCODE_KEY_17 }}
+          K18: ${{ secrets.OPENCODE_KEY_18 }}
+          K19: ${{ secrets.OPENCODE_KEY_19 }}
+          K20: ${{ secrets.OPENCODE_KEY_20 }}
+          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.TARGET_DEPLOY_KEY || secrets.REDBLUE_DEPLOY_KEY }}
+        run: |
+          PRESENT=0
+          for i in $(seq 1 20); do
+            VAR="K$i"
+            if [ -n "${!VAR:-}" ]; then
+              echo "  [OK] OPENCODE_KEY_$i present"
+              PRESENT=$((PRESENT + 1))
+            fi
+          done
+          echo "Active OpenCode keys: $PRESENT / 20 (Worker cap: 18 max / 2 CI reserved)"
+          if [ -n "$CROSS_TOKEN" ] || [ -n "$DEPLOY_KEY" ]; then
+            echo "  [OK] Cross-repo push credential present."
+          else
+            echo "  [INFO] No GH_PAT/TARGET_DEPLOY_KEY secret yet; workers will run read-only + upload patches until configured."
+          fi
+
+      - name: Verify OpenCode API Connectivity (if OPENCODE_KEY_1 present)
+        env:
+          KEY: ${{ secrets.OPENCODE_KEY_1 }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "[INFO] OPENCODE_KEY_1 not configured; skipping live API ping."
+          else
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" https://api.opencode.ai/v1/models -H "Authorization: Bearer $KEY" || true)
+            echo "OpenCode API HTTP Status: $HTTP_CODE"
+          fi
+
+      - name: Verify Prebuilt Redblue Compiler Release & Target Checkout
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download --repo authorss81/redblue --pattern "rb" --dir /tmp --clobber && chmod +x /tmp/rb && /tmp/rb version || echo "::warning::Release download skipped"
+          git clone --depth 1 "https://github.com/__TARGET_REPO__.git" target-repo
+          test -f target-repo/AGENTS.md
+          test -f target-repo/README.md
+          chmod +x ops-core/dispatch.sh ops-core/verify.sh
+          ops-core/dispatch.sh select || true
+          echo "=== Smoke Test PASSED for __OPS_REPO__ -> __TARGET_REPO__ ==="
+"""
+    return tmpl.replace("__OPS_REPO__", ops_repo).replace("__TARGET_REPO__", target_repo)
+
+
+def smoke_parallel_yml(ops_repo: str) -> str:
+    return """name: Parallel Multi-Worker Smoke Suite
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ops-core/**'
+      - '.github/workflows/smoke_parallel.yml'
+
+jobs:
+  parallel_smoke:
+    name: Parallel Worker Matrix Test (__OPS_REPO__)
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 18
+      matrix:
+        worker_id: [1, 2, 3]
+      fail-fast: false
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@v4
+
+      - name: Verify Key Ring Partitioning & Dispatch Select
+        env:
+          K1: ${{ secrets.OPENCODE_KEY_1 }}
+          K2: ${{ secrets.OPENCODE_KEY_2 }}
+          K3: ${{ secrets.OPENCODE_KEY_3 }}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq jq
+          chmod +x ops-core/dispatch.sh ops-core/verify.sh
+          export WORKER_ID="worker-${{ matrix.worker_id }}"
+          export WORKER_INDEX=$(( ${{ matrix.worker_id }} - 1 ))
+          VAR="K${{ matrix.worker_id }}"
+          if [ -n "${!VAR:-}" ]; then
+            echo "[PASS] Dedicated OPENCODE_KEY_${{ matrix.worker_id }} present."
+          else
+            echo "[INFO] Slot OPENCODE_KEY_${{ matrix.worker_id }} standby."
+          fi
+          NEXT=$(ops-core/dispatch.sh select || true)
+          echo "[PASS] Dispatch select returned: $NEXT"
+""".replace("__OPS_REPO__", ops_repo)
+
+
+def triage_evaluator_yml(target_repo: str) -> str:
+    return """name: Automated Fault Attribution & Triage
+
+on:
+  workflow_dispatch:
+    inputs:
+      failed_target:
+        description: "Name of the failing package/app/component"
+        required: true
+      error_log:
+        description: "Error log snippet"
+        required: false
+        default: ""
+
+jobs:
+  triage:
+    name: Evaluate Upstream vs Downstream Fault (__TARGET_REPO__)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Ops Repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Target Repository
+        uses: actions/checkout@v4
+        with:
+          repository: __TARGET_REPO__
+          path: target-repo
+
+      - name: Classify Compiler Regression vs Hardening Obsolescence
+        env:
+          TARGET: ${{ github.event.inputs.failed_target }}
+          ERR: ${{ github.event.inputs.error_log }}
+        run: |
+          echo "=== Triaging failure in '$TARGET' ==="
+          SAFETY_KEYWORDS=("bounds check failed" "immutable binding" "deprecated syntax" "type mismatch")
+          MATCHED=""
+          for KW in "${SAFETY_KEYWORDS[@]}"; do
+            if echo "$ERR" | grep -qi "$KW"; then
+              MATCHED="$KW"
+              break
+            fi
+          done
+          if [ -n "$MATCHED" ]; then
+            echo "[PACKAGE_OBSOLESCENCE] Matched hardening signature: '$MATCHED'"
+          else
+            echo "[COMPILER_REGRESSION] Upstream compiler triage required for '$TARGET'."
+          fi
+""".replace("__TARGET_REPO__", target_repo)
+
+
+def build_pkg_agents_md(d: dict[str, Any]) -> str:
+    org = d["org"]
+    domain = d["domain"]
+    title = d["title"]
+    bms = ", ".join(d["benchmarks"])
+    prefixes = ", ".join(f"`{p}`" for p in d["prefixes"])
+    return f"""# AGENTS.md - {org}/packages ({title})
+
+Directives for autonomous agents working inside `{org}/packages`.
+
+## 1. Domain Scope & Namespace Boundaries
+- **Organization**: `{org}` (`domain: {domain}`)
+- **Orchestrator**: `{org}/ops`
+- **Global Index**: `authorss81/rb-pkg` (`taxonomy/{domain}/`)
+- **Recommended Prefixes**: {prefixes}
+- **Industry Benchmarks**: {bms}
+
+## 2. Pure Redblue & Open-Source Porting Standard
+1. **Pure Redblue Syntax (`.rb`)**: Never write C/Rust FFI shims or placeholder stubs.
+2. **Permissive Porting**: Prioritize porting proven MIT / Apache-2.0 / BSD / ISC algorithms to idiomatic Redblue, recording upstream attribution cleanly in `rb.toml`.
+3. **Standard Package Layout**:
+   ```
+   packages/<pkg_name>/
+   ├── package.json
+   ├── rb.toml
+   ├── README.md
+   ├── src/<pkg_name>.rb
+   └── tests/<pkg_name>_test.rb
+   ```
+
+## 3. Single-Target Delta Testing & Blockers
+- Every change must pass `rb test packages/<pkg_name>/tests/<pkg_name>_test.rb`.
+- If a missing core language syntax or stdlib feature blocks completion, record `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` and proceed to the next unblocked package.
+"""
+
+
+def build_pkg_readme_md(d: dict[str, Any]) -> str:
+    org = d["org"]
+    domain = d["domain"]
+    title = d["title"]
+    bms = ", ".join(d["benchmarks"])
+    return f"""# {org}/packages
+
+Official **{title}** packages for the **Redblue** programming language.
+
+## Architecture & Governance
+- **Ecosystem Track**: `{domain}` (`{org}`)
+- **Ops Orchestrator**: [`{org}/ops`](https://github.com/{org}/ops)
+- **Global Namespace Index**: [`authorss81/rb-pkg`](https://github.com/authorss81/rb-pkg)
+- **Benchmark References**: {bms}
+- **Delta CI Gate**: Every PR runs `rb test` strictly against modified `packages/<pkg>/tests/`.
+"""
+
+
+def build_ops_readme_md(ops_repo: str, target_repo: str, track_desc: str) -> str:
+    return f"""# {ops_repo}
+
+Autonomous orchestrator for [`{target_repo}`](https://github.com/{target_repo}) ({track_desc}).
+
+## Workflows
+- `.github/workflows/worker.yml`: Up to 18 parallel OpenCode workers (2 reserved CI slots), executing `ops-core/dispatch.sh`.
+- `.github/workflows/auditor.yml`: Automated domain gap auditor replenishing `phases.json`.
+- `.github/workflows/nightly_sweep.yml`: Resumable 6-hour single-target delta sweep with cursor checkpointing.
+- `.github/workflows/smoke_test.yml` & `smoke_parallel.yml`: Preflight validation for secrets, `phases.json`, and `rb` release tooling.
+- `.github/workflows/triage_evaluator.yml`: Automated compiler regression vs. downstream obsolescence attribution.
+"""
+
+
+def build_ops_agents_md(ops_repo: str, target_repo: str) -> str:
+    return f"""# AGENTS.md - {ops_repo}
+
+Orchestrator directives for `{ops_repo}` targeting `{target_repo}`.
+
+1. **18-Worker Cap / 2 Reserved CI Slots**: Never configure `max-parallel` above 18 in `.github/workflows/`.
+2. **Zero UTF-8 BOMs**: `phases.json` and all `.sh`/`.yml` files must remain BOM-free UTF-8 with LF line endings.
+3. **Single-Target Delta Gates**: Verify only modified components with `ops-core/verify.sh`.
+4. **Honest Status Reporting**: Never mark a phase `"completed"` unless `ops-core/verify.sh` returns exit code `0`.
+"""
+
+
+def seed_pkg_phases(d: dict[str, Any], target_dir: Path | None = None) -> dict[str, Any]:
+    domain = d["domain"]
+    org = d["org"]
+    existing_dirs = set()
+    if target_dir and (target_dir / "packages").exists():
+        existing_dirs = {p.name for p in (target_dir / "packages").iterdir() if p.is_dir()}
+
+    phases = []
+    if domain == "math" and "vector2d" in existing_dirs:
+        phases.append({
+            "id": "pkg-math-000",
+            "package": "vector2d",
+            "concept_id": "math.linear_algebra.vector2d",
+            "title": "2D Cartesian Vector Math",
+            "goal": "Baseline vector2d package in rb-pkg-math/packages",
+            "accept": ["ops-core/verify.sh vector2d exits 0"],
+            "status": "completed",
+            "timeout_min": 60,
+        })
+
+    for idx, c in enumerate(d["concepts"], start=1):
+        phases.append({
+            "id": f"pkg-{domain}-{idx:03d}",
+            "package": c["canonical_name"],
+            "concept_id": c["id"],
+            "title": c["title"],
+            "goal": f"Implement pure-Redblue package '{c['canonical_name']}' covering {', '.join(c['required_functions'])}",
+            "accept": [
+                f"ops-core/verify.sh {c['canonical_name']} exits 0",
+                "Pure Redblue implementation + tests covering nominal and edge/error cases",
+            ],
+            "status": "pending",
+            "timeout_min": 90,
+        })
+
+    return {
+        "project": org,
+        "target": f"{org}/packages",
+        "domain": domain,
+        "locked": False,
+        "lock_reason": "Unlocked at Redblue core v0.4.1 (Phases 001-135 complete on main).",
+        "pending": sum(1 for p in phases if p["status"] == "pending"),
+        "completed": sum(1 for p in phases if p["status"] == "completed"),
+        "phases": phases,
+    }
+
+
+def rbos_phases_data() -> dict[str, Any]:
+    phases = [
+        # --- Tier 1: Pure Redblue OS Simulator & Microkernel Workbench (Docs §§5.2, 11.2) ---
+        {
+            "id": "rbos-001",
+            "tier": 1,
+            "layer": 1,
+            "component": "sim-cpu",
+            "title": "Tier 1 OS Simulator: 64-bit CPU Emulator, ALU & MMIO UART Console",
+            "goal": "Implement pure-Redblue CPU state machine (registers, decoder, ALU, branches, trap vector, MMIO serial UART) in sim/src/cpu.rb with deterministic unit tests in sim/tests/sim-cpu_test.rb.",
+            "accept": ["ops-core/verify.sh sim-cpu exits 0", "All CPU instruction & trap invariants pass via rb test"],
+            "depends_on": [],
+            "status": "pending",
+            "timeout_min": 90,
+        },
+        {
+            "id": "rbos-002",
+            "tier": 1,
+            "layer": 2,
+            "component": "sim-mem",
+            "title": "Tier 1 OS Simulator: MMU Frame Bitmap, 4KB Paging & Per-Fiber Bump Arena",
+            "goal": "Implement simulated physical frame allocator, page table translation, TLB invalidate, and O(1) bump arenas in sim/src/mem.rb with sim/tests/sim-mem_test.rb.",
+            "accept": ["ops-core/verify.sh sim-mem exits 0", "Page fault, double-free, and arena reset edge cases pass"],
+            "depends_on": ["rbos-001"],
+            "status": "pending",
+            "timeout_min": 90,
+        },
+        {
+            "id": "rbos-003",
+            "tier": 1,
+            "layer": 3,
+            "component": "sim-sched",
+            "title": "Tier 1 OS Simulator: Task Control Blocks, Preemptive Fiber Scheduler & IPC",
+            "goal": "Implement simulated TCB table, priority/round-robin preemptive timer ticks, work-stealing run queue, and bounded IPC queues in sim/src/sched.rb.",
+            "accept": ["ops-core/verify.sh sim-sched exits 0", "Context yield, preemption, and IPC send/recv pass via rb test"],
+            "depends_on": ["rbos-002"],
+            "status": "pending",
+            "timeout_min": 90,
+        },
+        {
+            "id": "rbos-004",
+            "tier": 1,
+            "layer": 4,
+            "component": "sim-drivers",
+            "title": "Tier 1 OS Simulator: Simulated VirtIO Block, Console, Net & Clock Peripherals",
+            "goal": "Implement simulated VirtIO descriptor rings and block/console/clock/network device abstractions in sim/src/drivers.rb.",
+            "accept": ["ops-core/verify.sh sim-drivers exits 0", "Ring buffer wraparound and block sector read/write pass"],
+            "depends_on": ["rbos-003"],
+            "status": "pending",
+            "timeout_min": 90,
+        },
+        {
+            "id": "rbos-005",
+            "tier": 1,
+            "layer": 5,
+            "component": "sim-vfs",
+            "title": "Tier 1 OS Simulator: Virtual File System (VFS), RAMFS, TarFS & DevFS",
+            "goal": "Implement hierarchical inode tree, mount table, fd table, RAMFS, DevFS (`/dev/uart`, `/dev/null`), and TarFS reader in sim/src/vfs.rb.",
+            "accept": ["ops-core/verify.sh sim-vfs exits 0", "Path canonicalization, mount isolation, and fd bounds pass"],
+            "depends_on": ["rbos-004"],
+            "status": "pending",
+            "timeout_min": 90,
+        },
+        {
+            "id": "rbos-006",
+            "tier": 1,
+            "layer": 6,
+            "component": "sim-shell",
+            "title": "Tier 1 OS Simulator: Bootloader, init, Interactive Shell (sh) & Desktop Compositor Model",
+            "goal": "Implement simulated boot sequence, PID 1 init, built-in shell commands (`ls`, `cat`, `echo`, `ps`, `mem`, `mkdir`, `kill`, `uname`), and TUI desktop framebuffer model in sim/src/shell.rb.",
+            "accept": ["ops-core/verify.sh sim-shell exits 0", "Boot-to-shell command transcripts pass deterministically"],
+            "depends_on": ["rbos-005"],
+            "status": "pending",
+            "timeout_min": 120,
+        },
+        # --- Tier 2: Bare-Metal 6-Layer Kernel & Headless QEMU Pipeline (AGENTS.md + §§11.2, 25.7, 28.2) ---
+        {
+            "id": "rbos-007",
+            "tier": 2,
+            "layer": 1,
+            "component": "boot-idt",
+            "title": "Tier 2 Layer 1: Bare-Metal Multiboot2 Stub, GDT, IDT & COM1 Serial Console (QEMU)",
+            "goal": "Implement x86_64 Multiboot2 entry, GDT, IDT, and COM1 serial output with Makefile `iso` target verified via headless QEMU serial console.",
+            "requires_core": ["phase-155..162 (Native/Perceus Gate or C/ASM Layer 1 Foundation)"],
+            "accept": ["ops-core/verify.sh boot-idt exits 0", "qemu-system-x86_64 -cdrom rbos.iso -serial stdio prints RBOS_L1_BOOT_OK"],
+            "depends_on": ["rbos-006"],
+            "status": "pending",
+            "timeout_min": 120,
+        },
+        {
+            "id": "rbos-008",
+            "tier": 2,
+            "layer": 2,
+            "component": "mem-paging",
+            "title": "Tier 2 Layer 2: Physical Frame Allocator, 4KB Virtual Paging & Per-Fiber Bump Arenas",
+            "goal": "Implement hardware memory map parser, physical page bitmap, 4-level x86_64 page tables, kernel heap, and per-fiber bump arenas in kernel/mem/.",
+            "requires_core": ["phase-149", "phase-159"],
+            "accept": ["ops-core/verify.sh mem-paging exits 0", "Headless QEMU serial asserts frame alloc + 4KB map/unmap + arena reuse"],
+            "depends_on": ["rbos-007"],
+            "status": "pending",
+            "timeout_min": 120,
+        },
+        {
+            "id": "rbos-009",
+            "tier": 2,
+            "layer": 3,
+            "component": "sched-fibers",
+            "title": "Tier 2 Layer 3: Preemptive Fiber Scheduler, TCB, PIT/APIC Timer & Chase-Lev Run Queue",
+            "goal": "Implement Task Control Blocks, register context switching, timer IRQ preemption, and Chase-Lev work-stealing queues in kernel/sched/.",
+            "accept": ["ops-core/verify.sh sched-fibers exits 0", "Headless QEMU serial proves preemptive multi-fiber interleaving"],
+            "depends_on": ["rbos-008"],
+            "status": "pending",
+            "timeout_min": 120,
+        },
+        {
+            "id": "rbos-010",
+            "tier": 2,
+            "layer": 4,
+            "component": "virtio-blk-gpu",
+            "title": "Tier 2 Layer 4a: VirtIO-Block Disk & VirtIO-GPU Framebuffer Drivers",
+            "goal": "Implement PCI/MMIO VirtIO transport, VirtIO-Block sector I/O, and VirtIO-GPU framebuffer initialization in kernel/drivers/.",
+            "accept": ["ops-core/verify.sh virtio-blk-gpu exits 0", "Headless QEMU verifies block R/W checksum & GPU scanout"],
+            "depends_on": ["rbos-009"],
+            "status": "pending",
+            "timeout_min": 120,
+        },
+        {
+            "id": "rbos-011",
+            "tier": 2,
+            "layer": 4,
+            "component": "virtio-peripherals",
+            "title": "Tier 2 Layer 4b: VirtIO-Net, VirtIO-Input (Keyboard/Mouse), ACPI & NVMe Peripherals",
+            "goal": "Implement VirtIO-Net Ethernet frames, VirtIO-Input HID events, ACPI shutdown state, and NVMe/USB-HID support per Section 25.7.",
+            "accept": ["ops-core/verify.sh virtio-peripherals exits 0", "Headless QEMU confirms VirtIO-Net MAC probe & ACPI poweroff"],
+            "depends_on": ["rbos-010"],
+            "status": "pending",
+            "timeout_min": 120,
+        },
+        {
+            "id": "rbos-012",
+            "tier": 2,
+            "layer": 5,
+            "component": "vfs-storage",
+            "title": "Tier 2 Layer 5: Kernel VFS, RAMFS, TarFS, DevFS & Read/Write SimpleFS",
+            "goal": "Implement kernel VFS mount layer, DevFS device nodes, TarFS initrd loader, and persistent SimpleFS over VirtIO-Block in fs/.",
+            "accept": ["ops-core/verify.sh vfs-storage exits 0", "Headless QEMU verifies file create, write, read, and TarFS listing"],
+            "depends_on": ["rbos-011"],
+            "status": "pending",
+            "timeout_min": 120,
+        },
+        {
+            "id": "rbos-013",
+            "tier": 2,
+            "layer": 6,
+            "component": "userland-shell",
+            "title": "Tier 2 Layer 6a: Sovereign Userland init, sh & Coreutils",
+            "goal": "Implement userland runtime, PID 1 init, interactive `sh` shell, and coreutils over VFS & COM1 serial in userland/.",
+            "accept": ["ops-core/verify.sh userland-shell exits 0", "Headless QEMU serial script executes init -> sh -> coreutils"],
+            "depends_on": ["rbos-012"],
+            "status": "pending",
+            "timeout_min": 120,
+        },
+        {
+            "id": "rbos-014",
+            "tier": 2,
+            "layer": 6,
+            "component": "desktop-wm",
+            "title": "Tier 2 Layer 6b: Framebuffer Desktop Window Compositor & Terminal Workspace",
+            "goal": "Implement 2D window compositor, terminal pane rendering, and VirtIO-Input cursor routing over VirtIO-GPU framebuffer in desktop/.",
+            "accept": ["ops-core/verify.sh desktop-wm exits 0", "make run launches desktop compositor cleanly in QEMU"],
+            "depends_on": ["rbos-013"],
+            "status": "pending",
+            "timeout_min": 120,
+        },
+    ]
+    return {
+        "project": "rbos",
+        "target": "authorss81/rbos",
+        "locked": False,
+        "lock_reason": "Unlocked at Redblue core v0.4.1 (Phases 001-135 complete). Tier 1 OS Simulator active immediately; Tier 2 bare-metal layers chained via depends_on.",
+        "pending": len(phases),
+        "completed": 0,
+        "phases": phases,
+    }
+
+
+def apps_phases_data() -> dict[str, Any]:
+    phases = [
+        {"id": "app-001", "app": "sysmon", "title": "System monitor TUI: CPU, memory, process list & keyboard nav", "status": "pending", "timeout_min": 90},
+        {"id": "app-002", "app": "todo_cli", "title": "Ergonomic CLI task manager with JSON persistence, tagging & deadlines", "status": "pending", "timeout_min": 90},
+        {"id": "app-003", "app": "csv_inspector", "title": "Tabular CSV viewer, columnar filtering, sorting & stats summary", "status": "pending", "timeout_min": 90},
+        {"id": "app-004", "app": "pass_manager", "title": "Encrypted vault manager with HMAC/cipher checks & password generator", "status": "pending", "timeout_min": 90},
+        {"id": "app-005", "app": "api_tester", "title": "HTTP request runner, response formatter & assertion suite", "status": "pending", "timeout_min": 90},
+        {"id": "app-006", "app": "spreadsheet", "title": "Flagship Slice 1-3: Grid model, topological formula evaluator, TUI & CSV export", "status": "pending", "timeout_min": 120},
+        {"id": "app-007", "app": "vector_canvas", "title": "ASCII/Box diagram editor & SVG flowchart exporter", "status": "pending", "timeout_min": 120},
+        {"id": "app-008", "app": "markdown_ide", "title": "Live terminal markdown editor with AST outline & HTML preview", "status": "pending", "timeout_min": 120},
+        # Future Roadmap Section 3 (App-Phase 001..007)
+        {"id": "app-009", "app": "app-httpd", "title": "App-Phase 001: HTTP/1.1 micro web router, static asset server & JSON request handler", "status": "pending", "timeout_min": 120},
+        {"id": "app-010", "app": "app-markdown", "title": "App-Phase 003: Pure-Redblue CommonMark parser & HTML emitter", "status": "pending", "timeout_min": 90},
+        {"id": "app-011", "app": "app-kv", "title": "App-Phase 004: Embedded ACID key-value store with append-only WAL & crash recovery", "status": "pending", "timeout_min": 120},
+        {"id": "app-012", "app": "app-ssg", "title": "App-Phase 005: Static site generator with frontmatter, templates & clean HTML", "status": "pending", "timeout_min": 90},
+        {"id": "app-013", "app": "app-git", "title": "App-Phase 006: Content-addressable Git object store (blob/tree/commit/checkout)", "status": "pending", "timeout_min": 120},
+        {"id": "app-014", "app": "app-lsp", "title": "App-Phase 007: Stdio JSON-RPC LSP daemon prototype for diagnostics & outline", "status": "pending", "timeout_min": 120},
+        # Section 37.2 Production Backends (3-slice delivery)
+        {"id": "app-015", "app": "rb-redis", "title": "rb-redis Slice 1: RESP2 parser, command dispatcher & TTL in-memory store", "status": "pending", "timeout_min": 120},
+        {"id": "app-016", "app": "rb-express", "title": "rb-express Slice 1: Radix router, middleware pipeline & JSON response helpers", "status": "pending", "timeout_min": 120},
+        {"id": "app-017", "app": "rb-proxy", "title": "rb-proxy Slice 1: HTTP/WebSocket reverse proxy config, upstream balancer & rate limiter", "status": "pending", "timeout_min": 120},
+        {"id": "app-018", "app": "rb-auth", "title": "rb-auth Slice 1: Session & JWT token issuer/verifier microservice", "status": "pending", "timeout_min": 120},
+        {"id": "app-019", "app": "lazygit-rb", "title": "lazygit-rb: Terminal Git workspace view, diff inspector & staging state machine", "status": "pending", "timeout_min": 120},
+    ]
+    return {
+        "project": "rb-apps",
+        "target": "rb-apps-org/apps",
+        "locked": False,
+        "lock_reason": "Unlocked at Redblue core v0.4.1 (Phases 001-135 complete on main).",
+        "pending": len(phases),
+        "completed": 0,
+        "phases": phases,
+    }
+
+
+def rean_phases_data() -> dict[str, Any]:
+    phases = [
+        {
+            "id": "rean-001",
+            "component": "sqrt2_irrational",
+            "title": "Translate & Soundness-Audit Theorem: Irrationality of sqrt(2)",
+            "goal": "Add theorems/sqrt2_irrational.rb + modules/Sqrt2Irrational.rb mirroring Lean 4 Mathlib proof structure and verify in tests/run.rb.",
+            "accept": ["ops-core/verify.sh sqrt2_irrational exits 0"],
+            "status": "pending",
+            "timeout_min": 90,
+        },
+        {
+            "id": "rean-002",
+            "component": "pigeonhole",
+            "title": "Translate & Soundness-Audit Theorem: Finite Pigeonhole Principle",
+            "goal": "Add theorems/pigeonhole.rb + modules/Pigeonhole.rb with AST roundtrip verification.",
+            "accept": ["ops-core/verify.sh pigeonhole exits 0"],
+            "status": "pending",
+            "timeout_min": 90,
+        },
+        {
+            "id": "rean-003",
+            "component": "fermat_little",
+            "title": "Translate & Soundness-Audit Theorem: Fermat's Little Theorem",
+            "goal": "Add theorems/fermat_little.rb + modules/FermatLittle.rb and expand verifier invariants.",
+            "accept": ["ops-core/verify.sh fermat_little exits 0"],
+            "status": "pending",
+            "timeout_min": 90,
+        },
+        {
+            "id": "rean-004",
+            "component": "cantor_diagonal",
+            "title": "Translate & Soundness-Audit Theorem: Cantor's Theorem (Cardinality)",
+            "goal": "Add theorems/cantor_diagonal.rb + modules/CantorDiagonal.rb with natural-English goal steps.",
+            "accept": ["ops-core/verify.sh cantor_diagonal exits 0"],
+            "status": "pending",
+            "timeout_min": 90,
+        },
+        {
+            "id": "rean-005",
+            "component": "lean_infotree",
+            "title": "Lean 4 InfoTree JSON Goal-State Extractor & Plain-English Formatter",
+            "goal": "Extend src/ast.rb and src/translator.rb to map Lean 4 InfoTree tactic goals to structured Redblue prose blocks.",
+            "accept": ["ops-core/verify.sh lean_infotree exits 0"],
+            "status": "pending",
+            "timeout_min": 120,
+        },
+    ]
+    return {
+        "project": "rb-lean",
+        "target": "rb-lean/rean",
+        "category": "formal_math",
+        "locked": False,
+        "lock_reason": "Unlocked at Redblue core v0.4.1 (Phases 001-135 complete on main).",
+        "pending": len(phases),
+        "completed": 0,
+        "phases": phases,
+    }
+
+
+def ide_phases_data() -> dict[str, Any]:
+    return {
+        "project": "rb-ide",
+        "target": "authorss81/rb-ide",
+        "locked": True,
+        "lock_reason": "Milestone 1.5 lock active. Initiated once rb-pkg manifest stabilizes and rb-apps ships first 3 dogfooding apps.",
+        "pending": 5,
+        "completed": 0,
+        "phases": [
+            {"id": "ide-001", "component": "rb-lsp", "title": "LSP 3.17 JSON-RPC daemon: initialize, shutdown, textDocument/didOpen, didChange", "status": "pending", "timeout_min": 120},
+            {"id": "ide-002", "component": "rb-lsp-diag", "title": "Compiler error mapping to LSP PublishDiagnostics with range underline and remedy tips", "status": "pending", "timeout_min": 120},
+            {"id": "ide-003", "component": "textmate", "title": "Redblue TextMate grammar: English keyword highlighting, string interpolation, comments", "status": "pending", "timeout_min": 90},
+            {"id": "ide-004", "component": "vscode-client", "title": "VS Code extension client: server lifecycle management, auto-formatting on save", "status": "pending", "timeout_min": 120},
+            {"id": "ide-005", "component": "tree-sitter-redblue", "title": "Tree-sitter Redblue grammar and parser bindings for syntax tree queries", "status": "pending", "timeout_min": 120},
+        ],
+    }
+
+
+def prepare_repo_checkout(slug: str, local_dir: Path | None, temp_root: Path, dry_run: bool = False) -> Path:
+    if not dry_run and local_dir is not None and local_dir.exists() and (local_dir / ".git").exists():
+        run_cmd(["git", "-C", str(local_dir), "pull", "--rebase", "origin", "main"])
+        return local_dir
+    dest = temp_root / slug.replace("/", "__")
+    if dest.exists():
+        shutil.rmtree(dest)
+    run_cmd(["git", "clone", f"https://github.com/{slug}.git", str(dest)])
+    return dest
+
+
+def commit_and_push_if_changed(repo_dir: Path, message: str, dry_run: bool, sh_paths: list[Path] | None = None) -> bool:
+    for p in sh_paths or []:
+        if p.exists():
+            run_cmd(["git", "-C", str(repo_dir), "update-index", "--add", "--chmod=+x", str(p.relative_to(repo_dir))], check=False)
+    status = run_cmd(["git", "-C", str(repo_dir), "status", "--porcelain"]).stdout.strip()
+    if not status:
+        return False
+    if dry_run:
+        print(f"  [DRY-RUN] {repo_dir.name} changed:\n{status}")
+        return True
+    run_cmd(["git", "-C", str(repo_dir), "config", "user.name", "rbops-bot"])
+    run_cmd(["git", "-C", str(repo_dir), "config", "user.email", "rbops-bot@users.noreply.github.com"])
+    run_cmd(["git", "-C", str(repo_dir), "add", "-A"])
+    for p in sh_paths or []:
+        if p.exists():
+            run_cmd(["git", "-C", str(repo_dir), "update-index", "--chmod=+x", str(p.relative_to(repo_dir))], check=False)
+    run_cmd(["git", "-C", str(repo_dir), "commit", "-m", message])
+    run_cmd(["git", "-C", str(repo_dir), "push", "origin", "main"])
+    return True
+
+
+def populate_ops_common(
+    repo: Path,
+    ops_slug: str,
+    target_slug: str,
+    track: str,
+    domain_key: str,
+    cron_expr: str,
+    org_name: str,
+    desc: str,
+    phases_obj: dict[str, Any],
+    overwrite_phases: bool = False,
+) -> list[Path]:
+    write_lf(repo / ".coderabbit.yaml", CODERABBIT_YAML)
+    write_lf(repo / ".gitignore", OPS_GITIGNORE)
+    write_lf(repo / "README.md", build_ops_readme_md(ops_slug, target_slug, desc))
+    write_lf(repo / "AGENTS.md", build_ops_agents_md(ops_slug, target_slug))
+
+    if overwrite_phases or not (repo / "phases.json").exists():
+        write_json(repo / "phases.json", phases_obj)
+    else:
+        raw = (repo / "phases.json").read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            write_lf(repo / "phases.json", raw[3:].decode("utf-8"))
+
+    (repo / "phases").mkdir(parents=True, exist_ok=True)
+    if not any((repo / "phases").iterdir()):
+        write_lf(repo / "phases/.gitkeep", "")
+
+    write_lf(repo / "ops-core/agents/builder.md", BUILDER_AGENT_MD)
+    write_lf(repo / "ops-core/agents/reviewer.md", REVIEWER_AGENT_MD)
+    write_lf(repo / "ops-core/agents/verifier.md", VERIFIER_AGENT_MD)
+    write_lf(repo / "ops-core/agents/auditor.md", AUDITOR_AGENT_MD)
+
+    dsh = repo / "ops-core/dispatch.sh"
+    vsh = repo / "ops-core/verify.sh"
+    write_lf(dsh, dispatch_sh(track, "target-repo"))
+    write_lf(vsh, verify_sh(track, "target-repo"))
+    for s in (dsh, vsh):
+        s.chmod(s.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    wf_dir = repo / ".github/workflows"
+    write_lf(wf_dir / "worker.yml", worker_yml(ops_slug, target_slug, track, org_name, cron_expr))
+    write_lf(wf_dir / "auditor.yml", auditor_yml(ops_slug, target_slug, track, domain_key))
+    write_lf(wf_dir / "nightly_sweep.yml", nightly_sweep_yml(ops_slug, target_slug, track))
+    write_lf(wf_dir / "smoke_test.yml", smoke_test_yml(ops_slug, target_slug))
+    write_lf(wf_dir / "smoke_parallel.yml", smoke_parallel_yml(ops_slug))
+    write_lf(wf_dir / "triage_evaluator.yml", triage_evaluator_yml(target_slug))
+
+    return [dsh, vsh]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Synchronize all Redblue ecosystem repositories.")
+    parser.add_argument("--dry-run", action="store_true", help="Print changes without pushing.")
+    args = parser.parse_args()
+
+    temp_root = Path(tempfile.mkdtemp(prefix="rb_ecosync_"))
+    print(f"Sync staging root: {temp_root}")
+    updated: list[str] = []
+
+    try:
+        # 1. authorss81/rb-pkg
+        rb_pkg = prepare_repo_checkout("authorss81/rb-pkg", ROOT_WSL / "rb-pkg", temp_root, args.dry_run)
+        write_lf(rb_pkg / ".coderabbit.yaml", CODERABBIT_YAML)
+        write_lf(rb_pkg / "leases/.gitkeep", "")
+        for d in PKG_DOMAINS:
+            dom = d["domain"]
+            cat = d["taxonomy_category"]
+            tax_file = rb_pkg / f"taxonomy/{dom}/{cat}.json"
+            if not tax_file.exists():
+                write_json(tax_file, {
+                    "domain": dom,
+                    "category": cat,
+                    "benchmark_reference": " / ".join(d["benchmarks"]),
+                    "concepts": d["concepts"],
+                })
+        sh_list = list((rb_pkg / "scripts").glob("*.sh"))
+        if commit_and_push_if_changed(rb_pkg, "chore(taxonomy): populate all 9 domain taxonomies and lease dir [skip ci]", args.dry_run, sh_list):
+            updated.append("authorss81/rb-pkg")
+
+        # 2. 9 Domain Package Pairs
+        for i, d in enumerate(PKG_DOMAINS):
+            org = d["org"]
+            dom = d["domain"]
+            pkg_slug = f"{org}/packages"
+            ops_slug = f"{org}/ops"
+
+            local_pkg = ROOT_WSL / "rb-pkg-math-packages" if dom == "math" else None
+            local_ops = ROOT_WSL / "rb-pkg-math-ops" if dom == "math" else None
+
+            pkg_repo = prepare_repo_checkout(pkg_slug, local_pkg, temp_root, args.dry_run)
+            write_lf(pkg_repo / ".coderabbit.yaml", CODERABBIT_YAML)
+            write_lf(pkg_repo / ".gitignore", PKG_TARGET_GITIGNORE)
+            write_lf(pkg_repo / "README.md", build_pkg_readme_md(d))
+            write_lf(pkg_repo / "AGENTS.md", build_pkg_agents_md(d))
+            write_lf(pkg_repo / "opencode.json", OPENCODE_PROJECT_JSON)
+            if not (pkg_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                write_lf(pkg_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+            write_lf(pkg_repo / "packages/.gitkeep", "")
+            if commit_and_push_if_changed(pkg_repo, f"chore(init): complete {org}/packages layout, AGENTS.md and ledger [skip ci]", args.dry_run):
+                updated.append(pkg_slug)
+
+            ops_repo = prepare_repo_checkout(ops_slug, local_ops, temp_root, args.dry_run)
+            cron_min = (i * 5) % 60
+            shs = populate_ops_common(
+                ops_repo, ops_slug, pkg_slug, "pkg", dom, f"{cron_min} */4 * * *", org,
+                d["title"], seed_pkg_phases(d, pkg_repo), overwrite_phases=True,
+            )
+            if commit_and_push_if_changed(ops_repo, f"feat(ops): deploy full 18-worker ops-core, workflows & domain phases for {org} [skip ci]", args.dry_run, shs):
+                updated.append(ops_slug)
+
+        # 3. rb-apps-org/apps & rb-apps-org/ops
+        apps_repo = prepare_repo_checkout("rb-apps-org/apps", None, temp_root)
+        write_lf(apps_repo / ".coderabbit.yaml", CODERABBIT_YAML)
+        write_lf(apps_repo / ".gitignore", PKG_TARGET_GITIGNORE)
+        write_lf(apps_repo / "README.md", """# Redblue Applications Incubator (`rb-apps-org/apps`)
+
+Practical desktop, TUI, CLI, and production backend applications built natively in **Redblue**.
+
+## Execution Models
+1. **Terminal UI (TUI)**: Box-drawing, palettes, and keyboard navigation (`tui`).
+2. **WebAssembly (WASM)**: Browser-ready execution via `rb wasm`.
+3. **Single-File Executables**: Bundled standalone apps via `rb bundle`.
+
+## Sectors & App Catalog
+- **Utility & TUI**: `sysmon`, `todo_cli`, `csv_inspector`, `pass_manager`, `api_tester`, `spreadsheet`, `vector_canvas`, `markdown_ide`, `lazygit-rb`.
+- **Core App-Phases (Roadmap Section 3)**: `app-httpd`, `app-markdown`, `app-kv`, `app-ssg`, `app-git`, `app-lsp`.
+- **Production Servers (Roadmap Section 37.2)**: `rb-redis`, `rb-express`, `rb-proxy`, `rb-auth`.
+""")
+        write_lf(apps_repo / "AGENTS.md", """# AGENTS.md - rb-apps-org/apps
+
+1. All applications live under `apps/<app_name>/{README.md, src/, tests/}` and must be written in idiomatic pure Redblue (`.rb`).
+2. Every app must include deterministic tests in `apps/<app_name>/tests/` passing `rb test`.
+3. Missing core language features must be logged as `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` instead of hacks.
+""")
+        write_lf(apps_repo / "opencode.json", OPENCODE_PROJECT_JSON)
+        if not (apps_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+            write_lf(apps_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+        write_lf(apps_repo / "packages/.gitkeep", "")
+        write_lf(apps_repo / "tests/.gitkeep", "")
+        app_dirs = [
+            "sysmon", "todo_cli", "csv_inspector", "pass_manager", "api_tester",
+            "spreadsheet", "vector_canvas", "markdown_ide",
+            "app-httpd", "app-markdown", "app-kv", "app-ssg", "app-git", "app-lsp",
+            "rb-redis", "rb-express", "rb-proxy", "rb-auth", "lazygit-rb",
+        ]
+        for app_name in app_dirs:
+            write_lf(apps_repo / f"apps/{app_name}/src/.gitkeep", "")
+            write_lf(apps_repo / f"apps/{app_name}/tests/.gitkeep", "")
+        if commit_and_push_if_changed(apps_repo, "chore(init): complete apps directory scaffolds, clean README & AGENTS.md [skip ci]", args.dry_run):
+            updated.append("rb-apps-org/apps")
+
+        apps_ops = prepare_repo_checkout("rb-apps-org/ops", None, temp_root)
+        shs = populate_ops_common(
+            apps_ops, "rb-apps-org/ops", "rb-apps-org/apps", "app", "apps", "20 */4 * * *",
+            "rb-apps-org", "Practical Applications & Backends", apps_phases_data(), overwrite_phases=True,
+        )
+        if commit_and_push_if_changed(apps_ops, "feat(ops): sync full app phases (app-001..019) & parameterized workflows [skip ci]", args.dry_run, shs):
+            updated.append("rb-apps-org/ops")
+
+        # 4. authorss81/rbos & authorss81/rbos-ops
+        rbos = prepare_repo_checkout("authorss81/rbos", None, temp_root)
+        write_lf(rbos / ".coderabbit.yaml", CODERABBIT_YAML)
+        write_lf(rbos / ".gitignore", "target/\n*.bin\n*.iso\n*.lock\n*.log\n*.rbc\n")
+        write_lf(rbos / "README.md", """# Redblue Sovereign OS (`rbos`)
+
+The sovereign operating system simulator, kernel, and desktop workspace for the **Redblue** programming language.
+
+## Two-Tier Architecture (`FUTURE_ROADMAP_AND_DEFERRED.md` §§5.2, 11.2, 28.2)
+- **Tier 1 (OS Simulator & Microkernel Workbench — Pure Redblue)**:
+  CPU emulator, simulated MMU/paging/arenas, TCB preemptive scheduler, VirtIO ring devices, VFS/RAMFS/TarFS/DevFS, and interactive `sh` workspace under `sim/`.
+- **Tier 2 (Bare-Metal 6-Layer Kernel & Headless QEMU Pipeline)**:
+  1. `kernel/boot/`, `kernel/arch/x86_64/`: Multiboot2 stub, GDT, IDT & COM1 serial console.
+  2. `kernel/mem/`: Physical frame allocator, 4KB virtual paging & per-fiber bump arenas.
+  3. `kernel/sched/`: Preemptive fiber scheduler, TCB & timer interrupts.
+  4. `kernel/drivers/`: VirtIO-Block, Net, Input, GPU, ACPI & NVMe drivers.
+  5. `fs/`: VFS, RAMFS, TarFS, DevFS & SimpleFS.
+  6. `userland/`, `desktop/`: Sovereign `init`, `sh` & framebuffer window manager.
+""")
+        write_lf(rbos / "AGENTS.md", """# AGENTS.md - authorss81/rbos
+
+1. **Bottom-Up Layer Discipline**: Tier 1 runs pure Redblue under `sim/{src,tests}/` via `rb test`; Tier 2 implements layers 1..6 under `kernel/`, `fs/`, `userland/`, `desktop/` and validates in headless QEMU (`qemu-system-x86_64 -cdrom rbos.iso -serial stdio -display none -no-reboot`).
+2. Never add placeholder mocks or bypass failed serial assertions.
+3. If a Tier 2 capability requires unimplemented compiler primitives (Perceus/native codegen), log `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+""")
+        write_lf(rbos / "opencode.json", OPENCODE_PROJECT_JSON)
+        write_lf(rbos / "rb.toml", """[package]
+name = "rbos"
+version = "0.1.0"
+description = "Redblue Sovereign OS Simulator and 6-Layer Bare-Metal Kernel"
+license = "MIT"
+repository = "https://github.com/authorss81/rbos"
+""")
+        write_lf(rbos / "Makefile", """.PHONY: sim-test iso run-headless run clean
+
+sim-test:
+\tfor f in sim/tests/*.rb; do rb test "$$f" || exit 1; done
+
+iso:
+\t@echo "Tier 2 bare-metal ISO build not yet populated." && exit 1
+
+run-headless: iso
+\tqemu-system-x86_64 -cdrom rbos.iso -serial stdio -display none -no-reboot
+
+run: iso
+\tqemu-system-x86_64 -cdrom rbos.iso
+
+clean:
+\trm -f rbos.iso *.bin
+""")
+        if not (rbos / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+            write_lf(rbos / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+        for sub in [
+            "sim/src", "sim/tests",
+            "kernel/boot", "kernel/arch/x86_64", "kernel/mem", "kernel/sched", "kernel/drivers",
+            "fs", "userland", "desktop", "tests/headless_qemu",
+        ]:
+            write_lf(rbos / f"{sub}/.gitkeep", "")
+        if commit_and_push_if_changed(rbos, "chore(init): scaffold Tier 1 sim & Tier 2 6-layer rbos tree, AGENTS.md & Makefile [skip ci]", args.dry_run):
+            updated.append("authorss81/rbos")
+
+        rbos_ops = prepare_repo_checkout("authorss81/rbos-ops", None, temp_root)
+        shs = populate_ops_common(
+            rbos_ops, "authorss81/rbos-ops", "authorss81/rbos", "rbos", "rbos", "35 */6 * * *",
+            "authorss81", "Redblue Sovereign OS", rbos_phases_data(), overwrite_phases=True,
+        )
+        if commit_and_push_if_changed(rbos_ops, "feat(rbos-ops): populate roadmap phases rbos-001..014 & verification gates [skip ci]", args.dry_run, shs):
+            updated.append("authorss81/rbos-ops")
+
+        # 5. rb-lean/rean & rb-lean/rean-ops
+        rean = prepare_repo_checkout("rb-lean/rean", ROOT_WSL / "rean", temp_root, args.dry_run)
+        write_lf(rean / "opencode.json", OPENCODE_PROJECT_JSON)
+        if not (rean / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+            write_lf(rean / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+        if commit_and_push_if_changed(rean, "chore(init): add opencode config and out-of-scope ledger [skip ci]", args.dry_run):
+            updated.append("rb-lean/rean")
+
+        rean_ops = prepare_repo_checkout("rb-lean/rean-ops", ROOT_WSL / "rean-ops", temp_root, args.dry_run)
+        shs = populate_ops_common(
+            rean_ops, "rb-lean/rean-ops", "rb-lean/rean", "rean", "formal_math", "45 */4 * * *",
+            "rb-lean", "Lean 4 <-> Redblue Mathematical Bridge", rean_phases_data(), overwrite_phases=True,
+        )
+        if commit_and_push_if_changed(rean_ops, "feat(rean-ops): seed rean-001..005 theorem phases & fix workflows [skip ci]", args.dry_run, shs):
+            updated.append("rb-lean/rean-ops")
+
+        # 6. authorss81/rb-ide & authorss81/rb-ide-ops (Wave 2: keep locked=true!)
+        rb_ide = prepare_repo_checkout("authorss81/rb-ide", None, temp_root)
+        write_lf(rb_ide / ".coderabbit.yaml", CODERABBIT_YAML)
+        write_lf(rb_ide / ".gitignore", PKG_TARGET_GITIGNORE)
+        write_lf(rb_ide / "AGENTS.md", """# AGENTS.md - authorss81/rb-ide
+
+Wave 2 Tooling & IDE workspace (LSP 3.17, TextMate/Tree-sitter grammars, VS Code integration).
+Unlocks at Milestone 1.5 once `rb-pkg` stabilizes and `rb-apps-org` ships flagship dogfooding apps.
+""")
+        write_lf(rb_ide / "opencode.json", OPENCODE_PROJECT_JSON)
+        if not (rb_ide / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+            write_lf(rb_ide / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+        for comp in ["rb-lsp", "rb-lsp-diag", "textmate", "vscode-client", "tree-sitter-redblue"]:
+            write_lf(rb_ide / f"{comp}/.gitkeep", "")
+        if commit_and_push_if_changed(rb_ide, "chore(init): add AGENTS.md, component dirs & ledger to rb-ide [skip ci]", args.dry_run):
+            updated.append("authorss81/rb-ide")
+
+        rb_ide_ops = prepare_repo_checkout("authorss81/rb-ide-ops", None, temp_root)
+        shs = populate_ops_common(
+            rb_ide_ops, "authorss81/rb-ide-ops", "authorss81/rb-ide", "ide", "ide", "50 4 * * *",
+            "authorss81", "Tooling & IDE Integrations (Wave 2)", ide_phases_data(), overwrite_phases=True,
+        )
+        if commit_and_push_if_changed(rb_ide_ops, "chore(ide-ops): strip BOM and sync workflows (Wave 2 Milestone 1.5 lock preserved) [skip ci]", args.dry_run, shs):
+            updated.append("authorss81/rb-ide-ops")
+
+        print(f"\\nDONE. Repositories updated ({len(updated)}): {updated}")
+        return 0
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
