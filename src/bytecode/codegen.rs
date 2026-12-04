@@ -482,6 +482,7 @@ impl Compiler {
                 params,
                 body,
                 cache,
+                ..
             } => {
                 let block = self.nested(
                     Decl {

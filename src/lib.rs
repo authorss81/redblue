@@ -5,6 +5,7 @@ pub mod cli;
 pub mod debug_cli;
 pub mod debugger;
 pub mod decimal;
+pub mod doc;
 mod error;
 pub mod failure;
 mod formats;
@@ -279,6 +280,13 @@ pub fn run_cli() {
                         println!("{}", feature);
                     }
                 }
+                // `rb doc` with no file cannot guess which API to document, and
+                // reading a file literally named `doc` would report an Io error
+                // about the wrong thing. Say what the command needs instead.
+                "doc" => {
+                    eprintln!("Error: `rb doc` needs a file, as in `rb doc modules/MathUtils.rb`");
+                    process::exit(1);
+                }
                 // `rb bootstrap` with no output directory. It has to be named
                 // here, in the arm that treats an unknown name as a file to
                 // run: without this arm it fell through to the file-runner,
@@ -373,6 +381,19 @@ pub fn run_cli() {
                         process::exit(1);
                     }
                 }
+                "doc" => match fs::read_to_string(path) {
+                    Ok(source) => match doc::generate(&source) {
+                        Ok(markdown) => print!("{}", markdown),
+                        Err(e) => {
+                            eprintln!("Doc error: {}", e);
+                            process::exit(1);
+                        }
+                    },
+                    Err(e) => {
+                        eprintln!("Error reading file {}: {}", path, e);
+                        process::exit(1);
+                    }
+                },
                 "format" => match fs::read_to_string(path) {
                     Ok(source) => match formatter::format(&source) {
                         Ok(formatted) => print!("{}", formatted),
@@ -754,6 +775,7 @@ fn print_help() {
     println!("  rb new <name>  Create a project with src/, tests/ and a manifest");
     println!("  rb test        Run the current project's tests");
     println!("  rb test <file> Run specific test file");
+    println!("  rb doc <file>  Generate Markdown API reference from /// doc-comments");
     println!("  rb format <file>  Format a Redblue file");
     println!("  rb format --check <file>  Check if file needs formatting");
     println!("  rb lint <file>  Lint a Redblue file");

@@ -2709,6 +2709,7 @@ impl Vm {
                 params,
                 body,
                 cache,
+                ..
             } => {
                 let method = match (cache, self.make_function(name, params, body)) {
                     (Some(capacity), Value::Function(function)) => {
@@ -3516,6 +3517,7 @@ impl Vm {
                     params,
                     body,
                     cache,
+                    ..
                 } => {
                     let function = match (cache, self.make_function(method, params, body)) {
                         (Some(capacity), Value::Function(function)) => {
