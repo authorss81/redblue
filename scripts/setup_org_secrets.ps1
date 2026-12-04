@@ -68,12 +68,14 @@ $downloadsKeyFile = Join-Path $env:USERPROFILE "Downloads\keys.txt"
 $resolvedKeyFile = $KeyFile
 
 if ([string]::IsNullOrWhiteSpace($resolvedKeyFile)) {
-    $candidates = @(
-        "keys.txt",
-        (Join-Path $repoRoot "keys.txt")
-    )
+    $candidates = @()
     if ($desktopDir) { $candidates += (Join-Path $desktopDir "keys.txt") }
-    $candidates += @($fallbackDesktop, $downloadsKeyFile)
+    $candidates += @(
+        $fallbackDesktop,
+        "keys.txt",
+        (Join-Path $repoRoot "keys.txt"),
+        $downloadsKeyFile
+    )
 
     foreach ($cand in $candidates) {
         if ($cand -and (Test-Path -Path $cand)) {
