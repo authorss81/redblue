@@ -100,6 +100,10 @@ pub(crate) fn use_ascii() -> bool {
 /// bounded.
 pub(crate) const MAX_TERMINAL_WIDTH: usize = 1000;
 
+/// The width a card falls back to when the environment names none, or names
+/// one too narrow to hold a frame.
+pub(crate) const DEFAULT_TERMINAL_WIDTH: usize = 80;
+
 /// Parses a `COLUMNS` value.
 ///
 /// `Err` when the text is not a positive integer. The caller falls back to a
@@ -117,14 +121,21 @@ pub(crate) fn parse_columns(raw: &str) -> Result<usize, String> {
     }
 }
 
+/// Resolves a terminal width from an optional `COLUMNS` value.
+///
+/// `None` and a malformed value both fall back to [`DEFAULT_TERMINAL_WIDTH`].
+/// Taking the raw value as an argument keeps the decision testable without
+/// mutating the process environment, which is shared by every test thread.
+pub(crate) fn terminal_width_from(raw: Option<&str>) -> usize {
+    raw.and_then(|c| parse_columns(c).ok())
+        .unwrap_or(DEFAULT_TERMINAL_WIDTH)
+}
+
 /// Terminal width, defaulting to 80 when it cannot be read.
 pub(crate) fn terminal_width() -> usize {
     // COLUMNS is what the shell exports and is cheap; a failure here must never
     // stop the REPL starting, hence the default rather than an error.
-    std::env::var("COLUMNS")
-        .ok()
-        .and_then(|c| parse_columns(&c).ok())
-        .unwrap_or(80)
+    terminal_width_from(std::env::var("COLUMNS").ok().as_deref())
 }
 
 /// The rendered rows, each one a run of `(text, paint)` segments.

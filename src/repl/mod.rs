@@ -16,7 +16,7 @@ pub mod weight;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -3429,6 +3429,23 @@ impl Repl {
         Ok(())
     }
 
+    /// Writes a card so its top edge starts on a line of its own.
+    ///
+    /// On a terminal the line editor echoes the Enter that finished the command,
+    /// so the cursor is already at the start of the next line when the command
+    /// runs. A piped session has no echo: the prompt it wrote is still the
+    /// current line, and a card printed straight after it would put the top-left
+    /// corner after `>>> ` while every row below started at column zero, which
+    /// leaves the left border unaligned. The newline belongs to the pipe case
+    /// only; adding it on a terminal would leave a blank line between the typed
+    /// command and the frame.
+    fn print_card(&self, title: &str, lines: &[String]) {
+        if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+            println!();
+        }
+        print!("{}", render::card(title, lines));
+    }
+
     fn print_help(&self) {
         // Every line of this list comes from the one table the parser accepts
         // commands in, aliases included. It was written out separately, so `:q`,
@@ -3439,10 +3456,7 @@ impl Repl {
         // plain text: the card measures and truncates it by terminal cells, and
         // an ANSI sequence has no width, so painting it here would break the
         // frame at a narrow terminal.
-        print!(
-            "{}",
-            render::card("Redblue REPL Commands:", &ReplCommand::help_lines())
-        );
+        self.print_card("Redblue REPL Commands:", &ReplCommand::help_lines());
         // The second sigil is parsed by [`ReplCommand::parse`] and completed by
         // the completer, so a table that lists only `:` leaves half of what the
         // REPL answers to unexplained. One sentence says it once rather than
@@ -3516,7 +3530,7 @@ impl Repl {
         let lines = self
             .variable_lines()
             .unwrap_or_else(|| vec!["No variables defined.".to_string()]);
-        print!("{}", render::card("Variables:", &lines));
+        self.print_card("Variables:", &lines);
     }
 
     /// The session bindings a user-facing listing shows: everything except the

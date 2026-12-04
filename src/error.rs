@@ -1,5 +1,7 @@
 use std::fmt;
 
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
 /// The most terminal cells of one drawn source line.
 ///
 /// A drawn line is a line the reader can read, not the whole of an input file:
@@ -224,88 +226,75 @@ impl Error {
     }
 }
 
-/// Characters that take no cell of their own: combining marks, joiners,
-/// variation selectors, emoji skin tones, and control characters.
+/// Whether `c` is a regional indicator, the letters a flag is built from.
 ///
-/// They are written into the line and occupy nothing on screen, so a caret past
-/// one of them must not step over a column it did not draw.
-const ZERO_WIDTH: &[(u32, u32)] = &[
-    (0x0300, 0x036F),
-    (0x0483, 0x0489),
-    (0x0591, 0x05BD),
-    (0x0610, 0x061A),
-    (0x064B, 0x065F),
-    (0x0670, 0x0670),
-    (0x06D6, 0x06DC),
-    (0x0730, 0x074A),
-    (0x07A6, 0x07B0),
-    (0x0900, 0x0903),
-    (0x093A, 0x094F),
-    (0x0951, 0x0957),
-    (0x1AB0, 0x1AFF),
-    (0x1DC0, 0x1DFF),
-    (0x200B, 0x200F),
-    (0x2028, 0x202E),
-    (0x2060, 0x2064),
-    (0x20D0, 0x20F0),
-    (0xFE00, 0xFE0F),
-    (0xFE20, 0xFE2F),
-    (0x1F3FB, 0x1F3FF),
-    (0xE0100, 0xE01EF),
-];
-
-/// Characters a terminal draws two cells wide: East Asian Wide and Fullwidth,
-/// and the emoji blocks.
-///
-/// Written as ranges rather than a dependency: this is the only place the
-/// renderer needs to know how wide a character is, and the ranges it needs are
-/// the ones a reader's line can actually contain.
-const WIDE: &[(u32, u32)] = &[
-    (0x1100, 0x115F),
-    (0x2E80, 0x303E),
-    (0x3041, 0x33FF),
-    (0x3400, 0x4DBF),
-    (0x4E00, 0x9FFF),
-    (0xA000, 0xA4CF),
-    (0xA960, 0xA97F),
-    (0xAC00, 0xD7A3),
-    (0xF900, 0xFAFF),
-    (0xFE10, 0xFE19),
-    (0xFE30, 0xFE6F),
-    (0xFF00, 0xFF60),
-    (0xFFE0, 0xFFE6),
-    (0x1F300, 0x1F64F),
-    (0x1F680, 0x1F6FF),
-    (0x1F900, 0x1F9FF),
-    (0x20000, 0x2FFFD),
-    (0x30000, 0x3FFFD),
-];
-
-/// Whether `code` falls in one of the inclusive ranges of `table`.
-fn in_ranges(code: u32, table: &[(u32, u32)]) -> bool {
-    table
-        .iter()
-        .any(|(first, last)| code >= *first && code <= *last)
+/// Two of them side by side are drawn as one flag, so they are measured as one
+/// cluster rather than as two separate two-cell glyphs.
+fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
 }
 
-/// How many terminal cells `c` is drawn in.
+/// Whether `c` continues the display cluster of the character before it.
 ///
-/// A tab is one cell: where a tab stops is the terminal's tab stop, which a
-/// renderer cannot know, and one is the honest answer rather than a guess at
-/// eight.
-fn char_cells(c: char) -> usize {
-    // Before the control check: a tab is a control character, and answering 0
-    // for it would step the caret over a column that is on the line.
-    if c == '\t' {
-        return 1;
+/// Combining marks, variation selectors, emoji skin tones, tag characters and
+/// joiners are drawn with the base glyph, not beside it. `unicode-width`
+/// reports a lone skin tone as two cells, so the sequence has to be measured
+/// whole for `👍🏽` to stay two cells rather than becoming four.
+fn is_cluster_extend(c: char) -> bool {
+    if matches!(c as u32, 0x1F3FB..=0x1F3FF) {
+        return true;
     }
-    let code = c as u32;
-    if c.is_control() || in_ranges(code, ZERO_WIDTH) {
-        0
-    } else if in_ranges(code, WIDE) {
-        2
-    } else {
-        1
+    c != '\t' && !c.is_control() && c != '\u{200D}' && UnicodeWidthChar::width(c) == Some(0)
+}
+
+/// The byte just past the display cluster that starts at `start`.
+///
+/// A cluster is a base character plus everything a terminal draws with it: the
+/// extends above, a zero-width joiner and the glyph it joins, and a regional
+/// indicator pair. Grouping before measuring is what keeps an emoji sequence
+/// from being counted once per codepoint.
+fn cluster_end(text: &str, start: usize) -> usize {
+    let mut chars = text[start..].char_indices().peekable();
+    let (_, first) = chars.next().expect("start is a character boundary");
+    let mut end = start + first.len_utf8();
+
+    if is_regional_indicator(first) {
+        if let Some(&(offset, next)) = chars.peek() {
+            if is_regional_indicator(next) {
+                end = start + offset + next.len_utf8();
+            }
+        }
+        return end;
+    }
+
+    let mut after_joiner = false;
+    while let Some(&(offset, next)) = chars.peek() {
+        let next_end = start + offset + next.len_utf8();
+        if after_joiner {
+            end = next_end;
+            after_joiner = next == '\u{200D}';
+            chars.next();
+        } else if next == '\u{200D}' {
+            end = next_end;
+            after_joiner = true;
+            chars.next();
+        } else if is_cluster_extend(next) {
+            end = next_end;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+/// How many terminal cells the display cluster `text` is drawn in.
+fn cluster_cells(cluster: &str) -> usize {
+    match cluster.chars().next() {
+        Some('\t') => 1,
+        Some(c) if c.is_control() => 0,
+        Some(_) => UnicodeWidthStr::width(cluster),
+        None => 0,
     }
 }
 
@@ -321,18 +310,52 @@ fn char_cells(c: char) -> usize {
 /// Only the prefix is measured, and only up to the drawn limit: the whole
 /// point is that a caret is bounded by what is on screen.
 fn display_width(line: &str, chars: usize) -> usize {
-    line.chars().take(chars).map(char_cells).sum()
+    let end = line
+        .char_indices()
+        .nth(chars)
+        .map(|(offset, _)| offset)
+        .unwrap_or(line.len());
+    text_cells(&line[..end])
 }
 
 /// How many terminal cells `text` is drawn in.
 ///
 /// The width of a text as a terminal draws it: a wide character is two cells, a
-/// combining mark is none. Exposed for the REPL's table renderer, whose
-/// columns are only aligned if the padding counts the same cells the terminal
-/// draws — a table padded by character count is a table whose CJK columns do
-/// not line up.
+/// combining mark is none, and an emoji sequence (skin tone, variation
+/// selector, zero-width join, flag pair) is one glyph rather than the sum of
+/// its codepoints. Exposed for the REPL's table renderer, whose columns are
+/// only aligned if the padding counts the same cells the terminal draws — a
+/// table padded by character count is a table whose CJK columns do not line up.
 pub(crate) fn text_cells(text: &str) -> usize {
-    text.chars().map(char_cells).sum()
+    let mut cells = 0;
+    let mut start = 0;
+    while start < text.len() {
+        let end = cluster_end(text, start);
+        cells += cluster_cells(&text[start..end]);
+        start = end;
+    }
+    cells
+}
+
+/// The byte just past the longest prefix of `text` that fits in `max` cells,
+/// and that prefix's width in cells.
+///
+/// Cutting only at cluster boundaries keeps an emoji sequence whole, and
+/// measuring each cluster once keeps the scan linear in the length of `text`
+/// rather than quadratic in the number of prefixes.
+pub(crate) fn prefix_cells(text: &str, max: usize) -> (usize, usize) {
+    let mut used = 0;
+    let mut start = 0;
+    while start < text.len() {
+        let end = cluster_end(text, start);
+        let cells = cluster_cells(&text[start..end]);
+        if used + cells > max {
+            break;
+        }
+        used += cells;
+        start = end;
+    }
+    (start, used)
 }
 
 /// One source line as it is drawn, and the cells that drawing took.
@@ -341,21 +364,10 @@ pub(crate) fn text_cells(text: &str) -> usize {
 /// what was left out. The cell count is the width of the text *kept*, so a
 /// caret clamped to it lands where the cut was rather than under the marker.
 fn drawn_line(line: &str) -> (String, usize) {
-    let mut cells = 0usize;
-    let mut cut = false;
-    let mut drawn = String::new();
+    let (end, cells) = prefix_cells(line, MAX_DRAWN_CELLS);
+    let mut drawn = line[..end].to_string();
 
-    for c in line.chars() {
-        let width = char_cells(c);
-        if cells + width > MAX_DRAWN_CELLS {
-            cut = true;
-            break;
-        }
-        drawn.push(c);
-        cells += width;
-    }
-
-    if cut {
+    if end < line.len() {
         drawn.push(ELLIPSIS);
     }
     (drawn, cells)
