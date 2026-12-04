@@ -1743,7 +1743,7 @@ fn edge_the_tree_walking_vm_resolves_the_manifest_once_per_program() {
          files.delete(\"{}\")\n\
          import Fixture\n\
          say VALUE\n",
-        manifest.display()
+        manifest.display().to_string().replace('\\', "\\\\")
     );
     let chunk =
         redblue::bytecode::compile_program(&program(&source)).expect("the program should compile");
@@ -1779,7 +1779,7 @@ fn edge_the_tree_walking_vm_resolves_the_manifest_once_per_program() {
          files.delete(\"{}\")\n\
          import Fixture\n\
          say VALUE\n",
-        manifest.display()
+        manifest.display().to_string().replace('\\', "\\\\")
     );
 
     let (mut vm, result) = redblue::run_isolated_in(&program(&source), &root);
@@ -2309,7 +2309,7 @@ fn edge_an_out_of_range_module_is_a_catchable_runtime_error_at_its_import() {
     let source = format!(
         "try\n    import Fixture\ncatch error of Runtime failure\n    \
          files.write(\"{}\", failure.message)\nend\n",
-        marker.display()
+        marker.display().to_string().replace('\\', "\\\\")
     );
     let program_file = root.join("prog.rb");
     std::fs::write(&program_file, source).expect("the program should be written");
@@ -2360,8 +2360,8 @@ fn edge_a_program_outside_its_language_range_is_refused_before_it_runs() {
     let source = format!(
         "files.write(\"{}\", \"ran\")\ntry\n    import Fixture\ncatch error of Runtime failure\n    \
          files.write(\"{}\", \"caught\")\nend\n",
-        ran.display(),
-        caught.display()
+        ran.display().to_string().replace('\\', "\\\\"),
+        caught.display().to_string().replace('\\', "\\\\")
     );
     let program_file = root.join("prog.rb");
     std::fs::write(&program_file, source).expect("the program should be written");
@@ -2532,7 +2532,7 @@ fn edge_a_module_range_is_checked_at_its_own_import() {
     let source = format!(
         "import Healthy\ntry\n    import Broken\ncatch error of Runtime failure\n    \
          files.write(\"{}\", failure.message)\nend\n",
-        marker.display()
+        marker.display().to_string().replace('\\', "\\\\")
     );
     let program_file = root.join("prog.rb");
     std::fs::write(&program_file, source).expect("the program should be written");
@@ -2598,7 +2598,7 @@ fn edge_a_transitive_module_range_is_checked_at_its_own_import() {
     let source = format!(
         "import Outer\ntry\n    Outer.use_inner()\ncatch error of Runtime failure\n    \
          files.write(\"{}\", failure.message)\nend\n",
-        marker.display()
+        marker.display().to_string().replace('\\', "\\\\")
     );
     let program_file = root.join("prog.rb");
     std::fs::write(&program_file, source).expect("the program should be written");
@@ -2753,7 +2753,7 @@ fn edge_the_bytecode_engine_catches_an_out_of_range_module_at_its_import() {
     let source = format!(
         "try\n    import Fixture\ncatch error of Runtime failure\n    \
          files.write(\"{}\", failure.message)\n    say \"caught\"\nend\n",
-        marker.display()
+        marker.display().to_string().replace('\\', "\\\\")
     );
     let output = run_on_bytecode_vm(&root, &source);
     assert_eq!(
@@ -3244,7 +3244,7 @@ fn edge_an_import_bearing_program_reports_an_in_range_malformed_manifest_at_its_
         let source = format!(
             "try\n    import Fixture\ncatch error of Runtime failure\n    \
              files.write(\"{}\", failure.message)\nend\n",
-            marker.display()
+            marker.display().to_string().replace('\\', "\\\\")
         );
 
         if engine == "walker" {

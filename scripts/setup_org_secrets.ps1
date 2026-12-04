@@ -103,7 +103,7 @@ if ([string]::IsNullOrWhiteSpace($resolvedKeyFile)) {
 $seenKeys = [System.Collections.Generic.HashSet[string]]::new()
 $allKeysList = [System.Collections.Generic.List[string]]::new()
 foreach ($rawLine in (Get-Content -Path $resolvedKeyFile)) {
-    $trimmed = $rawLine.Trim()
+    $trimmed = ($rawLine -replace '[^\x21-\x7E]', '').Trim()
     if ($trimmed.Length -gt 0 -and -not $trimmed.StartsWith("#")) {
         if ($seenKeys.Add($trimmed)) {
             $allKeysList.Add($trimmed)

@@ -1376,7 +1376,7 @@ __CLONE_RB_PKG__
           UPSTREAM_ISSUE_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           VAR="K${{ matrix.worker_id }}"
-          export OPENCODE_API_KEY="${!VAR:-}"
+          export OPENCODE_API_KEY="$(printf '%s' "${!VAR:-}" | tr -dc '\041-\176')"
           [ -n "$OPENCODE_API_KEY" ] || { echo "No API key bound for slot ${{ matrix.worker_id }}"; exit 1; }
           export WORKER_ID="worker-${{ matrix.worker_id }}"
           export WORKER_INDEX=$(( ${{ matrix.worker_id }} - 1 ))
@@ -1481,6 +1481,27 @@ __CLONE_RB_PKG__
             logs/
             work-worker-*.patch
           if-no-files-found: ignore
+
+  retrigger:
+    needs: [prepare, execute]
+    if: always() && (needs.prepare.outputs.worker_count != '0')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instant Auto-Retrigger When Pending Phases Remain
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          PENDING=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
+          echo "Pending phases remaining: $PENDING (execute=${{ needs.execute.result }})"
+          if [ "$PENDING" -gt 0 ]; then
+            if [ "${{ needs.execute.result }}" != "success" ]; then
+              sleep 30
+            else
+              sleep 5
+            fi
+            gh workflow run worker.yml -R "${{ github.repository }}" || echo "::warning::Auto-retrigger dispatch failed (check GH_PAT)."
+          fi
 """
     safe_group = ops_repo.replace("/", "-")
     return (
@@ -2615,6 +2636,20 @@ def populate_ops_common(
     write_lf(repo / "AGENTS.md", build_ops_agents_md(ops_slug, target_slug))
 
     if overwrite_phases or not (repo / "phases.json").exists():
+        if (repo / "phases.json").exists():
+            try:
+                old_data = json.loads((repo / "phases.json").read_text(encoding="utf-8-sig"))
+                old_by_id = {p.get("id"): p for p in old_data.get("phases", []) if isinstance(p, dict) and p.get("id")}
+                for np in phases_obj.get("phases", []):
+                    op = old_by_id.get(np.get("id"))
+                    if op and op.get("status") in ("completed", "blocked"):
+                        for k in ("status", "attempts", "reopened_count", "upstream_issue_number", "upstream_issue_url"):
+                            if k in op:
+                                np[k] = op[k]
+                phases_obj["pending"] = sum(1 for p in phases_obj.get("phases", []) if p.get("status") == "pending")
+                phases_obj["completed"] = sum(1 for p in phases_obj.get("phases", []) if p.get("status") == "completed")
+            except Exception:
+                pass
         write_json(repo / "phases.json", phases_obj)
     else:
         raw = (repo / "phases.json").read_bytes()
