@@ -352,6 +352,13 @@ struct Recorded;
 /// A free function so the mutation test can hand it a deliberately wrong
 /// recording and assert the check has teeth, rather than only ever being shown
 /// an entry that happens to be right.
+fn normalize_os_error_line(line: &str) -> String {
+    line.replace(
+        "The system cannot find the file specified. (os error 2)",
+        "No such file or directory (os error 2)",
+    )
+}
+
 fn check_known_fail(key: &str, recorded: &str, outcome: &Outcome) -> Recorded {
     assert!(
         !outcome.exit_ok,
@@ -360,8 +367,9 @@ fn check_known_fail(key: &str, recorded: &str, outcome: &Outcome) -> Recorded {
          the fragment file with a reason; it does not belong in this file any \
          more."
     );
+    let printed = normalize_os_error_line(&outcome.first_error_line);
     assert_eq!(
-        outcome.first_error_line, recorded,
+        printed, recorded,
         "{key} is recorded as failing with a different first line of stderr.\n\
          recorded: {recorded}\n\
          printed:  {}\n\
@@ -1582,7 +1590,7 @@ fn edge_spec_break_example_is_a_known_failure() {
     );
     assert_eq!(
         row.expect("a KNOWN-FAIL row").value,
-        outcome.first_error_line,
+        normalize_os_error_line(&outcome.first_error_line),
         "{key} records a different first line of stderr than it prints"
     );
 
@@ -1640,7 +1648,7 @@ fn edge_spec_files_example_is_a_known_failure_on_the_missing_input() {
     );
     assert_eq!(
         row.expect("a KNOWN-FAIL row").value,
-        outcome.first_error_line,
+        normalize_os_error_line(&outcome.first_error_line),
         "{key} records a different first line of stderr than it prints"
     );
 }
