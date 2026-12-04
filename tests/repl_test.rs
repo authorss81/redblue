@@ -2564,9 +2564,37 @@ fn edge_help_falls_back_to_an_ascii_card() {
 
     s.assert_exited_ok()
         .assert_stdout_contains("+- Redblue REPL Commands:")
+        .assert_stdout_contains("\n+- Redblue REPL Commands:")
+        .assert_stdout_lacks(">>> +-")
         .assert_stdout_lacks("╭")
         .assert_stdout_lacks("│")
         .assert_stdout_lacks("╰");
+}
+
+/// A card in a piped session starts on a line of its own.
+///
+/// The prompt is written before the line is read and a pipe does not echo the
+/// Enter that ended it, so a card printed straight after the prompt put its
+/// top-left corner after `>>> ` while every following row began at column zero —
+/// a frame whose left border did not line up. The whole card has to start where
+/// the terminal's next line starts.
+#[test]
+fn edge_a_piped_card_starts_on_a_fresh_line() {
+    let s = session_with_env(
+        ":help\n:vars\n:quit\n",
+        &[("REDBLUE_ASCII", "0"), ("TERM", "xterm-256color")],
+    );
+
+    s.assert_exited_ok()
+        .assert_stdout_contains("\n╭")
+        .assert_stdout_lacks(">>> ╭")
+        .assert_stdout_lacks(">>> │");
+    assert_eq!(
+        s.count_stdout("\n╭"),
+        2,
+        "both the help and the vars card begin a line of their own\nstdout:\n{}",
+        s.stdout
+    );
 }
 
 /// `.vars` draws its bindings inside the same card, and with `NO_COLOR=1` the

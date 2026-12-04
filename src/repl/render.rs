@@ -636,7 +636,9 @@ pub fn card_with(title: &str, body: &[String], width: usize, frame: CardFrame) -
 /// On a terminal the width is `COLUMNS` (or 80), because a line wider than the
 /// window would wrap and break the frame. When the output is a pipe there is no
 /// window to fit, so the card is as wide as its content: truncating a help line
-/// for a terminal that is not there would lose text for no reason.
+/// for a terminal that is not there would lose text for no reason. That width
+/// is still capped at `MAX_TERMINAL_WIDTH`, so one long value cannot
+/// make every row of a redirected card arbitrarily wide.
 pub fn card(title: &str, body: &[String]) -> String {
     use std::io::IsTerminal;
 
@@ -645,14 +647,41 @@ pub fn card(title: &str, body: &[String]) -> String {
     } else {
         CardFrame::Unicode
     };
-    let width = if std::io::stdout().is_terminal() {
-        crate::repl::banner::terminal_width()
-    } else {
-        natural_width(title, body)
-    };
+    let width = card_width(
+        std::io::stdout().is_terminal(),
+        crate::repl::banner::terminal_width(),
+        title,
+        body,
+    );
     let mut out = card_with(title, body, width, frame).join("\n");
     out.push('\n');
     out
+}
+
+/// Chooses the width a card is drawn at.
+///
+/// On a terminal the card is bounded by `columns`, because a line wider than the
+/// window would wrap and break the frame. A `columns` below [`MIN_CARD_WIDTH`]
+/// cannot hold a frame at all: no width both fits that window and is drawable,
+/// so the default is used on purpose even though the card will wrap on such a
+/// window. The frame is at least drawable, which a card narrower than
+/// [`MIN_CARD_WIDTH`] would not be. On a pipe there is no window to fit, so the
+/// card is as wide as its content — but never wider than `MAX_TERMINAL_WIDTH`,
+/// or one long value would pad every other row to its length. Taking the
+/// decision as plain arguments keeps both sides testable without a real
+/// terminal.
+fn card_width(is_terminal: bool, columns: usize, title: &str, body: &[String]) -> usize {
+    use crate::repl::banner::{DEFAULT_TERMINAL_WIDTH, MAX_TERMINAL_WIDTH};
+
+    if is_terminal {
+        if columns < MIN_CARD_WIDTH {
+            DEFAULT_TERMINAL_WIDTH
+        } else {
+            columns
+        }
+    } else {
+        natural_width(title, body).min(MAX_TERMINAL_WIDTH)
+    }
 }
 
 /// The width a card needs to show all of `title` and `body` without truncation.
@@ -695,18 +724,8 @@ fn take_cells(text: &str, max: usize, ellipsis: &str) -> (String, usize) {
 /// The longest prefix of `text` that fits in `max` terminal cells, and its
 /// width in cells, without a truncation marker.
 fn take_prefix_cells(text: &str, max: usize) -> (String, usize) {
-    let mut out = String::new();
-    let mut used = 0usize;
-    for c in text.chars() {
-        let mut buffer = [0u8; 4];
-        let cells = crate::error::text_cells(c.encode_utf8(&mut buffer));
-        if used + cells > max {
-            break;
-        }
-        out.push(c);
-        used += cells;
-    }
-    (out, used)
+    let (end, used) = crate::error::prefix_cells(text, max);
+    (text[..end].to_string(), used)
 }
 
 /// `text` followed by enough spaces to be exactly `width` terminal cells.
@@ -1439,7 +1458,7 @@ mod tests {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{card_with, CardFrame, MIN_CARD_WIDTH};
+    use super::{card_width, card_with, natural_width, CardFrame, MIN_CARD_WIDTH};
     use crate::error::text_cells;
     use crate::repl::banner;
 
@@ -1483,6 +1502,149 @@ mod card_tests {
                 line
             );
         }
+    }
+
+    /// The width decision follows the output. On a terminal the window's
+    /// `columns` bound the card; on a pipe the card grows to its content so no
+    /// text is lost for a terminal that is not there. Both branches are pinned
+    /// here because the end-to-end sessions always pipe stdout and can only
+    /// ever exercise the pipe side.
+    #[test]
+    fn card_width_uses_columns_on_a_terminal_and_natural_width_on_a_pipe() {
+        let body = vec!["short".to_string()];
+        let natural = natural_width("T", &body);
+
+        assert_eq!(
+            card_width(false, 10, "T", &body),
+            natural,
+            "a pipe ignores the terminal width and fits its content"
+        );
+        assert_eq!(
+            card_width(true, 10, "T", &body),
+            10,
+            "a terminal bounds the card by its columns"
+        );
+        assert_eq!(
+            card_width(true, 60, "T", &body),
+            60,
+            "a wide terminal is honoured even for narrow content"
+        );
+        assert_eq!(
+            card_width(true, 10, "a title wider than the window", &body),
+            10,
+            "a narrow terminal bounds the card even when the content is wider"
+        );
+    }
+
+    /// A pipe has no window to fit, but its width is still capped: one long
+    /// value must not make every other row as long as it. The row that is cut
+    /// is marked with an ellipsis, so the reader can tell it was truncated.
+    #[test]
+    fn edge_card_on_a_pipe_caps_the_width_at_the_terminal_maximum() {
+        let long = "x".repeat(banner::MAX_TERMINAL_WIDTH * 4);
+        let body = vec![long, "short".to_string()];
+        let width = card_width(false, 10, "T", &body);
+
+        assert_eq!(
+            width,
+            banner::MAX_TERMINAL_WIDTH,
+            "a piped card is capped at the widest width the renderer honours"
+        );
+        let lines = card_with("T", &body, width, CardFrame::Unicode);
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                banner::MAX_TERMINAL_WIDTH,
+                "every row is bounded by the cap: {:?}",
+                line
+            );
+        }
+        assert!(
+            lines[1].contains('…'),
+            "the over-long row is marked as truncated: {:?}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("short"),
+            "the short row is still shown inside the capped card: {:?}",
+            lines[2]
+        );
+    }
+
+    /// A window narrower than the smallest drawable frame cannot hold a card,
+    /// so the width falls back to the default even though the card will wrap on
+    /// a one-to-six-column terminal: no drawable width would fit that window.
+    #[test]
+    fn edge_card_on_a_terminal_too_narrow_for_a_frame_uses_the_default() {
+        let body = vec!["body".to_string()];
+        for columns in 0..MIN_CARD_WIDTH {
+            assert_eq!(
+                card_width(true, columns, "T", &body),
+                banner::DEFAULT_TERMINAL_WIDTH,
+                "{} columns cannot hold a frame, so the default is used",
+                columns
+            );
+        }
+        assert_eq!(
+            card_width(true, MIN_CARD_WIDTH, "T", &body),
+            MIN_CARD_WIDTH,
+            "the narrowest frame that fits is honoured exactly"
+        );
+    }
+
+    /// A card drawn for a terminal is exactly as wide as the window, so its
+    /// right border lands in the terminal's last column. The width helper must
+    /// pass the whole `columns` value through rather than shrinking it.
+    #[test]
+    fn edge_card_on_a_terminal_fills_exactly_the_window_width() {
+        let columns = 40;
+        let body = vec!["a command".to_string()];
+        let width = card_width(true, columns, "Commands", &body);
+        let lines = card_with("Commands", &body, width, CardFrame::Unicode);
+
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                columns,
+                "the card fills the window exactly: {:?}",
+                line
+            );
+            assert!(
+                line.ends_with('╮') || line.ends_with('│') || line.ends_with('╯'),
+                "the right border is the last cell, with nothing past it: {:?}",
+                line
+            );
+        }
+    }
+
+    /// A narrow terminal truncates the help table to the window instead of
+    /// letting it wrap. The truncation marker is visible and stays inside the
+    /// window's cells.
+    #[test]
+    fn edge_card_on_a_narrow_terminal_truncates_the_help_table() {
+        let columns = 24;
+        let body = vec!["a command description that is far too wide for the window".to_string()];
+        let width = card_width(true, columns, "Redblue REPL Commands:", &body);
+        let lines = card_with("Redblue REPL Commands:", &body, width, CardFrame::Unicode);
+
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                columns,
+                "a narrow window bounds every row: {:?}",
+                line
+            );
+        }
+        assert!(
+            lines[0].contains('…'),
+            "the title is truncated to the window: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains('…'),
+            "the help row is truncated to the window: {:?}",
+            lines[1]
+        );
     }
 
     /// A body entry that carries its own newlines is split into separate
@@ -1668,6 +1830,68 @@ mod card_tests {
         }
     }
 
+    /// Emoji sequences are one glyph to a terminal even though they are several
+    /// codepoints. A skin tone, a zero-width join, a flag pair, and an emoji
+    /// newer than the old hand-written blocks must all stay two cells, or the
+    /// right border lands left of or past the frame.
+    #[test]
+    fn edge_card_measures_emoji_sequences_by_terminal_cells() {
+        for value in ["👍🏽", "🧑‍🤝‍🧑", "\u{1FAE0}", "🇬🇧"] {
+            assert_eq!(
+                text_cells(value),
+                2,
+                "{:?} is one two-cell glyph to a terminal",
+                value
+            );
+            let body = vec![value.to_string()];
+            let lines = card_with("Vars", &body, 16, CardFrame::Unicode);
+            for line in &lines {
+                assert_eq!(
+                    text_cells(line),
+                    16,
+                    "{:?} stays inside the frame: {:?}",
+                    value,
+                    line
+                );
+            }
+            assert!(
+                lines[1].contains(value),
+                "the emoji is not split by measurement: {:?}",
+                lines[1]
+            );
+        }
+    }
+
+    /// A title that exactly fills the cells the frame reserves for it is kept
+    /// whole. This is the boundary just before truncation, where the
+    /// `inner.saturating_sub(3)` reserve is most fragile: an off-by-one here
+    /// would either drop a character or add an ellipsis to a title that fits.
+    #[test]
+    fn edge_card_keeps_a_title_that_exactly_fits_without_an_ellipsis() {
+        let width = 20;
+        let title = "x".repeat(width - 5);
+        let lines = card_with(&title, &["body".to_string()], width, CardFrame::Unicode);
+
+        assert!(
+            lines[0].contains(&title),
+            "the exactly-fitting title is kept whole: {:?}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains('…'),
+            "an exactly-fitting title is not marked as truncated: {:?}",
+            lines[0]
+        );
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                width,
+                "the exactly-fitting title does not widen the card: {:?}",
+                line
+            );
+        }
+    }
+
     /// A title longer than the card is truncated, not allowed to push the right
     /// edge out past the width it was given.
     #[test]
@@ -1766,6 +1990,35 @@ mod card_tests {
         assert_eq!(
             banner::parse_columns(" 42 ").expect("a positive integer is a width"),
             42
+        );
+    }
+
+    /// A malformed `COLUMNS` value must never become a card width. This is the
+    /// failure channel the interactive branch relies on: a bad value is
+    /// rejected so the caller falls back to the default rather than drawing a
+    /// card the terminal cannot show. The fallback itself is what is pinned
+    /// here, not just the parser it goes through. The raw value is passed in
+    /// rather than written to the process environment, so this cannot race a
+    /// test on another thread.
+    #[test]
+    fn edge_card_width_rejects_a_malformed_terminal_width() {
+        for raw in ["80px", "1e3", "0x10", "5.0", "1_000", " ", "0", "-5"] {
+            assert!(
+                banner::parse_columns(raw).is_err(),
+                "{:?} is rejected rather than read as a width",
+                raw
+            );
+            assert_eq!(
+                banner::terminal_width_from(Some(raw)),
+                banner::DEFAULT_TERMINAL_WIDTH,
+                "{:?} must fall back to the default terminal width",
+                raw
+            );
+        }
+        assert_eq!(
+            banner::terminal_width_from(None),
+            banner::DEFAULT_TERMINAL_WIDTH,
+            "an unset COLUMNS falls back to the default terminal width"
         );
     }
 
