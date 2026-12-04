@@ -1117,6 +1117,8 @@ on:
         description: "Optional specific phase id to execute on worker 1"
         required: false
         default: ""
+  repository_dispatch:
+    types: [worker_tick]
   schedule:
     - cron: '__CRON__'
 
@@ -1472,6 +1474,8 @@ def auditor_yml(ops_repo: str, target_repo: str, track: str, domain_key: str) ->
 on:
   schedule:
     - cron: '0 3 * * *'
+  repository_dispatch:
+    types: [audit_tick, core_resolved]
   workflow_dispatch:
     inputs:
       force:
@@ -1859,6 +1863,8 @@ def smoke_test_yml(ops_repo: str, target_repo: str) -> str:
 
 on:
   workflow_dispatch:
+  repository_dispatch:
+    types: [smoke_tick]
   push:
     branches: [ main ]
 
