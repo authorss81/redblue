@@ -294,14 +294,16 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
                 params: p1,
                 body: b1,
                 cache: c1,
+                has_can: h1,
             },
             Statement::Method {
                 name: n2,
                 params: p2,
                 body: b2,
                 cache: c2,
+                has_can: h2,
             },
-        ) => n1 == n2 && p1 == p2 && c1 == c2 && same_stmts(b1, b2),
+        ) => n1 == n2 && p1 == p2 && c1 == c2 && h1 == h2 && same_stmts(b1, b2),
         (
             Statement::Has {
                 name: n1,
@@ -1812,6 +1814,36 @@ say Box.f(7)
         run_program(&formatted),
         "7\n",
         "the formatted cached method must still run:\n{}",
+        formatted
+    );
+}
+
+#[test]
+fn edge_a_bare_to_method_keeps_the_spelling_the_source_wrote() {
+    let source = "\
+object Point
+    to create(x, y)
+        set this.x to x
+        set this.y to y
+    end
+end
+";
+
+    let formatted = assert_idempotent(source, "a bare `to` method");
+
+    assert!(
+        formatted.contains("    to create(x, y)"),
+        "a bare `to` method must keep its spelling:\n{}",
+        formatted
+    );
+    assert!(
+        !formatted.contains("to can create"),
+        "formatting must not invent a `can` the source never wrote:\n{}",
+        formatted
+    );
+    assert!(
+        same_program(&parse(source), &parse(&formatted)),
+        "the bare `to` method must survive formatting:\n{}",
         formatted
     );
 }

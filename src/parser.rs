@@ -236,7 +236,7 @@ pub enum Statement {
         cache: Option<usize>,
     },
 
-    // to can method(args) ... end
+    // to can method(args) ... end, or a bare `to method(...)` inside an object
     Method {
         name: String,
         params: Vec<String>,
@@ -244,6 +244,10 @@ pub enum Statement {
         /// The capacity an `lru_cache(n) to can ...` decorator gave this
         /// method, or `None` for an ordinary method.
         cache: Option<usize>,
+        /// Whether the source wrote the `can` keyword. SPEC.md also accepts a
+        /// bare `to name(...)` inside an object body, and tooling such as the
+        /// formatter and `rb doc` must render the spelling that was written.
+        has_can: bool,
     },
 
     // has name [default <expr>] — a field declaration, only inside an object
@@ -1519,6 +1523,7 @@ impl Parser {
                 params,
                 body,
                 cache: Some(capacity),
+                has_can: true,
             }
         } else {
             Statement::Function {
@@ -1531,13 +1536,15 @@ impl Parser {
         Ok(Some(Stmt { span, statement }))
     }
 
-    /// Parses a `to can name(params) ... end` method declaration, the form
-    /// SPEC.md gives inside an `object` body.
+    /// Parses a method declaration inside an `object` body: either the
+    /// `to can name(params) ... end` form or the bare `to name(params) ... end`
+    /// form SPEC.md uses for a constructor.
     fn parse_method(&mut self) -> Result<Option<Stmt>> {
         let span = self.span();
         self.advance(); // consume 'to'
 
-        if self.current().map(|t| &t.kind) == Some(&TokenKind::Can) {
+        let has_can = self.current().map(|t| &t.kind) == Some(&TokenKind::Can);
+        if has_can {
             self.advance();
         }
 
@@ -1549,6 +1556,7 @@ impl Parser {
                 params,
                 body,
                 cache: None,
+                has_can,
             },
         }))
     }

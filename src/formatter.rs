@@ -407,11 +407,13 @@ impl Formatter {
                 params,
                 body,
                 cache,
+                has_can,
             } => {
                 if let Some(capacity) = cache {
                     self.write(&format!("lru_cache({capacity}) "));
                 }
-                self.write_signature("to can ", name, params);
+                let keyword = if *has_can { "to can " } else { "to " };
+                self.write_signature(keyword, name, params);
                 self.open_line(stmt.span.line);
                 self.format_block(body);
                 self.write_keyword_line("end");
