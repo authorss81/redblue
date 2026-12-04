@@ -40,7 +40,14 @@ param (
         "authorss81/rb-apps-ops",
         "authorss81/rb-packages-ops"
     ),
-    [int]$MaxSlotsPerTarget = 20,
+    [int]$MaxSlotsPerTarget = 18,
+    [hashtable]$TargetCaps = @{
+        "authorss81/rb-packages-ops" = 8
+        "authorss81/rb-apps-ops"     = 4
+        "authorss81/rbos-ops"        = 1
+        "rb-lean"                    = 18
+    },
+    [switch]$ActiveOnly,
     [switch]$SkipExisting
 )
 
@@ -111,16 +118,29 @@ if ($totalKeys -eq 0) {
     exit 1
 }
 
-# 4. Build unified ordered target list (11 ecosystem orgs + personal Wave 1 ops repo)
+# 4. Build unified ordered target list (with per-target slot caps; -ActiveOnly targets only non-suspended repos/orgs and cleans suspended org secrets)
+$suspendedOrgs = @()
+if ($ActiveOnly) {
+    $suspendedOrgs = @($Orgs | Where-Object { $_ -and $_ -ne "rb-lean" })
+    $Orgs = @("rb-lean")
+    $Repos = @(
+        "authorss81/rb-packages-ops",
+        "authorss81/rb-apps-ops",
+        "authorss81/rbos-ops"
+    )
+}
+
 $targets = [System.Collections.Generic.List[hashtable]]::new()
 foreach ($org in $Orgs) {
     if (-not [string]::IsNullOrWhiteSpace($org)) {
-        $targets.Add(@{ Name = $org; Kind = "org"; Assigned = 0; Succeeded = 0; Failed = 0; Slots = [System.Collections.Generic.List[string]]::new() })
+        $cap = if ($TargetCaps.ContainsKey($org)) { [int]$TargetCaps[$org] } else { $MaxSlotsPerTarget }
+        $targets.Add(@{ Name = $org; Kind = "org"; Cap = [Math]::Min($cap, $MaxSlotsPerTarget); Assigned = 0; Succeeded = 0; Failed = 0; Slots = [System.Collections.Generic.List[string]]::new() })
     }
 }
 foreach ($repo in $Repos) {
     if (-not [string]::IsNullOrWhiteSpace($repo)) {
-        $targets.Add(@{ Name = $repo; Kind = "repo"; Assigned = 0; Succeeded = 0; Failed = 0; Slots = [System.Collections.Generic.List[string]]::new() })
+        $cap = if ($TargetCaps.ContainsKey($repo)) { [int]$TargetCaps[$repo] } else { $MaxSlotsPerTarget }
+        $targets.Add(@{ Name = $repo; Kind = "repo"; Cap = [Math]::Min($cap, $MaxSlotsPerTarget); Assigned = 0; Succeeded = 0; Failed = 0; Slots = [System.Collections.Generic.List[string]]::new() })
     }
 }
 
@@ -130,7 +150,7 @@ if ($targetCount -eq 0) {
     exit 1
 }
 
-$maxCapacity = $targetCount * $MaxSlotsPerTarget
+$maxCapacity = ($targets | ForEach-Object { $_.Cap } | Measure-Object -Sum).Sum
 $usableKeys = [Math]::Min($totalKeys, $maxCapacity)
 $leftoverKeys = $totalKeys - $usableKeys
 
@@ -174,6 +194,9 @@ for ($slot = 1; $slot -le $MaxSlotsPerTarget; $slot++) {
     foreach ($t in $targets) {
         if ($keyCursor -ge $usableKeys) {
             break
+        }
+        if ($slot -gt $t.Cap) {
+            continue
         }
         if ($SkipExisting -and $t.ExistingSlots.Contains($secretName)) {
             Write-Host "  Skipping $secretName on $($t.Name) (already set)" -ForegroundColor DarkGray
@@ -222,7 +245,7 @@ for ($slot = 1; $slot -le $MaxSlotsPerTarget; $slot++) {
     }
 }
 
-# 5b. Remove stale higher OPENCODE_KEY_* slots when performing a full re-upload so old keys never collide
+# 5b. Remove stale higher OPENCODE_KEY_* slots (and any keys on suspended orgs under -ActiveOnly) so zero keys collide
 if (-not $SkipExisting) {
     Write-Host "`n=== Cleaning stale unassigned OPENCODE_KEY_* slots ===" -ForegroundColor Yellow
     foreach ($t in $targets) {
@@ -235,6 +258,21 @@ if (-not $SkipExisting) {
                 } else {
                     gh secret delete $oldSlot --repo $($t.Name) 2>$null | Out-Null
                 }
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Host "[REMOVED]" -ForegroundColor DarkYellow
+                } else {
+                    Write-Host "[WARN]" -ForegroundColor Red
+                }
+            }
+        }
+    }
+    foreach ($sOrg in $suspendedOrgs) {
+        $lines = @(gh secret list --org $sOrg 2>$null)
+        foreach ($ln in $lines) {
+            if ($ln -match '^(OPENCODE_KEY_\d+)\b') {
+                $oldSlot = $Matches[1]
+                Write-Host "  Clearing suspended org secret $oldSlot on $sOrg... " -NoNewline
+                gh secret delete $oldSlot --org $sOrg 2>$null | Out-Null
                 if ($LASTEXITCODE -eq 0) {
                     Write-Host "[REMOVED]" -ForegroundColor DarkYellow
                 } else {
