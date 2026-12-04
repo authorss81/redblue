@@ -1305,7 +1305,7 @@ fn run_file_recording(root: &Path, relative: &str, record: &Path) -> String {
     let path = root.join(relative);
     let program = format!(
         "import Fixture\nfiles.write(\"{}\", VALUE)\n",
-        record.display()
+        record.display().to_string().replace('\\', "\\\\")
     );
     std::fs::write(&path, program).expect("the program should be written");
 
