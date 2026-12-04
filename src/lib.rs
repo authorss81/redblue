@@ -1,7 +1,7 @@
 pub mod analyzer;
 pub mod bootstrap;
 pub mod bytecode;
-mod cli;
+pub mod cli;
 pub mod debugger;
 pub mod decimal;
 mod error;
@@ -265,6 +265,16 @@ pub fn run_cli() {
                 "keywords" => {
                     for keyword in Lexer::keywords() {
                         println!("{}", keyword);
+                    }
+                }
+                // The ecosystem asks "does this build support the capabilities
+                // my package needs?" before it dispatches work. Answering with
+                // one stable identifier per line is cheap and machine-readable;
+                // before this arm the word fell through to the file-runner and
+                // exited 1 with an Io error about a file named `features`.
+                "features" => {
+                    for feature in cli::wave1_features() {
+                        println!("{}", feature);
                     }
                 }
                 // `rb bootstrap` with no output directory. It has to be named
@@ -690,6 +700,7 @@ fn print_help() {
     println!("  rb diagnostics <file>  Report errors as JSON for editors");
     println!("  rb grammar  Print the TextMate grammar for .rb files");
     println!("  rb keywords  Print the keyword list");
+    println!("  rb features  Print the Wave 1 ecosystem features this build supports");
     println!("  rb help        Show this help");
     println!("  rb version     Show version");
     println!();

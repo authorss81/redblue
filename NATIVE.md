@@ -46,7 +46,7 @@ components it would consume, with the reason each is or is not reusable.
 | Value model | `src/value.rs:407` (`Value`), `src/value.rs:21` (`Fields`), `src/value.rs:37` (`Captured`), `src/value.rs:48` (`FunctionBody`), `src/value.rs:85` (`FunctionValue`), `src/value.rs:490` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
 | Standard library | `src/stdlib.rs:531` (`builtins`) | **Yes through the same runtime boundary.** Reimplementing it in native code would duplicate behaviour and drift. |
 | Self-hosted compiler and fixed point | `docs/BOOTSTRAP.md:16` (S3), `docs/BOOTSTRAP.md:17` (S4) | **Yes as the acceptance corpus.** A native backend that runs `stage1.rbc` must still produce the same `stage2.rbc` bytes. |
-| CLI commands | `src/lib.rs:331` (`compile`), `src/lib.rs:337` (`dis`), `src/lib.rs:343` (`vm`), `src/lib.rs:608` (`compile_command`), `src/lib.rs:622` (`dis_command`), `src/lib.rs:641` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+| CLI commands | `src/lib.rs:341` (`compile`), `src/lib.rs:347` (`dis`), `src/lib.rs:353` (`vm`), `src/lib.rs:618` (`compile_command`), `src/lib.rs:632` (`dis_command`), `src/lib.rs:651` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
 
 The important consequence: the backend does **not** need a new parser, a new
 bytecode format, or a new standard library. It needs a lowerer from the existing
