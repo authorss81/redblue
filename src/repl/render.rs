@@ -454,6 +454,268 @@ fn without_layout_padding(line: &str, content_end: usize) -> &str {
     &line[..content_end]
 }
 
+/// The narrowest card the renderer will draw.
+///
+/// A frame needs two corners and two spaces of content; below this a card would
+/// have to drop a border to fit, and a card without a border is not a card.
+pub const MIN_CARD_WIDTH: usize = 7;
+
+/// Which glyphs a card's frame is drawn with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardFrame {
+    /// Rounded box-drawing corners and solid rules.
+    Unicode,
+    /// `+`, `-` and `|`, for a terminal whose font cannot draw the above.
+    Ascii,
+}
+
+impl CardFrame {
+    /// Top-left, top-right, bottom-left, bottom-right, horizontal, vertical.
+    fn glyphs(self) -> [char; 6] {
+        match self {
+            CardFrame::Unicode => [
+                '\u{256D}', '\u{256E}', '\u{2570}', '\u{256F}', '\u{2500}', '\u{2502}',
+            ],
+            CardFrame::Ascii => ['+', '+', '+', '+', '-', '|'],
+        }
+    }
+
+    /// The marker appended to a line that does not fit.
+    ///
+    /// The ASCII frame keeps its promise to a terminal that cannot draw the
+    /// box-drawing glyphs: its truncation marker is ASCII too.
+    fn ellipsis(self) -> &'static str {
+        match self {
+            CardFrame::Unicode => "…",
+            CardFrame::Ascii => "...",
+        }
+    }
+}
+
+/// The physical rows a terminal draws for `body`.
+///
+/// A body entry is not necessarily one row: a text value carries its own
+/// newlines verbatim, so `set s to "a\nb"` puts a line break in the middle of
+/// what the card treats as a cell. Framing that entry as a single row would
+/// leave the extra line without a border and move the bottom rule down with it,
+/// so each entry is split on `\n`, `\r` and `\r\n` before it is framed.
+fn physical_rows(body: &[String]) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in body {
+        let bytes = line.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                rows.push(line[start..i].to_string());
+                if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                    i += 1;
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        rows.push(line[start..].to_string());
+    }
+    rows
+}
+
+/// The tab stops a terminal uses, in cells.
+const TAB_WIDTH: usize = 8;
+
+/// A line rewritten so that every character it holds is drawn in the cells the
+/// card measures.
+///
+/// A tab is not one cell: the terminal advances the caret to its next tab stop,
+/// so a card that counts it as one draws its right edge at the wrong column.
+/// The tab is expanded to the spaces it would have moved over, relative to the
+/// current column, and no raw tab is left for the terminal to act on.
+///
+/// Every other control character is spelled out rather than written out, the
+/// same way a table cell spells one out: an escape sequence that colours the
+/// rest of the row would otherwise move through the card untouched while the
+/// width counted it as nothing.
+fn display_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut column = 0usize;
+    for c in line.chars() {
+        match c {
+            '\t' => {
+                let advance = TAB_WIDTH - (column % TAB_WIDTH);
+                for _ in 0..advance {
+                    out.push(' ');
+                }
+                column += advance;
+            }
+            _ if c.is_control() => {
+                let escaped = format!("\\u{{{:x}}}", c as u32);
+                column += crate::error::text_cells(&escaped);
+                out.push_str(&escaped);
+            }
+            _ => {
+                let mut buffer = [0u8; 4];
+                column += crate::error::text_cells(c.encode_utf8(&mut buffer));
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// A titled frame around `body`, drawn to `width` terminal cells.
+///
+/// The title is plain text and is deliberately not painted: the renderer
+/// measures and truncates it by the cells a terminal draws, and an ANSI
+/// sequence is neither text nor width. A caller that wants a coloured title
+/// should paint the finished card, not hand this function an escape sequence.
+///
+/// The width is a hard bound: a line wider than the card is truncated, and a
+/// card narrower than [`MIN_CARD_WIDTH`] is widened to it, because a frame with
+/// no room for its own corners is not drawable. Every line is measured by the
+/// cells a terminal draws — a CJK glyph is two cells, a combining mark is none
+/// — so the right edge stays a straight column in front of a mixed-script body.
+pub fn card_with(title: &str, body: &[String], width: usize, frame: CardFrame) -> Vec<String> {
+    let body: Vec<String> = physical_rows(body)
+        .iter()
+        .map(|line| display_line(line))
+        .collect();
+    let title = display_line(title);
+    let [top_left, top_right, bottom_left, bottom_right, horizontal, vertical] = frame.glyphs();
+    let ellipsis = frame.ellipsis();
+    let total = width.max(MIN_CARD_WIDTH);
+    let inner = total - 2;
+    let content = inner.saturating_sub(2);
+
+    let (title_kept, title_cells) = take_cells(&title, inner.saturating_sub(3), ellipsis);
+    let (label, label_cells) = if title.is_empty() {
+        (String::new(), 0)
+    } else {
+        (format!(" {} ", title_kept), title_cells + 2)
+    };
+
+    let used = 1 + label_cells;
+    let fill = inner.saturating_sub(used);
+    let mut top = String::new();
+    top.push(top_left);
+    top.push(horizontal);
+    top.push_str(&label);
+    for _ in 0..fill {
+        top.push(horizontal);
+    }
+    top.push(top_right);
+
+    let mut lines = Vec::with_capacity(body.len() + 2);
+    lines.push(top);
+    for line in &body {
+        let mut row = String::with_capacity(total);
+        row.push(vertical);
+        row.push(' ');
+        row.push_str(&pad_to_cells(line, content, ellipsis));
+        row.push(' ');
+        row.push(vertical);
+        lines.push(row);
+    }
+
+    let mut bottom = String::with_capacity(total);
+    bottom.push(bottom_left);
+    for _ in 0..inner {
+        bottom.push(horizontal);
+    }
+    bottom.push(bottom_right);
+    lines.push(bottom);
+
+    lines
+}
+
+/// The same card, sized by the environment and drawn in the terminal's frame.
+///
+/// The title is intentionally uncoloured here as well: [`card_with`] measures
+/// plain text, so the heading keeps the frame's shape rather than being split
+/// by escapes. A caller that needs colour should paint the returned card.
+///
+/// On a terminal the width is `COLUMNS` (or 80), because a line wider than the
+/// window would wrap and break the frame. When the output is a pipe there is no
+/// window to fit, so the card is as wide as its content: truncating a help line
+/// for a terminal that is not there would lose text for no reason.
+pub fn card(title: &str, body: &[String]) -> String {
+    use std::io::IsTerminal;
+
+    let frame = if crate::repl::banner::use_ascii() {
+        CardFrame::Ascii
+    } else {
+        CardFrame::Unicode
+    };
+    let width = if std::io::stdout().is_terminal() {
+        crate::repl::banner::terminal_width()
+    } else {
+        natural_width(title, body)
+    };
+    let mut out = card_with(title, body, width, frame).join("\n");
+    out.push('\n');
+    out
+}
+
+/// The width a card needs to show all of `title` and `body` without truncation.
+fn natural_width(title: &str, body: &[String]) -> usize {
+    let title = display_line(title);
+    let mut width = crate::error::text_cells(&title) + 5;
+    for line in physical_rows(body) {
+        let line = display_line(&line);
+        width = width.max(crate::error::text_cells(&line) + 4);
+    }
+    width.max(MIN_CARD_WIDTH)
+}
+
+/// The longest prefix of `text` that fits in `max` terminal cells, and its
+/// width in cells.
+///
+/// A glyph wider than the space that is left is left out rather than split, so
+/// the kept text is always something a terminal can draw without overflowing.
+/// When text is left out, room is reserved for `ellipsis` so the reader can
+/// tell the line was truncated instead of thinking the value ended.
+fn take_cells(text: &str, max: usize, ellipsis: &str) -> (String, usize) {
+    let total = crate::error::text_cells(text);
+    if total <= max {
+        return (text.to_string(), total);
+    }
+
+    let marker_cells = crate::error::text_cells(ellipsis);
+    if max < marker_cells {
+        // There is not even room for the whole marker. Show the part of it that
+        // fits rather than cutting the text silently: a reader still needs to
+        // know the value was truncated, even in a card this narrow.
+        return take_prefix_cells(ellipsis, max);
+    }
+    let (mut out, mut used) = take_prefix_cells(text, max - marker_cells);
+    out.push_str(ellipsis);
+    used += marker_cells;
+    (out, used)
+}
+
+/// The longest prefix of `text` that fits in `max` terminal cells, and its
+/// width in cells, without a truncation marker.
+fn take_prefix_cells(text: &str, max: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for c in text.chars() {
+        let mut buffer = [0u8; 4];
+        let cells = crate::error::text_cells(c.encode_utf8(&mut buffer));
+        if used + cells > max {
+            break;
+        }
+        out.push(c);
+        used += cells;
+    }
+    (out, used)
+}
+
+/// `text` followed by enough spaces to be exactly `width` terminal cells.
+fn pad_to_cells(text: &str, width: usize, ellipsis: &str) -> String {
+    let (mut out, used) = take_cells(text, width, ellipsis);
+    out.push_str(&" ".repeat(width - used));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,6 +1433,362 @@ mod tests {
             !lines[2].ends_with("   "),
             "and the layout's own separator is not: {:?}",
             lines[2]
+        );
+    }
+}
+
+#[cfg(test)]
+mod card_tests {
+    use super::{card_with, CardFrame, MIN_CARD_WIDTH};
+    use crate::error::text_cells;
+    use crate::repl::banner;
+
+    /// A card is a frame around every line: a top edge, one bordered line per
+    /// body line, and a bottom edge, each exactly the width that was asked for.
+    #[test]
+    fn card_draws_a_unicode_frame_around_every_line() {
+        let body = vec!["a".to_string(), "bb".to_string()];
+        let lines = card_with("Title", &body, 20, CardFrame::Unicode);
+
+        assert_eq!(
+            lines.len(),
+            4,
+            "a top edge, two body lines and a bottom edge"
+        );
+        assert!(
+            lines[0].starts_with('╭') && lines[0].ends_with('╮'),
+            "the top edge is a rounded box-drawing corner: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("Title"),
+            "the title is in the top edge: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with('│') && lines[1].ends_with('│'),
+            "a body line has a vertical edge on both sides: {:?}",
+            lines[1]
+        );
+        assert!(
+            lines[3].starts_with('╰') && lines[3].ends_with('╯'),
+            "the bottom edge closes the card: {:?}",
+            lines[3]
+        );
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                20,
+                "every line is exactly the requested width: {:?}",
+                line
+            );
+        }
+    }
+
+    /// A body entry that carries its own newlines is split into separate
+    /// bordered rows. Framing it as one row would leave the extra physical line
+    /// without a left or right border and push the bottom rule past it.
+    #[test]
+    fn card_frames_every_physical_line_of_a_multiline_body() {
+        let body = vec!["s = a\nb".to_string()];
+        let lines = card_with("Variables", &body, 20, CardFrame::Unicode);
+
+        assert_eq!(lines.len(), 4, "top, two physical rows and bottom");
+        assert!(lines[0].starts_with('╭') && lines[0].ends_with('╮'));
+        assert!(
+            lines[1].starts_with('│') && lines[1].ends_with('│'),
+            "the first physical row is bordered: {:?}",
+            lines[1]
+        );
+        assert!(
+            lines[2].starts_with('│') && lines[2].ends_with('│'),
+            "the second physical row is bordered: {:?}",
+            lines[2]
+        );
+        assert!(lines[3].starts_with('╰') && lines[3].ends_with('╯'));
+        assert!(lines[1].contains('a') && lines[2].contains('b'));
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                20,
+                "every physical line stays inside the frame: {:?}",
+                line
+            );
+        }
+    }
+
+    /// `\r\n` is one line break, not two, so a CRLF value gets one extra row
+    /// rather than a blank row between its halves.
+    #[test]
+    fn card_treats_crlf_as_a_single_line_break() {
+        for body in ["a\r\nb", "a\rb", "a\nb"] {
+            let lines = card_with("T", &[body.to_string()], 12, CardFrame::Unicode);
+            assert_eq!(lines.len(), 4, "{:?} is two physical rows", body);
+            for line in &lines {
+                assert_eq!(text_cells(line), 12, "{:?} is framed: {:?}", body, line);
+            }
+        }
+    }
+
+    /// An empty body still gets a closed frame: a card with nothing to say is
+    /// two edges, not an open bracket.
+    #[test]
+    fn edge_card_with_an_empty_body_is_still_closed() {
+        let lines = card_with("Empty", &[], 16, CardFrame::Unicode);
+
+        assert_eq!(lines.len(), 2, "a top edge and a bottom edge");
+        assert!(lines[0].starts_with('╭') && lines[0].ends_with('╮'));
+        assert!(lines[1].starts_with('╰') && lines[1].ends_with('╯'));
+        for line in &lines {
+            assert_eq!(text_cells(line), 16, "both edges span the whole card");
+        }
+    }
+
+    /// The ASCII frame is the fallback for a terminal that cannot draw the
+    /// box-drawing glyphs: every byte is ASCII, and the corners are `+`.
+    #[test]
+    fn edge_card_ascii_fallback_is_pure_ascii() {
+        let body = vec!["ada".to_string(), "bob".to_string()];
+        let lines = card_with("Hi", &body, 16, CardFrame::Ascii);
+
+        let joined = lines.join("\n");
+        assert!(
+            joined.is_ascii(),
+            "the ASCII frame contains no non-ASCII glyph: {:?}",
+            joined
+        );
+        assert!(
+            lines[0].starts_with('+') && lines[0].ends_with('+'),
+            "the top edge uses ASCII corners: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with('|') && lines[1].ends_with('|'),
+            "and ASCII sides: {:?}",
+            lines[1]
+        );
+    }
+
+    /// The ASCII frame's truncation marker is ASCII too, so a terminal that
+    /// cannot draw the box glyphs never receives a Unicode ellipsis.
+    #[test]
+    fn edge_card_ascii_truncation_marker_is_pure_ascii() {
+        let lines = card_with(
+            "a title that is far too long for the card",
+            &["a body line that is far too long".to_string()],
+            12,
+            CardFrame::Ascii,
+        );
+
+        let joined = lines.join("\n");
+        assert!(
+            joined.is_ascii(),
+            "a truncated ASCII card stays pure ASCII: {:?}",
+            joined
+        );
+        assert!(
+            lines[0].contains("...") && lines[1].contains("..."),
+            "the truncation is still visible in ASCII: {:?}",
+            lines
+        );
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                12,
+                "and the marker stays inside the requested width: {:?}",
+                line
+            );
+        }
+    }
+
+    /// Even at the narrowest ASCII card there is not room for the whole "..."
+    /// marker, so the part that fits is shown. Truncation is never silent.
+    #[test]
+    fn edge_card_ascii_minimum_width_still_marks_a_truncated_title() {
+        let lines = card_with(
+            "Redblue REPL Commands:",
+            &["body".to_string()],
+            MIN_CARD_WIDTH,
+            CardFrame::Ascii,
+        );
+
+        let joined = lines.join("\n");
+        assert!(
+            joined.is_ascii(),
+            "the minimum ASCII card stays pure ASCII: {:?}",
+            joined
+        );
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                MIN_CARD_WIDTH,
+                "and every row is exactly the minimum width: {:?}",
+                line
+            );
+        }
+        assert!(
+            lines[0].contains(".."),
+            "a title too long for the minimum card is marked as truncated: {:?}",
+            lines[0]
+        );
+    }
+
+    /// A width of zero, or one too narrow to hold a frame, is clamped to the
+    /// smallest card rather than panicking or producing a negative repeat.
+    #[test]
+    fn edge_card_clamps_zero_and_narrow_width_without_panicking() {
+        for width in 0..MIN_CARD_WIDTH {
+            let lines = card_with("Title", &["abcdef".to_string()], width, CardFrame::Unicode);
+            for line in &lines {
+                assert_eq!(
+                    text_cells(line),
+                    MIN_CARD_WIDTH,
+                    "width {} is clamped to the smallest card: {:?}",
+                    width,
+                    line
+                );
+            }
+        }
+    }
+
+    /// A wide CJK glyph is two terminal cells, so the frame is measured by the
+    /// cells a terminal draws, not by the number of characters.
+    #[test]
+    fn edge_card_measures_wide_glyphs_by_terminal_cells() {
+        let body = vec!["日本".to_string(), "ada".to_string()];
+        let lines = card_with("日本語", &body, 16, CardFrame::Unicode);
+
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                16,
+                "CJK content stays inside the frame: {:?}",
+                line
+            );
+        }
+    }
+
+    /// A title longer than the card is truncated, not allowed to push the right
+    /// edge out past the width it was given.
+    #[test]
+    fn edge_card_truncates_a_title_that_does_not_fit() {
+        let title = "a title that is far too long for the card";
+        let lines = card_with(title, &["body".to_string()], 12, CardFrame::Unicode);
+
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                12,
+                "a long title cannot widen the card: {:?}",
+                line
+            );
+        }
+    }
+
+    /// A truncated title or body is marked with an ellipsis, so a reader of an
+    /// inspection card can tell the value was cut rather than ended there.
+    #[test]
+    fn edge_card_marks_truncated_title_and_body_with_an_ellipsis() {
+        let title = "a title that is far too long for the card";
+        let body = vec!["a body line that is far too long".to_string()];
+        let lines = card_with(title, &body, 12, CardFrame::Unicode);
+
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                12,
+                "the ellipsis stays inside the request width: {:?}",
+                line
+            );
+        }
+        assert!(
+            lines[0].contains('…'),
+            "the truncated title is marked: {:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains('…'),
+            "the truncated body line is marked: {:?}",
+            lines[1]
+        );
+    }
+
+    /// A tab advances a terminal to its next tab stop, so the card expands it
+    /// to the spaces it would have crossed; another control character is
+    /// spelled out. Either way no raw control reaches the terminal and every
+    /// row stays exactly as wide as the frame.
+    #[test]
+    fn edge_card_expands_tabs_and_escapes_controls_to_keep_the_frame_square() {
+        let body = vec!["a\tb".to_string(), "x\u{1b}[31my".to_string()];
+        let lines = card_with("Controls", &body, 20, CardFrame::Unicode);
+
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                20,
+                "a tab or an escape cannot move the right edge: {:?}",
+                line
+            );
+        }
+        assert!(
+            !lines[1].contains('\t'),
+            "no raw tab is left for the terminal to expand: {:?}",
+            lines[1]
+        );
+        assert!(
+            lines[1].contains("a       b"),
+            "the tab is expanded to the next tab stop: {:?}",
+            lines[1]
+        );
+        assert!(
+            !lines[2].contains('\u{1b}'),
+            "no raw escape reaches the terminal: {:?}",
+            lines[2]
+        );
+        assert!(
+            lines[2].contains("\\u{1b}"),
+            "and the escape is spelled out instead: {:?}",
+            lines[2]
+        );
+    }
+
+    /// A malformed `COLUMNS` value is rejected rather than silently read as a
+    /// width, and the caller can fall back to its default.
+    #[test]
+    fn edge_parse_columns_rejects_malformed_and_zero_widths() {
+        for raw in ["", "abc", "0", "-5", "12x", "   "] {
+            assert!(
+                banner::parse_columns(raw).is_err(),
+                "{:?} is not a usable terminal width",
+                raw
+            );
+        }
+        assert_eq!(
+            banner::parse_columns(" 42 ").expect("a positive integer is a width"),
+            42
+        );
+    }
+
+    /// A valid but enormous `COLUMNS` is clamped instead of being trusted as a
+    /// width the renderer will allocate and loop over.
+    #[test]
+    fn edge_parse_columns_clamps_a_width_too_large_to_draw() {
+        let max = banner::MAX_TERMINAL_WIDTH;
+        for raw in [
+            "100000000000".to_string(),
+            usize::MAX.to_string(),
+            (max + 1).to_string(),
+        ] {
+            assert_eq!(
+                banner::parse_columns(&raw).expect("a positive integer is a width"),
+                max,
+                "{:?} is clamped to the widest card the renderer will draw",
+                raw
+            );
+        }
+        assert_eq!(
+            banner::parse_columns(&max.to_string()).expect("the maximum is a usable width"),
+            max
         );
     }
 }
