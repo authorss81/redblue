@@ -295,6 +295,12 @@ When Phase 130 lands on `main`, the ecosystem expands beyond the core compiler i
   - Organizations, repository shells, CI workflow files, and organization-level secrets (`OPENCODE_KEY_1..20`) are staged and verified in advance via dry-run smoke tests.
   - Production phase workers remain locked (`pending == 0`) until Phase 130 lands on `main` to ensure code is synthesized against a frozen, verified language core.
 
+> [!IMPORTANT]
+> **Temporary Personal Fallback (`authorss81/rb-packages` & `authorss81/rb-apps`) Recovery Rule:**
+> While the 10 external GitHub organizations (`rb-pkg-*`, `rb-apps-org`) are suspended/flagged, `authorss81/rb-packages-ops` and `authorss81/rb-apps-ops` act as consolidated personal fallbacks under `authorss81` (sharing `authorss81`'s 20-runner concurrent cap alongside `rbops` and `rbos-ops`).
+> - **Pause `authorss81/rb-packages-ops` once the 9 `rb-pkg-*` orgs are unlocked** (leave its completed packages in `authorss81/rb-packages`, which are already tracked in `authorss81/rb-pkg` so the restored orgs won't duplicate them).
+> - Reclaim those 8 `authorss81` runner slots for `rbops` / `rbos-ops` / `rb-apps-ops`, and let the restored domain orgs take over package generation at full 18-worker-per-org parallelism.
+
 
 ## Resources
 

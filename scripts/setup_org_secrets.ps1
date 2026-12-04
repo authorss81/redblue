@@ -60,20 +60,29 @@ try {
     exit 1
 }
 
-# 2. Resolve key file (explicit path, .\keys.txt, or Desktop\keys.txt)
+# 2. Resolve key file (explicit path, .\keys.txt, repo root, Desktop\keys.txt, Downloads\keys.txt)
+$repoRoot = Split-Path $PSScriptRoot -Parent
 $desktopDir = [Environment]::GetFolderPath('Desktop')
 $fallbackDesktop = Join-Path $env:USERPROFILE "Desktop\keys.txt"
+$downloadsKeyFile = Join-Path $env:USERPROFILE "Downloads\keys.txt"
 $resolvedKeyFile = $KeyFile
 
 if ([string]::IsNullOrWhiteSpace($resolvedKeyFile)) {
-    if (Test-Path -Path "keys.txt") {
-        $resolvedKeyFile = (Resolve-Path "keys.txt").Path
-    } elseif ($desktopDir -and (Test-Path -Path (Join-Path $desktopDir "keys.txt"))) {
-        $resolvedKeyFile = Join-Path $desktopDir "keys.txt"
-    } elseif (Test-Path -Path $fallbackDesktop) {
-        $resolvedKeyFile = $fallbackDesktop
-    } else {
-        Write-Error "Key file not found! Save your keys (one per line) as 'keys.txt' on your Desktop (or pass -KeyFile <path>)."
+    $candidates = @(
+        "keys.txt",
+        (Join-Path $repoRoot "keys.txt")
+    )
+    if ($desktopDir) { $candidates += (Join-Path $desktopDir "keys.txt") }
+    $candidates += @($fallbackDesktop, $downloadsKeyFile)
+
+    foreach ($cand in $candidates) {
+        if ($cand -and (Test-Path -Path $cand)) {
+            $resolvedKeyFile = (Resolve-Path $cand).Path
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($resolvedKeyFile)) {
+        Write-Error "Key file not found! Searched .\keys.txt, repo root, Desktop, and Downloads. Pass -KeyFile <full-path-to-keys.txt>."
         exit 1
     }
 } elseif (-not (Test-Path -Path $resolvedKeyFile)) {
@@ -81,12 +90,18 @@ if ([string]::IsNullOrWhiteSpace($resolvedKeyFile)) {
     exit 1
 }
 
-# 3. Read keys cleanly (strip whitespace, empty lines, and # comments)
-$allKeys = @(
-    Get-Content -Path $resolvedKeyFile |
-        ForEach-Object { $_.Trim() } |
-        Where-Object { $_.Length -gt 0 -and -not $_.StartsWith("#") }
-)
+# 3. Read keys cleanly (strip whitespace, empty lines, # comments, and accidental duplicates)
+$seenKeys = [System.Collections.Generic.HashSet[string]]::new()
+$allKeysList = [System.Collections.Generic.List[string]]::new()
+foreach ($rawLine in (Get-Content -Path $resolvedKeyFile)) {
+    $trimmed = $rawLine.Trim()
+    if ($trimmed.Length -gt 0 -and -not $trimmed.StartsWith("#")) {
+        if ($seenKeys.Add($trimmed)) {
+            $allKeysList.Add($trimmed)
+        }
+    }
+}
+$allKeys = $allKeysList.ToArray()
 $totalKeys = $allKeys.Count
 
 if ($totalKeys -eq 0) {
@@ -124,19 +139,20 @@ if ($leftoverKeys -gt 0) {
 }
 Write-Host "----------------------------------------------------------"
 
-# 4b. Inspect already-populated OPENCODE_KEY_N per target when -SkipExisting is set
+# 4b. Inspect already-populated OPENCODE_KEY_N per target (used for cleanup after re-upload or -SkipExisting)
+if ($SkipExisting) {
+    Write-Warning "-SkipExisting restarts key assignment at index 0 and can share earlier keys from keys.txt across new targets; prefer a full re-upload without -SkipExisting."
+}
 foreach ($t in $targets) {
     $t.ExistingSlots = [System.Collections.Generic.HashSet[string]]::new()
-    if ($SkipExisting) {
-        if ($t.Kind -eq "org") {
-            $lines = @(gh secret list --org $($t.Name) 2>$null)
-        } else {
-            $lines = @(gh secret list --repo $($t.Name) 2>$null)
-        }
-        foreach ($ln in $lines) {
-            if ($ln -match '^(OPENCODE_KEY_\d+)\b') {
-                [void]$t.ExistingSlots.Add($Matches[1])
-            }
+    if ($t.Kind -eq "org") {
+        $lines = @(gh secret list --org $($t.Name) 2>$null)
+    } else {
+        $lines = @(gh secret list --repo $($t.Name) 2>$null)
+    }
+    foreach ($ln in $lines) {
+        if ($ln -match '^(OPENCODE_KEY_\d+)\b') {
+            [void]$t.ExistingSlots.Add($Matches[1])
         }
     }
 }
@@ -200,6 +216,29 @@ for ($slot = 1; $slot -le $MaxSlotsPerTarget; $slot++) {
             Write-Warning "    $($t.Name) $secretName error: $($stderr.Trim())"
             $t.Failed++
             $totalFailed++
+        }
+    }
+}
+
+# 5b. Remove stale higher OPENCODE_KEY_* slots when performing a full re-upload so old keys never collide
+if (-not $SkipExisting) {
+    Write-Host "`n=== Cleaning stale unassigned OPENCODE_KEY_* slots ===" -ForegroundColor Yellow
+    foreach ($t in $targets) {
+        $assignedSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$t.Slots)
+        foreach ($oldSlot in $t.ExistingSlots) {
+            if (-not $assignedSet.Contains($oldSlot)) {
+                Write-Host "  Removing stale $oldSlot on $($t.Name)... " -NoNewline
+                if ($t.Kind -eq "org") {
+                    gh secret delete $oldSlot --org $($t.Name) 2>$null | Out-Null
+                } else {
+                    gh secret delete $oldSlot --repo $($t.Name) 2>$null | Out-Null
+                }
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Host "[REMOVED]" -ForegroundColor DarkYellow
+                } else {
+                    Write-Host "[WARN]" -ForegroundColor Red
+                }
+            }
         }
     }
 }
