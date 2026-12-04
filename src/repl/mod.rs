@@ -6766,7 +6766,7 @@ mod tests {
     fn edge_a_watch_that_would_change_the_world_is_refused_and_writes_nothing() {
         let mut repl = Repl::new();
         let path = unwritten_path("watched");
-        let quoted = path.display().to_string();
+        let quoted = path.to_string_lossy().replace('\\', "/");
 
         let answers = repl.debug_session(&[
             ".debug",
@@ -8702,13 +8702,14 @@ mod tests {
             let copy = dir.join("copy.rb");
             std::fs::write(&path, "original").expect("the test needs a file to protect");
             let _ = std::fs::remove_file(&copy);
-            let quoted = path.display().to_string();
+            let quoted = path.to_string_lossy().replace('\\', "/");
+            let quoted_copy = copy.to_string_lossy().replace('\\', "/");
 
             let mut repl = Repl::new();
             for call in [
                 format!("files.write(\"{quoted}\", \"clobbered\")"),
                 format!("files.delete(\"{quoted}\")"),
-                format!("files.copy(\"{quoted}\", \"{}\")", copy.display()),
+                format!("files.copy(\"{quoted}\", \"{quoted_copy}\")"),
                 format!("files_append(\"{quoted}\", \"more\")"),
                 format!("files.read(\"{quoted}\")"),
                 format!("files.lines(\"{quoted}\")"),
@@ -8866,7 +8867,7 @@ mod tests {
             let dir = temp_dir("repl_type_callee");
             let path = dir.join("victim.rb");
             std::fs::write(&path, "original").expect("the test needs a file to protect");
-            let quoted = path.display().to_string();
+            let quoted = path.to_string_lossy().replace('\\', "/");
 
             let mut repl = Repl::new();
             feed(
@@ -8962,7 +8963,7 @@ mod tests {
             let dir = temp_dir("repl_type_only_questions");
             let path = dir.join("notes.rb");
             std::fs::write(&path, "before").expect("the test needs a file");
-            let quoted = path.display().to_string();
+            let quoted = path.to_string_lossy().replace('\\', "/");
 
             let mut repl = Repl::new();
 
@@ -13169,7 +13170,7 @@ mod tests {
             feed(&mut repl, &["repeat 2 times"]);
 
             let error = repl
-                .edit_with(Some(&dir.join("no-such-editor").to_string_lossy()), &dir)
+                .edit_with(Some("redblue-no-such-editor"), &dir)
                 .expect_err("a program that is not there cannot edit anything");
             assert!(
                 error.contains("no-such-editor"),

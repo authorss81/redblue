@@ -2803,6 +2803,7 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
+        let mut chained = 0usize;
 
         loop {
             if let Some(Token {
@@ -2821,12 +2822,15 @@ impl Parser {
                         n
                     }
                     _ => {
+                        self.leave_nesting(chained);
                         return Err(Error::Parser(
                             expected_name("property name", self.current()),
                             self.span(),
-                        ))
+                        ));
                     }
                 };
+                self.enter_nesting()?;
+                chained += 1;
                 expr = Expr::Property {
                     object: Box::new(expr),
                     property,
@@ -2894,6 +2898,8 @@ impl Parser {
                 self.leave_nesting(1);
 
                 self.expect(&TokenKind::RightParen)?;
+                self.enter_nesting()?;
+                chained += 1;
 
                 match expr {
                     // The callee's own span is dropped with the variable: a call is
@@ -2915,6 +2921,7 @@ impl Parser {
                         };
                     }
                     _ => {
+                        self.leave_nesting(chained);
                         return Err(Error::Parser(
                             expected_name("function name", self.current()),
                             self.span(),
@@ -2931,6 +2938,8 @@ impl Parser {
                 let index = self.parse_expression()?;
                 self.leave_nesting(1);
                 self.expect(&TokenKind::RightBracket)?;
+                self.enter_nesting()?;
+                chained += 1;
                 expr = Expr::Index {
                     object: Box::new(expr),
                     index: Box::new(index),
@@ -2956,6 +2965,8 @@ impl Parser {
                 // every `is`/`and`/`or` after `at` part of the *index*.
                 self.advance(); // consume 'at'
                 let index = self.parse_worded_operand()?;
+                self.enter_nesting()?;
+                chained += 1;
                 expr = Expr::Index {
                     object: Box::new(expr),
                     index: Box::new(index),
@@ -2964,6 +2975,8 @@ impl Parser {
                 break;
             }
         }
+
+        self.leave_nesting(chained);
 
         Ok(expr)
     }

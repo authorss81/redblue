@@ -156,6 +156,10 @@ fn format_timestamp_at(instant: Option<SystemTime>) -> Option<String> {
             }
         }
     };
+    format_utc_parts(secs, nanos)
+}
+
+fn format_utc_parts(secs: i64, nanos: u32) -> Option<String> {
     Some(
         chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos)?
             .format("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -316,9 +320,9 @@ mod tests {
 
     #[test]
     fn edge_an_instant_past_chronos_range_means_no_timestamp() {
-        let instant = UNIX_EPOCH
-            .checked_add(Duration::from_secs(10_000_000_000_000))
-            .expect("the native clock represents this instant");
-        assert_eq!(format_timestamp_at(Some(instant)), None);
+        if let Some(instant) = UNIX_EPOCH.checked_add(Duration::from_secs(10_000_000_000_000)) {
+            assert_eq!(format_timestamp_at(Some(instant)), None);
+        }
+        assert_eq!(format_utc_parts(10_000_000_000_000, 0), None);
     }
 }

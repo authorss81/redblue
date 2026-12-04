@@ -149,6 +149,25 @@ fn edge_long_flat_binary_chain_is_a_clean_error_not_a_stack_overflow() {
 }
 
 #[test]
+fn edge_deep_postfix_chains_are_a_clean_error_not_a_stack_overflow() {
+    // Chained property access (`a.b.c...`) and indexing (`a at 0 at 0...`,
+    // `a[0][0]...`) grow left-deep AST spines inside `parse_postfix`. Without
+    // `enter_nesting`, 4,000 chained `.a` lookups overflowed the 2 MiB Windows
+    // stack when dropping or walking the AST.
+    let property_chain = format!("set x to {}b\n", "a.".repeat(4000));
+    let at_chain = format!("set x to a{}\n", " at 0".repeat(MAX_NESTING_DEPTH + 2));
+    let bracket_chain = format!("set x to a{}\n", "[0]".repeat(MAX_NESTING_DEPTH + 2));
+    let call_chain = format!("set x to f{}\n", "()".repeat(MAX_NESTING_DEPTH + 2));
+
+    for source in [property_chain, at_chain, bracket_chain, call_chain] {
+        match lex_and_parse(&source) {
+            Ok(_) => panic!("postfix chain past the depth limit should not parse: {source:?}"),
+            Err(error) => assert_spanned_parser_error(&error),
+        }
+    }
+}
+
+#[test]
 fn edge_1000_deep_nested_list_never_overflows_the_stack() {
     // The depth the phase requires to be safe. Past the limit this must be a
     // bounded, spanned error; it must never abort the process.

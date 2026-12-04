@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Securely uploads and distributes OpenCode API keys across GitHub Organizations.
-# Keys are read from a local file (e.g. keys.txt) and piped via standard input to
-# `gh secret set --org <org> --visibility all`. Secrets are NEVER printed or logged.
+# Securely uploads and distributes OpenCode API keys slot-by-slot across all
+# ecosystem organizations and personal Wave 1 ops repos (`OPENCODE_KEY_1` across all
+# targets first, then `OPENCODE_KEY_2`, etc.).
 
 set -euo pipefail
 
 KEY_FILE="${1:-keys.txt}"
+if [ ! -f "$KEY_FILE" ] && [ -f "$HOME/Desktop/keys.txt" ]; then
+    KEY_FILE="$HOME/Desktop/keys.txt"
+fi
 
 ORGS=(
     "rb-pkg-sys"
@@ -18,10 +21,14 @@ ORGS=(
     "rb-pkg-media"
     "rb-pkg-cli"
     "rb-apps-org"
+    "rb-lean"
+)
+REPOS=(
+    "authorss81/rbos-ops"
 )
 
 echo "=========================================================="
-echo " Redblue Ecosystem Organization Secret Provisioner"
+echo " Redblue Ecosystem OpenCode Key Provisioner (Slot-by-Slot)"
 echo "=========================================================="
 
 if ! command -v gh &> /dev/null; then
@@ -35,12 +42,11 @@ if ! gh auth status &> /dev/null; then
 fi
 
 if [ ! -f "$KEY_FILE" ]; then
-    echo "Error: Key file '$KEY_FILE' not found! Create '$KEY_FILE' with one key per line."
+    echo "Error: Key file '$KEY_FILE' not found! Save keys one per line in keys.txt (on Desktop or pass path)."
     exit 1
 fi
 
-# Read non-empty, non-comment lines into array
-mapfile -t KEYS < <(grep -v '^[[:space:]]*#' "$KEY_FILE" | grep -v '^[[:space:]]*$' || true)
+mapfile -t KEYS < <(tr -d '\r' < "$KEY_FILE" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -v '^#' | grep -v '^$' || true)
 TOTAL_KEYS=${#KEYS[@]}
 
 if [ "$TOTAL_KEYS" -eq 0 ]; then
@@ -48,9 +54,21 @@ if [ "$TOTAL_KEYS" -eq 0 ]; then
     exit 1
 fi
 
-TOTAL_ORGS=${#ORGS[@]}
-echo "[OK] Loaded $TOTAL_KEYS API keys from '$KEY_FILE'."
-echo "[OK] Target Organizations: $TOTAL_ORGS organizations."
+TARGETS=()
+KINDS=()
+for org in "${ORGS[@]}"; do TARGETS+=("$org"); KINDS+=("org"); done
+for repo in "${REPOS[@]}"; do TARGETS+=("$repo"); KINDS+=("repo"); done
+TOTAL_TARGETS=${#TARGETS[@]}
+
+declare -A ASSIGNED SUCCEEDED FAILED
+for t in "${TARGETS[@]}"; do
+    ASSIGNED[$t]=0
+    SUCCEEDED[$t]=0
+    FAILED[$t]=0
+done
+
+echo "[OK] Loaded $TOTAL_KEYS API key(s) from '$KEY_FILE'."
+echo "[OK] Provisioning across $TOTAL_TARGETS targets (slot 1 for all, then slot 2, ...)."
 echo "----------------------------------------------------------"
 
 SUCCESS_COUNT=0
@@ -58,28 +76,43 @@ FAIL_COUNT=0
 
 for i in "${!KEYS[@]}"; do
     KEY="${KEYS[$i]}"
-    ORG_INDEX=$((i % TOTAL_ORGS))
-    TARGET_ORG="${ORGS[$ORG_INDEX]}"
-    
-    KEY_SLOT=$(( (i / TOTAL_ORGS) + 1 ))
-    SECRET_NAME="OPENCODE_KEY_${KEY_SLOT}"
+    IDX=$((i % TOTAL_TARGETS))
+    TARGET="${TARGETS[$IDX]}"
+    KIND="${KINDS[$IDX]}"
+    SLOT=$(( (i / TOTAL_TARGETS) + 1 ))
+    [ "$SLOT" -gt 20 ] && break
+    SECRET_NAME="OPENCODE_KEY_${SLOT}"
 
-    echo -n "Setting $SECRET_NAME in $TARGET_ORG... "
-    
-    # Pipe secret through stdin into gh secret set so it is never exposed in process args
-    if echo -n "$KEY" | gh secret set "$SECRET_NAME" --org "$TARGET_ORG" --visibility all &> /dev/null; then
+    ASSIGNED[$TARGET]=$((ASSIGNED[$TARGET] + 1))
+    echo -n "Setting $SECRET_NAME on $TARGET [$KIND]... "
+
+    if [ "$KIND" = "org" ]; then
+        ok_cmd=(gh secret set "$SECRET_NAME" --org "$TARGET" --visibility all)
+    else
+        ok_cmd=(gh secret set "$SECRET_NAME" --repo "$TARGET")
+    fi
+
+    if printf '%s' "$KEY" | "${ok_cmd[@]}" &> /dev/null; then
         echo "[OK]"
+        SUCCEEDED[$TARGET]=$((SUCCEEDED[$TARGET] + 1))
         SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
     else
         echo "[FAILED]"
+        FAILED[$TARGET]=$((FAILED[$TARGET] + 1))
         FAIL_COUNT=$((FAIL_COUNT + 1))
     fi
 done
 
+echo ""
 echo "=========================================================="
-echo " Provisioning Complete!"
-echo " Successfully set: $SUCCESS_COUNT secrets"
-if [ "$FAIL_COUNT" -gt 0 ]; then
-    echo " Failed: $FAIL_COUNT secrets (ensure organizations exist on GitHub)"
-fi
+echo " Per-Repo / Per-Org Key Assignment Summary"
+echo "=========================================================="
+for i in "${!TARGETS[@]}"; do
+    t="${TARGETS[$i]}"
+    k="${KINDS[$i]}"
+    printf "  %-24s | %-4s | assigned: %2d | ok: %2d | failed: %2d\n" \
+        "$t" "$k" "${ASSIGNED[$t]}" "${SUCCEEDED[$t]}" "${FAILED[$t]}"
+done
+echo "----------------------------------------------------------"
+echo " Total keys loaded: $TOTAL_KEYS | Succeeded: $SUCCESS_COUNT | Failed: $FAIL_COUNT"
 echo "=========================================================="

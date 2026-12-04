@@ -5618,13 +5618,18 @@ mod tests {
             Ok(since) => panic!("a pre-epoch clock must fail, got {:?}", since),
             other => panic!("expected a Runtime error, got {:?}", other),
         }
-        // One nanosecond before the epoch is the closest pre-epoch instant there
-        // is, so the boundary is tested at its own edge rather than one second
-        // away from it.
-        let one_nanosecond_before = UNIX_EPOCH - Duration::from_nanos(1);
+        // One tick before the epoch is the closest pre-epoch instant the host
+        // clock can represent (100 ns on Windows FILETIME, 1 ns on Unix), so the
+        // boundary is tested at its own edge rather than one second away from it.
+        let tick = if cfg!(windows) {
+            Duration::from_nanos(100)
+        } else {
+            Duration::from_nanos(1)
+        };
+        let one_tick_before = UNIX_EPOCH - tick;
         assert!(
-            since_epoch(one_nanosecond_before, Span::new(1, 1)).is_err(),
-            "one nanosecond before the epoch is still before it"
+            since_epoch(one_tick_before, Span::new(1, 1)).is_err(),
+            "one clock tick before the epoch is still before it"
         );
     }
 
