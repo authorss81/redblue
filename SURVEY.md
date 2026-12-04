@@ -2,7 +2,7 @@
 
 **Status**: survey. It is measured against the tree this commit sits on, and
 every claim below carries the line that proves it. Rank 2 was closed by
-phase-095; rank 5 gained wrapping, dedenting, templates, padding, alignment
+phase-095; rank 3 was closed by phase-135; rank 5 gained wrapping, dedenting, templates, padding, alignment
 and diffing in phase-101, and character-indexed slicing and searching in
 phase-134; rank 6 gained date arithmetic in phase-096 and text
 parsing and formatting in phase-097; rank 8 gained encodings, digests and UUIDs
@@ -11,8 +11,8 @@ phase-105; rank 1 gained `filter` and `reduce` and rank 4 gained `sort` and
 `reverse` in phase-077. The entries are kept so the ranking and its history stay
 readable.
 
-- **Builtins in the registry**: 164 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2394`,
-  which closes with `"input"` at `src/stdlib.rs:2558`. The ten module-only
+- **Builtins in the registry**: 166 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2396`,
+  which closes with `"input"` at `src/stdlib.rs:2562`. The ten module-only
   `text.wrap`, `text.diff`, `text.dedent`, `text.template`, `text.pad`,
   `text.align`, `text.slice`, `text.index_of`, `text.last_index_of` and
   `text.count` utilities are deliberately not in this table, and neither is
@@ -176,7 +176,7 @@ Answers `[2, 3]` since phase-077.
 - **Blocked programs**: 4 — 1, 6, 7, 21 (at survey time; 0 since phase-095)
 - **Implementable**: binding-required
 - **Rust crate**: `regex`
-- **Evidence**: `src/stdlib.rs:2019` — `regex_builtin` binds the crate the ranking
+- **Evidence**: `src/stdlib.rs:2021` — `regex_builtin` binds the crate the ranking
   named. The crate is **already a dependency**, `Cargo.toml:31` (`regex = "1.10"`,
   and again at `Cargo.toml:38` as a dev-dependency), and it had been reachable
   **only** from the test harness: `src/testing/assertions.rs:130` builds a
@@ -202,31 +202,35 @@ Answers a match record: `{text: id=42, start: 0, finish: 5, groups: [id=42, 42]}
 Before phase-095 the same program was refused as
 `AnalyzerError: Unknown variable 'regex'`, because `regex` was not in `MODULES`.
 
-## 3. No way to enumerate a record's fields
+## 3. No way to enumerate a record's fields — closed by phase-135
 
-- **Blocked programs**: 4 — 12, 14, 15, 16
+- **Blocked programs**: 4 — 12, 14, 15, 16 (at survey time; 0 since phase-135)
 - **Implementable**: implementable-in-Redblue
-- **Evidence**: `src/interpreter.rs:1844` — `for each` binds its variable only
-  inside `if let Value::List(items)`, so a record is not a list and the loop body
-  never runs. `src/runtime.rs:1525` — `length` refuses a record outright with
-  *"length requires a list or text"*. And the registry holds no `keys` and no
-  `values`: `BUILTIN_NAMES` runs to `"input"` at `src/stdlib.rs:2558` without one.
-- **Why it matters more than it looks**: a record is Redblue's only map type. A
-  program cannot count a record, iterate it, merge one into another, or turn one
-  back into text. Grouping is the operation almost every data program performs
-  first, and the container it needs for the result cannot be read back out.
-- **Note**: the loop is *silent* — it is not an error, it is zero iterations and
-  exit 0. That is worse than a refusal and is filed in
-  `phases/phase-090/FINDINGS.md`.
+- **What phase-135 changed**: `keys(record)` and `values(record)` answer a list
+  of the field names or values in insertion order. They are registered flat
+  builtins and implemented once in `src/runtime.rs:3450`, so both engines answer
+  the same way. An empty record answers `[]`, `length(keys(r))` counts the
+  fields, and a non-record is a catchable `RuntimeError` naming the function and
+  the type it was handed.
+- **Why it mattered more than it looked**: a record is Redblue's only map type.
+  A program could build one with `json.parse` but could not count it, iterate it,
+  merge one into another, or turn one back into text. Grouping is the operation
+  almost every data program performs first, and the container it needs for the
+  result could not be read back out.
+- **Note**: `for each` over a record directly is still *silent* — zero iterations
+  and exit 0 — which is worse than a refusal and is filed in
+  `phases/phase-090/FINDINGS.md`. The supported spelling is `for each key in
+  keys(r)`.
 
 ```redblue
 set r to json.parse("{\"a\": 1, \"b\": 2}")
-for each key in r
+for each key in keys(r)
   say key
 end
 ```
 
-Prints nothing and exits 0. The same record answers `r.a` and refuses `length(r)`.
+Prints `a` then `b` since phase-135. The same record still answers `r.a`, and
+`length(r)` is still refused: enumerate it with `keys` or `values`.
 
 ## 4. No sorting, ordering, or min/max — partly closed by phase-077
 

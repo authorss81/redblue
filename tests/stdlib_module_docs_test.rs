@@ -900,6 +900,12 @@ say length(bytes.from_text("héllo"))"#
         ),
         ("pop", "say pop([1, 2, 3])".into(), "3\n".into()),
         ("shift", "say shift([1, 2, 3])".into(), "1\n".into()),
+        ("keys", "say keys({b: 2, a: 1})".into(), "[b, a]\n".into()),
+        (
+            "values",
+            "say values({b: 2, a: 1})".into(),
+            "[2, 1]\n".into(),
+        ),
         (
             "map",
             "say map([1, 2], to (x) give back x + 1 end)".into(),

@@ -600,6 +600,8 @@ pub fn builtins() -> HashMap<String, Value> {
     globals.insert("append".to_string(), Value::Builtin("append".to_string()));
     globals.insert("pop".to_string(), Value::Builtin("pop".to_string()));
     globals.insert("shift".to_string(), Value::Builtin("shift".to_string()));
+    globals.insert("keys".to_string(), Value::Builtin("keys".to_string()));
+    globals.insert("values".to_string(), Value::Builtin("values".to_string()));
     globals.insert("map".to_string(), Value::Builtin("map".to_string()));
     globals.insert("filter".to_string(), Value::Builtin("filter".to_string()));
     globals.insert("reduce".to_string(), Value::Builtin("reduce".to_string()));
@@ -2424,6 +2426,8 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "append",
     "pop",
     "shift",
+    "keys",
+    "values",
     "map",
     "filter",
     "reduce",
@@ -2705,6 +2709,14 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     (
         "shift",
         "shift(list) -> the first item; an empty list is refused by name",
+    ),
+    (
+        "keys",
+        "keys(record) -> list of text, the field names in insertion order",
+    ),
+    (
+        "values",
+        "values(record) -> list of the field values in insertion order",
     ),
     (
         "map",

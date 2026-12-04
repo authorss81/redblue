@@ -1669,6 +1669,8 @@ set evens to list.filter([1, 2, 3, 4], to (x) give back x mod 2 is 0 end)
 set total to list.reduce([1, 2, 3], to (a, b) give back a + b end, 0)
 set pairs to list.zip([1, 2], ["a", "b"])                              // [[1, a], [2, b]]
 set indexed to list.enumerate(["a", "b"])                              // [[0, a], [1, b]]
+set fields to keys({b: 2, a: 1})                                       // ["b", "a"]
+set cells to values({b: 2, a: 1})                                      // [2, 1]
 ```
 
 `map`, `filter` and `reduce` are higher-order builtins, and each is a member
@@ -1705,6 +1707,16 @@ set xs to [1, 2, 3]
 set last to pop(xs)     // 3; xs is still [1, 2, 3]
 set first to shift(xs)  // 1; xs is still [1, 2, 3]
 ```
+
+`keys(record)` and `values(record)` enumerate a record's fields. Both answer a
+list in the record's **insertion order**, which is the order the fields were
+written or, for `json.parse`, the order they appear in the document:
+`keys({b: 2, a: 1})` is `["b", "a"]` and `values({b: 2, a: 1})` is `[2, 1]`.
+An empty record answers the empty list, and `length(keys(r))` counts the fields.
+Both functions require a record; `keys(5)` and `values("x")` are catchable
+`RuntimeError`s naming the function and the type they were handed. `length` is
+unchanged and still refuses a record itself — a record is enumerated with
+`keys` or `values`, not measured directly.
 
 #### type checks and conversion
 

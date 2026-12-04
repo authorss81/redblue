@@ -3441,6 +3441,25 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 Err(Error::Runtime("say requires an argument".to_string(), span))
             }
         }
+        // A record is Redblue's only map type, so it has to be enumerable:
+        // `keys` and `values` answer the fields in insertion order. The field
+        // storage is an `IndexMap`, which is what makes that order the source
+        // order rather than a hash order. Anything that is not a record is
+        // refused by name and by the type it was handed, the same way `length`
+        // refuses what it cannot measure.
+        "keys" | "values" => match args.first() {
+            Some(Value::Record(fields)) if name == "keys" => Ok(Some(Value::list(
+                fields.keys().cloned().map(Value::Text).collect(),
+            ))),
+            Some(Value::Record(fields)) => {
+                Ok(Some(Value::list(fields.values().cloned().collect())))
+            }
+            Some(other) => Err(Error::Runtime(
+                format!("{name} requires a record, not a {}", other.type_name()),
+                span,
+            )),
+            None => Err(Error::Runtime(format!("{name} requires a record"), span)),
+        },
         "length" | "len" => {
             if let Some(Value::List(items)) = args.first().cloned() {
                 Ok(Some(Value::Number(items.len() as f64)))

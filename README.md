@@ -437,6 +437,8 @@ list.enumerate(["a", "b"])             // [[0, a], [1, b]]
 length(xs), push(xs, x)                // flat list builtins
 append("xs", x)                        // grows the list bound to xs; answers nothing
 pop(xs), shift(xs)                     // last / first item; the list is unchanged
+keys({b: 2, a: 1})                     // ["b", "a"], in insertion order
+values({b: 2, a: 1})                   // [2, 1], in insertion order
 ```
 
 `pop` answers the last item and `shift` the first, and neither removes it: the
@@ -449,6 +451,12 @@ value that is not a list. An item that is itself `nothing` is still an item:
 argument is the text name of a binding, `append("xs", 1)` grows the list bound to
 `xs` at its end, and the call answers `nothing` rather than a new list. A name
 that is unbound, or bound to something other than a list, is refused by name.
+
+`keys(record)` and `values(record)` enumerate a record's fields in insertion
+order, so a record from `json.parse` can be read back field by field. Both answer
+a list; an empty record answers `[]`, and `length(keys(r))` counts the fields.
+A value that is not a record is refused by name and by the type it was handed.
+`length` itself still answers only a list or text, not a record.
 
 #### Type checks and conversion
 ```
