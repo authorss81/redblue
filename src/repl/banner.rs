@@ -81,7 +81,7 @@ const WORD_ASCII: [Glyph; 7] = [
 /// detected reliably from inside the process — the process knows the encoding
 /// (always UTF-8 in Rust) but not what the font can draw. `TERM=dumb` is the one
 /// case that is detectable and worth honouring unasked.
-fn use_ascii() -> bool {
+pub(crate) fn use_ascii() -> bool {
     if let Ok(v) = std::env::var("REDBLUE_ASCII") {
         if matches!(v.trim(), "1" | "true" | "yes") {
             return true;
@@ -90,18 +90,41 @@ fn use_ascii() -> bool {
     matches!(std::env::var("TERM").as_deref(), Ok("dumb"))
 }
 
+/// The widest terminal width the renderer will honour.
+///
+/// `COLUMNS` is an environment value a terminal can set to anything, and a
+/// renderer that allocates a card proportional to it can be made to hang or
+/// abort by a value as ordinary as a mistyped `100000000000`. Widths above this
+/// are clamped rather than trusted: a real terminal wider than this is not a
+/// terminal anyone reads, and the clamp keeps the cost of drawing a card
+/// bounded.
+pub(crate) const MAX_TERMINAL_WIDTH: usize = 1000;
+
+/// Parses a `COLUMNS` value.
+///
+/// `Err` when the text is not a positive integer. The caller falls back to a
+/// default rather than letting a malformed environment value stop a session
+/// from starting; the error exists so the rejection is a thing a test can see.
+/// A valid but absurdly large width is clamped to [`MAX_TERMINAL_WIDTH`], so an
+/// overflowing value cannot turn `:help` into an allocation proportional to it.
+pub(crate) fn parse_columns(raw: &str) -> Result<usize, String> {
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n > 0 => Ok(n.min(MAX_TERMINAL_WIDTH)),
+        _ => Err(format!(
+            "terminal width {:?} is not a positive whole number",
+            raw
+        )),
+    }
+}
+
 /// Terminal width, defaulting to 80 when it cannot be read.
-fn terminal_width() -> usize {
+pub(crate) fn terminal_width() -> usize {
     // COLUMNS is what the shell exports and is cheap; a failure here must never
     // stop the REPL starting, hence the default rather than an error.
-    if let Ok(c) = std::env::var("COLUMNS") {
-        if let Ok(n) = c.trim().parse::<usize>() {
-            if n > 0 {
-                return n;
-            }
-        }
-    }
-    80
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|c| parse_columns(&c).ok())
+        .unwrap_or(80)
 }
 
 /// The rendered rows, each one a run of `(text, paint)` segments.
