@@ -36,9 +36,12 @@ param (
         "rb-lean"
     ),
     [string[]]$Repos = @(
-        "authorss81/rbos-ops"
+        "authorss81/rbos-ops",
+        "authorss81/rb-apps-ops",
+        "authorss81/rb-packages-ops"
     ),
-    [int]$MaxSlotsPerTarget = 20
+    [int]$MaxSlotsPerTarget = 20,
+    [switch]$SkipExisting
 )
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -121,19 +124,42 @@ if ($leftoverKeys -gt 0) {
 }
 Write-Host "----------------------------------------------------------"
 
+# 4b. Inspect already-populated OPENCODE_KEY_N per target when -SkipExisting is set
+foreach ($t in $targets) {
+    $t.ExistingSlots = [System.Collections.Generic.HashSet[string]]::new()
+    if ($SkipExisting) {
+        if ($t.Kind -eq "org") {
+            $lines = @(gh secret list --org $($t.Name) 2>$null)
+        } else {
+            $lines = @(gh secret list --repo $($t.Name) 2>$null)
+        }
+        foreach ($ln in $lines) {
+            if ($ln -match '^(OPENCODE_KEY_\d+)\b') {
+                [void]$t.ExistingSlots.Add($Matches[1])
+            }
+        }
+    }
+}
+
 # 5. Upload slot-by-slot: OPENCODE_KEY_1 for every target, then OPENCODE_KEY_2 for every target, ...
 $totalSuccess = 0
 $totalFailed = 0
 $keyCursor = 0
-$maxSlotsNeeded = [int][Math]::Ceiling($usableKeys / [double]$targetCount)
 
-for ($slot = 1; $slot -le $maxSlotsNeeded; $slot++) {
+for ($slot = 1; $slot -le $MaxSlotsPerTarget; $slot++) {
+    if ($keyCursor -ge $usableKeys) {
+        break
+    }
     $secretName = "OPENCODE_KEY_$slot"
     Write-Host "`n=== Slot $slot ($secretName) across targets ===" -ForegroundColor Yellow
 
     foreach ($t in $targets) {
         if ($keyCursor -ge $usableKeys) {
             break
+        }
+        if ($SkipExisting -and $t.ExistingSlots.Contains($secretName)) {
+            Write-Host "  Skipping $secretName on $($t.Name) (already set)" -ForegroundColor DarkGray
+            continue
         }
 
         $keyValue = $allKeys[$keyCursor]

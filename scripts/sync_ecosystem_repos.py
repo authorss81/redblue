@@ -667,14 +667,14 @@ detect_core_blocker() {
     local phase_log="$2"
     local ledger="$TARGET_REPO/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"
     if git -C "$TARGET_REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        if git -C "$TARGET_REPO" diff -U0 -- "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md" 2>/dev/null | grep -E "^\\+" | grep -q "\\[BLOCKED_BY_CORE\\]"; then
+        if git -C "$TARGET_REPO" diff -U0 -- "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md" 2>/dev/null | grep -E "^\\+" | grep -vE "^\\+\\+\\+" | grep -q "\\[BLOCKED_BY_CORE\\]"; then
             return 0
         fi
     fi
-    if [ -f "$ledger" ] && grep -F "[BLOCKED_BY_CORE]" "$ledger" | grep -qF "$target_name"; then
+    if [ -f "$ledger" ] && grep -E "^\|" "$ledger" | grep -F "[BLOCKED_BY_CORE]" | grep -qF "$target_name"; then
         return 0
     fi
-    if grep -qE "BLOCKED_BY_CORE|\\[BLOCKED_BY_CORE\\]" "$phase_log" 2>/dev/null; then
+    if grep -qE "^[[:space:]]*BLOCKED_BY_CORE:" "$phase_log" 2>/dev/null; then
         return 0
     fi
     return 1
@@ -800,8 +800,9 @@ PY
 
 run_phase() {
     local phase_id="$1"
-    local target_name
+    local target_name phase_title
     target_name=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print(p.get('package') or p.get('app') or p.get('component') or sys.argv[2])" "$OPS_ROOT/phases.json" "$phase_id")
+    phase_title=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print(p.get('title') or sys.argv[2])" "$OPS_ROOT/phases.json" "$phase_id")
 
     log "=== Starting Phase $phase_id ($target_name) in $TARGET_REPO ==="
     local phase_log="$LOG_DIR/$phase_id.log"
@@ -853,7 +854,11 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         done
     fi
 
-    if detect_core_blocker "$target_name" "$phase_log"; then
+    if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+        log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
+        mark_phase_status "$phase_id" "completed"
+        return 0
+    elif detect_core_blocker "$target_name" "$phase_log"; then
         local reopened_now issue_info issue_num issue_url
         reopened_now=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print(int(p.get('reopened_count') or 0))" "$OPS_ROOT/phases.json" "$phase_id")
         if [ "$reopened_now" -ge 2 ]; then
@@ -867,12 +872,6 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         [ "$issue_url" != "$issue_info" ] || issue_url=""
         log "DEFERRED_UPSTREAM: Phase $phase_id skipped pending upstream fix ($issue_num). Other packages will continue."
         mark_phase_status "$phase_id" "deferred_upstream" "$issue_num" "$issue_url"
-        return 0
-    fi
-
-    if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
-        log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
-        mark_phase_status "$phase_id" "completed"
         return 0
     else
         log "FAILURE: Phase $phase_id ($target_name) failed verification gate; recording attempt."
