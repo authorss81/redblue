@@ -115,20 +115,20 @@ survey measures against, and it is short.
 | `network` | `get`, `post` | `src/stdlib.rs:214` |
 | `path` | `join`, `parent`, `filename`, `stem`, `extension`, `is_absolute`, `resolve`, `normalize`, `list` | `src/stdlib.rs:215` |
 | `regex` | `match`, `is_match`, `capture`, `replace`, `split` | `src/stdlib.rs:229` |
-| `sys` | `argv`, `parse` | `src/stdlib.rs:233` |
-| `tar` | `read`, `write` | `src/stdlib.rs:265` |
-| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count` | `src/stdlib.rs:233` |
-| `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds` | `src/stdlib.rs:266` |
-| `toml` | `parse` | `src/stdlib.rs:262` |
-| `uuid` | `generate`, `parse` | `src/stdlib.rs:263` |
-| `zip` | `read`, `write` | `src/stdlib.rs:264` |
+| `sys` | `argv`, `parse` | `src/stdlib.rs:232` |
+| `tar` | `read`, `write` | `src/stdlib.rs:268` |
+| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count` | `src/stdlib.rs:234` |
+| `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds` | `src/stdlib.rs:270` |
+| `toml` | `parse` | `src/stdlib.rs:265` |
+| `uuid` | `generate`, `parse` | `src/stdlib.rs:266` |
+| `zip` | `read`, `write` | `src/stdlib.rs:267` |
 Two observations from that table that the rest of this document depends on:
 
-- **`text` has no way to take a piece of a text.** `split` and `join` can get
+- **`text` cannot take every piece of a text.** `split` and `join` can get
   there with loss (`src/stdlib.rs:930` — the separator is a literal, so
-  `split("a1b22c", "2")` loses the separators), but there is no `slice`, no
-  `index_of`, no `pad_left`. Every "extract the field between the colons" task is
-  rank 5.
+  `split("a1b22c", "2")` loses the separators), and phase-134 added `slice` and
+  `index_of`; `slice` already takes a start index and a length, so the remaining
+  gap is an offset-with-end-index `substring`, plus `repeat` and `chars`.
 - **`list` has exactly one higher-order function, and `filter` and `reduce` are
   registered without being implemented.** `src/stdlib.rs:143` says so in the table
   itself, and `tests/stdlib_module_docs_test.rs:1461` carries the two programs
@@ -251,7 +251,7 @@ Answers `[1, 2, 3]` since phase-077.
 
 - **Blocked programs**: 4 — 21, 23, 24, 25 (at survey time; 0 since phase-134)
 - **Implementable**: implementable-in-Redblue
-- **Evidence**: `src/stdlib.rs:233` — the `text` row now carries the ten original
+- **Evidence**: `src/stdlib.rs:234` — the `text` row now carries the ten original
   names plus `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`,
   `index_of`, `last_index_of` and `count`. The last four take an index or
   produce a substring in the same character unit `length` uses. `split` is

@@ -5,7 +5,7 @@
 |---|---|---|
 | src/stdlib.rs | +150 −0 | added `text.slice`, `text.index_of`, `text.last_index_of` and `text.count` as module-only builtins; the indices and returned positions count Unicode scalar values, absent needles answer `nothing` (or `0` for `count`), and bad arguments are catchable RuntimeErrors naming the function and argument |
 | src/bytecode/format.rs | +1 −1 | updated the NATIVE.md study test's hardcoded `builtins` citation after the source moved from line 527 to 531 |
-| tests/text_slicing_search_test.rs | +180 −0 | three differential tests (both engines) covering Unicode slicing/searching, boundaries and refusals |
+| tests/text_slicing_search_test.rs | +232 −0 | six differential tests (both engines) covering Unicode slicing/searching, boundaries, refusals, inner/full ranges and multi-character needles |
 | tests/stdlib_module_docs_test.rs | +24 −0 | added answerable rows for the four new module members |
 | SPEC.md | +24 −1 | documented the four members, their character unit, `nothing`/`0` results and their catchable refusals |
 | README.md | +5 −1 | documented the four new `text` members and the character unit |
@@ -21,6 +21,9 @@
 | edge_slice_and_search_count_unicode_scalars | unicode (é, CJK, emoji), byte-boundary safety, singleton and first/last searches |
 | edge_empty_one_character_and_boundary_indices | empty text, one-character text, index 0 and len, zero-length slice, absent needle, non-overlapping count |
 | edge_slice_and_search_refuse_bad_arguments | asserts failures: non-text argument, non-number/fractional/negative index, past-the-end slice, empty needle |
+| edge_slice_inner_and_full_character_ranges | inner slice starting at character 2, full slice of CJK/emoji text |
+| edge_search_single_character_ends_and_multi_character_needle | single-character first/last positions and a multi-character needle with its start position |
+| edge_search_and_huge_start_refuse_bad_arguments | non-text needle for `last_index_of`/`count` and an oversized start are refused by function and argument on both engines |
 
 ## Test-requirement matrix
 | Row | Status |
@@ -43,7 +46,7 @@
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 734 passed, 0 failed |
-| cargo test --test text_slicing_search_test | 3 passed, 0 failed |
+| cargo test --test text_slicing_search_test | 6 passed, 0 failed |
 | cargo test --test stdlib_module_docs_test | 90 passed, 0 failed |
 | cargo test --test stdlib_module_names_test | 22 passed, 0 failed |
 | cargo test --test stdlib_gap_survey_test | 6 passed, 0 failed |

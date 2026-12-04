@@ -154,7 +154,7 @@ fn edge_empty_one_character_and_boundary_indices() {
 #[test]
 fn edge_slice_and_search_refuse_bad_arguments() {
     both_refuse(r#"text.slice(5, 0, 1)"#, "slice");
-    both_refuse(r#"text.slice(5, 0, 1)"#, "text");
+    both_refuse(r#"text.slice(5, 0, 1)"#, "needs text, a start index");
 
     both_refuse(r#"text.slice("abc", "1", 1)"#, "slice");
     both_refuse(r#"text.slice("abc", "1", 1)"#, "start");
@@ -167,6 +167,11 @@ fn edge_slice_and_search_refuse_bad_arguments() {
     both_refuse(r#"text.slice("abc", 1.5, 1)"#, "start");
     both_refuse(r#"text.slice("abc", 0, 1.5)"#, "length");
     both_refuse(r#"text.slice("abc", 0, 1e30)"#, "length");
+    // `length` is accepted on its own, but adding it to `start` overflows.
+    both_refuse(
+        r#"text.slice("a", 1, 1.8446744073709552e19)"#,
+        "the start and length are too large",
+    );
 
     // An index past the end, at the start and at the end of the slice.
     both_refuse(r#"text.slice("abc", 4, 0)"#, "slice");
@@ -181,10 +186,56 @@ fn edge_slice_and_search_refuse_bad_arguments() {
     both_refuse(r#"text.index_of("abc", 1)"#, "needle");
     both_refuse(r#"text.index_of(1, "a")"#, "index_of");
     both_refuse(r#"text.index_of(1, "a")"#, "text");
+    both_refuse(r#"text.index_of("abc", "")"#, "index_of");
+    both_refuse(r#"text.index_of("abc", "")"#, "needle");
     both_refuse(r#"text.last_index_of("abc", "")"#, "last_index_of");
     both_refuse(r#"text.last_index_of("abc", "")"#, "needle");
     both_refuse(r#"text.count("abc", "")"#, "count");
     both_refuse(r#"text.count("abc", "")"#, "needle");
     both_refuse(r#"text.count("abc", [])"#, "count");
     both_refuse(r#"text.count("abc", [])"#, "needle");
+}
+
+/// A slice that starts inside the text returns the requested inner characters,
+/// and a full slice of a multi-byte text keeps every scalar intact.
+#[test]
+fn edge_slice_inner_and_full_character_ranges() {
+    assert_eq!(both(r#"text.slice("abc", 2, 1)"#), text("c"));
+    assert_eq!(both(r#"text.slice("abcdef", 2, 3)"#), text("cde"));
+    assert_eq!(both(r#"text.slice("日本語", 0, 3)"#), text("日本語"));
+    assert_eq!(both(r#"text.slice("a😀b", 0, 3)"#), text("a😀b"));
+}
+
+/// A single character is found at its first and last positions, and a
+/// multi-character needle is found by the position where it starts.
+#[test]
+fn edge_search_single_character_ends_and_multi_character_needle() {
+    assert_eq!(both(r#"text.index_of("abcabc", "c")"#), Value::Number(2.0));
+    assert_eq!(
+        both(r#"text.last_index_of("abcabc", "c")"#),
+        Value::Number(5.0)
+    );
+    assert_eq!(both(r#"text.index_of("abcabc", "bc")"#), Value::Number(1.0));
+    assert_eq!(
+        both(r#"text.last_index_of("abcabc", "bc")"#),
+        Value::Number(4.0)
+    );
+    assert_eq!(both(r#"text.count("abababa", "aba")"#), Value::Number(2.0));
+}
+
+/// The search refusals that the happy-path suite does not reach still name the
+/// function and the bad argument on both engines.
+#[test]
+fn edge_search_and_huge_start_refuse_bad_arguments() {
+    both_refuse(r#"text.last_index_of("abc", 1)"#, "last_index_of");
+    both_refuse(r#"text.last_index_of("abc", 1)"#, "needle");
+    both_refuse(r#"text.count("abc", 1)"#, "count");
+    both_refuse(r#"text.count("abc", 1)"#, "needle");
+
+    let error = run_source_value(r#"text.slice("abc", 1e30, 0)"#)
+        .expect_err("an oversized start must be refused");
+    assert!(error.to_string().contains("slice"), "{error}");
+    assert!(error.to_string().contains("start"), "{error}");
+    both_refuse(r#"text.slice("abc", 1e30, 0)"#, "slice");
+    both_refuse(r#"text.slice("abc", 1e30, 0)"#, "start");
 }
