@@ -248,6 +248,10 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
             "template",
             "pad",
             "align",
+            "slice",
+            "index_of",
+            "last_index_of",
+            "count",
             // `length` is registered flat and both documents write it both ways —
             // SPEC.md § text and README.md § Text and § List — so `text.length`
             // and `list.length` are spellings a program may write. Naming them is
@@ -1355,9 +1359,136 @@ fn text_utility_builtin(
             let width = text_utility_width(span, "align", width)?;
             Value::Text(align_text(span, text, width, side)?)
         }
+        "text_slice" => {
+            let [Value::Text(text), start, length] = args else {
+                return Err(text_utility_error(
+                    span,
+                    "slice",
+                    "needs text, a start index and a length",
+                ));
+            };
+            let start = text_index(span, "slice", "start", start)?;
+            let length = text_index(span, "slice", "length", length)?;
+            let characters = text.chars().count();
+            if start > characters {
+                return Err(text_utility_error(
+                    span,
+                    "slice",
+                    &format!(
+                        "the start is past the end of the text, which is {characters} characters"
+                    ),
+                ));
+            }
+            let end = start.checked_add(length).ok_or_else(|| {
+                text_utility_error(span, "slice", "the start and length are too large")
+            })?;
+            if end > characters {
+                return Err(text_utility_error(
+                    span,
+                    "slice",
+                    &format!(
+                        "the start and length reach past the end of the text, which is {characters} characters"
+                    ),
+                ));
+            }
+            Value::Text(text.chars().skip(start).take(length).collect())
+        }
+        "text_index_of" => {
+            let [Value::Text(text), Value::Text(needle)] = args else {
+                return Err(text_utility_error(
+                    span,
+                    "index_of",
+                    "needs two texts: the text and the needle",
+                ));
+            };
+            if needle.is_empty() {
+                return Err(text_utility_error(
+                    span,
+                    "index_of",
+                    "the needle must not be empty",
+                ));
+            }
+            match text.find(needle.as_str()) {
+                Some(byte) => Value::Number(text[..byte].chars().count() as f64),
+                None => Value::Nothing,
+            }
+        }
+        "text_last_index_of" => {
+            let [Value::Text(text), Value::Text(needle)] = args else {
+                return Err(text_utility_error(
+                    span,
+                    "last_index_of",
+                    "needs two texts: the text and the needle",
+                ));
+            };
+            if needle.is_empty() {
+                return Err(text_utility_error(
+                    span,
+                    "last_index_of",
+                    "the needle must not be empty",
+                ));
+            }
+            match text.rfind(needle.as_str()) {
+                Some(byte) => Value::Number(text[..byte].chars().count() as f64),
+                None => Value::Nothing,
+            }
+        }
+        "text_count" => {
+            let [Value::Text(text), Value::Text(needle)] = args else {
+                return Err(text_utility_error(
+                    span,
+                    "count",
+                    "needs two texts: the text and the needle",
+                ));
+            };
+            if needle.is_empty() {
+                return Err(text_utility_error(
+                    span,
+                    "count",
+                    "the needle must not be empty",
+                ));
+            }
+            Value::Number(text.matches(needle.as_str()).count() as f64)
+        }
         _ => return Ok(None),
     };
     Ok(Some(answer))
+}
+
+/// Reads one of the non-negative character indices `slice` takes.
+///
+/// A negative or fractional index has no character to name, and answering a
+/// wrapped number would read from the wrong end of the text. The refusal names
+/// the argument so `slice("abc", 0, -1)` says `length` rather than leaving the
+/// caller to guess which of the two indices was wrong.
+fn text_index(
+    span: crate::error::Span,
+    name: &str,
+    argument: &str,
+    value: &Value,
+) -> crate::error::Result<usize> {
+    match value {
+        Value::Number(number) if number.is_finite() && number.fract() == 0.0 && *number >= 0.0 => {
+            if *number > usize::MAX as f64 {
+                return Err(text_utility_error(
+                    span,
+                    name,
+                    &format!("the {argument} is too large"),
+                ));
+            }
+            Ok(*number as usize)
+        }
+        Value::Number(_) => Err(text_utility_error(
+            span,
+            name,
+            &format!("the {argument} must be a whole number that is not negative"),
+        )),
+        _ => Err(text_utility_error(
+            span,
+            name,
+            &format!("the {argument} must be a number"),
+        )),
+    }
 }
 
 /// A named refusal from one of the text utilities.
@@ -2155,6 +2286,10 @@ pub fn is_module_only_builtin(name: &str) -> bool {
             | "text_template"
             | "text_pad"
             | "text_align"
+            | "text_slice"
+            | "text_index_of"
+            | "text_last_index_of"
+            | "text_count"
             | "sys_parse"
             | "logging_debug"
             | "logging_info"
@@ -2510,6 +2645,22 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     (
         "replace",
         "replace(text, from, to) -> text; an empty `from` has no answer",
+    ),
+    (
+        "text_slice",
+        "slice(text, start, length) -> text from the character index `start`, `length` characters long; start and length are non-negative and must stay within the text",
+    ),
+    (
+        "text_index_of",
+        "index_of(text, needle) -> number of the first character index of `needle`, or nothing when it is absent; an empty needle has no answer",
+    ),
+    (
+        "text_last_index_of",
+        "last_index_of(text, needle) -> number of the last character index of `needle`, or nothing when it is absent; an empty needle has no answer",
+    ),
+    (
+        "text_count",
+        "count(text, needle) -> number of non-overlapping occurrences of `needle`; an empty needle has no answer",
     ),
     (
         "text_wrap",

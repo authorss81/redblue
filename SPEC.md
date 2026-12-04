@@ -1364,6 +1364,10 @@ set body to text.dedent("    one\n    two\n")  // "one\ntwo\n"
 set greeting to text.template("Hello <<name>>!", {name: "Ada"})  // "Hello Ada!"
 set padded to text.pad("x", 3, "-")  // "x--"
 set aligned to text.align("x", 5, "right")  // "    x"
+set part to text.slice("a1b22c", 1, 2)  // "1b"
+set first_at to text.index_of("a1b22c", "b")  // 2
+set last_at to text.last_index_of("a1b22c", "b")  // 2
+set occurrences to text.count("banana", "a")  // 3
 ```
 
 `length` counts **characters**, where a character is one Unicode scalar value:
@@ -1421,7 +1425,25 @@ and padding `"日本"` to 5 adds three, regardless of their UTF-8 length. A widt
 past 1,000,000 is refused, and text already at or past the width is answered
 unchanged. An empty fill and an unknown side are catchable errors naming the function.
 
-These six are spelled as module members only — `text.wrap`, `text.diff` and the rest — so a
+`slice` answers the `length` characters starting at the character index `start`.
+Both indices count **characters**, not bytes, so `text.slice("héllo", 1, 2)` is
+`"él"` and never cuts a multi-byte character in half. `start` may equal the
+length of the text only when `length` is 0, which answers the empty text. A
+negative or fractional `start` or `length`, and a slice that reaches past the
+end, are catchable `RuntimeError`s naming `slice` and the offending argument.
+
+`index_of` and `last_index_of` answer the character index of the first and last
+occurrence of `needle`, or `nothing` when it is absent. `count` answers the
+number of non-overlapping occurrences, and answers `0` when the needle is
+absent. All three search by characters, so `text.index_of("日本語", "語")` is 2
+rather than the byte offset 6. An empty needle is a catchable `RuntimeError`
+naming the needle, as is a needle that is not text.
+
+`slice`, `index_of`, `last_index_of` and `count` add to the text functions.
+They are spelled as module members only — `text.slice("abc", 1, 2)` and so on —
+so a bare `slice(x, n, m)` remains an ordinary name a program may declare.
+
+These ten are spelled as module members only — `text.wrap`, `text.diff` and the rest — so a
 bare `wrap(x, n)` remains an ordinary name a program may declare. The earlier text functions keep their flat spellings.
 
 ### math
