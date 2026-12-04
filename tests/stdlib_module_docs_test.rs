@@ -832,6 +832,26 @@ fn answerable_builtins(address: &str) -> Vec<(String, String, String)> {
             "a+b\n".into(),
         ),
         (
+            "text_slice",
+            r#"say text.slice("a1b22c", 1, 2)"#.into(),
+            "1b\n".into(),
+        ),
+        (
+            "text_index_of",
+            r#"say text.index_of("a1b22c", "b")"#.into(),
+            "2\n".into(),
+        ),
+        (
+            "text_last_index_of",
+            r#"say text.last_index_of("a1b2b", "b")"#.into(),
+            "4\n".into(),
+        ),
+        (
+            "text_count",
+            r#"say text.count("banana", "a")"#.into(),
+            "3\n".into(),
+        ),
+        (
             "text_wrap",
             r#"say text.wrap("the quick brown fox", 9)"#.into(),
             "[the quick, brown fox]\n".into(),

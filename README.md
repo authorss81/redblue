@@ -385,6 +385,13 @@ text.dedent("text")      // remove the common leading whitespace
 text.template("Hi <<name>>!", {name: "Ada"})  // "Hi Ada!"; <<<< writes a literal <<
 text.pad("x", 3, "-")    // "x--"
 text.align("x", 5, "right")  // "    x"; left, right or center
+text.slice("a1b22c", 1, 2)  // "1b"; a start and a length, both in characters
+text.index_of("a1b22c", "b")  // 2; nothing when the needle is absent
+text.last_index_of("a1b22c", "b")  // 2; nothing when the needle is absent
+text.count("banana", "a")  // 3 non-overlapping occurrences; 0 when absent
+// slice, index_of, last_index_of and count count Unicode characters, not bytes,
+// so text.slice("héllo", 1, 2) is "él". An empty needle is a catchable error.
+// These four are module members only, like wrap; a bare `slice` is not a builtin.
 // uppercase, lowercase, trim, split, join, contains, starts_with, ends_with,
 // replace and length are also spelled flat.
 ```

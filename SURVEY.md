@@ -3,26 +3,28 @@
 **Status**: survey. It is measured against the tree this commit sits on, and
 every claim below carries the line that proves it. Rank 2 was closed by
 phase-095; rank 5 gained wrapping, dedenting, templates, padding, alignment
-and diffing in phase-101; rank 6 gained date arithmetic in phase-096 and text
+and diffing in phase-101, and character-indexed slicing and searching in
+phase-134; rank 6 gained date arithmetic in phase-096 and text
 parsing and formatting in phase-097; rank 8 gained encodings, digests and UUIDs
 in phase-104; rank 10 gained the CSV writer, JSON Lines, TOML and archives in
 phase-105; rank 1 gained `filter` and `reduce` and rank 4 gained `sort` and
 `reverse` in phase-077. The entries are kept so the ranking and its history stay
 readable.
 
-- **Builtins in the registry**: 164 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2149`,
-  which closes with `"input"` at `src/stdlib.rs:2313`. The six module-only
-  `text.wrap`, `text.diff`, `text.dedent`, `text.template`, `text.pad` and
-  `text.align` utilities are deliberately not in this table, and neither is
+- **Builtins in the registry**: 164 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2394`,
+  which closes with `"input"` at `src/stdlib.rs:2558`. The ten module-only
+  `text.wrap`, `text.diff`, `text.dedent`, `text.template`, `text.pad`,
+  `text.align`, `text.slice`, `text.index_of`, `text.last_index_of` and
+  `text.count` utilities are deliberately not in this table, and neither is
   `sys.parse` nor the nine `logging` calls, whose only spellings are
   `sys.parse` and `logging.<member>`.
 - **Modules a dotted call may name**: 24 — `stdlib::MODULES` at `src/stdlib.rs:19`.
-- **Dotted members those modules accept**: 155 — `stdlib::MODULE_MEMBERS` at
+- **Dotted members those modules accept**: 159 — `stdlib::MODULE_MEMBERS` at
   `src/stdlib.rs:85`.
 
 The two tables are not a summary of what Redblue *could* do; they are the whole
 of what a dotted call is allowed to reach, because a name not in them is refused
-before a call happens (`src/stdlib.rs:300`, `module_has_member`). So the ceiling
+before a call happens (`src/stdlib.rs:304`, `module_has_member`). So the ceiling
 of the language is knowable by reading one file, and that is what this survey
 reads.
 
@@ -115,7 +117,7 @@ survey measures against, and it is short.
 | `regex` | `match`, `is_match`, `capture`, `replace`, `split` | `src/stdlib.rs:229` |
 | `sys` | `argv`, `parse` | `src/stdlib.rs:233` |
 | `tar` | `read`, `write` | `src/stdlib.rs:265` |
-| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align` | `src/stdlib.rs:234` |
+| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count` | `src/stdlib.rs:233` |
 | `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds` | `src/stdlib.rs:266` |
 | `toml` | `parse` | `src/stdlib.rs:262` |
 | `uuid` | `generate`, `parse` | `src/stdlib.rs:263` |
@@ -174,7 +176,7 @@ Answers `[2, 3]` since phase-077.
 - **Blocked programs**: 4 — 1, 6, 7, 21 (at survey time; 0 since phase-095)
 - **Implementable**: binding-required
 - **Rust crate**: `regex`
-- **Evidence**: `src/stdlib.rs:1888` — `regex_builtin` binds the crate the ranking
+- **Evidence**: `src/stdlib.rs:2019` — `regex_builtin` binds the crate the ranking
   named. The crate is **already a dependency**, `Cargo.toml:31` (`regex = "1.10"`,
   and again at `Cargo.toml:38` as a dev-dependency), and it had been reachable
   **only** from the test harness: `src/testing/assertions.rs:130` builds a
@@ -208,7 +210,7 @@ Before phase-095 the same program was refused as
   inside `if let Value::List(items)`, so a record is not a list and the loop body
   never runs. `src/runtime.rs:1525` — `length` refuses a record outright with
   *"length requires a list or text"*. And the registry holds no `keys` and no
-  `values`: `BUILTIN_NAMES` runs to `"input"` at `src/stdlib.rs:2199` without one.
+  `values`: `BUILTIN_NAMES` runs to `"input"` at `src/stdlib.rs:2558` without one.
 - **Why it matters more than it looks**: a record is Redblue's only map type. A
   program cannot count a record, iterate it, merge one into another, or turn one
   back into text. Grouping is the operation almost every data program performs
@@ -245,33 +247,39 @@ say sort([3, 1, 2])
 
 Answers `[1, 2, 3]` since phase-077.
 
-## 5. No slicing or searching of text
+## 5. Slicing and searching of text
 
-- **Blocked programs**: 4 — 21, 23, 24, 25 (at survey time; 23 since phase-101)
+- **Blocked programs**: 4 — 21, 23, 24, 25 (at survey time; 0 since phase-134)
 - **Implementable**: implementable-in-Redblue
-- **Evidence**: `src/stdlib.rs:181` — the `text` row now carries the ten original
-  names plus `wrap`, `diff`, `dedent`, `template`, `pad` and `align`, none of
-  which takes an index or produces a substring. `split` is documented at
-  `src/stdlib.rs:930` as taking a literal separator, and `src/stdlib.rs:930` is
-  the comment explaining why there is no pattern to give it. `length` counts
-  **characters**, not bytes (`src/runtime.rs:1522`), so a slicing design has a
-  defined unit to slice by; the gap is that no slicing or searching call exists.
+- **Evidence**: `src/stdlib.rs:233` — the `text` row now carries the ten original
+  names plus `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`,
+  `index_of`, `last_index_of` and `count`. The last four take an index or
+  produce a substring in the same character unit `length` uses. `split` is
+  documented at `src/stdlib.rs:930` as taking a literal separator, and
+  `src/stdlib.rs:930` is the comment explaining why there is no pattern to give
+  it. `length` counts **characters**, not bytes (`src/runtime.rs:1522`), which
+  is the unit `slice` and the searches count in.
 - **What phase-101 changed**: `text.wrap` wraps to a width, `text.dedent` removes
   common indentation, `text.template` substitutes `<<name>>` placeholders,
   `text.pad` and `text.align` produce fixed widths, and `text.diff` produces a
   standard unified diff. Program 23 is therefore no longer blocked by padding.
-- **What is still missing**: `slice`, `substring`, `index_of`, `last_index_of`,
-  `count`, `repeat`, `chars`, `bytes`, `title`, `capitalize`.
+- **What phase-134 changed**: `text.slice` answers a character-indexed substring,
+  `text.index_of` and `text.last_index_of` answer the first and last character
+  index of a needle (or `nothing` when absent), and `text.count` answers the
+  number of non-overlapping occurrences. Programs 21, 24 and 25 no longer need
+  a `split`-and-rejoin loop to extract a field.
+- **What is still missing**: `substring`, `repeat`, `chars`, `bytes`, `title`,
+  `capitalize`.
 - **Why**: "everything after the last separator" and "the text between two
   delimiters" are not exotic. They are the extraction half of programs 21, 24
-  and 25, and each still needs a `split`-and-rejoin loop that throws away the
-  information it needs.
+  and 25, and before phase-134 each needed a `split`-and-rejoin loop that threw
+  away the information it needed.
 
 ```redblue
 say text.slice("a1b22c", 1, 2)
 ```
 
-Refused as `RuntimeError: Module 'text' has no function 'slice'`.
+Answers `"1b"` since phase-134.
 
 ## 6. No date or time arithmetic, and one parseable date format
 

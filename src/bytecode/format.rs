@@ -738,7 +738,7 @@ The concrete trigger for reversing the deferral is in
             ("src/value.rs", 48, "FunctionBody"),
             ("src/value.rs", 85, "FunctionValue"),
             ("src/value.rs", 490, "Shared"),
-            ("src/stdlib.rs", 527, "builtins"),
+            ("src/stdlib.rs", 531, "builtins"),
             ("docs/BOOTSTRAP.md", 16, "S3"),
             ("docs/BOOTSTRAP.md", 17, "S4"),
             ("docs/BOOTSTRAP.md", 87, "Rust fast path"),
