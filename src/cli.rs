@@ -37,6 +37,28 @@ pub const HELP_FIELD: &str = "help";
 /// The field holding the usage text generated from the declaration.
 pub const USAGE_FIELD: &str = "usage";
 
+/// The Wave 1 ecosystem capabilities this build accepts.
+///
+/// These are stable identifiers rather than prose: `rb features` prints one per
+/// line so an ecosystem orchestrator can check for a capability before it
+/// dispatches a worker. `manifest` is the package description read from
+/// `rb.toml`/`redblue.manifest`, `record.keys` and `record.values` name the
+/// `keys(record)` and `values(record)` builtins that enumerate a parsed record,
+/// `text.slice` is character-indexed text slicing, and `modules.import` is
+/// `import Name as Alias`. The Wave 1 conformance suite
+/// drives every identifier here — a pinned `redblue.manifest` import, record
+/// enumeration, text slicing and an aliased module import — so a capability
+/// that stops working cannot stay advertised with the suite green.
+pub fn wave1_features() -> &'static [&'static str] {
+    &[
+        "manifest",
+        "record.keys",
+        "record.values",
+        "text.slice",
+        "modules.import",
+    ]
+}
+
 /// The type a flag's value has.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
