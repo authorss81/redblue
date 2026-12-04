@@ -41,12 +41,12 @@ components it would consume, with the reason each is or is not reusable.
 | Encoder and decoder | `src/bytecode/format.rs:290` (`encode`), `src/bytecode/format.rs:308` (`decode`), version at `src/bytecode/format.rs:81` | **Yes, but should be left alone for the first backend.** The decoder is strict about the version and refuses anything it does not know. |
 | Disassembler | `src/bytecode/disasm.rs:102` (`render`), `src/bytecode/disasm.rs:35` (`render_compact`) | **Yes.** It is a pure function of a chunk and is useful for differential testing the backend's input. |
 | Bytecode VM | `src/bytecode/vm.rs:760` (`BytecodeVm`), `src/bytecode/vm.rs:1210` (`run`), `src/bytecode/vm.rs:4040` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
-| Tree-walking VM | `src/interpreter.rs:403` (`Vm`), `src/interpreter.rs:1842` (`run`), `src/interpreter.rs:1933` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
+| Tree-walking VM | `src/interpreter.rs:432` (`Vm`), `src/interpreter.rs:1878` (`run`), `src/interpreter.rs:1969` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
 | Runtime operations | `src/runtime.rs:368` (`binary_op`), `src/runtime.rs:315` (`index`), `src/runtime.rs:256` (`property`), `src/runtime.rs:3420` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
 | Value model | `src/value.rs:407` (`Value`), `src/value.rs:21` (`Fields`), `src/value.rs:37` (`Captured`), `src/value.rs:48` (`FunctionBody`), `src/value.rs:85` (`FunctionValue`), `src/value.rs:490` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
 | Standard library | `src/stdlib.rs:531` (`builtins`) | **Yes through the same runtime boundary.** Reimplementing it in native code would duplicate behaviour and drift. |
 | Self-hosted compiler and fixed point | `docs/BOOTSTRAP.md:16` (S3), `docs/BOOTSTRAP.md:17` (S4) | **Yes as the acceptance corpus.** A native backend that runs `stage1.rbc` must still produce the same `stage2.rbc` bytes. |
-| CLI commands | `src/lib.rs:358` (`compile`), `src/lib.rs:364` (`dis`), `src/lib.rs:370` (`vm`), `src/lib.rs:684` (`compile_command`), `src/lib.rs:698` (`dis_command`), `src/lib.rs:717` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+| CLI commands | `src/lib.rs:400` (`compile`), `src/lib.rs:406` (`dis`), `src/lib.rs:412` (`vm`), `src/lib.rs:733` (`compile_command`), `src/lib.rs:747` (`dis_command`), `src/lib.rs:766` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
 
 The important consequence: the backend does **not** need a new parser, a new
 bytecode format, or a new standard library. It needs a lowerer from the existing
@@ -109,7 +109,7 @@ bounds the gain.
 The bytecode deliberately carries names (`src/bytecode/codegen.rs:7`). A
 function value captures a `Vec<IndexMap<String, Value>>` of whole lexical scopes
 (`src/value.rs:37`, `src/value.rs:85`), and the tree-walker clones the live locals when it
-declares a function (`src/interpreter.rs:1932`). The VM resolves a `LOAD` by
+declares a function (`src/interpreter.rs:1968`). The VM resolves a `LOAD` by
 name against those maps.
 
 **Cost:** a native backend either keeps a hash lookup per variable access, which

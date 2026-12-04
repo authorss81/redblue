@@ -2,6 +2,7 @@ use crate::analyzer;
 use crate::error::{Error, Result};
 use crate::lexer::Lexer;
 use crate::parser::{Parser, Program, Stmt};
+use crate::testing::coverage::{Coverage, CoverageReport};
 use crate::testing::{TestError, TestFailure, TestResults};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,12 @@ pub struct TestHarness {
     /// body with a directory is analyzed against that directory's manifest; an
     /// inline body with none is analyzed without consulting a manifest at all.
     root: Option<PathBuf>,
+    /// Whether a file run should record which lines and branch arms executed.
+    coverage_enabled: bool,
+    /// What the file currently being run has executed so far.
+    coverage: Coverage,
+    /// One report per file that has finished running with coverage on.
+    coverage_reports: Vec<CoverageReport>,
 }
 
 impl TestHarness {
@@ -25,7 +32,20 @@ impl TestHarness {
             _test_context: HashMap::new(),
             source_name: "inline".to_string(),
             root: None,
+            coverage_enabled: false,
+            coverage: Coverage::default(),
+            coverage_reports: Vec::new(),
         }
+    }
+
+    /// Turns coverage collection on for subsequent file runs.
+    pub fn enable_coverage(&mut self) {
+        self.coverage_enabled = true;
+    }
+
+    /// The reports collected so far, one per file run with coverage on.
+    pub fn coverage_reports(&self) -> &[CoverageReport] {
+        &self.coverage_reports
     }
 
     pub fn run_source(&mut self, source: &str) -> Result<()> {
@@ -81,7 +101,20 @@ impl TestHarness {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let previous_root = self.root.replace(root.to_path_buf());
+
+        self.coverage = Coverage::default();
         let result = self.run_source(&source);
+        if self.coverage_enabled {
+            if let Ok(program) =
+                Lexer::tokenize(&source).and_then(|tokens| Parser::new(tokens).parse())
+            {
+                let report =
+                    CoverageReport::new(path.display().to_string(), &program, &self.coverage);
+                self.coverage_reports.push(report);
+            }
+        }
+        self.coverage = Coverage::default();
+
         self.source_name = previous_name;
         self.root = previous_root;
         result
@@ -123,7 +156,8 @@ impl TestHarness {
             .collect();
 
         for (name, line, body) in blocks {
-            self.report_test(&name, line, self.execute_test_statements(body));
+            let outcome = self.execute_test_statements(body);
+            self.report_test(&name, line, outcome);
         }
     }
 
@@ -142,7 +176,8 @@ impl TestHarness {
 
         let test_code = test_lines.join("\n");
 
-        self.report_test(test_name, *i, self.execute_test_code(&test_code));
+        let outcome = self.execute_test_code(&test_code);
+        self.report_test(test_name, *i, outcome);
 
         Ok(())
     }
@@ -240,21 +275,19 @@ impl TestHarness {
         Ok(())
     }
 
-    fn execute_test_code(&self, code: &str) -> std::result::Result<(), TestFailure> {
+    fn execute_test_code(&mut self, code: &str) -> std::result::Result<(), TestFailure> {
         let program = Lexer::tokenize(code)
             .and_then(|tokens| Parser::new(tokens).parse())
-            .and_then(|program| {
-                self.analyze(&program)?;
-                Ok(program)
-            })
             .map_err(TestFailure::Error)?;
+
+        self.analyze(&program).map_err(TestFailure::Error)?;
 
         self.execute_test_program(&program)
     }
 
     /// Same as [`Self::execute_test_code`], for a block the parser already
     /// turned into statements.
-    fn execute_test_statements(&self, body: Vec<Stmt>) -> std::result::Result<(), TestFailure> {
+    fn execute_test_statements(&mut self, body: Vec<Stmt>) -> std::result::Result<(), TestFailure> {
         let program = Program { statements: body };
 
         self.analyze(&program).map_err(TestFailure::Error)?;
@@ -275,8 +308,18 @@ impl TestHarness {
         }
     }
 
-    fn execute_test_program(&self, program: &Program) -> std::result::Result<(), TestFailure> {
-        let (mut vm, run) = crate::interpreter::run_isolated(program);
+    fn execute_test_program(&mut self, program: &Program) -> std::result::Result<(), TestFailure> {
+        let (mut vm, run) = if self.coverage_enabled {
+            crate::interpreter::run_isolated_with_coverage(program)
+        } else {
+            crate::interpreter::run_isolated(program)
+        };
+
+        if self.coverage_enabled {
+            if let Some(coverage) = vm.take_coverage() {
+                self.coverage.merge(&coverage);
+            }
+        }
 
         if run.is_err() {
             // A failed `expect` carries more than the rendered message; keep the

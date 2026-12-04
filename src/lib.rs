@@ -178,14 +178,26 @@ fn reject_zero_test_run(results: &testing::TestResults, location: &str) -> Resul
 }
 
 pub fn run_test(path: Option<&str>) -> Result<(), Error> {
+    run_test_with_coverage(path, false)
+}
+
+/// Runs a test file or project, optionally collecting statement and branch
+/// coverage and printing a per-file summary.
+pub fn run_test_with_coverage(path: Option<&str>, coverage: bool) -> Result<(), Error> {
     match path {
         Some(p) => {
             let mut harness = testing::TestHarness::new();
+            if coverage {
+                harness.enable_coverage();
+            }
             harness.run_file(p)?;
             let results = harness.results();
             // The explicit-path form shares the zero-execution guard with the
             // project form: a file with no `test` blocks is not a passing suite.
             reject_zero_test_run(&results, p)?;
+            if coverage {
+                print_coverage(harness.coverage_reports());
+            }
             // Report the failures and exit non-zero. Without this a failing
             // `expect` printed only a dot/F and still exited 0.
             testing::PrettyReporter::new().report(&results);
@@ -219,7 +231,11 @@ pub fn run_test(path: Option<&str>) -> Result<(), Error> {
             // Run the listing this command already collected. Calling
             // `run_tests_in` here would walk the whole tree again and could even
             // disagree with the emptiness check if a file changed between walks.
-            let results = testing::run_test_files(&test_files)?;
+            let (results, reports) = if coverage {
+                testing::run_test_files_with_coverage(&test_files)?
+            } else {
+                (testing::run_test_files(&test_files)?, Vec::new())
+            };
             // A run that executed nothing is not a passing suite. A `tests/`
             // holding only comment-only or empty `.rb` files passes the
             // file-count check above but defines no `test` blocks, and a zero
@@ -229,6 +245,9 @@ pub fn run_test(path: Option<&str>) -> Result<(), Error> {
             println!("Tests run: {}", results.total);
             println!("Passed: {}", results.passed);
             println!("Failed: {}", results.failed);
+            if coverage {
+                print_coverage(&reports);
+            }
             if results.failed > 0 {
                 // The counts alone do not say which test failed or why. The
                 // same reporter the explicit-path form uses prints the failure
@@ -239,6 +258,20 @@ pub fn run_test(path: Option<&str>) -> Result<(), Error> {
     }
 
     Ok(())
+}
+
+/// Prints the per-file coverage summary. A run that measured no files says so
+/// rather than printing an empty heading.
+fn print_coverage(reports: &[testing::CoverageReport]) {
+    println!();
+    if reports.is_empty() {
+        println!("Coverage: no test files were measured");
+        return;
+    }
+    println!("Coverage:");
+    for report in reports {
+        print!("{}", report);
+    }
 }
 
 pub fn run_cli() {
@@ -315,6 +348,15 @@ pub fn run_cli() {
                 process::exit(1);
             }
         },
+        // `rb test --coverage` — the project suite with coverage collection.
+        // Matched before the `3` arm, which would otherwise read `--coverage`
+        // as the name of a file to run.
+        3 if args[1] == "test" && args[2] == "--coverage" => {
+            if let Err(e) = run_test_with_coverage(None, true) {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        }
         // `rb bootstrap <out-dir>` — before the `3` arm, which would read the
         // directory as a file to run. Bare `rb bootstrap` is the `bootstrap`
         // arm in the `2` match above.
@@ -474,6 +516,13 @@ pub fn run_cli() {
             };
             if let Err(rendered) = outcome {
                 report(&rendered);
+            }
+        }
+        // `rb test --coverage <file>` — one file with coverage collection.
+        4 if args[1] == "test" && args[2] == "--coverage" => {
+            if let Err(e) = run_test_with_coverage(Some(&args[3]), true) {
+                eprintln!("Error: {}", e);
+                process::exit(1);
             }
         }
         4 => {

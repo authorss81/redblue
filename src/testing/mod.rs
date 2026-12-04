@@ -1,9 +1,11 @@
 pub mod assertions;
+pub mod coverage;
 pub mod harness;
 pub mod reporter;
 pub mod runner;
 
 pub use assertions::*;
+pub use coverage::{Coverage, CoverageReport};
 pub use harness::TestHarness;
 pub use reporter::PrettyReporter;
 pub use runner::TestRunner;
@@ -78,6 +80,27 @@ pub fn run_test_files(files: &[PathBuf]) -> Result<TestResults> {
     }
 
     Ok(harness.results())
+}
+
+/// Runs the discovered test files with coverage collection turned on.
+///
+/// The results and the per-file reports are returned together so the command
+/// layer can print the suite outcome and the coverage summary from one run.
+pub fn run_test_files_with_coverage(
+    files: &[PathBuf],
+) -> Result<(TestResults, Vec<CoverageReport>)> {
+    let mut harness = TestHarness::new();
+    harness.enable_coverage();
+
+    for file in files {
+        if let Err(e) = harness.run_file(file) {
+            harness.add_source_error_at(file, &e);
+        }
+    }
+
+    let results = harness.results();
+    let reports = harness.coverage_reports().to_vec();
+    Ok((results, reports))
 }
 
 /// Collects every Redblue test file under `dir`, recursively.

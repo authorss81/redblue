@@ -13,6 +13,7 @@ use crate::parser as redblue_parser;
 use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
 use crate::runtime;
 use crate::stdlib;
+use crate::testing::coverage::Coverage;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
     reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Value,
@@ -206,12 +207,33 @@ pub fn run_isolated_with_depth_in_hook(
     root: &std::path::Path,
     hook: Option<DebugHook>,
 ) -> (Vm, Result<Value>) {
+    run_isolated_with_depth_in_hook_coverage(program, depth, root, hook, false)
+}
+
+/// [`run_isolated`] with statement and branch coverage collection turned on.
+pub fn run_isolated_with_coverage(program: &Program) -> (Vm, Result<Value>) {
+    run_isolated_with_depth_in_hook_coverage(
+        program,
+        resolve_max_call_depth(),
+        std::path::Path::new("."),
+        None,
+        true,
+    )
+}
+
+fn run_isolated_with_depth_in_hook_coverage(
+    program: &Program,
+    depth: usize,
+    root: &std::path::Path,
+    hook: Option<DebugHook>,
+    coverage: bool,
+) -> (Vm, Result<Value>) {
     let limit = depth.max(1);
     let root = root.to_path_buf();
 
     #[cfg(target_arch = "wasm32")]
     {
-        return run_without_a_sized_thread(program, limit, root, hook);
+        return run_without_a_sized_thread(program, limit, root, hook, coverage);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -233,12 +255,15 @@ pub fn run_isolated_with_depth_in_hook(
                 crate::wasm::join_capture(capture_member);
                 let mut vm = Vm::new_in(&root);
                 vm.set_debug_hook(hook);
+                if coverage {
+                    vm.start_coverage();
+                }
                 let result = vm.run(&threaded);
                 (vm, result)
             }
         }) {
             Ok(handle) => handle.join(),
-            Err(_) => return run_without_a_sized_thread(program, limit, root, None),
+            Err(_) => return run_without_a_sized_thread(program, limit, root, None, coverage),
         };
 
         match joined {
@@ -276,6 +301,7 @@ fn run_without_a_sized_thread(
     limit: usize,
     root: std::path::PathBuf,
     hook: Option<DebugHook>,
+    coverage: bool,
 ) -> (Vm, Result<Value>) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -285,12 +311,15 @@ fn run_without_a_sized_thread(
         crate::logging::reset();
         let mut vm = Vm::new_in(&root);
         vm.set_debug_hook(hook);
+        if coverage {
+            vm.start_coverage();
+        }
         let result = vm.run(program);
         (vm, result)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (program, root, hook);
+        let _ = (program, root, hook, coverage);
         (
             Vm::new(),
             Err(Error::Limit(
@@ -597,6 +626,12 @@ pub struct Vm {
     /// `None` for every ordinary run, so the only cost a program pays for this
     /// instrument is the branch in [`Vm::execute_statement`].
     line_timer: Option<LineTimer>,
+    /// Which lines and branch arms this run executed, while `rb test
+    /// --coverage` is measuring.
+    ///
+    /// `None` for every ordinary run, so the only cost a program pays for the
+    /// coverage instrument is the branch in [`Vm::execute_statement`].
+    coverage: Option<Coverage>,
 }
 
 /// One statement's clock reading, while it is executing.
@@ -877,6 +912,7 @@ impl Vm {
             loop_control: None,
             return_value: None,
             line_timer: None,
+            coverage: None,
         }
     }
 
@@ -2286,6 +2322,7 @@ impl Vm {
     fn execute_statement(&mut self, stmt: &Stmt) -> Result<Value> {
         let previous_span = std::mem::replace(&mut self.current_span, stmt.span);
         self.statement_depth += 1;
+        self.record_line(stmt.span.line);
         self.debug_before(stmt.span.line);
         // Opened before the step charge and before the body, closed on every
         // path out, so a statement that fails still has its cost recorded.
@@ -2315,6 +2352,31 @@ impl Vm {
     /// Stops collecting and answers what was collected, by source line.
     pub fn take_line_profile(&mut self) -> Option<Vec<(usize, u128)>> {
         self.line_timer.take().map(|timer| timer.totals)
+    }
+
+    /// Starts collecting statement and branch coverage for the next run.
+    pub fn start_coverage(&mut self) {
+        self.coverage = Some(Coverage::default());
+    }
+
+    /// Stops collecting and answers what was collected.
+    pub fn take_coverage(&mut self) -> Option<Coverage> {
+        self.coverage.take()
+    }
+
+    /// Records that `line` executed, if coverage is being collected.
+    fn record_line(&mut self, line: usize) {
+        if let Some(coverage) = self.coverage.as_mut() {
+            coverage.record_line(line);
+        }
+    }
+
+    /// Records that `arm` of the branch on `line` executed, if coverage is
+    /// being collected.
+    fn record_branch(&mut self, line: usize, arm: usize) {
+        if let Some(coverage) = self.coverage.as_mut() {
+            coverage.record_branch(line, arm);
+        }
     }
 
     /// Opens a timing frame for `line`, if this statement belongs to the
@@ -2504,14 +2566,17 @@ impl Vm {
                 then_branch,
                 else_branch,
             } => {
+                let line = self.current_span.line;
                 let cond = self.evaluate(condition)?;
                 // A `break` or a `skip` in either branch ends the branch as
                 // well as the loop: the statements after it in the same branch
                 // are not part of what the program meant to run. The signal is
                 // left pending for the loop, which is what consumes it.
                 if cond.is_truthy() {
+                    self.record_branch(line, 0);
                     self.run_block(then_branch)?;
                 } else {
+                    self.record_branch(line, 1);
                     self.run_block(else_branch)?;
                 }
                 Ok(Value::Nothing)
@@ -2519,8 +2584,10 @@ impl Vm {
             Statement::Unless { condition, body } => {
                 // The body is taken exactly when the condition is false, so a
                 // true condition leaves the interpreter where it was.
+                let line = self.current_span.line;
                 let cond = self.evaluate(condition)?;
                 if !cond.is_truthy() {
+                    self.record_branch(line, 0);
                     // Through `run_block`, like the `if` branches above: an
                     // `unless` body is a block, so a `break` or a `skip` written
                     // in it ends the statements after it as well as the loop.
@@ -2530,6 +2597,8 @@ impl Vm {
                     // into the enclosing block, so its `BREAK`/`SKIP` jumps
                     // over the rest — does not have.
                     self.run_block(body)?;
+                } else {
+                    self.record_branch(line, 1);
                 }
                 Ok(Value::Nothing)
             }
