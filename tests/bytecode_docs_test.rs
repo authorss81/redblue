@@ -23,6 +23,12 @@ fn native_study() -> String {
         .unwrap_or_else(|error| panic!("NATIVE.md should be readable: {error}"))
 }
 
+/// Collapse every whitespace run (including Markdown line wraps) so a harmless
+/// reflow cannot change what the prose says.
+fn normalized_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn companion_docs() -> (String, String) {
     let bootstrap_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/BOOTSTRAP.md");
     let readme_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md");
@@ -33,11 +39,31 @@ fn companion_docs() -> (String, String) {
     (bootstrap, readme)
 }
 
+/// Whether the prose claims that nothing runs a `.rbc`.
+///
+/// Markdown emphasis and inline code are invisible to a reader, so a guard
+/// that matches only the plain spelling cannot catch the historical
+/// `Nothing *runs* a \`.rbc\` yet` sentence it was added to prevent. Strip the
+/// markup, fold case and collapse whitespace before matching so any spelling
+/// of the claim is rejected.
+fn claims_nothing_runs_a_rbc(text: &str) -> bool {
+    let unmarked: String = text
+        .chars()
+        .filter(|character| !matches!(character, '*' | '`' | '_'))
+        .collect();
+    let normalized = unmarked
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    normalized.contains("nothing runs a .rbc")
+}
+
 /// The companion documents must agree with `docs/BYTECODE.md`: they may not
 /// repeat the stale "nothing runs a `.rbc`" claim and must name the VM.
 fn validate_companion_docs(bootstrap: &str, readme: &str) -> Result<(), String> {
     for (name, text) in [("docs/BOOTSTRAP.md", bootstrap), ("README.md", readme)] {
-        if text.contains("Nothing runs a .rbc") || text.contains("Nothing runs a `.rbc`") {
+        if claims_nothing_runs_a_rbc(text) {
             return Err(format!(
                 "{name} still claims `Nothing runs a .rbc`; `rb vm` runs one"
             ));
@@ -61,7 +87,18 @@ fn stated_format_version(document: &str) -> Result<u16, String> {
     let marker = "**Format version: ";
     let mut versions = Vec::new();
     let mut rest = document;
+    let mut first_marker = true;
     while let Some(start) = rest.find(marker) {
+        if first_marker {
+            let prefix = &rest[..start];
+            if let Some(offset) = prefix.to_lowercase().find("format version") {
+                let earlier: String = prefix[offset..].chars().take(32).collect();
+                return Err(format!(
+                    "a format version statement appears before the opening marker: {earlier:?}"
+                ));
+            }
+            first_marker = false;
+        }
         let after = &rest[start + marker.len()..];
         let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
         if digits.is_empty() {
@@ -70,11 +107,18 @@ fn stated_format_version(document: &str) -> Result<u16, String> {
                 after.chars().take(24).collect::<String>()
             ));
         }
+        let suffix = &after[digits.len()..];
+        if !suffix.starts_with(".**") {
+            return Err(format!(
+                "the format version statement must end with `.**`: {:?}",
+                after.chars().take(24).collect::<String>()
+            ));
+        }
         let version = digits.parse::<u16>().map_err(|error| {
             format!("the stated format version {digits:?} is not a u16: {error}")
         })?;
         versions.push(version);
-        rest = &after[digits.len()..];
+        rest = &suffix[3..];
     }
     let Some(&first) = versions.first() else {
         return Err(
@@ -93,7 +137,7 @@ fn stated_format_version(document: &str) -> Result<u16, String> {
 /// Checks every drift the normative document must not have. Returns the
 /// version it stated so callers can see what was compared.
 fn validate(document: &str) -> Result<u16, String> {
-    if document.contains("Nothing runs a .rbc") || document.contains("Nothing runs a `.rbc`") {
+    if claims_nothing_runs_a_rbc(document) {
         return Err(
             "docs/BYTECODE.md still claims `Nothing runs a .rbc`; `rb vm` runs one".to_string(),
         );
@@ -131,13 +175,18 @@ fn document_names_the_bytecode_vm_as_implemented() {
 #[test]
 fn edge_stale_documented_version_is_rejected() {
     let original = document();
-    let stale = original.replacen("**Format version: 6.**", "**Format version: 4.**", 1);
-    assert_ne!(original, stale, "the document should open with version 6");
+    let current = format!("**Format version: {FORMAT_VERSION}.**");
+    let stale = original.replacen(&current, "**Format version: 4.**", 1);
+    assert_ne!(
+        original, stale,
+        "the document should open with version {FORMAT_VERSION}"
+    );
     assert_eq!(stated_format_version(&stale), Ok(4));
 
     let error = validate(&stale).expect_err("a copy that says version 4 must be rejected");
     assert!(
-        error.contains("format version 4") && error.contains("FORMAT_VERSION = 6"),
+        error.contains("format version 4")
+            && error.contains(&format!("FORMAT_VERSION = {FORMAT_VERSION}")),
         "the rejection should name both versions, got: {error}"
     );
 }
@@ -160,6 +209,39 @@ fn edge_missing_or_malformed_version_is_rejected() {
 }
 
 #[test]
+fn edge_version_marker_with_trailing_garbage_is_rejected() {
+    let malformed = format!("**Format version: {FORMAT_VERSION}beta.**\n");
+    let error =
+        validate(&malformed).expect_err("trailing garbage after the digits must be rejected");
+    assert!(
+        error.contains("must end with `.**`"),
+        "the rejection should name the required closer, got: {error}"
+    );
+}
+
+#[test]
+fn edge_version_marker_without_closing_emphasis_is_rejected() {
+    let malformed = format!("**Format version: {FORMAT_VERSION}\n");
+    let error = validate(&malformed)
+        .expect_err("a version marker without its closing `.**` must be rejected");
+    assert!(
+        error.contains("must end with `.**`"),
+        "the rejection should name the missing closer, got: {error}"
+    );
+}
+
+#[test]
+fn edge_version_marker_closer_allows_following_prose() {
+    let marked =
+        format!("**Format version: {FORMAT_VERSION}.** This document follows the marker.\n");
+    assert_eq!(
+        validate(&marked),
+        Ok(FORMAT_VERSION),
+        "prose after the closing `.**` must not be mistaken for a malformed version"
+    );
+}
+
+#[test]
 fn edge_nothing_runs_claim_is_rejected() {
     for stale_claim in ["Nothing runs a .rbc", "Nothing runs a `.rbc`"] {
         let doctored = format!("{}\n{stale_claim} yet.\n", document().trim_end());
@@ -173,16 +255,45 @@ fn edge_nothing_runs_claim_is_rejected() {
 }
 
 #[test]
+fn edge_italicized_nothing_runs_claim_is_rejected() {
+    let doctored = format!("{}\nNothing *runs* a `.rbc` yet.\n", document().trim_end());
+    let error = validate(&doctored).expect_err(
+        "the historical italicized claim must be rejected, not just the plain spelling",
+    );
+    assert!(
+        error.contains("Nothing runs a .rbc"),
+        "the rejection should name the stale claim, got: {error}"
+    );
+}
+
+#[test]
+fn edge_italicized_companion_claim_is_rejected() {
+    let (bootstrap, readme) = companion_docs();
+    let stale = format!("{}\nNothing *runs* a `.rbc` yet.\n", bootstrap.trim_end());
+    let error = validate_companion_docs(&stale, &readme)
+        .expect_err("an italicized stale claim in a companion document must be rejected");
+    assert!(
+        error.contains("Nothing runs a .rbc"),
+        "the rejection should name the stale claim, got: {error}"
+    );
+}
+
+#[test]
 fn edge_native_study_does_not_repeat_the_stale_version() {
     let study = native_study();
-    let stale = "still says \"Format\n  version: 4\"";
+    let study = normalized_whitespace(&study);
+    let stale = "still says \"Format version: 4\"";
     assert!(
         !study.contains(stale),
         "NATIVE.md must not repeat the corrected `docs/BYTECODE.md` version-4 claim"
     );
     assert!(
-        study.contains("Format\n  version: 6"),
-        "NATIVE.md should name the current documented format version, 6"
+        !study.contains("Format version: 4"),
+        "NATIVE.md must not name the obsolete format version 4"
+    );
+    assert!(
+        study.contains(&format!("Format version: {FORMAT_VERSION}")),
+        "NATIVE.md should name the current documented format version, {FORMAT_VERSION}"
     );
 }
 
@@ -219,6 +330,28 @@ fn edge_zero_documented_version_is_rejected() {
     assert!(
         error.contains("format version 0"),
         "the rejection should name version 0, got: {error}"
+    );
+}
+
+#[test]
+fn edge_stale_version_before_the_marker_is_rejected() {
+    let doctored = format!("Format version: 4\n\n{}", document());
+    let error = validate(&doctored)
+        .expect_err("a stale version stated before the opening marker must be rejected");
+    assert!(
+        error.contains("before the opening marker"),
+        "the rejection should explain that the stale statement precedes the marker, got: {error}"
+    );
+}
+
+#[test]
+fn edge_plain_version_line_before_the_marker_is_rejected() {
+    let doctored = format!("This document follows format version 4.\n\n{}", document());
+    let error = validate(&doctored)
+        .expect_err("plain prose naming an older version before the marker must be rejected");
+    assert!(
+        error.contains("before the opening marker"),
+        "the rejection should name the pre-marker version statement, got: {error}"
     );
 }
 
