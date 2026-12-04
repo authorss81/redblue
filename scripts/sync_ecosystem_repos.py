@@ -494,7 +494,7 @@ def run_cmd(cmd: list[str], cwd: Path | None = None, check: bool = True) -> subp
     return proc
 
 
-def dispatch_sh(track: str, target_default: str) -> str:
+def dispatch_sh(track: str, target_default: str, org_name: str = "redblue") -> str:
     tmpl = """#!/usr/bin/env bash
 # =============================================================================
 # ops-core/dispatch.sh — Autonomous Dispatcher & Multi-Round Review/Fix Loop
@@ -607,30 +607,120 @@ PY
 mark_phase_status() {
     local phase_id="$1"
     local new_status="$2"
-    python3 - "$OPS_ROOT/phases.json" "$phase_id" "$new_status" <<'PY'
+    local outcome_file="$LOG_DIR/${WORKER_ID}.outcome.json"
+    python3 - "$OPS_ROOT/phases.json" "$phase_id" "$new_status" "$outcome_file" "${3:-}" "${4:-}" "${5:-}" <<'PY'
 import json, sys
+from pathlib import Path
 
-path, pid, status = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(path, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
+path, pid, status, out_path, issue_num, issue_url, inc_attempt = sys.argv[1:8]
+pfile = Path(path)
+data = json.loads(pfile.read_text(encoding="utf-8"))
 
-pending = 0
-completed = 0
+reopened = 0
+attempts = 0
 for p in data.get("phases", []):
     if p.get("id") == pid:
+        reopened = int(p.get("reopened_count") or 0)
+        attempts = int(p.get("attempts") or 0)
+        if inc_attempt == "inc_attempt":
+            attempts += 1
+            if attempts >= 3 and status == "pending":
+                status = "needs_human"
+        p["attempts"] = attempts
         p["status"] = status
-    if p.get("status") == "pending":
-        pending += 1
-    elif p.get("status") == "completed":
-        completed += 1
+        if issue_num:
+            p["upstream_issue_number"] = int(issue_num)
+        if issue_url:
+            p["upstream_issue_url"] = issue_url
+        break
 
-data["pending"] = pending
-data["completed"] = completed
+data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
+data["completed"] = sum(1 for p in data.get("phases", []) if p.get("status") == "completed")
 
-with open(path, "w", encoding="utf-8", newline="\\n") as fh:
-    json.dump(data, fh, indent=2)
-    fh.write("\\n")
+pfile.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+
+outcome = {
+    "phase_id": pid,
+    "status": status,
+    "attempts": attempts,
+    "reopened_count": reopened,
+}
+if issue_num:
+    outcome["upstream_issue_number"] = int(issue_num)
+if issue_url:
+    outcome["upstream_issue_url"] = issue_url
+Path(out_path).write_text(json.dumps(outcome, indent=2) + "\\n", encoding="utf-8")
 PY
+}
+
+detect_core_blocker() {
+    local target_name="$1"
+    local phase_log="$2"
+    local ledger="$TARGET_REPO/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"
+    if git -C "$TARGET_REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        if git -C "$TARGET_REPO" diff -U0 -- "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md" 2>/dev/null | grep -E "^\\+" | grep -q "\\[BLOCKED_BY_CORE\\]"; then
+            return 0
+        fi
+    fi
+    if [ -f "$ledger" ] && grep -F "[BLOCKED_BY_CORE]" "$ledger" | grep -qF "$target_name"; then
+        return 0
+    fi
+    if grep -qE "BLOCKED_BY_CORE|\\[BLOCKED_BY_CORE\\]" "$phase_log" 2>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+file_upstream_blocker_issue() {
+    local phase_id="$1"
+    local target_name="$2"
+    local phase_title="$3"
+    local phase_log="$4"
+    local ops_slug="${OPS_REPO_SLUG:-__ORG_NAME__/ops}"
+    local tag_key="${ops_slug}:${phase_id}"
+    local ledger="$TARGET_REPO/docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md"
+
+    local snippet
+    snippet="$(grep -F "[BLOCKED_BY_CORE]" "$ledger" 2>/dev/null | grep -F "$target_name" | tail -n 3 || true)"
+    [ -n "$snippet" ] || snippet="$(tail -n 30 "$phase_log" 2>/dev/null || echo 'See downstream worker logs.')"
+
+    local token="${UPSTREAM_ISSUE_TOKEN:-${GH_PAT:-${GITHUB_TOKEN:-}}}"
+    if ! command -v gh >/dev/null 2>&1 || [ -z "$token" ]; then
+        log "WARN: Unable to query/create authorss81/rbops issue (missing gh or token)."
+        return 0
+    fi
+
+    local existing_json existing_num existing_url
+    existing_json=$(GH_TOKEN="$token" gh issue list -R "authorss81/rbops" --state open --search "${tag_key} in:title" --limit 5 --json number,url 2>/dev/null || echo '[]')
+    existing_num=$(printf '%s' "$existing_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d[0]['number'] if d else '')" 2>/dev/null || true)
+    existing_url=$(printf '%s' "$existing_json" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d[0]['url'] if d else '')" 2>/dev/null || true)
+    if [ -n "$existing_num" ]; then
+        printf '%s|%s\\n' "$existing_num" "$existing_url"
+        return 0
+    fi
+
+    local issue_title issue_body created_url created_num
+    issue_title="[BLOCKED_BY_CORE] ${tag_key} (${target_name}) — ${phase_title}"
+    issue_title="${issue_title:0:180}"
+    issue_body=$(cat <<EOF_ISSUE
+Automated upstream blocker filed by ${ops_slug}.
+
+- Downstream Ops: ${ops_slug}
+- Downstream Phase: ${phase_id}
+- Target Component: ${target_name}
+- Title: ${phase_title}
+
+### Ledger / Minimal Reproduction Snippet
+\`\`\`
+${snippet}
+\`\`\`
+EOF_ISSUE
+)
+    created_url=$(GH_TOKEN="$token" gh issue create -R "authorss81/rbops" --title "$issue_title" --body "$issue_body" 2>/dev/null || true)
+    if [ -n "$created_url" ]; then
+        created_num="${created_url##*/}"
+        printf '%s|%s\\n' "$created_num" "$created_url"
+    fi
 }
 
 build_prompt() {
@@ -754,12 +844,30 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         done
     fi
 
+    if detect_core_blocker "$target_name" "$phase_log"; then
+        local reopened_now issue_info issue_num issue_url
+        reopened_now=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print(int(p.get('reopened_count') or 0))" "$OPS_ROOT/phases.json" "$phase_id")
+        if [ "$reopened_now" -ge 2 ]; then
+            log "BLOCKED_PERMANENT: Phase $phase_id ($target_name) still blocked after $reopened_now upstream resolutions."
+            mark_phase_status "$phase_id" "blocked_permanent"
+            return 0
+        fi
+        issue_info="$(file_upstream_blocker_issue "$phase_id" "$target_name" "$phase_title" "$phase_log" || true)"
+        issue_num="${issue_info%%|*}"
+        issue_url="${issue_info#*|}"
+        [ "$issue_url" != "$issue_info" ] || issue_url=""
+        log "DEFERRED_UPSTREAM: Phase $phase_id skipped pending upstream fix ($issue_num). Other packages will continue."
+        mark_phase_status "$phase_id" "deferred_upstream" "$issue_num" "$issue_url"
+        return 0
+    fi
+
     if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
         log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
         mark_phase_status "$phase_id" "completed"
         return 0
     else
-        log "FAILURE: Phase $phase_id ($target_name) failed verification gate."
+        log "FAILURE: Phase $phase_id ($target_name) failed verification gate; recording attempt."
+        mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
         return 1
     fi
 }
@@ -788,7 +896,7 @@ case "$MODE" in
         ;;
 esac
 """
-    return tmpl.replace("__TRACK__", track).replace("__TARGET_DEFAULT__", target_default)
+    return tmpl.replace("__TRACK__", track).replace("__TARGET_DEFAULT__", target_default).replace("__ORG_NAME__", org_name)
 
 
 def verify_sh(track: str, target_default: str) -> str:
@@ -1032,9 +1140,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Inspect Queue & Available OpenCode Secrets (Max 18 / 2 CI Reserved)
+      - name: Unblock Resolved [BLOCKED_BY_CORE] Phases & Inspect Queue
         id: preflight
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           K1: ${{ secrets.OPENCODE_KEY_1 }}
           K2: ${{ secrets.OPENCODE_KEY_2 }}
           K3: ${{ secrets.OPENCODE_KEY_3 }}
@@ -1058,14 +1167,42 @@ jobs:
           CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
           DEPLOY_KEY: ${{ secrets.REDBLUE_DEPLOY_KEY || secrets.TARGET_DEPLOY_KEY }}
         run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json, os
+          python3 - <<'PY' > /tmp/preflight_out.txt
+          import json, os, subprocess
 
           with open("phases.json", "r", encoding="utf-8") as fh:
               data = json.load(fh)
 
-          locked = bool(data.get("locked", False))
           phases = data.get("phases", [])
+          changed = False
+          for p in phases:
+              if p.get("status") != "deferred_upstream":
+                  continue
+              inum = p.get("upstream_issue_number")
+              if not inum:
+                  continue
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/authorss81/rbops/issues/{inum}", "--jq", ".state"],
+                  capture_output=True, text=True
+              )
+              if proc.returncode == 0 and proc.stdout.strip() == "closed":
+                  reopened = int(p.get("reopened_count") or 0)
+                  if reopened >= 2:
+                      p["status"] = "blocked_permanent"
+                  else:
+                      p["status"] = "pending"
+                      p["attempts"] = 0
+                      p["reopened_count"] = reopened + 1
+                  changed = True
+
+          if changed:
+              data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
+              data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
+              with open("phases.json", "w", encoding="utf-8", newline="\\n") as fh:
+                  json.dump(data, fh, indent=2)
+                  fh.write("\\n")
+
+          locked = bool(data.get("locked", False))
           completed = {p["id"] for p in phases if p.get("status") == "completed"}
           eligible = [
               p["id"] for p in phases
@@ -1080,7 +1217,6 @@ jobs:
               if len(active_slots) >= 18:
                   break
 
-          # Serial tracks with dependent chains run 1 unblocked frontier phase safely per tick
           if "__TRACK__" in ("rbos",) and len(active_slots) > 1:
               active_slots = active_slots[:1]
 
@@ -1092,6 +1228,14 @@ jobs:
           print(f"worker_count={len(active_slots)}")
           print(f"push_ready={'true' if push_ready else 'false'}")
           PY
+          if ! git diff --quiet phases.json; then
+            git config user.name "rbops-bot"
+            git config user.email "rbops-bot@users.noreply.github.com"
+            git add phases.json
+            git commit -m "chore(unblock): re-queue phases resolved by authorss81/rbops [skip ci]" || true
+            git push origin main || true
+          fi
+          cat /tmp/preflight_out.txt >> "$GITHUB_OUTPUT"
 
   execute:
     name: Execute Worker ${{ matrix.worker_id }}
@@ -1218,6 +1362,8 @@ __CLONE_RB_PKG__
           K19: ${{ secrets.OPENCODE_KEY_19 }}
           K20: ${{ secrets.OPENCODE_KEY_20 }}
           FORCED_PHASE: ${{ github.event.inputs.phase_id }}
+          OPS_REPO_SLUG: ${{ github.repository }}
+          UPSTREAM_ISSUE_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           VAR="K${{ matrix.worker_id }}"
           export OPENCODE_API_KEY="${!VAR:-}"
@@ -1249,13 +1395,45 @@ __CLONE_RB_PKG__
             git -C target-repo diff --cached > "work-worker-${{ matrix.worker_id }}.patch" || true
           fi
 
-          git pull --rebase origin main || true
-          git add phases.json
-          if ! git diff --cached --quiet; then
+          OUTCOME_FILE="logs/worker-${{ matrix.worker_id }}.outcome.json"
+          if [ -f "$OUTCOME_FILE" ]; then
             git config user.name "rbops-bot"
             git config user.email "rbops-bot@users.noreply.github.com"
-            git commit -m "chore(phases): mark worker-${{ matrix.worker_id }} progress [skip ci]"
-            git push origin main || true
+            for attempt in 1 2 3 4 5; do
+              git checkout -- phases.json || true
+              git pull --rebase origin main || true
+              python3 - "$OUTCOME_FILE" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          pfile = Path("phases.json")
+          data = json.loads(pfile.read_text(encoding="utf-8"))
+          for p in data.get("phases", []):
+              if p.get("id") == out.get("phase_id"):
+                  p["status"] = out["status"]
+                  p["attempts"] = out.get("attempts", p.get("attempts", 0))
+                  if "reopened_count" in out:
+                      p["reopened_count"] = out["reopened_count"]
+                  if out.get("upstream_issue_number"):
+                      p["upstream_issue_number"] = out["upstream_issue_number"]
+                  if out.get("upstream_issue_url"):
+                      p["upstream_issue_url"] = out["upstream_issue_url"]
+          data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in data.get("phases", []) if p.get("status") == "completed")
+          pfile.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+          PY
+              git add phases.json
+              if ! git diff --cached --quiet; then
+                OUT_ST=$(jq -r '.status // "update"' "$OUTCOME_FILE" 2>/dev/null || echo "update")
+                git commit -m "chore(phases): record worker-${{ matrix.worker_id }} (${OUT_ST}) [skip ci]" || true
+                if git push origin main; then
+                  break
+                fi
+                sleep 2
+              else
+                break
+              fi
+            done
           fi
 
       - name: Upload Worker Logs & Patch Artifacts
@@ -1319,12 +1497,13 @@ jobs:
           repository: authorss81/rb-pkg
           path: rb-pkg
 
-      - name: Audit Pending Queue & Synthesize Missing Phases
+      - name: Unblock Resolved & Synthesize Missing Phases
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           FORCE_AUDIT: ${{ github.event.inputs.force || 'false' }}
         run: |
           python3 - <<'PY'
-          import json, os
+          import json, os, subprocess
           from pathlib import Path
 
           with open("phases.json", "r", encoding="utf-8") as fh:
@@ -1335,6 +1514,23 @@ jobs:
               raise SystemExit(0)
 
           phases = data.get("phases", [])
+          for p in phases:
+              if p.get("status") != "deferred_upstream":
+                  continue
+              inum = p.get("upstream_issue_number")
+              if not inum:
+                  continue
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/authorss81/rbops/issues/{inum}", "--jq", ".state"],
+                  capture_output=True, text=True
+              )
+              if proc.returncode == 0 and proc.stdout.strip() == "closed":
+                  reopened = int(p.get("reopened_count") or 0)
+                  p["status"] = "blocked_permanent" if reopened >= 2 else "pending"
+                  if p["status"] == "pending":
+                      p["attempts"] = 0
+                      p["reopened_count"] = reopened + 1
+
           pending = [p for p in phases if p.get("status") == "pending"]
           force = os.environ.get("FORCE_AUDIT", "false").lower() == "true"
 
@@ -2292,6 +2488,9 @@ def commit_and_push_if_changed(repo_dir: Path, message: str, dry_run: bool, sh_p
     for p in sh_paths or []:
         if p.exists():
             run_cmd(["git", "-C", str(repo_dir), "update-index", "--chmod=+x", str(p.relative_to(repo_dir))], check=False)
+    cached_check = run_cmd(["git", "-C", str(repo_dir), "diff", "--cached", "--quiet"], check=False)
+    if cached_check.returncode == 0:
+        return False
     run_cmd(["git", "-C", str(repo_dir), "commit", "-m", message])
     run_cmd(["git", "-C", str(repo_dir), "push", "origin", "main"])
     return True
@@ -2332,7 +2531,7 @@ def populate_ops_common(
 
     dsh = repo / "ops-core/dispatch.sh"
     vsh = repo / "ops-core/verify.sh"
-    write_lf(dsh, dispatch_sh(track, "target-repo"))
+    write_lf(dsh, dispatch_sh(track, "target-repo", org_name))
     write_lf(vsh, verify_sh(track, "target-repo"))
     for s in (dsh, vsh):
         s.chmod(s.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
