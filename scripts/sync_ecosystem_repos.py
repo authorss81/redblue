@@ -618,10 +618,16 @@ data = json.loads(pfile.read_text(encoding="utf-8"))
 
 reopened = 0
 attempts = 0
+target_name = ""
+concept_id = ""
+phase_title = ""
 for p in data.get("phases", []):
     if p.get("id") == pid:
         reopened = int(p.get("reopened_count") or 0)
         attempts = int(p.get("attempts") or 0)
+        target_name = p.get("package") or p.get("app") or p.get("component") or pid
+        concept_id = p.get("concept_id") or ""
+        phase_title = p.get("title") or ""
         if inc_attempt == "inc_attempt":
             attempts += 1
             if attempts >= 3 and status == "pending":
@@ -644,6 +650,9 @@ outcome = {
     "status": status,
     "attempts": attempts,
     "reopened_count": reopened,
+    "target_name": target_name,
+    "concept_id": concept_id,
+    "title": phase_title,
 }
 if issue_num:
     outcome["upstream_issue_number"] = int(issue_num)
@@ -1092,7 +1101,7 @@ echo "[PASS] IDE component '$TARGET' layout check passed."
 """
 
 
-def worker_yml(ops_repo: str, target_repo: str, track: str, org_name: str, cron_expr: str) -> str:
+def worker_yml(ops_repo: str, target_repo: str, track: str, org_name: str, cron_expr: str, max_workers: int = 18) -> str:
     clone_rb_pkg = ""
     if track == "pkg":
         clone_rb_pkg = """
@@ -1216,7 +1225,7 @@ jobs:
           for idx in range(1, 21):
               if os.environ.get(f"K{idx}", "").strip():
                   active_slots.append(idx)
-              if len(active_slots) >= 18:
+              if len(active_slots) >= __MAX_WORKERS__:
                   break
 
           if "__TRACK__" in ("rbos",) and len(active_slots) > 1:
@@ -1246,7 +1255,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 130
     strategy:
-      max-parallel: 18
+      max-parallel: __MAX_WORKERS__
       fail-fast: false
       matrix:
         worker_id: ${{ fromJson(needs.prepare.outputs.worker_matrix) }}
@@ -1405,6 +1414,23 @@ __CLONE_RB_PKG__
           OUTCOME_FILE="logs/worker-${{ matrix.worker_id }}.outcome.json"
           if [ -f "$OUTCOME_FILE" ]; then
             OUT_ST=$(jq -r '.status // "update"' "$OUTCOME_FILE" 2>/dev/null || echo "update")
+            T_NAME=$(jq -r '.target_name // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            C_ID=$(jq -r '.concept_id // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            T_TITLE=$(jq -r '.title // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" = "true" ] && [ "__TRACK__" = "pkg" ] && [ -n "$T_NAME" ] && [ -d "rb-pkg/scripts" ]; then
+              SRC_HASH=$(find "target-repo/packages/${T_NAME}/src" -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 || echo "none")
+              chmod +x rb-pkg/scripts/*.sh || true
+              for rtry in 1 2 3 4 5; do
+                git -C rb-pkg fetch origin main >/dev/null 2>&1 || true
+                git -C rb-pkg reset --hard origin/main >/dev/null 2>&1 || true
+                if [ -n "$C_ID" ]; then
+                  rb-pkg/scripts/register_capability.sh "$C_ID" "__ORG_NAME__" "$T_NAME" "$T_TITLE" || true
+                  git -C rb-pkg add capabilities/ || true
+                fi
+                rb-pkg/scripts/register_package.sh "$T_NAME" "__ORG_NAME__" "0.1.0" "$SRC_HASH" && break || true
+                sleep 2
+              done
+            fi
             if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" != "true" ]; then
               echo "::warning::Skipping phases.json completed transition because target push did not land."
             else
@@ -1465,6 +1491,7 @@ __CLONE_RB_PKG__
         .replace("__TARGET_REPO__", target_repo)
         .replace("__CLONE_RB_PKG__", clone_rb_pkg)
         .replace("__ORG_NAME__", org_name)
+        .replace("__MAX_WORKERS__", str(max_workers))
     )
 
 
@@ -1562,20 +1589,23 @@ jobs:
           if track == "pkg":
               pkg_dir = Path("target-repo/packages")
               existing_dirs = {p.name for p in pkg_dir.iterdir() if p.is_dir()} if pkg_dir.exists() else set()
-              tax_dir = Path(f"rb-pkg/taxonomy/{domain}")
+              tax_root = Path("rb-pkg/taxonomy") if domain == "all" else Path(f"rb-pkg/taxonomy/{domain}")
               idx = len(phases) + 1
-              if tax_dir.exists():
-                  for tf in sorted(tax_dir.glob("*.json")):
+              indexed_names = {p.stem for p in Path("rb-pkg/index").rglob("*.json")} if Path("rb-pkg/index").exists() else set()
+              leased_names = {p.stem for p in Path("rb-pkg/leases").glob("*.json")} if Path("rb-pkg/leases").exists() else set()
+              if tax_root.exists():
+                  for tf in sorted(tax_root.rglob("*.json")):
                       tax = json.loads(tf.read_text(encoding="utf-8"))
+                      dom_tag = tax.get("domain", domain)
                       for concept in tax.get("concepts", []):
                           cname = concept["canonical_name"]
                           cid = concept["id"]
-                          if cname in existing_targets or cname in existing_dirs:
+                          if cname in existing_targets or cname in existing_dirs or cname in indexed_names or cname in leased_names:
                               continue
                           if Path(f"rb-pkg/capabilities/{cid}.json").exists():
                               continue
                           phases.append({
-                              "id": f"pkg-{domain}-{idx:03d}",
+                              "id": f"pkg-{dom_tag}-{idx:03d}",
                               "package": cname,
                               "concept_id": cid,
                               "title": concept["title"],
@@ -2363,7 +2393,7 @@ def rbos_phases_data() -> dict[str, Any]:
     }
 
 
-def apps_phases_data() -> dict[str, Any]:
+def apps_phases_personal() -> dict[str, Any]:
     phases = [
         {"id": "app-001", "app": "sysmon", "title": "System monitor TUI: CPU, memory, process list & keyboard nav", "status": "pending", "timeout_min": 90},
         {"id": "app-002", "app": "todo_cli", "title": "Ergonomic CLI task manager with JSON persistence, tagging & deadlines", "status": "pending", "timeout_min": 90},
@@ -2373,14 +2403,27 @@ def apps_phases_data() -> dict[str, Any]:
         {"id": "app-006", "app": "spreadsheet", "title": "Flagship Slice 1-3: Grid model, topological formula evaluator, TUI & CSV export", "status": "pending", "timeout_min": 120},
         {"id": "app-007", "app": "vector_canvas", "title": "ASCII/Box diagram editor & SVG flowchart exporter", "status": "pending", "timeout_min": 120},
         {"id": "app-008", "app": "markdown_ide", "title": "Live terminal markdown editor with AST outline & HTML preview", "status": "pending", "timeout_min": 120},
-        # Future Roadmap Section 3 (App-Phase 001..007)
         {"id": "app-009", "app": "app-httpd", "title": "App-Phase 001: HTTP/1.1 micro web router, static asset server & JSON request handler", "status": "pending", "timeout_min": 120},
         {"id": "app-010", "app": "app-markdown", "title": "App-Phase 003: Pure-Redblue CommonMark parser & HTML emitter", "status": "pending", "timeout_min": 90},
         {"id": "app-011", "app": "app-kv", "title": "App-Phase 004: Embedded ACID key-value store with append-only WAL & crash recovery", "status": "pending", "timeout_min": 120},
         {"id": "app-012", "app": "app-ssg", "title": "App-Phase 005: Static site generator with frontmatter, templates & clean HTML", "status": "pending", "timeout_min": 90},
         {"id": "app-013", "app": "app-git", "title": "App-Phase 006: Content-addressable Git object store (blob/tree/commit/checkout)", "status": "pending", "timeout_min": 120},
         {"id": "app-014", "app": "app-lsp", "title": "App-Phase 007: Stdio JSON-RPC LSP daemon prototype for diagnostics & outline", "status": "pending", "timeout_min": 120},
-        # Section 37.2 Production Backends (3-slice delivery)
+    ]
+    return {
+        "project": "authorss81-rb-apps",
+        "target": "authorss81/rb-apps",
+        "locked": False,
+        "lock_reason": "Unlocked at Redblue core v0.4.1+. Owns utility/CLI/TUI & App-Phase 001..007 exclusively (disjoint from rb-apps-org servers).",
+        "pending": len(phases),
+        "completed": 0,
+        "phases": phases,
+    }
+
+
+def apps_phases_data() -> dict[str, Any]:
+    # Disjoint from authorss81/rb-apps: owns Section 37.2 backend servers & lazygit-rb only.
+    phases = [
         {"id": "app-015", "app": "rb-redis", "title": "rb-redis Slice 1: RESP2 parser, command dispatcher & TTL in-memory store", "status": "pending", "timeout_min": 120},
         {"id": "app-016", "app": "rb-express", "title": "rb-express Slice 1: Radix router, middleware pipeline & JSON response helpers", "status": "pending", "timeout_min": 120},
         {"id": "app-017", "app": "rb-proxy", "title": "rb-proxy Slice 1: HTTP/WebSocket reverse proxy config, upstream balancer & rate limiter", "status": "pending", "timeout_min": 120},
@@ -2391,7 +2434,50 @@ def apps_phases_data() -> dict[str, Any]:
         "project": "rb-apps",
         "target": "rb-apps-org/apps",
         "locked": False,
-        "lock_reason": "Unlocked at Redblue core v0.4.1 (Phases 001-135 complete on main).",
+        "lock_reason": "Unlocked at Redblue core v0.4.1+. Owns backend servers (app-015..019), disjoint from authorss81/rb-apps.",
+        "pending": len(phases),
+        "completed": 0,
+        "phases": phases,
+    }
+
+
+def consolidated_pkg_phases(rb_pkg_dir: Path | None = None) -> dict[str, Any]:
+    indexed = {p.stem for p in (rb_pkg_dir / "index").rglob("*.json")} if rb_pkg_dir and (rb_pkg_dir / "index").exists() else set()
+    leased = {p.stem for p in (rb_pkg_dir / "leases").glob("*.json")} if rb_pkg_dir and (rb_pkg_dir / "leases").exists() else set()
+    caps = {p.stem for p in (rb_pkg_dir / "capabilities").glob("*.json")} if rb_pkg_dir and (rb_pkg_dir / "capabilities").exists() else set()
+    phases = []
+    idx = 1
+    for d in PKG_DOMAINS:
+        dom = d["domain"]
+        picked = 0
+        for c in d["concepts"]:
+            cname = c["canonical_name"]
+            cid = c["id"]
+            if cname in indexed or cname in leased or cid in caps:
+                continue
+            phases.append({
+                "id": f"pkg-{dom}-{idx:03d}",
+                "package": cname,
+                "concept_id": cid,
+                "title": c["title"],
+                "goal": f"Implement pure-Redblue package '{cname}' covering {', '.join(c['required_functions'])}",
+                "accept": [
+                    f"ops-core/verify.sh {cname} exits 0",
+                    "Pure Redblue implementation + tests covering nominal and edge/error cases",
+                ],
+                "status": "pending",
+                "timeout_min": 90,
+            })
+            idx += 1
+            picked += 1
+            if picked >= 2:
+                break
+    return {
+        "project": "authorss81-rb-packages",
+        "target": "authorss81/rb-packages",
+        "domain": "all",
+        "locked": False,
+        "lock_reason": "Consolidated multi-domain package runner on authorss81 synchronized via authorss81/rb-pkg CAS leases & index.",
         "pending": len(phases),
         "completed": 0,
         "phases": phases,
@@ -2522,6 +2608,7 @@ def populate_ops_common(
     desc: str,
     phases_obj: dict[str, Any],
     overwrite_phases: bool = False,
+    max_workers: int = 18,
 ) -> list[Path]:
     write_lf(repo / ".coderabbit.yaml", CODERABBIT_YAML)
     write_lf(repo / ".gitignore", OPS_GITIGNORE)
@@ -2552,7 +2639,7 @@ def populate_ops_common(
         s.chmod(s.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     wf_dir = repo / ".github/workflows"
-    write_lf(wf_dir / "worker.yml", worker_yml(ops_slug, target_slug, track, org_name, cron_expr))
+    write_lf(wf_dir / "worker.yml", worker_yml(ops_slug, target_slug, track, org_name, cron_expr, max_workers=max_workers))
     write_lf(wf_dir / "auditor.yml", auditor_yml(ops_slug, target_slug, track, domain_key))
     write_lf(wf_dir / "nightly_sweep.yml", nightly_sweep_yml(ops_slug, target_slug, track))
     write_lf(wf_dir / "smoke_test.yml", smoke_test_yml(ops_slug, target_slug))
@@ -2780,6 +2867,77 @@ Unlocks at Milestone 1.5 once `rb-pkg` stabilizes and `rb-apps-org` ships flagsh
         )
         if commit_and_push_if_changed(rb_ide_ops, "chore(ide-ops): strip BOM and sync workflows (Wave 2 Milestone 1.5 lock preserved) [skip ci]", args.dry_run, shs):
             updated.append("authorss81/rb-ide-ops")
+
+        # 7. Consolidated Personal Account Repos (authorss81/rb-apps{,-ops} + authorss81/rb-packages{,-ops})
+        p_apps = prepare_repo_checkout("authorss81/rb-apps", None, temp_root)
+        write_lf(p_apps / ".coderabbit.yaml", CODERABBIT_YAML)
+        write_lf(p_apps / ".gitignore", PKG_TARGET_GITIGNORE)
+        write_lf(p_apps / "README.md", """# Redblue Applications (`authorss81/rb-apps`)
+
+Canonical practical CLI/TUI & core application incubator built natively in **Redblue** (disjoint from backend servers in `rb-apps-org`).
+
+## Applications
+- `sysmon`, `todo_cli`, `csv_inspector`, `pass_manager`, `api_tester`, `spreadsheet`, `vector_canvas`, `markdown_ide`
+- `app-httpd`, `app-markdown`, `app-kv`, `app-ssg`, `app-git`, `app-lsp`
+""")
+        write_lf(p_apps / "AGENTS.md", """# AGENTS.md - authorss81/rb-apps
+
+1. All applications live under `apps/<app_name>/{README.md, src/, tests/}` in idiomatic pure Redblue (`.rb`).
+2. Every app must include deterministic tests in `apps/<app_name>/tests/` passing `rb test`.
+3. Missing core language features must be logged as `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
+""")
+        write_lf(p_apps / "opencode.json", OPENCODE_PROJECT_JSON)
+        if not (p_apps / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+            write_lf(p_apps / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+        write_lf(p_apps / "packages/.gitkeep", "")
+        write_lf(p_apps / "tests/.gitkeep", "")
+        for app_name in [
+            "sysmon", "todo_cli", "csv_inspector", "pass_manager", "api_tester",
+            "spreadsheet", "vector_canvas", "markdown_ide",
+            "app-httpd", "app-markdown", "app-kv", "app-ssg", "app-git", "app-lsp",
+        ]:
+            write_lf(p_apps / f"apps/{app_name}/src/.gitkeep", "")
+            write_lf(p_apps / f"apps/{app_name}/tests/.gitkeep", "")
+        if commit_and_push_if_changed(p_apps, "chore(init): scaffold authorss81/rb-apps canonical app workspace [skip ci]", args.dry_run):
+            updated.append("authorss81/rb-apps")
+
+        p_apps_ops = prepare_repo_checkout("authorss81/rb-apps-ops", None, temp_root)
+        shs = populate_ops_common(
+            p_apps_ops, "authorss81/rb-apps-ops", "authorss81/rb-apps", "app", "apps", "15 */3 * * *",
+            "authorss81", "Redblue Practical Apps (Personal Quota Safe <=4 Workers)", apps_phases_personal(),
+            overwrite_phases=True, max_workers=4,
+        )
+        if commit_and_push_if_changed(p_apps_ops, "feat(ops): deploy authorss81/rb-apps-ops workflows & app-001..014 phases [skip ci]", args.dry_run, shs):
+            updated.append("authorss81/rb-apps-ops")
+
+        p_pkgs = prepare_repo_checkout("authorss81/rb-packages", None, temp_root)
+        write_lf(p_pkgs / ".coderabbit.yaml", CODERABBIT_YAML)
+        write_lf(p_pkgs / ".gitignore", PKG_TARGET_GITIGNORE)
+        write_lf(p_pkgs / "README.md", """# Redblue Consolidated Packages (`authorss81/rb-packages`)
+
+Pure-Redblue multi-domain packages synchronized via atomic CAS leases and capability registry in [`authorss81/rb-pkg`](https://github.com/authorss81/rb-pkg) (zero namespace collision with domain orgs).
+""")
+        write_lf(p_pkgs / "AGENTS.md", """# AGENTS.md - authorss81/rb-packages
+
+1. Pure Redblue `.rb` packages under `packages/<pkg_name>/{package.json, rb.toml, README.md, src/, tests/}`.
+2. Every package must pass `rb test packages/<pkg_name>/tests/`.
+3. Registered in `authorss81/rb-pkg` (`leases/`, `index/`, `capabilities/`) so domain orgs never duplicate packages.
+""")
+        write_lf(p_pkgs / "opencode.json", OPENCODE_PROJECT_JSON)
+        if not (p_pkgs / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+            write_lf(p_pkgs / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+        write_lf(p_pkgs / "packages/.gitkeep", "")
+        if commit_and_push_if_changed(p_pkgs, "chore(init): scaffold authorss81/rb-packages multi-domain repo [skip ci]", args.dry_run):
+            updated.append("authorss81/rb-packages")
+
+        p_pkgs_ops = prepare_repo_checkout("authorss81/rb-packages-ops", None, temp_root)
+        shs = populate_ops_common(
+            p_pkgs_ops, "authorss81/rb-packages-ops", "authorss81/rb-packages", "pkg", "all", "25 */3 * * *",
+            "authorss81", "Redblue Consolidated Packages (<=8 Workers, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
+            overwrite_phases=True, max_workers=8,
+        )
+        if commit_and_push_if_changed(p_pkgs_ops, "feat(ops): deploy authorss81/rb-packages-ops workflows & 18 multi-domain phases [skip ci]", args.dry_run, shs):
+            updated.append("authorss81/rb-packages-ops")
 
         print(f"\\nDONE. Repositories updated ({len(updated)}): {updated}")
         return 0
