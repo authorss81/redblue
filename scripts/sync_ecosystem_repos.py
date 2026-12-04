@@ -1383,26 +1383,35 @@ __CLONE_RB_PKG__
       - name: Land Target & Ops State Changes
         if: always()
         run: |
+          PUSHED_TARGET=true
           if [ "${{ steps.target_git.outputs.can_push }}" = "true" ]; then
             git -C target-repo add -A
             if ! git -C target-repo diff --cached --quiet; then
               git -C target-repo commit -m "feat(__ORG_NAME__): worker-${{ matrix.worker_id }} delivery [skip ci]"
               git -C target-repo pull --rebase origin main || true
-              git -C target-repo push origin main
+              git -C target-repo push origin main || PUSHED_TARGET=false
             fi
           else
             git -C target-repo add -A
-            git -C target-repo diff --cached > "work-worker-${{ matrix.worker_id }}.patch" || true
+            if ! git -C target-repo diff --cached --quiet; then
+              git -C target-repo diff --cached > "work-worker-${{ matrix.worker_id }}.patch" || true
+              PUSHED_TARGET=false
+              echo "::warning::Target changes captured in work-worker-${{ matrix.worker_id }}.patch because GH_PAT / TARGET_DEPLOY_KEY is missing; phase will remain pending instead of falsely marking completed."
+            fi
           fi
 
           OUTCOME_FILE="logs/worker-${{ matrix.worker_id }}.outcome.json"
           if [ -f "$OUTCOME_FILE" ]; then
-            git config user.name "rbops-bot"
-            git config user.email "rbops-bot@users.noreply.github.com"
-            for attempt in 1 2 3 4 5; do
-              git checkout -- phases.json || true
-              git pull --rebase origin main || true
-              python3 - "$OUTCOME_FILE" <<'PY'
+            OUT_ST=$(jq -r '.status // "update"' "$OUTCOME_FILE" 2>/dev/null || echo "update")
+            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" != "true" ]; then
+              echo "::warning::Skipping phases.json completed transition because target push did not land."
+            else
+              git config user.name "rbops-bot"
+              git config user.email "rbops-bot@users.noreply.github.com"
+              for attempt in 1 2 3 4 5; do
+                git checkout -- phases.json || true
+                git pull --rebase origin main || true
+                python3 - "$OUTCOME_FILE" <<'PY'
           import json, sys
           from pathlib import Path
           out = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -1422,18 +1431,18 @@ __CLONE_RB_PKG__
           data["completed"] = sum(1 for p in data.get("phases", []) if p.get("status") == "completed")
           pfile.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
           PY
-              git add phases.json
-              if ! git diff --cached --quiet; then
-                OUT_ST=$(jq -r '.status // "update"' "$OUTCOME_FILE" 2>/dev/null || echo "update")
-                git commit -m "chore(phases): record worker-${{ matrix.worker_id }} (${OUT_ST}) [skip ci]" || true
-                if git push origin main; then
+                git add phases.json
+                if ! git diff --cached --quiet; then
+                  git commit -m "chore(phases): record worker-${{ matrix.worker_id }} (${OUT_ST}) [skip ci]" || true
+                  if git push origin main; then
+                    break
+                  fi
+                  sleep 2
+                else
                   break
                 fi
-                sleep 2
-              else
-                break
-              fi
-            done
+              done
+            fi
           fi
 
       - name: Upload Worker Logs & Patch Artifacts
