@@ -1823,6 +1823,8 @@ impl Vm {
                 if let Err(error) = self.execute_statement(stmt) {
                     failure = Some(error);
                 }
+            } else {
+                self.record_line(stmt.span.line);
             }
         }
 
@@ -2371,11 +2373,11 @@ impl Vm {
         }
     }
 
-    /// Records that `arm` of the branch on `line` executed, if coverage is
-    /// being collected.
-    fn record_branch(&mut self, line: usize, arm: usize) {
+    /// Records that `arm` of the branch at `line`/`column` executed, if coverage
+    /// is being collected.
+    fn record_branch(&mut self, line: usize, column: usize, arm: usize) {
         if let Some(coverage) = self.coverage.as_mut() {
-            coverage.record_branch(line, arm);
+            coverage.record_branch(line, column, arm);
         }
     }
 
@@ -2567,16 +2569,17 @@ impl Vm {
                 else_branch,
             } => {
                 let line = self.current_span.line;
+                let column = self.current_span.column;
                 let cond = self.evaluate(condition)?;
                 // A `break` or a `skip` in either branch ends the branch as
                 // well as the loop: the statements after it in the same branch
                 // are not part of what the program meant to run. The signal is
                 // left pending for the loop, which is what consumes it.
                 if cond.is_truthy() {
-                    self.record_branch(line, 0);
+                    self.record_branch(line, column, 0);
                     self.run_block(then_branch)?;
                 } else {
-                    self.record_branch(line, 1);
+                    self.record_branch(line, column, 1);
                     self.run_block(else_branch)?;
                 }
                 Ok(Value::Nothing)
@@ -2585,9 +2588,10 @@ impl Vm {
                 // The body is taken exactly when the condition is false, so a
                 // true condition leaves the interpreter where it was.
                 let line = self.current_span.line;
+                let column = self.current_span.column;
                 let cond = self.evaluate(condition)?;
                 if !cond.is_truthy() {
-                    self.record_branch(line, 0);
+                    self.record_branch(line, column, 0);
                     // Through `run_block`, like the `if` branches above: an
                     // `unless` body is a block, so a `break` or a `skip` written
                     // in it ends the statements after it as well as the loop.
@@ -2598,7 +2602,7 @@ impl Vm {
                     // over the rest — does not have.
                     self.run_block(body)?;
                 } else {
-                    self.record_branch(line, 1);
+                    self.record_branch(line, column, 1);
                 }
                 Ok(Value::Nothing)
             }
@@ -3574,6 +3578,7 @@ impl Vm {
                     name: field,
                     default,
                 } => {
+                    self.record_line(stmt.span.line);
                     let value = match default {
                         Some(expr) => self.evaluate(expr)?,
                         None => Value::Nothing,
@@ -3586,6 +3591,7 @@ impl Vm {
                     body,
                     cache,
                 } => {
+                    self.record_line(stmt.span.line);
                     let function = match (cache, self.make_function(method, params, body)) {
                         (Some(capacity), Value::Function(function)) => {
                             Value::Function(function.with_cache(*capacity))

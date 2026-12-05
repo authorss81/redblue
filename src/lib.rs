@@ -192,12 +192,14 @@ pub fn run_test_with_coverage(path: Option<&str>, coverage: bool) -> Result<(), 
             }
             harness.run_file(p)?;
             let results = harness.results();
-            // The explicit-path form shares the zero-execution guard with the
-            // project form: a file with no `test` blocks is not a passing suite.
-            reject_zero_test_run(&results, p)?;
             if coverage {
                 print_coverage(harness.coverage_reports());
             }
+            // The explicit-path form shares the zero-execution guard with the
+            // project form: a file with no `test` blocks is not a passing suite.
+            // Coverage is printed first so `--coverage` still reports what it
+            // measured before the guard turns the run into an error.
+            reject_zero_test_run(&results, p)?;
             // Report the failures and exit non-zero. Without this a failing
             // `expect` printed only a dot/F and still exited 0.
             testing::PrettyReporter::new().report(&results);
@@ -236,18 +238,20 @@ pub fn run_test_with_coverage(path: Option<&str>, coverage: bool) -> Result<(), 
             } else {
                 (testing::run_test_files(&test_files)?, Vec::new())
             };
+            if coverage {
+                print_coverage(&reports);
+            }
             // A run that executed nothing is not a passing suite. A `tests/`
             // holding only comment-only or empty `.rb` files passes the
             // file-count check above but defines no `test` blocks, and a zero
             // failure count would otherwise let the process exit 0 having
-            // verified nothing.
+            // verified nothing. Coverage is printed first so `--coverage` still
+            // reports what it measured before the guard turns the run into an
+            // error, matching the explicit-path form.
             reject_zero_test_run(&results, &tests.display().to_string())?;
             println!("Tests run: {}", results.total);
             println!("Passed: {}", results.passed);
             println!("Failed: {}", results.failed);
-            if coverage {
-                print_coverage(&reports);
-            }
             if results.failed > 0 {
                 // The counts alone do not say which test failed or why. The
                 // same reporter the explicit-path form uses prints the failure

@@ -108,8 +108,13 @@ impl TestHarness {
             if let Ok(program) =
                 Lexer::tokenize(&source).and_then(|tokens| Parser::new(tokens).parse())
             {
-                let report =
-                    CoverageReport::new(path.display().to_string(), &program, &self.coverage);
+                let marker_bodies = marker_body_line_ranges(&source);
+                let report = CoverageReport::new(
+                    path.display().to_string(),
+                    &program,
+                    &self.coverage,
+                    &marker_bodies,
+                );
                 self.coverage_reports.push(report);
             }
         }
@@ -164,6 +169,7 @@ impl TestHarness {
     fn run_single_test(&mut self, lines: &[&str], i: &mut usize, test_name: &str) -> Result<()> {
         let mut test_lines = Vec::new();
         *i += 1;
+        let body_start = *i;
 
         while *i < lines.len() {
             let line = lines[*i];
@@ -174,7 +180,7 @@ impl TestHarness {
             *i += 1;
         }
 
-        let test_code = test_lines.join("\n");
+        let test_code = with_source_offset(body_start, &test_lines);
 
         let outcome = self.execute_test_code(&test_code);
         self.report_test(test_name, *i, outcome);
@@ -223,6 +229,7 @@ impl TestHarness {
         let line = *i + 1;
         let mut bench_lines = Vec::new();
         *i += 1;
+        let body_start = *i;
 
         while *i < lines.len() {
             let line = lines[*i];
@@ -235,7 +242,7 @@ impl TestHarness {
 
         println!("BENCHMARK: {} - Running...", bench_name);
 
-        let bench_code = bench_lines.join("\n");
+        let bench_code = with_source_offset(body_start, &bench_lines);
         let iterations = 1000;
 
         let start = std::time::Instant::now();
@@ -372,14 +379,28 @@ impl Default for TestHarness {
     }
 }
 
-/// True when 1-based `line` falls inside a marker-style `test`/`bench` body.
+/// Prefixes a re-lexed marker body with blank lines so its spans keep the file's
+/// line numbers.
 ///
-/// The body runs from the line after the marker to the line before its `end`.
-/// Those are exactly the lines the marker scan executes separately, so their
-/// parse errors belong to that scan. Any other line belongs to the file as a
-/// whole, even when the file also contains a marker test.
-fn line_is_in_marker_body(source: &str, line: usize) -> bool {
+/// `body_start` is the zero-based index of the body's first source line, so
+/// after `body_start` leading newlines the first body line is line
+/// `body_start + 1`, exactly where it sits in the file. Without this a marker
+/// body is re-lexed from line 1 and its coverage would be reported against the
+/// wrong lines.
+fn with_source_offset(body_start: usize, body_lines: &[&str]) -> String {
+    let mut code = "\n".repeat(body_start);
+    code.push_str(&body_lines.join("\n"));
+    code
+}
+
+/// The 1-based `(start, end)` line ranges of marker-style `test`/`bench` bodies.
+///
+/// A body runs from the line after the marker to the line before its `end`.
+/// Those are exactly the lines the marker scan executes separately, so they are
+/// also the top-level statements coverage may measure.
+fn marker_body_line_ranges(source: &str) -> Vec<(usize, usize)> {
     let lines: Vec<&str> = source.lines().collect();
+    let mut ranges = Vec::new();
     let mut i = 0;
 
     while i < lines.len() {
@@ -408,12 +429,23 @@ fn line_is_in_marker_body(source: &str, line: usize) -> bool {
         // `end` is the 0-based terminator index, so its 1-based line is the
         // first line after the body. Without a terminator the body runs to EOF.
         let body_end = end + 1;
-        if line >= body_start && line < body_end {
-            return true;
+        if body_start < body_end {
+            ranges.push((body_start, body_end));
         }
 
         i = end;
     }
 
-    false
+    ranges
+}
+
+/// True when 1-based `line` falls inside a marker-style `test`/`bench` body.
+///
+/// Those are exactly the lines the marker scan executes separately, so their
+/// parse errors belong to that scan. Any other line belongs to the file as a
+/// whole, even when the file also contains a marker test.
+fn line_is_in_marker_body(source: &str, line: usize) -> bool {
+    marker_body_line_ranges(source)
+        .iter()
+        .any(|&(start, end)| line >= start && line < end)
 }

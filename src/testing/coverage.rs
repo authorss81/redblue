@@ -10,14 +10,15 @@ use std::fmt;
 
 use crate::parser::{Program, Statement, Stmt};
 
-/// What one test run executed: source lines and `(line, arm)` branch arms.
+/// What one test run executed: source lines and `(line, column, arm)` branch
+/// arms.
 ///
 /// A `BTreeSet` rather than a `HashSet` because the report is written in source
 /// order. Two runs of the same suite therefore print the same report.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Coverage {
     lines: BTreeSet<usize>,
-    branches: BTreeSet<(usize, usize)>,
+    branches: BTreeSet<(usize, usize, usize)>,
 }
 
 impl Coverage {
@@ -25,8 +26,8 @@ impl Coverage {
         self.lines.insert(line);
     }
 
-    pub fn record_branch(&mut self, line: usize, arm: usize) {
-        self.branches.insert((line, arm));
+    pub fn record_branch(&mut self, line: usize, column: usize, arm: usize) {
+        self.branches.insert((line, column, arm));
     }
 
     pub fn merge(&mut self, other: &Coverage) {
@@ -36,9 +37,14 @@ impl Coverage {
 }
 
 /// One statement that can go more than one way. `arms` is how many ways.
+///
+/// The column is part of the identity because a one-line `if` can contain
+/// another `if`; keying only by line would fold both branches onto the same two
+/// arms and let one branch's taken arm cover the other's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BranchPoint {
     line: usize,
+    column: usize,
     arms: usize,
 }
 
@@ -49,18 +55,35 @@ pub struct CoverageReport {
     pub file: String,
     pub executable_lines: usize,
     pub covered_lines: usize,
-    pub branch_points: usize,
+    /// The number of branch arms the parser found, not the number of branch
+    /// statements: an `if` contributes two arms, so `branch_arms` counts both.
+    pub branch_arms: usize,
     pub covered_branches: usize,
     uncovered_lines: Vec<usize>,
-    uncovered_branches: Vec<(usize, usize)>,
+    uncovered_branches: Vec<(usize, usize, usize)>,
 }
 
 impl CoverageReport {
     /// Measures `coverage` against `program`.
-    pub fn new(file: impl Into<String>, program: &Program, coverage: &Coverage) -> Self {
+    ///
+    /// `marker_bodies` are the `(start, end)` line ranges of legacy marker-style
+    /// `// test` bodies. The harness runs those bodies but they parse as
+    /// top-level statements, so they are the only top-level statements (besides
+    /// real `test` bodies) that can be executed and therefore measured.
+    pub fn new(
+        file: impl Into<String>,
+        program: &Program,
+        coverage: &Coverage,
+        marker_bodies: &[(usize, usize)],
+    ) -> Self {
         let mut executable = BTreeSet::new();
         let mut branches = Vec::new();
-        visit_statements(&program.statements, &mut executable, &mut branches);
+        visit_top_level(
+            &program.statements,
+            marker_bodies,
+            &mut executable,
+            &mut branches,
+        );
 
         let covered_lines = executable
             .iter()
@@ -78,10 +101,10 @@ impl CoverageReport {
         for point in &branches {
             arm_count += point.arms;
             for arm in 0..point.arms {
-                if coverage.branches.contains(&(point.line, arm)) {
+                if coverage.branches.contains(&(point.line, point.column, arm)) {
                     covered_branches += 1;
                 } else {
-                    uncovered_branches.push((point.line, arm));
+                    uncovered_branches.push((point.line, point.column, arm));
                 }
             }
         }
@@ -90,7 +113,7 @@ impl CoverageReport {
             file: file.into(),
             executable_lines: executable.len(),
             covered_lines,
-            branch_points: arm_count,
+            branch_arms: arm_count,
             covered_branches,
             uncovered_lines,
             uncovered_branches,
@@ -113,10 +136,10 @@ impl CoverageReport {
     ///
     /// A file with no branches is vacuously fully covered.
     pub fn branch_percentage(&self) -> f64 {
-        if self.branch_points == 0 {
+        if self.branch_arms == 0 {
             100.0
         } else {
-            (self.covered_branches as f64 / self.branch_points as f64) * 100.0
+            (self.covered_branches as f64 / self.branch_arms as f64) * 100.0
         }
     }
 
@@ -125,8 +148,12 @@ impl CoverageReport {
         &self.uncovered_lines
     }
 
-    /// The `(line, arm)` branch arms the suite never executed, ascending.
-    pub fn uncovered_branches(&self) -> &[(usize, usize)] {
+    /// The `(line, column, arm)` branch arms the suite never executed,
+    /// ascending.
+    ///
+    /// The column is part of the identity so two branches on one line keep
+    /// distinct names in the report.
+    pub fn uncovered_branches(&self) -> &[(usize, usize, usize)] {
         &self.uncovered_branches
     }
 
@@ -182,7 +209,7 @@ impl fmt::Display for CoverageReport {
             "    Branches: {:.1}% ({}/{})",
             self.branch_percentage(),
             self.covered_branches,
-            self.branch_points
+            self.branch_arms
         )?;
 
         if !self.uncovered_lines.is_empty() {
@@ -197,12 +224,39 @@ impl fmt::Display for CoverageReport {
             let arms: Vec<String> = self
                 .uncovered_branches
                 .iter()
-                .map(|(line, arm)| format!("line {line} arm {}", arm + 1))
+                .map(|(line, column, arm)| format!("line {line} column {column} arm {}", arm + 1))
                 .collect();
             writeln!(f, "    Uncovered branches: {}", arms.join(", "))?;
         }
 
         Ok(())
+    }
+}
+
+/// Walks the statements the harness can actually run.
+///
+/// A real `test` declaration contributes its body. Legacy marker-style bodies
+/// parse as top-level statements, so a top-level statement is measured only when
+/// its line falls inside a marker body. Other top-level statements are never
+/// executed by `rb test`, and counting them would report permanently-uncovered
+/// dead lines.
+fn visit_top_level(
+    statements: &[Stmt],
+    marker_bodies: &[(usize, usize)],
+    lines: &mut BTreeSet<usize>,
+    branches: &mut Vec<BranchPoint>,
+) {
+    for stmt in statements {
+        match &stmt.statement {
+            Statement::Test { body, .. } => visit_statements(body, lines, branches),
+            _ if marker_bodies
+                .iter()
+                .any(|&(start, end)| stmt.span.line >= start && stmt.span.line < end) =>
+            {
+                visit_statement(stmt, lines, branches);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -233,6 +287,7 @@ fn visit_statement(stmt: &Stmt, lines: &mut BTreeSet<usize>, branches: &mut Vec<
             lines.insert(stmt.span.line);
             branches.push(BranchPoint {
                 line: stmt.span.line,
+                column: stmt.span.column,
                 arms: 2,
             });
             visit_statements(then_branch, lines, branches);
@@ -242,6 +297,7 @@ fn visit_statement(stmt: &Stmt, lines: &mut BTreeSet<usize>, branches: &mut Vec<
             lines.insert(stmt.span.line);
             branches.push(BranchPoint {
                 line: stmt.span.line,
+                column: stmt.span.column,
                 arms: 2,
             });
             visit_statements(body, lines, branches);
