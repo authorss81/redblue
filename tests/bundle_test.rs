@@ -551,3 +551,387 @@ fn edge_bundle_empty_output_path_is_a_usage_error() {
         "the failure must say an output file is needed, got: {message}"
     );
 }
+
+#[test]
+fn edge_bundle_entry_declaration_after_an_import_is_an_ordering_error() {
+    let dir = scratch_dir("entry-declared-after");
+    write_module(
+        &dir,
+        "User",
+        "module User\n    import Greeter\n    to fetch()\n        give back Greeter.value()\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "import User\nsay User.fetch()\nmodule Greeter\n    to value()\n        give back 5\n    end\n    export all\nend\n",
+    )
+    .expect("entry writable");
+    let bundled = dir.join("bundle.rb");
+
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        !built.status.success(),
+        "a module declared after the import that needs it must not be bundled as if it were already live"
+    );
+    let message = stderr_of(&built);
+    assert!(
+        message.contains("Greeter"),
+        "the failure must name the module declared too late, got: {message}"
+    );
+    assert!(
+        message.contains("declared after the import"),
+        "the failure must name the ordering problem, got: {message}"
+    );
+    assert!(
+        !message.contains("panicked"),
+        "an ordering problem must never panic: {message}"
+    );
+    assert!(
+        !bundled.exists(),
+        "a failed bundle must not leave an artifact behind"
+    );
+}
+
+#[test]
+fn edge_bundle_nested_module_is_not_live_before_its_outer_module_runs() {
+    let dir = scratch_dir("nested-declared-after");
+    write_module(
+        &dir,
+        "Outer",
+        "module Outer\n    import Helper\n    module Inner\n        to value()\n            give back 9\n        end\n        export all\n    end\n    export all\nend\n",
+    );
+    write_module(
+        &dir,
+        "Helper",
+        "module Helper\n    import Inner\n    to doubled()\n        give back Inner.value() * 2\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "import Outer\nsay Outer.doubled()\n").expect("entry writable");
+    let bundled = dir.join("bundle.rb");
+
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        !built.status.success(),
+        "a nested module must not be treated as live before its outer module has run"
+    );
+    let message = stderr_of(&built);
+    assert!(
+        message.contains("Inner"),
+        "the failure must name the nested module reached too early, got: {message}"
+    );
+    assert!(
+        message.contains("declared after the import"),
+        "the failure must name the ordering problem, got: {message}"
+    );
+    assert!(
+        !message.contains("panicked"),
+        "an ordering problem must never panic: {message}"
+    );
+    assert!(
+        !bundled.exists(),
+        "a failed bundle must not leave an artifact behind"
+    );
+}
+
+#[test]
+fn edge_bundle_nested_module_declared_before_an_import_is_live_for_its_dependency() {
+    let dir = scratch_dir("nested-declared-before");
+    write_module(
+        &dir,
+        "Outer",
+        "module Outer\n    module Inner\n        to value()\n            give back 9\n        end\n        export all\n    end\n    import Helper\n    to doubled()\n        give back Helper.doubled()\n    end\n    export all\nend\n",
+    );
+    write_module(
+        &dir,
+        "Helper",
+        "module Helper\n    import Inner\n    to doubled()\n        give back Inner.value() * 2\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "import Outer\nsay Outer.doubled()\n").expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle refused a nested module declared before the import that needs it: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle with an ordered nested module did not run: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "18\n",
+        "a module declared earlier in the body must satisfy the import that follows it"
+    );
+}
+
+#[test]
+fn edge_bundle_module_declared_inside_a_conditional_is_importable() {
+    let dir = scratch_dir("conditional-declared");
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "if 1 is 1 then\n    module Inner\n        to value()\n            give back 7\n        end\n        export all\n    end\n    import Inner\n    say Inner.value()\nend\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle refused a module declared inside a conditional: {}",
+        stderr_of(&built)
+    );
+
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle with a conditional module did not run: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "7\n",
+        "a module declared earlier in the same conditional body must satisfy the import"
+    );
+}
+
+/// A declaration in the branch that is not taken is not live, so the bundle
+/// must carry the same-named file the import loads when the program runs.
+#[test]
+fn edge_bundle_module_declared_in_an_untaken_else_uses_the_file() {
+    let dir = scratch_dir("conditional-untaken-else");
+    write_module(
+        &dir,
+        "Inner",
+        "module Inner\n    to value()\n        give back 11\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "if 1 is 1 then\n    say \"then\"\nelse\n    module Inner\n        to value()\n            give back 7\n        end\n        export all\n    end\nend\nimport Inner\nsay Inner.value()\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle refused a module declared only in an untaken else: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle with an untaken else declaration did not run: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "then\n11\n",
+        "the untaken else declaration must not replace the file the import loads"
+    );
+}
+
+/// A declaration in a skipped `unless` body is not live, so the file answers
+/// the import.
+#[test]
+fn edge_bundle_module_declared_in_a_skipped_unless_uses_the_file() {
+    let dir = scratch_dir("conditional-skipped-unless");
+    write_module(
+        &dir,
+        "Inner",
+        "module Inner\n    to value()\n        give back 13\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "unless 1 is 1 then\n    module Inner\n        to value()\n            give back 7\n        end\n        export all\n    end\nend\nimport Inner\nsay Inner.value()\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle refused a module declared only in a skipped unless: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle with a skipped unless declaration did not run: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "13\n",
+        "the skipped unless declaration must not replace the file the import loads"
+    );
+}
+
+/// A declaration in a loop that runs zero times is not live, so the file
+/// answers the import.
+#[test]
+fn edge_bundle_module_declared_in_a_skipped_loop_uses_the_file() {
+    let dir = scratch_dir("conditional-skipped-loop");
+    write_module(
+        &dir,
+        "Inner",
+        "module Inner\n    to value()\n        give back 17\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "repeat 0 times\n    module Inner\n        to value()\n            give back 7\n        end\n        export all\n    end\nend\nimport Inner\nsay Inner.value()\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle refused a module declared only in an unrun loop: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle with an unrun loop declaration did not run: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "17\n",
+        "the unrun loop declaration must not replace the file the import loads"
+    );
+}
+
+/// A declaration in a function that is never called is not live, so the file
+/// answers the import.
+#[test]
+fn edge_bundle_module_declared_in_an_uncalled_function_uses_the_file() {
+    let dir = scratch_dir("conditional-uncalled-function");
+    write_module(
+        &dir,
+        "Inner",
+        "module Inner\n    to value()\n        give back 19\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "to make_inner()\n    module Inner\n        to value()\n            give back 7\n        end\n        export all\n    end\nend\nimport Inner\nsay Inner.value()\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle refused a module declared only in an uncalled function: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle with an uncalled function declaration did not run: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "19\n",
+        "the uncalled function declaration must not replace the file the import loads"
+    );
+}
+
+/// With no file to stand in for it, a declaration that only runs on a path the
+/// bundle cannot prove is a named ordering error rather than a dropped module.
+#[test]
+fn edge_bundle_conditional_module_without_a_file_names_the_ordering_error() {
+    let dir = scratch_dir("conditional-no-file");
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "if 1 is 2 then\n    module Inner\n        to value()\n            give back 7\n        end\n        export all\n    end\nend\nimport Inner\nsay Inner.value()\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        !built.status.success(),
+        "a conditional module with no file cannot be bundled as if it ran"
+    );
+    let message = stderr_of(&built);
+    assert!(
+        message.contains("Inner"),
+        "the failure must name the conditional module, got: {message}"
+    );
+    assert!(
+        message.contains("declared after the import"),
+        "the failure must name the ordering problem, got: {message}"
+    );
+    assert!(
+        !bundled.exists(),
+        "a failed bundle must not leave an artifact behind"
+    );
+}
