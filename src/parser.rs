@@ -806,6 +806,21 @@ impl Parser {
             }
         };
 
+        // A module declaration spans from its `module` keyword to the `end`
+        // that closes it. The bundler needs that closing line to place an
+        // import after the declaration, once it has run, rather than before it.
+        let span = match &stmt {
+            Some(Statement::Module { .. }) => match self
+                .pos
+                .checked_sub(1)
+                .and_then(|index| self.tokens.get(index))
+            {
+                Some(last) => Span::between(span.line, span.column, last.end_line, last.end_column),
+                None => span,
+            },
+            _ => span,
+        };
+
         Ok(stmt.map(|statement| Stmt { span, statement }))
     }
 

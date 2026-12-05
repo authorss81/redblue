@@ -4836,13 +4836,21 @@ impl BytecodeVm {
         // rather than folded into the "cannot find" below. The resolution behind
         // it was made once for this run — see `BytecodeVm::pins`.
         let pinned = self.pins.module(&name)?;
-        let path = module_paths(&self.root, pinned.as_deref(), &name)
-            .into_iter()
-            // A directory is not a module: `modules/Fixture/` is where the
-            // versions of `Fixture` are published, so it is skipped rather than
-            // opened. The tree-walking VM skips it for the same reason — see
-            // `crate::interpreter::module_file_in`.
-            .find(|path| crate::vfs::is_file(path));
+        // A module the program declares owns its name: an import uses the
+        // declaration rather than a same-named file, which is what makes a
+        // bundle run the code it embedded even when a sibling `modules/`
+        // directory is still present.
+        let path = if self.declared_modules.contains_key(&name) {
+            None
+        } else {
+            module_paths(&self.root, pinned.as_deref(), &name)
+                .into_iter()
+                // A directory is not a module: `modules/Fixture/` is where the
+                // versions of `Fixture` are published, so it is skipped rather
+                // than opened. The tree-walking VM skips it for the same reason
+                // — see `crate::interpreter::module_file_in`.
+                .find(|path| crate::vfs::is_file(path))
+        };
         if path.is_none() && !stdlib::is_module(&name) && !self.declared_modules.contains_key(&name)
         {
             return Err(Error::Runtime(
