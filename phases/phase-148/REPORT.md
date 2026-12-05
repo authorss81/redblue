@@ -18,12 +18,13 @@ not exist even though `docs/FUTURE_ROADMAP_AND_DEFERRED.md:92-94` lists it.
 
 | File | Lines | What |
 |---|---|---|
-| src/bundle.rs | +1027 | New bundler: recursively resolves local `import`s against the entry's directory, rejects missing modules and cycles with named dependency errors, widens module exports to match loading a module file, inserts each module at the first import that reaches it (so an entry's own `module` declarations keep their position), walks every file's statements and block bodies in source order so a declaration that runs before an import is live for that import (nested declarations included), tracks declarations positionally (a declaration is live only after its statement has been passed, so a module declared after an import is an ordering error rather than a silently broken bundle), descends into `if`, `unless`, loops, functions, objects, `try` and `module` bodies when recording declarations, bounds module-file recursion so an over-deep acyclic chain is a named error, rebinds a renamed file's aliases after a later same-named declaration so the later declaration wins as it does under `rb run`, records a declaration that runs inside a conditional so a later same-named file emission is guarded rather than redeclared, chooses the runtime guard list's identifier from an unused name after reading every file, copies source lines without normalizing carriage returns, and emits a wrapper `.rb` or compiles it to `.rbc`, with five `bundle_source` unit tests |
+| src/bundle.rs | +1027 | New bundler: recursively resolves local `import`s against the entry's directory, rejects missing modules and cycles with named dependency errors, widens module exports to match loading a module file, inserts each module at the first import that reaches it (so an entry's own `module` declarations keep their position), walks every file's statements and block bodies in source order so a declaration that runs before an import is live for that import (nested declarations included), tracks declarations positionally (a declaration is live only after its statement has been passed, so a module declared after an import is an ordering error rather than a silently broken bundle), descends into `if`, `unless`, loops, functions, objects, `try` and `module` bodies when recording declarations, bounds module-file recursion so an over-deep acyclic chain is a named error, rebinds a renamed file's aliases after a later same-named declaration so the later declaration wins as it does under `rb run`, records a declaration that runs inside a conditional so a later same-named file emission is guarded rather than redeclared, chooses the runtime guard list's identifier from an unused name after reading every file, copies source lines without normalizing carriage returns, emits getter functions inside a bundled module so its bare `set`/multiple-assignment names are bound in the importing program exactly as loading the file binds them (a module `constant` already writes the program globals, so it needs no copy), and emits a wrapper `.rb` or compiles it to `.rbc`, with five `bundle_source` unit tests |
 | src/lib.rs | +64 −2 | `rb bundle <entry> [-o <out>]` dispatch and argument parsing, usage errors for a bare or malformed `rb bundle` (including an empty `--output=`), help text |
 | src/parser.rs | +15 | A `module` declaration's span now ends at its closing `end`, so the bundler can place an alias rebinding after the declaration has run |
 | src/interpreter.rs | +9 −5 | An `import` now uses a module the program declares ahead of a same-named file, so a bundle runs its embedded declarations even beside a sibling `modules/` directory |
 | src/bytecode/vm.rs | +9 −5 | The bytecode VM resolves imports the same way as the tree-walking VM: a declared module owns its name |
-| tests/bundle_test.rs | +1111 | 34 CLI/end-to-end tests: round-trip with modules removed, transitive imports, `.rbc` output, missing module, circular import, missing entry, export widening, entry-declared modules used by a module file, nested module declarations, bare/empty/mixed module files, hermetic override of a sibling file, an empty `--output=` usage error, the declaration-ordering regressions (a module declared after the import that needs it, and a nested module reached before its outer module runs), a nested module declared before the import that needs it, a module declared inside a conditional, a renamed file superseded by a later declaration, a conditional then unconditional import, declarations in skipped/uncalled/untaken blocks, a declaration in a taken branch winning over a same-named file, a nested declaration in a taken conditional file winning over a same-named file, the guard list not clobbering a program binding, a carriage return inside a string literal surviving bundling, a guarded module that fails being retried by a later import, a guarded module failure still surfacing without a retry, and an export that shares its line with the closing `end` surviving the widening |
+| src/analyzer.rs | +31 −10 | Only a module declaration that always runs is recorded as owning its name; a declaration inside an `if`, `unless`, loop, `try` or `test`, or inside a deferred function/method/object body, may be skipped, so an import keeps binding the same-named file's `set`/`constant` names as a safe superset — matching the bundler's unconditional-declaration model |
+| tests/bundle_test.rs | +1300 | 40 CLI/end-to-end tests: round-trip with modules removed, transitive imports, `.rbc` output, missing module, circular import, missing entry, export widening, entry-declared modules used by a module file, nested module declarations, bare/empty/mixed module files, a module sharing a stdlib namespace, bare `set`/multi-assignment names surviving bundling, hermetic override of a sibling file, an empty `--output=` usage error, the declaration-ordering regressions (a module declared after the import that needs it, and a nested module reached before its outer module runs), a nested module declared before the import that needs it, a module declared inside a conditional, a renamed file superseded by a later declaration, a conditional then unconditional import, declarations in skipped/uncalled/untaken blocks, a declaration in a taken branch winning over a same-named file, a nested declaration in a taken conditional file winning over a same-named file, the guard list not clobbering a program binding, a carriage return inside a string literal surviving bundling, a guarded module that fails being retried by a later import, a guarded module failure still surfacing without a retry, an export that shares its line with the closing `end` surviving the widening, every multiple-assignment target staying bare, a set name that looks like a generated getter, a transitive missing module failing cleanly, and a `.rbc` bundle exposing a module's constant and bare `set`/multiple-assignment names |
 | src/bytecode/format.rs | +7 −7 | Updated the NATIVE.md source-line citation data after the new `lib.rs` lines shifted |
 | NATIVE.md | +2 −2 | Updated the `src/lib.rs` line citations to the shifted lines |
 
@@ -34,6 +35,8 @@ not exist even though `docs/FUTURE_ROADMAP_AND_DEFERRED.md:92-94` lists it.
 | bundle_runs_identically_with_sibling_modules_removed | happy path; artifact runs with the sibling `modules/` directory deleted |
 | edge_bundle_resolves_transitive_module_imports | nesting / transitive imports (`A` imports `B` imports `C`) |
 | edge_bundle_widens_exports_like_loading_a_module_file | duplicate/missing keys analogue: explicit subset export and no export; bundle publishes what `rb run` publishes |
+| edge_bundle_preserves_a_module_files_bare_set_and_constant_names | singleton/boundary: a module's `set`, `constant` and multiple-assignment names stay bound bare after bundling; a `constant` is not re-declared because the module body already binds it globally |
+| edge_bundle_embeds_a_local_module_that_shares_a_stdlib_name | boundary: a local file named after a builtin namespace is embedded rather than left to the stdlib after the sibling `modules/` directory is removed |
 | edge_bundle_missing_module_names_the_dependency | missing module; asserts a failure naming the dependency |
 | edge_bundle_circular_import_fails_cleanly | resource/recursion guard; asserts a named cycle failure, no panic, no artifact |
 | edge_bundle_missing_entry_file_names_the_path | missing input; asserts a failure naming the entry path |
@@ -65,6 +68,11 @@ not exist even though `docs/FUTURE_ROADMAP_AND_DEFERRED.md:92-94` lists it.
 | edge_bundle_export_widening_preserves_a_compact_closing_end | source fidelity: an export sharing its line with the module's closing `end` is widened in place, keeping the `end` and every declaration published |
 | edge_bundle_guarded_module_that_fails_is_retried_by_a_later_import | failure/retry: a guarded module that raises is not recorded as loaded, so a later import declares it |
 | edge_bundle_guarded_module_failure_surfaces_when_no_later_import_retries | failure: a guarded module's failure still fails the program when no retry follows |
+| edge_bundle_bare_set_name_that_looks_like_a_getter_is_preserved | generated identifier: a set name equal to the base getter name forces the getter to step aside rather than shadow the value |
+| edge_bundle_preserves_every_bare_multiple_assignment_target | boundary: every target of a module multiple assignment stays bound bare after bundling |
+| edge_bundle_transitive_missing_module_is_an_error | missing dependency: `bundle_source` returns `Err` naming a module missing through another module |
+| edge_bundle_bytecode_preserves_a_module_files_bare_set_and_constant_names | `.rbc` path: a module's `constant`, `set` and every multiple-assignment target stay bound bare when the wrapper is compiled and run by the bytecode VM |
+| edge_a_conditional_module_does_not_hide_a_same_named_files_members | may-run declaration: a module declared in an untaken branch does not own its name, so a later import binds the same-named file's `set` names and both VMs run the program |
 | edge_a_declared_module_owns_its_name_over_a_same_named_file | import resolution: a declaration owns its name over a same-named `modules/` file, pinned on both engines directly |
 | edge_bundle_missing_module_is_an_error | unit: `bundle_source` returns `Err` naming the module |
 | edge_bundle_circular_import_is_an_error | unit: `bundle_source` returns `Err` naming the cycle |
@@ -95,9 +103,10 @@ not exist even though `docs/FUTURE_ROADMAP_AND_DEFERRED.md:92-94` lists it.
 |---|---|
 | cargo fmt --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
+| cargo test | 3647 passed, 0 failed |
 | cargo test --lib | 739 passed, 0 failed |
-| cargo test --test bundle_test | 34 passed, 0 failed |
-| cargo test --test module_system_test | 42 passed, 0 failed |
+| cargo test --test bundle_test | 40 passed, 0 failed |
+| cargo test --test module_system_test | 44 passed, 0 failed |
 | cargo test --test constant_test | 20 passed, 0 failed |
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
 | cargo test --test manifest_test | 99 passed, 0 failed |
@@ -129,3 +138,9 @@ dispatcher after this phase stops, per the pipeline instructions.
   body and one written inside an `if`, loop, function, object or `try` body.
 - Source is copied without normalizing line endings: a carriage return inside
   a string literal keeps its value, while a trailing newline is added.
+- To recover a bundled module's bare `set` values (whose scope is the module
+  after wrapping), the bundle adds one generated `__rb_bundle_value_N` getter
+  per distinct set name. Those getters are published like any other module
+  member, so a module's visible member set gains internal names. The names are
+  chosen from identifiers the file does not spell, so they cannot shadow a
+  declaration.

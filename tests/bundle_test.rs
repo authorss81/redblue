@@ -513,6 +513,52 @@ fn bundle_can_emit_runnable_bytecode() {
     assert_eq!(stdout_of(&ran), "Hi Redblue\n");
 }
 
+/// The `.rbc` path compiles the same wrapper through the bytecode VM, where a
+/// module body's `constant` and bare `set` names must surface exactly as they
+/// do on the tree-walking path — including every target of a multiple
+/// assignment and the getter members the bare bindings read.
+#[test]
+fn edge_bundle_bytecode_preserves_a_module_files_bare_set_and_constant_names() {
+    let dir = scratch_dir("bytecode-bare-set-and-constant");
+    write_module(
+        &dir,
+        "Values",
+        "module Values\n    constant LABEL to \"data\"\n    set ANSWER to 42\n    set FIRST, SECOND to 1, 2\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "import Values\nsay ANSWER\nsay LABEL\nsay FIRST + SECOND\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rbc");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a module with bare names in bytecode: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run_in(&dir, &["vm", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundled bytecode lost the module's bare names: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "42\ndata\n3\n",
+        "bytecode must bind a module's constant, set and multiple-assignment names bare"
+    );
+}
+
 #[test]
 fn edge_bundle_entry_declared_module_is_visible_to_a_module_file() {
     let dir = scratch_dir("entry-declared");
@@ -1287,7 +1333,7 @@ fn edge_bundle_guarded_module_failure_surfaces_when_no_later_import_retries() {
         .expect_err("a guarded module that fails must fail the program");
 
     assert!(
-        format!("{error:?}").contains("Division by zero"),
+        error.to_string().contains("Division by zero"),
         "the failure must be the module body's, got: {error:?}"
     );
 }
@@ -1532,5 +1578,112 @@ fn edge_bundle_preserves_a_carriage_return_inside_a_string_literal() {
         stdout_of(&ran),
         stdout_of(&original),
         "a carriage return inside a literal must survive bundling"
+    );
+}
+
+/// A module's bare `set` name may itself look like the bundle's generated
+/// getter. The getter must step aside so the real value is still read and the
+/// module does not shadow the member it is meant to expose.
+#[test]
+fn edge_bundle_bare_set_name_that_looks_like_a_getter_is_preserved() {
+    let dir = scratch_dir("bare-getter-collision");
+    write_module(
+        &dir,
+        "Collide",
+        "module Collide\n    set __rb_bundle_value_0 to 7\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "import Collide\nsay __rb_bundle_value_0\n").expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed when a set name looked like its getter: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle lost the value whose name looked like a getter: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "7\n",
+        "a getter name collision must not shadow the module's set value"
+    );
+}
+
+/// A module's multiple assignment binds every target bare when the file is
+/// loaded, so the bundle has to publish every target, not just the first.
+#[test]
+fn edge_bundle_preserves_every_bare_multiple_assignment_target() {
+    let dir = scratch_dir("bare-multiple-targets");
+    write_module(
+        &dir,
+        "Pair",
+        "module Pair\n    set LEFT, RIGHT, THIRD to 3, 4, 5\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "import Pair\nsay LEFT\nsay RIGHT\nsay THIRD\n").expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a multiple assignment: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle did not bound every multiple-assignment target: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "3\n4\n5\n",
+        "every target of a module's multiple assignment must stay bound bare"
+    );
+}
+
+/// A missing module reached through another module is still a named dependency
+/// error, and it is reported before any artifact is written.
+#[test]
+fn edge_bundle_transitive_missing_module_is_an_error() {
+    let dir = scratch_dir("transitive-missing");
+    write_module(
+        &dir,
+        "Outer",
+        "module Outer\n    import Missing\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "import Outer\n").expect("entry writable");
+
+    let result = redblue::bundle::bundle_source(&entry);
+
+    assert!(
+        result.is_err(),
+        "a transitively missing module must be an error"
+    );
+    let message = result.unwrap_err();
+    assert!(
+        message.contains("Cannot find module 'Missing'"),
+        "the failure must name the transitive dependency, got: {message}"
     );
 }

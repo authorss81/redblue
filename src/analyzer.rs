@@ -78,13 +78,23 @@ pub struct Analyzer {
     /// applies here and nowhere else: a read at the top level, in the order the
     /// file writes it, is an error when the declaration has not been reached.
     deferred_depth: usize,
-    /// Module names this program has declared at the point the walk has
-    /// reached, in source order.
+    /// How many bodies the walk is inside that may not run at all: an `if`, a
+    /// loop, a `try` or a `test`.
+    ///
+    /// A declaration in one of these runs only on some path, so it must not be
+    /// treated as one the program definitely declares. A module declaration is
+    /// recorded as owning its name only outside every such body, exactly as the
+    /// bundler's unconditional-declaration walk decides it.
+    conditional_depth: usize,
+    /// Module names this program has definitely declared at the point the walk
+    /// has reached, in source order.
     ///
     /// An import of a declared module uses the declaration rather than reading
     /// a same-named file, which is the precedence both VMs apply when they run.
     /// The analyzer has to make the same choice or it binds a file's names that
-    /// the runtime never loads.
+    /// the runtime never loads. Only a declaration that always runs counts: a
+    /// conditional one may be skipped, and then the import loads the file after
+    /// all, so its names must still be bound here.
     declared_modules: HashSet<String>,
 }
 
@@ -124,6 +134,7 @@ impl Analyzer {
             refuse_underscore_binding: false,
             manifest_failed: false,
             deferred_depth: 0,
+            conditional_depth: 0,
             declared_modules: HashSet::new(),
         }
     }
@@ -390,6 +401,18 @@ impl Analyzer {
         self.deferred_depth -= 1;
     }
 
+    /// Analyzes a body that runs only on some path: an `if` or `unless` branch,
+    /// a loop body, a `try`, `catch` or `finally`, or a `test`.
+    ///
+    /// A module declared in one of these may never run, so it must not be
+    /// recorded as owning its name. The names it binds are left to the file an
+    /// import would load instead.
+    fn analyze_conditional_body(&mut self, body: &[Stmt]) {
+        self.conditional_depth += 1;
+        self.analyze_body(body);
+        self.conditional_depth -= 1;
+    }
+
     fn analyze_statement(&mut self, stmt: &Stmt) {
         // The one place the walk is stopped from, so that no branch can walk past
         // a conflict recorded inside another statement's body.
@@ -439,19 +462,19 @@ impl Analyzer {
             } => {
                 self.analyze_expr(condition, &span);
                 self.push_scope();
-                self.analyze_body(then_branch);
+                self.analyze_conditional_body(then_branch);
                 self.pop_scope();
                 if self.stopped() {
                     return;
                 }
                 self.push_scope();
-                self.analyze_body(else_branch);
+                self.analyze_conditional_body(else_branch);
                 self.pop_scope();
             }
             Statement::Unless { condition, body } => {
                 self.analyze_expr(condition, &span);
                 self.push_scope();
-                self.analyze_body(body);
+                self.analyze_conditional_body(body);
                 self.pop_scope();
             }
             Statement::ForEach {
@@ -463,7 +486,7 @@ impl Analyzer {
                 self.refuse_last_value_target(variable, span);
                 self.push_scope();
                 self.declare(variable);
-                self.analyze_body(body);
+                self.analyze_conditional_body(body);
                 self.pop_scope();
             }
             Statement::ForRange {
@@ -481,19 +504,19 @@ impl Analyzer {
                 self.refuse_last_value_target(variable, span);
                 self.push_scope();
                 self.declare(variable);
-                self.analyze_body(body);
+                self.analyze_conditional_body(body);
                 self.pop_scope();
             }
             Statement::Repeat { count, body } => {
                 self.analyze_expr(count, &span);
                 self.push_scope();
-                self.analyze_body(body);
+                self.analyze_conditional_body(body);
                 self.pop_scope();
             }
             Statement::While { condition, body } => {
                 self.analyze_expr(condition, &span);
                 self.push_scope();
-                self.analyze_body(body);
+                self.analyze_conditional_body(body);
                 self.pop_scope();
             }
             Statement::RepeatUntil {
@@ -507,7 +530,7 @@ impl Analyzer {
                 // `repeat / set t to 1 / until t is 1` as an unknown variable,
                 // refusing a program the language runs on both engines.
                 self.push_scope();
-                self.analyze_body(body);
+                self.analyze_conditional_body(body);
                 self.pop_scope();
                 if self.stopped() {
                     return;
@@ -577,7 +600,7 @@ impl Analyzer {
                 finally_body,
                 ..
             } => {
-                self.analyze_body(body);
+                self.analyze_conditional_body(body);
                 if self.stopped() {
                     return;
                 }
@@ -585,13 +608,13 @@ impl Analyzer {
                     self.refuse_last_value_target(var, span);
                     self.push_scope();
                     self.declare(var);
-                    self.analyze_body(catch_body);
+                    self.analyze_conditional_body(catch_body);
                     self.pop_scope();
                 }
                 if self.stopped() {
                     return;
                 }
-                self.analyze_body(finally_body);
+                self.analyze_conditional_body(finally_body);
             }
             Statement::Import(items) => {
                 // An import binds the module's names into the program it runs
@@ -663,7 +686,13 @@ impl Analyzer {
             Statement::Module { name, body } => {
                 self.refuse_last_value_target(name, span);
                 self.declare(name);
-                self.declared_modules.insert(name.clone());
+                // A declaration only owns its name when it definitely runs. A
+                // declaration inside a conditional or deferred body may be
+                // skipped, and then an import loads the same-named file after
+                // all, so its names must stay bound here as a safe superset.
+                if self.deferred_depth == 0 && self.conditional_depth == 0 {
+                    self.declared_modules.insert(name.clone());
+                }
                 self.push_scope();
                 self.analyze_body(body);
                 self.pop_scope();
@@ -673,7 +702,7 @@ impl Analyzer {
                 self.analyze_expr(expr, &span);
             }
             Statement::Test { body, .. } => {
-                self.analyze_body(body);
+                self.analyze_conditional_body(body);
             }
         }
     }

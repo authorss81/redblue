@@ -845,8 +845,9 @@ fn inline_source(
     edits: &Edits,
 ) -> Result<String, String> {
     let (mut rewritten, line_map) = apply_edits(source, edits);
+    let getters = choose_bare_getters(program, &rewritten, emitted_name);
     let mut inlined = match program.statements.as_slice() {
-        [] => wrap_module(emitted_name, &rewritten),
+        [] => wrap_module(emitted_name, &rewritten, &getters),
         [stmt] => match &stmt.statement {
             Statement::Module {
                 name: declared, ..
@@ -855,7 +856,12 @@ fn inline_source(
                     rewritten =
                         rename_module_declaration(&rewritten, &line_map, stmt.span.line, emitted_name);
                 }
-                force_export_all(&rewritten, program, &line_map)?
+                let text = force_export_all(&rewritten, program, &line_map)?;
+                if getters.is_empty() {
+                    text
+                } else {
+                    insert_module_getters(&text, &getters)?
+                }
             }
             Statement::Module {
                 name: declared, ..
@@ -864,7 +870,7 @@ fn inline_source(
                     "Module file for '{name}' declares module '{declared}', so it cannot be imported as '{name}'"
                 ))
             }
-            _ => wrap_module(emitted_name, &rewritten),
+            _ => wrap_module(emitted_name, &rewritten, &getters),
         },
         _ => {
             let declares_module = program
@@ -876,35 +882,129 @@ fn inline_source(
                     "Module file for '{name}' mixes a module declaration with top-level statements, so it cannot be bundled"
                 ));
             }
-            wrap_module(emitted_name, &rewritten)
+            wrap_module(emitted_name, &rewritten, &getters)
         }
     };
-    inlined.push_str(&bare_module_bindings(program, emitted_name));
+    inlined.push_str(&bare_module_bindings(&getters, emitted_name));
     Ok(inlined)
 }
 
-/// The statements that bind a module file's `set`, `constant` and multiple
-/// assignment names under their bare names in the importing program.
+/// The `set` and multiple-assignment names a module file binds under their bare
+/// names in the importing program.
 ///
 /// Loading a module file binds those names directly into the importer
 /// ([`crate::runtime::module_bindings`]), while a bundled file is emitted as a
 /// `module ... end` declaration whose body is scoped and publishes only
-/// `Name.member`. Copying each value back out under its bare name keeps both
-/// the bindings a load produces.
-fn bare_module_bindings(program: &Program, emitted_name: &str) -> String {
+/// `Name.member`. A `constant` is not listed: a module body's `constant`
+/// already writes to the program's globals, so it is bound bare whether the
+/// file is loaded or declared.
+fn module_bare_names(program: &Program) -> Vec<String> {
     let mut names = Vec::new();
     for stmt in crate::parser::module_body(program) {
         match &stmt.statement {
-            Statement::Set { name, .. } => names.push((name.clone(), false)),
-            Statement::Constant { name, .. } => names.push((name.clone(), true)),
-            Statement::SetMultiple { names: bound, .. } => {
-                names.extend(bound.iter().cloned().map(|name| (name, false)));
-            }
+            Statement::Set { name, .. } => names.push(name.clone()),
+            Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
             _ => {}
         }
     }
+    names
+}
 
-    if names.is_empty() {
+/// A getter function for each bare `set` name, chosen so no identifier in the
+/// file already spells it.
+///
+/// A bundled module's `set` names live in the module's own scope, and the only
+/// way the language reaches a module's members is a call (`Name.member()`).
+/// Each getter returns the value under its bare name so the bundle can bind it
+/// in the importing program exactly as loading the file would. The getter's
+/// name must not collide with a name the module declares, or the getter would
+/// shadow the value it is meant to read.
+fn choose_bare_getters(
+    program: &Program,
+    source: &str,
+    emitted_name: &str,
+) -> Vec<(String, String)> {
+    let mut used = identifiers_in(source);
+    used.insert(emitted_name.to_string());
+    let mut seen = HashSet::new();
+    let mut getters = Vec::new();
+    let mut next = 0usize;
+    for member in module_bare_names(program) {
+        if !seen.insert(member.clone()) {
+            continue;
+        }
+        let getter = loop {
+            let candidate = format!("__rb_bundle_value_{next}");
+            next += 1;
+            if used.insert(candidate.clone()) {
+                break candidate;
+            }
+        };
+        getters.push((member, getter));
+    }
+    getters
+}
+
+/// The function declarations a module carries so a bundled `set` value can be
+/// read back through a call.
+fn getter_block(getters: &[(String, String)]) -> String {
+    let mut block = String::new();
+    for (member, getter) in getters {
+        block.push_str(&format!(
+            "    to {getter}()\n        give back {member}\n    end\n"
+        ));
+    }
+    block
+}
+
+/// Inserts the getter functions inside a module declaration, just before its
+/// last `export`, so they are both published by it and declared before it.
+///
+/// A module's body publishes what its last `export` names, and the bundler has
+/// already widened that to `export all`. Placing the getters before the export
+/// keeps a VM that reads the declaration at the export's position in step with
+/// one that reads the whole body: either way the getters are members the export
+/// covers. A declaration with no export falls back to just before its closing
+/// `end`, which is the same place the widening put the one it added.
+fn insert_module_getters(text: &str, getters: &[(String, String)]) -> Result<String, String> {
+    let program = parse(text, Path::new("<bundle>"))?;
+    let Some(module) = program
+        .statements
+        .iter()
+        .find(|stmt| matches!(stmt.statement, Statement::Module { .. }))
+    else {
+        return Ok(text.to_string());
+    };
+    let mut lines: Vec<String> = source_lines(text).into_iter().map(str::to_string).collect();
+    let last_export = crate::parser::module_body(&program)
+        .iter()
+        .rfind(|stmt| matches!(stmt.statement, Statement::Export { .. }));
+    if let Some(export) = last_export {
+        if let Some(index) = export.span.line.checked_sub(1) {
+            insert_block_before_column(
+                &mut lines,
+                index,
+                export.span.column,
+                &getter_block(getters),
+            )?;
+        }
+    } else if let Some(index) = module.span.end_line.checked_sub(1) {
+        insert_block_before_closing_end(
+            &mut lines,
+            index,
+            module.span.end_column,
+            &getter_block(getters),
+        )?;
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    Ok(out)
+}
+
+/// The statements that bind a module file's `set` names under their bare names
+/// in the importing program.
+fn bare_module_bindings(getters: &[(String, String)], emitted_name: &str) -> String {
+    if getters.is_empty() {
         return String::new();
     }
 
@@ -913,9 +1013,8 @@ fn bare_module_bindings(program: &Program, emitted_name: &str) -> String {
     // module carries its bindings inside the same guard and they run exactly
     // when the declaration ran.
     let mut bindings = format!("import {emitted_name}\n");
-    for (name, is_constant) in names {
-        let keyword = if is_constant { "constant" } else { "set" };
-        bindings.push_str(&format!("{keyword} {name} to {emitted_name}.{name}\n"));
+    for (name, getter) in getters {
+        bindings.push_str(&format!("set {name} to {emitted_name}.{getter}()\n"));
     }
     bindings
 }
@@ -1070,10 +1169,11 @@ fn guard_source(
 }
 
 /// Wraps a bare module file's declarations in `module name ... export all end`.
-fn wrap_module(name: &str, source: &str) -> String {
+fn wrap_module(name: &str, source: &str, getters: &[(String, String)]) -> String {
     format!(
-        "module {name}\n{}\n    export all\nend\n",
-        source.trim_end()
+        "module {name}\n{}\n{}    export all\nend\n",
+        source.trim_end(),
+        getter_block(getters)
     )
 }
 
@@ -1200,6 +1300,83 @@ fn insert_export_all_before_end(
     index: usize,
     end_column: usize,
 ) -> Result<(), String> {
+    let indent = lines
+        .get(index)
+        .map(|closing| {
+            closing
+                .chars()
+                .take_while(|character| character.is_whitespace())
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "    ".to_string());
+    insert_block_before_closing_end(lines, index, end_column, &format!("{indent}export all"))
+}
+
+/// Inserts a block of source lines immediately before a token that starts at
+/// `column` (1-based) on `index`.
+///
+/// The token need not be alone on its line: compact source can put several
+/// statements, and the `end` they close, on one line. Splitting the line at the
+/// token's column keeps the block before the token while leaving everything
+/// that shared its line in order.
+fn insert_block_before_column(
+    lines: &mut Vec<String>,
+    index: usize,
+    column: usize,
+    block: &str,
+) -> Result<(), String> {
+    if index >= lines.len() {
+        lines.extend(block.lines().map(str::to_string));
+        return Ok(());
+    }
+
+    let characters: Vec<char> = lines[index].chars().collect();
+    let start = column.saturating_sub(1).min(characters.len());
+    let indent = lines[index]
+        .chars()
+        .take_while(|character| character.is_whitespace())
+        .collect::<String>();
+
+    let insert = |lines: &mut Vec<String>, at: usize| {
+        let mut cursor = at;
+        for line in block.lines() {
+            lines.insert(cursor, line.to_string());
+            cursor += 1;
+        }
+        cursor
+    };
+
+    if start == 0
+        || characters[..start]
+            .iter()
+            .all(|character| character.is_whitespace())
+    {
+        // Only indentation precedes the token, so a whole line before it is
+        // equivalent to splitting the line and avoids an empty fragment.
+        insert(lines, index);
+        return Ok(());
+    }
+
+    let before: String = characters[..start].iter().collect();
+    let after: String = characters[start..].iter().collect();
+    lines[index] = before.trim_end().to_string();
+    let at = insert(lines, index + 1);
+    lines.insert(at, format!("{indent}{after}"));
+    Ok(())
+}
+
+/// Inserts a block of source lines immediately before a module's closing `end`.
+///
+/// The closing `end` need not be alone on its line: compact source can write a
+/// nested block's `end` and the module's `end` on the same line (`end end`).
+/// Splitting at the column the module's closing `end` really starts at keeps
+/// the block inside the module body rather than inside the nested block.
+fn insert_block_before_closing_end(
+    lines: &mut Vec<String>,
+    index: usize,
+    end_column: usize,
+    block: &str,
+) -> Result<(), String> {
     const END: &str = "end";
     let indent = lines
         .get(index)
@@ -1212,7 +1389,7 @@ fn insert_export_all_before_end(
         .unwrap_or_else(|| "    ".to_string());
 
     if index >= lines.len() {
-        lines.push(format!("{indent}export all"));
+        lines.extend(block.lines().map(str::to_string));
         return Ok(());
     }
 
@@ -1225,16 +1402,25 @@ fn insert_export_all_before_end(
         .map(|slice| slice.iter().collect())
         .unwrap_or_default();
 
+    let insert = |lines: &mut Vec<String>, at: usize| {
+        let mut cursor = at;
+        for line in block.lines() {
+            lines.insert(cursor, line.to_string());
+            cursor += 1;
+        }
+        cursor
+    };
+
     if start == 0 {
         // The closing `end` begins the line, so nothing shares its line before
-        // it: inserting a whole line before it places the export in the body.
-        lines.insert(index, format!("{indent}export all"));
+        // it: inserting whole lines before it places the block in the body.
+        insert(lines, index);
         return Ok(());
     }
 
     if closing != END {
         return Err(format!(
-            "cannot place export all before the module's closing 'end' on line {}",
+            "cannot place source before the module's closing 'end' on line {}",
             index + 1
         ));
     }
@@ -1245,15 +1431,15 @@ fn insert_export_all_before_end(
     {
         // Only indentation precedes the closing `end`, so a whole line before
         // it is equivalent to splitting the line and avoids an empty fragment.
-        lines.insert(index, format!("{indent}export all"));
+        insert(lines, index);
         return Ok(());
     }
 
     let before: String = characters[..start].iter().collect();
     let after: String = characters[start..].iter().collect();
     lines[index] = before.trim_end().to_string();
-    lines.insert(index + 1, format!("{indent}export all"));
-    lines.insert(index + 2, format!("{indent}{after}"));
+    let at = insert(lines, index + 1);
+    lines.insert(at, format!("{indent}{after}"));
     Ok(())
 }
 

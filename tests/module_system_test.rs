@@ -181,6 +181,50 @@ fn edge_a_declared_module_does_not_bind_a_same_named_files_members() {
     );
 }
 
+/// A module declaration inside a branch that does not run does not own the
+/// name: the later import loads the same-named file, whose `set` names the
+/// program then binds. The analyzer must model the declaration as may-run and
+/// keep declaring the file's names, or it rejects a program both VMs run.
+#[test]
+fn edge_a_conditional_module_does_not_hide_a_same_named_files_members() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp/module-system-test")
+        .join("conditional-declared-does-not-hide-file-members");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("modules")).expect("modules dir should be creatable");
+    fs::write(dir.join("modules/Foo.rb"), "set X to 5\n").expect("module file should be writable");
+
+    let source = "if no then\n    module Foo\n        set FROM_DECLARATION to 1\n        export all\n    end\nend\nimport Foo\nsay X\n";
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    redblue::analyzer::analyze_in(&ast, &dir)
+        .expect("a skipped declaration must not hide the file's names from analysis");
+
+    let (mut walked, walked_result) = redblue::run_isolated_in(&ast, &dir);
+    let walked_output = walked.take_output();
+    walked_result.expect("the tree-walking VM should run the program");
+    assert_eq!(
+        walked_output,
+        vec!["5".to_string()],
+        "the file's name must be bound when the conditional declaration did not run"
+    );
+
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(&dir);
+    vm.set_echo(false);
+    let compiled_result = vm.run(&chunk);
+    let compiled_output = vm.take_output();
+    compiled_result.expect("the bytecode VM should run the program");
+    assert_eq!(
+        compiled_output,
+        vec!["5".to_string()],
+        "the bytecode VM must load the file when the conditional declaration did not run"
+    );
+}
+
 /// A module declaration is a statement the VM runs: the body's bindings stay
 /// inside it, and the program's own names are untouched.
 #[test]
