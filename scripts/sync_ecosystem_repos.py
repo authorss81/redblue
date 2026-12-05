@@ -432,10 +432,12 @@ BUILDER_AGENT_MD = """# Redblue Ecosystem Builder Agent
 You synthesize pure Redblue (`.rb`) implementations and thorough deterministic tests.
 
 ## Non-Negotiable Rules
-1. Never add placeholder stubs, `TODO`, `FIXME`, or fake assertions (`expect true to be true`).
-2. Never edit files outside the assigned package/component scope unless repairing a broken import path directly required by the component.
-3. If a missing language feature, stdlib builtin, or runtime bug blocks completion, record `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` instead of inventing workarounds or compiler hacks.
-4. Ensure every test runs and passes cleanly via `rb test` / `rb run`.
+1. **10-Minute Dynamic Write Mandate**: Never spend more than 10 minutes planning/thinking without writing real `.rb` source and test files to disk and running `rb test`.
+2. **Battle-Proven Porting**: Prefer porting proven MIT/Apache-2.0/BSD/ISC libraries from Rust (`crates.io`), Python (`PyPI`), Go, Node (`npm`), or C into idiomatic Redblue (recording upstream attribution in `rb.toml`) rather than inventing algorithms from scratch.
+3. Never add placeholder stubs, `TODO`, `FIXME`, or fake assertions (`expect true to be true`).
+4. Never edit files outside the assigned package/component scope unless repairing a broken import path directly required by the component.
+5. If a missing language feature, stdlib builtin, or runtime bug blocks completion, record `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` instead of inventing workarounds or compiler hacks.
+6. Ensure every test runs and passes cleanly via `rb test` / `rb run`.
 """
 
 REVIEWER_AGENT_MD = """# Redblue Ecosystem Reviewer Agent
@@ -760,8 +762,9 @@ Acceptance criteria:
 {accept}
 Rules:
 1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs.
-2. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
-3. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
+2. Prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages (crates.io, PyPI, Go, npm, C) with attribution in rb.toml.
+3. Write fast: flush implementation and tests to disk within 10 minutes, then run `rb test` on packages/{target}/tests/{target}_test.rb (must exit 0).
+4. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
 elif track == "app":
     print(f'''Implement Redblue application '{target}' ({pid}): {title}.
 Goal: {goal}
@@ -773,8 +776,8 @@ Layout in current repo:
 Acceptance criteria:
 {accept}
 Rules:
-1. Write clean, idiomatic pure Redblue code without stubs or placeholders.
-2. Verify all tests pass using `rb test`.
+1. Write clean, idiomatic pure Redblue code without stubs or placeholders; prefer porting proven MIT/Apache-2.0/BSD/ISC designs.
+2. Write fast and flush code + tests to disk at least every 10 minutes; verify all tests pass using `rb test`.
 3. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.''')
 elif track == "rbos":
     tier = phase.get("tier", 1)
@@ -787,7 +790,7 @@ Tier Guidelines:
 - Tier 1 phases live in `sim/src/` and `sim/tests/` written in pure Redblue and executed via `rb test` / `rb run`.
 - Tier 2 phases implement Layer {layer} in `kernel/`, `fs/`, `userland/`, `desktop/`, `Makefile`, and `tests/headless_qemu/` with headless QEMU serial assertions (`qemu-system-x86_64 -cdrom rbos.iso -serial stdio -display none -no-reboot`).
 Rules:
-1. No stubs, placeholders, or fake assertions.
+1. No stubs, placeholders, or fake assertions. Flush working code & tests to disk at least every 10 minutes.
 2. If blocked by missing compiler/runtime capability needed for Tier 2, document `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md with a minimal reproduction.''')
 else:
     print(f'''Implement component '{target}' ({pid}): {title}.
@@ -1484,7 +1487,7 @@ __CLONE_RB_PKG__
 
   retrigger:
     needs: [prepare, execute]
-    if: always() && (needs.prepare.outputs.worker_count != '0')
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -1500,7 +1503,7 @@ __CLONE_RB_PKG__
             echo "Queue at/below watermark ($PENDING <= $LOW_WATERMARK); triggering auditor.yml to prefetch next batch."
             gh workflow run auditor.yml -R "${{ github.repository }}" || echo "::warning::Auditor dispatch failed."
           fi
-          if [ "$PENDING" -gt 0 ]; then
+          if [ "$PENDING" -gt 0 ] && [ "${{ needs.prepare.outputs.worker_count }}" != "0" ]; then
             if [ "${{ needs.execute.result }}" != "success" ]; then
               sleep 30
             else
@@ -1758,28 +1761,28 @@ jobs:
                   if track == "pkg":
                       dom_hint = "sys, web, net, data, math, ai, crypto, media, cli" if domain == "all" else domain
                       prompt = (
-                          f"Output ONLY a valid JSON array (no markdown, no explanation) of {batch_size} new pure-Redblue packages "
-                          f"for domain(s): {dom_hint}. Port real-world MIT/Apache/BSD utilities (parsers, codecs, stats, crypto, http, cli, graphs, etc.). "
+                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {batch_size} new pure-Redblue packages "
+                          f"for domain(s): {dom_hint}. Strictly prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages from Rust (crates.io), Python (PyPI), Go, Node (npm), or C. "
                           f"Exclude all of: {json.dumps(excl)}. "
                           "Each item must be an object with keys: package (lowercase snake_case), domain (one of sys/web/net/data/math/ai/crypto/media/cli), "
-                          "title (short), required_functions (array of 3-5 snake_case function names)."
+                          "title (short), port_from (e.g. 'crates.io/semver' or 'PyPI/chardet'), required_functions (array of 3-5 snake_case function names)."
                       )
                   elif track == "app":
                       prompt = (
-                          f"Output ONLY a valid JSON array (no markdown, no explanation) of {batch_size} new real-world Redblue CLI/TUI/server applications "
-                          f"to build next. Exclude all of: {json.dumps(excl)}. "
-                          "Each item must be an object with keys: app (lowercase snake_case or kebab-case), title (concise app specification)."
+                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {batch_size} new real-world Redblue CLI/TUI/server applications "
+                          f"porting proven open-source MIT/Apache/BSD tools. Exclude all of: {json.dumps(excl)}. "
+                          "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise app specification)."
                       )
                   else:
                       prompt = (
-                          f"Output ONLY a valid JSON array (no markdown, no explanation) of {min(5, batch_size)} next bottom-up OS kernel/driver/VFS/userland/QEMU "
+                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {min(5, batch_size)} next bottom-up OS kernel/driver/VFS/userland/QEMU "
                           f"phases for Redblue OS (rbos). Exclude all of: {json.dumps(excl)}. "
                           "Each item must be an object with keys: component (lowercase kebab-case), tier (1 or 2), layer (1..6), title (concise spec)."
                       )
                   raw_out = ""
-                  for mdl in ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "opencode/glm-5.3-flash-free"]:
+                  for mdl in ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "opencode/glm-5.3-flash-free", "opencode/beam-free"]:
                       try:
-                          res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=180)
+                          res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=120)
                           if res.returncode == 0 and "[" in res.stdout:
                               raw_out = res.stdout
                               break
