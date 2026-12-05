@@ -111,7 +111,7 @@ pub fn rooted(root: &std::path::Path, relative: &str) -> String {
     }
     root.join(relative.strip_prefix("./").unwrap_or(relative))
         .to_string_lossy()
-        .into_owned()
+        .replace('\\', "/")
 }
 
 /// The playground's filesystem: a flat path → bytes map that lives as long as

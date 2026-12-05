@@ -1501,6 +1501,9 @@ __CLONE_RB_PKG__
               sleep 5
             fi
             gh workflow run worker.yml -R "${{ github.repository }}" || echo "::warning::Auto-retrigger dispatch failed (check GH_PAT)."
+          else
+            echo "Queue drained (pending=0); triggering auditor.yml to synthesize next batch."
+            gh workflow run auditor.yml -R "${{ github.repository }}" || echo "::warning::Auditor dispatch failed."
           fi
 """
     safe_group = ops_repo.replace("/", "-")
