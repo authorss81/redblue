@@ -274,7 +274,7 @@ fn is_cluster_extend(c: char) -> bool {
 /// extends above, a zero-width joiner and the glyph it joins, and a regional
 /// indicator pair. Grouping before measuring is what keeps an emoji sequence
 /// from being counted once per codepoint.
-fn cluster_end(text: &str, start: usize) -> usize {
+pub(crate) fn cluster_end(text: &str, start: usize) -> usize {
     let mut chars = text[start..].char_indices().peekable();
     let (_, first) = chars.next().expect("start is a character boundary");
     let mut end = start + first.len_utf8();

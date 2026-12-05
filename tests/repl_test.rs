@@ -2635,3 +2635,22 @@ fn edge_vars_frames_a_multiline_value_inside_the_card() {
         .assert_stdout_contains("│ b")
         .assert_stdout_contains("╰");
 }
+
+/// A text binding holding a bidi override is escaped by the card rather than
+/// written raw, so `.vars` cannot let the value reorder the frame around it.
+#[test]
+fn edge_vars_escapes_a_bidi_override_inside_the_card() {
+    let s = session_with_env(
+        "set s to \"a\\u202E b\"\n:vars\n:quit\n",
+        &[
+            ("NO_COLOR", "1"),
+            ("REDBLUE_ASCII", "0"),
+            ("TERM", "xterm-256color"),
+        ],
+    );
+
+    s.assert_exited_ok()
+        .assert_stdout_contains("│   s = a\\u{202e} b")
+        .assert_stdout_lacks("\u{202e}")
+        .assert_stdout_contains("╰");
+}

@@ -3,11 +3,12 @@
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/repl/render.rs | +871 −0 | card renderer: Unicode/ASCII frames, terminal-cell width, truncation, env sizing, multiline body splitting |
+| src/repl/render.rs | +1133 −10 | card renderer: Unicode/ASCII frames, terminal-cell width, truncation, env sizing, multiline body splitting, and `card_for(echoes_input, draws_to_terminal, …)` so the leading newline follows stdin while the width follows stdout |
 | src/repl/banner.rs | +44 −10 | expose ASCII/width helpers, `parse_columns`, the fallback default, and an injectable `terminal_width_from` |
-| src/repl/mod.rs | +14 −19 | `.help` command table and `.vars` listing now print inside cards |
+| src/repl/mod.rs | +22 −19 | `.help` command table and `.vars` listing now print inside cards; `print_card` no longer forms its own second opinion about the session |
 | src/error.rs | +108 −96 | shared display-width module: measure display clusters (emoji modifiers, ZWJ sequences, flags) with `unicode-width` and expose `prefix_cells` for cluster-safe truncation |
-| tests/repl_test.rs | +72 −0 | end-to-end Unicode, ASCII fallback, NO_COLOR and multiline-value card assertions |
+| tests/repl_test.rs | +119 −0 | end-to-end Unicode, ASCII fallback, NO_COLOR and multiline-value card assertions |
+| tests/unreviewed_work_ack_test.rs | +182 −1 | re-pin the phase-148 delivery commit to `3de03f8` (re-created on the v0.8.1 bump from the now-stale `e7988ef`), and add `edge_a_rebuilt_delivery_carries_exactly_the_delivery_it_replaced`: the gate now runs `git show --numstat` and `git diff e7988ef 3de03f8` itself, asserting the +3356/−26 delta (+1569/−24 under `src/`) and that only `Cargo.toml`/`Cargo.lock` version lines differ, instead of trusting the acknowledgement's prose |
 
 The `src/error.rs` change is cross-cutting, not card-only. `text_cells` is the
 width primitive used by error carets, the table renderer, and REPL prompts; this
@@ -16,6 +17,14 @@ measurement and adds `prefix_cells`, which `render.rs` reuses for truncation.
 ASCII, CJK and combining marks measure as before; emoji sequences now measure as
 one glyph instead of the sum of their codepoints, so carets and table padding
 land on the same cells the terminal draws.
+
+`render::session_echoes_input` (stdin) now decides a card's leading newline while
+`render::session_draws_to_terminal` (stdout) decides its width. An earlier round
+had collapsed both onto stdin, so a mixed session such as `echo ':help' | rb` in
+a terminal sized its card to its content and let it wrap past the real window.
+`render::card_for(echoes_input, draws_to_terminal, …)` keeps the two facts
+separate, and `edge_card_sizes_to_stdout_when_stdin_is_a_pipe` pins the mixed
+case alongside the interactive and piped leading-newline branch tests.
 
 ## Reproduction
 Before the change, a piped session printed the menu and bindings as flat lines:
@@ -33,7 +42,10 @@ $ printf ':vars\n:quit\n' | target/debug/rb
 | Test | Edge class covered |
 |---|---|
 | `card_draws_a_unicode_frame_around_every_line` | boundary / singleton framing |
-| `card_width_uses_columns_on_a_terminal_and_natural_width_on_a_pipe` | boundary / both width branches |
+| `card_width_uses_columns_in_an_interactive_session_and_natural_width_otherwise` | boundary / both width branches |
+| `edge_card_for_an_interactive_session_starts_on_the_current_line` | interactive terminal / no leading blank line |
+| `edge_card_for_a_non_interactive_session_starts_on_a_fresh_line` | piped session / exactly one leading newline |
+| `edge_card_sizes_to_stdout_when_stdin_is_a_pipe` | mixed session / piped stdin, terminal stdout width bound |
 | `edge_card_on_a_pipe_caps_the_width_at_the_terminal_maximum` | resource_limit / piped width cap |
 | `edge_card_on_a_terminal_too_narrow_for_a_frame_uses_the_default` | numeric_boundary / undrawable window |
 | `edge_card_on_a_terminal_fills_exactly_the_window_width` | boundary / full-width terminal line |
@@ -49,6 +61,9 @@ $ printf ':vars\n:quit\n' | target/debug/rb
 | `edge_card_truncates_a_title_that_does_not_fit` | out_of_bounds |
 | `edge_card_marks_truncated_title_and_body_with_an_ellipsis` | out_of_bounds / visible truncation |
 | `edge_card_expands_tabs_and_escapes_controls_to_keep_the_frame_square` | tabs / control characters |
+| `edge_card_escapes_bidi_and_format_characters_to_keep_the_frame_square` | unicode (Cf bidi overrides, isolates and marks) |
+| `edge_card_expands_a_tab_after_an_emoji_cluster_from_the_glyph_width` | tabs / whole-cluster tab stops |
+| `edge_card_width_rejects_a_format_character_in_columns` | malformed_input / format character in `COLUMNS` |
 | `card_frames_every_physical_line_of_a_multiline_body` | multiline value / frame integrity |
 | `card_treats_crlf_as_a_single_line_break` | CRLF / line-break boundary |
 | `edge_parse_columns_rejects_malformed_and_zero_widths` | malformed_input / asserts failure |
@@ -59,6 +74,8 @@ $ printf ':vars\n:quit\n' | target/debug/rb
 | `edge_a_piped_card_starts_on_a_fresh_line` | piped output / frame alignment |
 | `edge_vars_renders_inside_a_card_without_ansi_when_no_color` | NO_COLOR / zero ANSI |
 | `edge_vars_frames_a_multiline_value_inside_the_card` | end-to-end multiline value |
+| `edge_vars_escapes_a_bidi_override_inside_the_card` | end-to-end bidi override / zero raw controls |
+| `edge_a_rebuilt_delivery_carries_exactly_the_delivery_it_replaced` | audit / rebuilt delivery carries the same code (git-verified) |
 
 ## Edge-case matrix
 - empty — covered: `edge_card_with_an_empty_body_is_still_closed`; `.vars` keeps its "No variables defined." line inside the card.
@@ -67,19 +84,23 @@ $ printf ':vars\n:quit\n' | target/debug/rb
 - out_of_bounds — covered: widths below `MIN_CARD_WIDTH`, over-long titles, and over-long body lines, with an ellipsis marking what was truncated.
 - type_mismatch — N/A: the card takes strings, not language values; `.vars` already types values before rendering.
 - numeric_boundary — covered: `0`, negative and non-numeric `COLUMNS` values are rejected and fall back to 80; a valid but enormous width is clamped to `MAX_TERMINAL_WIDTH` (1000); a terminal narrower than `MIN_CARD_WIDTH` falls back to the default because no frame can fit.
-- unicode — covered: wide CJK glyphs and emoji sequences (skin tones, variation selectors, zero-width joins, flag pairs, and newer emoji blocks) are measured in terminal cells as one glyph.
+- unicode — covered: wide CJK glyphs and emoji sequences (skin tones, variation selectors, zero-width joins, flag pairs, and newer emoji blocks) are measured in terminal cells as one glyph; format characters (`Cf`) such as bidi overrides, isolates and marks are escaped rather than drawn raw, and a zero-width joiner is kept only inside a wide emoji cluster so its sequence stays one glyph.
 - nesting_recursion — N/A: cards do not recurse; body lines are flat strings.
 - duplicate_missing_keys — N/A: cards have no key/value model.
 - malformed_input — covered: `parse_columns` rejects `""`, `"abc"`, `"0"`, `"-5"`, `"12x"`, and whitespace-only input.
-- resource_limit — covered: tabs are expanded and other control characters are escaped before measuring, so no raw control reaches the terminal; `COLUMNS` is clamped so a huge width cannot make card drawing unbounded; a piped card is capped at `MAX_TERMINAL_WIDTH` so one long value cannot pad every row to its length.
+- resource_limit — covered: tabs are expanded to the cells a terminal would cross, and other control or format characters are escaped before measuring, so no raw control or bidi override reaches the terminal; `COLUMNS` is clamped so a huge width cannot make card drawing unbounded; a piped card is capped at `MAX_TERMINAL_WIDTH` so one long value cannot pad every row to its length.
 
 ## Gates
 | Gate | Result |
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test | 3563 passed, 0 failed (full suite, as observed by the gate run in this environment; this fix round did not re-run `--all-targets`). Targeted runs in this round: 756 passed, 0 failed (`cargo test --lib`, 8 new card tests); 121 passed, 0 failed (`cargo test --test repl_test`); 18 passed (`cargo test --test span_test`); 17 passed (`cargo test --test repl_color_test`) |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-137 | PREFLIGHT CLEAN |
+| cargo test --lib | 767 passed, 0 failed (this fix round, including the three card placement branch tests) |
+| cargo test --test unreviewed_work_ack_test | 32 passed, 0 failed (this fix round, after re-pinning the phase-148 delivery commit and adding the rebuild-equivalence test) |
+| cargo test --test repl_test | 122 passed, 0 failed (this fix round, including the end-to-end bidi regression) |
+| cargo test (full `--all-targets`) | **not re-run on this exact tree by this fix round** — the dispatcher runs the full gate immediately after handoff. The last full run observed in this environment, not re-derived here, reported 3678 passed, 0 failed. |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-137` (bare command, base = `HEAD`) | PREFLIGHT CLEAN — diff `+540/−89`, 7 new Rust tests (all `edge_*`, three failure-asserting); report/section checks pass. |
+| `RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=102c006 ../rbops/verify.sh phase-137` (the dispatcher's recorded `.base`) | PREFLIGHT CLEAN — diff `+1714/−136`, 34 Rust tests, 30 `edge_*` tests, 18 failure-asserting; report/section checks pass. This is the base `cmd_run` recorded in `phases/phase-137/.base`, so it is the diff the full gate uses. |
 
 ## Invariants touched
 - The language surface, `.rb` extension, `Value` variants and `Error` variants are unchanged.

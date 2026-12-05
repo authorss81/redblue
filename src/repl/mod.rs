@@ -16,7 +16,7 @@ pub mod weight;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -3429,20 +3429,14 @@ impl Repl {
         Ok(())
     }
 
-    /// Writes a card so its top edge starts on a line of its own.
+    /// Writes a card for this session.
     ///
-    /// On a terminal the line editor echoes the Enter that finished the command,
-    /// so the cursor is already at the start of the next line when the command
-    /// runs. A piped session has no echo: the prompt it wrote is still the
-    /// current line, and a card printed straight after it would put the top-left
-    /// corner after `>>> ` while every row below started at column zero, which
-    /// leaves the left border unaligned. The newline belongs to the pipe case
-    /// only; adding it on a terminal would leave a blank line between the typed
-    /// command and the frame.
+    /// The leading newline follows standard input (an echoed Enter already put
+    /// the cursor on the next line) while the width follows standard output
+    /// (the window being fit belongs to the terminal the card is drawn into).
+    /// [`render::card`] takes both facts, so a piped stdin beside a terminal
+    /// stdout still produces a card bounded by the window.
     fn print_card(&self, title: &str, lines: &[String]) {
-        if !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
-            println!();
-        }
         print!("{}", render::card(title, lines));
     }
 

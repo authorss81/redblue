@@ -363,6 +363,42 @@ fn one_line(text: &str) -> String {
     out
 }
 
+/// Whether `c` is a Unicode format character (`Cf`) that can hide or reorder
+/// what is drawn around it.
+///
+/// `char::is_control` only covers `Cc`; a format character is drawn in no cell
+/// but can still move the caret, reorder the text that follows, or take part in
+/// a spoof. The zero-width joiner is deliberately excluded: it is the one
+/// format character that belongs to a legitimate display cluster (an emoji
+/// sequence), and [`crate::error::text_cells`] measures it with its base glyph.
+fn is_format_control(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200C
+            | 0x200E..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
 /// Whether `c` is a character a terminal acts on rather than draws.
 ///
 /// The C0 and C1 controls — the escape byte among them — and the bidi and
@@ -370,18 +406,23 @@ fn one_line(text: &str) -> String {
 /// row, reorder what follows them, or take no room at all while still
 /// changing what is around them.
 ///
-/// The ranges are the ones [`crate::error::text_cells`] counts as zero
+/// The format ranges are the ones [`crate::error::text_cells`] counts as zero
 /// wide, plus the bidi isolates: a mark that is drawn in no cell is still
-/// drawn, and a row it reorders is a row the reader cannot read.
+/// drawn, and a row it reorders is a row the reader cannot read. The line and
+/// paragraph separators are included because they split the row the frame is
+/// drawn around, and the joiner because a table cell has no cluster to keep.
 fn mangles_the_terminal(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-        )
+    c.is_control() || matches!(c, '\u{200D}' | '\u{2028}' | '\u{2029}') || is_format_control(c)
+}
+
+/// Whether `c` must be spelled out before a card draws the text around it.
+///
+/// The card keeps a legitimate emoji joiner so a ZWJ sequence stays one glyph,
+/// but every other control or format character is escaped just as a table cell
+/// escapes it: a bidi override the card leaves raw can reorder the frame the
+/// card exists to keep square.
+fn mangles_the_card(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || is_format_control(c)
 }
 
 /// Lays `rows` out in columns, each as wide as its widest cell.
@@ -529,35 +570,68 @@ const TAB_WIDTH: usize = 8;
 /// A tab is not one cell: the terminal advances the caret to its next tab stop,
 /// so a card that counts it as one draws its right edge at the wrong column.
 /// The tab is expanded to the spaces it would have moved over, relative to the
-/// current column, and no raw tab is left for the terminal to act on.
+/// current column, and no raw tab is left for the terminal to act on. The
+/// column is advanced by whole display clusters, so a tab after an emoji
+/// sequence starts from the two cells the terminal draws rather than the sum of
+/// the sequence's codepoints.
 ///
-/// Every other control character is spelled out rather than written out, the
-/// same way a table cell spells one out: an escape sequence that colours the
-/// rest of the row would otherwise move through the card untouched while the
-/// width counted it as nothing.
+/// Every other control character or format character is spelled out rather than
+/// written out, the same way a table cell spells one out: an escape sequence
+/// that colours the rest of the row, or a bidi override that reorders it, would
+/// otherwise move through the card untouched while the width counted it as
+/// nothing. The one exception is the zero-width joiner inside a wide cluster:
+/// it is what holds an emoji sequence together, so it stays raw there and is
+/// escaped everywhere else.
 fn display_line(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut column = 0usize;
-    for c in line.chars() {
-        match c {
-            '\t' => {
-                let advance = TAB_WIDTH - (column % TAB_WIDTH);
-                for _ in 0..advance {
-                    out.push(' ');
-                }
-                column += advance;
+    let mut start = 0;
+    while start < line.len() {
+        let first = line[start..]
+            .chars()
+            .next()
+            .expect("start is a character boundary");
+        if first == '\t' {
+            let advance = TAB_WIDTH - (column % TAB_WIDTH);
+            for _ in 0..advance {
+                out.push(' ');
             }
-            _ if c.is_control() => {
-                let escaped = format!("\\u{{{:x}}}", c as u32);
-                column += crate::error::text_cells(&escaped);
-                out.push_str(&escaped);
-            }
-            _ => {
-                let mut buffer = [0u8; 4];
-                column += crate::error::text_cells(c.encode_utf8(&mut buffer));
-                out.push(c);
-            }
+            column += advance;
+            start += first.len_utf8();
+            continue;
         }
+
+        let end = crate::error::cluster_end(line, start);
+        let cluster = &line[start..end];
+        let mut buffer = [0u8; 4];
+        let first_cells = crate::error::text_cells(first.encode_utf8(&mut buffer));
+        let keeps_joiner = first != '\u{200D}' && first_cells >= 2;
+        let escapes = |c: char| mangles_the_card(c) || (c == '\u{200D}' && !keeps_joiner);
+        if cluster.chars().any(escapes) {
+            let mut segment = String::new();
+            for c in cluster.chars() {
+                if escapes(c) {
+                    if !segment.is_empty() {
+                        column += crate::error::text_cells(&segment);
+                        out.push_str(&segment);
+                        segment.clear();
+                    }
+                    let escaped = format!("\\u{{{:x}}}", c as u32);
+                    column += crate::error::text_cells(&escaped);
+                    out.push_str(&escaped);
+                } else {
+                    segment.push(c);
+                }
+            }
+            if !segment.is_empty() {
+                column += crate::error::text_cells(&segment);
+                out.push_str(&segment);
+            }
+        } else {
+            column += crate::error::text_cells(cluster);
+            out.push_str(cluster);
+        }
+        start = end;
     }
     out
 }
@@ -627,53 +701,104 @@ pub fn card_with(title: &str, body: &[String], width: usize, frame: CardFrame) -
     lines
 }
 
-/// The same card, sized by the environment and drawn in the terminal's frame.
+/// Whether this REPL session echoes its input: its standard input is a terminal.
+///
+/// The line reader picks its echoing editor from standard input
+/// (`editor::line_source`), so this is the fact that decides whether the Enter
+/// that finished a command is already on the screen. A piped stdin has no echo,
+/// so the card must start on a fresh line rather than after the prompt.
+pub fn session_echoes_input() -> bool {
+    use std::io::IsTerminal;
+
+    std::io::stdin().is_terminal()
+}
+
+/// Whether this session draws to a terminal: its standard output is a terminal.
+///
+/// A card's width must fit the window it is drawn into, and that window belongs
+/// to standard output, not standard input. The two can differ: `echo ':help' |
+/// rb` run in a terminal has a piped stdin but a terminal stdout, so the card
+/// starts on a fresh line yet is still bounded by `COLUMNS`.
+pub fn session_draws_to_terminal() -> bool {
+    use std::io::IsTerminal;
+
+    std::io::stdout().is_terminal()
+}
+
+/// Draws a card for a session, with its two placement decisions taken from the
+/// fact each actually depends on.
+///
+/// `echoes_input` decides the leading newline: an echoed Enter already put the
+/// cursor on the next line, while a pipe left the prompt as the current line.
+/// `draws_to_terminal` decides the width: a terminal window wraps a wider card
+/// and breaks its border, while a pipe has no window to fit. Both are parameters
+/// rather than reads so every combination can be pinned without a real terminal;
+/// [`card`] supplies them from [`session_echoes_input`] and
+/// [`session_draws_to_terminal`].
 ///
 /// The title is intentionally uncoloured here as well: [`card_with`] measures
 /// plain text, so the heading keeps the frame's shape rather than being split
 /// by escapes. A caller that needs colour should paint the returned card.
 ///
-/// On a terminal the width is `COLUMNS` (or 80), because a line wider than the
-/// window would wrap and break the frame. When the output is a pipe there is no
-/// window to fit, so the card is as wide as its content: truncating a help line
-/// for a terminal that is not there would lose text for no reason. That width
-/// is still capped at `MAX_TERMINAL_WIDTH`, so one long value cannot
-/// make every row of a redirected card arbitrarily wide.
-pub fn card(title: &str, body: &[String]) -> String {
-    use std::io::IsTerminal;
-
+/// A session drawing to a terminal is bounded by `COLUMNS` (or 80), because a
+/// line wider than the window would wrap and break the frame. A session whose
+/// output is a pipe has no window to fit and is as wide as its content:
+/// truncating a help line for a terminal that is not there would lose text for
+/// no reason. That width is still capped at `MAX_TERMINAL_WIDTH`, so one long
+/// value cannot make every row of a redirected card arbitrarily wide.
+pub fn card_for(
+    echoes_input: bool,
+    draws_to_terminal: bool,
+    title: &str,
+    body: &[String],
+) -> String {
     let frame = if crate::repl::banner::use_ascii() {
         CardFrame::Ascii
     } else {
         CardFrame::Unicode
     };
     let width = card_width(
-        std::io::stdout().is_terminal(),
+        draws_to_terminal,
         crate::repl::banner::terminal_width(),
         title,
         body,
     );
-    let mut out = card_with(title, body, width, frame).join("\n");
+    let mut out = String::new();
+    if !echoes_input {
+        out.push('\n');
+    }
+    out.push_str(&card_with(title, body, width, frame).join("\n"));
     out.push('\n');
     out
 }
 
+/// The card for the current session, with the newline decided by standard input
+/// and the width by standard output.
+pub fn card(title: &str, body: &[String]) -> String {
+    card_for(
+        session_echoes_input(),
+        session_draws_to_terminal(),
+        title,
+        body,
+    )
+}
+
 /// Chooses the width a card is drawn at.
 ///
-/// On a terminal the card is bounded by `columns`, because a line wider than the
-/// window would wrap and break the frame. A `columns` below [`MIN_CARD_WIDTH`]
-/// cannot hold a frame at all: no width both fits that window and is drawable,
-/// so the default is used on purpose even though the card will wrap on such a
-/// window. The frame is at least drawable, which a card narrower than
-/// [`MIN_CARD_WIDTH`] would not be. On a pipe there is no window to fit, so the
-/// card is as wide as its content — but never wider than `MAX_TERMINAL_WIDTH`,
-/// or one long value would pad every other row to its length. Taking the
-/// decision as plain arguments keeps both sides testable without a real
-/// terminal.
-fn card_width(is_terminal: bool, columns: usize, title: &str, body: &[String]) -> usize {
+/// When the card is drawn to a terminal it is bounded by `columns`, because a
+/// line wider than the window would wrap and break the frame. A `columns` below
+/// [`MIN_CARD_WIDTH`] cannot hold a frame at all: no width both fits that window
+/// and is drawable, so the default is used on purpose even though the card will
+/// wrap on such a window. The frame is at least drawable, which a card narrower
+/// than [`MIN_CARD_WIDTH`] would not be. When the output is a pipe there is no
+/// window to fit, so the card is as wide as its content — but never wider than
+/// `MAX_TERMINAL_WIDTH`, or one long value would pad every other row to its
+/// length. Taking the decision as plain arguments keeps both sides testable
+/// without a real terminal.
+fn card_width(draws_to_terminal: bool, columns: usize, title: &str, body: &[String]) -> usize {
     use crate::repl::banner::{DEFAULT_TERMINAL_WIDTH, MAX_TERMINAL_WIDTH};
 
-    if is_terminal {
+    if draws_to_terminal {
         if columns < MIN_CARD_WIDTH {
             DEFAULT_TERMINAL_WIDTH
         } else {
@@ -1458,7 +1583,7 @@ mod tests {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{card_width, card_with, natural_width, CardFrame, MIN_CARD_WIDTH};
+    use super::{card_for, card_width, card_with, natural_width, CardFrame, MIN_CARD_WIDTH};
     use crate::error::text_cells;
     use crate::repl::banner;
 
@@ -1504,35 +1629,107 @@ mod card_tests {
         }
     }
 
-    /// The width decision follows the output. On a terminal the window's
-    /// `columns` bound the card; on a pipe the card grows to its content so no
-    /// text is lost for a terminal that is not there. Both branches are pinned
-    /// here because the end-to-end sessions always pipe stdout and can only
-    /// ever exercise the pipe side.
+    /// An interactive session already has the echoed Enter on screen, so its
+    /// card must start on the current line rather than after a blank one. The
+    /// end-to-end sessions always pipe stdin, so this branch is pinned here.
     #[test]
-    fn card_width_uses_columns_on_a_terminal_and_natural_width_on_a_pipe() {
+    fn edge_card_for_an_interactive_session_starts_on_the_current_line() {
+        let body = vec!["body".to_string()];
+        let card = card_for(true, true, "Title", &body);
+        assert!(
+            !card.starts_with('\n'),
+            "an interactive card must not put a blank line before its frame: {card:?}"
+        );
+        assert!(
+            card.starts_with('╭') || card.starts_with('+'),
+            "the first thing an interactive card writes is its top-left corner: {card:?}"
+        );
+    }
+
+    /// A piped session has no echoed Enter, so its card must start on a line of
+    /// its own. This is the branch the end-to-end piped sessions already cover;
+    /// it is pinned beside the interactive one so neither decision can invert
+    /// without the other failing.
+    #[test]
+    fn edge_card_for_a_non_interactive_session_starts_on_a_fresh_line() {
+        let body = vec!["body".to_string()];
+        let card = card_for(false, false, "Title", &body);
+        let after = card
+            .strip_prefix('\n')
+            .unwrap_or_else(|| panic!("a piped card must start on a fresh line: {card:?}"));
+        assert!(
+            !after.starts_with('\n'),
+            "exactly one newline belongs before a piped frame, not two: {card:?}"
+        );
+        assert!(
+            after.starts_with('╭') || after.starts_with('+'),
+            "the line the piped card starts on is its top-left corner: {card:?}"
+        );
+    }
+
+    /// A session can have a piped stdin and a terminal stdout, as in
+    /// `echo ':help' | rb` run inside a terminal. The leading newline follows
+    /// the pipe (no echoed Enter), but the width must still follow stdout:
+    /// sizing such a card to its content would let it wrap past the real window
+    /// and lose its right border.
+    #[test]
+    fn edge_card_sizes_to_stdout_when_stdin_is_a_pipe() {
+        let long = "x".repeat(banner::MAX_TERMINAL_WIDTH * 2);
+        let body = vec![long];
+        let card = card_for(false, true, "T", &body);
+
+        let after = card.strip_prefix('\n').unwrap_or_else(|| {
+            panic!("a piped stdin must start the card on a fresh line: {card:?}")
+        });
+        let top = after.lines().next().expect("a card always has a top edge");
+
+        let expected = card_width(true, banner::terminal_width(), "T", &body);
+        assert_eq!(
+            text_cells(top),
+            expected,
+            "a terminal stdout must bound the card even when stdin is piped: {top:?}"
+        );
+        assert!(
+            text_cells(top) <= banner::MAX_TERMINAL_WIDTH,
+            "the window, not the unpiped content, bounds the card: {top:?}"
+        );
+        assert_ne!(
+            text_cells(top),
+            natural_width("T", &body),
+            "stdout being a terminal must not be ignored in favour of the piped stdin: {top:?}"
+        );
+    }
+
+    /// The width decision follows the terminal-output fact rather than the
+    /// echo fact. A card drawn to a terminal is bounded by the window's
+    /// `columns`; one whose output is a pipe grows to its content so no text is
+    /// lost for a terminal that is not there. Both branches are pinned here
+    /// because the end-to-end sessions always pipe stdin and can only ever
+    /// exercise the pipe side.
+    #[test]
+    fn card_width_uses_columns_in_an_interactive_session_and_natural_width_otherwise() {
         let body = vec!["short".to_string()];
         let natural = natural_width("T", &body);
 
         assert_eq!(
             card_width(false, 10, "T", &body),
             natural,
-            "a pipe ignores the terminal width and fits its content"
+            "a non-interactive session ignores the window and fits its content"
         );
         assert_eq!(
             card_width(true, 10, "T", &body),
             10,
-            "a terminal bounds the card by its columns"
+            "an interactive session is bounded by its columns"
         );
         assert_eq!(
             card_width(true, 60, "T", &body),
             60,
-            "a wide terminal is honoured even for narrow content"
+            "a wide interactive window is honoured even for narrow content"
         );
         assert_eq!(
             card_width(true, 10, "a title wider than the window", &body),
             10,
-            "a narrow terminal bounds the card even when the content is wider"
+            "a narrow interactive window bounds the card even when the content is wider"
         );
     }
 
@@ -1974,6 +2171,100 @@ mod card_tests {
             "and the escape is spelled out instead: {:?}",
             lines[2]
         );
+    }
+
+    /// Format characters (`Cf`) are not `char::is_control`, but a bidi override
+    /// or isolate reorders the cells around it just the same. They must be
+    /// spelled out too, or a variable value can destabilise the frame that the
+    /// card exists to keep square.
+    #[test]
+    fn edge_card_escapes_bidi_and_format_characters_to_keep_the_frame_square() {
+        let body = vec![
+            "a\u{202e}b".to_string(),
+            "\u{2066}x\u{2069}".to_string(),
+            "l\u{200e}r\u{200f}".to_string(),
+            "z\u{200b}w".to_string(),
+            "s\u{00ad}t".to_string(),
+            "a\u{200d}b".to_string(),
+        ];
+        let lines = card_with("Vars", &body, 24, CardFrame::Unicode);
+
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                24,
+                "a format character cannot move the right edge: {:?}",
+                line
+            );
+            for c in [
+                '\u{202e}', '\u{2066}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{200b}', '\u{00ad}',
+                '\u{200d}',
+            ] {
+                assert!(
+                    !line.contains(c),
+                    "no raw format character reaches the terminal: {:?}",
+                    line
+                );
+            }
+        }
+        assert!(
+            lines[1].contains("\\u{202e}"),
+            "the right-to-left override is spelled out instead: {:?}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("\\u{2066}") && lines[2].contains("\\u{2069}"),
+            "the isolate controls are spelled out instead: {:?}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("\\u{200e}") && lines[3].contains("\\u{200f}"),
+            "the direction marks are spelled out instead: {:?}",
+            lines[3]
+        );
+        assert!(
+            lines[6].contains("a\\u{200d}b"),
+            "a joiner outside a wide cluster is spelled out too: {:?}",
+            lines[6]
+        );
+    }
+
+    /// A tab after an emoji sequence must start from the cells the terminal
+    /// draws for the whole glyph, not from the sum of its codepoints. A skin
+    /// tone is two cells on its own but shares the base glyph's two cells, so
+    /// `👍🏽` is at column 2 and the tab advances six spaces.
+    #[test]
+    fn edge_card_expands_a_tab_after_an_emoji_cluster_from_the_glyph_width() {
+        let body = vec!["👍🏽\tX".to_string()];
+        let lines = card_with("T", &body, 24, CardFrame::Unicode);
+
+        assert!(
+            lines[1].contains("👍🏽      X"),
+            "the tab advances from the two cells the whole glyph occupies: {:?}",
+            lines[1]
+        );
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                24,
+                "the tab still lands on the card's right edge: {:?}",
+                line
+            );
+        }
+    }
+
+    /// A format character in `COLUMNS` is not a digit. The width parser must
+    /// reject it so a bidi override cannot ride in through the terminal size and
+    /// reach the frame.
+    #[test]
+    fn edge_card_width_rejects_a_format_character_in_columns() {
+        for raw in ["\u{202e}80", "8\u{200e}0", "80\u{2066}"] {
+            assert!(
+                banner::parse_columns(raw).is_err(),
+                "{:?} is not a usable terminal width",
+                raw
+            );
+        }
     }
 
     /// A malformed `COLUMNS` value is rejected rather than silently read as a
