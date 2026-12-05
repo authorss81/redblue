@@ -19,13 +19,28 @@
 //! That is what lets a module file import a module the entry declares above the
 //! import: the declaration has already run when the inlined file executes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::manifest::Pins;
 use crate::parser::{Program, Statement};
 use crate::vfs;
+
+/// The deepest chain of module files a bundle follows before refusing it.
+///
+/// Resolving an import recurses through the imported file's own imports, so a
+/// long acyclic chain would exhaust the process stack. The bound turns that
+/// into a named dependency error before the stack runs out.
+const MAX_IMPORT_DEPTH: usize = 64;
+
+/// A marker placed where the guard list's identifier belongs.
+///
+/// The identifier is chosen only after every module file has been read, so the
+/// search sees all the names the program spells. Source cannot contain this
+/// marker by accident: it holds control characters, and a source line would
+/// have to spell them inside a string literal to collide with it.
+const GUARD_LIST_PLACEHOLDER: &str = "\u{1}__rb_bundle_loaded_modules__\u{1}";
 
 /// One module folded into the bundle, with the source the bundle emits for it.
 struct Inlined {
@@ -97,11 +112,16 @@ pub fn bundle_source(entry: &Path) -> Result<String, String> {
         declared: HashSet::new(),
         known: unconditional_module_names(&program).into_iter().collect(),
         seen: all_module_names(&program).into_iter().collect(),
+        reserved_identifiers: identifiers_in(&text),
         file_instances: HashMap::new(),
+        file_aliases: HashMap::new(),
+        inlining_renamed: Vec::new(),
         conditionally_emitted: HashSet::new(),
+        conditionally_declared: HashSet::new(),
         conditional_depth: 0,
-        guard_used: false,
+        guard_list: None,
         next_fresh: 0,
+        depth: 0,
     };
 
     // Each import is answered by module declarations inserted immediately
@@ -118,14 +138,22 @@ pub fn bundle_source(entry: &Path) -> Result<String, String> {
     // second declaration without a second module body running. The guard reads
     // one list, created before any statement so every block — module bodies
     // included — can reach it.
-    if bundler.guard_used {
+    let guard_list = bundler
+        .guard_list
+        .as_ref()
+        .map(|_| bundler.choose_guard_list_name());
+    if let Some(guard_list) = &guard_list {
         edits
             .inserts
             .entry(1)
             .or_default()
-            .insert_str(0, "set __rb_bundle_loaded_modules to []\n");
+            .insert_str(0, &format!("set {guard_list} to []\n"));
     }
-    Ok(apply_edits(&text, &edits).0)
+    let mut output = apply_edits(&text, &edits).0;
+    if let Some(guard_list) = guard_list {
+        output = output.replace(GUARD_LIST_PLACEHOLDER, &guard_list);
+    }
+    Ok(output)
 }
 
 /// The error for a module that is declared somewhere but not before the import
@@ -228,6 +256,20 @@ fn collect_module_names(statements: &[crate::parser::Stmt], names: &mut Vec<Stri
     }
 }
 
+/// Every identifier spelled in `source`, including names inside string
+/// literals' surroundings but not the text of a literal itself.
+fn identifiers_in(source: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    if let Ok(tokens) = crate::lexer::Lexer::tokenize(source) {
+        for token in tokens {
+            if let crate::lexer::TokenKind::Identifier(name) = token.kind {
+                names.insert(name);
+            }
+        }
+    }
+    names
+}
+
 /// The resolver and dependency walk for one entry file.
 struct Bundler<'a> {
     root: &'a Path,
@@ -248,22 +290,45 @@ struct Bundler<'a> {
     /// for a declaration that has not run; it never refuses a dependency a file
     /// can answer.
     seen: HashSet<String>,
+    /// Every identifier the entry or a module file spells. A generated name
+    /// must avoid these as well as module names, or the bundle prologue could
+    /// overwrite a program binding.
+    reserved_identifiers: HashSet<String>,
     /// The fresh declaration name a file-loaded module is emitted under while a
     /// same-named declaration still has not run. Loading a module file and
     /// declaring a module of the same name are two namespaces, so the bundle
     /// keeps them apart instead of letting the later declaration collide.
     file_instances: HashMap<String, String>,
+    /// The spellings an import bound to a renamed file instance, keyed by the
+    /// module's original name. A later declaration of that name supersedes the
+    /// file under those spellings, so the bundle rebinds them when the
+    /// declaration runs.
+    file_aliases: HashMap<String, BTreeSet<String>>,
+    /// The original names of module files currently being inlined under a fresh
+    /// name. The file's own declaration is renamed with it, so it must not be
+    /// mistaken for the later same-named declaration that supersedes the file.
+    inlining_renamed: Vec<String>,
     /// Emitted names whose declaration has appeared behind a runtime guard.
     /// A later unconditional emission of one of these must be guarded too, or
     /// the branch that already ran the body would declare it twice.
     conditionally_emitted: HashSet<String>,
+    /// Module names declared in a block that may not run, or may run more than
+    /// once. Such a declaration may already own its name at run time, so a
+    /// later file emission for that name has to be guarded as well.
+    conditionally_declared: HashSet<String>,
     /// How many blocks surrounding the current statement may not run, or may
     /// run more than once.
     conditional_depth: usize,
-    /// Whether any emission needed the shared runtime guard list.
-    guard_used: bool,
+    /// Set once any generated guard needs the shared list. Holds the marker the
+    /// emitted source carries until the list's identifier is chosen after the
+    /// whole program has been read.
+    guard_list: Option<String>,
     /// The next suffix used for a fresh file-instance module name.
     next_fresh: u64,
+    /// How many module files the current walk is nested inside. Bounds the
+    /// recursion so a long acyclic chain is refused instead of overflowing the
+    /// stack.
+    depth: usize,
 }
 
 impl Bundler<'_> {
@@ -271,12 +336,21 @@ impl Bundler<'_> {
     ///
     /// `batch` is the modules to emit before the statement being processed, in
     /// dependency order. A module already emitted earlier is left out.
+    ///
+    /// The chain of files a walk follows is bounded: past [`MAX_IMPORT_DEPTH`]
+    /// the import is refused with a named error rather than left to exhaust the
+    /// process stack.
     fn visit(&mut self, name: &str, batch: &mut Vec<Inlined>) -> Result<String, String> {
         // A declaration owns its name, but only once it has run. A module the
         // program or an already emitted file declared at or before this point
         // is used as it is, even when a same-named file is still on disk, which
-        // is what makes the bundle hermetic.
-        if crate::stdlib::is_module(name) || self.declared.contains(name) {
+        // is what makes the bundle hermetic. A name that a guarded file only
+        // maybe declared is not certain: it must still ask the file, so the
+        // later emission can be guarded by the declaration instead of silently
+        // trusting a body that may never have run.
+        if crate::stdlib::is_module(name)
+            || (self.declared.contains(name) && !self.conditionally_declared.contains(name))
+        {
             self.state.insert(name.to_string(), Visit::Done);
             return Ok(name.to_string());
         }
@@ -292,9 +366,14 @@ impl Bundler<'_> {
 
         let Some(path) = self.resolve(name)? else {
             // A name declared only on a path that may not run is not known to
-            // be live, so a file may stand in for it. With no file either, the
-            // declaration is the only answer and it is not live here: name the
-            // ordering problem instead of pretending the module is missing.
+            // be live, so a file may stand in for it. With no file either, a
+            // declaration this bundle has already carried is the only answer:
+            // use it rather than pretend the module is missing. Otherwise name
+            // the ordering problem.
+            if self.declared.contains(name) {
+                self.state.insert(name.to_string(), Visit::Done);
+                return Ok(name.to_string());
+            }
             if self.known.contains(name) || self.seen.contains(name) {
                 return Err(unavailable_module(name));
             }
@@ -332,46 +411,129 @@ impl Bundler<'_> {
             None => {}
         }
 
-        let source = vfs::read_to_string(&path)
-            .map_err(|error| format!("Cannot load module '{path}': {error}"))?;
-        let program = parse(&source, Path::new(&path))?;
+        // Only a file that is actually read and walked is charged against the
+        // bound: a stdlib name, an already declared module, or a cached file
+        // instance returned above costs no recursion and must not be refused.
+        if self.depth >= MAX_IMPORT_DEPTH {
+            return Err(format!(
+                "Module import chain is too deep: more than {MAX_IMPORT_DEPTH} nested modules while resolving '{name}'"
+            ));
+        }
+        self.depth += 1;
+        let result = self.read_and_emit(name, &emitted_name, &path, batch);
+        self.depth -= 1;
+        result
+    }
 
-        self.state.insert(emitted_name.clone(), Visit::Visiting);
+    /// Reads the module file at `path`, walks its imports, and appends the
+    /// source that declares it to `batch`. Called by [`Bundler::visit`] only
+    /// once it is known the file is not a cached or declared module, and only
+    /// under the import-depth bound.
+    fn read_and_emit(
+        &mut self,
+        name: &str,
+        emitted_name: &str,
+        path: &str,
+        batch: &mut Vec<Inlined>,
+    ) -> Result<String, String> {
+        let source = vfs::read_to_string(path)
+            .map_err(|error| format!("Cannot load module '{path}': {error}"))?;
+        let program = parse(&source, Path::new(path))?;
+
+        // A file emitted on a path that may not run (or beside a declaration
+        // that may already own its name) needs the runtime guard. Its own
+        // declarations are only maybe live, so they must not make a nested name
+        // look definitely declared to a later import.
+        let conditionally_declared = self.conditionally_declared.contains(name)
+            || self.conditionally_declared.contains(emitted_name);
+        let guarded = self.conditional_depth > 0
+            || self.conditionally_emitted.contains(emitted_name)
+            || conditionally_declared;
+        let definitely_emitted = self.conditional_depth == 0 && !conditionally_declared;
+
+        self.state.insert(emitted_name.to_string(), Visit::Visiting);
         // An unconditional declaration this file makes is known, even one
         // nested in a module body, so a dependency that reaches it before its
         // statement runs is refused as an ordering error rather than looked up
         // as a missing file. A declaration in a conditional or deferred body is
-        // left out: a file may stand in for it.
-        self.known.extend(unconditional_module_names(&program));
+        // left out: a file may stand in for it. The same holds for a file that
+        // is itself only maybe emitted: its nested declarations may never run.
+        if definitely_emitted {
+            self.known.extend(unconditional_module_names(&program));
+        }
         self.seen.extend(all_module_names(&program));
+        self.reserved_identifiers.extend(identifiers_in(&source));
         // Walk the file's own statements in order: a nested declaration that
         // precedes an import is live when that import runs, so the modules the
         // import needs are placed at the import inside this file, not before
         // the whole declaration.
         let mut edits = Edits::default();
-        self.walk_block(&program.statements, &mut edits)?;
-        self.state.insert(emitted_name.clone(), Visit::Done);
-        if self.emitted.insert(emitted_name.clone()) {
+        let declared_before = self.declared.clone();
+        let renamed = emitted_name != name;
+        if renamed {
+            self.inlining_renamed.push(name.to_string());
+        }
+        let walked = self.walk_block(&program.statements, &mut edits);
+        if renamed {
+            self.inlining_renamed.pop();
+        }
+        walked?;
+        // A renamed file's declaration belongs to the fresh name, so walking
+        // its body must not leave the original name marked live: the later
+        // `module name` has not run yet, and a subsequent `import name` must
+        // still reach the file instance rather than take this early answer.
+        if renamed {
+            self.declared.remove(name);
+        }
+        // Every name this file's statements and its inlined imports declared
+        // while being walked. When the file is only maybe emitted, these names
+        // are only maybe live too.
+        let newly_declared: BTreeSet<String> =
+            self.declared.difference(&declared_before).cloned().collect();
+        self.state.insert(emitted_name.to_string(), Visit::Done);
+        if self.emitted.insert(emitted_name.to_string()) {
             // The file's declaration is now part of the emitted source, so its
             // name and every nested module it declares are live for the
             // dependencies placed after it. A renamed file's own declaration
-            // belongs to the fresh name, not the later original one.
-            let mut declared = vec![emitted_name.clone()];
-            let mut nested = unconditional_module_names(&program);
-            if emitted_name != name {
-                nested.retain(|declared| declared != name);
+            // belongs to the fresh name, not the later original one. A guarded
+            // file may be skipped, though: what it declares nested is only
+            // maybe live, so a later import must ask for the file behind a
+            // guard rather than trust a declaration that may never have run.
+            if definitely_emitted {
+                let mut declared = vec![emitted_name.to_string()];
+                let mut nested = unconditional_module_names(&program);
+                if renamed {
+                    nested.retain(|declared| declared != name);
+                }
+                declared.extend(nested);
+                self.declared.extend(declared);
+            } else {
+                for declared_name in &newly_declared {
+                    if declared_name == emitted_name || (renamed && declared_name == name) {
+                        continue;
+                    }
+                    self.conditionally_declared.insert(declared_name.clone());
+                }
+                // The file's own name is live once its guard has been passed:
+                // either a same-named declaration owned it or this file did.
+                self.declared.insert(emitted_name.to_string());
             }
-            declared.extend(nested);
-            self.declared.extend(declared);
-            let mut source = inline_source(name, &emitted_name, &source, &program, &edits)?;
-            if self.conditional_depth > 0 || self.conditionally_emitted.contains(&emitted_name) {
-                self.conditionally_emitted.insert(emitted_name.clone());
-                self.guard_used = true;
-                source = guard_source(&emitted_name, &source);
+            let mut source = inline_source(name, emitted_name, &source, &program, &edits)?;
+            if guarded {
+                self.conditionally_emitted.insert(emitted_name.to_string());
+                let guard_list = self.guard_list_name();
+                let mut nested_keys = Vec::new();
+                if !definitely_emitted {
+                    nested_keys.extend(newly_declared.iter().filter(|declared_name| {
+                        declared_name.as_str() != emitted_name
+                            && !(renamed && declared_name.as_str() == name)
+                    }).cloned());
+                }
+                source = guard_source(&guard_list, emitted_name, &source, &nested_keys);
             }
             batch.push(Inlined { source });
         }
-        Ok(emitted_name)
+        Ok(emitted_name.to_string())
     }
 
     /// A declaration name no other module uses, for a file emitted beside a
@@ -380,15 +542,45 @@ impl Bundler<'_> {
         loop {
             self.next_fresh += 1;
             let fresh = format!("__rb_bundle_file_{}_{}", self.next_fresh, name);
-            if !self.known.contains(&fresh)
-                && !self.seen.contains(&fresh)
-                && !self.declared.contains(&fresh)
-                && !self.emitted.contains(&fresh)
-                && !self.file_instances.values().any(|used| used == &fresh)
-            {
+            if self.name_is_unused(&fresh) {
                 return fresh;
             }
         }
+    }
+
+    /// Whether no module scope has claimed `name` yet.
+    fn name_is_unused(&self, name: &str) -> bool {
+        !self.known.contains(name)
+            && !self.seen.contains(name)
+            && !self.declared.contains(name)
+            && !self.emitted.contains(name)
+            && !self.reserved_identifiers.contains(name)
+            && !self.file_instances.values().any(|used| used == name)
+    }
+
+    /// Marks that the runtime guard list is needed and returns the marker the
+    /// emitted source holds until the list's identifier is chosen.
+    fn guard_list_name(&mut self) -> String {
+        self.guard_list = Some(GUARD_LIST_PLACEHOLDER.to_string());
+        GUARD_LIST_PLACEHOLDER.to_string()
+    }
+
+    /// The identifier the runtime guard list is bound to.
+    ///
+    /// The obvious name is only used when nothing else claims it. A program
+    /// that already binds it, or that names a module with it, gets a suffixed
+    /// name instead, so the bundle prologue cannot overwrite a program value.
+    /// Called once the whole program has been read, so every spelled identifier
+    /// is part of the search.
+    fn choose_guard_list_name(&self) -> String {
+        let base = "__rb_bundle_loaded_modules";
+        let mut candidate = base.to_string();
+        let mut suffix = 0;
+        while !self.name_is_unused(&candidate) {
+            suffix += 1;
+            candidate = format!("{base}_{suffix}");
+        }
+        candidate
     }
 
     /// Answers every import in `statements` at its real position, walking each
@@ -445,6 +637,11 @@ impl Bundler<'_> {
                     let emitted = self.visit(&item.name, &mut batch)?;
                     if emitted != item.name {
                         rewritten = true;
+                        let alias = item.alias.clone().unwrap_or_else(|| item.name.clone());
+                        self.file_aliases
+                            .entry(item.name.clone())
+                            .or_default()
+                            .insert(alias);
                     }
                     bindings.push((item, emitted));
                 }
@@ -457,7 +654,11 @@ impl Bundler<'_> {
                         }
                         chunk.push('\n');
                     }
-                    edits.inserts.entry(stmt.span.line).or_default().push_str(&chunk);
+                    edits
+                        .inserts
+                        .entry(stmt.span.line)
+                        .or_default()
+                        .push_str(&chunk);
                 }
                 if rewritten {
                     let mut line = String::from("import ");
@@ -483,7 +684,55 @@ impl Bundler<'_> {
             }
             Statement::Module { name, body } => {
                 self.walk_block(body, edits)?;
+                // A file emitted under a fresh name was reached by rewriting
+                // its imports to alias the fresh name back. When a declaration
+                // of the original name runs, it publishes that name's members,
+                // which the original program reaches through those same
+                // aliases. Rebind them once the declaration has registered
+                // itself and before its body runs, so the later declaration
+                // wins exactly as it does under `rb run`.
+                if self.file_instances.contains_key(name)
+                    && self.inlining_renamed.last() != Some(name)
+                {
+                    if let Some(aliases) = self.file_aliases.get(name).cloned() {
+                        let line = stmt.span.end_line + 1;
+                        let mut chunk = String::new();
+                        for alias in aliases {
+                            if alias == *name {
+                                chunk.push_str(&format!("import {name}\n"));
+                            } else {
+                                chunk.push_str(&format!("import {name} as {alias}\n"));
+                            }
+                        }
+                        edits.inserts.entry(line).or_default().insert_str(0, &chunk);
+                    }
+                }
                 self.declared.insert(name.clone());
+                // A declaration written in a block that may not run can still
+                // own its name at run time. Record the run in the same list the
+                // file guards read, so a later file emission for the same name
+                // is skipped rather than redeclaring it. The append sits after
+                // the declaration's `end`, inside the same block, so it only
+                // runs when the declaration did.
+                if self.conditional_depth > 0 {
+                    let declared_name = if self.inlining_renamed.last() == Some(name) {
+                        self.file_instances
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| name.clone())
+                    } else {
+                        name.clone()
+                    };
+                    self.conditionally_declared.insert(name.clone());
+                    self.conditionally_declared.insert(declared_name.clone());
+                    let guard_list = self.guard_list_name();
+                    let line = stmt.span.end_line + 1;
+                    edits.inserts.entry(line).or_default().push_str(&format!(
+                        "append(\"{}\", \"{}\")\n",
+                        guard_key(&guard_list),
+                        guard_key(&declared_name)
+                    ));
+                }
             }
             Statement::If {
                 then_branch,
@@ -616,6 +865,26 @@ fn inline_source(
     }
 }
 
+/// Splits source into lines on `\n` only, preserving every other byte.
+///
+/// `str::lines()` also splits on a lone `\r` and drops the `\r` of a `\r\n`, so
+/// it would rewrite a carriage return inside a string literal. Keeping the
+/// original line bytes is what makes a bundled program hold exactly the text it
+/// held before, line endings included. The segment after a final newline is not
+/// a line of its own, matching `str::lines()`; an empty source has no lines.
+/// The caller adds a trailing newline when it re-emits the lines, as the bundle
+/// always ends its source with one.
+fn source_lines(source: &str) -> Vec<&str> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<&str> = source.split('\n').collect();
+    if source.ends_with('\n') {
+        lines.pop();
+    }
+    lines
+}
+
 /// Places each insertion immediately before its original one-based line, and
 /// replaces a line an import rewrite chose, following the source's line order.
 ///
@@ -623,10 +892,11 @@ fn inline_source(
 /// the insertions, so a later rewrite that knows an original line (an `export`
 /// or a module declaration) can still find it in the shifted text.
 fn apply_edits(source: &str, edits: &Edits) -> (String, Vec<usize>) {
+    let lines = source_lines(source);
     let mut rewritten = String::new();
     let mut line_map = Vec::new();
     let mut next_line = 1usize;
-    for (index, line) in source.lines().enumerate() {
+    for (index, line) in lines.iter().enumerate() {
         let original = index + 1;
         if let Some(chunk) = edits.inserts.get(&original) {
             next_line += chunk.matches('\n').count();
@@ -640,12 +910,21 @@ fn apply_edits(source: &str, edits: &Edits) -> (String, Vec<usize>) {
                 .collect();
             rewritten.push_str(&indent);
             rewritten.push_str(replacement);
+            if line.ends_with('\r') {
+                rewritten.push('\r');
+            }
             rewritten.push('\n');
         } else {
             rewritten.push_str(line);
             rewritten.push('\n');
         }
         next_line += 1;
+    }
+    // An insertion one line past the last statement belongs after the file's
+    // final `end`, which no line in the loop reaches.
+    let total = lines.len();
+    for chunk in edits.inserts.range((total + 1)..).map(|(_, chunk)| chunk) {
+        rewritten.push_str(chunk);
     }
     (rewritten, line_map)
 }
@@ -658,7 +937,10 @@ fn rename_module_declaration(
     original_line: usize,
     emitted_name: &str,
 ) -> String {
-    let mut lines: Vec<String> = source.lines().map(str::to_string).collect();
+    let mut lines: Vec<String> = source_lines(source)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
     let line = line_map
         .get(original_line.saturating_sub(1))
         .copied()
@@ -669,7 +951,8 @@ fn rename_module_declaration(
                 .chars()
                 .take_while(|character| character.is_whitespace())
                 .collect();
-            lines[index] = format!("{indent}module {emitted_name}");
+            let terminator = if lines[index].ends_with('\r') { "\r" } else { "" };
+            lines[index] = format!("{indent}module {emitted_name}{terminator}");
         }
     }
     let mut text = lines.join("\n");
@@ -677,21 +960,46 @@ fn rename_module_declaration(
     text
 }
 
+/// Escapes a value written inside a double-quoted string in emitted source.
+fn guard_key(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// Wraps a module whose declaration may run on a path that is not taken, or
 /// more than once, so its body runs exactly once even when a later import adds
 /// another copy of the declaration.
-fn guard_source(emitted_name: &str, source: &str) -> String {
-    let key = emitted_name.replace('\\', "\\\\").replace('"', "\\\"");
+///
+/// `nested_keys` are names the file declares under its own body: they are
+/// recorded only when the file actually runs, so a later import of one of them
+/// is guarded by the declaration rather than redeclaring it.
+fn guard_source(
+    guard_list: &str,
+    emitted_name: &str,
+    source: &str,
+    nested_keys: &[String],
+) -> String {
+    let key = guard_key(emitted_name);
     let mut guarded = String::new();
     guarded.push_str("if not (\"");
     guarded.push_str(&key);
-    guarded.push_str("\" is in __rb_bundle_loaded_modules) then\n");
-    guarded.push_str("append(\"__rb_bundle_loaded_modules\", \"");
+    guarded.push_str("\" is in ");
+    guarded.push_str(guard_list);
+    guarded.push_str(") then\n");
+    guarded.push_str("append(\"");
+    guarded.push_str(guard_list);
+    guarded.push_str("\", \"");
     guarded.push_str(&key);
     guarded.push_str("\")\n");
     guarded.push_str(source);
     if !guarded.ends_with('\n') {
         guarded.push('\n');
+    }
+    for nested in nested_keys {
+        guarded.push_str("append(\"");
+        guarded.push_str(guard_list);
+        guarded.push_str("\", \"");
+        guarded.push_str(&guard_key(nested));
+        guarded.push_str("\")\n");
     }
     guarded.push_str("end\n");
     guarded
@@ -713,7 +1021,10 @@ fn wrap_module(name: &str, source: &str) -> String {
 /// export is what makes a bundled module answer the same members as the file it
 /// replaces.
 fn force_export_all(source: &str, program: &Program, line_map: &[usize]) -> String {
-    let mut lines: Vec<String> = source.lines().map(str::to_string).collect();
+    let mut lines: Vec<String> = source_lines(source)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
 
     let last_export_line = crate::parser::module_body(program)
         .iter()
@@ -856,6 +1167,67 @@ mod tests {
         assert!(
             message.contains("declared after the import"),
             "the error must name the ordering problem, got: {message}"
+        );
+    }
+
+    /// A long acyclic chain of module files is refused with a named error
+    /// instead of being walked until the process stack overflows.
+    #[test]
+    fn edge_bundle_deep_import_chain_is_an_error() {
+        let dir = scratch("deep-chain");
+        let modules = dir.join("modules");
+        fs::create_dir_all(&modules).expect("modules dir");
+        for index in 0..=MAX_IMPORT_DEPTH {
+            let body = if index == MAX_IMPORT_DEPTH {
+                format!("module Chain{index}\n    export all\nend\n")
+            } else {
+                format!(
+                    "module Chain{index}\n    import Chain{}\n    export all\nend\n",
+                    index + 1
+                )
+            };
+            fs::write(modules.join(format!("Chain{index}.rb")), body).expect("module writable");
+        }
+        let entry = dir.join("main.rb");
+        fs::write(&entry, "import Chain0\n").expect("entry writable");
+
+        let result = bundle_source(&entry);
+
+        assert!(result.is_err(), "a too-deep import chain must be refused");
+        let message = result.unwrap_err();
+        assert!(
+            message.contains("too deep"),
+            "the failure must name the depth limit, got: {message}"
+        );
+    }
+
+    /// A chain of exactly the deepest allowed number of module files whose
+    /// deepest import is a stdlib module is valid: neither the last file nor
+    /// the stdlib tail opens another file, so the bound must not refuse it.
+    #[test]
+    fn edge_bundle_max_depth_chain_to_a_stdlib_tail_bundles() {
+        let dir = scratch("deep-chain-stdlib-tail");
+        let modules = dir.join("modules");
+        fs::create_dir_all(&modules).expect("modules dir");
+        for index in 0..MAX_IMPORT_DEPTH {
+            let body = if index == MAX_IMPORT_DEPTH - 1 {
+                format!("module Chain{index}\n    import json\n    export all\nend\n")
+            } else {
+                format!(
+                    "module Chain{index}\n    import Chain{}\n    export all\nend\n",
+                    index + 1
+                )
+            };
+            fs::write(modules.join(format!("Chain{index}.rb")), body).expect("module writable");
+        }
+        let entry = dir.join("main.rb");
+        fs::write(&entry, "import Chain0\n").expect("entry writable");
+
+        let result = bundle_source(&entry);
+
+        assert!(
+            result.is_ok(),
+            "a chain within the depth bound must bundle, got: {result:?}"
         );
     }
 }

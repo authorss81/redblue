@@ -898,6 +898,108 @@ fn edge_bundle_module_declared_in_an_uncalled_function_uses_the_file() {
     );
 }
 
+/// A file emitted under a fresh name must not change which module a later
+/// same-named declaration publishes: the bundle must resolve the aliases the
+/// way `rb run` does, with the later declaration winning.
+#[test]
+fn edge_bundle_renamed_file_is_not_live_before_its_later_declaration() {
+    let dir = scratch_dir("renamed-file-not-live");
+    write_module(
+        &dir,
+        "Name",
+        "module Name\n    to which()\n        give back \"file\"\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "import Name\nimport Name\nmodule Name\n    to which()\n        give back \"declared\"\n    end\n    export all\nend\nsay Name.which()\n",
+    )
+    .expect("entry writable");
+
+    let original = run(&["run", entry.to_str().unwrap()]);
+    assert!(
+        original.status.success(),
+        "the original program did not run: {}",
+        stderr_of(&original)
+    );
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a renamed module file: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundled program did not run: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        stdout_of(&original),
+        "bundling must preserve the later declaration winning over the file it renamed"
+    );
+}
+
+/// The same module imported inside a conditional and again unconditionally is
+/// emitted twice, so both declarations must sit behind the runtime guard and
+/// the body must run once rather than declaring the module twice.
+#[test]
+fn edge_bundle_conditional_then_unconditional_import_runs_the_body_once() {
+    let dir = scratch_dir("conditional-then-unconditional");
+    write_module(
+        &dir,
+        "Counter",
+        "module Counter\n    to bump(n)\n        give back n + 1\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "if 1 is 1 then\n    import Counter\nend\nimport Counter\nsay Counter.bump(41)\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a conditional then unconditional import: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the re-emitted module body did not run cleanly: {}",
+        stderr_of(&ran)
+    );
+    assert!(
+        !stderr_of(&ran).contains("already declared"),
+        "the re-emission guard must suppress the second declaration: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "42\n",
+        "the guarded module must still publish its function"
+    );
+}
+
 /// With no file to stand in for it, a declaration that only runs on a path the
 /// bundle cannot prove is a named ordering error rather than a dropped module.
 #[test]
@@ -933,5 +1035,210 @@ fn edge_bundle_conditional_module_without_a_file_names_the_ordering_error() {
     assert!(
         !bundled.exists(),
         "a failed bundle must not leave an artifact behind"
+    );
+}
+
+/// A declaration in the branch that runs owns its name at run time, so a later
+/// same-named import must use the declaration rather than loading the sibling
+/// file. The bundle cannot know the branch ran, so its file emission has to be
+/// guarded by the declaration the branch recorded.
+#[test]
+fn edge_bundle_module_declared_in_a_taken_branch_wins_over_the_file() {
+    let dir = scratch_dir("conditional-taken-declaration");
+    write_module(
+        &dir,
+        "Inner",
+        "module Inner\n    to value()\n        give back 11\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "if 1 is 1 then\n    module Inner\n        to value()\n            give back 7\n        end\n        export all\n    end\nend\nimport Inner\nsay Inner.value()\n",
+    )
+    .expect("entry writable");
+
+    let original = run(&["run", entry.to_str().unwrap()]);
+    assert!(
+        original.status.success(),
+        "the original program did not run: {}",
+        stderr_of(&original)
+    );
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a taken conditional declaration: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle with a taken conditional declaration did not run: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        stdout_of(&original),
+        "a declaration that ran in the branch must win over the file the import names"
+    );
+}
+
+/// A nested declaration inside a conditionally imported file runs only when the
+/// file does, so it must not count as definitely live. If the branch ran, the
+/// nested declaration wins later; if it did not, the later file answers.
+#[test]
+fn edge_bundle_nested_declaration_in_a_taken_conditional_file_wins_over_the_file() {
+    let dir = scratch_dir("conditional-file-nested-declaration");
+    write_module(
+        &dir,
+        "Outer",
+        "module Outer\n    module Inner\n        to value()\n            give back 7\n        end\n        export all\n    end\n    export all\nend\n",
+    );
+    write_module(
+        &dir,
+        "Inner",
+        "module Inner\n    to value()\n        give back 11\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "if 1 is 1 then\n    import Outer\nend\nimport Inner\nsay Inner.value()\n",
+    )
+    .expect("entry writable");
+
+    let original = run(&["run", entry.to_str().unwrap()]);
+    assert!(
+        original.status.success(),
+        "the original program did not run: {}",
+        stderr_of(&original)
+    );
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a nested declaration in a conditional file: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle with a nested conditional declaration did not run: {}",
+        stderr_of(&ran)
+    );
+    assert!(
+        !stderr_of(&ran).contains("already declared"),
+        "the later file emission must be guarded by the nested declaration: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "7\n",
+        "a nested declaration in the file the branch imported must win over the later same-named file"
+    );
+}
+
+/// The guard list the bundle injects must not overwrite a name the program
+/// already uses, even when the program binds the obvious identifier.
+#[test]
+fn edge_bundle_guard_sentinel_does_not_clobber_a_program_binding() {
+    let dir = scratch_dir("guard-sentinel");
+    write_module(
+        &dir,
+        "Counter",
+        "module Counter\n    to bump(n)\n        give back n + 1\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "set __rb_bundle_loaded_modules to \"mine\"\nif 1 is 1 then\n    import Counter\nend\nimport Counter\nsay __rb_bundle_loaded_modules\nsay Counter.bump(41)\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a program using the guard identifier: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle clobbered the program's guard-named binding: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "mine\n42\n",
+        "the bundle prologue must use an unused sentinel rather than the program's name"
+    );
+}
+
+/// A real carriage return inside a string literal is part of the value, so
+/// rewriting source line by line must not turn it into a newline.
+#[test]
+fn edge_bundle_preserves_a_carriage_return_inside_a_string_literal() {
+    let dir = scratch_dir("carriage-return-literal");
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "say \"before\rafter\"\n").expect("entry writable");
+
+    let original = run(&["run", entry.to_str().unwrap()]);
+    assert!(
+        original.status.success(),
+        "the original program did not run: {}",
+        stderr_of(&original)
+    );
+    assert!(
+        stdout_of(&original).contains('\r'),
+        "the original program must keep the carriage return: {:?}",
+        stdout_of(&original)
+    );
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a carriage return in a literal: {}",
+        stderr_of(&built)
+    );
+
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundled program did not run: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        stdout_of(&original),
+        "a carriage return inside a literal must survive bundling"
     );
 }
