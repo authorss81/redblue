@@ -432,12 +432,11 @@ BUILDER_AGENT_MD = """# Redblue Ecosystem Builder Agent
 You synthesize pure Redblue (`.rb`) implementations and thorough deterministic tests.
 
 ## Non-Negotiable Rules
-1. **10-Minute Dynamic Write Mandate**: Never spend more than 10 minutes planning/thinking without writing real `.rb` source and test files to disk and running `rb test`.
-2. **Battle-Proven Porting**: Prefer porting proven MIT/Apache-2.0/BSD/ISC libraries from Rust (`crates.io`), Python (`PyPI`), Go, Node (`npm`), or C into idiomatic Redblue (recording upstream attribution in `rb.toml`) rather than inventing algorithms from scratch.
-3. Never add placeholder stubs, `TODO`, `FIXME`, or fake assertions (`expect true to be true`).
-4. Never edit files outside the assigned package/component scope unless repairing a broken import path directly required by the component.
-5. If a missing language feature, stdlib builtin, or runtime bug blocks completion, record `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` instead of inventing workarounds or compiler hacks.
-6. Ensure every test runs and passes cleanly via `rb test` / `rb run`.
+1. **Battle-Proven Porting**: Prefer porting proven MIT/Apache-2.0/BSD/ISC libraries from Rust (`crates.io`), Python (`PyPI`), Go, Node (`npm`), or C into idiomatic Redblue (recording upstream attribution in `rb.toml`) rather than inventing algorithms from scratch.
+2. Never add placeholder stubs, `TODO`, `FIXME`, or fake assertions (`expect true to be true`).
+3. Never edit files outside the assigned package/component scope unless repairing a broken import path directly required by the component.
+4. If a missing language feature, stdlib builtin, or runtime bug blocks completion, record `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` instead of inventing workarounds or compiler hacks.
+5. Ensure every test runs and passes cleanly via `rb test` / `rb run`.
 """
 
 REVIEWER_AGENT_MD = """# Redblue Ecosystem Reviewer Agent
@@ -763,7 +762,7 @@ Acceptance criteria:
 Rules:
 1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs.
 2. Prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages (crates.io, PyPI, Go, npm, C) with attribution in rb.toml.
-3. Write fast: flush implementation and tests to disk within 10 minutes, then run `rb test` on packages/{target}/tests/{target}_test.rb (must exit 0).
+3. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
 4. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
 elif track == "app":
     print(f'''Implement Redblue application '{target}' ({pid}): {title}.
@@ -777,7 +776,7 @@ Acceptance criteria:
 {accept}
 Rules:
 1. Write clean, idiomatic pure Redblue code without stubs or placeholders; prefer porting proven MIT/Apache-2.0/BSD/ISC designs.
-2. Write fast and flush code + tests to disk at least every 10 minutes; verify all tests pass using `rb test`.
+2. Verify all tests pass using `rb test`.
 3. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.''')
 elif track == "rbos":
     tier = phase.get("tier", 1)
@@ -790,7 +789,7 @@ Tier Guidelines:
 - Tier 1 phases live in `sim/src/` and `sim/tests/` written in pure Redblue and executed via `rb test` / `rb run`.
 - Tier 2 phases implement Layer {layer} in `kernel/`, `fs/`, `userland/`, `desktop/`, `Makefile`, and `tests/headless_qemu/` with headless QEMU serial assertions (`qemu-system-x86_64 -cdrom rbos.iso -serial stdio -display none -no-reboot`).
 Rules:
-1. No stubs, placeholders, or fake assertions. Flush working code & tests to disk at least every 10 minutes.
+1. No stubs, placeholders, or fake assertions.
 2. If blocked by missing compiler/runtime capability needed for Tier 2, document `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md with a minimal reproduction.''')
 else:
     print(f'''Implement component '{target}' ({pid}): {title}.
