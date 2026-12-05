@@ -1553,7 +1553,7 @@ jobs:
   audit:
     name: Gap Audit & Phase Synthesis (__OPS_REPO__)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
 
     steps:
       - name: Checkout Ops Repository
@@ -1782,7 +1782,7 @@ jobs:
                   raw_out = ""
                   for mdl in ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "opencode/glm-5.3-flash-free", "opencode/beam-free"]:
                       try:
-                          res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=120)
+                          res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=90)
                           if res.returncode == 0 and "[" in res.stdout:
                               raw_out = res.stdout
                               break
