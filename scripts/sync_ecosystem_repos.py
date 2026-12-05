@@ -1807,11 +1807,13 @@ jobs:
                   if len(added) >= 3:
                       break
 
-          # O(1) round-robin Slice 2 hardening cursor for existing packages (scales cleanly to 100k)
-          if track == "pkg":
+          # O(1) round-robin Slice 2/3 hardening cursor for existing packages & apps (scales cleanly to 100k)
+          if track in ("pkg", "app") and not added:
               from collections import Counter
-              slice_counts = Counter(p.get("package") for p in phases if p.get("package"))
-              completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get("package")]
+              tkey = "package" if track == "pkg" else "app"
+              max_slices = 2 if track == "pkg" else 3
+              slice_counts = Counter(p.get(tkey) for p in phases if p.get(tkey))
+              completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get(tkey)]
               harden_quota = max(2, batch_size // 4)
               harden_picks = []
               if completed_base:
@@ -1819,27 +1821,40 @@ jobs:
                   checked = 0
                   while checked < len(completed_base) and len(harden_picks) < harden_quota:
                       cand = completed_base[(cur + checked) % len(completed_base)]
-                      cname = cand["package"]
-                      if slice_counts[cname] < 2 and cname not in {h[0] for h in harden_picks}:
-                          harden_picks.append((cname, cand.get("concept_id", f"pkg_{cname}"), cand.get("id", "pkg-harden")))
+                      cname = cand[tkey]
+                      if slice_counts[cname] < max_slices and cname not in {h[0] for h in harden_picks}:
+                          harden_picks.append((cname, cand.get("concept_id", f"{track}_{cname}"), slice_counts[cname] + 1))
                       checked += 1
                   data["harden_cursor"] = (cur + checked) % len(completed_base)
               idx = len(phases) + 1
-              for cname, cid, orig_id in harden_picks:
-                  dom_tag = cid.split("_")[0] if "_" in cid else "pkg"
-                  phases.append({
-                      "id": f"pkg-{dom_tag}-{idx:03d}",
-                      "package": cname,
-                      "concept_id": cid,
-                      "is_hardening": True,
-                      "slice": 2,
-                      "title": f"{cname} Slice 2 Hardening: Edge cases, malformed inputs, spec compliance & stress tests",
-                      "goal": f"Read existing packages/{cname}/src/ and tests/, preserve all working APIs/tests (never delete), and add comprehensive edge-case handling, error paths, and tests.",
-                      "accept": [f"ops-core/verify.sh {cname} exits 0"],
-                      "status": "pending",
-                      "timeout_min": 90,
-                  })
-                  added.append(f"{cname}:slice2")
+              for cname, cid, next_slice in harden_picks:
+                  if track == "pkg":
+                      dom_tag = cid.split("_")[0] if "_" in cid else "pkg"
+                      phases.append({
+                          "id": f"pkg-{dom_tag}-{idx:03d}",
+                          "package": cname,
+                          "concept_id": cid,
+                          "is_hardening": True,
+                          "slice": next_slice,
+                          "title": f"{cname} Slice {next_slice} Hardening: Edge cases, malformed inputs, spec compliance & stress tests",
+                          "goal": f"Read existing packages/{cname}/src/ and tests/, preserve all working APIs/tests (never delete), and add comprehensive edge-case handling, error paths, and tests.",
+                          "accept": [f"ops-core/verify.sh {cname} exits 0"],
+                          "status": "pending",
+                          "timeout_min": 90,
+                      })
+                  else:
+                      phases.append({
+                          "id": f"app-{idx:03d}",
+                          "app": cname,
+                          "is_hardening": True,
+                          "slice": next_slice,
+                          "title": f"{cname} Slice {next_slice} Hardening: Persistence, concurrency, error recovery, CLI completeness & edge-case tests",
+                          "goal": f"Read existing apps/{cname}/src/ and tests/, preserve all working features/tests (never delete), and add production-grade edge-case handling, real-world features, and tests.",
+                          "accept": [f"ops-core/verify.sh {cname} exits 0"],
+                          "status": "pending",
+                          "timeout_min": 120,
+                      })
+                  added.append(f"{cname}:slice{next_slice}")
                   idx += 1
 
           # Dynamic LLM concept synthesis whenever static seeds (or remaining batch slots) need filling (scales toward 100k+)
@@ -1864,15 +1879,10 @@ jobs:
                           "title (short), port_from (e.g. 'crates.io/semver' or 'PyPI/chardet'), required_functions (array of 3-5 snake_case function names)."
                       )
                   elif track == "app":
-                      app_dir = Path("target-repo/apps")
-                      existing_apps = sorted([p.name for p in app_dir.iterdir() if p.is_dir()]) if app_dir.exists() else []
                       existing_titles = {str(p.get("title") or "").strip() for p in phases}
                       prompt = (
-                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {batch_size} phases for Redblue applications. "
-                          f"Half of the items MUST be Production-Hardening / Slice 2-3 phases extending EXISTING apps from {json.dumps(existing_apps[:30])} "
-                          f"(e.g. real persistence/WAL, network/concurrency, protocol completeness, error recovery, CLI flags, fuzz/edge-case tests), "
-                          f"and half new real-world CLI/TUI/server apps porting proven MIT/Apache/BSD tools. "
-                          f"Never repeat these existing titles: {json.dumps(sorted(existing_titles)[-40:])}. "
+                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {need_new} new real-world Redblue CLI/TUI/server applications "
+                          f"porting proven MIT/Apache/BSD tools. Exclude all of: {json.dumps(excl)} and titles: {json.dumps(sorted(existing_titles)[-40:])}. "
                           "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise distinct specification)."
                       )
                   else:
