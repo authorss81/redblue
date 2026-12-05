@@ -78,6 +78,14 @@ pub struct Analyzer {
     /// applies here and nowhere else: a read at the top level, in the order the
     /// file writes it, is an error when the declaration has not been reached.
     deferred_depth: usize,
+    /// Module names this program has declared at the point the walk has
+    /// reached, in source order.
+    ///
+    /// An import of a declared module uses the declaration rather than reading
+    /// a same-named file, which is the precedence both VMs apply when they run.
+    /// The analyzer has to make the same choice or it binds a file's names that
+    /// the runtime never loads.
+    declared_modules: HashSet<String>,
 }
 
 impl Analyzer {
@@ -116,6 +124,7 @@ impl Analyzer {
             refuse_underscore_binding: false,
             manifest_failed: false,
             deferred_depth: 0,
+            declared_modules: HashSet::new(),
         }
     }
 
@@ -621,12 +630,19 @@ impl Analyzer {
                         .pins
                         .module(&item.name)
                         .expect("the manifest failure was reported above");
-                    for name in crate::interpreter::module_bound_names(
-                        &self.root,
-                        pinned.as_deref(),
-                        &item.name,
-                    ) {
-                        self.declare(&name);
+                    // A module the program has already declared owns its name:
+                    // the import uses that declaration and never reads a
+                    // same-named file, so the file's `set`/`constant` names are
+                    // not names this program binds. Both VMs make the same
+                    // choice when they run.
+                    if !self.declared_modules.contains(&item.name) {
+                        for name in crate::interpreter::module_bound_names(
+                            &self.root,
+                            pinned.as_deref(),
+                            &item.name,
+                        ) {
+                            self.declare(&name);
+                        }
                     }
                     // Both the name the import gives the module and the alias
                     // it may give it under are names of the program: an
@@ -647,6 +663,7 @@ impl Analyzer {
             Statement::Module { name, body } => {
                 self.refuse_last_value_target(name, span);
                 self.declare(name);
+                self.declared_modules.insert(name.clone());
                 self.push_scope();
                 self.analyze_body(body);
                 self.pop_scope();

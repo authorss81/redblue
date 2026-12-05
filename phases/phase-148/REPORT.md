@@ -23,7 +23,7 @@ not exist even though `docs/FUTURE_ROADMAP_AND_DEFERRED.md:92-94` lists it.
 | src/parser.rs | +15 | A `module` declaration's span now ends at its closing `end`, so the bundler can place an alias rebinding after the declaration has run |
 | src/interpreter.rs | +9 −5 | An `import` now uses a module the program declares ahead of a same-named file, so a bundle runs its embedded declarations even beside a sibling `modules/` directory |
 | src/bytecode/vm.rs | +9 −5 | The bytecode VM resolves imports the same way as the tree-walking VM: a declared module owns its name |
-| tests/bundle_test.rs | +1065 | 29 CLI/end-to-end tests: round-trip with modules removed, transitive imports, `.rbc` output, missing module, circular import, missing entry, export widening, entry-declared modules used by a module file, nested module declarations, bare/empty/mixed module files, hermetic override of a sibling file, an empty `--output=` usage error, the declaration-ordering regressions (a module declared after the import that needs it, and a nested module reached before its outer module runs), a nested module declared before the import that needs it, a module declared inside a conditional, a renamed file superseded by a later declaration, a conditional then unconditional import, declarations in skipped/uncalled/untaken blocks, a declaration in a taken branch winning over a same-named file, a nested declaration in a taken conditional file winning over a same-named file, the guard list not clobbering a program binding, and a carriage return inside a string literal surviving bundling |
+| tests/bundle_test.rs | +1111 | 34 CLI/end-to-end tests: round-trip with modules removed, transitive imports, `.rbc` output, missing module, circular import, missing entry, export widening, entry-declared modules used by a module file, nested module declarations, bare/empty/mixed module files, hermetic override of a sibling file, an empty `--output=` usage error, the declaration-ordering regressions (a module declared after the import that needs it, and a nested module reached before its outer module runs), a nested module declared before the import that needs it, a module declared inside a conditional, a renamed file superseded by a later declaration, a conditional then unconditional import, declarations in skipped/uncalled/untaken blocks, a declaration in a taken branch winning over a same-named file, a nested declaration in a taken conditional file winning over a same-named file, the guard list not clobbering a program binding, a carriage return inside a string literal surviving bundling, a guarded module that fails being retried by a later import, a guarded module failure still surfacing without a retry, and an export that shares its line with the closing `end` surviving the widening |
 | src/bytecode/format.rs | +7 −7 | Updated the NATIVE.md source-line citation data after the new `lib.rs` lines shifted |
 | NATIVE.md | +2 −2 | Updated the `src/lib.rs` line citations to the shifted lines |
 
@@ -60,6 +60,12 @@ not exist even though `docs/FUTURE_ROADMAP_AND_DEFERRED.md:92-94` lists it.
 | edge_bundle_nested_declaration_in_a_taken_conditional_file_wins_over_the_file | conditional file: a nested declaration in a conditionally imported file is guarded so a later same-named file does not redeclare it |
 | edge_bundle_guard_sentinel_does_not_clobber_a_program_binding | generated identifier: a program that binds the obvious guard-list name keeps its value because the bundle picks an unused sentinel |
 | edge_bundle_preserves_a_carriage_return_inside_a_string_literal | source fidelity: a real carriage return inside a string literal is not rewritten as a newline |
+| edge_bundle_export_widening_uses_the_modules_real_closing_line | source fidelity: a trailing comment on the module's closing line does not hide the inserted `export all` |
+| edge_bundle_export_widening_handles_a_shared_closing_line | source fidelity: compact source that closes a nested block and the module on one line still gets the `export all` inside the module |
+| edge_bundle_export_widening_preserves_a_compact_closing_end | source fidelity: an export sharing its line with the module's closing `end` is widened in place, keeping the `end` and every declaration published |
+| edge_bundle_guarded_module_that_fails_is_retried_by_a_later_import | failure/retry: a guarded module that raises is not recorded as loaded, so a later import declares it |
+| edge_bundle_guarded_module_failure_surfaces_when_no_later_import_retries | failure: a guarded module's failure still fails the program when no retry follows |
+| edge_a_declared_module_owns_its_name_over_a_same_named_file | import resolution: a declaration owns its name over a same-named `modules/` file, pinned on both engines directly |
 | edge_bundle_missing_module_is_an_error | unit: `bundle_source` returns `Err` naming the module |
 | edge_bundle_circular_import_is_an_error | unit: `bundle_source` returns `Err` naming the cycle |
 | edge_bundle_module_declared_after_import_is_an_ordering_error | unit: `bundle_source` returns `Err` naming a module declaration that comes after the import needing it |
@@ -90,10 +96,10 @@ not exist even though `docs/FUTURE_ROADMAP_AND_DEFERRED.md:92-94` lists it.
 | cargo fmt --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 739 passed, 0 failed |
-| cargo test --test bundle_test | 29 passed, 0 failed |
-| cargo test --test module_system_test | 41 passed, 0 failed |
+| cargo test --test bundle_test | 34 passed, 0 failed |
+| cargo test --test module_system_test | 42 passed, 0 failed |
 | cargo test --test constant_test | 20 passed, 0 failed |
-| cargo test --test bytecode_vm_test | 85 passed, 0 failed |
+| cargo test --test bytecode_vm_test | 86 passed, 0 failed |
 | cargo test --test manifest_test | 99 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-148 | PREFLIGHT CLEAN (diff checks: report, fmt, examples skipped as designed; test policy pass) |
 

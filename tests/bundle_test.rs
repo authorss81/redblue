@@ -127,6 +127,89 @@ fn edge_bundle_resolves_transitive_module_imports() {
 }
 
 #[test]
+fn edge_bundle_preserves_a_module_files_bare_set_and_constant_names() {
+    let dir = scratch_dir("bare-set-and-constant");
+    write_module(
+        &dir,
+        "Values",
+        "set ANSWER to 42\nconstant LABEL to \"data\"\nset FIRST, SECOND to 1, 2\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "import Values\nsay ANSWER\nsay LABEL\nsay FIRST + SECOND\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on bare module declarations: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle lost the module's bare names: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "42\ndata\n3\n",
+        "a module's set and constant names must stay bound bare after bundling"
+    );
+}
+
+/// A local file whose name is also a builtin namespace is the one `rb run`
+/// loads, so the bundle has to embed it rather than leave a bare import that
+/// switches to the stdlib once the sibling `modules/` directory is gone.
+#[test]
+fn edge_bundle_embeds_a_local_module_that_shares_a_stdlib_name() {
+    let dir = scratch_dir("stdlib-name-collision");
+    write_module(
+        &dir,
+        "time",
+        "module time\n    to origin()\n        give back \"file\"\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "import time\nsay time.origin()\n").expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a file named after a stdlib module: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle fell back to the stdlib module: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "file\n",
+        "a local file must win over a stdlib module of the same name after bundling"
+    );
+}
+
+#[test]
 fn edge_bundle_missing_module_names_the_dependency() {
     let dir = scratch_dir("missing-module");
     let entry = dir.join("main.rb");
@@ -240,6 +323,136 @@ fn edge_bundle_widens_exports_like_loading_a_module_file() {
         stdout_of(&ran),
         "12\n",
         "a module file publishes every declaration, whatever its export says"
+    );
+}
+
+/// A module whose closing `end` carries a trailing comment is still closed by
+/// that line, not by the first nested `end` above it. The bundle's inserted
+/// `export all` has to land before the declaration's real end, or the module
+/// publishes nothing.
+#[test]
+fn edge_bundle_export_widening_uses_the_modules_real_closing_line() {
+    let dir = scratch_dir("export-trailing-comment");
+    write_module(
+        &dir,
+        "Commented",
+        "module Commented\n    to hidden()\n        give back 5\n    end\nend // the module closes here\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "import Commented\nsay Commented.hidden()\n").expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a commented closing line: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle did not publish the module whose closing line has a comment: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "5\n",
+        "a trailing comment on the module's closing line must not hide its export"
+    );
+}
+
+/// Compact source can close a nested block and the module on the same line
+/// (`end end`). The inserted `export all` must go before the module's closing
+/// `end`, not before the nested block's, or it lands inside the function and
+/// the module publishes nothing.
+#[test]
+fn edge_bundle_export_widening_handles_a_shared_closing_line() {
+    let dir = scratch_dir("export-shared-closing-line");
+    write_module(
+        &dir,
+        "Compact",
+        "module Compact\n    to hidden()\n        give back 5\n    end end\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "import Compact\nsay Compact.hidden()\n").expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a shared closing line: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle did not publish the module whose closing line also closes its body: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "5\n",
+        "a module whose closing end shares a line with a nested end must still publish its members"
+    );
+}
+
+/// Compact source can put the module's export and its closing `end` on the
+/// same line (`export all end`). Widening the export must replace only the
+/// export statement, leaving the closing `end` (and any code after it) so the
+/// emitted module is still terminated.
+#[test]
+fn edge_bundle_export_widening_preserves_a_compact_closing_end() {
+    let dir = scratch_dir("export-compact-closing-end");
+    write_module(
+        &dir,
+        "CompactExport",
+        "module CompactExport\n    to first()\n        give back 5\n    end\n    to second()\n        give back 6\n    end\n    export first end\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "import CompactExport\nsay CompactExport.first()\nsay CompactExport.second()\n",
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on an export sharing its line with the closing end: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle did not preserve the closing end after widening the export: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "5\n6\n",
+        "widening the export must keep the module terminated and publish every declaration"
     );
 }
 
@@ -997,6 +1210,85 @@ fn edge_bundle_conditional_then_unconditional_import_runs_the_body_once() {
         stdout_of(&ran),
         "42\n",
         "the guarded module must still publish its function"
+    );
+}
+
+/// A guarded module whose body fails partway through must not count as loaded:
+/// a later import has to try again, exactly as loading the file again would.
+/// If the failed attempt recorded its key first, the later import would skip a
+/// module that was never declared.
+#[test]
+fn edge_bundle_guarded_module_that_fails_is_retried_by_a_later_import() {
+    let dir = scratch_dir("guarded-failure-retry");
+    let gate = dir.join("gate.txt");
+    let gate = gate.display();
+    write_module(
+        &dir,
+        "Fragile",
+        &format!(
+            "module Fragile\n    set content to files.read(\"{gate}\")\n    to value()\n        give back content\n    end\n    export all\nend\n"
+        ),
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        format!(
+            "try\n    import Fragile\ncatch error\n    say \"caught\"\nend\nfiles.write(\"{gate}\", \"ok\")\nimport Fragile\nsay Fragile.value()\n"
+        ),
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a guarded module that fails on its first import: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the later import did not retry the module that failed: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "caught\nok\n",
+        "a guarded module that failed must be declared by the retry"
+    );
+}
+
+/// A guarded module that fails and is never retried still fails the program:
+/// the guard must not swallow the failure when it stops recording the key.
+#[test]
+fn edge_bundle_guarded_module_failure_surfaces_when_no_later_import_retries() {
+    let dir = scratch_dir("guarded-failure-surfaces");
+    write_module(
+        &dir,
+        "Broken",
+        "module Broken\n    set content to 1 / 0\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "if 1 is 1 then\n    import Broken\nend\nsay \"unreachable\"\n",
+    )
+    .expect("entry writable");
+
+    let source = redblue::bundle::bundle_source(&entry).expect("the guard itself should bundle");
+    let error = redblue::run_source_in(&source, &dir)
+        .expect_err("a guarded module that fails must fail the program");
+
+    assert!(
+        format!("{error:?}").contains("Division by zero"),
+        "the failure must be the module body's, got: {error:?}"
     );
 }
 

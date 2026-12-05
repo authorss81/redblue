@@ -4209,6 +4209,46 @@ fn edge_a_module_cache_declaration_is_not_shadowed_by_an_importer_local() {
     );
 }
 
+/// A module the program declares owns its name over a same-named file on both
+/// engines, which is what lets a bundle run its embedded declarations beside a
+/// leftover `modules/` directory. Pinned directly on `rb run` and `rb vm` so the
+/// rule is not only exercised through the bundler.
+#[test]
+fn edge_a_declared_module_owns_its_name_over_a_same_named_file() {
+    let dir = scratch_dir("declared-shadows-file");
+    fs::create_dir_all(dir.join("modules")).expect("modules directory should be creatable");
+    fs::write(
+        dir.join("modules/Name.rb"),
+        "module Name\n    to which()\n        give back \"file\"\n    end\n    export all\nend\n",
+    )
+    .expect("module file should be writable");
+    let program = "module Name\n    to which()\n        give back \"declared\"\n    end\n    export all\nend\nimport Name\nsay Name.which()\n";
+    fs::write(dir.join("main.rb"), program).expect("program should be writable");
+
+    let walked = rb_in(&dir, &["run", "main.rb"]);
+    assert_eq!(
+        String::from_utf8_lossy(&walked.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["declared"],
+        "the tree-walker must use the declaration, not the same-named file: {walked:?}"
+    );
+
+    let compiled = rb_in(&dir, &["compile", "main.rb"]);
+    assert!(
+        compiled.status.success(),
+        "the declaring program must compile: {compiled:?}"
+    );
+    let bytecoded = rb_in(&dir, &["vm", "main.rbc"]);
+    assert_eq!(
+        String::from_utf8_lossy(&bytecoded.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["declared"],
+        "the bytecode VM must use the declaration, not the same-named file: {bytecoded:?}"
+    );
+}
+
 /// A module that reaches itself through an import is a clean error, not a hang.
 ///
 /// The loader recorded a module as loaded *before* running it, so a self-import

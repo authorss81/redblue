@@ -348,9 +348,7 @@ impl Bundler<'_> {
         // maybe declared is not certain: it must still ask the file, so the
         // later emission can be guarded by the declaration instead of silently
         // trusting a body that may never have run.
-        if crate::stdlib::is_module(name)
-            || (self.declared.contains(name) && !self.conditionally_declared.contains(name))
-        {
+        if self.declared.contains(name) && !self.conditionally_declared.contains(name) {
             self.state.insert(name.to_string(), Visit::Done);
             return Ok(name.to_string());
         }
@@ -371,6 +369,15 @@ impl Bundler<'_> {
             // use it rather than pretend the module is missing. Otherwise name
             // the ordering problem.
             if self.declared.contains(name) {
+                self.state.insert(name.to_string(), Visit::Done);
+                return Ok(name.to_string());
+            }
+            // A builtin namespace has no file behind it. The runtime searches
+            // for a file before falling back to the stdlib, so a local
+            // `modules/<name>.rb` must be embedded rather than left to the
+            // stdlib once the sibling directory is gone. Only the absence of a
+            // file makes a stdlib name the answer.
+            if crate::stdlib::is_module(name) {
                 self.state.insert(name.to_string(), Visit::Done);
                 return Ok(name.to_string());
             }
@@ -488,8 +495,11 @@ impl Bundler<'_> {
         // Every name this file's statements and its inlined imports declared
         // while being walked. When the file is only maybe emitted, these names
         // are only maybe live too.
-        let newly_declared: BTreeSet<String> =
-            self.declared.difference(&declared_before).cloned().collect();
+        let newly_declared: BTreeSet<String> = self
+            .declared
+            .difference(&declared_before)
+            .cloned()
+            .collect();
         self.state.insert(emitted_name.to_string(), Visit::Done);
         if self.emitted.insert(emitted_name.to_string()) {
             // The file's declaration is now part of the emitted source, so its
@@ -524,10 +534,15 @@ impl Bundler<'_> {
                 let guard_list = self.guard_list_name();
                 let mut nested_keys = Vec::new();
                 if !definitely_emitted {
-                    nested_keys.extend(newly_declared.iter().filter(|declared_name| {
-                        declared_name.as_str() != emitted_name
-                            && !(renamed && declared_name.as_str() == name)
-                    }).cloned());
+                    nested_keys.extend(
+                        newly_declared
+                            .iter()
+                            .filter(|declared_name| {
+                                declared_name.as_str() != emitted_name
+                                    && !(renamed && declared_name.as_str() == name)
+                            })
+                            .cloned(),
+                    );
                 }
                 source = guard_source(&guard_list, emitted_name, &source, &nested_keys);
             }
@@ -830,8 +845,8 @@ fn inline_source(
     edits: &Edits,
 ) -> Result<String, String> {
     let (mut rewritten, line_map) = apply_edits(source, edits);
-    match program.statements.as_slice() {
-        [] => Ok(wrap_module(emitted_name, &rewritten)),
+    let mut inlined = match program.statements.as_slice() {
+        [] => wrap_module(emitted_name, &rewritten),
         [stmt] => match &stmt.statement {
             Statement::Module {
                 name: declared, ..
@@ -840,14 +855,16 @@ fn inline_source(
                     rewritten =
                         rename_module_declaration(&rewritten, &line_map, stmt.span.line, emitted_name);
                 }
-                Ok(force_export_all(&rewritten, program, &line_map))
+                force_export_all(&rewritten, program, &line_map)?
             }
             Statement::Module {
                 name: declared, ..
-            } => Err(format!(
-                "Module file for '{name}' declares module '{declared}', so it cannot be imported as '{name}'"
-            )),
-            _ => Ok(wrap_module(emitted_name, &rewritten)),
+            } => {
+                return Err(format!(
+                    "Module file for '{name}' declares module '{declared}', so it cannot be imported as '{name}'"
+                ))
+            }
+            _ => wrap_module(emitted_name, &rewritten),
         },
         _ => {
             let declares_module = program
@@ -855,14 +872,52 @@ fn inline_source(
                 .iter()
                 .any(|stmt| matches!(stmt.statement, Statement::Module { .. }));
             if declares_module {
-                Err(format!(
+                return Err(format!(
                     "Module file for '{name}' mixes a module declaration with top-level statements, so it cannot be bundled"
-                ))
-            } else {
-                Ok(wrap_module(emitted_name, &rewritten))
+                ));
             }
+            wrap_module(emitted_name, &rewritten)
+        }
+    };
+    inlined.push_str(&bare_module_bindings(program, emitted_name));
+    Ok(inlined)
+}
+
+/// The statements that bind a module file's `set`, `constant` and multiple
+/// assignment names under their bare names in the importing program.
+///
+/// Loading a module file binds those names directly into the importer
+/// ([`crate::runtime::module_bindings`]), while a bundled file is emitted as a
+/// `module ... end` declaration whose body is scoped and publishes only
+/// `Name.member`. Copying each value back out under its bare name keeps both
+/// the bindings a load produces.
+fn bare_module_bindings(program: &Program, emitted_name: &str) -> String {
+    let mut names = Vec::new();
+    for stmt in crate::parser::module_body(program) {
+        match &stmt.statement {
+            Statement::Set { name, .. } => names.push((name.clone(), false)),
+            Statement::Constant { name, .. } => names.push((name.clone(), true)),
+            Statement::SetMultiple { names: bound, .. } => {
+                names.extend(bound.iter().cloned().map(|name| (name, false)));
+            }
+            _ => {}
         }
     }
+
+    if names.is_empty() {
+        return String::new();
+    }
+
+    // The import binds the namespace the copies read through. It sits right
+    // after the declaration, before the program's own import, so a guarded
+    // module carries its bindings inside the same guard and they run exactly
+    // when the declaration ran.
+    let mut bindings = format!("import {emitted_name}\n");
+    for (name, is_constant) in names {
+        let keyword = if is_constant { "constant" } else { "set" };
+        bindings.push_str(&format!("{keyword} {name} to {emitted_name}.{name}\n"));
+    }
+    bindings
 }
 
 /// Splits source into lines on `\n` only, preserving every other byte.
@@ -951,7 +1006,11 @@ fn rename_module_declaration(
                 .chars()
                 .take_while(|character| character.is_whitespace())
                 .collect();
-            let terminator = if lines[index].ends_with('\r') { "\r" } else { "" };
+            let terminator = if lines[index].ends_with('\r') {
+                "\r"
+            } else {
+                ""
+            };
             lines[index] = format!("{indent}module {emitted_name}{terminator}");
         }
     }
@@ -969,6 +1028,11 @@ fn guard_key(value: &str) -> String {
 /// more than once, so its body runs exactly once even when a later import adds
 /// another copy of the declaration.
 ///
+/// The key is recorded only after the body has run. A body that raises partway
+/// through leaves the key absent, so a later import tries again exactly as
+/// loading the file again would; recording it first would make that later
+/// import skip a module that was never declared.
+///
 /// `nested_keys` are names the file declares under its own body: they are
 /// recorded only when the file actually runs, so a later import of one of them
 /// is guarded by the declaration rather than redeclaring it.
@@ -985,15 +1049,15 @@ fn guard_source(
     guarded.push_str("\" is in ");
     guarded.push_str(guard_list);
     guarded.push_str(") then\n");
+    guarded.push_str(source);
+    if !guarded.ends_with('\n') {
+        guarded.push('\n');
+    }
     guarded.push_str("append(\"");
     guarded.push_str(guard_list);
     guarded.push_str("\", \"");
     guarded.push_str(&key);
     guarded.push_str("\")\n");
-    guarded.push_str(source);
-    if !guarded.ends_with('\n') {
-        guarded.push('\n');
-    }
     for nested in nested_keys {
         guarded.push_str("append(\"");
         guarded.push_str(guard_list);
@@ -1020,39 +1084,177 @@ fn wrap_module(name: &str, source: &str) -> String {
 /// loading a module file publishes every declaration it holds. Widening the
 /// export is what makes a bundled module answer the same members as the file it
 /// replaces.
-fn force_export_all(source: &str, program: &Program, line_map: &[usize]) -> String {
+fn force_export_all(source: &str, program: &Program, line_map: &[usize]) -> Result<String, String> {
     let mut lines: Vec<String> = source_lines(source)
         .into_iter()
         .map(str::to_string)
         .collect();
 
-    let last_export_line = crate::parser::module_body(program)
+    let last_export = crate::parser::module_body(program)
         .iter()
-        .filter(|stmt| matches!(stmt.statement, Statement::Export { .. }))
-        .map(|stmt| stmt.span.line)
-        .next_back();
+        .rfind(|stmt| matches!(stmt.statement, Statement::Export { .. }));
 
-    if let Some(original_line) = last_export_line {
+    if let Some(export) = last_export {
         let line = line_map
-            .get(original_line.saturating_sub(1))
+            .get(export.span.line.saturating_sub(1))
             .copied()
-            .unwrap_or(original_line);
+            .unwrap_or(export.span.line);
         if let Some(index) = line.checked_sub(1) {
             if index < lines.len() {
-                let indent: String = lines[index]
-                    .chars()
-                    .take_while(|character| character.is_whitespace())
-                    .collect();
-                lines[index] = format!("{indent}export all");
+                lines[index] = replace_export_with_all(&lines[index], export.span.column)?;
             }
         }
-    } else if let Some(close) = lines.iter().rposition(|line| line.trim() == "end") {
-        lines.insert(close, "    export all".to_string());
+    } else if let Some(module) = program
+        .statements
+        .iter()
+        .find(|stmt| matches!(stmt.statement, Statement::Module { .. }))
+    {
+        let line = line_map
+            .get(module.span.end_line.saturating_sub(1))
+            .copied()
+            .unwrap_or(module.span.end_line);
+        if let Some(index) = line.checked_sub(1) {
+            if index <= lines.len() {
+                insert_export_all_before_end(&mut lines, index, module.span.end_column)?;
+            }
+        }
     }
 
     let mut text = lines.join("\n");
     text.push('\n');
-    text
+    Ok(text)
+}
+
+/// Rewrites the `export ...` statement that begins at `column` to `export
+/// all`, keeping everything before it and after its last exported name.
+///
+/// Replacing only the statement's own text preserves what shares its line: a
+/// module may write the export and its closing `end` on one line (`export all
+/// end`), and the `end` — or any statement following it — must survive.
+fn replace_export_with_all(line: &str, column: usize) -> Result<String, String> {
+    const EXPORT: &str = "export";
+    let characters: Vec<char> = line.chars().collect();
+    let start = column.saturating_sub(1);
+    let keyword_end = start + EXPORT.chars().count();
+    let keyword: String = characters
+        .get(start..keyword_end)
+        .map(|slice| slice.iter().collect())
+        .unwrap_or_default();
+
+    if keyword != EXPORT {
+        return Err(format!(
+            "cannot find the export statement at column {column} to widen it to export all"
+        ));
+    }
+
+    let mut cursor = keyword_end;
+    loop {
+        cursor += characters[cursor..]
+            .iter()
+            .take_while(|character| character.is_whitespace())
+            .count();
+        let name_start = cursor;
+        while characters
+            .get(cursor)
+            .is_some_and(|character| is_identifier_character(*character))
+        {
+            cursor += 1;
+        }
+        if cursor == name_start {
+            break;
+        }
+        let name_end = cursor;
+        let mut next = cursor;
+        next += characters[next..]
+            .iter()
+            .take_while(|character| character.is_whitespace())
+            .count();
+        if characters.get(next) == Some(&',') {
+            cursor = next + 1;
+            continue;
+        }
+        cursor = name_end;
+        break;
+    }
+
+    let before: String = characters[..start].iter().collect();
+    let after: String = characters[cursor..].iter().collect();
+    Ok(format!("{before}export all{after}"))
+}
+
+/// Whether `character` continues an identifier, matching the lexer's rule.
+fn is_identifier_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// Inserts `export all` inside a module, immediately before its closing `end`.
+///
+/// The closing `end` need not be alone on its line: compact source can write a
+/// nested block's `end` and the module's `end` on the same line (`end end`).
+/// Placing a whole line at the closing line's index would then land the export
+/// inside the nested block, before that block's `end`. Splitting the line at
+/// the column the module's closing `end` really starts at keeps the export in
+/// the module body.
+fn insert_export_all_before_end(
+    lines: &mut Vec<String>,
+    index: usize,
+    end_column: usize,
+) -> Result<(), String> {
+    const END: &str = "end";
+    let indent = lines
+        .get(index)
+        .map(|closing| {
+            closing
+                .chars()
+                .take_while(|character| character.is_whitespace())
+                .collect::<String>()
+        })
+        .unwrap_or_else(|| "    ".to_string());
+
+    if index >= lines.len() {
+        lines.push(format!("{indent}export all"));
+        return Ok(());
+    }
+
+    let characters: Vec<char> = lines[index].chars().collect();
+    let start = end_column
+        .saturating_sub(END.chars().count() + 1)
+        .min(characters.len());
+    let closing: String = characters
+        .get(start..start + END.chars().count())
+        .map(|slice| slice.iter().collect())
+        .unwrap_or_default();
+
+    if start == 0 {
+        // The closing `end` begins the line, so nothing shares its line before
+        // it: inserting a whole line before it places the export in the body.
+        lines.insert(index, format!("{indent}export all"));
+        return Ok(());
+    }
+
+    if closing != END {
+        return Err(format!(
+            "cannot place export all before the module's closing 'end' on line {}",
+            index + 1
+        ));
+    }
+
+    if characters[..start]
+        .iter()
+        .all(|character| character.is_whitespace())
+    {
+        // Only indentation precedes the closing `end`, so a whole line before
+        // it is equivalent to splitting the line and avoids an empty fragment.
+        lines.insert(index, format!("{indent}export all"));
+        return Ok(());
+    }
+
+    let before: String = characters[..start].iter().collect();
+    let after: String = characters[start..].iter().collect();
+    lines[index] = before.trim_end().to_string();
+    lines.insert(index + 1, format!("{indent}export all"));
+    lines.insert(index + 2, format!("{indent}{after}"));
+    Ok(())
 }
 
 /// The output path when `-o` is not given: the entry with `.bundle.rb` added.
