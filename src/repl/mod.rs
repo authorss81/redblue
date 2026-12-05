@@ -3431,9 +3431,12 @@ impl Repl {
 
     /// Writes a card for this session.
     ///
-    /// The leading newline follows standard input (an echoed Enter already put
-    /// the cursor on the next line) while the width follows standard output
-    /// (the window being fit belongs to the terminal the card is drawn into).
+    /// The leading newline is skipped only when the echoed Enter landed in the
+    /// stream the card is written to — an interactive stdin *and* a terminal
+    /// stdout. An interactive stdin beside a redirected stdout still needs the
+    /// newline because the captured stream ends on the prompt line while the
+    /// Enter was echoed to the terminal. The width follows standard output (the
+    /// window being fit belongs to the terminal the card is drawn into).
     /// [`render::card`] takes both facts, so a piped stdin beside a terminal
     /// stdout still produces a card bounded by the window.
     fn print_card(&self, title: &str, lines: &[String]) {

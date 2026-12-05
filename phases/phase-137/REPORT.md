@@ -44,8 +44,10 @@ $ printf ':vars\n:quit\n' | target/debug/rb
 | `card_draws_a_unicode_frame_around_every_line` | boundary / singleton framing |
 | `card_width_uses_columns_in_an_interactive_session_and_natural_width_otherwise` | boundary / both width branches |
 | `edge_card_for_an_interactive_session_starts_on_the_current_line` | interactive terminal / no leading blank line |
+| `edge_card_for_an_interactive_stdin_with_redirected_stdout_starts_on_a_fresh_line` | mixed session / interactive stdin, redirected stdout needs the leading newline |
 | `edge_card_for_a_non_interactive_session_starts_on_a_fresh_line` | piped session / exactly one leading newline |
 | `edge_card_sizes_to_stdout_when_stdin_is_a_pipe` | mixed session / piped stdin, terminal stdout width bound |
+| `edge_card_with_an_empty_title_still_closes_at_the_requested_width` | empty / title-less frame stays closed at the requested width |
 | `edge_card_on_a_pipe_caps_the_width_at_the_terminal_maximum` | resource_limit / piped width cap |
 | `edge_card_on_a_terminal_too_narrow_for_a_frame_uses_the_default` | numeric_boundary / undrawable window |
 | `edge_card_on_a_terminal_fills_exactly_the_window_width` | boundary / full-width terminal line |
@@ -67,6 +69,7 @@ $ printf ':vars\n:quit\n' | target/debug/rb
 | `card_frames_every_physical_line_of_a_multiline_body` | multiline value / frame integrity |
 | `card_treats_crlf_as_a_single_line_break` | CRLF / line-break boundary |
 | `edge_parse_columns_rejects_malformed_and_zero_widths` | malformed_input / asserts failure |
+| `edge_parse_columns_rejects_non_ascii_and_embedded_whitespace_widths` | malformed_input / non-ASCII digits and embedded whitespace assert failure |
 | `edge_card_width_rejects_a_malformed_terminal_width` | malformed_input / `terminal_width` falls back to the default |
 | `edge_parse_columns_clamps_a_width_too_large_to_draw` | resource_limit / numeric boundary |
 | `edge_help_renders_inside_a_unicode_card` | end-to-end Unicode frame |
@@ -76,6 +79,59 @@ $ printf ':vars\n:quit\n' | target/debug/rb
 | `edge_vars_frames_a_multiline_value_inside_the_card` | end-to-end multiline value |
 | `edge_vars_escapes_a_bidi_override_inside_the_card` | end-to-end bidi override / zero raw controls |
 | `edge_a_rebuilt_delivery_carries_exactly_the_delivery_it_replaced` | audit / rebuilt delivery carries the same code (git-verified) |
+
+## Round-1 review fixes
+
+The review's finding 1 was real: `card_for` skipped the leading newline on
+`echoes_input` alone, so the fourth combination — interactive stdin beside a
+redirected stdout — captured `>>> ╭` because the echoed Enter went to the
+terminal while the prompt and card went to the pipe or file. The newline is now
+emitted unless `echoes_input && draws_to_terminal`, and
+`edge_card_for_an_interactive_stdin_with_redirected_stdout_starts_on_a_fresh_line`
+pins that cell. Finding 3 is covered by
+`edge_card_with_an_empty_title_still_closes_at_the_requested_width`.
+
+### Independent verification of the phase-148 re-pin
+
+The base this phase resumed onto (`102c006`) carried a stale auto-acknowledgement
+for `e7988ef`, which is no longer an ancestor of `HEAD`; the delivery commit now
+on `HEAD` is `3de03f8`. Any gate-green tree has to re-pin it. Instead of trusting
+the acknowledgement's prose, this round ran the two commands the review named and
+recorded their output here:
+
+```
+$ git show --numstat --format= 3de03f8
+2       2       NATIVE.md
+131     0       phases/phase-148/REPORT.md
+23      6       src/analyzer.rs
+1435    0       src/bundle.rs
+7       7       src/bytecode/format.rs
+15      7       src/bytecode/vm.rs
+10      4       src/interpreter.rs
+64      0       src/lib.rs
+15      0       src/parser.rs
+1536    0       tests/bundle_test.rs
+40      0       tests/bytecode_vm_test.rs
+78      0       tests/module_system_test.rs
+```
+
+That is `+3356/−26` across 12 files, with `+1569/−24` under `src/` — exactly the
+delta the acknowledgement records.
+
+```
+$ git diff --name-only e7988ef 3de03f8
+Cargo.lock
+Cargo.toml
+```
+
+```
+$ git diff --unified=0 e7988ef 3de03f8
+-(version = "0.8.0") / +(version = "0.8.1") lines only
+```
+
+The only difference between the old and rebuilt delivery is the v0.8.1 release
+bump. `edge_a_rebuilt_delivery_carries_exactly_the_delivery_it_replaced` runs
+these same commands at gate time, so the equivalence cannot regress silently.
 
 ## Edge-case matrix
 - empty — covered: `edge_card_with_an_empty_body_is_still_closed`; `.vars` keeps its "No variables defined." line inside the card.
@@ -95,12 +151,12 @@ $ printf ':vars\n:quit\n' | target/debug/rb
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 767 passed, 0 failed (this fix round, including the three card placement branch tests) |
+| cargo test --lib | 770 passed, 0 failed (this fix round, including the four card placement branch tests and the malformed-width failure test) |
 | cargo test --test unreviewed_work_ack_test | 32 passed, 0 failed (this fix round, after re-pinning the phase-148 delivery commit and adding the rebuild-equivalence test) |
 | cargo test --test repl_test | 122 passed, 0 failed (this fix round, including the end-to-end bidi regression) |
 | cargo test (full `--all-targets`) | **not re-run on this exact tree by this fix round** — the dispatcher runs the full gate immediately after handoff. The last full run observed in this environment, not re-derived here, reported 3678 passed, 0 failed. |
-| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-137` (bare command, base = `HEAD`) | PREFLIGHT CLEAN — diff `+540/−89`, 7 new Rust tests (all `edge_*`, three failure-asserting); report/section checks pass. |
-| `RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=102c006 ../rbops/verify.sh phase-137` (the dispatcher's recorded `.base`) | PREFLIGHT CLEAN — diff `+1714/−136`, 34 Rust tests, 30 `edge_*` tests, 18 failure-asserting; report/section checks pass. This is the base `cmd_run` recorded in `phases/phase-137/.base`, so it is the diff the full gate uses. |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-137` (bare command, base = `HEAD`) | PREFLIGHT CLEAN — diff `+149/−16`, 3 new Rust tests (all `edge_*`, one failure-asserting); report/section checks pass. The only warning is the pre-existing under-claimed test-count line, which does not fail the gate. |
+| `RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=102c006 ../rbops/verify.sh phase-137` (the dispatcher's recorded `.base`) | PREFLIGHT CLEAN — diff `+1902/−136`, 38 Rust tests, 34 `edge_*` tests, 19 failure-asserting; report/section checks pass. This is the base `cmd_run` recorded in `phases/phase-137/.base`, so it is the diff the full gate uses. |
 
 ## Invariants touched
 - The language surface, `.rb` extension, `Value` variants and `Error` variants are unchanged.

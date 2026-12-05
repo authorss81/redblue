@@ -605,7 +605,8 @@ fn display_line(line: &str) -> String {
         let cluster = &line[start..end];
         let mut buffer = [0u8; 4];
         let first_cells = crate::error::text_cells(first.encode_utf8(&mut buffer));
-        let keeps_joiner = first != '\u{200D}' && first_cells >= 2;
+        let keeps_joiner =
+            first != '\u{200D}' && (first_cells >= 2 || cluster.contains('\u{FE0F}'));
         let escapes = |c: char| mangles_the_card(c) || (c == '\u{200D}' && !keeps_joiner);
         if cluster.chars().any(escapes) {
             let mut segment = String::new();
@@ -728,12 +729,15 @@ pub fn session_draws_to_terminal() -> bool {
 /// Draws a card for a session, with its two placement decisions taken from the
 /// fact each actually depends on.
 ///
-/// `echoes_input` decides the leading newline: an echoed Enter already put the
-/// cursor on the next line, while a pipe left the prompt as the current line.
-/// `draws_to_terminal` decides the width: a terminal window wraps a wider card
-/// and breaks its border, while a pipe has no window to fit. Both are parameters
-/// rather than reads so every combination can be pinned without a real terminal;
-/// [`card`] supplies them from [`session_echoes_input`] and
+/// The leading newline is skipped only when the echoed Enter actually landed in
+/// the stream the card is written to: `echoes_input && draws_to_terminal`. An
+/// interactive stdin beside a redirected stdout has its Enter echoed to the
+/// terminal, not to the pipe or file the prompt and card go to, so the captured
+/// stream still ends on the prompt line and needs the newline. `draws_to_terminal`
+/// decides the width: a terminal window wraps a wider card and breaks its
+/// border, while a pipe has no window to fit. Both are parameters rather than
+/// reads so every combination can be pinned without a real terminal; [`card`]
+/// supplies them from [`session_echoes_input`] and
 /// [`session_draws_to_terminal`].
 ///
 /// The title is intentionally uncoloured here as well: [`card_with`] measures
@@ -764,7 +768,7 @@ pub fn card_for(
         body,
     );
     let mut out = String::new();
-    if !echoes_input {
+    if !(echoes_input && draws_to_terminal) {
         out.push('\n');
     }
     out.push_str(&card_with(title, body, width, frame).join("\n"));
@@ -772,8 +776,8 @@ pub fn card_for(
     out
 }
 
-/// The card for the current session, with the newline decided by standard input
-/// and the width by standard output.
+/// The card for the current session, with the newline decided by the stream the
+/// echoed Enter lands in and the width by standard output.
 pub fn card(title: &str, body: &[String]) -> String {
     card_for(
         session_echoes_input(),
@@ -1646,6 +1650,31 @@ mod card_tests {
         );
     }
 
+    /// An interactive stdin beside a redirected stdout is the fourth
+    /// combination: the user's Enter is echoed to the terminal, not to the pipe
+    /// or file the prompt and card are written into. The captured stream
+    /// therefore still ends on the `>>> ` prompt line, so the card must start on
+    /// a fresh line even though stdin produced an echo.
+    #[test]
+    fn edge_card_for_an_interactive_stdin_with_redirected_stdout_starts_on_a_fresh_line() {
+        let body = vec!["body".to_string()];
+        let card = card_for(true, false, "Title", &body);
+        let after = card.strip_prefix('\n').unwrap_or_else(|| {
+            panic!(
+                "an echoed Enter goes to the terminal, not the redirected output, so the \
+                 card must start on a fresh line: {card:?}"
+            )
+        });
+        assert!(
+            !after.starts_with('\n'),
+            "exactly one newline belongs before the redirected frame, not two: {card:?}"
+        );
+        assert!(
+            after.starts_with('╭') || after.starts_with('+'),
+            "the line the redirected card starts on is its top-left corner: {card:?}"
+        );
+    }
+
     /// A piped session has no echoed Enter, so its card must start on a line of
     /// its own. This is the branch the end-to-end piped sessions already cover;
     /// it is pinned beside the interactive one so neither decision can invert
@@ -1903,6 +1932,38 @@ mod card_tests {
         }
     }
 
+    /// An empty title draws no label rather than a pair of empty spaces, and the
+    /// frame is still a closed rectangle of exactly the requested cell width.
+    #[test]
+    fn edge_card_with_an_empty_title_still_closes_at_the_requested_width() {
+        let body = vec!["body".to_string()];
+        let lines = card_with("", &body, 16, CardFrame::Unicode);
+
+        assert_eq!(
+            lines.len(),
+            3,
+            "a top edge, one body line and a bottom edge"
+        );
+        assert!(
+            lines[0].starts_with('╭') && lines[0].ends_with('╮'),
+            "an empty title leaves a closed top edge: {:?}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains(' '),
+            "an empty title draws no label and no padding between its corners: {:?}",
+            lines[0]
+        );
+        for line in &lines {
+            assert_eq!(
+                text_cells(line),
+                16,
+                "every line is exactly the requested width: {:?}",
+                line
+            );
+        }
+    }
+
     /// The ASCII frame is the fallback for a terminal that cannot draw the
     /// box-drawing glyphs: every byte is ASCII, and the corners are `+`.
     #[test]
@@ -2033,7 +2094,14 @@ mod card_tests {
     /// right border lands left of or past the frame.
     #[test]
     fn edge_card_measures_emoji_sequences_by_terminal_cells() {
-        for value in ["👍🏽", "🧑‍🤝‍🧑", "\u{1FAE0}", "🇬🇧"] {
+        for value in [
+            "👍🏽",
+            "🧑‍🤝‍🧑",
+            "\u{1FAE0}",
+            "🇬🇧",
+            "\u{2764}\u{FE0F}\u{200D}\u{1F525}",
+            "\u{2764}\u{FE0F}\u{200D}\u{1FA79}",
+        ] {
             assert_eq!(
                 text_cells(value),
                 2,
@@ -2282,6 +2350,20 @@ mod card_tests {
             banner::parse_columns(" 42 ").expect("a positive integer is a width"),
             42
         );
+    }
+
+    /// Non-ASCII digits and embedded whitespace are not a decimal cell width:
+    /// the parser rejects them rather than accepting a value `parse::<usize>`
+    /// would never produce, so no such string can become a card width.
+    #[test]
+    fn edge_parse_columns_rejects_non_ascii_and_embedded_whitespace_widths() {
+        for raw in ["８０", "٨٠", "8\t0", "8 0"] {
+            assert!(
+                banner::parse_columns(raw).is_err(),
+                "{:?} is not a usable terminal width",
+                raw
+            );
+        }
     }
 
     /// A malformed `COLUMNS` value must never become a card width. This is the
