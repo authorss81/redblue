@@ -439,7 +439,7 @@ impl Parser {
     /// there is no token at all (an empty file).
     fn span(&self) -> Span {
         match self.current().or_else(|| self.tokens.last()) {
-            Some(token) => token.span(),
+            Some(token) => token.position(),
             None => Span::unknown(),
         }
     }
@@ -464,12 +464,30 @@ impl Parser {
             // things the writer never wrote. `Expected 'to' but got Number(5.0)`
             // names the one they can change, and says the same thing about what
             // is missing.
-            let found = match name_of(&token) {
+            let suggestion = match (written_word(&token), crate::lexer::Lexer::word_for(kind)) {
+                (Some(word), Some(expected)) => {
+                    crate::suggest::did_you_mean(word, std::iter::once(expected.to_string()))
+                }
+                _ => String::new(),
+            };
+
+            // Name the writer's word whether or not a correction is offered:
+            // `Identifier("by")` is the same leaked token kind as
+            // `Identifier("ot")`, only further from the expected word. The
+            // token kind is only the honest description when the token did not
+            // come from a word at all.
+            let found = match written_word(&token) {
                 Some(word) => format!("'{}'", word),
                 None => format!("{:?}", token.kind),
             };
+
             return Err(Error::Parser(
-                format!("Expected {} but got {}", expected_token(kind), found),
+                format!(
+                    "Expected {} but got {}{}",
+                    expected_token(kind),
+                    found,
+                    suggestion
+                ),
                 token.span(),
             ));
         }
@@ -3389,6 +3407,19 @@ fn expected_token(kind: &TokenKind) -> String {
 /// [`crate::lexer::Token::word`].
 fn name_of(token: &Token) -> Option<&'static str> {
     token.word
+}
+
+/// The word a token was written as, whether it came from the keyword table or
+/// from an identifier.
+///
+/// [`Token::word`] records the keyword spelling; an identifier carries its name
+/// in its kind. Both are what the writer typed, which is what a diagnostic
+/// names and what a suggestion is measured against.
+fn written_word(token: &Token) -> Option<&str> {
+    match &token.kind {
+        TokenKind::Identifier(name) => Some(name),
+        _ => token.word,
+    }
 }
 
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {

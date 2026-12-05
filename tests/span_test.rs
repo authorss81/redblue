@@ -63,7 +63,7 @@ fn edge_empty_source_is_a_valid_empty_program() {
     let error = error_of("end");
     assert_eq!(
         error.span(),
-        Some(&Span::new(1, 1)),
+        Some(&Span::between(1, 1, 1, 4)),
         "a stray token still has a position, got: {:?}",
         error.span()
     );
@@ -123,15 +123,15 @@ fn edge_a_tab_before_the_column_is_a_cell_and_not_a_gap() {
     let error = error_of(single);
     assert_eq!(
         error.span(),
-        Some(&Span::new(2, 6)),
+        Some(&Span::between(2, 6, 2, 15)),
         "the name is the sixth character of the line, tab included"
     );
     let rendered = error.render(single, Some("tabbed.rb"));
     assert_eq!(
         rendered.lines().last(),
-        Some(format!("  | {}^", " ".repeat(5)).as_str()),
-        "the tab before `nosuchvar` is drawn in one cell, so the caret sits \
-         under the `n`:\n{}",
+        Some(format!("  | {}^^^^^^^^^", " ".repeat(5)).as_str()),
+        "the tab before `nosuchvar` is drawn in one cell, so the underline \
+         starts under the `n` and covers the name:\n{}",
         rendered
     );
 
@@ -262,7 +262,7 @@ fn test_analyzer_error_carries_position() {
     );
     assert_eq!(
         error.span(),
-        Some(&Span::new(2, 5)),
+        Some(&Span::between(2, 5, 2, 12)),
         "the analyzer must report where the bad name appears — under `missing`, \
          not under the `say` that read it — got: {:?}",
         error.span()
@@ -285,15 +285,22 @@ fn edge_an_unknown_variable_is_reported_under_the_name_it_names() {
         let error = error_of(source);
         assert_eq!(
             error.span(),
-            Some(&Span::new(1, column)),
-            "the caret belongs under the name in:\n{}",
+            Some(&Span::between(1, column, 1, column + "nosuchvar".len())),
+            "the underline belongs under the name in:\n{}",
             source
         );
         let rendered = error.render(source, Some("name.rb"));
         assert_eq!(
             rendered.lines().last(),
-            Some(format!("  | {}^", " ".repeat(column - 1)).as_str()),
-            "and the drawn caret lands under it:\n{}",
+            Some(
+                format!(
+                    "  | {}{}",
+                    " ".repeat(column - 1),
+                    "^".repeat("nosuchvar".len())
+                )
+                .as_str()
+            ),
+            "and the drawn underline covers it:\n{}",
             rendered
         );
     }

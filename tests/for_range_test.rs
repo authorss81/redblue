@@ -375,7 +375,7 @@ fn edge_a_by_before_the_to_is_a_parser_error() {
     // the `by` rather than reordering the bounds.
     assert_eq!(
         parser_error("for each i from 1 by 2 to 3\n    say i\nend"),
-        "Expected 'to' but got Identifier(\"by\")",
+        "Expected 'to' but got 'by'",
         "the step marker is only read after `to`, so it cannot stand in for it"
     );
 }

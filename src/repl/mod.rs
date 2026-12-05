@@ -12123,9 +12123,9 @@ mod tests {
             );
             assert_eq!(
                 caret(&rendered),
-                "  |     ^",
-                "the caret sits under the name, not under the `say` that read \
-                 it:\n{}",
+                "  |     ^^^^^^^^^",
+                "the underline sits under the name, not under the `say` that \
+                 read it:\n{}",
                 rendered
             );
             assert!(
@@ -12246,9 +12246,9 @@ mod tests {
             );
             assert_eq!(
                 caret(&walked),
-                "  |             ^",
-                "the source line and its caret are drawn, and the caret is under \
-                 the name the failure names:\n{}",
+                "  |             ^^^^^^^^^",
+                "the source line and its underline are drawn, and the underline \
+                 covers the name the failure names:\n{}",
                 walked
             );
         }
@@ -12322,8 +12322,8 @@ mod tests {
             );
             assert_eq!(
                 caret(&rendered),
-                "  |         ^",
-                "the caret is under `total` on the line it was written on:\n{}",
+                "  |         ^^^^^",
+                "the underline covers `total` on the line it was written on:\n{}",
                 rendered
             );
         }
@@ -12422,8 +12422,8 @@ mod tests {
             );
             assert_eq!(
                 caret(&rendered),
-                "  |          ^",
-                "the caret is under the name on the wide line, not under its \
+                "  |          ^^^^^^^^^",
+                "the underline is under the name on the wide line, not under its \
                  first character:\n{}",
                 rendered
             );
@@ -12443,8 +12443,8 @@ mod tests {
             );
             assert_eq!(
                 caret(&rendered),
-                "  |     ^",
-                "and the caret is where the failure says it is:\n{}",
+                "  |     ^^^^^^^^^",
+                "and the underline is where the failure says it is:\n{}",
                 rendered
             );
         }
@@ -12493,8 +12493,8 @@ mod tests {
                 painted
             );
             assert!(
-                painted.contains(&on.paint(Paint::Error, "  |     ^")),
-                "the caret is painted:\n{:?}",
+                painted.contains(&on.paint(Paint::Error, "  |     ^^^^^^^^^")),
+                "the underline is painted:\n{:?}",
                 painted
             );
         }

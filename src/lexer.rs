@@ -158,6 +158,13 @@ pub struct Token {
     pub kind: TokenKind,
     pub line: usize,
     pub column: usize,
+    /// Where the token stops: the exclusive end of the text it was lexed from.
+    ///
+    /// Carried so a diagnostic can underline the whole token instead of only
+    /// its first cell. A token built without a measured end has
+    /// `end_column == column`, which draws the one caret a plain position does.
+    pub end_line: usize,
+    pub end_column: usize,
     /// The word in the [`KEYWORDS`] table this token was lexed from, or `None`
     /// for a token that came from anywhere else.
     ///
@@ -176,6 +183,8 @@ impl Token {
             kind,
             line,
             column,
+            end_line: line,
+            end_column: column,
             word: None,
         }
     }
@@ -186,27 +195,50 @@ impl Token {
             kind,
             line,
             column,
+            end_line: line,
+            end_column: column,
             word: Some(word),
         }
     }
 
+    /// The same token, with the exclusive position its text stops at.
+    pub fn ending_at(mut self, end_line: usize, end_column: usize) -> Self {
+        self.end_line = end_line;
+        self.end_column = end_column;
+        self
+    }
+
     /// The same token at another position, keeping the word it was lexed from.
     ///
-    /// Re-spanning a token must not cost it the word: a token that moved is
-    /// still the word the writer typed, and a diagnostic about it is still
-    /// about them.
+    /// Re-spanning a token must not cost it the word or its width: a token that
+    /// moved is still the word the writer typed, and a diagnostic about it is
+    /// still about them.
     pub fn at(&self, line: usize, column: usize) -> Self {
+        let end_line = line + self.end_line.saturating_sub(self.line);
+        let end_column = if self.end_line == self.line {
+            column + self.end_column.saturating_sub(self.column)
+        } else {
+            self.end_column
+        };
         Self {
             kind: self.kind.clone(),
             line,
             column,
+            end_line,
+            end_column,
             word: self.word,
         }
     }
 
-    /// The source position this token was lexed from.
-    pub fn span(&self) -> Span {
+    /// The source position this token starts at, for a diagnostic that points
+    /// at a statement rather than drawing the token itself.
+    pub fn position(&self) -> Span {
         Span::new(self.line, self.column)
+    }
+
+    /// The source range this token covers, for drawing it.
+    pub fn span(&self) -> Span {
+        Span::between(self.line, self.column, self.end_line, self.end_column)
     }
 }
 
@@ -505,14 +537,20 @@ impl Lexer {
                 || (c == '.' && lexer.peek().map(|p| p.is_ascii_digit()).unwrap_or(false))
             {
                 let num = lexer.read_number(Span::new(line, column))?;
-                tokens.push(Token::new(TokenKind::Number(num), line, column));
+                tokens.push(
+                    Token::new(TokenKind::Number(num), line, column)
+                        .ending_at(lexer.line, lexer.column),
+                );
                 continue;
             }
 
             // Strings
             if c == '"' {
                 let text = lexer.read_text(Span::new(line, column))?;
-                tokens.push(Token::new(TokenKind::Text(text), line, column));
+                tokens.push(
+                    Token::new(TokenKind::Text(text), line, column)
+                        .ending_at(lexer.line, lexer.column),
+                );
                 continue;
             }
 
@@ -523,7 +561,7 @@ impl Lexer {
                     Some((word, kind)) => Token::keyword(word, kind, line, column),
                     None => Token::new(TokenKind::Identifier(ident), line, column),
                 };
-                tokens.push(token);
+                tokens.push(token.ending_at(lexer.line, lexer.column));
                 continue;
             }
 
@@ -541,11 +579,10 @@ impl Lexer {
             {
                 lexer.advance();
                 lexer.advance();
-                tokens.push(Token::new(
-                    TokenKind::Identifier("$_".to_string()),
-                    line,
-                    column,
-                ));
+                tokens.push(
+                    Token::new(TokenKind::Identifier("$_".to_string()), line, column)
+                        .ending_at(lexer.line, lexer.column),
+                );
                 continue;
             }
 
@@ -661,7 +698,7 @@ impl Lexer {
                 }
             };
 
-            tokens.push(Token::new(kind, line, column));
+            tokens.push(Token::new(kind, line, column).ending_at(lexer.line, lexer.column));
         }
 
         Ok(tokens)

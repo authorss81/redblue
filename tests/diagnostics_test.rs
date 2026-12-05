@@ -515,3 +515,105 @@ fn edge_a_duplicate_name_in_two_scopes_suggests_the_same_thing() {
         error
     );
 }
+
+// ---------------------------------------------------------------------------
+// parser suggestions
+// ---------------------------------------------------------------------------
+
+#[test]
+fn edge_a_mistyped_keyword_is_named_and_suggested_in_a_parser_error() {
+    // The analyzer suggests a name it cannot resolve; the parser has the same
+    // obligation when a keyword is mistyped. `ot` is `to` with its letters
+    // transposed, and before this test the rejection showed the internal token
+    // kind (`Identifier("ot")`) and named no fix.
+    let source = "set x ot 1\n";
+    let error = failure_of(source);
+
+    assert_eq!(
+        error.label(),
+        "ParserError",
+        "a mistyped keyword is the parser's to report"
+    );
+    assert_eq!(
+        error.message(),
+        "Expected 'to' but got 'ot'; did you mean 'to'?",
+        "the rejection must name the written word and the word it meant"
+    );
+}
+
+#[test]
+fn edge_a_parser_suggestion_keeps_the_source_line_and_caret() {
+    let source = "set x ot 1\n";
+    let rendered = failure_of(source).render(source, Some("typo.rb"));
+
+    assert_eq!(
+        rendered,
+        "\
+ParserError: Expected 'to' but got 'ot'; did you mean 'to'?
+  --> typo.rb:1:7
+1 | set x ot 1
+  |       ^^",
+        "a suggested parser error is drawn with its line and the whole mistyped \
+         token underlined, got:\n{}",
+        rendered
+    );
+}
+
+#[test]
+fn edge_a_far_off_word_gets_no_invented_suggestion() {
+    // `by` is not within one edit of `to`, so offering `to` would send the
+    // writer to fix a typo they did not make. The word is still named as the
+    // writer typed it, never as the parser's internal token kind.
+    let error = failure_of("set x by 1\n");
+
+    assert_eq!(
+        error.message(),
+        "Expected 'to' but got 'by'",
+        "a word that is not near the expected one must not be guessed at, got: {}",
+        error
+    );
+    assert!(
+        !error.message().contains("did you mean"),
+        "a far-off word must not get a suggestion, got: {}",
+        error
+    );
+}
+
+#[test]
+fn edge_a_mistyped_keyword_found_as_a_keyword_is_named_and_suggested() {
+    // `is` is a keyword a letter away from the `in` the loop needs. Both sides
+    // of the message are keywords here, so this pins the suggestion path for a
+    // token whose spelling comes from the keyword table rather than from an
+    // identifier.
+    let error = failure_of("for each x is [1, 2]\n    say x\nend\n");
+
+    assert_eq!(
+        error.message(),
+        "Expected 'in' but got 'is'; did you mean 'in'?",
+        "a keyword written for another keyword must name the written word and \
+         the word it meant, got: {}",
+        error
+    );
+}
+
+#[test]
+fn edge_a_parser_suggestion_underlines_wide_utf8_columns() {
+    // The column is measured in characters, but the caret is drawn in terminal
+    // cells. `名` is one character and two cells, so the caret under `ot` must
+    // step over both cells rather than one.
+    let source = "set 名 ot 1\n";
+    let error = failure_of(source);
+    assert_eq!(
+        error.message(),
+        "Expected 'to' but got 'ot'; did you mean 'to'?"
+    );
+
+    let rendered = error.render(source, Some("wide.rb"));
+    assert_eq!(
+        rendered.lines().last(),
+        Some(format!("  | {}^^", " ".repeat(7)).as_str()),
+        "the wide character before the typo is two cells, so the underline \
+         starts under `o` and covers both letters of `ot`:\n{}",
+        rendered
+    );
+}

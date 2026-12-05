@@ -28,12 +28,13 @@ const ELLIPSIS: char = '\u{2026}';
 pub struct Span {
     pub line: usize,
     pub column: usize,
-    /// Where the offending thing stops, when it covers more than one line.
+    /// Where the offending thing stops.
     ///
-    /// A span that covers one line records no end, so a span and its position
-    /// are the same value and everything that compared the two keeps meaning
-    /// what it meant. Only a range — an unterminated string, which runs to the
-    /// end of the file — records one, because only a range has to be *drawn*.
+    /// On a range — an unterminated string, which runs to the end of the file —
+    /// this is the line and column the reading stopped at. On a single line it
+    /// names the column just past the offending token, so the renderer can
+    /// underline the whole token rather than only its first cell. A plain
+    /// position (`end_column == column`) draws the one caret it always has.
     pub end_line: usize,
     pub end_column: usize,
 }
@@ -45,6 +46,26 @@ impl Span {
             column,
             end_line: line,
             end_column: column,
+        }
+    }
+
+    /// A span that starts at `line:column` and stops at `end_line:end_column`.
+    ///
+    /// The end column is exclusive, as a lexer's position after a token is:
+    /// a two-character token that starts at column 7 ends at column 9, and the
+    /// renderer underlines the two cells between them. An end that is not past
+    /// the start is dropped, so the result is the plain position [`Span::new`]
+    /// returns.
+    pub fn between(line: usize, column: usize, end_line: usize, end_column: usize) -> Self {
+        if end_line < line || (end_line == line && end_column <= column) {
+            return Self::new(line, column);
+        }
+
+        Self {
+            line,
+            column,
+            end_line,
+            end_column,
         }
     }
 
@@ -373,10 +394,25 @@ fn render_single(out: &mut String, span: &Span, line: &str) {
     // begins.
     let offset = display_width(line, span.column.saturating_sub(1)).min(cells);
 
+    // A span that records where the token stops underlines every cell it
+    // covers, in cells rather than characters. A plain position records no end,
+    // so it keeps the single caret it has always been drawn with.
+    let end = if span.end_line == span.line && span.end_column > span.column {
+        display_width(line, span.end_column.saturating_sub(1)).min(cells)
+    } else {
+        offset
+    };
+    let carets = end.saturating_sub(offset).max(1);
+
     out.push('\n');
     out.push_str(&format!("{} | {}", line_number, drawn));
     out.push('\n');
-    out.push_str(&format!("{} | {}^", gutter, " ".repeat(offset)));
+    out.push_str(&format!(
+        "{} | {}{}",
+        gutter,
+        " ".repeat(offset),
+        "^".repeat(carets)
+    ));
 }
 
 /// Draws every line a range covers, underlined under the column it opens at.

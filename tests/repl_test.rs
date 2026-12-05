@@ -351,7 +351,7 @@ fn repl_reports_an_uncaught_error_and_stays_alive() {
 }
 
 /// A failure typed at the prompt is drawn the way `rb run` draws it: the line
-/// that failed, quoted back, with a caret under the column that failed.
+/// that failed, quoted back, with the offending token underlined.
 ///
 /// The end-to-end half of what `render_error` does. A session that described
 /// the failure without drawing it left the reader to work out which part of
@@ -363,7 +363,7 @@ fn a_failure_at_the_prompt_shows_the_line_that_failed() {
     s.assert_exited_ok()
         .assert_stdout_contains("Unknown variable 'nosuchvar'")
         .assert_stdout_contains("1 | say nosuchvar")
-        .assert_stdout_contains("  |     ^");
+        .assert_stdout_contains("  |     ^^^^^^^^^");
 }
 
 #[test]
