@@ -704,7 +704,7 @@ The concrete trigger for reversing the deferral is in
         );
 
         for (path, line, symbol) in [
-            ("src/lib.rs", 116, "run_source_in"),
+            ("src/lib.rs", 117, "run_source_in"),
             ("src/bytecode/format.rs", 275, "compile"),
             ("src/bytecode/codegen.rs", 32, "compile"),
             ("src/bytecode/codegen.rs", 7, "Names"),
@@ -742,12 +742,12 @@ The concrete trigger for reversing the deferral is in
             ("docs/BOOTSTRAP.md", 16, "S3"),
             ("docs/BOOTSTRAP.md", 17, "S4"),
             ("docs/BOOTSTRAP.md", 87, "Rust fast path"),
-            ("src/lib.rs", 418, "compile"),
-            ("src/lib.rs", 424, "dis"),
-            ("src/lib.rs", 430, "vm"),
-            ("src/lib.rs", 751, "compile_command"),
-            ("src/lib.rs", 765, "dis_command"),
-            ("src/lib.rs", 784, "vm_command"),
+            ("src/lib.rs", 438, "compile"),
+            ("src/lib.rs", 444, "dis"),
+            ("src/lib.rs", 450, "vm"),
+            ("src/lib.rs", 814, "compile_command"),
+            ("src/lib.rs", 828, "dis_command"),
+            ("src/lib.rs", 847, "vm_command"),
             ("docs/BYTECODE.md", 22, "A byte value already written"),
             ("docs/BYTECODE.md", 56, "reads and writes"),
             ("Cargo.toml", 38, "[dependencies]"),

@@ -1,5 +1,6 @@
 pub mod analyzer;
 pub mod bootstrap;
+pub mod bundle;
 pub mod bytecode;
 pub mod cli;
 pub mod debug_cli;
@@ -330,6 +331,15 @@ pub fn run_cli() {
                         process::exit(1);
                     }
                 }
+                // `rb bundle` with no entry. Without this arm the name falls
+                // through to the file-runner and tries to run a file literally
+                // named `bundle`, reporting an Io error instead of the usage.
+                "bundle" => {
+                    eprintln!(
+                        "Error: `rb bundle` needs an entry file, as in `rb bundle main.rb -o bundle.rb`"
+                    );
+                    process::exit(1);
+                }
                 // `rb disasm` with no path. Without this arm the name falls
                 // through to the file-runner and tries to execute a file
                 // literally named `disasm`, reporting an Io error instead of
@@ -366,6 +376,16 @@ pub fn run_cli() {
                 process::exit(1);
             }
         },
+        // `rb bundle <entry> [-o <out>]` — matched on the command name alone
+        // rather than on an argument count, because `-o` makes the count
+        // arbitrary. It comes before the `3` arm, which would otherwise read
+        // the entry as the file to run.
+        n if n >= 3 && args[1] == "bundle" => {
+            if let Err(message) = bundle_args(&args[2..]) {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        }
         // `rb test --coverage` — the project suite with coverage collection.
         // Matched before the `3` arm, which would otherwise read `--coverage`
         // as the name of a file to run.
@@ -629,6 +649,49 @@ fn debug_break_line(text: &str) -> Result<usize, String> {
     Ok(line)
 }
 
+/// `rb bundle <entry> [-o <out>]` — fold local module imports into one file.
+///
+/// The entry is one positional. The output is named with `-o` (or `--output`),
+/// either as the next argument or as `--output=<path>`; with none, the bundle
+/// is written beside the entry as `<stem>.bundle.rb`. A second positional is a
+/// mistake rather than a second entry.
+fn bundle_args(rest: &[String]) -> Result<(), String> {
+    let mut entry: Option<String> = None;
+    let mut output: Option<String> = None;
+    let mut index = 0;
+
+    while index < rest.len() {
+        let argument = &rest[index];
+        if argument == "-o" || argument == "--output" {
+            index += 1;
+            output = Some(
+                rest.get(index)
+                    .ok_or_else(|| format!("{argument} needs an output file"))?
+                    .clone(),
+            );
+        } else if let Some(path) = argument.strip_prefix("--output=") {
+            if path.is_empty() {
+                return Err("--output needs an output file".to_string());
+            }
+            output = Some(path.to_string());
+        } else if argument.starts_with('-') && argument != "-" {
+            return Err(format!("rb bundle does not take {argument}"));
+        } else if entry.is_some() {
+            return Err(format!(
+                "rb bundle takes one entry file, and {argument} is a second"
+            ));
+        } else {
+            entry = Some(argument.clone());
+        }
+        index += 1;
+    }
+
+    let entry = entry.ok_or_else(|| {
+        "rb bundle needs an entry file, as in `rb bundle main.rb -o bundle.rb`".to_string()
+    })?;
+    bundle::bundle_command(&entry, output.as_deref())
+}
+
 /// `rb bootstrap [out-dir] [--compiler <file>] [--rollback]` — the S4 release
 /// build.
 ///
@@ -863,6 +926,7 @@ fn print_help() {
     println!("  rb dis <file.rbc>  Disassemble bytecode");
     println!("  rb disasm <file.rb|file.rbc>  Annotated disassembly with labeled jumps");
     println!("  rb vm <file.rbc>  Run bytecode");
+    println!("  rb bundle <entry.rb> [-o out]  Bundle local module imports into one runnable file");
     println!("  rb bootstrap [out-dir]  Build the release compiler with the self-hosted compiler");
     println!("  rb bootstrap [out-dir] --compiler <file>  Build a compiler other than bootstrap/compiler.rb");
     println!("  rb bootstrap [out-dir] --rollback  Cut the release from the Rust frontend instead");
