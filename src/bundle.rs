@@ -488,8 +488,11 @@ impl Bundler<'_> {
         // Every name this file's statements and its inlined imports declared
         // while being walked. When the file is only maybe emitted, these names
         // are only maybe live too.
-        let newly_declared: BTreeSet<String> =
-            self.declared.difference(&declared_before).cloned().collect();
+        let newly_declared: BTreeSet<String> = self
+            .declared
+            .difference(&declared_before)
+            .cloned()
+            .collect();
         self.state.insert(emitted_name.to_string(), Visit::Done);
         if self.emitted.insert(emitted_name.to_string()) {
             // The file's declaration is now part of the emitted source, so its
@@ -524,10 +527,15 @@ impl Bundler<'_> {
                 let guard_list = self.guard_list_name();
                 let mut nested_keys = Vec::new();
                 if !definitely_emitted {
-                    nested_keys.extend(newly_declared.iter().filter(|declared_name| {
-                        declared_name.as_str() != emitted_name
-                            && !(renamed && declared_name.as_str() == name)
-                    }).cloned());
+                    nested_keys.extend(
+                        newly_declared
+                            .iter()
+                            .filter(|declared_name| {
+                                declared_name.as_str() != emitted_name
+                                    && !(renamed && declared_name.as_str() == name)
+                            })
+                            .cloned(),
+                    );
                 }
                 source = guard_source(&guard_list, emitted_name, &source, &nested_keys);
             }
@@ -951,7 +959,11 @@ fn rename_module_declaration(
                 .chars()
                 .take_while(|character| character.is_whitespace())
                 .collect();
-            let terminator = if lines[index].ends_with('\r') { "\r" } else { "" };
+            let terminator = if lines[index].ends_with('\r') {
+                "\r"
+            } else {
+                ""
+            };
             lines[index] = format!("{indent}module {emitted_name}{terminator}");
         }
     }
@@ -969,6 +981,11 @@ fn guard_key(value: &str) -> String {
 /// more than once, so its body runs exactly once even when a later import adds
 /// another copy of the declaration.
 ///
+/// The key is recorded only after the body has run. A body that raises partway
+/// through leaves the key absent, so a later import tries again exactly as
+/// loading the file again would; recording it first would make that later
+/// import skip a module that was never declared.
+///
 /// `nested_keys` are names the file declares under its own body: they are
 /// recorded only when the file actually runs, so a later import of one of them
 /// is guarded by the declaration rather than redeclaring it.
@@ -985,15 +1002,15 @@ fn guard_source(
     guarded.push_str("\" is in ");
     guarded.push_str(guard_list);
     guarded.push_str(") then\n");
+    guarded.push_str(source);
+    if !guarded.ends_with('\n') {
+        guarded.push('\n');
+    }
     guarded.push_str("append(\"");
     guarded.push_str(guard_list);
     guarded.push_str("\", \"");
     guarded.push_str(&key);
     guarded.push_str("\")\n");
-    guarded.push_str(source);
-    if !guarded.ends_with('\n') {
-        guarded.push('\n');
-    }
     for nested in nested_keys {
         guarded.push_str("append(\"");
         guarded.push_str(guard_list);
@@ -1046,8 +1063,27 @@ fn force_export_all(source: &str, program: &Program, line_map: &[usize]) -> Stri
                 lines[index] = format!("{indent}export all");
             }
         }
-    } else if let Some(close) = lines.iter().rposition(|line| line.trim() == "end") {
-        lines.insert(close, "    export all".to_string());
+    } else if let Some(original_line) = program.statements.iter().find_map(|stmt| {
+        matches!(stmt.statement, Statement::Module { .. }).then_some(stmt.span.end_line)
+    }) {
+        let line = line_map
+            .get(original_line.saturating_sub(1))
+            .copied()
+            .unwrap_or(original_line);
+        if let Some(index) = line.checked_sub(1) {
+            if index <= lines.len() {
+                let indent: String = lines
+                    .get(index)
+                    .map(|closing| {
+                        closing
+                            .chars()
+                            .take_while(|character| character.is_whitespace())
+                            .collect()
+                    })
+                    .unwrap_or_else(|| "    ".to_string());
+                lines.insert(index, format!("{indent}export all"));
+            }
+        }
     }
 
     let mut text = lines.join("\n");

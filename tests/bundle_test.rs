@@ -243,6 +243,48 @@ fn edge_bundle_widens_exports_like_loading_a_module_file() {
     );
 }
 
+/// A module whose closing `end` carries a trailing comment is still closed by
+/// that line, not by the first nested `end` above it. The bundle's inserted
+/// `export all` has to land before the declaration's real end, or the module
+/// publishes nothing.
+#[test]
+fn edge_bundle_export_widening_uses_the_modules_real_closing_line() {
+    let dir = scratch_dir("export-trailing-comment");
+    write_module(
+        &dir,
+        "Commented",
+        "module Commented\n    to hidden()\n        give back 5\n    end\nend // the module closes here\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "import Commented\nsay Commented.hidden()\n").expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a commented closing line: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the bundle did not publish the module whose closing line has a comment: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "5\n",
+        "a trailing comment on the module's closing line must not hide its export"
+    );
+}
+
 #[test]
 fn edge_bundle_missing_entry_file_names_the_path() {
     let dir = scratch_dir("missing-entry");
@@ -997,6 +1039,85 @@ fn edge_bundle_conditional_then_unconditional_import_runs_the_body_once() {
         stdout_of(&ran),
         "42\n",
         "the guarded module must still publish its function"
+    );
+}
+
+/// A guarded module whose body fails partway through must not count as loaded:
+/// a later import has to try again, exactly as loading the file again would.
+/// If the failed attempt recorded its key first, the later import would skip a
+/// module that was never declared.
+#[test]
+fn edge_bundle_guarded_module_that_fails_is_retried_by_a_later_import() {
+    let dir = scratch_dir("guarded-failure-retry");
+    let gate = dir.join("gate.txt");
+    let gate = gate.display();
+    write_module(
+        &dir,
+        "Fragile",
+        &format!(
+            "module Fragile\n    set content to files.read(\"{gate}\")\n    to value()\n        give back content\n    end\n    export all\nend\n"
+        ),
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        format!(
+            "try\n    import Fragile\ncatch error\n    say \"caught\"\nend\nfiles.write(\"{gate}\", \"ok\")\nimport Fragile\nsay Fragile.value()\n"
+        ),
+    )
+    .expect("entry writable");
+
+    let bundled = dir.join("bundle.rb");
+    let built = run(&[
+        "bundle",
+        entry.to_str().unwrap(),
+        "-o",
+        bundled.to_str().unwrap(),
+    ]);
+    assert!(
+        built.status.success(),
+        "rb bundle failed on a guarded module that fails on its first import: {}",
+        stderr_of(&built)
+    );
+
+    fs::remove_dir_all(dir.join("modules")).expect("the sibling modules are removed");
+    let ran = run(&["run", bundled.to_str().unwrap()]);
+    assert!(
+        ran.status.success(),
+        "the later import did not retry the module that failed: {}",
+        stderr_of(&ran)
+    );
+    assert_eq!(
+        stdout_of(&ran),
+        "caught\nok\n",
+        "a guarded module that failed must be declared by the retry"
+    );
+}
+
+/// A guarded module that fails and is never retried still fails the program:
+/// the guard must not swallow the failure when it stops recording the key.
+#[test]
+fn edge_bundle_guarded_module_failure_surfaces_when_no_later_import_retries() {
+    let dir = scratch_dir("guarded-failure-surfaces");
+    write_module(
+        &dir,
+        "Broken",
+        "module Broken\n    set content to 1 / 0\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(
+        &entry,
+        "if 1 is 1 then\n    import Broken\nend\nsay \"unreachable\"\n",
+    )
+    .expect("entry writable");
+
+    let source = redblue::bundle::bundle_source(&entry).expect("the guard itself should bundle");
+    let error = redblue::run_source_in(&source, &dir)
+        .expect_err("a guarded module that fails must fail the program");
+
+    assert!(
+        format!("{error:?}").contains("Division by zero"),
+        "the failure must be the module body's, got: {error:?}"
     );
 }
 

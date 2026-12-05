@@ -103,6 +103,55 @@ fn import_alias_reaches_a_module_files_function() {
     );
 }
 
+/// A module the program declares owns its name: an `import` of that name uses
+/// the declaration even when a same-named file sits under `modules/`.
+///
+/// This is the rule a bundle relies on to run its embedded declarations beside
+/// a leftover sibling `modules/` directory, so both engines must make it
+/// directly, without going through the bundler.
+#[test]
+fn edge_a_declared_module_owns_its_name_over_a_same_named_file() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp/module-system-test")
+        .join("declared-shadows-file");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("modules")).expect("modules dir should be creatable");
+    fs::write(
+        dir.join("modules/Name.rb"),
+        "module Name\n    to which()\n        give back \"file\"\n    end\n    export all\nend\n",
+    )
+    .expect("module file should be writable");
+
+    let source = "module Name\n    to which()\n        give back \"declared\"\n    end\n    export all\nend\nimport Name\nsay Name.which()\n";
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    redblue::analyzer::analyze_in(&ast, &dir).expect("source should analyze");
+
+    let (mut walked, walked_result) = redblue::run_isolated_in(&ast, &dir);
+    let walked_output = walked.take_output();
+    walked_result.expect("the tree-walking VM should run the program");
+    assert_eq!(
+        walked_output,
+        vec!["declared".to_string()],
+        "the tree-walking VM must use the declaration, not the same-named file"
+    );
+
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(&dir);
+    vm.set_echo(false);
+    let compiled_result = vm.run(&chunk);
+    let compiled_output = vm.take_output();
+    compiled_result.expect("the bytecode VM should run the program");
+    assert_eq!(
+        compiled_output,
+        vec!["declared".to_string()],
+        "the bytecode VM must use the declaration, not the same-named file"
+    );
+}
+
 /// A module declaration is a statement the VM runs: the body's bindings stay
 /// inside it, and the program's own names are untouched.
 #[test]
