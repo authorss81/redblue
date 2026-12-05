@@ -817,7 +817,7 @@ run_phase() {
     : > "$phase_log"
 
     # Package track CAS lease reservation if writable rb-pkg checkout exists
-    if [ "$TRACK" = "pkg" ] && [ -x "$RB_PKG_DIR/scripts/claim_lease.sh" ] && git -C "$RB_PKG_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if [ "$TRACK" = "pkg" ] && [ ! -d "$TARGET_REPO/packages/$target_name/src" ] && [ -x "$RB_PKG_DIR/scripts/claim_lease.sh" ] && git -C "$RB_PKG_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         "$RB_PKG_DIR/scripts/claim_lease.sh" "$target_name" "${ORG_NAME:-unknown}" "$WORKER_ID" || {
             log "WARN: CAS lease reservation did not succeed (may be read-only clone or already claimed)."
         }
@@ -1807,8 +1807,44 @@ jobs:
                   if len(added) >= 3:
                       break
 
-          # Dynamic LLM concept synthesis whenever static seeds are exhausted (scales toward 100k+)
-          if not added and track in ("pkg", "app", "rbos") and os.environ.get("OPENCODE_API_KEY"):
+          # O(1) round-robin Slice 2 hardening cursor for existing packages (scales cleanly to 100k)
+          if track == "pkg":
+              from collections import Counter
+              slice_counts = Counter(p.get("package") for p in phases if p.get("package"))
+              completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get("package")]
+              harden_quota = max(2, batch_size // 4)
+              harden_picks = []
+              if completed_base:
+                  cur = int(data.get("harden_cursor", 0)) % len(completed_base)
+                  checked = 0
+                  while checked < len(completed_base) and len(harden_picks) < harden_quota:
+                      cand = completed_base[(cur + checked) % len(completed_base)]
+                      cname = cand["package"]
+                      if slice_counts[cname] < 2 and cname not in {h[0] for h in harden_picks}:
+                          harden_picks.append((cname, cand.get("concept_id", f"pkg_{cname}"), cand.get("id", "pkg-harden")))
+                      checked += 1
+                  data["harden_cursor"] = (cur + checked) % len(completed_base)
+              idx = len(phases) + 1
+              for cname, cid, orig_id in harden_picks:
+                  dom_tag = cid.split("_")[0] if "_" in cid else "pkg"
+                  phases.append({
+                      "id": f"pkg-{dom_tag}-{idx:03d}",
+                      "package": cname,
+                      "concept_id": cid,
+                      "is_hardening": True,
+                      "slice": 2,
+                      "title": f"{cname} Slice 2 Hardening: Edge cases, malformed inputs, spec compliance & stress tests",
+                      "goal": f"Read existing packages/{cname}/src/ and tests/, preserve all working APIs/tests (never delete), and add comprehensive edge-case handling, error paths, and tests.",
+                      "accept": [f"ops-core/verify.sh {cname} exits 0"],
+                      "status": "pending",
+                      "timeout_min": 90,
+                  })
+                  added.append(f"{cname}:slice2")
+                  idx += 1
+
+          # Dynamic LLM concept synthesis whenever static seeds (or remaining batch slots) need filling (scales toward 100k+)
+          need_new = max(0, batch_size - len(added))
+          if need_new > 0 and track in ("pkg", "app", "rbos") and os.environ.get("OPENCODE_API_KEY"):
               import re, shutil
               if not shutil.which("opencode"):
                   subprocess.run(
@@ -1821,7 +1857,7 @@ jobs:
                   if track == "pkg":
                       dom_hint = "sys, web, net, data, math, ai, crypto, media, cli" if domain == "all" else domain
                       prompt = (
-                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {batch_size} new pure-Redblue packages "
+                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {need_new} new pure-Redblue packages "
                           f"for domain(s): {dom_hint}. Strictly prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages from Rust (crates.io), Python (PyPI), Go, Node (npm), or C. "
                           f"Exclude all of: {json.dumps(excl)}. "
                           "Each item must be an object with keys: package (lowercase snake_case), domain (one of sys/web/net/data/math/ai/crypto/media/cli), "
