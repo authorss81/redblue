@@ -1493,7 +1493,13 @@ __CLONE_RB_PKG__
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           PENDING=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
-          echo "Pending phases remaining: $PENDING (execute=${{ needs.execute.result }})"
+          LOW_WATERMARK=__MAX_WORKERS__
+          [ "$LOW_WATERMARK" -lt 2 ] && LOW_WATERMARK=2
+          echo "Pending phases remaining: $PENDING (low_watermark=$LOW_WATERMARK, execute=${{ needs.execute.result }})"
+          if [ "$PENDING" -le "$LOW_WATERMARK" ]; then
+            echo "Queue at/below watermark ($PENDING <= $LOW_WATERMARK); triggering auditor.yml to prefetch next batch."
+            gh workflow run auditor.yml -R "${{ github.repository }}" || echo "::warning::Auditor dispatch failed."
+          fi
           if [ "$PENDING" -gt 0 ]; then
             if [ "${{ needs.execute.result }}" != "success" ]; then
               sleep 30
@@ -1501,9 +1507,6 @@ __CLONE_RB_PKG__
               sleep 5
             fi
             gh workflow run worker.yml -R "${{ github.repository }}" || echo "::warning::Auto-retrigger dispatch failed (check GH_PAT)."
-          else
-            echo "Queue drained (pending=0); triggering auditor.yml to synthesize next batch."
-            gh workflow run auditor.yml -R "${{ github.repository }}" || echo "::warning::Auditor dispatch failed."
           fi
 """
     safe_group = ops_repo.replace("/", "-")
@@ -1518,7 +1521,8 @@ __CLONE_RB_PKG__
     )
 
 
-def auditor_yml(ops_repo: str, target_repo: str, track: str, domain_key: str) -> str:
+def auditor_yml(ops_repo: str, target_repo: str, track: str, domain_key: str, max_workers: int = 18) -> str:
+    low_watermark = max(2, max_workers)
     tmpl = """name: Autonomous Gap Auditor & Phase Synthesizer
 
 on:
@@ -1529,13 +1533,18 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Run gap synthesis even if pending > 0"
+        description: "Run gap synthesis even if pending > low_watermark"
         required: false
         type: boolean
         default: false
 
 permissions:
   contents: write
+  actions: write
+
+concurrency:
+  group: auditor-__OPS_REPO__
+  cancel-in-progress: false
 
 jobs:
   audit:
@@ -1562,10 +1571,16 @@ jobs:
 
       - name: Unblock Resolved & Synthesize Missing Phases
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
           FORCE_AUDIT: ${{ github.event.inputs.force || 'false' }}
         run: |
-          python3 - <<'PY'
+          git config user.name "rbops-auditor"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          ADDED_COUNT=0
+          for attempt in 1 2 3 4 5; do
+            git checkout -- phases.json || true
+            git pull --rebase origin main || true
+            ADDED_COUNT=$(python3 - <<'PY'
           import json, os, subprocess
           from pathlib import Path
 
@@ -1573,7 +1588,8 @@ jobs:
               data = json.load(fh)
 
           if data.get("locked", False):
-              print("Track locked; auditor standing by.")
+              print("Track locked; auditor standing by.", file=__import__("sys").stderr)
+              print("0")
               raise SystemExit(0)
 
           phases = data.get("phases", [])
@@ -1597,8 +1613,9 @@ jobs:
           pending = [p for p in phases if p.get("status") == "pending"]
           force = os.environ.get("FORCE_AUDIT", "false").lower() == "true"
 
-          if pending and not force:
-              print(f"Queue healthy with {len(pending)} pending phases; no audit synthesis needed.")
+          if len(pending) > __LOW_WATERMARK__ and not force:
+              print(f"Queue healthy with {len(pending)} pending phases (> __LOW_WATERMARK__); no audit synthesis needed.", file=__import__("sys").stderr)
+              print("0")
               raise SystemExit(0)
 
           track = "__TRACK__"
@@ -1731,16 +1748,25 @@ jobs:
               json.dump(data, fh, indent=2)
               fh.write("\\n")
 
-          print(f"Auditor complete: synthesized {len(added)} new phase(s): {added}")
+          print(f"Auditor complete: synthesized {len(added)} new phase(s): {added}", file=__import__("sys").stderr)
+          print(len(added))
           PY
-
-          jq empty phases.json
-          git add phases.json
-          if ! git diff --cached --quiet; then
-            git config user.name "rbops-auditor"
-            git config user.email "rbops-bot@users.noreply.github.com"
-            git commit -m "chore(auditor): synthesize domain phases [skip ci]"
-            git push origin main
+          )
+            jq empty phases.json
+            git add phases.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(auditor): synthesize domain phases [skip ci]" || true
+              if git push origin main; then
+                break
+              fi
+              sleep 2
+            else
+              break
+            fi
+          done
+          if [ "${ADDED_COUNT:-0}" -gt 0 ]; then
+            echo "Synthesized $ADDED_COUNT new phase(s); waking worker.yml."
+            gh workflow run worker.yml -R "${{ github.repository }}" || echo "::warning::Worker dispatch failed (check GH_PAT)."
           fi
 """
     return (
@@ -1749,6 +1775,7 @@ jobs:
         .replace("__TRACK__", track)
         .replace("__DOMAIN_KEY__", domain_key)
         .replace("__IS_PKG__", "true" if track == "pkg" else "false")
+        .replace("__LOW_WATERMARK__", str(low_watermark))
     )
 
 
@@ -2677,7 +2704,7 @@ def populate_ops_common(
 
     wf_dir = repo / ".github/workflows"
     write_lf(wf_dir / "worker.yml", worker_yml(ops_slug, target_slug, track, org_name, cron_expr, max_workers=max_workers))
-    write_lf(wf_dir / "auditor.yml", auditor_yml(ops_slug, target_slug, track, domain_key))
+    write_lf(wf_dir / "auditor.yml", auditor_yml(ops_slug, target_slug, track, domain_key, max_workers=max_workers))
     write_lf(wf_dir / "nightly_sweep.yml", nightly_sweep_yml(ops_slug, target_slug, track))
     write_lf(wf_dir / "smoke_test.yml", smoke_test_yml(ops_slug, target_slug))
     write_lf(wf_dir / "smoke_parallel.yml", smoke_parallel_yml(ops_slug))
