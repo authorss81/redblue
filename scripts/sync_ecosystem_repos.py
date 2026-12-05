@@ -445,9 +445,10 @@ You are the strict adversarial Code Reviewer for Redblue ecosystem deliverables.
 
 ## Review Invariants
 1. **Pure Redblue Idioms**: Implementation uses idiomatic Redblue syntax (`.rb`), no un-audited shims.
-2. **Real Assertions**: Every public function has nominal tests and edge/error tests using `expect <actual> to be <expected>`.
-3. **Clean Manifest & Docs**: Manifest (`package.json` or `rb.toml`) and docs accurately match implemented behavior.
-4. **No Placeholders**: Zero `TODO`, `FIXME`, empty bodies, or skipped tests.
+2. **Real Edge Cases & Failure Modes**: Every public function and command must be tested against boundary inputs, empty/nil/malformed data, error paths, and real-world usage scenarios—not just happy-path assertions.
+3. **Production-Grade Completeness**: Reject shallow toys or missing core edge handling; require concrete improvements and edge-case tests in `tests/`.
+4. **Clean Manifest & Docs**: Manifest (`package.json` or `rb.toml`) and docs accurately match implemented behavior.
+5. **No Placeholders**: Zero `TODO`, `FIXME`, empty bodies, or skipped tests.
 
 End your review with `VERDICT: CLEAN` or list `[BLOCKER]`/`[MAJOR]`/`[MINOR]` findings.
 """
@@ -762,8 +763,9 @@ Acceptance criteria:
 Rules:
 1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs.
 2. Prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages (crates.io, PyPI, Go, npm, C) with attribution in rb.toml.
-3. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
-4. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
+3. If packages/{target}/src/ already exists, preserve all existing working code/tests (never delete) and extend/harden with real-world edge cases.
+4. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
+5. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md and stop.''')
 elif track == "app":
     print(f'''Implement Redblue application '{target}' ({pid}): {title}.
 Goal: {goal}
@@ -776,8 +778,9 @@ Acceptance criteria:
 {accept}
 Rules:
 1. Write clean, idiomatic pure Redblue code without stubs or placeholders; prefer porting proven MIT/Apache-2.0/BSD/ISC designs.
-2. Verify all tests pass using `rb test`.
-3. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.''')
+2. If apps/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests (never delete), and add the new production-hardening features + edge-case tests.
+3. Verify all tests pass using `rb test`.
+4. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md.''')
 elif track == "rbos":
     tier = phase.get("tier", 1)
     layer = phase.get("layer", 1)
@@ -792,11 +795,14 @@ Rules:
 1. No stubs, placeholders, or fake assertions.
 2. If blocked by missing compiler/runtime capability needed for Tier 2, document `[BLOCKED_BY_CORE]` in docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md with a minimal reproduction.''')
 else:
-    print(f'''Implement component '{target}' ({pid}): {title}.
+    print(f'''Implement verified Lean 4 + Redblue component '{target}' ({pid}): {title}.
 Goal: {goal}
+Requirements:
+1. Write a real, sorry-free Lean 4 proof in `lean/{target}.lean` verified by `lean` (no `sorry` or `admit`).
+2. Translate/integrate it in `theorems/{target}.rb`, `modules/`, and `tests/{target}_test.rb` (and wire into `run_tests.rb` / `tests/run.rb`).
 Acceptance criteria:
 {accept}
-Verify tests pass with `rb test` / `rb run run_tests.rb` without stubs or placeholders.''')
+Verify both `lean lean/{target}.lean` and `rb run run_tests.rb` pass without stubs or placeholders.''')
 PY
 }
 
@@ -829,32 +835,39 @@ run_phase() {
     fi
 
     log "[GATE 1] Running delta verification gate for $target_name..."
-    if ! "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
-        local round=1
-        local max_rounds=3
-        while [ "$round" -le "$max_rounds" ]; do
-            log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
-            local rlog="$LOG_DIR/$phase_id.review.$round.log"
-            : > "$rlog"
-            local review_req="Review '$target_name' ($phase_id) in repository: verify pure Redblue idioms, real assertions in tests/, valid manifest, and zero placeholders. End with 'VERDICT: CLEAN' or list [BLOCKER]/[MAJOR] findings."
-            if toolchain_ok; then
-                RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
-            fi
-            if grep -q "VERDICT: CLEAN" "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
-                break
-            fi
-            local gate_out
-            gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
-            local fix_msg="Fix review and verification gate findings for '$target_name' ($phase_id):
+    local gate_ok=0
+    "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" && gate_ok=1 || gate_ok=0
+
+    # Always run adversarial review (just like rbops) even when Gate 1 passes,
+    # to catch shallow code, missing edge cases, and production-readiness gaps.
+    local round=1
+    local max_rounds=3
+    while [ "$round" -le "$max_rounds" ]; do
+        log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
+        local rlog="$LOG_DIR/$phase_id.review.$round.log"
+        : > "$rlog"
+        local review_req="Adversarial review round $round for '$target_name' ($phase_id): inspect source and tests, check real-world usability, missing edge cases (boundary, empty, malformed, error paths), pure Redblue idioms, and zero placeholders. If edge cases or real-world robustness are missing, list concrete [BLOCKER]/[MAJOR] fixes for tests/ and src/; otherwise end with 'VERDICT: CLEAN'."
+        if toolchain_ok; then
+            RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
+        fi
+        if grep -q "VERDICT: CLEAN" "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+            break
+        fi
+        # If Gate 1 was already green and reviewer couldn't run (offline/empty), don't loop needlessly
+        if [ "$gate_ok" -eq 1 ] && [ ! -s "$rlog" ]; then
+            break
+        fi
+        local gate_out
+        gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
+        local fix_msg="Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
 $gate_out
 $(tail -n 40 "$rlog" 2>/dev/null || true)
 Ensure ops-core/verify.sh $target_name exits 0 cleanly."
-            if toolchain_ok; then
-                RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
-            fi
-            round=$((round + 1))
-        done
-    fi
+        if toolchain_ok; then
+            RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
+        fi
+        round=$((round + 1))
+    done
 
     if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
         log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
@@ -1058,7 +1071,7 @@ esac
     if track == "rean":
         return """#!/usr/bin/env bash
 # =============================================================================
-# ops-core/verify.sh — Rean Verification Gate
+# ops-core/verify.sh — Real Lean 4 + Redblue Verification Gate
 # Usage: ops-core/verify.sh <component> [target_repo]
 # =============================================================================
 
@@ -1067,12 +1080,37 @@ set -euo pipefail
 TARGET="${1:-all}"
 REAN_DIR="${2:-../target-repo}"
 
-echo "=== Rean Delta Gate: $TARGET ==="
+echo "=== Rean Delta Gate (Lean 4 + Redblue): $TARGET ==="
 [ -d "$REAN_DIR" ] || { echo "[FAIL] Missing rean repo at $REAN_DIR" >&2; exit 2; }
 [ -f "$REAN_DIR/rb.toml" ] || { echo "[FAIL] Missing rb.toml" >&2; exit 3; }
 
 RB_BIN="$(command -v rb || true)"
 [ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 4; }
+
+export PATH="$HOME/.elan/bin:$PATH"
+LEAN_BIN="$(command -v lean || true)"
+[ -n "$LEAN_BIN" ] || { echo "[FAIL] Real 'lean' (Lean 4) binary not found on PATH" >&2; exit 6; }
+
+# Reject incomplete Lean proofs
+if [ -d "$REAN_DIR/lean" ] && grep -rnE '\\b(sorry|admit)\\b' "$REAN_DIR/lean" >/dev/null 2>&1; then
+    echo "[FAIL] Unproven 'sorry' or 'admit' found in $REAN_DIR/lean/" >&2
+    exit 7
+fi
+
+LEAN_RAN=0
+if [ "$TARGET" != "all" ] && [ -f "$REAN_DIR/lean/${TARGET}.lean" ]; then
+    echo "[LEAN 4] Type-checking lean/${TARGET}.lean..."
+    (cd "$REAN_DIR" && "$LEAN_BIN" "lean/${TARGET}.lean")
+    LEAN_RAN=1
+else
+    for lf in "$REAN_DIR/lean/"*.lean; do
+        [ -f "$lf" ] || continue
+        echo "[LEAN 4] Type-checking $(basename "$lf")..."
+        (cd "$REAN_DIR" && "$LEAN_BIN" "$lf")
+        LEAN_RAN=$((LEAN_RAN + 1))
+    done
+fi
+[ "$LEAN_RAN" -gt 0 ] || { echo "[FAIL] No verified .lean file found in $REAN_DIR/lean/" >&2; exit 8; }
 
 if [ -f "$REAN_DIR/run_tests.rb" ]; then
     (cd "$REAN_DIR" && "$RB_BIN" run run_tests.rb)
@@ -1082,7 +1120,7 @@ else
     echo "[FAIL] No test entrypoint (run_tests.rb or tests/run.rb) found." >&2
     exit 5
 fi
-echo "[PASS] Rean component '$TARGET' passed verification gate."
+echo "[PASS] Rean component '$TARGET' passed Lean 4 ($LEAN_RAN proof(s)) + Redblue gate."
 """
     return """#!/usr/bin/env bash
 # =============================================================================
@@ -1103,6 +1141,23 @@ echo "[PASS] IDE component '$TARGET' layout check passed."
 
 
 def worker_yml(ops_repo: str, target_repo: str, track: str, org_name: str, cron_expr: str, max_workers: int = 18) -> str:
+    install_lean4 = ""
+    if track == "rean":
+        install_lean4 = """
+      - name: Cache Lean 4 Toolchain (elan)
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-lean4-stable-${{ runner.os }}
+
+      - name: Install Real Lean 4 Toolchain (elan + lean4:stable)
+        run: |
+          if ! command -v lean >/dev/null 2>&1 && [ ! -x "$HOME/.elan/bin/lean" ]; then
+            curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+"""
     clone_rb_pkg = ""
     if track == "pkg":
         clone_rb_pkg = """
@@ -1271,6 +1326,7 @@ jobs:
           curl -fsSL https://opencode.ai/install | bash -s -- --version 1.18.34
           "$HOME/.opencode/bin/opencode" --version
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+__INSTALL_LEAN4__
 
       - name: Configure Global OpenCode Permissions
         run: |
@@ -1518,6 +1574,7 @@ __CLONE_RB_PKG__
         .replace("__TRACK__", track)
         .replace("__TARGET_REPO__", target_repo)
         .replace("__CLONE_RB_PKG__", clone_rb_pkg)
+        .replace("__INSTALL_LEAN4__", install_lean4)
         .replace("__ORG_NAME__", org_name)
         .replace("__MAX_WORKERS__", str(max_workers))
     )
@@ -1771,10 +1828,16 @@ jobs:
                           "title (short), port_from (e.g. 'crates.io/semver' or 'PyPI/chardet'), required_functions (array of 3-5 snake_case function names)."
                       )
                   elif track == "app":
+                      app_dir = Path("target-repo/apps")
+                      existing_apps = sorted([p.name for p in app_dir.iterdir() if p.is_dir()]) if app_dir.exists() else []
+                      existing_titles = {str(p.get("title") or "").strip() for p in phases}
                       prompt = (
-                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {batch_size} new real-world Redblue CLI/TUI/server applications "
-                          f"porting proven open-source MIT/Apache/BSD tools. Exclude all of: {json.dumps(excl)}. "
-                          "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise app specification)."
+                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {batch_size} phases for Redblue applications. "
+                          f"Half of the items MUST be Production-Hardening / Slice 2-3 phases extending EXISTING apps from {json.dumps(existing_apps[:30])} "
+                          f"(e.g. real persistence/WAL, network/concurrency, protocol completeness, error recovery, CLI flags, fuzz/edge-case tests), "
+                          f"and half new real-world CLI/TUI/server apps porting proven MIT/Apache/BSD tools. "
+                          f"Never repeat these existing titles: {json.dumps(sorted(existing_titles)[-40:])}. "
+                          "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise distinct specification)."
                       )
                   else:
                       prompt = (
@@ -1865,11 +1928,12 @@ jobs:
                           elif track == "app":
                               app_name = str(it.get("app", "")).strip().lower()
                               title = str(it.get("title") or app_name).strip()
-                              if not re.match(r"^[a-z][a-z0-9_-]{2,40}$", app_name) or app_name in existing_targets:
+                              existing_titles = {str(p.get("title") or "").strip() for p in phases}
+                              if not re.match(r"^[a-z][a-z0-9_-]{2,40}$", app_name) or title in existing_titles:
                                   continue
                               phases.append({"id": f"app-{idx:03d}", "app": app_name, "title": title, "status": "pending", "timeout_min": 120})
                               existing_targets.add(app_name)
-                              added.append(app_name)
+                              added.append(f"{app_name}:{idx:03d}")
                               idx += 1
                           elif track == "rbos":
                               comp = str(it.get("component", "")).strip().lower()
