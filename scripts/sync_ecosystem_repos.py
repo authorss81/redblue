@@ -1568,12 +1568,15 @@ jobs:
         with:
           repository: authorss81/rb-pkg
           path: rb-pkg
+          token: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Unblock Resolved & Synthesize Missing Phases
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+          RAW_KEY_1: ${{ secrets.OPENCODE_KEY_1 }}
           FORCE_AUDIT: ${{ github.event.inputs.force || 'false' }}
         run: |
+          export OPENCODE_API_KEY="$(printf '%s' "${RAW_KEY_1:-}" | tr -dc '\041-\176')"
           git config user.name "rbops-auditor"
           git config user.email "rbops-bot@users.noreply.github.com"
           ADDED_COUNT=0
@@ -1626,6 +1629,7 @@ jobs:
           }
 
           added = []
+          batch_size = max(6, __LOW_WATERMARK__ * 2)
           if track == "pkg":
               pkg_dir = Path("target-repo/packages")
               existing_dirs = {p.name for p in pkg_dir.iterdir() if p.is_dir()} if pkg_dir.exists() else set()
@@ -1660,9 +1664,9 @@ jobs:
                           existing_targets.add(cname)
                           added.append(cname)
                           idx += 1
-                          if len(added) >= 5:
+                          if len(added) >= batch_size:
                               break
-                      if len(added) >= 5:
+                      if len(added) >= batch_size:
                           break
           elif track == "rbos":
               candidates = [
@@ -1740,6 +1744,127 @@ jobs:
                   if len(added) >= 3:
                       break
 
+          # Dynamic LLM concept synthesis whenever static seeds are exhausted (scales toward 100k+)
+          if not added and track in ("pkg", "app", "rbos") and os.environ.get("OPENCODE_API_KEY"):
+              import re, shutil
+              if not shutil.which("opencode"):
+                  subprocess.run(
+                      ["bash", "-c", "curl -fsSL https://opencode.ai/install | bash -s -- --version 1.18.34"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+                  )
+              oc_bin = shutil.which("opencode") or os.path.expanduser("~/.opencode/bin/opencode")
+              if os.path.exists(oc_bin):
+                  excl = sorted(existing_targets)[-120:]
+                  if track == "pkg":
+                      dom_hint = "sys, web, net, data, math, ai, crypto, media, cli" if domain == "all" else domain
+                      prompt = (
+                          f"Output ONLY a valid JSON array (no markdown, no explanation) of {batch_size} new pure-Redblue packages "
+                          f"for domain(s): {dom_hint}. Port real-world MIT/Apache/BSD utilities (parsers, codecs, stats, crypto, http, cli, graphs, etc.). "
+                          f"Exclude all of: {json.dumps(excl)}. "
+                          "Each item must be an object with keys: package (lowercase snake_case), domain (one of sys/web/net/data/math/ai/crypto/media/cli), "
+                          "title (short), required_functions (array of 3-5 snake_case function names)."
+                      )
+                  elif track == "app":
+                      prompt = (
+                          f"Output ONLY a valid JSON array (no markdown, no explanation) of {batch_size} new real-world Redblue CLI/TUI/server applications "
+                          f"to build next. Exclude all of: {json.dumps(excl)}. "
+                          "Each item must be an object with keys: app (lowercase snake_case or kebab-case), title (concise app specification)."
+                      )
+                  else:
+                      prompt = (
+                          f"Output ONLY a valid JSON array (no markdown, no explanation) of {min(5, batch_size)} next bottom-up OS kernel/driver/VFS/userland/QEMU "
+                          f"phases for Redblue OS (rbos). Exclude all of: {json.dumps(excl)}. "
+                          "Each item must be an object with keys: component (lowercase kebab-case), tier (1 or 2), layer (1..6), title (concise spec)."
+                      )
+                  raw_out = ""
+                  for mdl in ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "opencode/glm-5.3-flash-free"]:
+                      try:
+                          res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=180)
+                          if res.returncode == 0 and "[" in res.stdout:
+                              raw_out = res.stdout
+                              break
+                      except Exception:
+                          continue
+                  m = re.search(r"\[.*\]", raw_out, re.S)
+                  if m:
+                      try:
+                          items = json.loads(m.group(0))
+                      except Exception:
+                          items = []
+                      idx = len(phases) + 1
+                      pkg_dir = Path("target-repo/packages")
+                      existing_dirs = {p.name for p in pkg_dir.iterdir() if p.is_dir()} if pkg_dir.exists() else set()
+                      indexed_names = {p.stem for p in Path("rb-pkg/index").rglob("*.json")} if Path("rb-pkg/index").exists() else set()
+                      leased_names = {p.stem for p in Path("rb-pkg/leases").glob("*.json")} if Path("rb-pkg/leases").exists() else set()
+                      for it in items:
+                          if not isinstance(it, dict):
+                              continue
+                          if track == "pkg":
+                              cname = str(it.get("package", "")).strip().lower()
+                              dom_tag = str(it.get("domain", "data")).strip().lower()
+                              if not re.match(r"^[a-z][a-z0-9_]{2,40}$", cname):
+                                  continue
+                              if cname in existing_targets or cname in existing_dirs or cname in indexed_names or cname in leased_names:
+                                  continue
+                              cid = f"{dom_tag}_{cname}"
+                              if Path(f"rb-pkg/capabilities/{cid}.json").exists():
+                                  continue
+                              reqs = [str(f) for f in (it.get("required_functions") or []) if isinstance(f, str)][:6]
+                              title = str(it.get("title") or cname).strip()
+                              phases.append({
+                                  "id": f"pkg-{dom_tag}-{idx:03d}",
+                                  "package": cname,
+                                  "concept_id": cid,
+                                  "title": title,
+                                  "goal": f"Implement pure-Redblue package '{cname}' ({cid})",
+                                  "accept": [
+                                      f"ops-core/verify.sh {cname} exits 0",
+                                      "Required functions implemented: " + ", ".join(reqs)
+                                  ],
+                                  "status": "pending",
+                                  "timeout_min": 90
+                              })
+                              tax_file = Path(f"rb-pkg/taxonomy/{dom_tag}.json")
+                              tax_file.parent.mkdir(parents=True, exist_ok=True)
+                              if tax_file.exists():
+                                  try:
+                                      td = json.loads(tax_file.read_text(encoding="utf-8"))
+                                  except Exception:
+                                      td = {"domain": dom_tag, "concepts": []}
+                              else:
+                                  td = {"domain": dom_tag, "concepts": []}
+                              td.setdefault("concepts", []).append({
+                                  "id": cid, "canonical_name": cname, "title": title, "required_functions": reqs
+                              })
+                              tax_file.write_text(json.dumps(td, indent=2) + "\\n", encoding="utf-8")
+                              existing_targets.add(cname)
+                              added.append(cname)
+                              idx += 1
+                          elif track == "app":
+                              app_name = str(it.get("app", "")).strip().lower()
+                              title = str(it.get("title") or app_name).strip()
+                              if not re.match(r"^[a-z][a-z0-9_-]{2,40}$", app_name) or app_name in existing_targets:
+                                  continue
+                              phases.append({"id": f"app-{idx:03d}", "app": app_name, "title": title, "status": "pending", "timeout_min": 120})
+                              existing_targets.add(app_name)
+                              added.append(app_name)
+                              idx += 1
+                          elif track == "rbos":
+                              comp = str(it.get("component", "")).strip().lower()
+                              title = str(it.get("title") or comp).strip()
+                              tier = int(it.get("tier") or 2)
+                              layer = int(it.get("layer") or 5)
+                              if not re.match(r"^[a-z][a-z0-9-]{2,40}$", comp) or comp in existing_targets:
+                                  continue
+                              phases.append({
+                                  "id": f"rbos-{idx:03d}", "tier": tier, "layer": layer, "component": comp,
+                                  "title": title, "goal": title, "accept": [f"ops-core/verify.sh {comp} exits 0"],
+                                  "depends_on": [phases[-1]["id"]] if phases else [], "status": "pending", "timeout_min": 120
+                              })
+                              existing_targets.add(comp)
+                              added.append(comp)
+                              idx += 1
+
           data["phases"] = phases
           data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
           data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
@@ -1765,6 +1890,16 @@ jobs:
             fi
           done
           if [ "${ADDED_COUNT:-0}" -gt 0 ]; then
+            if [ "__IS_PKG__" = "true" ] && [ -d "rb-pkg/taxonomy" ]; then
+              git -C rb-pkg config user.name "rbops-auditor"
+              git -C rb-pkg config user.email "rbops-bot@users.noreply.github.com"
+              git -C rb-pkg add taxonomy/ || true
+              if ! git -C rb-pkg diff --cached --quiet; then
+                git -C rb-pkg commit -m "chore(taxonomy): register $ADDED_COUNT synthesized concepts [skip ci]" || true
+                git -C rb-pkg pull --rebase origin main || true
+                git -C rb-pkg push origin main || true
+              fi
+            fi
             echo "Synthesized $ADDED_COUNT new phase(s); waking worker.yml."
             gh workflow run worker.yml -R "${{ github.repository }}" || echo "::warning::Worker dispatch failed (check GH_PAT)."
           fi
