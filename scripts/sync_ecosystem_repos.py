@@ -1576,9 +1576,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
           RAW_KEY_1: ${{ secrets.OPENCODE_KEY_1 }}
+          RAW_KEY_2: ${{ secrets.OPENCODE_KEY_2 }}
+          RAW_KEY_3: ${{ secrets.OPENCODE_KEY_3 }}
+          RAW_KEY_4: ${{ secrets.OPENCODE_KEY_4 }}
           FORCE_AUDIT: ${{ github.event.inputs.force || 'false' }}
         run: |
           export OPENCODE_API_KEY="$(printf '%s' "${RAW_KEY_1:-}" | tr -dc '\041-\176')"
+          export AUDITOR_KEYS_CSV="$(printf '%s,%s,%s,%s' "${RAW_KEY_1:-}" "${RAW_KEY_2:-}" "${RAW_KEY_3:-}" "${RAW_KEY_4:-}" | tr -dc '\041-\176,')"
           git config user.name "rbops-auditor"
           git config user.email "rbops-bot@users.noreply.github.com"
           ADDED_COUNT=0
@@ -1779,20 +1783,36 @@ jobs:
                           "Each item must be an object with keys: component (lowercase kebab-case), tier (1 or 2), layer (1..6), title (concise spec)."
                       )
                   raw_out = ""
-                  for mdl in ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "opencode/glm-5.3-flash-free", "opencode/beam-free"]:
-                      try:
-                          res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=90)
-                          if res.returncode == 0 and "[" in res.stdout:
-                              raw_out = res.stdout
-                              break
-                      except Exception:
-                          continue
-                  m = re.search(r"\[.*\]", raw_out, re.S)
-                  if m:
-                      try:
-                          items = json.loads(m.group(0))
-                      except Exception:
-                          items = []
+                  key_pool = [k for k in os.environ.get("AUDITOR_KEYS_CSV", "").split(",") if k] or [os.environ.get("OPENCODE_API_KEY", "")]
+                  models = ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "opencode/glm-5.3-flash-free", "opencode/beam-free"]
+                  dec = json.JSONDecoder()
+                  items = []
+                  for ki, k in enumerate(key_pool):
+                      env_k = dict(os.environ, OPENCODE_API_KEY=k)
+                      for mdl in models:
+                          try:
+                              res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=60, env=env_k)
+                              out_txt = res.stdout or ""
+                              parsed = []
+                              for pos in [i for i, ch in enumerate(out_txt) if ch == "["]:
+                                  try:
+                                      val, _ = dec.raw_decode(out_txt[pos:])
+                                      if isinstance(val, list) and val and isinstance(val[0], dict):
+                                          parsed = val
+                                          break
+                                  except Exception:
+                                      continue
+                              if parsed:
+                                  items = parsed
+                                  raw_out = out_txt
+                                  break
+                              print(f"[auditor] key#{ki+1} {mdl} rc={res.returncode} len={len(out_txt)}", file=__import__("sys").stderr)
+                          except Exception as ex:
+                              print(f"[auditor] key#{ki+1} {mdl} err={ex}", file=__import__("sys").stderr)
+                              continue
+                      if items:
+                          break
+                  if items:
                       idx = len(phases) + 1
                       pkg_dir = Path("target-repo/packages")
                       existing_dirs = {p.name for p in pkg_dir.iterdir() if p.is_dir()} if pkg_dir.exists() else set()
