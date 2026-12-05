@@ -100,21 +100,50 @@ fn compact_instruction(instruction: &Instruction, offset: usize) -> String {
 
 /// Renders `chunk` as disassembly.
 pub fn render(chunk: &Chunk) -> String {
-    let mut out = String::new();
+    render_with_labels(chunk, false)
+}
 
-    let _ = writeln!(
-        out,
-        "; redblue bytecode v{}",
-        crate::bytecode::FORMAT_VERSION
-    );
+fn render_with_labels(chunk: &Chunk, labels: bool) -> String {
+    let mut out = format!("; redblue bytecode v{}\n", crate::bytecode::FORMAT_VERSION);
     let _ = writeln!(out, "; constants: {}", chunk.constants.len());
     for (index, constant) in chunk.constants.iter().enumerate() {
         let _ = writeln!(out, ";   [{index}] {constant}");
     }
     let _ = writeln!(out);
 
-    render_blocks(&mut out, chunk, &chunk.main);
+    render_blocks(&mut out, chunk, &chunk.main, labels);
     out
+}
+
+/// Renders `chunk` as disassembly with every in-range jump target given a
+/// label, and each jump's comment naming the label it goes to.
+///
+/// This is what `rb disasm` prints. The constant pool and the block headers are
+/// exactly those [`render`] prints. The per-instruction comments are those of
+/// [`render`] with each jump's comment rewritten to name the `Lxxxx:` label it
+/// goes to (`to Lxxxx`, or `to Lxxxx (end of block)` for a jump to the block's
+/// instruction count). Those `Lxxxx:` lines are the one addition, so a reader can
+/// follow a branch without counting offsets.
+pub fn render_annotated(chunk: &Chunk) -> String {
+    render_with_labels(chunk, true)
+}
+
+/// Which offsets in `block` are the target of a jump, including the offset one
+/// past the last instruction.
+fn jump_targets(block: &Block) -> Vec<bool> {
+    let mut targets = vec![false; block.code.len() + 1];
+    for instruction in &block.code {
+        if matches!(
+            instruction.opcode,
+            Opcode::Jump | Opcode::JumpIfFalse | Opcode::MightFail
+        ) {
+            let target = instruction.arg as usize;
+            if target < targets.len() {
+                targets[target] = true;
+            }
+        }
+    }
+    targets
 }
 
 /// A block still to render, and where it lands in the output.
@@ -133,7 +162,7 @@ struct Pending<'a> {
 /// The pending blocks are held in a `Vec` rather than in a call frame per level,
 /// so the cost is the tree and not the machine's stack. Output is identical
 /// either way; only the bookkeeping differs.
-fn render_blocks(out: &mut String, chunk: &Chunk, main: &Block) {
+fn render_blocks(out: &mut String, chunk: &Chunk, main: &Block, labels: bool) {
     let mut pending = vec![Pending {
         block: main,
         path: "main".to_string(),
@@ -157,8 +186,25 @@ fn render_blocks(out: &mut String, chunk: &Chunk, main: &Block) {
         }
         write_block_header(out, &path, block);
 
+        let targets = if labels {
+            jump_targets(block)
+        } else {
+            Vec::new()
+        };
         for (offset, instruction) in block.code.iter().enumerate() {
-            out.push_str(&render_instruction(chunk, block, offset, instruction));
+            if labels && targets.get(offset).copied().unwrap_or(false) {
+                let _ = writeln!(out, "L{offset:04}:");
+            }
+            out.push_str(&render_instruction(
+                chunk,
+                block,
+                offset,
+                instruction,
+                labels,
+            ));
+        }
+        if labels && targets.get(block.code.len()).copied().unwrap_or(false) {
+            let _ = writeln!(out, "L{:04}:  ; end of block", block.code.len());
         }
 
         for (index, child) in block.blocks.iter().enumerate().rev() {
@@ -197,13 +243,14 @@ fn render_instruction(
     block: &Block,
     offset: usize,
     instruction: &Instruction,
+    labels: bool,
 ) -> String {
     let opcode = instruction.opcode;
     let mut line = format!("{offset:04}  {:<MNEMONIC_WIDTH$}", opcode.name());
 
     write_operands(&mut line, instruction);
 
-    let _ = write!(line, "  ; {}", describe(chunk, block, instruction));
+    let _ = write!(line, "  ; {}", describe(chunk, block, instruction, labels));
 
     line.push('\n');
     line
@@ -240,7 +287,7 @@ fn write_operands(line: &mut String, instruction: &Instruction) {
 /// The trailing comment: the source line the instruction came from, then what
 /// each operand names when it names something, then where a value is out of
 /// range.
-fn describe(chunk: &Chunk, block: &Block, instruction: &Instruction) -> String {
+fn describe(chunk: &Chunk, block: &Block, instruction: &Instruction, labels: bool) -> String {
     let mut clauses = Vec::new();
 
     if instruction.opcode.takes_constant_index() {
@@ -293,18 +340,26 @@ fn describe(chunk: &Chunk, block: &Block, instruction: &Instruction) -> String {
         clauses.push("end of a `might fail` region".to_string());
     }
 
-    if matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIfFalse) {
+    if matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIfFalse)
+        || (labels && instruction.opcode == Opcode::MightFail)
+    {
         let target = instruction.arg as usize;
         if target == block.code.len() {
             // A jump to one past the last instruction is how a loop or an `if`
             // at the end of a block leaves it. It is a target, not a defect.
-            clauses.push("end of block".to_string());
+            if labels {
+                clauses.push(format!("to L{target:04} (end of block)"));
+            } else {
+                clauses.push("end of block".to_string());
+            }
         } else if target > block.code.len() {
             clauses.push(format!(
                 "target {} is outside this block's {} instructions",
                 instruction.arg,
                 block.code.len()
             ));
+        } else if labels {
+            clauses.push(format!("to L{target:04}"));
         }
     }
 

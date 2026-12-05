@@ -330,6 +330,20 @@ pub fn run_cli() {
                         process::exit(1);
                     }
                 }
+                // `rb disasm` with no path. Without this arm the name falls
+                // through to the file-runner and tries to execute a file
+                // literally named `disasm`, reporting an Io error instead of
+                // the usage. The `3` arm below handles the file form.
+                "dis" => {
+                    eprintln!("Error: `rb dis` needs a bytecode file, as in `rb dis hello.rbc`");
+                    process::exit(1);
+                }
+                "disasm" => {
+                    eprintln!(
+                        "Error: `rb disasm` needs a .rb or .rbc file, as in `rb disasm hello.rb`"
+                    );
+                    process::exit(1);
+                }
                 _ => {
                     if let Err(rendered) = run_file_with_diagnostic(cmd) {
                         report(&rendered);
@@ -407,8 +421,8 @@ pub fn run_cli() {
                         process::exit(1);
                     }
                 }
-                "dis" => {
-                    if let Err(message) = dis_command(path) {
+                "dis" | "disasm" => {
+                    if let Err(message) = dis_or_disasm(cmd, path) {
                         eprintln!("{}", message);
                         process::exit(1);
                     }
@@ -781,6 +795,38 @@ fn vm_command(path: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// `rb disasm <file.rb|file.rbc>` — annotated disassembly with labeled jumps.
+///
+/// A `.rb` source file is compiled in memory first, so the listing can be read
+/// without writing a `.rbc` beside it. A `.rbc` file is decoded as-is. Either
+/// way the same [`Chunk`] is handed to the annotated renderer, so the two
+/// inputs print the same text for the same program.
+fn disasm_command(path: &str) -> Result<(), String> {
+    let chunk = if path.ends_with(".rbc") {
+        let bytes = fs::read(path).map_err(|e| Error::Io(e.to_string()).to_string())?;
+        bytecode::Chunk::decode(&bytes).map_err(|e| e.to_string())?
+    } else if path.ends_with(".rb") {
+        let text = fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()).to_string())?;
+        bytecode::compile_source(&text).map_err(|e| e.render(&text, Some(path)))?
+    } else {
+        return Err(format!(
+            "Error: {path} is neither Redblue source (.rb) nor bytecode (.rbc)"
+        ));
+    };
+
+    print!("{}", bytecode::disassemble_annotated(&chunk));
+    Ok(())
+}
+
+/// Dispatches the two disassembly spellings to their renderer.
+fn dis_or_disasm(command: &str, path: &str) -> Result<(), String> {
+    if command == "dis" {
+        dis_command(path)
+    } else {
+        disasm_command(path)
+    }
+}
+
 /// The version heading every CLI surface prints, read from the crate.
 ///
 /// `--version`, `version` and the first line of `help` all go through this one
@@ -815,6 +861,7 @@ fn print_help() {
     );
     println!("  rb compile <file> [-o out.rbc]  Compile to bytecode");
     println!("  rb dis <file.rbc>  Disassemble bytecode");
+    println!("  rb disasm <file.rb|file.rbc>  Annotated disassembly with labeled jumps");
     println!("  rb vm <file.rbc>  Run bytecode");
     println!("  rb bootstrap [out-dir]  Build the release compiler with the self-hosted compiler");
     println!("  rb bootstrap [out-dir] --compiler <file>  Build a compiler other than bootstrap/compiler.rb");
@@ -832,6 +879,7 @@ fn print_help() {
     println!("  rb lint examples/hello.rb");
     println!("  rb compile examples/hello.rb -o hello.rbc");
     println!("  rb dis hello.rbc");
+    println!("  rb disasm hello.rb");
     println!("  rb vm hello.rbc");
 }
 
