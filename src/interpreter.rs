@@ -2894,14 +2894,20 @@ impl Vm {
                     // must not be an import of whichever file happens to be at
                     // `modules/<name>.rb`.
                     let pinned = self.pins.module(&item.name)?;
-                    if let Some(path) = module_file_in(&self.root, pinned.as_deref(), &item.name) {
+                    // A module the program declares owns its name: an import
+                    // uses the declaration rather than a same-named file. This
+                    // is what makes a bundle run the code it embedded even when
+                    // a sibling `modules/` directory is still present.
+                    if self.context.declared_modules.contains_key(&item.name) {
+                        // Nothing to load; the declaration is already live.
+                    } else if let Some(path) =
+                        module_file_in(&self.root, pinned.as_deref(), &item.name)
+                    {
                         // The path is there but may not be readable: that is an
                         // Io error, not a miss, so it is reported rather than
                         // folded into the "cannot find" below.
                         self.load_module(&path, &item.name)?;
-                    } else if !self.context.declared_modules.contains_key(&item.name)
-                        && !stdlib::is_module(&item.name)
-                    {
+                    } else if !stdlib::is_module(&item.name) {
                         return Err(Error::Runtime(
                             format!("Cannot find module '{}'", item.name),
                             self.span(),
