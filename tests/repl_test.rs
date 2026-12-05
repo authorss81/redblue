@@ -2535,3 +2535,122 @@ fn edge_bare_theme_reports_the_missing_name_and_keeps_the_session_usable() {
         .assert_stdout_lacks("Theme set to")
         .assert_stdout_lacks("panicked");
 }
+
+/// `.help` draws its command table inside a box-drawing card, so the menu is a
+/// panel rather than a wall of text. The frame is Unicode when the terminal can
+/// draw it.
+#[test]
+fn edge_help_renders_inside_a_unicode_card() {
+    let s = session_with_env(
+        ":help\n:quit\n",
+        &[("REDBLUE_ASCII", "0"), ("TERM", "xterm-256color")],
+    );
+
+    s.assert_exited_ok()
+        .assert_stdout_contains("╭")
+        .assert_stdout_contains("╰")
+        .assert_stdout_contains("│")
+        .assert_stdout_contains("Redblue REPL Commands:");
+}
+
+/// The same card degrades to ASCII when the terminal cannot draw the box
+/// glyphs: `+`, `-` and `|`, and no Unicode frame anywhere in the output.
+#[test]
+fn edge_help_falls_back_to_an_ascii_card() {
+    let s = session_with_env(
+        ":help\n:quit\n",
+        &[("REDBLUE_ASCII", "1"), ("TERM", "xterm-256color")],
+    );
+
+    s.assert_exited_ok()
+        .assert_stdout_contains("+- Redblue REPL Commands:")
+        .assert_stdout_contains("\n+- Redblue REPL Commands:")
+        .assert_stdout_lacks(">>> +-")
+        .assert_stdout_lacks("╭")
+        .assert_stdout_lacks("│")
+        .assert_stdout_lacks("╰");
+}
+
+/// A card in a piped session starts on a line of its own.
+///
+/// The prompt is written before the line is read and a pipe does not echo the
+/// Enter that ended it, so a card printed straight after the prompt put its
+/// top-left corner after `>>> ` while every following row began at column zero —
+/// a frame whose left border did not line up. The whole card has to start where
+/// the terminal's next line starts.
+#[test]
+fn edge_a_piped_card_starts_on_a_fresh_line() {
+    let s = session_with_env(
+        ":help\n:vars\n:quit\n",
+        &[("REDBLUE_ASCII", "0"), ("TERM", "xterm-256color")],
+    );
+
+    s.assert_exited_ok()
+        .assert_stdout_contains("\n╭")
+        .assert_stdout_lacks(">>> ╭")
+        .assert_stdout_lacks(">>> │");
+    assert_eq!(
+        s.count_stdout("\n╭"),
+        2,
+        "both the help and the vars card begin a line of their own\nstdout:\n{}",
+        s.stdout
+    );
+}
+
+/// `.vars` draws its bindings inside the same card, and with `NO_COLOR=1` the
+/// frame and its content carry no ANSI escape at all.
+#[test]
+fn edge_vars_renders_inside_a_card_without_ansi_when_no_color() {
+    let s = session_with_env(
+        "set x to 41\n:vars\n:quit\n",
+        &[
+            ("NO_COLOR", "1"),
+            ("REDBLUE_ASCII", "0"),
+            ("TERM", "xterm-256color"),
+        ],
+    );
+
+    s.assert_exited_ok()
+        .assert_stdout_contains("╭")
+        .assert_stdout_contains("╰")
+        .assert_stdout_contains("│   x = 41")
+        .assert_stdout_lacks("\u{1b}[");
+}
+
+/// A text binding with an embedded newline is split into separate bordered rows
+/// instead of letting the raw newline punch an unframed line through the card.
+#[test]
+fn edge_vars_frames_a_multiline_value_inside_the_card() {
+    let s = session_with_env(
+        "set s to \"a\\nb\"\n:vars\n:quit\n",
+        &[
+            ("NO_COLOR", "1"),
+            ("REDBLUE_ASCII", "0"),
+            ("TERM", "xterm-256color"),
+        ],
+    );
+
+    s.assert_exited_ok()
+        .assert_stdout_contains("│   s = a")
+        .assert_stdout_contains("│ b")
+        .assert_stdout_contains("╰");
+}
+
+/// A text binding holding a bidi override is escaped by the card rather than
+/// written raw, so `.vars` cannot let the value reorder the frame around it.
+#[test]
+fn edge_vars_escapes_a_bidi_override_inside_the_card() {
+    let s = session_with_env(
+        "set s to \"a\\u202E b\"\n:vars\n:quit\n",
+        &[
+            ("NO_COLOR", "1"),
+            ("REDBLUE_ASCII", "0"),
+            ("TERM", "xterm-256color"),
+        ],
+    );
+
+    s.assert_exited_ok()
+        .assert_stdout_contains("│   s = a\\u{202e} b")
+        .assert_stdout_lacks("\u{202e}")
+        .assert_stdout_contains("╰");
+}

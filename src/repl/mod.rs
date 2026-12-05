@@ -3429,20 +3429,28 @@ impl Repl {
         Ok(())
     }
 
+    /// Writes a card for this session.
+    ///
+    /// The leading newline follows standard input (an echoed Enter already put
+    /// the cursor on the next line) while the width follows standard output
+    /// (the window being fit belongs to the terminal the card is drawn into).
+    /// [`render::card`] takes both facts, so a piped stdin beside a terminal
+    /// stdout still produces a card bounded by the window.
+    fn print_card(&self, title: &str, lines: &[String]) {
+        print!("{}", render::card(title, lines));
+    }
+
     fn print_help(&self) {
-        println!(
-            "{}",
-            self.style.paint(Paint::Heading, "Redblue REPL Commands:")
-        );
-        println!();
         // Every line of this list comes from the one table the parser accepts
         // commands in, aliases included. It was written out separately, so `:q`,
         // `:h`, `:hist`, `:v`, `:f`, `:cls`, `:l`, `:s` and `:i` all worked and
-        // none of them was documented.
-        for line in ReplCommand::help_lines() {
-            println!("{}", line);
-        }
-        println!();
+        // none of them was documented. The card is the frame around that table:
+        // the table stays the one authority on what a command is called, and the
+        // frame only draws around what it produced. The title is deliberately
+        // plain text: the card measures and truncates it by terminal cells, and
+        // an ANSI sequence has no width, so painting it here would break the
+        // frame at a narrow terminal.
+        self.print_card("Redblue REPL Commands:", &ReplCommand::help_lines());
         // The second sigil is parsed by [`ReplCommand::parse`] and completed by
         // the completer, so a table that lists only `:` leaves half of what the
         // REPL answers to unexplained. One sentence says it once rather than
@@ -3513,15 +3521,10 @@ impl Repl {
     }
 
     fn print_variables(&self) {
-        let Some(lines) = self.variable_lines() else {
-            println!("No variables defined.");
-            return;
-        };
-
-        println!("Variables:");
-        for line in lines {
-            println!("{}", line);
-        }
+        let lines = self
+            .variable_lines()
+            .unwrap_or_else(|| vec!["No variables defined.".to_string()]);
+        self.print_card("Variables:", &lines);
     }
 
     /// The session bindings a user-facing listing shows: everything except the

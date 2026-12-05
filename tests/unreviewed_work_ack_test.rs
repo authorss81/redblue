@@ -182,7 +182,7 @@ const ACKNOWLEDGED: &[(&str, &str)] = &[
     ("ce44070bffa608dec7188ad7ea856fa45ceba3f6", "resume phase-134: adopt preserved work. Carries unreviewed code (+519/-53, 12 files, +152/-1 under src/). Deliberately not rewritten; kept so HEAD's ancestry stays intact. Pinned by SHA now that phase-134 is no longer the phase under review, so the pipeline's in-flight subject rule does not cover its delivery commit."),
     ("82684213a7397b7947c49eeda783b713497f13e4", "resume phase-130: adopt WIP checkpoint. Carries unreviewed code (+382/-15, 6 files, +6/-6 under src/). Deliberately not rewritten; kept so HEAD's ancestry stays intact. Pinned by SHA now that phase-130 is no longer the phase under review, so the pipeline's in-flight subject rule does not cover its delivery commit."),
     ("6c554db9329c05f88b462149e98fc9e98c9b77dc", "resume phase-145: adopt preserved work. Carries unreviewed code (+803/-26, 9 files, +486/-23 under src/). Deliberately not rewritten; kept so HEAD's ancestry stays intact. Pinned by SHA now that phase-145 is no longer the phase under review, so the pipeline's in-flight subject rule does not cover its delivery commit."),
-    ("e7988ef0f7c51b1aa727bb355d5080f6fb0b6a32", "resume phase-148: adopt preserved work. Carries unreviewed code (+3356/-26, 12 files, +1569/-24 under src/). Deliberately not rewritten; kept so HEAD's ancestry stays intact. Pinned by SHA now that phase-148 is no longer the phase under review, so the pipeline's in-flight subject rule does not cover its delivery commit."),
+    ("3de03f86101ef6087d6123cdfd631bc0431d252d", "resume phase-148: adopt preserved work. Re-created on top of the v0.8.1 release bump (9db483b) from e7988ef, whose SHA left HEAD when the delivery was rebuilt; `git show --numstat` confirms this commit carries exactly the same unreviewed code (+3356/-26, 12 files, +1569/-24 under src/), and `git diff e7988ef 3de03f8` touches only Cargo.toml/Cargo.lock (the version bump). Deliberately not rewritten; kept so HEAD's ancestry stays intact. Pinned by SHA now that phase-148 is no longer the phase under review, so the pipeline's in-flight subject rule does not cover its delivery commit."),
     // The two below are invisible to a shallow `git log`, which is how phase-083
     // undercounted this shape as thirteen. Recorded so the count cannot drift.
     ("e26659d49097210a2d1ab8abecc97d61698afebe", "resume phase-048: adopt preserved work. Carries unreviewed code (+1223/-16, 8 files, +120 lines under src/). Deliberately not rewritten. Visible only on a complete history: a shallow `git log main` does not reach it."),
@@ -221,6 +221,44 @@ const ACKNOWLEDGED: &[(&str, &str)] = &[
     // anyway rather than special-cased, so the rule stays one rule.
     ("3fbf7396de1d2355267ddcfda9a40a00277a4687", "rbops: phase-078 audit the checkpoint ancestry of main instead of commenting on it. Carries no unreviewed code: +654/-0 across 2 files, both under tests/ (the phase-078 audit and its acknowledgement data). Acknowledged because the selector is a case-insensitive substring test on `checkpoint`; deliberately not rewritten."),
 ];
+
+/// A delivery commit the pipeline re-created on a new parent, and the evidence
+/// that it still carries the delivery it replaced.
+///
+/// [`ACKNOWLEDGED`] can pin only the SHA that is on HEAD, so when the pipeline
+/// rebuilds a delivery onto a new parent the entry is re-pointed. That re-point
+/// is not self-certifying: the entry's prose *said* the two commits carried the
+/// same unreviewed code, and nothing checked it. This is that claim as data, so
+/// [`edge_a_rebuilt_delivery_carries_exactly_the_delivery_it_replaced`] can run
+/// the same `git show --numstat` and `git diff` and fail the audit if the
+/// re-created commit anywhere carries different code.
+struct RebuiltDelivery {
+    /// The commit on HEAD, pinned in [`ACKNOWLEDGED`].
+    current: &'static str,
+    /// The delivery commit that left HEAD when the pipeline rebuilt it.
+    replaced: &'static str,
+    /// The delta the acknowledgement records, checked against `git show`.
+    added: usize,
+    deleted: usize,
+    files: usize,
+    src_added: usize,
+    src_deleted: usize,
+}
+
+/// The rebuilt deliveries this history contains.
+///
+/// One entry, because one delivery was rebuilt here: phase-148's work was
+/// re-created on the v0.8.1 release bump, and the release bump is the only
+/// difference the audit permits between the two commits.
+const REBUILT_DELIVERIES: &[RebuiltDelivery] = &[RebuiltDelivery {
+    current: "3de03f86101ef6087d6123cdfd631bc0431d252d",
+    replaced: "e7988ef0f7c51b1aa727bb355d5080f6fb0b6a32",
+    added: 3356,
+    deleted: 26,
+    files: 12,
+    src_added: 1569,
+    src_deleted: 24,
+}];
 
 /// The subject prefixes that identify the delivery commits of the phases whose
 /// work is in flight.
@@ -1085,6 +1123,51 @@ fn describe(scan: &Scan, acknowledged: &[(&str, &str)]) -> String {
     s
 }
 
+/// The `(added, deleted, files, src_added, src_deleted)` totals in a
+/// `git show --numstat` body.
+///
+/// A binary file's counts are `-`, which are counted as a file but add nothing
+/// to either line total. A line that is not the three columns `--numstat`
+/// promises is an error rather than a zero, because reading a malformed line as
+/// zero is how a delta could silently shrink.
+fn numstat_totals(numstat: &str) -> Result<(usize, usize, usize, usize, usize), String> {
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+    let mut files = 0usize;
+    let mut src_added = 0usize;
+    let mut src_deleted = 0usize;
+    for line in numstat.lines().filter(|line| !line.trim().is_empty()) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.len() != 3 {
+            return Err(format!(
+                "`git show --numstat` line is not <add>\\t<del>\\t<path>: {line:?}"
+            ));
+        }
+        files += 1;
+        let (a, d) = (fields[0], fields[1]);
+        let in_src = fields[2].starts_with("src/");
+        if a != "-" {
+            let count = a
+                .parse::<usize>()
+                .map_err(|e| format!("added count {a:?} is not a number: {e}"))?;
+            added += count;
+            if in_src {
+                src_added += count;
+            }
+        }
+        if d != "-" {
+            let count = d
+                .parse::<usize>()
+                .map_err(|e| format!("deleted count {d:?} is not a number: {e}"))?;
+            deleted += count;
+            if in_src {
+                src_deleted += count;
+            }
+        }
+    }
+    Ok((added, deleted, files, src_added, src_deleted))
+}
+
 /// The audit, against this repository's `HEAD`.
 fn audit_head() -> Result<(Scan, String), String> {
     ensure_full_history()?;
@@ -1192,6 +1275,104 @@ fn edge_phase_078_commits_are_ancestors_of_head_not_absent() {
              phase-078 on it; if this has genuinely become true the history was rewritten, \
              which AGENTS.md forbids — find out what happened before updating this test."
         );
+    }
+}
+
+/// A delivery the pipeline re-created carries exactly the unreviewed code of the
+/// delivery it replaced, and the acknowledgement's recorded delta is that
+/// commit's real `git show --numstat`.
+///
+/// The acknowledgement list can pin only the SHA that is on HEAD, so when the
+/// pipeline rebuilds a delivery onto a new parent the entry must be re-pointed.
+/// That is exactly the point at which prose could certify itself: an entry can
+/// *say* the two commits carry the same code while the re-created one carries
+/// something else. This test runs the git commands instead of trusting the
+/// sentence, so the audit stays red until the equivalence is real.
+#[test]
+fn edge_a_rebuilt_delivery_carries_exactly_the_delivery_it_replaced() {
+    ensure_full_history().expect("this history must be complete before it is measured");
+    let log = check_history(
+        is_shallow().expect("the clone's depth must be readable"),
+        read_head_log(),
+    )
+    .expect("HEAD's history must be readable");
+
+    for delivery in REBUILT_DELIVERIES {
+        assert!(
+            log.lines()
+                .any(|line| line.starts_with(&format!("{}\t", delivery.current))),
+            "{} is pinned as a rebuilt delivery but `git log HEAD` does not contain it",
+            delivery.current
+        );
+        assert!(
+            ACKNOWLEDGED.iter().any(|(sha, _)| *sha == delivery.current),
+            "{} is a rebuilt delivery on HEAD and must be acknowledged by its SHA",
+            delivery.current
+        );
+        assert!(
+            !ACKNOWLEDGED
+                .iter()
+                .any(|(sha, _)| *sha == delivery.replaced),
+            "{} was replaced by {} and left HEAD; keeping its stale entry would fail the \
+             stale check",
+            delivery.replaced,
+            delivery.current
+        );
+
+        let present = git(&[
+            "cat-file",
+            "-e",
+            &format!("{}^{{commit}}", delivery.replaced),
+        ]);
+        assert!(
+            present.is_ok(),
+            "{} is the delivery {} replaced, and the audit cannot verify the equivalence \
+             without it: {}",
+            delivery.replaced,
+            delivery.current,
+            present.unwrap_err()
+        );
+
+        let numstat = git(&["show", "--numstat", "--format=", delivery.current])
+            .expect("the re-created delivery's numstat must be readable");
+        let totals = numstat_totals(&numstat).expect("`git show --numstat` must be parseable");
+        assert_eq!(
+            totals,
+            (
+                delivery.added,
+                delivery.deleted,
+                delivery.files,
+                delivery.src_added,
+                delivery.src_deleted
+            ),
+            "{} must carry exactly the delta its acknowledgement records",
+            delivery.current
+        );
+
+        let diff_names = git(&["diff", "--name-only", delivery.replaced, delivery.current])
+            .expect("the delivery rebuild diff must be readable");
+        let mut changed: Vec<&str> = diff_names.lines().filter(|line| !line.is_empty()).collect();
+        changed.sort_unstable();
+        assert_eq!(
+            changed,
+            vec!["Cargo.lock", "Cargo.toml"],
+            "a rebuilt delivery may differ from the one it replaced only in the release bump's \
+             manifests, or it may carry code no reviewer saw: {} -> {}",
+            delivery.replaced,
+            delivery.current
+        );
+
+        let diff = git(&["diff", "--unified=0", delivery.replaced, delivery.current])
+            .expect("the delivery rebuild diff must be readable");
+        for line in diff.lines() {
+            let changed_line = (line.starts_with('+') && !line.starts_with("+++"))
+                || (line.starts_with('-') && !line.starts_with("---"));
+            assert!(
+                !changed_line || line.contains("version = "),
+                "the only lines a rebuilt delivery may change are version lines, and this one \
+                 is not: {line:?}"
+            );
+        }
     }
 }
 
