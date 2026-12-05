@@ -2893,10 +2893,14 @@ def populate_ops_common(
                 old_by_id = {p.get("id"): p for p in old_data.get("phases", []) if isinstance(p, dict) and p.get("id")}
                 for np in phases_obj.get("phases", []):
                     op = old_by_id.get(np.get("id"))
-                    if op and op.get("status") in ("completed", "blocked"):
+                    if op and op.get("status") in ("completed", "blocked", "deferred_upstream", "blocked_permanent"):
                         for k in ("status", "attempts", "reopened_count", "upstream_issue_number", "upstream_issue_url"):
                             if k in op:
                                 np[k] = op[k]
+                seed_ids = {p.get("id") for p in phases_obj.get("phases", []) if isinstance(p, dict)}
+                for op in old_data.get("phases", []):
+                    if isinstance(op, dict) and op.get("id") and op.get("id") not in seed_ids:
+                        phases_obj.setdefault("phases", []).append(op)
                 phases_obj["pending"] = sum(1 for p in phases_obj.get("phases", []) if p.get("status") == "pending")
                 phases_obj["completed"] = sum(1 for p in phases_obj.get("phases", []) if p.get("status") == "completed")
             except Exception:
