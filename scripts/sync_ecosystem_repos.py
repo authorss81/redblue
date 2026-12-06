@@ -855,32 +855,46 @@ run_phase() {
     # to catch shallow code, missing edge cases, and production-readiness gaps.
     local round=1
     local max_rounds=3
+    local review_clean=0
+    local last_rlog=""
     while [ "$round" -le "$max_rounds" ]; do
         log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
+        last_rlog="$rlog"
         : > "$rlog"
         local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps."
         if toolchain_ok; then
             RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
+        else
+            review_clean=1
+            break
         fi
         if grep -q "VERDICT: CLEAN" "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+            review_clean=1
             break
         fi
-        # If Gate 1 was already green and reviewer couldn't run (offline/empty), don't loop needlessly
-        if [ "$gate_ok" -eq 1 ] && [ ! -s "$rlog" ]; then
-            break
-        fi
+        local before_fp after_fp
+        before_fp="$(git -C "$TARGET_REPO" status --porcelain; git -C "$TARGET_REPO" diff --stat 2>/dev/null || true)"
         local gate_out
         gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
         local fix_msg="Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
 $gate_out
 $(tail -n 40 "$rlog" 2>/dev/null || true)
 Ensure ops-core/verify.sh $target_name exits 0 cleanly."
-        if toolchain_ok; then
-            RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
+        RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
+        after_fp="$(git -C "$TARGET_REPO" status --porcelain; git -C "$TARGET_REPO" diff --stat 2>/dev/null || true)"
+        if [ "$before_fp" = "$after_fp" ]; then
+            log "REVIEW_NOOP: Fix round $round did not modify any files in $TARGET_REPO — refusing silent pass."
+            break
         fi
         round=$((round + 1))
     done
+
+    if [ "$review_clean" -ne 1 ] && grep -qE '\\[(BLOCKER|CRITICAL)\\]' "${last_rlog:-/dev/null}" 2>/dev/null; then
+        log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL] review findings; refusing to ship."
+        mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        return 1
+    fi
 
     if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
         log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
@@ -1894,20 +1908,23 @@ jobs:
                           f"for domain(s): {dom_hint}. Strictly prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages from Rust (crates.io), Python (PyPI), Go, Node (npm), or C. "
                           f"Exclude all of: {json.dumps(excl)}. "
                           "Each item must be an object with keys: package (lowercase snake_case), domain (one of sys/web/net/data/math/ai/crypto/media/cli), "
-                          "title (short), port_from (e.g. 'crates.io/semver' or 'PyPI/chardet'), required_functions (array of 3-5 snake_case function names)."
+                          "title (short), port_from (e.g. 'crates.io/semver' or 'PyPI/chardet'), goal (detailed 2-3 sentence spec naming invariants, error handling, and boundary/security edge cases), "
+                          "required_functions (array of 4-6 snake_case functions), accept (array of 3-4 concrete test/edge-case acceptance criteria)."
                       )
                   elif track == "app":
                       existing_titles = {str(p.get("title") or "").strip() for p in phases}
                       prompt = (
                           f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {need_new} new real-world Redblue CLI/TUI/server applications "
                           f"porting proven MIT/Apache/BSD tools. Exclude all of: {json.dumps(excl)} and titles: {json.dumps(sorted(existing_titles)[-40:])}. "
-                          "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise distinct specification)."
+                          "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise distinct specification), "
+                          "goal (detailed 2-3 sentence architecture/edge-case spec), accept (array of 3-4 concrete acceptance criteria)."
                       )
                   else:
                       prompt = (
                           f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {min(5, batch_size)} next bottom-up OS kernel/driver/VFS/userland/QEMU "
                           f"phases for Redblue OS (rbos). Exclude all of: {json.dumps(excl)}. "
-                          "Each item must be an object with keys: component (lowercase kebab-case), tier (1 or 2), layer (1..6), title (concise spec)."
+                          "Each item must be an object with keys: component (lowercase kebab-case), tier (1 or 2), layer (1..6), title (concise spec), "
+                          "goal (detailed technical spec), accept (array of 2-3 concrete acceptance criteria)."
                       )
                   raw_out = ""
                   key_pool = [k for k in os.environ.get("AUDITOR_KEYS_CSV", "").split(",") if k] or [os.environ.get("OPENCODE_API_KEY", "")]
@@ -1969,16 +1986,18 @@ jobs:
                                   continue
                               reqs = [str(f) for f in (it.get("required_functions") or []) if isinstance(f, str)][:6]
                               title = str(it.get("title") or cname).strip()
+                              goal_txt = str(it.get("goal") or f"Implement pure-Redblue package '{cname}' ({cid}) with complete boundary/error handling.").strip()
+                              acc_extra = [str(a) for a in (it.get("accept") or []) if isinstance(a, str)][:4]
                               phases.append({
                                   "id": f"pkg-{dom_tag}-{idx:03d}",
                                   "package": cname,
                                   "concept_id": cid,
                                   "title": title,
-                                  "goal": f"Implement pure-Redblue package '{cname}' ({cid})",
+                                  "goal": goal_txt,
                                   "accept": [
                                       f"ops-core/verify.sh {cname} exits 0",
                                       "Required functions implemented: " + ", ".join(reqs)
-                                  ],
+                                  ] + acc_extra,
                                   "status": "pending",
                                   "timeout_min": 90
                               })
@@ -2004,7 +2023,15 @@ jobs:
                               existing_titles = {str(p.get("title") or "").strip() for p in phases}
                               if not re.match(r"^[a-z][a-z0-9_-]{2,40}$", app_name) or title in existing_titles:
                                   continue
-                              phases.append({"id": f"app-{idx:03d}", "app": app_name, "title": title, "status": "pending", "timeout_min": 120})
+                              phases.append({
+                                  "id": f"app-{idx:03d}",
+                                  "app": app_name,
+                                  "title": title,
+                                  "goal": str(it.get("goal") or title).strip(),
+                                  "accept": [f"ops-core/verify.sh {app_name} exits 0"] + [str(a) for a in (it.get("accept") or []) if isinstance(a, str)][:4],
+                                  "status": "pending",
+                                  "timeout_min": 120
+                              })
                               existing_targets.add(app_name)
                               added.append(f"{app_name}:{idx:03d}")
                               idx += 1
@@ -2140,7 +2167,7 @@ def nightly_sweep_yml(ops_repo: str, target_repo: str, track: str) -> str:
               [ -f "$tf" ] || continue
               NAME=$(basename "$tf" .rb)
               echo "--- Verifying $NAME ---"
-              rb test "$tf" || rb run "$tf" || FAILED+=("$NAME")
+              (cd target-repo/sim && (rb test "tests/$(basename "$tf")" || rb run "tests/$(basename "$tf")")) || FAILED+=("$NAME")
               COMPLETED=$((COMPLETED + 1))
             done
           elif [ "__TRACK__" = "rean" ]; then
@@ -2196,6 +2223,7 @@ jobs:
             sudo cp /tmp/redblue-src/target/release/rb /usr/local/bin/rb
             sudo chmod +x /usr/local/bin/rb
           fi
+__INSTALL_LEAN4__
 
       - name: Run Resumable Sweep with Checkpoint
         env:
@@ -2225,10 +2253,27 @@ __SWEEP_BODY__
           git push origin main || true
           [ "${#FAILED[@]}" -eq 0 ] || { echo "Failures: ${FAILED[*]}"; exit 1; }
 """
+    install_lean4 = ""
+    if track == "rean":
+        install_lean4 = """
+      - name: Cache Lean 4 Toolchain (elan)
+        uses: actions/cache@v4
+        with:
+          path: ~/.elan
+          key: elan-lean4-stable-${{ runner.os }}
+
+      - name: Install Real Lean 4 Toolchain (elan + lean4:stable)
+        run: |
+          if ! command -v lean >/dev/null 2>&1 && [ ! -x "$HOME/.elan/bin/lean" ]; then
+            curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+"""
     return (
         tmpl.replace("__OPS_REPO__", ops_repo)
         .replace("__TARGET_REPO__", target_repo)
         .replace("__SWEEP_BODY__", sweep_body.strip("\n"))
+        .replace("__INSTALL_LEAN4__", install_lean4)
     )
 
 
