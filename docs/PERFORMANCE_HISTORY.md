@@ -26,6 +26,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | **176** | *SIMD Vectorization (AVX2/NEON)*| Matrix dot products, vector addition, array filters | *Pending S17* | *Pending S17* | Target: $\ge 8.0\times$ | Target: $+87.5\%$ | Exact 64-bit float precision |
 | **177** | *Direct Threaded Dispatch VM* | Bytecode interpreter dispatch loop overhead | *Pending S17* | *Pending S17* | Target: $\ge 2.2\times$ | Target: $+55.0\%$ | Instruction trace equivalence |
 | **178** | *Cranelift Native JIT Machine Codegen*| Full native execution of hot loops & functions | *Pending S17* | *Pending S17* | Target: $\ge 15.0\times$ | Target: $+93.3\%$ | Fixed-point bootstrap identical |
+| **149** | *Value Layout Compression* | Runtime stack slots, lists and records | `size_of::<Value>() = 112` | `size_of::<Value>() = 16` | **$7.0\times$ smaller** | **−85.7% bytes/value** | 3,747 tests identical; bytecode unchanged |
 
 ---
 
@@ -75,3 +76,22 @@ When executing any optimization phase, the agent must adhere to the following pr
    cmp stage1_unoptimized.rbc stage2_optimized.rbc
    ```
 3. **Append Entry to This File**: Update the table in Section 2 and append the reproduction snippet to Section 3 of `docs/PERFORMANCE_HISTORY.md`.
+
+### Phase 149: Value Layout Compression
+* **Optimization Mechanism**:
+  Moved every `Value` payload wider than one machine word behind a `Box`
+  (`Text`, `Builtin`, `Function`, `Object`, `Date`, `Duration`, `Decimal`). The
+  enum's inline payload is now one word; the discriminant brings the enum to 16
+  bytes, down from 112. Bytecode and observable answers are unchanged.
+* **Hardware**: GitHub Actions `ubuntu-latest` runner (x86_64).
+* **Measured Sizes (same tree, back-to-back probe)**:
+  ```bash
+  cargo test --test phase_149_value_size_test edge_value_is_at_most_sixteen_bytes
+  # before: size_of::<Value>() = 112
+  # after:  size_of::<Value>() = 16
+  ```
+* **Semantic Invariant**: `cargo test` — 3,747 passed, 0 failed, 102 binaries
+  plus doc tests. No compiler/codegen change, so bytecode is byte-identical by
+  construction.
+* **Gap**: an 8-byte NaN-boxed word needs a manual tagged `u64` and a rewrite of
+  every pattern; 16 bytes is the safe-enum floor because `f64` has no niche.

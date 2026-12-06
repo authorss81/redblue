@@ -111,7 +111,10 @@ fn bench_workloads_compute_the_documented_literals() {
     assert_eq!(primes.answer, Value::Number(168.0), "primes below 1000");
 
     let concat = bench::run_workload("concat", 7, DEFAULT_BUDGET).expect("concat runs");
-    assert_eq!(concat.answer, Value::Text("ababababababab".to_string()));
+    assert_eq!(
+        concat.answer,
+        Value::Text(Box::new("ababababababab".to_string()))
+    );
 
     let lex = bench::run_workload("lex", 100, DEFAULT_BUDGET).expect("lex runs");
     assert_eq!(
@@ -153,7 +156,7 @@ fn edge_zero_size_completes_with_trivial_answers() {
     let cases: &[(&str, Value)] = &[
         ("fibonacci", Value::Number(0.0)),
         ("primes", Value::Number(0.0)),
-        ("concat", Value::Text(String::new())),
+        ("concat", Value::Text(Box::default())),
         ("lex", Value::Number(0.0)),
     ];
     for (name, expected) in cases {
@@ -187,7 +190,7 @@ fn edge_singleton_sizes_are_exact() {
         bench::run_workload("concat", 1, DEFAULT_BUDGET)
             .expect("concat once")
             .answer,
-        Value::Text("ab".to_string())
+        Value::Text(Box::new("ab".to_string()))
     );
     assert_eq!(
         bench::run_workload("lex", 1, DEFAULT_BUDGET)
@@ -1201,7 +1204,7 @@ fn edge_table_truncates_long_answers_by_display_width() {
     let row = bench::Measurement {
         workload: "concat",
         size: 60,
-        answer: Value::Text(long.clone()),
+        answer: Value::Text(Box::new(long.clone())),
         elapsed: Duration::from_millis(1),
     };
     let table = bench::render_table(&[row]);
@@ -1238,7 +1241,7 @@ fn edge_table_truncates_long_answers_by_display_width() {
     let row = bench::Measurement {
         workload: "concat",
         size: 10,
-        answer: Value::Text(exact.clone()),
+        answer: Value::Text(Box::new(exact.clone())),
         elapsed: Duration::from_millis(1),
     };
     let table = bench::render_table(&[row]);

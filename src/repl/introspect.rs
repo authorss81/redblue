@@ -1488,9 +1488,9 @@ mod tests {
         let cases: Vec<(Value, &str)> = vec![
             (Value::Nothing, "no value"),
             (Value::list(Vec::new()), "0 item(s)"),
-            (Value::Text(String::new()), "0 byte(s)"),
-            (Value::Text("héllo".to_string()), "6 byte(s)"),
-            (Value::Text("🙂".to_string()), "4 byte(s)"),
+            (Value::Text(Box::default()), "0 byte(s)"),
+            (Value::Text(Box::new("héllo".to_string())), "6 byte(s)"),
+            (Value::Text(Box::new("🙂".to_string())), "4 byte(s)"),
         ];
 
         for (value, shape) in cases {

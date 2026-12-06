@@ -48,7 +48,7 @@ fn number(n: f64) -> Value {
 }
 
 fn text(s: &str) -> Value {
-    Value::Text(s.to_string())
+    Value::Text(Box::new(s.to_string()))
 }
 
 fn list(items: Vec<Value>) -> Value {

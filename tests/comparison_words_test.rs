@@ -141,7 +141,7 @@ taken
 ";
     assert_eq!(
         eval(program),
-        Value::Text("not".to_string()),
+        Value::Text(Box::new("not".to_string())),
         "the word comparison forms did not parse, or parsed to the wrong operator"
     );
 }
@@ -549,7 +549,7 @@ taken
 ";
     assert_eq!(
         eval(program),
-        Value::Text("greater".to_string()),
+        Value::Text(Box::new("greater".to_string())),
         "only `x is greater` holds here, since equal is 7, less is 6 and than is 8"
     );
 

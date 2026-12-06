@@ -1856,7 +1856,7 @@ impl BytecodeVm {
         match self.constant(index)? {
             Constant::Nothing => Ok(Value::Nothing),
             Constant::YesNo(b) => Ok(Value::YesNo(b)),
-            Constant::Text(text) => Ok(Value::Text(text.clone())),
+            Constant::Text(text) => Ok(Value::Text(Box::new(text.clone()))),
             // Checked here rather than at decode, so that a number a file
             // carries as `NaN` is refused when a program uses it rather than
             // making an otherwise sound file unreadable.
@@ -2355,7 +2355,7 @@ impl BytecodeVm {
                             self.span(),
                         ));
                     };
-                    fields.insert(key.clone(), pair[1].clone());
+                    fields.insert(*key.clone(), pair[1].clone());
                 }
                 self.push(Value::record(fields));
                 self.advance(frame);
@@ -2367,7 +2367,7 @@ impl BytecodeVm {
                 for part in parts {
                     text.push_str(&part.to_string());
                 }
-                self.push(Value::Text(text));
+                self.push(Value::Text(Box::new(text)));
                 self.advance(frame);
                 Ok(())
             }
@@ -3561,7 +3561,7 @@ impl BytecodeVm {
             // leave the module's own function uncached — or refuse the import
             // outright when the local is not a function.
             let declared_function = if self.frames[frame].globals_only {
-                self.globals.get(declared).cloned()
+                self.globals.get(declared.as_str()).cloned()
             } else {
                 self.get_var(declared)
             };
@@ -3596,13 +3596,13 @@ impl BytecodeVm {
                     self.span(),
                 ));
             }
-            let Some(object) = self.objects.get_mut(object) else {
+            let Some(object) = self.objects.get_mut(object.as_str()) else {
                 return Err(Error::Runtime(
                     format!("lru_cache declaration names unknown object '{object}'"),
                     self.span(),
                 ));
             };
-            let Some(Value::Function(function)) = object.methods.get_mut(method) else {
+            let Some(Value::Function(function)) = object.methods.get_mut(method.as_str()) else {
                 return Err(Error::Runtime(
                     format!("lru_cache declaration '{method}' is not a method"),
                     self.span(),
@@ -3724,7 +3724,7 @@ impl BytecodeVm {
         // the walk below is the same one a direct `Type.method()` takes.
         let object_name = if spelled_object_name == "this" {
             match self.get_var(crate::value::THIS_TYPE_NAME) {
-                Some(Value::Text(type_name)) => type_name,
+                Some(Value::Text(type_name)) => *type_name,
                 _ => spelled_object_name.to_string(),
             }
         } else {
@@ -4092,7 +4092,7 @@ impl BytecodeVm {
             scope.insert("this".to_string(), receiver);
             scope.insert(
                 crate::value::THIS_TYPE_NAME.to_string(),
-                Value::Text(type_name),
+                Value::Text(Box::new(type_name)),
             );
             self.locals.push(scope);
         }
@@ -4124,7 +4124,7 @@ impl BytecodeVm {
     /// where the declaration is executed.
     fn make_function(&self, chunk: &Arc<Chunk>, path: &[u32], block: &Block) -> Value {
         let captured: Captured = self.locals.clone();
-        Value::Function(FunctionValue::new(
+        Value::Function(Box::new(FunctionValue::new(
             block.name.clone(),
             block.params.clone(),
             FunctionBody::Block {
@@ -4132,7 +4132,7 @@ impl BytecodeVm {
                 path: path.to_vec(),
             },
             Arc::new(captured),
-        ))
+        )))
     }
 
     /// `DEF_FUNCTION`: the closure whose body is `arg`'s block. The `STORE` the
@@ -4683,7 +4683,7 @@ impl BytecodeVm {
             // word `error`, which is what it bound before either of them existed.
             let bound = match handler.catch_kind {
                 Some(_) => failure_value(failure),
-                None => Value::Text("error".to_string()),
+                None => Value::Text(Box::new("error".to_string())),
             };
             self.locals
                 .last_mut()

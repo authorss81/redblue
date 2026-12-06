@@ -148,7 +148,7 @@ fn existing_import_forms_still_work() {
     );
     assert_eq!(
         eval("import json\njson.stringify(1)"),
-        Value::Text("1".to_string()),
+        Value::Text(Box::new("1".to_string())),
         "a builtin namespace should still import without an alias"
     );
 }
@@ -504,7 +504,7 @@ fn edge_multiple_assignment_values_are_full_expressions() {
 fn edge_multiple_assignment_binds_text_and_nothing() {
     assert_eq!(
         eval("set a, b to \"hello\", nothing\ngive back a"),
-        Value::Text("hello".to_string()),
+        Value::Text(Box::new("hello".to_string())),
         "a name may bind text"
     );
     assert_eq!(
@@ -695,7 +695,7 @@ give back caught * 10 + unbound
 fn edge_multiple_assignment_binds_unicode_names() {
     assert_eq!(
         eval("set café, naïve to \"drink\", \"simple\"\ngive back café + \" \" + naïve"),
-        Value::Text("drink simple".to_string()),
+        Value::Text(Box::new("drink simple".to_string())),
         "non-ASCII names should bind and read back in source order"
     );
 }

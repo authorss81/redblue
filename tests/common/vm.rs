@@ -40,7 +40,7 @@ impl Typed {
         match value {
             Value::Nothing => Typed::Nothing,
             Value::Number(n) => Typed::Number(*n),
-            Value::Text(s) => Typed::Text(s.clone()),
+            Value::Text(s) => Typed::Text(*s.clone()),
             Value::YesNo(b) => Typed::YesNo(*b),
             Value::List(items) => Typed::List(items.iter().map(Typed::of).collect()),
             Value::Record(fields) => {
@@ -51,7 +51,7 @@ impl Typed {
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
                 Typed::Record(entries)
             }
-            Value::Object(name, _) => Typed::Opaque(format!("Object {name}")),
+            Value::Object(object) => Typed::Opaque(format!("Object {}", object.name)),
             Value::Function(f) => Typed::Opaque(format!("Function {}", f.name)),
             Value::Builtin(name) => Typed::Opaque(format!("Builtin {name}")),
             Value::Date(date) => Typed::Opaque(format!("Date {date}")),
@@ -463,7 +463,7 @@ mod tests {
         let texts = Typed::List(vec![Typed::Text("5".to_string())]);
         assert_eq!(
             Value::list(vec![Value::Number(5.0)]).to_string(),
-            Value::list(vec![Value::Text("5".to_string())]).to_string(),
+            Value::list(vec![Value::Text(Box::new("5".to_string()))]).to_string(),
         );
         assert_ne!(numbers, texts);
         assert_eq!(numbers.tagged(), "list:[number:5]");
