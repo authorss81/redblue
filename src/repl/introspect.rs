@@ -17,7 +17,7 @@ use std::fmt;
 use crate::lexer::Lexer;
 use crate::parser::{Expr, Program, Statement, Stmt};
 use crate::stdlib;
-use crate::value::Value;
+use crate::value::{Value, ValueKind, ValueKindOption};
 
 /// Where a name comes from.
 ///
@@ -277,7 +277,7 @@ pub fn sighelp_lines(name: &str, session_function: Option<&Value>) -> Option<Vec
         return Some(lines);
     }
 
-    if let Some(Value::Function(function)) = session_function {
+    if let Some(ValueKind::Function(function)) = (session_function).kind() {
         let params = if function.params.is_empty() {
             "(none)".to_string()
         } else {
@@ -328,11 +328,11 @@ pub fn type_lines(value: &Value, definition: Option<&Definition>) -> Vec<String>
 /// The kind alone says `[1, 2]` is a list; the shape says it holds two items,
 /// which is the half a wrong guess about a value usually gets wrong.
 fn shape_of(value: &Value) -> String {
-    match value {
-        Value::List(items) => format!("{} item(s)", items.len()),
-        Value::Text(text) => format!("{} byte(s)", text.len()),
-        Value::Record(fields) => format!("{} field(s)", fields.len()),
-        Value::Nothing => "no value".to_string(),
+    match (value).kind() {
+        ValueKind::List(items) => format!("{} item(s)", items.len()),
+        ValueKind::Text(text) => format!("{} byte(s)", text.len()),
+        ValueKind::Record(fields) => format!("{} field(s)", fields.len()),
+        ValueKind::Nothing => "no value".to_string(),
         _ => "no size".to_string(),
     }
 }
@@ -1486,7 +1486,7 @@ mod tests {
     #[test]
     fn edge_type_describes_the_empty_values_and_counts_bytes() {
         let cases: Vec<(Value, &str)> = vec![
-            (Value::Nothing, "no value"),
+            (Value::Nothing(), "no value"),
             (Value::list(Vec::new()), "0 item(s)"),
             (Value::Text(Box::default()), "0 byte(s)"),
             (Value::Text(Box::new("héllo".to_string())), "6 byte(s)"),

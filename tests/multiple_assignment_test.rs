@@ -509,7 +509,7 @@ fn edge_multiple_assignment_binds_text_and_nothing() {
     );
     assert_eq!(
         eval("set a, b to \"hello\", nothing\ngive back b"),
-        Value::Nothing,
+        Value::Nothing(),
         "a name may bind nothing"
     );
 }
@@ -635,7 +635,7 @@ fn edge_multiple_assignment_binds_empty_values() {
     );
     assert_eq!(
         eval("set a, b, c to [], nothing, \"\"\ngive back b"),
-        Value::Nothing,
+        Value::Nothing(),
         "`nothing` should bind as nothing"
     );
     assert_eq!(

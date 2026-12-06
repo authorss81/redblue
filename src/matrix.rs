@@ -1,7 +1,7 @@
 use ndarray::Array2;
 
 use crate::error::{Error, Result, Span};
-use crate::value::{Fields, Value};
+use crate::value::{Fields, Value, ValueKind, ValueKindOption};
 
 pub const OBJECT_NAME: &str = "matrix";
 const ROWS_FIELD: &str = "rows";
@@ -24,7 +24,7 @@ pub fn is_matrix(name: &str, fields: &Fields) -> bool {
 }
 
 pub fn is_matrix_value(value: &Value) -> bool {
-    matches!(value, Value::Object(object) if is_matrix(&object.name, &object.fields))
+    matches!((value).kind(), ValueKind::Object(object) if is_matrix(&object.name, &object.fields))
 }
 
 fn failure(span: Span, message: impl Into<String>) -> Error {
@@ -36,13 +36,13 @@ fn shape_text(rows: usize, cols: usize) -> String {
 }
 
 fn whole(span: Span, value: &Value, what: &str) -> Result<usize> {
-    match value {
-        Value::Number(n)
+    match (value).kind() {
+        ValueKind::Number(n)
             if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= usize::MAX as f64 =>
         {
             Ok(*n as usize)
         }
-        Value::Number(n) => Err(failure(
+        ValueKind::Number(n) => Err(failure(
             span,
             format!(
                 "{what} must be a whole number of at least 0, got {}",
@@ -105,9 +105,9 @@ fn check_matmul_work(span: Span, left: &Array2<f64>, right: &Array2<f64>) -> Res
 }
 
 fn finite_number(span: Span, value: &Value) -> Result<f64> {
-    match value {
-        Value::Number(n) if n.is_finite() => Ok(*n),
-        Value::Number(n) => Err(failure(
+    match (value).kind() {
+        ValueKind::Number(n) if n.is_finite() => Ok(*n),
+        ValueKind::Number(n) => Err(failure(
             span,
             format!(
                 "Matrix values must be finite numbers, got {}",
@@ -137,7 +137,7 @@ fn decode_fields(span: Span, fields: &Fields) -> Result<Array2<f64>> {
         .ok_or_else(|| failure(span, "The matrix has no column count"))
         .and_then(|value| whole(span, value, "The matrix column count"))?;
     let expected = element_count(span, rows, cols)?;
-    let Value::List(items) = data_list(span, fields)? else {
+    let ValueKind::List(items) = (data_list(span, fields)?).kind() else {
         return Err(failure(span, "The matrix data is not a list"));
     };
     if items.len() != expected {
@@ -159,8 +159,8 @@ fn decode_fields(span: Span, fields: &Fields) -> Result<Array2<f64>> {
 }
 
 pub fn array_of(span: Span, value: &Value) -> Result<Array2<f64>> {
-    match value {
-        Value::Object(object) if is_matrix(&object.name, &object.fields) => {
+    match (value).kind() {
+        ValueKind::Object(object) if is_matrix(&object.name, &object.fields) => {
             decode_fields(span, &object.fields)
         }
         other => Err(failure(
@@ -193,15 +193,15 @@ pub fn text(name: &str, fields: &Fields) -> Option<String> {
     if !is_matrix(name, fields) {
         return None;
     }
-    let rows = match fields.get(ROWS_FIELD) {
-        Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
+    let rows = match (fields.get(ROWS_FIELD)).kind() {
+        Some(ValueKind::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
         _ => return None,
     };
-    let cols = match fields.get(COLS_FIELD) {
-        Some(Value::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
+    let cols = match (fields.get(COLS_FIELD)).kind() {
+        Some(ValueKind::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
         _ => return None,
     };
-    let Some(Value::List(items)) = fields.get(DATA_FIELD) else {
+    let Some(ValueKind::List(items)) = (fields.get(DATA_FIELD)).kind() else {
         return None;
     };
     if items.len() != rows.checked_mul(cols)? {
@@ -266,7 +266,7 @@ fn same_shape(span: Span, function: &str, left: &Array2<f64>, right: &Array2<f64
 }
 
 fn index_of(span: Span, value: &Value, len: usize, what: &str) -> Result<usize> {
-    let Value::Number(n) = value else {
+    let ValueKind::Number(n) = (value).kind() else {
         return Err(failure(span, format!("The {what} index must be a number")));
     };
     if !n.is_finite() || n.fract() != 0.0 {
@@ -388,7 +388,8 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             value_of(span, &Array2::eye(size))?
         }
         "matrix_from_lists" => {
-            let [Value::List(rows)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::List(rows)] = kinds.as_slice() else {
                 return Err(failure(span, format!("{name} requires a list of rows")));
             };
             if rows.is_empty() {
@@ -397,7 +398,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 let mut cols = None;
                 let mut flat = Vec::new();
                 for (row_number, row) in rows.iter().enumerate() {
-                    let Value::List(values) = row else {
+                    let ValueKind::List(values) = (row).kind() else {
                         return Err(failure(
                             span,
                             format!(

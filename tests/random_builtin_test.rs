@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 use std::process::Command;
 
-use redblue::{Error, Value};
+use redblue::{Error, Value, ValueKind};
 
 /// The seed most tests here pin. Fixed, so a failure is reproducible.
 const SEED: f64 = 12345.0;
@@ -65,13 +65,13 @@ fn draws_from(preamble: &str, expr: &str, count: usize) -> Vec<f64> {
          xs"
     );
     let list = eval(&source);
-    let Value::List(items) = list else {
+    let ValueKind::List(items) = (list).kind() else {
         panic!("the draw loop should answer a list, it answered {list}");
     };
     items
         .iter()
-        .map(|value| match value {
-            Value::Number(n) => *n,
+        .map(|value| match (value).kind() {
+            ValueKind::Number(n) => *n,
             other => panic!("every draw should be a number, one is {other:?}"),
         })
         .collect()
@@ -103,8 +103,8 @@ fn run_process(tag: &str, source: &str) -> String {
 #[test]
 fn random_honours_its_range_arguments() {
     for bound in [5.0, 0.0, -3.0, 1.0e6] {
-        let value = match eval(&format!("random({bound}, {bound})")) {
-            Value::Number(n) => n,
+        let value = match eval(&format!("random({bound}, {bound})")).into_kind() {
+            ValueKind::Number(n) => n,
             other => panic!("random({bound}, {bound}) should be a number, got {other:?}"),
         };
         assert_eq!(
@@ -318,7 +318,7 @@ fn edge_random_shuffle_permutes_its_input_for_every_seed() {
             "random_seed({seed})\nrandom_shuffle([\"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\"])"
         );
         let shuffled = eval(&source);
-        let Value::List(items) = shuffled else {
+        let ValueKind::List(items) = (shuffled).kind() else {
             panic!("random_shuffle should answer a list for seed {seed}, got {shuffled:?}");
         };
         let mut sorted: Vec<String> = items.iter().map(|value| value.to_string()).collect();
@@ -372,7 +372,7 @@ fn edge_random_shuffle_reaches_far_more_permutations_than_it_can() {
          end\n\
          seen"
     );
-    let Value::List(items) = eval(&source) else {
+    let ValueKind::List(items) = eval(&source).into_kind() else {
         panic!("the shuffle loop should answer a list");
     };
     assert_eq!(
@@ -382,7 +382,7 @@ fn edge_random_shuffle_reaches_far_more_permutations_than_it_can() {
         items.len()
     );
     for (index, value) in items.iter().enumerate() {
-        let Value::List(members) = value else {
+        let ValueKind::List(members) = (value).kind() else {
             panic!("shuffle {index} is not a list, it is {value:?}");
         };
         assert_eq!(
@@ -415,11 +415,11 @@ fn edge_random_shuffle_reaches_far_more_permutations_than_it_can() {
          end\n\
          seen"
     );
-    let Value::List(items) = eval(&shorter) else {
+    let ValueKind::List(items) = eval(&shorter).into_kind() else {
         panic!("the six-element shuffle loop should answer a list");
     };
     for (index, value) in items.iter().enumerate() {
-        let Value::List(members) = value else {
+        let ValueKind::List(members) = (value).kind() else {
             panic!("shuffle {index} is not a list, it is {value:?}");
         };
         assert_eq!(
@@ -452,7 +452,7 @@ fn edge_random_choice_reaches_every_element_of_the_list() {
          end\n\
          seen"
     ));
-    let Value::List(items) = list else {
+    let ValueKind::List(items) = (list).kind() else {
         panic!("the choice loop should answer a list, it answered {list:?}");
     };
     for item in items.iter() {
@@ -515,8 +515,8 @@ fn edge_random_refuses_the_arguments_it_cannot_use() {
     }
 
     // A negative range is ordinary: the draw lands in it.
-    let negative = match eval("random(-10, -5)") {
-        Value::Number(n) => n,
+    let negative = match eval("random(-10, -5)").into_kind() {
+        ValueKind::Number(n) => n,
         other => panic!("random(-10, -5) should be a number, got {other:?}"),
     };
     assert!(
@@ -561,8 +561,8 @@ fn edge_a_range_of_no_width_is_still_a_range() {
         Value::Number(5.0),
         "a width of one whole step has one whole member in it"
     );
-    let unit = match eval("random_number(1, 1)") {
-        Value::Number(n) => n,
+    let unit = match eval("random_number(1, 1)").into_kind() {
+        ValueKind::Number(n) => n,
         other => panic!("random_number(1, 1) should be a number, got {other:?}"),
     };
     assert_eq!(
@@ -574,7 +574,9 @@ fn edge_a_range_of_no_width_is_still_a_range() {
     // the width was computed as `max - min` rather than `max - min + 1`.
     let mut members = BTreeSet::new();
     for seed in 0..=64i64 {
-        if let Value::Number(n) = eval(&format!("random_seed({seed})\nrandom(0, 1)")) {
+        if let ValueKind::Number(n) =
+            eval(&format!("random_seed({seed})\nrandom(0, 1)")).into_kind()
+        {
             members.insert(n as i64);
         }
     }
@@ -604,7 +606,7 @@ fn edge_random_answers_a_whole_number_from_a_range_with_a_fractional_end() {
         let mut members = BTreeSet::new();
         for seed in 0..=2999i64 {
             let source = format!("random_seed({seed})\nrandom({lo}, {hi})");
-            let Value::Number(n) = eval(&source) else {
+            let ValueKind::Number(n) = eval(&source).into_kind() else {
                 panic!("random({lo}, {hi}) should be a number for seed {seed}");
             };
             assert_eq!(
@@ -654,7 +656,7 @@ fn edge_random_shuffle_keeps_every_repeated_member() {
         let shuffled = eval(&format!(
             "random_seed({seed})\nrandom_shuffle([1, 1, 2, 2, 2])"
         ));
-        let Value::List(items) = shuffled else {
+        let ValueKind::List(items) = (shuffled).kind() else {
             panic!("random_shuffle should answer a list, got {shuffled:?}");
         };
         let ones = items.iter().filter(|v| **v == Value::Number(1.0)).count();
@@ -673,7 +675,7 @@ fn edge_random_shuffle_keeps_every_repeated_member() {
 #[test]
 fn edge_random_choice_and_shuffle_carry_nested_values() {
     let chosen = eval("random_seed(5)\nrandom_choice([[1, [2, 3]], [4]])");
-    let Value::List(items) = chosen else {
+    let ValueKind::List(items) = (chosen).kind() else {
         panic!("random_choice should answer a list, got {chosen:?}");
     };
     assert!(
@@ -681,7 +683,7 @@ fn edge_random_choice_and_shuffle_carry_nested_values() {
         "random_choice must answer one whole member of the outer list, got {items:?}"
     );
     let shuffled = eval("random_seed(5)\nrandom_shuffle([[1, 2], [3, 4], [5, 6]])");
-    let Value::List(items) = shuffled else {
+    let ValueKind::List(items) = (shuffled).kind() else {
         panic!("random_shuffle should answer a list, got {shuffled:?}");
     };
     assert_eq!(
@@ -845,7 +847,7 @@ fn edge_random_seed_beyond_a_machine_integer_saturates_at_the_bound() {
         "9223372036854775807",
         "-9223372036854775808",
     ] {
-        let Value::Nothing = eval(&format!("random_seed({seed})")) else {
+        let ValueKind::Nothing = eval(&format!("random_seed({seed})")).into_kind() else {
             panic!("random_seed({seed}) should be accepted and answer nothing");
         };
     }
@@ -902,14 +904,16 @@ fn edge_random_reads_its_range_from_every_spelling_of_the_call() {
     let mut whole: BTreeSet<i64> = BTreeSet::new();
     let mut fraction: Vec<f64> = Vec::new();
     for seed in 0..=64i64 {
-        if let Value::Number(n) = eval(&format!("random_seed({seed})\nrandom()")) {
+        if let ValueKind::Number(n) = eval(&format!("random_seed({seed})\nrandom()")).into_kind() {
             assert!(
                 (0.0..=100.0).contains(&n),
                 "random() answered {n} for seed {seed}, outside the default range [0, 100]"
             );
             whole.insert(n as i64);
         }
-        if let Value::Number(n) = eval(&format!("random_seed({seed})\nrandom_number()")) {
+        if let ValueKind::Number(n) =
+            eval(&format!("random_seed({seed})\nrandom_number()")).into_kind()
+        {
             assert!(
                 (0.0..1.0).contains(&n),
                 "random_number() answered {n} for seed {seed}, outside the default \
@@ -934,7 +938,7 @@ fn edge_random_reads_its_range_from_every_spelling_of_the_call() {
     // out below ten.
     let mut die = BTreeSet::new();
     for seed in 0..=64i64 {
-        if let Value::Number(n) = eval(&format!("random_seed({seed})\nrandom(6)")) {
+        if let ValueKind::Number(n) = eval(&format!("random_seed({seed})\nrandom(6)")).into_kind() {
             assert!(
                 (0.0..=6.0).contains(&n),
                 "random(6) answered {n} for seed {seed}, outside the range [0, 6]"
@@ -951,7 +955,9 @@ fn edge_random_reads_its_range_from_every_spelling_of_the_call() {
 
     let mut tens: Vec<f64> = Vec::new();
     for seed in 0..=64i64 {
-        if let Value::Number(n) = eval(&format!("random_seed({seed})\nrandom_number(10)")) {
+        if let ValueKind::Number(n) =
+            eval(&format!("random_seed({seed})\nrandom_number(10)")).into_kind()
+        {
             assert!(
                 (0.0..10.0).contains(&n),
                 "random_number(10) answered {n} for seed {seed}, outside [0, 10)"
@@ -992,7 +998,9 @@ fn edge_random_draws_from_a_range_too_wide_to_count_exactly() {
     let wide = 1.0e16;
     let mut values: Vec<f64> = Vec::new();
     for seed in 0..=299i64 {
-        let Value::Number(n) = eval(&format!("random_seed({seed})\nrandom(0, {wide})")) else {
+        let ValueKind::Number(n) =
+            eval(&format!("random_seed({seed})\nrandom(0, {wide})")).into_kind()
+        else {
             panic!("random(0, {wide}) should answer a number for seed {seed}");
         };
         assert_eq!(
@@ -1032,7 +1040,7 @@ fn edge_random_draws_from_a_range_too_wide_to_count_exactly() {
     let mut signs = [0usize; 2];
     for seed in 0..=99i64 {
         let drawn = eval(&format!("random_seed({seed})\nrandom(-1e16, 1e16)"));
-        let Value::Number(n) = drawn else {
+        let ValueKind::Number(n) = drawn.into_kind() else {
             panic!("random(-1e16, 1e16) should answer a number for seed {seed}");
         };
         assert!(

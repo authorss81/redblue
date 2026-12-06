@@ -1,5 +1,5 @@
 use crate::testing::{TestError, TestResults};
-use crate::value::Value;
+use crate::value::{Value, ValueKind};
 use std::time::Instant;
 
 pub struct TestRunner {
@@ -285,19 +285,19 @@ pub fn assert_len<T: IntoIterator>(iter: T, expected_len: usize) -> Result<(), T
 pub fn assert_type<T: 'static>(value: &Value) -> Result<(), TestAssertionError> {
     use std::any::TypeId;
 
-    let value_type = match value {
-        Value::Nothing => TypeId::of::<()>(),
-        Value::Number(_) => TypeId::of::<f64>(),
-        Value::Text(_) => TypeId::of::<String>(),
-        Value::YesNo(_) => TypeId::of::<bool>(),
-        Value::List(_) => TypeId::of::<Vec<Value>>(),
-        Value::Record(_) => TypeId::of::<crate::value::Fields>(),
-        Value::Object(_) => TypeId::of::<Value>(),
-        Value::Function(_) => TypeId::of::<Value>(),
-        Value::Builtin(_) => TypeId::of::<Value>(),
-        Value::Date(_) => TypeId::of::<Value>(),
-        Value::Duration(_) => TypeId::of::<Value>(),
-        Value::Decimal(_) => TypeId::of::<Value>(),
+    let value_type = match (value).kind() {
+        ValueKind::Nothing => TypeId::of::<()>(),
+        ValueKind::Number(_) => TypeId::of::<f64>(),
+        ValueKind::Text(_) => TypeId::of::<String>(),
+        ValueKind::YesNo(_) => TypeId::of::<bool>(),
+        ValueKind::List(_) => TypeId::of::<Vec<Value>>(),
+        ValueKind::Record(_) => TypeId::of::<crate::value::Fields>(),
+        ValueKind::Object(_) => TypeId::of::<Value>(),
+        ValueKind::Function(_) => TypeId::of::<Value>(),
+        ValueKind::Builtin(_) => TypeId::of::<Value>(),
+        ValueKind::Date(_) => TypeId::of::<Value>(),
+        ValueKind::Duration(_) => TypeId::of::<Value>(),
+        ValueKind::Decimal(_) => TypeId::of::<Value>(),
     };
 
     let expected_type = TypeId::of::<T>();

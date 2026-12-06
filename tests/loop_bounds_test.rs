@@ -784,7 +784,7 @@ fn edge_a_loop_whose_body_says_nothing_still_runs_every_turn() {
         .expect("four turns is inside a cap of five");
     assert_eq!(
         outcome,
-        redblue::Value::Nothing,
+        redblue::Value::Nothing(),
         "a loop statement is worth nothing"
     );
 }

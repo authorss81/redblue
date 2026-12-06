@@ -1,4 +1,4 @@
-use crate::value::{Fields, FunctionValue, Value};
+use crate::value::{Fields, FunctionValue, Value, ValueKind, ValueKindOption};
 use std::collections::HashMap;
 
 /// The module names whose functions are registered as `module_function`
@@ -386,8 +386,8 @@ pub fn dotted_call_reaches(
 /// argument side alone, and a receiver that is not a list is refused by the
 /// receiver path rather than here.
 pub fn map_function(args: &[Value]) -> Result<&FunctionValue, String> {
-    match args {
-        [Value::Function(function)] => Ok(function),
+    match Value::kinds(args).as_slice() {
+        [ValueKind::Function(function)] => Ok(function),
         [] => Err("map requires a function, but no argument was given".to_string()),
         [one] => Err(format!("map requires a function, but was given {one}")),
         many => Err(format!(
@@ -404,8 +404,8 @@ pub fn map_function(args: &[Value]) -> Result<&FunctionValue, String> {
 /// message is what lets a caller tell which call was wrong when a program has
 /// several of them.
 pub fn list_function<'a>(operation: &str, args: &'a [Value]) -> Result<&'a FunctionValue, String> {
-    match args {
-        [Value::Function(function)] => Ok(function),
+    match Value::kinds(args).as_slice() {
+        [ValueKind::Function(function)] => Ok(function),
         [] => Err(format!(
             "{operation} requires a function, but no argument was given"
         )),
@@ -429,13 +429,13 @@ pub fn list_function<'a>(operation: &str, args: &'a [Value]) -> Result<&'a Funct
 /// and the second is the start value. That keeps `reduce(xs, f, start)`
 /// answering for every kind of start value, including a function seed.
 pub fn reduce_parts(args: &[Value]) -> Result<(&FunctionValue, Option<&Value>), String> {
-    match args {
-        [Value::Function(function)] => Ok((function, None)),
+    match Value::kinds(args).as_slice() {
+        [ValueKind::Function(function)] => Ok((function, None)),
         // This arm also matches two functions. The documented `reduce(xs, f,
         // start)` order takes precedence there, so a function-valued start is
         // read as the accumulator rather than refused.
-        [Value::Function(function), start] => Ok((function, Some(start))),
-        [start, Value::Function(function)] => Ok((function, Some(start))),
+        [ValueKind::Function(function), _] => Ok((function, args.get(1))),
+        [_, ValueKind::Function(function)] => Ok((function, args.first())),
         [] => Err("reduce requires a function, but no argument was given".to_string()),
         [one] => Err(format!("reduce requires a function, but was given {one}")),
         many => Err(format!(
@@ -1128,7 +1128,7 @@ pub fn module_of_builtin(name: &str) -> Option<&'static str> {
 /// name is resolved and is called by both engines.
 ///
 /// `None` means "wrong argument type or wrong argument count", and
-/// `Some(Value::Nothing)` means "the builtin ran and has no answer" — `sqrt` of
+/// `Some(Value::Nothing())` means "the builtin ran and has no answer" — `sqrt` of
 /// a negative number is the last case. It has no real answer, and handing back
 /// `NaN` would put a value into `Value::Number` that no comparison and no
 /// display can be trusted on.
@@ -1145,19 +1145,19 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         // `NaN` would be a `Value::Number` no comparison and no display can be
         // trusted on. It is *not* an error — the caller asked a well-formed
         // question and the answer is that there is no such number.
-        "sqrt" => match args.first()? {
-            Value::Number(n) => {
+        "sqrt" => match (args.first()?).kind() {
+            ValueKind::Number(n) => {
                 let root = n.sqrt();
                 if root.is_finite() {
                     Some(Value::Number(root))
                 } else {
-                    Some(Value::Nothing)
+                    Some(Value::Nothing())
                 }
             }
             _ => None,
         },
-        "pow" => match (args.first()?, args.get(1)?) {
-            (Value::Number(base), Value::Number(exponent)) => {
+        "pow" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
+            (ValueKind::Number(base), ValueKind::Number(exponent)) => {
                 let result = base.powf(*exponent);
                 // A negative base with a fractional exponent has no real answer,
                 // and an overflow has none that is finite. Both are refused the
@@ -1166,7 +1166,7 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
                 if result.is_finite() {
                     Some(Value::Number(result))
                 } else {
-                    Some(Value::Nothing)
+                    Some(Value::Nothing())
                 }
             }
             _ => None,
@@ -1174,17 +1174,17 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         "sin" => Some(args.first()?.unary("sin")),
         "cos" => Some(args.first()?.unary("cos")),
         "tan" => Some(args.first()?.unary("tan")),
-        "log" => match args.first()? {
-            Value::Number(n) if *n > 0.0 => Some(Value::Number(n.ln())),
-            _ => Some(Value::Nothing),
+        "log" => match (args.first()?).kind() {
+            ValueKind::Number(n) if *n > 0.0 => Some(Value::Number(n.ln())),
+            _ => Some(Value::Nothing()),
         },
-        "exp" => match args.first()? {
-            Value::Number(n) => {
+        "exp" => match (args.first()?).kind() {
+            ValueKind::Number(n) => {
                 let result = n.exp();
                 if result.is_finite() {
                     Some(Value::Number(result))
                 } else {
-                    Some(Value::Nothing)
+                    Some(Value::Nothing())
                 }
             }
             _ => None,
@@ -1192,34 +1192,34 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
 
         // Text functions
         "uppercase" => {
-            if let Value::Text(s) = args.first()? {
+            if let ValueKind::Text(s) = (args.first()?).kind() {
                 Some(Value::Text(Box::new(s.to_uppercase())))
             } else {
                 None
             }
         }
         "lowercase" => {
-            if let Value::Text(s) = args.first()? {
+            if let ValueKind::Text(s) = (args.first()?).kind() {
                 Some(Value::Text(Box::new(s.to_lowercase())))
             } else {
                 None
             }
         }
         "trim" => {
-            if let Value::Text(s) = args.first()? {
+            if let ValueKind::Text(s) = (args.first()?).kind() {
                 Some(Value::Text(Box::new(s.trim().to_string())))
             } else {
                 None
             }
         }
-        "split" => match (args.first()?, args.get(1)?) {
-            (Value::Text(text), Value::Text(by)) => Some(Value::list(
+        "split" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
+            (ValueKind::Text(text), ValueKind::Text(by)) => Some(Value::list(
                 // An empty separator would make every position a boundary and
                 // never advance, so it is the one input that has no answer here.
                 // This is a literal separator: `regex.split` is the pattern
                 // form, and `text.split` keeps its literal meaning.
                 if by.is_empty() {
-                    return Some(Value::Nothing);
+                    return Some(Value::Nothing());
                 } else {
                     text.split(by.as_str())
                         .map(|part| Value::Text(Box::new(part.to_string())))
@@ -1228,8 +1228,8 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
             )),
             _ => None,
         },
-        "join" => match (args.first()?, args.get(1)?) {
-            (Value::List(items), Value::Text(by)) => Some(Value::Text(Box::new(
+        "join" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
+            (ValueKind::List(items), ValueKind::Text(by)) => Some(Value::Text(Box::new(
                 items
                     .iter()
                     .map(ToString::to_string)
@@ -1243,37 +1243,57 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         // membership. The self-hosted compiler uses the list form on every
         // `skip_newlines` dispatch, so narrowing this to text broke the fixed point —
         // which is what caught it.
-        "contains" => match (args.first()?, args.get(1)?) {
-            (Value::Text(text), Value::Text(needle)) => {
+        "contains" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
+            (ValueKind::Text(text), ValueKind::Text(needle)) => {
                 Some(Value::YesNo(text.contains(needle.as_str())))
             }
-            (Value::List(items), value) => Some(Value::YesNo(items.contains(value))),
+            (ValueKind::List(items), _) => Some(Value::YesNo(items.contains(args.get(1)?))),
             _ => None,
         },
-        "starts_with" => match (args.first()?, args.get(1)?) {
-            (Value::Text(text), Value::Text(prefix)) => {
+        "starts_with" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
+            (ValueKind::Text(text), ValueKind::Text(prefix)) => {
                 Some(Value::YesNo(text.starts_with(prefix.as_str())))
             }
             _ => None,
         },
-        "ends_with" => match (args.first()?, args.get(1)?) {
-            (Value::Text(text), Value::Text(suffix)) => {
+        "ends_with" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
+            (ValueKind::Text(text), ValueKind::Text(suffix)) => {
                 Some(Value::YesNo(text.ends_with(suffix.as_str())))
             }
             _ => None,
         },
-        "replace" => match (args.first()?, args.get(1)?, args.get(2)?) {
-            (Value::Text(text), Value::Text(from), Value::Text(to)) if !from.is_empty() => Some(
-                Value::Text(Box::new(text.replace(from.as_str(), to.as_str()))),
-            ),
+        "replace" => match (
+            (args.first()?).kind(),
+            (args.get(1)?).kind(),
+            (args.get(2)?).kind(),
+        ) {
+            (ValueKind::Text(text), ValueKind::Text(from), ValueKind::Text(to))
+                if !from.is_empty() =>
+            {
+                Some(Value::Text(Box::new(
+                    text.replace(from.as_str(), to.as_str()),
+                )))
+            }
             _ => None,
         },
 
         // Type predicates
-        "is_number" => Some(Value::YesNo(matches!(args.first()?, Value::Number(_)))),
-        "is_text" => Some(Value::YesNo(matches!(args.first()?, Value::Text(_)))),
-        "is_list" => Some(Value::YesNo(matches!(args.first()?, Value::List(_)))),
-        "is_record" => Some(Value::YesNo(matches!(args.first()?, Value::Record(_)))),
+        "is_number" => Some(Value::YesNo(matches!(
+            (args.first()?).kind(),
+            ValueKind::Number(_)
+        ))),
+        "is_text" => Some(Value::YesNo(matches!(
+            (args.first()?).kind(),
+            ValueKind::Text(_)
+        ))),
+        "is_list" => Some(Value::YesNo(matches!(
+            (args.first()?).kind(),
+            ValueKind::List(_)
+        ))),
+        "is_record" => Some(Value::YesNo(matches!(
+            (args.first()?).kind(),
+            ValueKind::Record(_)
+        ))),
 
         // `length` has no arm here, and that is the point. It had one, and it
         // was dead: [`crate::runtime::builtin`] matches `"length" | "len"`
@@ -1290,15 +1310,15 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         // function is consulted. Redblue's lists are copy-on-write, so
         // `pop(xs)` answers the last item without shortening the list bound to
         // `xs`; `append("xs", value)` grows it. A valid item can itself be
-        // `Value::Nothing`, so the answer is produced in [`builtin`] before the
+        // `Value::Nothing()`, so the answer is produced in [`builtin`] before the
         // "no answer" sentinel below can rewrite it. An empty list is refused
         // there with its own message, and a value that is not a list falls
         // through to the argument refusal, which is also in [`builtin`]. A
         // second arm here would be unreachable, which is exactly how the old
         // duplicate `length` drifted out of agreement.
-        "to_list" => match args.first()? {
-            Value::List(_) => Some(args[0].clone()),
-            Value::Text(text) => Some(Value::list(
+        "to_list" => match (args.first()?).kind() {
+            ValueKind::List(_) => Some(args[0].clone()),
+            ValueKind::Text(text) => Some(Value::list(
                 text.split_whitespace()
                     .map(|word| Value::Text(Box::new(word.to_string())))
                     .collect(),
@@ -1347,14 +1367,14 @@ pub fn builtin(
     }
     // `pop` and `shift` answer the item at an end of any non-empty list. They
     // are handled here rather than in `builtin_function` because a valid answer
-    // can itself be `Value::Nothing`: `pop([nothing])` answers `nothing`, and
+    // can itself be `Value::Nothing()`: `pop([nothing])` answers `nothing`, and
     // the sentinel below would rewrite that valid answer as "has no answer".
     // An empty list is not a type error — the list is exactly the kind these
     // builtins accept, it simply has no item at the end being read. The generic
     // argument refusal would tell the reader the type was wrong, which is false,
     // so the empty list gets its own message naming the reason.
     if matches!(name, "pop" | "shift") {
-        if let Some(Value::List(items)) = args.first() {
+        if let Some(ValueKind::List(items)) = (args.first()).kind() {
             let item = if name == "pop" {
                 items.last()
             } else {
@@ -1369,19 +1389,19 @@ pub fn builtin(
             };
         }
     }
-    match builtin_function(name, args.to_vec()) {
-        // `Value::Nothing` out of `builtin_function` means the builtin ran and
+    match (builtin_function(name, args.to_vec())).kind() {
+        // `Value::Nothing()` out of `builtin_function` means the builtin ran and
         // has no answer to give — `sqrt` of a negative, `log` of zero, an
         // overflowing `pow`. At the language boundary that is an error naming
         // the function, never a number and never a silent `nothing`: the reason
         // is that a `Value::Number` must never hold a value no comparison can
         // settle, and a program that asked a question the language cannot answer
         // is owed the name of what it asked.
-        Some(Value::Nothing) => Err(crate::error::Error::Runtime(
+        Some(ValueKind::Nothing) => Err(crate::error::Error::Runtime(
             format!("{name} has no answer for these arguments"),
             span,
         )),
-        Some(value) => Ok(Some(value)),
+        Some(value) => Ok(Some(Value::from_kind(value))),
         // The higher-order list calls are registered builtins whose driver lives
         // in the engines, not in `builtin_function`. Handing them back as "no
         // builtin of that name" lets the engine answer them; the argument
@@ -1414,10 +1434,16 @@ fn text_utility_builtin(
 ) -> crate::error::Result<Option<Value>> {
     let answer = match name {
         "text_wrap" => {
-            let [Value::Text(text), width] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text), _] = kinds.as_slice() else {
                 return Err(text_utility_error(span, "wrap", "needs text and a width"));
             };
-            let width = text_utility_width(span, "wrap", width)?;
+            let width = text_utility_width(
+                span,
+                "wrap",
+                args.get(1)
+                    .ok_or_else(|| text_utility_error(span, "wrap", "needs text and a width"))?,
+            )?;
             Value::list(
                 wrap_text(text, width)
                     .into_iter()
@@ -1426,19 +1452,22 @@ fn text_utility_builtin(
             )
         }
         "text_diff" => {
-            let [Value::Text(old), Value::Text(new)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(old), ValueKind::Text(new)] = kinds.as_slice() else {
                 return Err(text_utility_error(span, "diff", "needs two texts"));
             };
             Value::Text(Box::new(unified_diff(span, old, new)?))
         }
         "text_dedent" => {
-            let [Value::Text(text)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text)] = kinds.as_slice() else {
                 return Err(text_utility_error(span, "dedent", "needs one text"));
             };
             Value::Text(Box::new(dedent_text(text)))
         }
         "text_template" => {
-            let [Value::Text(template), Value::Record(values)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(template), ValueKind::Record(values)] = kinds.as_slice() else {
                 return Err(text_utility_error(
                     span,
                     "template",
@@ -1448,37 +1477,66 @@ fn text_utility_builtin(
             Value::Text(Box::new(template_text(span, template, values)?))
         }
         "text_pad" => {
-            let [Value::Text(text), width, Value::Text(fill)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text), _, ValueKind::Text(fill)] = kinds.as_slice() else {
                 return Err(text_utility_error(
                     span,
                     "pad",
                     "needs text, a width and a fill",
                 ));
             };
-            let width = text_utility_width(span, "pad", width)?;
+            let width = text_utility_width(
+                span,
+                "pad",
+                args.get(1).ok_or_else(|| {
+                    text_utility_error(span, "pad", "needs text, a width and a fill")
+                })?,
+            )?;
             Value::Text(Box::new(pad_text(span, text, width, fill)?))
         }
         "text_align" => {
-            let [Value::Text(text), width, Value::Text(side)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text), _, ValueKind::Text(side)] = kinds.as_slice() else {
                 return Err(text_utility_error(
                     span,
                     "align",
                     "needs text, a width and a side",
                 ));
             };
-            let width = text_utility_width(span, "align", width)?;
+            let width = text_utility_width(
+                span,
+                "align",
+                args.get(1).ok_or_else(|| {
+                    text_utility_error(span, "align", "needs text, a width and a side")
+                })?,
+            )?;
             Value::Text(Box::new(align_text(span, text, width, side)?))
         }
         "text_slice" => {
-            let [Value::Text(text), start, length] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text), _, _] = kinds.as_slice() else {
                 return Err(text_utility_error(
                     span,
                     "slice",
                     "needs text, a start index and a length",
                 ));
             };
-            let start = text_index(span, "slice", "start", start)?;
-            let length = text_index(span, "slice", "length", length)?;
+            let start = text_index(
+                span,
+                "slice",
+                "start",
+                args.get(1).ok_or_else(|| {
+                    text_utility_error(span, "slice", "needs text, a start index and a length")
+                })?,
+            )?;
+            let length = text_index(
+                span,
+                "slice",
+                "length",
+                args.get(2).ok_or_else(|| {
+                    text_utility_error(span, "slice", "needs text, a start index and a length")
+                })?,
+            )?;
             let characters = text.chars().count();
             if start > characters {
                 return Err(text_utility_error(
@@ -1506,7 +1564,8 @@ fn text_utility_builtin(
             ))
         }
         "text_index_of" => {
-            let [Value::Text(text), Value::Text(needle)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text), ValueKind::Text(needle)] = kinds.as_slice() else {
                 return Err(text_utility_error(
                     span,
                     "index_of",
@@ -1522,11 +1581,12 @@ fn text_utility_builtin(
             }
             match text.find(needle.as_str()) {
                 Some(byte) => Value::Number(text[..byte].chars().count() as f64),
-                None => Value::Nothing,
+                None => Value::Nothing(),
             }
         }
         "text_last_index_of" => {
-            let [Value::Text(text), Value::Text(needle)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text), ValueKind::Text(needle)] = kinds.as_slice() else {
                 return Err(text_utility_error(
                     span,
                     "last_index_of",
@@ -1542,11 +1602,12 @@ fn text_utility_builtin(
             }
             match text.rfind(needle.as_str()) {
                 Some(byte) => Value::Number(text[..byte].chars().count() as f64),
-                None => Value::Nothing,
+                None => Value::Nothing(),
             }
         }
         "text_count" => {
-            let [Value::Text(text), Value::Text(needle)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text), ValueKind::Text(needle)] = kinds.as_slice() else {
                 return Err(text_utility_error(
                     span,
                     "count",
@@ -1579,8 +1640,10 @@ fn text_index(
     argument: &str,
     value: &Value,
 ) -> crate::error::Result<usize> {
-    match value {
-        Value::Number(number) if number.is_finite() && number.fract() == 0.0 && *number >= 0.0 => {
+    match (value).kind() {
+        ValueKind::Number(number)
+            if number.is_finite() && number.fract() == 0.0 && *number >= 0.0 =>
+        {
             if *number > usize::MAX as f64 {
                 return Err(text_utility_error(
                     span,
@@ -1590,7 +1653,7 @@ fn text_index(
             }
             Ok(*number as usize)
         }
-        Value::Number(_) => Err(text_utility_error(
+        ValueKind::Number(_) => Err(text_utility_error(
             span,
             name,
             &format!("the {argument} must be a whole number that is not negative"),
@@ -1640,8 +1703,8 @@ fn text_utility_width(
     name: &str,
     value: &Value,
 ) -> crate::error::Result<usize> {
-    match value {
-        Value::Number(number)
+    match (value).kind() {
+        ValueKind::Number(number)
             if number.is_finite()
                 && number.fract() == 0.0
                 && *number >= 1.0
@@ -1649,7 +1712,7 @@ fn text_utility_width(
         {
             Ok(*number as usize)
         }
-        Value::Number(_) => Err(text_utility_error(
+        ValueKind::Number(_) => Err(text_utility_error(
             span,
             name,
             &format!("the width must be a whole number between 1 and {MAX_TEXT_UTILITY_WIDTH}"),
@@ -2145,8 +2208,8 @@ fn regex_builtin(
             Ok(Value::YesNo(expression.is_match(text)))
         }
         "regex_capture" => {
-            let (text, pattern, group) = match args {
-                [Value::Text(text), Value::Text(pattern), Value::Number(group)] => {
+            let (text, pattern, group) = match Value::kinds(args).as_slice() {
+                [ValueKind::Text(text), ValueKind::Text(pattern), ValueKind::Number(group)] => {
                     (text, pattern, *group)
                 }
                 _ => {
@@ -2165,7 +2228,7 @@ fn regex_builtin(
             }
             let expression = regex_compile(span, pattern)?;
             let Some(captures) = expression.captures(text) else {
-                return Ok(Value::Nothing);
+                return Ok(Value::Nothing());
             };
             if group >= expression.captures_len() as f64 {
                 return Err(crate::error::Error::Runtime(
@@ -2184,12 +2247,12 @@ fn regex_builtin(
             // and answers `text("")`.
             match captures.get(group) {
                 Some(matched) => Ok(Value::Text(Box::new(matched.as_str().to_string()))),
-                None => Ok(Value::Nothing),
+                None => Ok(Value::Nothing()),
             }
         }
         "regex_replace" => {
-            let (text, pattern, replacement) = match args {
-                [Value::Text(text), Value::Text(pattern), Value::Text(replacement)] => {
+            let (text, pattern, replacement) = match Value::kinds(args).as_slice() {
+                [ValueKind::Text(text), ValueKind::Text(pattern), ValueKind::Text(replacement)] => {
                     (text, pattern, replacement)
                 }
                 _ => {
@@ -2218,7 +2281,7 @@ fn regex_builtin(
                     .collect(),
             ))
         }
-        _ => Ok(Value::Nothing),
+        _ => Ok(Value::Nothing()),
     }
 }
 
@@ -2235,8 +2298,8 @@ fn regex_text_and_pattern<'a>(
     name: &str,
     args: &'a [Value],
 ) -> crate::error::Result<(&'a str, &'a str)> {
-    match args {
-        [Value::Text(text), Value::Text(pattern)] => Ok((text, pattern)),
+    match Value::kinds(args).as_slice() {
+        [ValueKind::Text(text), ValueKind::Text(pattern)] => Ok((text, pattern)),
         _ => Err(regex_argument_error(span, name, "text and a pattern")),
     }
 }
@@ -2252,10 +2315,10 @@ fn regex_compile(span: crate::error::Span, pattern: &str) -> crate::error::Resul
 
 fn regex_match_value(text: &str, expression: &regex::Regex) -> Value {
     let Some(captures) = expression.captures(text) else {
-        return Value::Nothing;
+        return Value::Nothing();
     };
     let Some(whole) = captures.get(0) else {
-        return Value::Nothing;
+        return Value::Nothing();
     };
     let mut fields = Fields::new();
     fields.insert(
@@ -2277,7 +2340,7 @@ fn regex_match_value(text: &str, expression: &regex::Regex) -> Value {
                 .iter()
                 .map(|matched| match matched {
                     Some(matched) => Value::Text(Box::new(matched.as_str().to_string())),
-                    None => Value::Nothing,
+                    None => Value::Nothing(),
                 })
                 .collect(),
         ),
@@ -3490,46 +3553,46 @@ pub fn effectful_names_that_are_not_builtins() -> Vec<&'static str> {
 
 impl Value {
     fn abs(&self) -> Value {
-        match self {
-            Value::Number(n) => Value::Number(n.abs()),
-            Value::Decimal(decimal) => decimal
+        match (self).kind() {
+            ValueKind::Number(n) => Value::Number(n.abs()),
+            ValueKind::Decimal(decimal) => decimal
                 .absolute()
                 .map(|d| Value::Decimal(Box::new(d)))
-                .unwrap_or(Value::Nothing),
-            _ => Value::Nothing,
+                .unwrap_or(Value::Nothing()),
+            _ => Value::Nothing(),
         }
     }
 
     fn floor(&self) -> Value {
-        match self {
-            Value::Number(n) => Value::Number(n.floor()),
-            Value::Decimal(decimal) => Value::Decimal(Box::new(decimal.floor())),
-            _ => Value::Nothing,
+        match (self).kind() {
+            ValueKind::Number(n) => Value::Number(n.floor()),
+            ValueKind::Decimal(decimal) => Value::Decimal(Box::new(decimal.floor())),
+            _ => Value::Nothing(),
         }
     }
 
     fn ceil(&self) -> Value {
-        match self {
-            Value::Number(n) => Value::Number(n.ceil()),
-            Value::Decimal(decimal) => Value::Decimal(Box::new(decimal.ceil())),
-            _ => Value::Nothing,
+        match (self).kind() {
+            ValueKind::Number(n) => Value::Number(n.ceil()),
+            ValueKind::Decimal(decimal) => Value::Decimal(Box::new(decimal.ceil())),
+            _ => Value::Nothing(),
         }
     }
 
     fn round(&self) -> Value {
-        match self {
-            Value::Number(n) => Value::Number(n.round()),
-            Value::Decimal(decimal) => Value::Decimal(Box::new(decimal.round())),
-            _ => Value::Nothing,
+        match (self).kind() {
+            ValueKind::Number(n) => Value::Number(n.round()),
+            ValueKind::Decimal(decimal) => Value::Decimal(Box::new(decimal.round())),
+            _ => Value::Nothing(),
         }
     }
 
-    /// One of `sin`, `cos` or `tan`. A non-finite answer is `Value::Nothing`
+    /// One of `sin`, `cos` or `tan`. A non-finite answer is `Value::Nothing()`
     /// rather than a number no comparison can be trusted on, which is what
     /// `tan` of a pole has to be.
     fn unary(&self, what: &str) -> Value {
-        match self {
-            Value::Number(n) => {
+        match (self).kind() {
+            ValueKind::Number(n) => {
                 let result = match what {
                     "sin" => n.sin(),
                     "cos" => n.cos(),
@@ -3538,10 +3601,10 @@ impl Value {
                 if result.is_finite() {
                     Value::Number(result)
                 } else {
-                    Value::Nothing
+                    Value::Nothing()
                 }
             }
-            _ => Value::Nothing,
+            _ => Value::Nothing(),
         }
     }
 }

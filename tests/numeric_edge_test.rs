@@ -10,7 +10,7 @@
 
 use redblue::Error;
 use redblue::Value;
-use redblue::{expect_repeat_count, Span};
+use redblue::{expect_repeat_count, Span, ValueKind};
 
 /// Runs `source` through lexer → parser → VM and returns the value of its last
 /// statement.
@@ -227,8 +227,8 @@ fn edge_random_number_refuses_a_range_whose_width_overflows() {
         message
     );
     // An ordinary range is untouched.
-    match eval("random_number(1, 2)") {
-        Value::Number(n) => assert!((1.0..2.0).contains(&n), "got {}", n),
+    match eval("random_number(1, 2)").into_kind() {
+        ValueKind::Number(n) => assert!((1.0..2.0).contains(&n), "got {}", n),
         other => panic!("random_number(1, 2) should be a number, got {:?}", other),
     }
 }
@@ -257,7 +257,7 @@ fn edge_json_numbers_out_of_range_are_rejected() {
         "json.parse should say the number is not finite"
     );
     // The normal path is untouched.
-    assert_eq!(eval("set x to json.parse(\"1.5\")"), Value::Nothing);
+    assert_eq!(eval("set x to json.parse(\"1.5\")"), Value::Nothing());
     assert_eq!(eval("json.parse(\"42\")"), Value::Number(42.0));
 }
 
@@ -392,7 +392,7 @@ fn edge_sqrt_of_a_negative_number_has_no_answer() {
     let negative = vec![Value::Number(-1.0)];
     assert_eq!(
         redblue::stdlib::builtin_function("sqrt", negative),
-        Some(Value::Nothing),
+        Some(Value::Nothing()),
         "sqrt of a negative number must answer `nothing`, not NaN"
     );
     assert_eq!(
@@ -480,8 +480,8 @@ fn edge_a_literal_too_small_to_hold_is_the_number_zero() {
     assert_eq!(eval("1e-324"), Value::Number(0.0));
     assert_eq!(display(&eval("1e-324")), "0");
     // `5e-324` is the smallest positive double, so it does not underflow.
-    match eval("5e-324") {
-        Value::Number(n) => assert!(n > 0.0, "5e-324 underflowed to {}", n),
+    match eval("5e-324").into_kind() {
+        ValueKind::Number(n) => assert!(n > 0.0, "5e-324 underflowed to {}", n),
         other => panic!("5e-324 should be a number, got {:?}", other),
     }
     // Arithmetic underflows the same way, and only to the same one answer.

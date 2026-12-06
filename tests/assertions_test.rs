@@ -10,7 +10,7 @@ use redblue::testing::assertions::{
     assert_throws, assert_value_is_list, assert_value_is_number, assert_value_is_record,
     assert_value_is_text, assert_value_is_yes_no, assert_values_equal,
 };
-use redblue::Value;
+use redblue::{Value, ValueKind};
 
 const ASSERTION_SOURCE: &str = include_str!("../src/testing/assertions.rs");
 
@@ -124,7 +124,7 @@ fn probe_assert_value_is_record() -> Result<(), String> {
 
 fn probe_assert_value_is_text() -> Result<(), String> {
     ok(assert_value_is_text(&text("hi")))?;
-    fails(assert_value_is_text(&Value::Nothing))
+    fails(assert_value_is_text(&Value::Nothing()))
 }
 
 fn probe_assert_value_is_yes_no() -> Result<(), String> {
@@ -271,7 +271,7 @@ fn edge_type_mismatch_is_rejected_by_every_type_assertion() {
     // must reject all but its own variant, and each rejection must name what
     // it wanted.
     let values = [
-        Value::Nothing,
+        Value::Nothing(),
         number(1.0),
         text("1"),
         list(vec![]),
@@ -281,19 +281,19 @@ fn edge_type_mismatch_is_rejected_by_every_type_assertion() {
 
     let assertions: [(&str, TypeAssertion, Accepts); 5] = [
         ("number", assert_value_is_number, |v| {
-            matches!(v, Value::Number(_))
+            matches!((v).kind(), ValueKind::Number(_))
         }),
         ("text", assert_value_is_text, |v| {
-            matches!(v, Value::Text(_))
+            matches!((v).kind(), ValueKind::Text(_))
         }),
         ("list", assert_value_is_list, |v| {
-            matches!(v, Value::List(_))
+            matches!((v).kind(), ValueKind::List(_))
         }),
         ("yes/no", assert_value_is_yes_no, |v| {
-            matches!(v, Value::YesNo(_))
+            matches!((v).kind(), ValueKind::YesNo(_))
         }),
         ("record", assert_value_is_record, |v| {
-            matches!(v, Value::Record(_))
+            matches!((v).kind(), ValueKind::Record(_))
         }),
     ];
 

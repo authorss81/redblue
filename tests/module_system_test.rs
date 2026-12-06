@@ -25,7 +25,7 @@
 //! Every test runs the whole pipeline — lexer, parser, analyzer, VM — as
 //! `rb run` does, through [`redblue::run_source_value`].
 
-use redblue::{Error, Value};
+use redblue::{Error, Value, ValueKind};
 
 /// Runs the whole pipeline on `source` and returns the value of its last
 /// statement.
@@ -637,7 +637,7 @@ mod cli_flags {
 
     #[track_caller]
     fn cli_field<'a>(record: &'a Value, name: &str) -> &'a Value {
-        let Value::Record(fields) = record else {
+        let ValueKind::Record(fields) = (record).kind() else {
             panic!("expected a record, got {}", record.type_name());
         };
         fields
@@ -764,7 +764,7 @@ mod cli_flags {
         assert_eq!(cli_field(&parsed, "help"), &Value::YesNo(true));
         assert_eq!(
             cli_field(&parsed, "count"),
-            &Value::Nothing,
+            &Value::Nothing(),
             "help answers the declaration with no required-flag failure"
         );
 
@@ -923,12 +923,12 @@ mod cli_flags {
              give back sys.parse(options, []).usage",
         );
 
-        let before_text = match before {
-            Value::Text(text) => text,
+        let before_text = match (before).kind() {
+            ValueKind::Text(text) => text,
             other => panic!("usage should be text, got {}", other.type_name()),
         };
-        let after_text = match after {
-            Value::Text(text) => text,
+        let after_text = match (after).kind() {
+            ValueKind::Text(text) => text,
             other => panic!("usage should be text, got {}", other.type_name()),
         };
 
@@ -1271,7 +1271,7 @@ mod cli_flags {
             assert_eq!(cli_field(&parsed, "help"), &Value::YesNo(true));
             assert_eq!(
                 cli_field(&parsed, "count"),
-                &Value::Nothing,
+                &Value::Nothing(),
                 "help should skip the required flag even in value position"
             );
         }

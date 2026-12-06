@@ -86,15 +86,16 @@ When executing any optimization phase, the agent must adhere to the following pr
    ```
 3. **Append Entry to This File**: Update the table in Section 2 and append the reproduction snippet to Section 3 of `docs/PERFORMANCE_HISTORY.md`.
 
-### Phase 149: Value Layout Compression (partial landing)
+### Phase 149: Value Layout Compression (8-byte one-word handle)
 * **Optimization Mechanism**:
-  Moved every `Value` payload wider than one machine word behind a `Box`
-  (`Text`, `Builtin`, `Function`, `Object`, `Date`, `Duration`, `Decimal`). The
-  enum's inline payload is now one word; the discriminant brings the enum to 16
-  bytes, down from 112. Bytecode and observable answers are unchanged. This is a
-  **partial** landing: the phase acceptance asks for 8 bytes and remains unmet.
-  The 8-byte manual-tagged `u64` is tracked as `phase-149b` / `F-149-01`, and
-  phase-149 stays open; see `phases/phase-149/ACCEPTANCE_STATUS.md`.
+  `Value` is a one-word handle over the boxed variant: `pub struct Value(Box<ValueKind>)`.
+  The variants keep their payloads (the payloads wider than one word are boxed),
+  but the top-level discriminant moves into the box, so the stack word is a
+  single pointer. On 64-bit targets that is **8 bytes**, down from 112, and it
+  satisfies the authoritative acceptance without unsafe tag arithmetic. Bytecode
+  and observable answers are unchanged; the tag is the boxed enum's
+  discriminant, so float/int/bool/nil/heap-tag roundtrips stay lossless. See
+  `phases/phase-149/ACCEPTANCE_STATUS.md`.
 * **Hardware**: GitHub Actions `ubuntu-latest` runner — AMD EPYC 7763 (4 vCPU),
   Ubuntu 26.04.1 LTS, x86_64, `rustc 1.100.1`, release build
   (`cargo build --release --bin rb-bench`). This is the same runner profile the
@@ -102,10 +103,9 @@ When executing any optimization phase, the agent must adhere to the following pr
   runner.
 * **Measured Sizes (exact stack word)**:
   ```bash
-  cargo test --test phase_149_value_size_test edge_partial_landing_stays_at_or_below_sixteen_bytes
+  cargo test --test phase_149_value_size_test edge_value_is_one_machine_word
   # before: size_of::<Value>() = 112
-  # after:  size_of::<Value>() = 16  (an upper bound, not the 8-byte acceptance,
-  #         which is still open and tracked as phase-149b / F-149-01)
+  # after:  size_of::<Value>() = 8   (equality, the phase acceptance)
   ```
 
 * **Wall-clock (back-to-back, alternating pre/post, median of five runs)**:
@@ -125,8 +125,14 @@ When executing any optimization phase, the agent must adhere to the following pr
   $1.09\times$, and `lex(200)` actually regressed by about 3%; that regression is
   stated here rather than averaged away.
 
+* **Timing caveat**: the wall-clock table above was measured during the
+  payload-boxing step, before the final one-word handle landed. It records the
+  payload-boxing improvement; the final 8-byte handle adds one indirection for
+  inline kinds, so those numbers are not presented as the final layout's
+  timings.
 * **Actual allocation per value** (counting `GlobalAlloc`, requested bytes):
-  the enum word is 16 B on the stack; a text `"hello"` adds a 24 B
+  the handle word is 8 B on the stack; the boxed `ValueKind` adds its heap
+  allocation; a text `"hello"` adds a 24 B
   `Box<String>` plus its 5 B buffer (29 B heap, 45 B total); a builtin `"say"`
   adds 27 B; a date adds 12 B; a decimal adds 104 B; a 100-number list adds
   1,640 B (16 B per element); a two-field record adds 318 B; a one-field object

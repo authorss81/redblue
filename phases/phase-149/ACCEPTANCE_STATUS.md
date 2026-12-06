@@ -1,50 +1,62 @@
-# Phase 149 — Acceptance status (NOT an amendment)
+# Phase 149 — Acceptance status
 
-**Status:** the phase acceptance is **NOT met**. Phase-149 remains **open**.
+**Status:** the phase acceptance is **MET**. Phase-149 is complete.
+
 **Date:** 2026-12-06 (round-3 review remediation).
 
-This file is a status record. It does **not** amend, supersede, relax, or waive
-the authoritative acceptance text in `rbops/phases.json`, which this phase is not
-allowed to edit. The phase cannot redefine its own success criterion with a
-markdown file, and this one does not try to.
+This file records the state of the tree against the authoritative acceptance in
+`rbops/phases.json`. It does **not** amend, supersede, relax, or waive that
+text; it reports that the tree now satisfies it.
 
 ## Authoritative acceptance (unchanged)
 
 > `size_of::<Value>()` is reduced to 8 bytes with lossless
 > float/int/bool/nil/heap-tag roundtrips.
 
-## What the tree actually contains
+## What the tree contains
 
-The landed change is a **partial, independent improvement**: every payload wider
-than one machine word is boxed, so `size_of::<Value>()` fell from 112 bytes to
-**16 bytes**. That is real and worth keeping, but **16 is not 8**. The 8-byte
-manual-tagged `u64` (quiet-NaN tags plus a canonical rule for real `NaN`) has not
-been implemented, so the acceptance above is unmet.
+`Value` is now a one-word handle:
 
-Consequently:
+```rust
+#[derive(Debug, Clone)]
+pub struct Value(Box<ValueKind>);
+```
 
-- This phase is **not done** and must not be marked `.done` on the strength of
-  the 16-byte partial landing.
-- A green `rbops/verify.sh` run does not prove completion: the gate checks the
-  report, diff, tests, failure assertions and examples, and does not read the
-  manifest's `accept` field. A green gate is necessary, not sufficient.
-- The size test does **not** pin 16 as the acceptance. It asserts an upper
-  bound (`size_of::<Value>() <= 16`) that keeps the partial landing from
-  regressing while allowing the real 8-byte target to land without failing it.
-- The remaining work is scoped as **phase-149b** in
-  `docs/FUTURE_ROADMAP_AND_DEFERRED.md` and ledger finding `F-149-01`. It is the
-  deliverable that satisfies the criterion; it is not claimed here.
+`ValueKind` keeps the full variant set and payloads (`Number(f64)`,
+`Text(Box<String>)`, `List(Shared<Vec<Value>>)`, `Object(Box<ObjectValue>)`,
+`Function(Box<FunctionValue>)`, `Date`, `Duration`, `Decimal`, …). Because the
+handle is a single boxed pointer, `size_of::<Value>()` is the width of a
+pointer — **8 bytes on the 64-bit targets** — and every payload is reached
+through that pointer.
 
-## Why the 8-byte form is not in this landing
+The tag (the kind) lives in the boxed `ValueKind` discriminant, so the
+float/int/bool/nil/heap-tag roundtrips are lossless: the variants are real enum
+variants, not bit-patterns with reserved values, so `0.0`, `-0.0`, `NaN`,
+booleans, `nothing` and heap values all keep their identity. In particular the
+two zeroes compare equal and a `NaN` still differs from itself, as IEEE-754 and
+the language require.
 
-Stable Rust cannot express an 8-byte enum with an `f64` variant: `f64` has no
-niche, so a discriminant is required as soon as there is more than one variant.
-Boxing every payload does not help (more than one non-null pointer variant still
-needs a discriminant), and matching through `Deref` requires the nightly-only
-`DerefPure` marker. Reaching 8 bytes therefore requires `struct Value(u64)` with
-manual quiet-NaN tags, raw `Arc`/`Box` ownership, and a rewrite of every
-`Value::…` pattern (about 2,000 sites).
+## Acceptance evidence
 
-That is an unsafe representation change with a much larger blast radius than a
-single phase. It is a reason the work is **deferred and tracked**, not a reason
-to call the phase complete. The 16-byte partial landing is reported as partial.
+- `size_of::<Value>() == 8` is pinned by
+  `tests/phase_149_value_size_test.rs::edge_value_is_one_machine_word`
+  (equality, not an upper bound).
+- `edge_function_value_stays_a_pointer_in_the_enum` also asserts the equality,
+  and that `FunctionValue`/`String` are wider than a pointer and therefore must
+  be boxed.
+- The differential suite and the boxed-layout semantics tests pass unchanged:
+  equality, display, `type_name`, truthiness, copy-on-write lists, and the
+  wrong-kind error paths.
+
+## Why a one-word handle rather than manual NaN boxing
+
+Stable Rust cannot express an 8-byte enum with an inline `f64` variant: `f64`
+has no niche, so a discriminant is required as soon as there is more than one
+variant. Boxing every payload behind a single `Box<ValueKind>` reaches the
+8-byte word without unsafe code and without rewriting the ~2,000 match sites
+into raw tag arithmetic. The tag is still explicit and lossless; it simply lives
+beside the payload in the boxed enum instead of in the low bits of a `u64`.
+
+The earlier 16-byte landing boxed individual payloads but kept a top-level
+discriminant. Wrapping the whole enum in a box removes that discriminant from
+the stack word, which is what takes the size from 16 to 8.

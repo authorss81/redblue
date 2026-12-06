@@ -37,7 +37,7 @@ use crate::lexer::{Lexer, TokenKind};
 use crate::parser::{open_block_depth, Expr, Parser, Program, Stmt};
 use crate::repl::style::{strip_escapes, Paint, Style, Theme};
 use crate::stdlib;
-use crate::value::{CapturedScope, FunctionBody, Value};
+use crate::value::{CapturedScope, FunctionBody, Value, ValueKind, ValueKindOption};
 
 /// How many lines a session keeps before the oldest is dropped. A terminal
 /// scrollback holds far more, so a session that outgrows this has already lost
@@ -972,8 +972,8 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
     // overflow looking at it.
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
-        match value {
-            Value::Record(fields) => {
+        match (value).kind() {
+            ValueKind::Record(fields) => {
                 let label = format!(
                     "record {{{}}}",
                     fields
@@ -984,7 +984,7 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
                 );
                 shapes.entry(label.clone()).or_insert(label);
             }
-            Value::Object(object) => {
+            ValueKind::Object(object) => {
                 let label = format!(
                     "object {} {{{}}}",
                     object.name,
@@ -1006,7 +1006,7 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
                 };
                 shapes.entry(rendered.clone()).or_insert(rendered);
             }
-            Value::List(items) => pending.extend(items.iter()),
+            ValueKind::List(items) => pending.extend(items.iter()),
             _ => {}
         }
     }
@@ -3039,7 +3039,7 @@ impl Repl {
         let outcome = match result {
             Ok(value) => {
                 self.record_definitions(file, line_offset, code);
-                if !matches!(value, Value::Nothing) {
+                if !matches!((value).kind(), ValueKind::Nothing) {
                     echo = Some(format!("= {}", value));
                     self.variables.insert("_".to_string(), value.clone());
                 }
@@ -3629,7 +3629,7 @@ impl Repl {
         self.session_bindings()
             .into_iter()
             .filter(|(name, value)| {
-                !imported.contains(name.as_str()) || !matches!(value, Value::Nothing)
+                !imported.contains(name.as_str()) || !matches!((value).kind(), ValueKind::Nothing)
             })
             .collect()
     }
@@ -3732,8 +3732,8 @@ impl Repl {
             let is_declaration_shape =
                 self.vm
                     .object_type_members(&binding)
-                    .is_some_and(|(declared, _)| match &value {
-                        Value::Record(fields) => fields.keys().eq(declared.iter()),
+                    .is_some_and(|(declared, _)| match value.kind() {
+                        ValueKind::Record(fields) => fields.keys().eq(declared.iter()),
                         _ => false,
                     });
             if is_declaration_shape {
@@ -3833,8 +3833,8 @@ impl Repl {
         }
         lines.push(format!("value: {}", value));
 
-        let (fields, methods) = match &value {
-            Value::Record(fields) => (
+        let (fields, methods) = match value.kind() {
+            ValueKind::Record(fields) => (
                 Some(fields.clone()),
                 object_type
                     .as_deref()
@@ -3842,7 +3842,7 @@ impl Repl {
                     .map(|(_, methods)| methods)
                     .unwrap_or_default(),
             ),
-            Value::Object(object) => {
+            ValueKind::Object(object) => {
                 let methods = self
                     .vm
                     .object_type_members(&object.name)
@@ -4056,8 +4056,8 @@ impl Repl {
                 .to_string()
         })?;
         let owned: String;
-        let input = match value {
-            Value::Text(text) => text.as_str(),
+        let input = match (value).kind() {
+            ValueKind::Text(text) => text.as_str(),
             other => {
                 owned = other.to_string();
                 owned.as_str()
@@ -4755,10 +4755,12 @@ impl Repl {
     /// name the two would build is the fallback rather than the first question.
     fn callee_body(&self, call: &introspect::Call, module: Option<&str>) -> Option<&[Stmt]> {
         let declared = match (module, &call.receiver) {
-            (Some(_), Some(receiver)) => match self.vm.object_method(receiver, &call.member) {
-                Some(Value::Function(function)) => Some(&function.body),
-                _ => None,
-            },
+            (Some(_), Some(receiver)) => {
+                match (self.vm.object_method(receiver, &call.member)).kind() {
+                    Some(ValueKind::Function(function)) => Some(&function.body),
+                    _ => None,
+                }
+            }
             _ => None,
         }
         .or_else(|| self.vm.function_body(&call.builtin_name(module)))?;
@@ -12160,8 +12162,8 @@ mod tests {
                 joined
             );
             assert_eq!(
-                repl.variables.get("huge").map(|value| match value {
-                    Value::Text(text) => text.len(),
+                repl.variables.get("huge").map(|value| match value.kind() {
+                    crate::value::ValueKind::Text(text) => text.len(),
                     _ => 0,
                 }),
                 Some(bytes),
@@ -14760,11 +14762,11 @@ mod tests {
         /// recursing, so the test's own cleanup cannot overflow the stack the
         /// behaviour under test is about.
         fn drop_nested(mut value: Value) {
-            while let Value::List(items) = value {
+            while let crate::value::ValueKind::List(items) = value.into_kind() {
                 let Ok(mut items) = std::sync::Arc::try_unwrap(items) else {
                     break;
                 };
-                value = items.pop().unwrap_or(Value::Nothing);
+                value = items.pop().unwrap_or(Value::Nothing());
             }
         }
 

@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 use indexmap::IndexMap;
 
-use crate::value::{Fields, Value};
+use crate::value::{Fields, Value, ValueKind};
 
 // ------------------------------------------------------------------ CSV out
 
@@ -21,13 +21,13 @@ use crate::value::{Fields, Value};
 /// rows, so an empty or space-padded field has to be quoted for the reader to
 /// get the value back unchanged.
 pub(crate) fn csv_stringify(value: &Value) -> Result<String, String> {
-    let Value::List(rows) = value else {
+    let ValueKind::List(rows) = (value).kind() else {
         return Err("csv.stringify requires a list of rows".to_string());
     };
 
     let mut document = String::new();
     for (row_index, row) in rows.iter().enumerate() {
-        let Value::List(cells) = row else {
+        let ValueKind::List(cells) = (row).kind() else {
             return Err("csv.stringify requires each row to be a list of cells".to_string());
         };
         if cells.is_empty() {
@@ -73,7 +73,7 @@ fn write_csv_cell(out: &mut String, cell: &str) {
 /// Writes one JSON value per line. The JSON writer already escapes a newline
 /// inside a value, so a value cannot break the line structure.
 pub(crate) fn json_stringify_lines(value: &Value) -> Result<String, String> {
-    let Value::List(items) = value else {
+    let ValueKind::List(items) = (value).kind() else {
         return Err("json.stringify_lines requires a list".to_string());
     };
     let lines = items
@@ -856,7 +856,7 @@ fn insert_dotted(
 /// Reads a record of `name -> text` entries, or a byte list, into the bytes an
 /// archive stores.
 fn archive_entries(value: &Value) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let Value::Record(fields) = value else {
+    let ValueKind::Record(fields) = (value).kind() else {
         return Err("an archive requires a record of entry names to contents".to_string());
     };
     fields
@@ -868,12 +868,12 @@ fn archive_entries(value: &Value) -> Result<Vec<(String, Vec<u8>)>, String> {
                     name.escape_default()
                 ));
             }
-            let bytes = match value {
-                Value::Text(text) => text.as_bytes().to_vec(),
-                Value::List(items) => {
+            let bytes = match (value).kind() {
+                ValueKind::Text(text) => text.as_bytes().to_vec(),
+                ValueKind::List(items) => {
                     let mut bytes = Vec::with_capacity(items.len());
                     for item in items.iter() {
-                        let Value::Number(number) = item else {
+                        let ValueKind::Number(number) = (item).kind() else {
                             return Err(format!(
                                 "archive entry '{name}' has a list member that is not a byte"
                             ));
@@ -1521,7 +1521,7 @@ mod tests {
             } else {
                 tar_read(&bytes).expect("tar reads")
             };
-            let Value::Record(fields) = read else {
+            let ValueKind::Record(fields) = read.kind() else {
                 panic!("{what} must answer a record");
             };
             assert_eq!(
@@ -1614,7 +1614,7 @@ mod tests {
         push_u16(&mut bytes, 0);
 
         let read = zip_read(&bytes).expect("a CP437 name is valid when bit 11 is clear");
-        let Value::Record(fields) = read else {
+        let ValueKind::Record(fields) = read.kind() else {
             panic!("zip.read must answer a record");
         };
         assert_eq!(

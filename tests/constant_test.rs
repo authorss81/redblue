@@ -295,7 +295,7 @@ fn edge_importing_the_same_module_twice_binds_its_names_once() {
     );
     assert_eq!(
         eval("import MathUtils\nimport MathUtils to M\ngive back M"),
-        Value::Nothing,
+        Value::Nothing(),
         "the alias of a second import is still bound"
     );
 }

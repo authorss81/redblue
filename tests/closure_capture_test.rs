@@ -926,5 +926,5 @@ fn a_hand_built_function_value_is_usable_and_displayed() {
 
     assert_eq!(function.to_string(), "<function hand_made>");
     assert!(function.is_truthy());
-    assert_ne!(function, Value::Nothing);
+    assert_ne!(function, Value::Nothing());
 }

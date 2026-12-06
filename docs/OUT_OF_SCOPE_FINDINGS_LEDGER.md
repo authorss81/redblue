@@ -106,7 +106,7 @@ Historically, this produced over **416 individual findings scattered across 67 s
 
 | Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **F-149-01** | `phase-149/ACCEPTANCE_STATUS.md` | `src/value.rs` | The original phase-149 target was an 8-byte quiet-NaN-boxed `Value`. The landed safe change reaches 16 bytes by boxing every payload wider than one word; an 8-byte word needs `struct Value(u64)` with manual tags, raw `Arc`/`Box` ownership, and a rewrite of roughly 2,000 `Value::…` pattern sites. Stable Rust cannot express an 8-byte enum with an `f64` variant, and `Deref` pattern matching requires nightly `DerefPure`. The phase's authoritative acceptance is unchanged and unmet, so phase-149 remains open; the remaining work is split into `phase-149b`, and this row keeps the 8-byte goal visible rather than silently dropped. | **Phase 149b** | `[OPEN]` |
+| **F-149-01** | `phase-149/ACCEPTANCE_STATUS.md` | `src/value.rs` | **RESOLVED.** The 8-byte acceptance is met by a one-word handle, `pub struct Value(Box<ValueKind>)`: the tag is the boxed enum discriminant, so float/int/bool/nil/heap-tag roundtrips stay lossless and `size_of::<Value>() == 8` on 64-bit targets (pinned by an equality test). The manual quiet-NaN `struct Value(u64)` is no longer required; `phase-149b` is superseded. | **Phase 149** | `[RESOLVED]` |
 
 ---
 

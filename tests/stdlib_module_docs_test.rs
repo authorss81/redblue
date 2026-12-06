@@ -22,7 +22,7 @@ use std::process::Command;
 
 use redblue::bytecode::compile_source;
 use redblue::bytecode::vm::BytecodeVm;
-use redblue::{run_source_value, Error, Value};
+use redblue::{run_source_value, Error, Value, ValueKind};
 
 /// The environment variables that decide whether `network` talks to a proxy.
 ///
@@ -140,7 +140,7 @@ fn edge_every_flat_builtin_the_stdlib_registers_answers() {
 ///
 /// Two existing tests meet here and they are worth reading together.
 /// `numeric_edge_test.rs` asserts `builtin_function("sqrt", [-1])` is
-/// `Some(Value::Nothing)` — the helper's own contract — and separately that
+/// `Some(Value::Nothing())` — the helper's own contract — and separately that
 /// `set x to sqrt(-1)` is a `RuntimeError` at the language level. Both hold,
 /// because the helper answers `nothing` and the language turns that into a
 /// refusal naming `sqrt`. Before this phase neither was reachable from a
@@ -1575,8 +1575,8 @@ fn edge_no_registered_builtin_is_unreachable_from_a_program() {
     let registry = redblue::stdlib::builtins();
     let registered: Vec<&str> = registry
         .iter()
-        .filter_map(|(name, value)| match value {
-            redblue::Value::Builtin(_) => Some(name.as_str()),
+        .filter_map(|(name, value)| match value.kind() {
+            redblue::ValueKind::Builtin(_) => Some(name.as_str()),
             _ => None,
         })
         .collect();
@@ -2976,8 +2976,8 @@ fn edge_every_registered_builtin_name_is_documented() {
     let registry = redblue::stdlib::builtins();
     let mut registered: Vec<&str> = registry
         .iter()
-        .filter_map(|(name, value)| match value {
-            Value::Builtin(_) => Some(name.as_str()),
+        .filter_map(|(name, value)| match (value).kind() {
+            ValueKind::Builtin(_) => Some(name.as_str()),
             _ => None,
         })
         .collect();
@@ -3075,7 +3075,7 @@ fn edge_pop_and_shift_read_an_end_without_changing_the_list() {
 }
 
 /// `nothing` is a valid item, so reading it from an end is an answer and not a
-/// refusal. `builtin_function` uses `Value::Nothing` as its "no answer"
+/// refusal. `builtin_function` uses `Value::Nothing()` as its "no answer"
 /// sentinel, so `pop`/`shift` must answer the list directly rather than let
 /// that sentinel turn `pop([nothing])` into `pop has no answer for these
 /// arguments`.
@@ -3125,7 +3125,7 @@ fn edge_pop_and_shift_have_one_implementation() {
 
 /// The single `builtin` path refuses an empty list by naming the reason, and a
 /// value that is not a list by naming the function. Both are failures, not the
-/// `Value::Nothing` sentinel that means "no answer".
+/// `Value::Nothing()` sentinel that means "no answer".
 #[test]
 fn edge_stdlib_builtin_refuses_an_empty_list_and_a_non_list() {
     let span = redblue::Span::new(1, 1);

@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 
 use crate::parser::{Expr, Statement, Stmt};
-use crate::value::{FunctionBody, Value};
+use crate::value::{FunctionBody, Value, ValueKind};
 
 /// How many bindings the largest-first listing names.
 ///
@@ -28,7 +28,7 @@ const MAX_LARGEST_BINDINGS: usize = 10;
 /// for a value a program built a million levels deep instead of overflowing
 /// before it can print a single byte count.
 enum Pending<'a> {
-    Value(&'a Value),
+    Value(&'a ValueKind),
     Fields(&'a std::sync::Arc<crate::value::Fields>),
     Statement(&'a Stmt),
     Expression(&'a Expr),
@@ -44,35 +44,35 @@ enum Pending<'a> {
 /// stack instead.
 pub fn value_bytes(value: &Value) -> usize {
     let mut seen = HashSet::new();
-    let mut pending = vec![Pending::Value(value)];
+    let mut pending = vec![Pending::Value(value.kind())];
     let mut bytes = 0;
 
     while let Some(item) = pending.pop() {
         match item {
-            Pending::Value(
-                Value::Nothing
-                | Value::Number(_)
-                | Value::YesNo(_)
-                | Value::Date(_)
-                | Value::Duration(_),
-            ) => {}
-            Pending::Value(Value::Decimal(_)) => {
+            Pending::Value(ValueKind::Nothing | ValueKind::Number(_) | ValueKind::YesNo(_)) => {}
+            Pending::Value(ValueKind::Date(_)) => {
+                bytes += std::mem::size_of::<chrono::NaiveDateTime>()
+            }
+            Pending::Value(ValueKind::Duration(_)) => {
+                bytes += std::mem::size_of::<chrono::TimeDelta>()
+            }
+            Pending::Value(ValueKind::Decimal(_)) => {
                 bytes += std::mem::size_of::<crate::decimal::Decimal>()
             }
-            Pending::Value(Value::Text(text)) => bytes += text.len(),
-            Pending::Value(Value::Builtin(name)) => bytes += name.len(),
-            Pending::Value(Value::List(items)) => {
+            Pending::Value(ValueKind::Text(text)) => bytes += text.len(),
+            Pending::Value(ValueKind::Builtin(name)) => bytes += name.len(),
+            Pending::Value(ValueKind::List(items)) => {
                 let address = std::sync::Arc::as_ptr(items) as *const () as usize;
                 if seen.insert(address) {
-                    pending.extend(items.iter().map(Pending::Value));
+                    pending.extend(items.iter().map(|value| Pending::Value(value.kind())));
                 }
             }
-            Pending::Value(Value::Record(fields)) => pending.push(Pending::Fields(fields)),
-            Pending::Value(Value::Object(object)) => {
+            Pending::Value(ValueKind::Record(fields)) => pending.push(Pending::Fields(fields)),
+            Pending::Value(ValueKind::Object(object)) => {
                 bytes += object.name.len();
                 pending.push(Pending::Fields(&object.fields));
             }
-            Pending::Value(Value::Function(function)) => {
+            Pending::Value(ValueKind::Function(function)) => {
                 bytes +=
                     function.name.len() + function.params.iter().map(String::len).sum::<usize>();
                 match &function.body {
@@ -95,7 +95,7 @@ pub fn value_bytes(value: &Value) -> usize {
                     for scope in function.captured.iter() {
                         for (name, value) in scope {
                             bytes += name.len();
-                            pending.push(Pending::Value(value));
+                            pending.push(Pending::Value(value.kind()));
                         }
                     }
                 }
@@ -298,7 +298,7 @@ pub fn value_bytes(value: &Value) -> usize {
                 if seen.insert(address) {
                     for (name, value) in fields.iter() {
                         bytes += name.len();
-                        pending.push(Pending::Value(value));
+                        pending.push(Pending::Value(value.kind()));
                     }
                 }
             }
@@ -581,7 +581,7 @@ mod tests {
 
     #[test]
     fn val_bytes_covers_text_lists_records_and_sharing() {
-        assert_eq!(value_bytes(&Value::Nothing), 0);
+        assert_eq!(value_bytes(&Value::Nothing()), 0);
         assert_eq!(value_bytes(&text(10)), 10);
 
         let shared = std::sync::Arc::new(vec![text(3), text(4)]);

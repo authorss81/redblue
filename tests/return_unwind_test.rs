@@ -326,7 +326,7 @@ fn edge_valueless_return_from_nested_block_is_nothing_on_both_engines() {
     );
     assert_eq!(
         outcome.value,
-        Ok(Value::Nothing),
+        Ok(Value::Nothing()),
         "a valueless `give back` inside an `if` should answer nothing"
     );
     let outcome = both_value(
@@ -335,7 +335,7 @@ fn edge_valueless_return_from_nested_block_is_nothing_on_both_engines() {
          end\n\
          f(yes)\n",
     );
-    assert_eq!(outcome.value, Ok(Value::Nothing));
+    assert_eq!(outcome.value, Ok(Value::Nothing()));
 }
 
 #[test]

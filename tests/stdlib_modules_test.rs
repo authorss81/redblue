@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use redblue::bytecode::compile_source;
 use redblue::bytecode::vm::BytecodeVm;
-use redblue::{run_source_value, Error, Value, NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS};
+use redblue::{
+    run_source_value, Error, Value, ValueKind, NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS,
+};
 
 /// One test's private directory under `target/tmp/phase014`.
 ///
@@ -142,7 +144,7 @@ fn files_write_then_read_round_trips_in_a_temp_dir() {
             dir.literal("note.txt"),
             redblue_text("hello\nworld")
         )),
-        Value::Nothing,
+        Value::Nothing(),
         "files.write answers nothing"
     );
     assert_eq!(
@@ -178,7 +180,7 @@ fn edge_empty_file_reads_as_empty_text() {
             dir.literal("fresh.txt"),
             redblue_text("")
         )),
-        Value::Nothing
+        Value::Nothing()
     );
     assert!(
         dir.file("fresh.txt").exists(),
@@ -219,7 +221,7 @@ fn files_append_creates_then_appends() {
             literal,
             redblue_text("one\n")
         )),
-        Value::Nothing
+        Value::Nothing()
     );
     eval(&format!(
         "files.append({}, {})",
@@ -271,7 +273,7 @@ fn files_copy_and_rename_move_content() {
             dir.literal("from.txt"),
             dir.literal("copy.txt")
         )),
-        Value::Nothing
+        Value::Nothing()
     );
     assert_eq!(
         std::fs::read_to_string(dir.file("copy.txt")).expect("copy should exist"),
@@ -289,7 +291,7 @@ fn files_copy_and_rename_move_content() {
             dir.literal("from.txt"),
             dir.literal("moved.txt")
         )),
-        Value::Nothing
+        Value::Nothing()
     );
     assert!(
         !dir.file("from.txt").exists(),
@@ -317,7 +319,10 @@ fn files_exists_and_delete_bracket_a_files_life() {
         eval(&format!("files.exists({})", literal)),
         Value::YesNo(true)
     );
-    assert_eq!(eval(&format!("files.delete({})", literal)), Value::Nothing);
+    assert_eq!(
+        eval(&format!("files.delete({})", literal)),
+        Value::Nothing()
+    );
     assert_eq!(
         eval(&format!("files.exists({})", literal)),
         Value::YesNo(false),
@@ -754,7 +759,7 @@ fn edge_json_singleton_and_scalar_values() {
         Value::list(vec![Value::Number(7.0)]),
         "a one-element array is a one-element list"
     );
-    assert_eq!(eval("json.parse(\"null\")"), Value::Nothing);
+    assert_eq!(eval("json.parse(\"null\")"), Value::Nothing());
     assert_eq!(eval("json.parse(\"true\")"), Value::YesNo(true));
     assert_eq!(eval("json.parse(\"false\")"), Value::YesNo(false));
     assert_eq!(
@@ -1300,10 +1305,10 @@ fn edge_an_object_named_path_with_an_extra_field_is_not_a_path_value() {
 end
 path"#,
     );
-    let Value::Record(fields) = declared else {
+    let ValueKind::Record(fields) = (declared).kind() else {
         panic!("an object declaration must answer a record");
     };
-    let forged = Value::object("path".to_string(), (*fields).clone());
+    let forged = Value::object("path".to_string(), (**fields).clone());
     let real = answered(r#"path.join("x")"#);
     let same_text = Value::Text(Box::new("x".to_string()));
 
@@ -3087,7 +3092,7 @@ mod list_surface {
         let nothing = both("filter([nothing, 1, nothing], to (x) give back x is nothing end)");
         assert_eq!(
             nothing,
-            Value::list(vec![Value::Nothing, Value::Nothing]),
+            Value::list(vec![Value::Nothing(), Value::Nothing()]),
             "a predicate that tests for nothing must be applied to nothing items"
         );
 

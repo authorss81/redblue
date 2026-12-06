@@ -14,7 +14,7 @@
 use redblue::bytecode::vm::BytecodeVm;
 use redblue::bytecode::Instruction;
 use redblue::bytecode::MIGHT_FAIL_END_MARKER;
-use redblue::{compile_source, run_isolated, Error, Value};
+use redblue::{compile_source, run_isolated, Error, Value, ValueKind};
 
 /// What one engine made of a program: the lines it printed, and either its value
 /// or the failure it reported.
@@ -249,7 +249,7 @@ fn a_succeeding_call_yields_its_value_not_nothing() {
 fn a_failing_call_yields_nothing_rather_than_aborting() {
     both_value(
         "might fail files.read(\"/nope/does-not-exist\")",
-        Value::Nothing,
+        Value::Nothing(),
     );
 }
 
@@ -358,15 +358,15 @@ fn a_guard_leaves_one_value_on_the_operand_stack() {
     // Every value was read back at its own position, so each key must have found
     // its own `nothing`. A stray before a key would put a `nothing` where the key
     // belongs, and the record builder reports that rather than building nonsense.
-    let fields = match &result {
-        Value::Record(fields) => fields,
+    let fields = match result.kind() {
+        ValueKind::Record(fields) => fields,
         other => panic!("expected a record, got {other:?}"),
     };
     assert_eq!(fields.len(), 500, "every key must have kept its own value");
     for index in 0..500 {
         assert_eq!(
             fields.get(&format!("k{index}")),
-            Some(&Value::Nothing),
+            Some(&Value::Nothing()),
             "key k{index} did not get its own guarded value"
         );
     }

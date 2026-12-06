@@ -8,7 +8,7 @@
 
 use redblue::bytecode::compile_source;
 use redblue::bytecode::vm::BytecodeVm;
-use redblue::{run_source_value, Value};
+use redblue::{run_source_value, Value, ValueKind};
 
 /// The tree-walking engine's value for `source`.
 #[track_caller]
@@ -316,11 +316,11 @@ fn diff_is_empty_for_identical_text_and_pinpoints_one_changed_line() {
         "the unified diff must name the changed line exactly"
     );
 
-    let Value::Text(diff_text) = diff else {
+    let ValueKind::Text(diff_text) = (diff).kind() else {
         panic!("diff must answer text");
     };
     assert_eq!(
-        apply_unified_diff(old, &diff_text),
+        apply_unified_diff(old, diff_text),
         new,
         "an independent unified-diff reader must be able to apply the output"
     );
@@ -339,7 +339,8 @@ fn edge_diff_handles_empty_and_no_trailing_newline_inputs() {
 
     let old = "a";
     let new = "a\nb\n";
-    let Value::Text(diff_text) = both(&format!("text.diff({}, {})", rb_text(old), rb_text(new)))
+    let ValueKind::Text(diff_text) =
+        both(&format!("text.diff({}, {})", rb_text(old), rb_text(new))).into_kind()
     else {
         panic!("diff must answer text");
     };
@@ -358,7 +359,8 @@ fn edge_diff_handles_empty_and_no_trailing_newline_inputs() {
 fn edge_diff_round_trips_separate_hunks_through_a_standard_reader() {
     let old = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
     let new = "0\nONE\n2\n3\n4\n5\n6\n7\n8\nNINE\n10\n";
-    let Value::Text(diff_text) = both(&format!("text.diff({}, {})", rb_text(old), rb_text(new)))
+    let ValueKind::Text(diff_text) =
+        both(&format!("text.diff({}, {})", rb_text(old), rb_text(new))).into_kind()
     else {
         panic!("diff must answer text");
     };
@@ -769,7 +771,7 @@ fn edge_text_diff_reports_the_line_limit_before_the_cell_limit() {
 fn edge_text_diff_accepts_a_large_but_bounded_unbalanced_diff() {
     let old = "a\n".repeat(10_000);
     let source = format!("text.diff({}, {})", rb_text(&old), rb_text("a\n"));
-    let Value::Text(diff) = both(&source) else {
+    let ValueKind::Text(diff) = both(&source).into_kind() else {
         panic!("diff must answer text");
     };
     assert!(

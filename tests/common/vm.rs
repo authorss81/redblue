@@ -16,7 +16,7 @@ use std::fmt;
 
 use redblue::bytecode::vm::BytecodeVm;
 use redblue::bytecode::Chunk;
-use redblue::{compile_source, run_isolated, Error, Value};
+use redblue::{compile_source, run_isolated, Error, Value, ValueKind};
 
 /// A value, with its type, comparable and printable.
 #[derive(Debug, Clone, PartialEq)]
@@ -37,13 +37,13 @@ pub enum Typed {
 impl Typed {
     /// The harness's reading of a [`Value`].
     pub fn of(value: &Value) -> Typed {
-        match value {
-            Value::Nothing => Typed::Nothing,
-            Value::Number(n) => Typed::Number(*n),
-            Value::Text(s) => Typed::Text(*s.clone()),
-            Value::YesNo(b) => Typed::YesNo(*b),
-            Value::List(items) => Typed::List(items.iter().map(Typed::of).collect()),
-            Value::Record(fields) => {
+        match (value).kind() {
+            ValueKind::Nothing => Typed::Nothing,
+            ValueKind::Number(n) => Typed::Number(*n),
+            ValueKind::Text(s) => Typed::Text(*s.clone()),
+            ValueKind::YesNo(b) => Typed::YesNo(*b),
+            ValueKind::List(items) => Typed::List(items.iter().map(Typed::of).collect()),
+            ValueKind::Record(fields) => {
                 let mut entries: Vec<(String, Typed)> = fields
                     .iter()
                     .map(|(k, v)| (k.clone(), Typed::of(v)))
@@ -51,12 +51,12 @@ impl Typed {
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
                 Typed::Record(entries)
             }
-            Value::Object(object) => Typed::Opaque(format!("Object {}", object.name)),
-            Value::Function(f) => Typed::Opaque(format!("Function {}", f.name)),
-            Value::Builtin(name) => Typed::Opaque(format!("Builtin {name}")),
-            Value::Date(date) => Typed::Opaque(format!("Date {date}")),
-            Value::Duration(duration) => Typed::Opaque(format!("Duration {duration:?}")),
-            Value::Decimal(decimal) => Typed::Opaque(format!("Decimal {decimal}")),
+            ValueKind::Object(object) => Typed::Opaque(format!("Object {}", object.name)),
+            ValueKind::Function(f) => Typed::Opaque(format!("Function {}", f.name)),
+            ValueKind::Builtin(name) => Typed::Opaque(format!("Builtin {name}")),
+            ValueKind::Date(date) => Typed::Opaque(format!("Date {date}")),
+            ValueKind::Duration(duration) => Typed::Opaque(format!("Duration {duration:?}")),
+            ValueKind::Decimal(decimal) => Typed::Opaque(format!("Decimal {decimal}")),
         }
     }
 

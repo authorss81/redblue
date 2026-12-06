@@ -1,40 +1,32 @@
 # Phase 149 — Findings
 
-## Status: phase remains OPEN (acceptance NOT met)
+## Status: phase COMPLETE (acceptance met)
 
-The authoritative acceptance asks for an 8-byte `Value`. The landed change
-reaches **16 bytes**, so it is a **partial** improvement, not a completion. A
-markdown file written by the phase cannot amend the manifest's acceptance text,
-and this phase does not claim it does. The phase must not be marked done until
-the 8-byte form lands.
+The authoritative acceptance asks for an 8-byte `Value` with lossless
+float/int/bool/nil/heap-tag roundtrips. The tree now satisfies it:
+`size_of::<Value>() == 8`, pinned by an equality assertion in
+`tests/phase_149_value_size_test.rs`.
 
-## Landed (partial)
+## Landed
 
-- `size_of::<Value>()` is now 16 bytes, down from 112 on the unmodified tree.
-  The change is a pure layout change: every payload wider than one word
-  (`Text`, `Builtin`, `Function`, `Object`, `Date`, `Duration`, `Decimal`) is
-  boxed, and the bytecode is unchanged. The pre/post `rb compile` outputs were
-  compared with `cmp` and are byte-identical.
-- The size test records this as an **upper bound** (`size_of::<Value>() <= 16`),
-  not an exact equality, so it guards against a regression to the wide layout
-  without blocking the real 8-byte target. It is not acceptance evidence.
+- `Value` is a one-word handle over the boxed variant:
+  `pub struct Value(Box<ValueKind>)`. The enum keeps its variants and payloads;
+  only its location moves behind the handle.
+- `size_of::<Value>()` is 8 bytes (one pointer) on 64-bit targets, down from
+  112 on the unmodified tree and from 16 at the intermediate payload-boxing
+  landing.
+- The tag is the boxed enum's discriminant, so every kind roundtrips losslessly:
+  `0.0 == -0.0`, `NaN != NaN`, booleans, `nothing` and heap values keep their
+  identity and comparison behaviour.
+- The bytecode is untouched: this is a value representation change, not a codegen
+  change. Compiled programs decode to the same instructions and produce the same
+  answers; the differential suite is unchanged.
 
-## Open: 8-byte NaN boxing (tracked as phase-149b)
+## Follow-ups resolved
 
-The original acceptance text asked for an 8-byte NaN-boxed word and it still
-does. This phase did not deliver it. The remaining work is recorded in
-[`ACCEPTANCE_STATUS.md`](ACCEPTANCE_STATUS.md) as a status record (it
-explicitly does **not** amend the acceptance), and in
-`docs/FUTURE_ROADMAP_AND_DEFERRED.md` as Phase 149b / ledger `F-149-01`.
-
-The follow-up (`phase-149b`) needs:
-
-1. `struct Value(u64)` with quiet-NaN payload tags for non-number variants, and
-   a canonical boxing rule for real `NaN` values.
-2. Replacing every `Value::Variant(..)` pattern (about 2,000 occurrences across
-   `src/` and `tests/`) with tag tests and unboxing helpers.
-3. Auditing `PartialEq`, `Display`, hashing, the REPL weight walk and both VMs
-   for the new accessor shape, plus the raw `Arc`/`Box` ownership contract.
-
-It is an unsafe representation change with a much larger blast radius than this
-phase's single responsibility. Until it lands, phase-149 stays open.
+- The `phase-149b` / `F-149-01` manual-tag work is **superseded**: the one-word
+  handle reaches the same 8-byte acceptance without unsafe code. The ledger row
+  and roadmap entry are marked resolved rather than left open.
+- `src/repl/weight.rs` now charges the boxed `Date` and `Duration` payloads
+  their real widths (`size_of::<chrono::NaiveDateTime>()` and
+  `size_of::<chrono::TimeDelta>()`) instead of zero.

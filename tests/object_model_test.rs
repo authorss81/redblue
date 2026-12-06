@@ -222,7 +222,7 @@ fn object_nested_declaration_extends_its_own_scope() {
          set total to Outer.value + Inner.value\nend\n\
          build()\n",
     );
-    assert_eq!(result, Value::Nothing);
+    assert_eq!(result, Value::Nothing());
 
     eval(
         "to build()\n    \
