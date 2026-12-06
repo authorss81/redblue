@@ -301,7 +301,7 @@ When Phase 130 lands on `main`, the ecosystem expands beyond the core compiler i
 > - **Pause `authorss81/rb-packages-ops` once the 9 `rb-pkg-*` orgs are unlocked** (leave its completed packages in `authorss81/rb-packages`, which are already tracked in `authorss81/rb-pkg` so the restored orgs won't duplicate them).
 > - **Redistribute API keys once orgs are restored**: Re-run `.\scripts\setup_org_secrets.ps1` **without `-ActiveOnly`** (and excluding paused `authorss81/rb-packages-ops`) so keys spread across the restored `rb-pkg-*` / `rb-apps-org` organizations instead of staying concentrated on `rb-packages-ops` / `rb-lean`.
 > - Reclaim those 8 `authorss81` runner slots for `rbops` / `rbos-ops` / `rb-apps-ops`, and let the restored domain orgs take over package generation at full 18-worker-per-org parallelism.
-> - **Progress Reporting & Production-Readiness Audit Rule:** Whenever reporting progress, ALWAYS list all developed package names, randomly inspect several packages and their hardening slices (`src/` & `tests/`), and assess whether they are genuinely production-ready without edge-case gaps (reporting why if any are not).
+> - **Progress Reporting & Production-Readiness Audit Rule:** Whenever reporting progress, ALWAYS list all developed package names, check packages and apps that have fewer or missing hardening slices (target `max_slices = 10`), randomly inspect several packages and their hardening slices (`src/` & `tests/`), and assess whether they are genuinely production-ready without edge-case gaps (reporting why if any are not).
 
 
 ## Resources

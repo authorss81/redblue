@@ -1811,7 +1811,7 @@ jobs:
           if track in ("pkg", "app") and not added:
               from collections import Counter
               tkey = "package" if track == "pkg" else "app"
-              max_slices = 5
+              max_slices = 10
               slice_counts = Counter(p.get(tkey) for p in phases if p.get(tkey))
               completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get(tkey)]
               harden_quota = max(2, batch_size // 4)
