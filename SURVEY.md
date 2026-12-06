@@ -11,20 +11,20 @@ phase-105; rank 1 gained `filter` and `reduce` and rank 4 gained `sort` and
 `reverse` in phase-077. The entries are kept so the ranking and its history stay
 readable.
 
-- **Builtins in the registry**: 166 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2396`,
-  which closes with `"input"` at `src/stdlib.rs:2562`. The ten module-only
+- **Builtins in the registry**: 173 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2421`,
+  which closes with `"input"` at `src/stdlib.rs:2594`. The ten module-only
   `text.wrap`, `text.diff`, `text.dedent`, `text.template`, `text.pad`,
   `text.align`, `text.slice`, `text.index_of`, `text.last_index_of` and
   `text.count` utilities are deliberately not in this table, and neither is
   `sys.parse` nor the nine `logging` calls, whose only spellings are
   `sys.parse` and `logging.<member>`.
-- **Modules a dotted call may name**: 24 — `stdlib::MODULES` at `src/stdlib.rs:19`.
-- **Dotted members those modules accept**: 159 — `stdlib::MODULE_MEMBERS` at
-  `src/stdlib.rs:85`.
+- **Modules a dotted call may name**: 25 — `stdlib::MODULES` at `src/stdlib.rs:19`.
+- **Dotted members those modules accept**: 166 — `stdlib::MODULE_MEMBERS` at
+  `src/stdlib.rs:86`.
 
 The two tables are not a summary of what Redblue *could* do; they are the whole
 of what a dotted call is allowed to reach, because a name not in them is refused
-before a call happens (`src/stdlib.rs:304`, `module_has_member`). So the ceiling
+before a call happens (`src/stdlib.rs:311`, `module_has_member`). So the ceiling
 of the language is knowable by reading one file, and that is what this survey
 reads.
 
@@ -120,6 +120,7 @@ survey measures against, and it is short.
 | `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count` | `src/stdlib.rs:234` |
 | `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds` | `src/stdlib.rs:270` |
 | `toml` | `parse` | `src/stdlib.rs:265` |
+| `tui` | `frame`, `hsplit`, `vsplit`, `gauge`, `list`, `select`, `poll_key` | `src/stdlib.rs:268` |
 | `uuid` | `generate`, `parse` | `src/stdlib.rs:266` |
 | `zip` | `read`, `write` | `src/stdlib.rs:267` |
 Two observations from that table that the rest of this document depends on:
@@ -176,7 +177,7 @@ Answers `[2, 3]` since phase-077.
 - **Blocked programs**: 4 — 1, 6, 7, 21 (at survey time; 0 since phase-095)
 - **Implementable**: binding-required
 - **Rust crate**: `regex`
-- **Evidence**: `src/stdlib.rs:2021` — `regex_builtin` binds the crate the ranking
+- **Evidence**: `src/stdlib.rs:2046` — `regex_builtin` binds the crate the ranking
   named. The crate is **already a dependency**, `Cargo.toml:31` (`regex = "1.10"`,
   and again at `Cargo.toml:38` as a dev-dependency), and it had been reachable
   **only** from the test harness: `src/testing/assertions.rs:130` builds a
