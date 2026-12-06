@@ -439,18 +439,28 @@ You synthesize pure Redblue (`.rb`) implementations and thorough deterministic t
 5. Ensure every test runs and passes cleanly via `rb test` / `rb run`.
 """
 
-REVIEWER_AGENT_MD = """# Redblue Ecosystem Reviewer Agent
+REVIEWER_AGENT_MD = """# Redblue Ecosystem Adversarial Reviewer Contract
 
-You are the strict adversarial Code Reviewer for Redblue ecosystem deliverables.
+You are an adversarial senior security & quality reviewer. You are READ-ONLY: reason from the source and test files you inspect.
+Your job is to find what is WRONG, subtly broken, or exploitable—not to praise what is right. Assume the implementation has subtle bugs or missing edge cases until proven otherwise.
 
-## Review Invariants
-1. **Pure Redblue Idioms**: Implementation uses idiomatic Redblue syntax (`.rb`), no un-audited shims.
-2. **Exhaustive Edge Cases & Zero Gaps**: Every public function and command must handle boundary inputs, empty/nil/malformed/unicode/overflow data, error paths, resource cleanup, and concurrency/state edge cases—reject even the slightest missing edge case.
-3. **Production-Grade Completeness**: Reject shallow implementations or happy-path-only tests; require concrete fixes in `src/` and `tests/` until genuinely production-ready.
-4. **Clean Manifest & Docs**: Manifest (`package.json` or `rb.toml`) and docs accurately match implemented behavior.
-5. **No Placeholders**: Zero `TODO`, `FIXME`, empty bodies, or skipped tests.
+## Tool Budget & Efficiency (PREVENT TIMEOUTS)
+1. **Max 10 Tool Calls**: Read at most `200` lines per Read call. Inspect only the target's `src/` and `tests/` files.
+2. **Round 2+**: Re-check only the files touched by the prior fix round and the prior findings.
+3. **Never report a finding without checking**: Trace the exact `file:line` before claiming a defect.
 
-End your review with `VERDICT: CLEAN` or list `[BLOCKER]`/`[MAJOR]`/`[MINOR]` findings.
+## Adversarial & Hacker Hunt List (Priority Order)
+1. **FAKE COMPLETION / WEAK TESTS**: `expect true to be true`, swallowed errors, unreachable code, or tests that cannot fail.
+2. **SECURITY & HACKER EXPLOITS**: Path traversal (`../`, null bytes, Windows `\\` vs `/`), command/template/HTML/SQL/JSON injection, ReDoS / catastrophic backtracking, non-constant-time secret/HMAC comparisons, unsafe deserialization, integer overflow/underflow, or resource exhaustion on crafted inputs.
+3. **BOUNDARY & MALFORMED INPUTS**: Empty strings/lists, `nil`, zero, negative counts, trailing/leading whitespace, UTF-8 BOM / multi-byte / invalid UTF-8, truncated/corrupt frames, duplicate keys, max-depth nesting, division by zero, unbounded recursion/loops.
+4. **STATE & CONCURRENCY**: Unclosed resources/handles, dirty shared state, non-deterministic map/set ordering in outputs, partial-failure corruption.
+5. **SPEC & MANIFEST DRIFT**: `README.md`, `package.json`/`rb.toml` mismatching actual exported functions or failing nominal/error paths.
+
+## Output Format
+List each concrete finding with `file:line` and fix:
+- `[BLOCKER] path/file.rb:42 — <what is wrong/exploitable> — <concrete fix>`
+- `[MAJOR] path/file.rb:88 — <missing edge case/error test>`
+If and ONLY if all checks pass with zero edge-case or security gaps, end with `VERDICT: CLEAN`.
 """
 
 VERIFIER_AGENT_MD = """# Redblue Ecosystem Verifier Agent
@@ -849,7 +859,7 @@ run_phase() {
         log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
         : > "$rlog"
-        local review_req="Adversarial review round $round for '$target_name' ($phase_id): inspect source and tests, check real-world usability, missing edge cases (boundary, empty, malformed, error paths), pure Redblue idioms, and zero placeholders. If edge cases or real-world robustness are missing, list concrete [BLOCKER]/[MAJOR] fixes for tests/ and src/; otherwise end with 'VERDICT: CLEAN'."
+        local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps."
         if toolchain_ok; then
             RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
         fi
@@ -1453,39 +1463,14 @@ __CLONE_RB_PKG__
 
       - name: Land Target & Ops State Changes
         if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           PUSHED_TARGET=true
-          OUTCOME_FILE="logs/worker-${{ matrix.worker_id }}.outcome.json"
-          OUT_ST="update"
-          T_NAME=""
-          if [ -f "$OUTCOME_FILE" ]; then
-            OUT_ST=$(jq -r '.status // "update"' "$OUTCOME_FILE" 2>/dev/null || echo "update")
-            T_NAME=$(jq -r '.target_name // ""' "$OUTCOME_FILE" 2>/dev/null || true)
-          fi
           if [ "${{ steps.target_git.outputs.can_push }}" = "true" ]; then
             git -C target-repo add -A
             if ! git -C target-repo diff --cached --quiet; then
-              git -C target-repo commit -m "feat(__ORG_NAME__): ${T_NAME:-worker-${{ matrix.worker_id }}} delivery [skip ci]"
-              if [ "__TRACK__" != "rbos" ] && [ -n "$GH_TOKEN" ] && command -v gh >/dev/null 2>&1; then
-                PR_BR="auto/w${{ matrix.worker_id }}-${T_NAME:-work}-${{ github.run_id }}"
-                git -C target-repo checkout -b "$PR_BR"
-                if git -C target-repo push -u origin "$PR_BR"; then
-                  PR_URL=$(gh pr create -R "__TARGET_REPO__" --base main --head "$PR_BR" --title "feat(__ORG_NAME__): ${T_NAME:-worker-${{ matrix.worker_id }}} delivery" --body "Autonomous worker-${{ matrix.worker_id }} delivery for \`${T_NAME:-unknown}\`. Verified cleanly via ops-core/verify.sh; auto-merge enabled for CodeRabbit review." 2>/dev/null || true)
-                  if [ -n "$PR_URL" ]; then
-                    gh pr merge "$PR_URL" -R "__TARGET_REPO__" --auto --squash --delete-branch 2>/dev/null || gh pr merge "$PR_URL" -R "__TARGET_REPO__" --squash --delete-branch 2>/dev/null || true
-                  else
-                    git -C target-repo checkout main && git -C target-repo pull --rebase origin main || true
-                    git -C target-repo push origin main || PUSHED_TARGET=false
-                  fi
-                else
-                  PUSHED_TARGET=false
-                fi
-              else
-                git -C target-repo pull --rebase origin main || true
-                git -C target-repo push origin main || PUSHED_TARGET=false
-              fi
+              git -C target-repo commit -m "feat(__ORG_NAME__): worker-${{ matrix.worker_id }} delivery [skip ci]"
+              git -C target-repo pull --rebase origin main || true
+              git -C target-repo push origin main || PUSHED_TARGET=false
             fi
           else
             git -C target-repo add -A
@@ -1835,10 +1820,11 @@ jobs:
                   if len(added) >= 3:
                       break
 
-          # O(1) round-robin Slice 2/3 hardening cursor for existing packages & apps (scales cleanly to 100k)
+          # O(1) round-robin Slice hardening cursor: guarantees min_slices >= 3 before moving to Slice 4..10
           if track in ("pkg", "app") and not added:
               from collections import Counter
               tkey = "package" if track == "pkg" else "app"
+              min_slices = 3
               max_slices = 10
               slice_counts = Counter(p.get(tkey) for p in phases if p.get(tkey))
               completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get(tkey)]
@@ -1846,14 +1832,18 @@ jobs:
               harden_picks = []
               if completed_base:
                   cur = int(data.get("harden_cursor", 0)) % len(completed_base)
-                  checked = 0
-                  while checked < len(completed_base) and len(harden_picks) < harden_quota:
-                      cand = completed_base[(cur + checked) % len(completed_base)]
-                      cname = cand[tkey]
-                      if slice_counts[cname] < max_slices and cname not in {h[0] for h in harden_picks}:
-                          harden_picks.append((cname, cand.get("concept_id", f"{track}_{cname}"), slice_counts[cname] + 1))
-                      checked += 1
-                  data["harden_cursor"] = (cur + checked) % len(completed_base)
+                  # Pass 1: strictly prioritize targets below min_slices (1 -> 2 -> 3), lowest slice count first
+                  for target_cap in (2, min_slices, max_slices):
+                      if len(harden_picks) >= harden_quota:
+                          break
+                      checked = 0
+                      while checked < len(completed_base) and len(harden_picks) < harden_quota:
+                          cand = completed_base[(cur + checked) % len(completed_base)]
+                          cname = cand[tkey]
+                          if slice_counts[cname] < target_cap and cname not in {h[0] for h in harden_picks}:
+                              harden_picks.append((cname, cand.get("concept_id", f"{track}_{cname}"), slice_counts[cname] + 1))
+                          checked += 1
+                  data["harden_cursor"] = (cur + max(1, len(harden_picks))) % len(completed_base)
               idx = len(phases) + 1
               for cname, cid, next_slice in harden_picks:
                   if track == "pkg":
