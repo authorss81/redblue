@@ -445,8 +445,8 @@ You are the strict adversarial Code Reviewer for Redblue ecosystem deliverables.
 
 ## Review Invariants
 1. **Pure Redblue Idioms**: Implementation uses idiomatic Redblue syntax (`.rb`), no un-audited shims.
-2. **Real Edge Cases & Failure Modes**: Every public function and command must be tested against boundary inputs, empty/nil/malformed data, error paths, and real-world usage scenarios—not just happy-path assertions.
-3. **Production-Grade Completeness**: Reject shallow toys or missing core edge handling; require concrete improvements and edge-case tests in `tests/`.
+2. **Exhaustive Edge Cases & Zero Gaps**: Every public function and command must handle boundary inputs, empty/nil/malformed/unicode/overflow data, error paths, resource cleanup, and concurrency/state edge cases—reject even the slightest missing edge case.
+3. **Production-Grade Completeness**: Reject shallow implementations or happy-path-only tests; require concrete fixes in `src/` and `tests/` until genuinely production-ready.
 4. **Clean Manifest & Docs**: Manifest (`package.json` or `rb.toml`) and docs accurately match implemented behavior.
 5. **No Placeholders**: Zero `TODO`, `FIXME`, empty bodies, or skipped tests.
 
@@ -1811,7 +1811,7 @@ jobs:
           if track in ("pkg", "app") and not added:
               from collections import Counter
               tkey = "package" if track == "pkg" else "app"
-              max_slices = 2 if track == "pkg" else 3
+              max_slices = 5
               slice_counts = Counter(p.get(tkey) for p in phases if p.get(tkey))
               completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get(tkey)]
               harden_quota = max(2, batch_size // 4)
@@ -1927,6 +1927,13 @@ jobs:
                       existing_dirs = {p.name for p in pkg_dir.iterdir() if p.is_dir()} if pkg_dir.exists() else set()
                       indexed_names = {p.stem for p in Path("rb-pkg/index").rglob("*.json")} if Path("rb-pkg/index").exists() else set()
                       leased_names = {p.stem for p in Path("rb-pkg/leases").glob("*.json")} if Path("rb-pkg/leases").exists() else set()
+                      all_taken = existing_targets | existing_dirs | indexed_names | leased_names
+                      def stem_of(n):
+                          for suf in ("_parser", "_parse", "_validator", "_validate", "_checksum", "_similarity", "s"):
+                              if n.endswith(suf) and len(n) > len(suf) + 3:
+                                  return n[:-len(suf)]
+                          return n
+                      taken_stems = {stem_of(x) for x in all_taken}
                       for it in items:
                           if not isinstance(it, dict):
                               continue
@@ -1935,8 +1942,10 @@ jobs:
                               dom_tag = str(it.get("domain", "data")).strip().lower()
                               if not re.match(r"^[a-z][a-z0-9_]{2,40}$", cname):
                                   continue
-                              if cname in existing_targets or cname in existing_dirs or cname in indexed_names or cname in leased_names:
+                              if cname in all_taken or stem_of(cname) in taken_stems:
                                   continue
+                              taken_stems.add(stem_of(cname))
+                              all_taken.add(cname)
                               cid = f"{dom_tag}_{cname}"
                               if Path(f"rb-pkg/capabilities/{cid}.json").exists():
                                   continue

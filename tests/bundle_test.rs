@@ -1267,7 +1267,7 @@ fn edge_bundle_conditional_then_unconditional_import_runs_the_body_once() {
 fn edge_bundle_guarded_module_that_fails_is_retried_by_a_later_import() {
     let dir = scratch_dir("guarded-failure-retry");
     let gate = dir.join("gate.txt");
-    let gate = gate.display();
+    let gate = gate.display().to_string().replace('\\', "\\\\");
     write_module(
         &dir,
         "Fragile",
