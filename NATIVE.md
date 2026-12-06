@@ -279,7 +279,7 @@ Reasoning that bounds the range:
   variants and numbers are `f64` (`src/value.rs:412`). Without type feedback,
   unboxing or shape checks, native code still performs dynamic tests. The
   performance history already separates these: the roadmap's target of at least
-  15x at phase 178 (`docs/PERFORMANCE_HISTORY.md:28`) is for the full
+  15x at phase 178 (`docs/PERFORMANCE_HISTORY.md:29`) is for the full
   monomorphic/JIT stack, not for a baseline code generator.
 - **The project's own comparison table bounds the ambition.** It describes
   Redblue as about 15x to 30x slower than native Rust on pure compute loops
