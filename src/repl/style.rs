@@ -247,9 +247,157 @@ pub const NONE: Theme = Theme {
     roles: STANDARD_ROLES,
 };
 
+/// A vibrant high-contrast palette inspired by the Monokai editor scheme.
+pub const MONOKAI: Theme = Theme {
+    name: "monokai",
+    description: "vibrant Monokai palette for dark terminals",
+    colors: &[
+        (Paint::Prompt, "1;33"),
+        (Paint::Heading, "1;35"),
+        (Paint::Result, "38;5;148"),
+        (Paint::Error, "38;5;197"),
+        (Paint::Dim, "2;37"),
+        (Paint::BrandRed, "38;5;197"),
+        (Paint::BrandBlue, "38;5;81"),
+        (Paint::BrandMid, "38;5;141"),
+        (Paint::Keyword, "38;5;197"),
+        (Paint::Str, "38;5;148"),
+        (Paint::Number, "38;5;141"),
+        (Paint::Comment, "38;5;102"),
+        (Paint::Builtin, "38;5;81"),
+        (Paint::Operator, "38;5;231"),
+    ],
+    roles: STANDARD_ROLES,
+};
+
+/// The cool purple Dracula palette.
+pub const DRACULA: Theme = Theme {
+    name: "dracula",
+    description: "cool purple Dracula palette",
+    colors: &[
+        (Paint::Prompt, "1;35"),
+        (Paint::Heading, "1;36"),
+        (Paint::Result, "38;5;84"),
+        (Paint::Error, "38;5;203"),
+        (Paint::Dim, "2;37"),
+        (Paint::BrandRed, "38;5;203"),
+        (Paint::BrandBlue, "38;5;117"),
+        (Paint::BrandMid, "38;5;141"),
+        (Paint::Keyword, "38;5;212"),
+        (Paint::Str, "38;5;228"),
+        (Paint::Number, "38;5;141"),
+        (Paint::Comment, "38;5;103"),
+        (Paint::Builtin, "38;5;117"),
+        (Paint::Operator, "38;5;231"),
+    ],
+    roles: STANDARD_ROLES,
+};
+
+/// The arctic blue Nord palette.
+pub const NORD: Theme = Theme {
+    name: "nord",
+    description: "arctic blue Nord palette",
+    colors: &[
+        (Paint::Prompt, "1;36"),
+        (Paint::Heading, "1;34"),
+        (Paint::Result, "38;5;150"),
+        (Paint::Error, "38;5;174"),
+        (Paint::Dim, "2;37"),
+        (Paint::BrandRed, "38;5;174"),
+        (Paint::BrandBlue, "38;5;110"),
+        (Paint::BrandMid, "38;5;139"),
+        (Paint::Keyword, "38;5;110"),
+        (Paint::Str, "38;5;150"),
+        (Paint::Number, "38;5;139"),
+        (Paint::Comment, "38;5;243"),
+        (Paint::Builtin, "38;5;179"),
+        (Paint::Operator, "38;5;252"),
+    ],
+    roles: STANDARD_ROLES,
+};
+
+/// The precise Solarized Dark palette.
+pub const SOLARIZED_DARK: Theme = Theme {
+    name: "solarized-dark",
+    description: "precise Solarized palette for dark terminals",
+    colors: &[
+        (Paint::Prompt, "1;33"),
+        (Paint::Heading, "1;36"),
+        (Paint::Result, "38;5;37"),
+        (Paint::Error, "38;5;160"),
+        (Paint::Dim, "2;37"),
+        (Paint::BrandRed, "38;5;160"),
+        (Paint::BrandBlue, "38;5;33"),
+        (Paint::BrandMid, "38;5;37"),
+        (Paint::Keyword, "38;5;33"),
+        (Paint::Str, "38;5;37"),
+        (Paint::Number, "38;5;125"),
+        (Paint::Comment, "38;5;245"),
+        (Paint::Builtin, "38;5;136"),
+        (Paint::Operator, "38;5;244"),
+    ],
+    roles: STANDARD_ROLES,
+};
+
+/// The warm retro Gruvbox palette.
+pub const GRUVBOX: Theme = Theme {
+    name: "gruvbox",
+    description: "warm retro Gruvbox palette",
+    colors: &[
+        (Paint::Prompt, "1;33"),
+        (Paint::Heading, "1;36"),
+        (Paint::Result, "38;5;142"),
+        (Paint::Error, "38;5;167"),
+        (Paint::Dim, "2;37"),
+        (Paint::BrandRed, "38;5;167"),
+        (Paint::BrandBlue, "38;5;109"),
+        (Paint::BrandMid, "38;5;214"),
+        (Paint::Keyword, "38;5;167"),
+        (Paint::Str, "38;5;142"),
+        (Paint::Number, "38;5;108"),
+        (Paint::Comment, "38;5;245"),
+        (Paint::Builtin, "38;5;214"),
+        (Paint::Operator, "38;5;223"),
+    ],
+    roles: STANDARD_ROLES,
+};
+
+/// A warm dusk palette of orange, pink and gold.
+pub const SUNSET: Theme = Theme {
+    name: "sunset",
+    description: "warm orange and pink Sunset palette",
+    colors: &[
+        (Paint::Prompt, "1;35"),
+        (Paint::Heading, "1;33"),
+        (Paint::Result, "38;5;215"),
+        (Paint::Error, "38;5;203"),
+        (Paint::Dim, "2;37"),
+        (Paint::BrandRed, "38;5;209"),
+        (Paint::BrandBlue, "38;5;111"),
+        (Paint::BrandMid, "38;5;177"),
+        (Paint::Keyword, "38;5;209"),
+        (Paint::Str, "38;5;221"),
+        (Paint::Number, "38;5;180"),
+        (Paint::Comment, "38;5;246"),
+        (Paint::Builtin, "38;5;215"),
+        (Paint::Operator, "38;5;224"),
+    ],
+    roles: STANDARD_ROLES,
+};
+
 impl Theme {
     /// Every theme this build ships, in the order `:themes` lists them.
-    pub const ALL: [Theme; 3] = [DARK, LIGHT, NONE];
+    pub const ALL: [Theme; 9] = [
+        DARK,
+        LIGHT,
+        NONE,
+        MONOKAI,
+        DRACULA,
+        NORD,
+        SOLARIZED_DARK,
+        GRUVBOX,
+        SUNSET,
+    ];
 
     /// The theme this build ships by default.
     pub fn standard() -> Self {
@@ -275,11 +423,45 @@ impl Theme {
             .find(|theme| theme.name == wanted)
             .ok_or_else(|| {
                 let names: Vec<&str> = Self::names().collect();
-                format!(
+                let mut message = format!(
                     "Error: unknown theme '{input}'. Available themes: {}.",
                     names.join(", ")
-                )
+                );
+                if let Some(suggestion) = Self::closest_name(&wanted) {
+                    message.push_str(&format!(" Did you mean '{suggestion}'?"));
+                }
+                message
             })
+    }
+
+    /// The shipped theme name nearest to `wanted`, used to turn a typo into an
+    /// actionable suggestion. Returns `None` when nothing is close enough that
+    /// guessing would be more helpful than simply listing the themes.
+    fn closest_name(wanted: &str) -> Option<&'static str> {
+        let mut best: Option<(&'static str, usize)> = None;
+        let mut prefix_matches: Vec<&'static str> = Vec::new();
+        for theme in Self::ALL {
+            let candidate = theme.name;
+            let distance = edit_distance(wanted, candidate);
+            if !wanted.is_empty() && candidate.starts_with(wanted) {
+                prefix_matches.push(candidate);
+            }
+            if distance <= 2 && best.is_none_or(|(_, best_distance)| distance < best_distance) {
+                best = Some((candidate, distance));
+            }
+        }
+        // A prefix several themes share is ambiguous: "n" begins both `none`
+        // and `nord`, so singling one out would send the user to the wrong
+        // palette. Only a prefix that names exactly one theme is a suggestion;
+        // otherwise the Levenshtein threshold above decides.
+        if let [candidate] = prefix_matches.as_slice() {
+            let candidate = *candidate;
+            let distance = edit_distance(wanted, candidate);
+            if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+                best = Some((candidate, distance));
+            }
+        }
+        best.map(|(name, _)| name)
     }
 
     /// The same theme with `class` left out, whose tokens then draw plain.
@@ -427,6 +609,28 @@ pub fn strip_escapes(text: &str) -> String {
         }
     }
     out
+}
+
+/// The Levenshtein distance between two names, in characters.
+///
+/// Small and dependency-free because it exists for one job: deciding whether a
+/// mistyped theme name is close enough to suggest the intended one.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0; b.len() + 1];
+    for (i, a_char) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, b_char) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(a_char != b_char);
+            let insertion = current[j] + 1;
+            let deletion = previous[j + 1] + 1;
+            current[j + 1] = substitution.min(insertion).min(deletion);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
 }
 
 /// The detection order, isolated so it can be tested directly.
@@ -709,6 +913,87 @@ mod tests {
                 assert_eq!(seen, 1, "{} names {role:?} {seen} times", theme.name());
             }
         }
+    }
+
+    /// Every colour preset this build ships, old and new, fills every [`Paint`]
+    /// role exactly once. A preset with a missing or repeated role would draw a
+    /// hole without saying so.
+    #[test]
+    fn edge_every_colour_preset_fills_all_paint_roles() {
+        let mut colour_themes = 0;
+        for theme in Theme::ALL {
+            if theme.is_colorless() {
+                continue;
+            }
+            colour_themes += 1;
+            assert_eq!(
+                theme.colors.len(),
+                Paint::ALL.len(),
+                "{} must have one colour per role",
+                theme.name()
+            );
+            for role in Paint::ALL {
+                assert!(
+                    theme.color(role).is_some(),
+                    "{} has no colour for {role:?}",
+                    theme.name()
+                );
+                let seen = theme
+                    .colors
+                    .iter()
+                    .filter(|(candidate, _)| *candidate == role)
+                    .count();
+                assert_eq!(seen, 1, "{} names {role:?} {seen} times", theme.name());
+            }
+        }
+        assert_eq!(
+            colour_themes,
+            Theme::ALL.len() - 1,
+            "every preset except none is a colour theme"
+        );
+    }
+
+    /// A close miss suggests the intended preset, while a name with no useful
+    /// neighbour does not guess. Guessing wildly would be worse than listing
+    /// the themes.
+    #[test]
+    fn edge_theme_suggestion_appears_only_for_near_misses() {
+        let typo = Theme::resolve("draculaa").expect_err("a typo is an error");
+        assert!(
+            typo.contains("Did you mean 'dracula'?"),
+            "a one-letter typo suggests dracula, got {typo:?}"
+        );
+
+        let unrelated = Theme::resolve("日本語").expect_err("an unrelated name is an error");
+        assert!(
+            !unrelated.contains("Did you mean"),
+            "no guess when nothing is close, got {unrelated:?}"
+        );
+
+        let prefixed = Theme::resolve("nonexistent").expect_err("an unrelated name is an error");
+        assert!(
+            !prefixed.contains("Did you mean"),
+            "a word that merely begins with a theme name is not a near miss, got {prefixed:?}"
+        );
+
+        let suffixed = Theme::resolve("draculaXYZ").expect_err("an unrelated name is an error");
+        assert!(
+            !suffixed.contains("Did you mean"),
+            "a theme name with junk appended is not a near miss, got {suffixed:?}"
+        );
+
+        let ambiguous = Theme::resolve("n").expect_err("a prefix is an error");
+        assert!(
+            !ambiguous.contains("Did you mean"),
+            "a prefix shared by none and nord must not single one out, got {ambiguous:?}"
+        );
+
+        let unique_prefix =
+            Theme::resolve("solar").expect_err("an unqualified prefix is still unknown");
+        assert!(
+            unique_prefix.contains("Did you mean 'solarized-dark'?"),
+            "a prefix that names exactly one theme suggests it, got {unique_prefix:?}"
+        );
     }
 
     /// The no-colour theme keeps every token class mapped even though it has no

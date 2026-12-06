@@ -601,19 +601,28 @@ MIT License - see [LICENSE](LICENSE)
 
 ## REPL themes
 
-The REPL ships three colour themes: `dark` (the default for dark terminals),
-`light` (dark inks for a light terminal), and `none` (no colour, byte-identical
-to running with colour off). Use `:themes` to see every theme with a sample of
-each role, and `:theme <name>` to switch at runtime — the next line printed uses
-the new palette, with no restart.
+The REPL ships nine colour themes: `dark` (the default for dark terminals),
+`light` (dark inks for a light terminal), `none` (no colour, byte-identical to
+running with colour off), plus the vibrant presets `monokai`, `dracula`, `nord`,
+`solarized-dark`, `gruvbox` and `sunset`. Use `:themes` to see a live swatch
+card for every theme — colour-block samples for each role — and `:theme <name>`
+to switch at runtime; the next line printed uses the new palette, with no
+restart.
 
 ```text
 :themes
 :theme dark
 :theme light
 :theme none
+:theme monokai
+:theme dracula
+:theme nord
+:theme solarized-dark
+:theme gruvbox
+:theme sunset
 ```
 
 Theme names are case-insensitive and ignore surrounding whitespace. An unknown
-name is reported with the themes that do exist, and switching to `none` or
-mistyping a name leaves the session usable.
+name is reported with the themes that do exist (and a suggestion when the typo
+is close), and switching to `none` or mistyping a name leaves the session
+usable.

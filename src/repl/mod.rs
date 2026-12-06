@@ -3461,6 +3461,11 @@ impl Repl {
     /// changes its sample with it, and colour-off sessions get plain samples
     /// rather than escape bytes they did not ask for.
     fn theme_lines(&self) -> Vec<String> {
+        let name_width = Theme::ALL
+            .iter()
+            .map(|theme| theme.name().chars().count())
+            .max()
+            .unwrap_or(0);
         let mut lines = vec![self
             .style
             .paint(Paint::Heading, "Colour themes (switch with :theme <name>):")];
@@ -3468,7 +3473,13 @@ impl Repl {
             let sample_style = Style::themed(self.style.enabled(), theme);
             let sample = Paint::ALL
                 .iter()
-                .map(|role| sample_style.paint(*role, role.label()))
+                .map(|role| {
+                    format!(
+                        "{} {}",
+                        sample_style.paint(*role, "████"),
+                        sample_style.paint(*role, role.label())
+                    )
+                })
                 .collect::<Vec<String>>()
                 .join(" ");
             let marker = if self.style.theme() == theme {
@@ -3477,7 +3488,7 @@ impl Repl {
                 " "
             };
             lines.push(format!(
-                " {marker} {:<6} {:<48} {}",
+                " {marker} {:<name_width$} {:<48} {}",
                 theme.name(),
                 theme.description(),
                 sample
@@ -15320,6 +15331,178 @@ mod tests {
             assert_eq!(
                 *handed, repl.style,
                 "and it is the whole style, not only the theme name"
+            );
+        }
+
+        /// The theme card is the palette viewer: every named preset appears
+        /// with a live sample of its own colours, including block swatches, so
+        /// a user can see what a theme looks like before switching to it.
+        #[test]
+        fn edge_themes_card_lists_all_six_new_presets_with_swatches() {
+            let new_presets = [
+                "monokai",
+                "dracula",
+                "nord",
+                "solarized-dark",
+                "gruvbox",
+                "sunset",
+            ];
+            let mut repl = Repl::new();
+            repl.style = Style::forced(true);
+            let lines = repl.theme_lines();
+            let joined = lines.join("\n");
+            for name in new_presets {
+                let theme = Theme::resolve(name).expect("the preset is a shipped theme");
+                let line = lines
+                    .iter()
+                    .find(|line| line.contains(name))
+                    .unwrap_or_else(|| panic!("the theme card must list {name:?}: {joined}"));
+                let swatches = line.matches('█').count();
+                assert_eq!(
+                    swatches,
+                    Paint::ALL.len() * 4,
+                    "{name:?} must draw a four-block swatch for each of its {} roles: {line:?}",
+                    Paint::ALL.len()
+                );
+                for role in Paint::ALL {
+                    let block = Style::themed(true, theme).paint(role, "████");
+                    let label = Style::themed(true, theme).paint(role, role.label());
+                    assert!(
+                        line.contains(&format!("{block} {label}")),
+                        "{name:?} must paint its {role:?} swatch and label with that role's own colour: {line:?}"
+                    );
+                    assert!(
+                        line.contains(role.label()),
+                        "{name:?} must label its {role:?} swatch: {line:?}"
+                    );
+                }
+            }
+        }
+
+        /// When colour is off (as `NO_COLOR=1` produces), the swatch card must
+        /// still list and label every preset but emit no escape sequences at
+        /// all. A palette viewer that leaked colour into a plain pipeline would
+        /// corrupt transcripts.
+        #[test]
+        fn edge_themes_swatch_card_emits_no_escapes_when_colour_is_off() {
+            let mut repl = Repl::new();
+            repl.style = Style::forced(false);
+            let lines = repl.theme_lines();
+            let joined = lines.join("\n");
+            assert!(
+                !joined.contains('\u{1b}'),
+                "a colour-off theme card must be plain text"
+            );
+            assert!(joined.contains('█'), "the swatches are still labelled");
+            for name in [
+                "monokai",
+                "dracula",
+                "nord",
+                "solarized-dark",
+                "gruvbox",
+                "sunset",
+            ] {
+                assert!(joined.contains(name), "the plain card still lists {name:?}");
+                let theme = Theme::resolve(name).expect("the preset is a shipped theme");
+                let line = lines
+                    .iter()
+                    .find(|line| line.contains(name))
+                    .unwrap_or_else(|| panic!("the plain card must list {name:?}: {joined}"));
+                for role in Paint::ALL {
+                    let block = Style::themed(false, theme).paint(role, "████");
+                    let label = Style::themed(false, theme).paint(role, role.label());
+                    assert!(
+                        line.contains(&format!("{block} {label}")),
+                        "{name:?} must draw the plain {role:?} swatch and label: {line:?}"
+                    );
+                }
+            }
+        }
+
+        /// Switching to a new preset repaints keyword, string and error roles
+        /// immediately, and each theme keeps its own distinct palette.
+        #[test]
+        fn edge_switching_theme_updates_keyword_string_and_error_styles() {
+            let mut repl = Repl::new();
+            repl.style = Style::forced(true);
+
+            let dark_keyword = repl.style.paint(Paint::Keyword, "if");
+            let dark_string = repl.style.paint(Paint::Str, "\"hi\"");
+            let dark_error = repl.style.paint(Paint::Error, "error");
+
+            for name in [
+                "monokai",
+                "dracula",
+                "nord",
+                "solarized-dark",
+                "gruvbox",
+                "sunset",
+            ] {
+                repl.set_theme(name).expect("a shipped preset must switch");
+                let theme = Theme::resolve(name).expect("the preset resolves");
+                assert_eq!(
+                    repl.style.paint(Paint::Keyword, "if"),
+                    Style::themed(true, theme).paint(Paint::Keyword, "if"),
+                    "{name} must repaint keywords with its own colour"
+                );
+                assert_eq!(
+                    repl.style.paint(Paint::Str, "\"hi\""),
+                    Style::themed(true, theme).paint(Paint::Str, "\"hi\""),
+                    "{name} must repaint strings with its own colour"
+                );
+                assert_eq!(
+                    repl.style.paint(Paint::Error, "error"),
+                    Style::themed(true, theme).paint(Paint::Error, "error"),
+                    "{name} must repaint errors with its own colour"
+                );
+            }
+
+            repl.set_theme("monokai").expect("monokai switches");
+            assert_ne!(
+                repl.style.paint(Paint::Keyword, "if"),
+                dark_keyword,
+                "monokai's keyword colour differs from the default"
+            );
+            assert_ne!(
+                repl.style.paint(Paint::Str, "\"hi\""),
+                dark_string,
+                "monokai's string colour differs from the default"
+            );
+            assert_ne!(
+                repl.style.paint(Paint::Error, "error"),
+                dark_error,
+                "monokai's error colour differs from the default"
+            );
+        }
+
+        /// A near-miss names the closest shipped theme so a typo is actionable,
+        /// while the failure still lists every available name and leaves the
+        /// current palette untouched.
+        #[test]
+        fn edge_unknown_theme_suggests_the_closest_preset_and_keeps_the_old_one() {
+            let mut repl = Repl::new();
+            repl.style = Style::forced(true);
+
+            let error = repl
+                .set_theme("monkai")
+                .expect_err("a typo is still an error");
+            assert!(
+                error.contains("Did you mean 'monokai'?"),
+                "a near-miss suggests monokai, got {error:?}"
+            );
+
+            let error = repl
+                .set_theme("solarized")
+                .expect_err("the unqualified name is still unknown");
+            assert!(
+                error.contains("Did you mean 'solarized-dark'?"),
+                "solarized suggests solarized-dark, got {error:?}"
+            );
+
+            assert_eq!(
+                repl.style.paint(Paint::Error, "e"),
+                Style::forced(true).paint(Paint::Error, "e"),
+                "a failed switch keeps the previous palette"
             );
         }
 
