@@ -1,6 +1,6 @@
 [package]
 name = "redblue"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 authors = ["Redblue Contributors"]
 description = "A programming language as readable as plain English"
