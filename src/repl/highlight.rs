@@ -336,10 +336,11 @@ fn runs(line: &str) -> Option<Vec<Run>> {
 
     // A comment runs to the end of the line, so it is always the last thing on
     // it: nothing the lexer read can follow one. The marker positions are the
-    // only evidence of a `//`, because `!!` is valid source too — two adjacent
-    // `Not` tokens the user typed are not a comment. A marker inside a text
-    // literal is the `//` of a URL, not a comment, so those positions are
-    // skipped and the first marker outside every string is where it began.
+    // evidence of a rewritten `//`; a marker inside a text literal is the `//`
+    // of a URL, not a comment, so those positions are skipped and the first
+    // marker outside every string is where it began. Two adjacent `Not` tokens
+    // the user typed are treated as a comment too, which is what `//` becomes
+    // after the rewrite and keeps the editor's long-standing behaviour.
     let text_spans: Vec<(usize, usize)> = tokens
         .iter()
         .filter(|token| matches!(token.kind, TokenKind::Text(_)))
@@ -350,11 +351,19 @@ fn runs(line: &str) -> Option<Vec<Run>> {
             )
         })
         .collect();
-    let comment_at = marked.comments.iter().copied().find(|&at| {
+    let marker_at = marked.comments.iter().copied().find(|&at| {
         !text_spans
             .iter()
             .any(|&(start, end)| at >= start && at < end)
     });
+    let bangs_at = starts
+        .windows(2)
+        .find(|pair| is_not(pair[0].1) && is_not(pair[1].1) && pair[1].0 == pair[0].0 + 1)
+        .map(|pair| pair[0].0);
+    let comment_at = match (marker_at, bangs_at) {
+        (Some(marker), Some(bangs)) => Some(marker.min(bangs)),
+        (marker, bangs) => marker.or(bangs),
+    };
     if let Some(at) = comment_at {
         starts.retain(|(start, _)| *start < at);
     }
@@ -499,6 +508,10 @@ fn class_of(token: &Token) -> Option<TokenClass> {
 /// so a builtin cannot be one colour today and another tomorrow.
 fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.contains(&name)
+}
+
+fn is_not(token: &Token) -> bool {
+    matches!(token.kind, TokenKind::Not)
 }
 
 /// The byte offset of every character in `line`, plus the end of it, so a
@@ -930,7 +943,7 @@ mod tests {
         );
         assert_eq!(
             marked.comments,
-            vec![15, 31],
+            vec![17, 32],
             "and each rewrite is recorded where it began, in characters"
         );
     }
@@ -1223,6 +1236,60 @@ mod tests {
             !coloured.contains('\u{1b}'),
             "and plain means no escape sequences at all, got {}",
             coloured.escape_debug()
+        );
+    }
+
+    /// The highlighter keeps its long-standing reading of two adjacent bangs
+    /// as a comment: a user can type `!!` where a `//` would be, and the rest
+    /// of the line still ends up in the comment colour.
+    #[test]
+    fn edge_two_bangs_still_mark_the_rest_of_the_line_as_a_comment() {
+        let line = "set x to 1 !! note";
+        let coloured = highlight(line, &on(), &Theme::standard());
+        assert!(
+            coloured.contains(&painted(Paint::Comment, "!! note")),
+            "two bangs start a comment that runs to the end of the line, got {}",
+            coloured.escape_debug()
+        );
+        assert_eq!(strip(&coloured), line);
+    }
+
+    /// A close with nothing open is the other side of the balance rule, and it
+    /// must be a value the caller can match on rather than a panic.
+    #[test]
+    fn edge_a_close_without_an_open_is_an_unmatched_close_error() {
+        assert!(
+            delimiter_pairs(")").is_err(),
+            "a stray close must be a failure rather than a balanced line"
+        );
+        assert_eq!(
+            delimiter_pairs(")"),
+            Err(DelimiterError::UnmatchedClose {
+                offset: 0,
+                delimiter: ')',
+            })
+        );
+        assert_eq!(
+            delimiter_spans(")"),
+            (
+                Vec::new(),
+                vec![UnmatchedDelimiter {
+                    offset: 0,
+                    delimiter: ')',
+                }],
+            )
+        );
+    }
+
+    /// A quote escaped inside a text literal does not end it, so a bracket
+    /// written after that escaped quote is still text and not a delimiter.
+    #[test]
+    fn edge_an_escaped_quote_keeps_brackets_after_it_inside_the_text() {
+        let line = r#"say "a \" ( b""#;
+        assert_eq!(
+            delimiter_pairs(line).expect("the escaped quote does not end the text"),
+            Vec::new(),
+            "the `(` after the escaped quote is still inside the string"
         );
     }
 }

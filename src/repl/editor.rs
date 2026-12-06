@@ -1650,4 +1650,33 @@ mod tests {
             "the newest matching line is exact, so an older longer line does not become a ghost"
         );
     }
+
+    /// A ghost is only the rest of a line that starts with what was typed, so
+    /// a prefix that happens to appear later in a history line is not a match.
+    #[test]
+    fn edge_history_ghost_requires_the_prefix_to_start_the_line() {
+        let mut source = editor(live_names(&[]), None);
+        source.record("say hello");
+
+        assert_eq!(
+            source.inline_hint("hello", 5),
+            None,
+            "a suffix of a history line is not a prefix and must not become a ghost"
+        );
+    }
+
+    /// The search skips a newer line that does not match and keeps going, so
+    /// an older line with the typed prefix is still offered.
+    #[test]
+    fn edge_history_ghost_walks_past_a_newer_non_matching_line() {
+        let mut source = editor(live_names(&[]), None);
+        source.record("set total to 2");
+        source.record("say greeting");
+
+        assert_eq!(
+            source.inline_hint("set ", 4).as_deref(),
+            Some("total to 2"),
+            "a newer line that does not share the prefix is skipped, not the end of the search"
+        );
+    }
 }

@@ -4,7 +4,7 @@
 | File | Lines | What |
 |---|---|---|
 | src/repl/editor.rs | +153 −2 | `SessionCompleter::history_hint` suggests the rest of the newest matching history line; `Hinter::hint` combines it with signature hints; `Highlighter::highlight_hint` paints it dim; `EditSource::inline_hint` / `painted_hint` expose both to tests. |
-| src/repl/highlight.rs | +541 −11 | Added `delimiter_spans` / `delimiter_pairs` matcher (ignores brackets in strings and comments, reports byte offsets), painted matched delimiters dim and unmatched ones as errors, and added the edge tests. Round 2 made the matcher interpolation-aware and overlaid delimiter paint over the string run. |
+| src/repl/highlight.rs | +541 −11 | Added `delimiter_spans` / `delimiter_pairs` matcher (ignores brackets in strings and comments, reports byte offsets), painted matched delimiters dim and unmatched ones as errors, and added the edge tests. Round 2 made the matcher interpolation-aware and overlaid delimiter paint over the string run. Round 3 restored the long-standing `!!`-as-comment reading alongside the marker positions. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -24,6 +24,11 @@
 | interpolation_brackets_are_painted_over_the_string_run | boundary — interpolation delimiters paint over the enclosing string token |
 | a_mismatched_line_paints_every_delimiter_as_an_error | malformed_input — no delimiter on `([)]` is painted as a valid match |
 | a_rejected_line_with_a_delimiter_stays_plain | malformed_input — a non-lexing line keeps the plain-on-reject rule even with an unmatched `(` |
+| edge_history_ghost_requires_the_prefix_to_start_the_line | boundary — a suffix of a history line is not a prefix |
+| edge_history_ghost_walks_past_a_newer_non_matching_line | boundary — a newer non-matching entry does not stop the search |
+| edge_two_bangs_still_mark_the_rest_of_the_line_as_a_comment | malformed_input — a user-typed `!!` still ends the line as a comment |
+| edge_a_close_without_an_open_is_an_unmatched_close_error | out_of_bounds — a stray closer is a clean `DelimiterError`, asserted as `Err` |
+| edge_an_escaped_quote_keeps_brackets_after_it_inside_the_text | malformed_input — a bracket after an escaped quote is still text |
 
 ## Edge-case matrix
 - empty — covered: `edge_history_ghost_handles_empty_history_unicode_and_exact_prefix` (empty history), `edge_unmatched_and_mismatched_delimiters_are_reported` (no delimiters).
@@ -43,11 +48,17 @@
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 799 passed, 0 failed |
+| cargo test --lib | 804 passed, 0 failed |
+| verify.sh report-honesty baseline | 948 passed, 0 failed |
 | cargo test --test repl_test | 123 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-141" | PREFLIGHT CLEAN |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-141" | PREFLIGHT CLEAN (diff checks pass; it read the stale parent REPORT and warned that 799 under-claims its 948) |
 
 Full `cargo test --all-targets` was not re-run locally per the pipeline instruction; the dispatcher runs the full `verify.sh` suite after the phase.
+
+## Review round 3 (resume)
+- The previous attempt's marker-only comment detection dropped the pre-existing guarantee that two adjacent `!` tokens are a comment. `runs` now takes the earliest of the `//` marker position and an adjacent-`Not` pair, so both `//` and a user-typed `!!` colour the rest of the line while a `//` inside a string stays text.
+- Corrected the marker assertion in `the_marked_line_is_the_same_length_so_every_column_still_lands`: the two rewrites begin at character indices 17 and 32 of `set url to "http://example.com" // where`.
+- Added the five tests above, including the failure-asserting `edge_a_close_without_an_open_is_an_unmatched_close_error`.
 
 ## Review round 2
 - Interpolation is now code in the delimiter scan: an unescaped `{` with a matching `}` inside a text literal enters code mode, so brackets written in `"{…}"` are matched or flagged. An unmatched `{` stays ordinary text, mirroring the parser's `unmatched_opens` rule.
