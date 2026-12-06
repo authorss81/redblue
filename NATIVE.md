@@ -43,7 +43,7 @@ components it would consume, with the reason each is or is not reusable.
 | Bytecode VM | `src/bytecode/vm.rs:761` (`BytecodeVm`), `src/bytecode/vm.rs:1209` (`run`), `src/bytecode/vm.rs:4045` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
 | Tree-walking VM | `src/interpreter.rs:432` (`Vm`), `src/interpreter.rs:1880` (`run`), `src/interpreter.rs:1971` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
 | Runtime operations | `src/runtime.rs:371` (`binary_op`), `src/runtime.rs:317` (`index`), `src/runtime.rs:256` (`property`), `src/runtime.rs:3433` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
-| Value model | `src/value.rs:411` (`Value`), `src/value.rs:21` (`Fields`), `src/value.rs:37` (`Captured`), `src/value.rs:48` (`FunctionBody`), `src/value.rs:85` (`FunctionValue`), `src/value.rs:492` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
+| Value model | `src/value.rs:419` (`Value`), `src/value.rs:21` (`Fields`), `src/value.rs:37` (`Captured`), `src/value.rs:48` (`FunctionBody`), `src/value.rs:85` (`FunctionValue`), `src/value.rs:570` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
 | Standard library | `src/stdlib.rs:531` (`builtins`) | **Yes through the same runtime boundary.** Reimplementing it in native code would duplicate behaviour and drift. |
 | Self-hosted compiler and fixed point | `docs/BOOTSTRAP.md:16` (S3), `docs/BOOTSTRAP.md:17` (S4) | **Yes as the acceptance corpus.** A native backend that runs `stage1.rbc` must still produce the same `stage2.rbc` bytes. |
 | CLI commands | `src/lib.rs:448` (`compile`), `src/lib.rs:454` (`dis`), `src/lib.rs:460` (`vm`), `src/lib.rs:837` (`compile_command`), `src/lib.rs:851` (`dis_command`), `src/lib.rs:870` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
@@ -92,9 +92,9 @@ ignored.
 
 ### 1. The value model is dynamic and boxed
 
-`Value` is a Rust enum with twelve variants (`src/value.rs:411`), numbers are
+`ValueKind` is a Rust enum with twelve variants (`src/value.rs:419`), numbers are
 `f64`, text is `String`, and lists/records are `Arc`-shared
-(`src/value.rs:492`). There is no static type for a local and no unboxed integer
+(`src/value.rs:570`). There is no static type for a local and no unboxed integer
 type. Machine code that performs `2 + 3` must still decide at run time whether
 the operands are numbers, text, lists, `nothing`, an object, or a builtin.
 
@@ -275,8 +275,8 @@ Reasoning that bounds the range:
   dispatch and operand-stack traffic, but it still has to allocate values, look
   up names, check tags, call builtins and preserve failures. The dispatch saving
   alone is a constant factor, not an order of magnitude.
-- **Dynamic values dominate until specialized.** `Value` is an enum of twelve
-  variants and numbers are `f64` (`src/value.rs:411`). Without type feedback,
+- **Dynamic values dominate until specialized.** `ValueKind` is an enum of twelve
+  variants and numbers are `f64` (`src/value.rs:419`). Without type feedback,
   unboxing or shape checks, native code still performs dynamic tests. The
   performance history already separates these: the roadmap's target of at least
   15x at phase 178 (`docs/PERFORMANCE_HISTORY.md:29`) is for the full
@@ -289,7 +289,7 @@ Reasoning that bounds the range:
   multiple, not a 15x to 30x multiplier, until the unboxing and inline-cache
   work lands.
 - **Allocation-heavy code regresses easily.** Lists and records are `Arc`-shared
-  (`src/value.rs:492`). Native code that calls into Rust for every allocation and
+  (`src/value.rs:570`). Native code that calls into Rust for every allocation and
   every property access can be slower than the VM's tight, cache-friendly loop.
   A backend without an allocation strategy can lose on `concat`-style workloads
   even while winning on `fibonacci` and `primes`.

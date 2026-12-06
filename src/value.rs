@@ -411,21 +411,21 @@ pub fn range_has_next(current: f64, end: f64, step: f64) -> bool {
 /// The variants a [`Value`] can hold.
 ///
 /// This is the full tagged representation, and it is deliberately not the type
-/// a program or the VM stores. A [`Value`] is one machine word: a pointer to one
-/// of these, so every stack slot, list element and record field is eight bytes
-/// rather than the width of the widest payload. `ValueKind` exists only so the
-/// variant data has a home behind that pointer.
+/// a program or the VM stores. A [`Value`] is one machine word: a shared pointer
+/// to one of these, so every stack slot, list element and record field is eight
+/// bytes rather than the width of the widest payload. `ValueKind` exists only so
+/// the variant data has a home behind that pointer.
 #[derive(Debug, Clone)]
 pub enum ValueKind {
     Nothing,
     Number(f64),
-    Text(Box<String>),
+    Text(String),
     YesNo(bool),
     List(Shared<Vec<Value>>),
     Record(Shared<Fields>),
     Object(Box<ObjectValue>),
     Function(Box<FunctionValue>),
-    Builtin(Box<String>),
+    Builtin(String),
     /// A timezone-naive calendar date and time.
     ///
     /// There is no zone behind it: every component is read and written as the
@@ -442,13 +442,29 @@ pub enum ValueKind {
 
 /// A Redblue runtime value: one machine word.
 ///
-/// The variants live behind a pointer in [`ValueKind`], so `size_of::<Value>()`
-/// is the width of a pointer (eight bytes on the supported 64-bit targets)
-/// regardless of how wide an individual payload is. Every constructor below is
-/// named after the variant it builds, so `Value::Number(1.0)` and
-/// `Value::Text(..)` read exactly as they did when `Value` was the enum itself.
-#[derive(Debug, Clone)]
-pub struct Value(Box<ValueKind>);
+/// The variants live behind a shared pointer in [`ValueKind`], so
+/// `size_of::<Value>()` is the width of a pointer (eight bytes on the supported
+/// 64-bit targets) regardless of how wide an individual payload is. The handle
+/// is an [`Arc`] rather than a `Box` so reading a binding clones the handle: a
+/// refcount increment with no payload copy, whatever the variant. Copy-on-write
+/// is preserved by cloning the shared `ValueKind` through [`Arc::make_mut`]
+/// before the one writer, [`Value::append`], mutates it.
+///
+/// The trade-off is deliberate and measurable: constructing any value,
+/// including a scalar, allocates one `Arc` control block and `ValueKind`, while
+/// reading it is a refcount clone rather than the 112-byte copy the pre-phase
+/// inline enum performed. That is why the shipped benchmarks compare the whole
+/// tree against the pre-phase tree instead of assuming allocation alone decides
+/// the result; the raw alternating-run medians are in
+/// `docs/PERFORMANCE_HISTORY.md` §3. An `Rc` would remove the atomic traffic
+/// but cannot be used here: a [`crate::interpreter::Vm`] carrying `Value`s is
+/// moved to the sized interpreter thread, so `Value` must be `Send`.
+///
+/// Every constructor below is named after the variant it builds, so
+/// `Value::Number(1.0)` and `Value::Text(..)` read exactly as they did when
+/// `Value` was the enum itself.
+#[derive(Clone)]
+pub struct Value(Arc<ValueKind>);
 
 /// Lets a `match` on `Option<Value>` or `Option<&Value>` see the variants, so a
 /// pattern reads `Some(ValueKind::Text(..))` just as `Some(Value::Text(..))`
@@ -569,8 +585,13 @@ impl Value {
     }
 
     /// The variant this value holds, mutably.
+    ///
+    /// The handle is shared, so this copies the variant first when another
+    /// handle still refers to it. That is what keeps a write through one binding
+    /// from reaching a clone, and it is why the only writer goes through
+    /// [`Value::append`] rather than holding onto a `&mut` across a read.
     pub fn kind_mut(&mut self) -> &mut ValueKind {
-        &mut self.0
+        Arc::make_mut(&mut self.0)
     }
 
     /// The variants a slice of values holds, borrowed in order.
@@ -584,12 +605,19 @@ impl Value {
 
     /// Wraps a variant behind the one-word handle.
     pub fn from_kind(kind: ValueKind) -> Value {
-        Value(Box::new(kind))
+        Value(Arc::new(kind))
     }
 
     /// The variant this value holds, moved out of the handle.
+    ///
+    /// When this value holds the last handle the variant moves without copying.
+    /// When another handle still shares it the variant is cloned, because the
+    /// caller asked to own one and the other binding must keep its value.
     pub fn into_kind(self) -> ValueKind {
-        *self.0
+        match Arc::try_unwrap(self.0) {
+            Ok(kind) => kind,
+            Err(shared) => (*shared).clone(),
+        }
     }
 
     /// The `nothing` value.
@@ -603,8 +631,13 @@ impl Value {
     }
 
     /// A text value.
+    ///
+    /// The public constructor still takes a `Box` so every existing caller
+    /// keeps its signature, but the boxed `ValueKind` already owns the string:
+    /// unwrapping the box here stores the `String` directly in the variant and
+    /// avoids the extra `Box<String>` indirection inside the handle.
     pub fn Text(text: Box<String>) -> Value {
-        Value::from_kind(ValueKind::Text(text))
+        Value::from_kind(ValueKind::Text(*text))
     }
 
     /// A `yes`/`no` value.
@@ -633,8 +666,11 @@ impl Value {
     }
 
     /// A builtin's name.
+    ///
+    /// As with [`Value::Text`], the box is unwrapped because the shared
+    /// `ValueKind` already provides the indirection.
     pub fn Builtin(name: Box<String>) -> Value {
-        Value::from_kind(ValueKind::Builtin(name))
+        Value::from_kind(ValueKind::Builtin(*name))
     }
 
     /// A calendar date and time.
@@ -700,6 +736,17 @@ impl Value {
 /// `to_text` instead of being silently dropped.
 pub(crate) fn date_text(date: NaiveDateTime) -> String {
     date.format("%Y-%m-%d %H:%M:%S%.f").to_string()
+}
+
+/// Debug prints the variant directly, `Nothing` rather than `Value(Nothing)`.
+///
+/// `Value` used to be the enum itself, so its derived `Debug` rendered the
+/// variant name. It is now a one-word handle, and delegating keeps that output
+/// identical for every caller that renders a `Value` with `{:?}`.
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
 }
 
 impl fmt::Display for Value {
@@ -798,10 +845,13 @@ fn display_duration(duration: TimeDelta) -> String {
 impl Value {
     /// Wraps `n` as a `Value::Number`, refusing the values that are not finite.
     ///
-    /// This is the one door every computed number goes through, so `NaN`,
-    /// `infinity` and `-infinity` cannot enter `Value::Number` silently:
-    /// `5 % 0` and `1e308 * 1e308` are `Runtime` errors rather than values
-    /// that print as `not a number` and compare false against everything.
+    /// This is the guarded door every computed number goes through, so `NaN`,
+    /// `infinity` and `-infinity` cannot enter a value silently: `5 % 0` and
+    /// `1e308 * 1e308` are `Runtime` errors rather than values that print as
+    /// `not a number` and compare false against everything. [`Value::Number`] is
+    /// the raw variant constructor and does not re-check, which is what lets a
+    /// Rust caller or a boundary test round-trip a non-finite float; a program's
+    /// computed numbers never take that path.
     pub fn number(n: f64, span: Span) -> Result<Value> {
         finite_number(n, span).map(Value::Number)
     }

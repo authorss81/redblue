@@ -9,13 +9,14 @@ float/int/bool/nil/heap-tag roundtrips. The tree now satisfies it:
 
 ## Landed
 
-- `Value` is a one-word handle over the boxed variant:
-  `pub struct Value(Box<ValueKind>)`. The enum keeps its variants and payloads;
-  only its location moves behind the handle.
+- `Value` is a one-word handle over the shared variant:
+  `pub struct Value(Arc<ValueKind>)`. The enum keeps its variants and payloads;
+  only its location moves behind the handle, and cloning the handle is a
+  refcount increment with no heap allocation.
 - `size_of::<Value>()` is 8 bytes (one pointer) on 64-bit targets, down from
   112 on the unmodified tree and from 16 at the intermediate payload-boxing
   landing.
-- The tag is the boxed enum's discriminant, so every kind roundtrips losslessly:
+- The tag is the shared enum's discriminant, so every kind roundtrips losslessly:
   `0.0 == -0.0`, `NaN != NaN`, booleans, `nothing` and heap values keep their
   identity and comparison behaviour.
 - The bytecode is untouched: this is a value representation change, not a codegen

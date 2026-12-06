@@ -3967,7 +3967,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                             span,
                         ));
                     }
-                    fields.insert((**name).clone(), values[index].clone());
+                    fields.insert((*name).clone(), values[index].clone());
                 }
                 Ok(Some(Value::record(fields)))
             }
@@ -4185,7 +4185,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         "time_format" => {
             let format = match (args.get(1)).kind() {
                 Some(ValueKind::Text(fmt)) => fmt.clone(),
-                None => Box::new("%Y-%m-%d %H:%M:%S".to_string()),
+                None => "%Y-%m-%d %H:%M:%S".to_string(),
                 Some(_) => {
                     return Err(Error::Runtime(
                         "time.format requires a date or a number and optional text".to_string(),
@@ -4980,7 +4980,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     let mut arguments = Vec::with_capacity(items.len());
                     for (index, item) in items.iter().enumerate() {
                         match (item).kind() {
-                            ValueKind::Text(text) => arguments.push((**text).clone()),
+                            ValueKind::Text(text) => arguments.push((*text).clone()),
                             other => {
                                 return Err(Error::Runtime(
                                     format!(

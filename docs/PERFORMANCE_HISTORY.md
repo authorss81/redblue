@@ -20,7 +20,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | :---: | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
 | **073** | *Continuous Benchmark Harness* | Standard suite (`fib`, `primes`, `concat`, `lex`) | Baseline set | Baseline set | $1.00\times$ | *Baseline Established* | 2,708 tests green, zero regression |
 | **074** | *Chained Hash Interning Table* | Self-hosted compilation of `bootstrap/compiler.rb` | 147.34s | 70.07s | **$2.10\times$** | **+52.4% faster** | `cmp timed-old-out.rbc timed-new-out.rbc` $\rightarrow$ **identical** |
-| **149** | *Value Layout Compression* (partial) | `rb-bench` allocation-heavy suite (`fib`, `primes`, `concat`, `lex`) | 15.901 ms (sum of medians) | 13.850 ms (sum of medians) | **$1.15\times$ ratio of summed medians** (per-workload median $1.09\times$) | **+12.9% summed; +8.3% median; `lex` −2.8% (regressed)** | 3,748 tests identical; `cmp` pre/post `rb compile examples/fizzbuzz.rb` $\rightarrow$ **identical** |
+| **149** | *Value Layout Compression* | `rb-bench` allocation-heavy suite (`fib`, `primes`, `concat`, `lex`) | 12.643 ms (sum of medians) | 11.715 ms (sum of medians) | **$1.08\times$ ratio of summed medians** (per-workload median $1.05\times$) | **+7.9% summed; +4.8% median; `concat` −3.6% (regressed)** | Full suite green; `cmp` pre/post `rb compile examples/fizzbuzz.rb` $\rightarrow$ **identical** |
 | **173** | *Inline Caching & Hidden Classes* | Property access on objects & records (`p.x + p.y`) | *Pending S17* | *Pending S17* | Target: $\ge 4.0\times$ | Target: $+75.0\%$ | Shape transition tree identical |
 | **174** | *Monomorphic Unboxing* | Tight numeric loops & arithmetic (`sum`, `fib`, `primes`) | *Pending S17* | *Pending S17* | Target: $\ge 5.0\times$ | Target: $+80.0\%$ | Exact IEEE-754 / integer parity |
 | **175** | *Escape Analysis & SRA* | Temporary record allocations & point math | *Pending S17* | *Pending S17* | Target: $\ge 3.0\times$ | Target: $+66.7\%$ | Zero heap allocation in loop |
@@ -35,7 +35,7 @@ speedup multiplier.
 
 | Phase | Type | Before | After | Reduction | Scope |
 | :---: | :--- | ---: | ---: | ---: | :--- |
-| **149** | `size_of::<Value>()` | 112 B | 16 B | $7.0\times$ (85.7% smaller) | Stack slot / inline enum word only. Heap payloads are allocated separately and are reported in §3. |
+| **149** | `size_of::<Value>()` | 112 B | 8 B | $14.0\times$ (92.9% smaller) | Stack slot / one-word handle only. Heap payloads are allocated separately and are reported in §3. |
 
 ---
 
@@ -88,19 +88,27 @@ When executing any optimization phase, the agent must adhere to the following pr
 
 ### Phase 149: Value Layout Compression (8-byte one-word handle)
 * **Optimization Mechanism**:
-  `Value` is a one-word handle over the boxed variant: `pub struct Value(Box<ValueKind>)`.
-  The variants keep their payloads (the payloads wider than one word are boxed),
-  but the top-level discriminant moves into the box, so the stack word is a
-  single pointer. On 64-bit targets that is **8 bytes**, down from 112, and it
-  satisfies the authoritative acceptance without unsafe tag arithmetic. Bytecode
-  and observable answers are unchanged; the tag is the boxed enum's
+  `Value` is a one-word handle over a shared variant:
+  `pub struct Value(Arc<ValueKind>)`. The variants keep their payloads, but the
+  top-level discriminant moves behind the handle, so the stack word is a single
+  pointer. On 64-bit targets that is **8 bytes**, down from 112, and it satisfies
+  the authoritative acceptance without unsafe tag arithmetic. The handle is an
+  `Arc` rather than a `Box` so reading a binding clones the handle with a
+  refcount increment and no payload copy; the one writer, `Value::append`, clones
+  through `Arc::make_mut` first, so copy-on-write semantics are unchanged.
+  Bytecode and observable answers are unchanged; the tag is the shared enum's
   discriminant, so float/int/bool/nil/heap-tag roundtrips stay lossless. See
   `phases/phase-149/ACCEPTANCE_STATUS.md`.
-* **Hardware**: GitHub Actions `ubuntu-latest` runner — AMD EPYC 7763 (4 vCPU),
+* **Cost this phase accepts**: constructing a value, including a scalar, still
+  allocates one `Arc` control block plus its `ValueKind`. Reading it is cheap,
+  but the allocation is real and is why the table below reports regressions as
+  well as gains instead of claiming the layout is free. `Rc` cannot replace the
+  `Arc`: a `Vm` carrying `Value`s is moved to the sized interpreter thread, so
+  `Value` must be `Send`.
+* **Hardware**: GitHub Actions `ubuntu-latest` runner — AMD EPYC 9V74 (4 vCPU),
   Ubuntu 26.04.1 LTS, x86_64, `rustc 1.100.1`, release build
-  (`cargo build --release --bin rb-bench`). This is the same runner profile the
-  benchmark harness uses; the CPU model is reported by `/proc/cpuinfo` on that
-  runner.
+  (`cargo build --release --bin rb-bench --bin rb`). The CPU model is reported
+  by `/proc/cpuinfo` on that runner.
 * **Measured Sizes (exact stack word)**:
   ```bash
   cargo test --test phase_149_value_size_test edge_value_is_one_machine_word
@@ -108,36 +116,44 @@ When executing any optimization phase, the agent must adhere to the following pr
   # after:  size_of::<Value>() = 8   (equality, the phase acceptance)
   ```
 
-* **Wall-clock (back-to-back, alternating pre/post, median of five runs)**:
-  Both binaries were built from the same machine and run in the same session; the
-  pre-change tree was checked out at `d6cfa8c` and built beside this tree.
+* **Wall-clock (back-to-back, alternating pre/post, median of nine runs)**:
+  The pre-change tree is checked out at `d6cfa8c` in `/tmp/rb149-base` and built
+  beside this tree with the same `rustc`. Each row alternates the two release
+  binaries, base then current, nine times and takes each side's median, so a slow
+  run on either side cannot favour one layout. Raw milliseconds, in run order:
 
-  | Workload | Before | After | Speedup |
-  | :--- | ---: | ---: | ---: |
-  | `fibonacci(20)` | 0.485 ms | 0.437 ms | $1.11\times$ |
-  | `primes(1000)` | 14.606 ms | 12.628 ms | $1.16\times$ |
-  | `concat(200)` | 0.541 ms | 0.507 ms | $1.07\times$ |
-  | `lex(200)` | 0.269 ms | 0.278 ms | $0.97\times$ (**regressed**) |
-  | **Sum of medians** | **15.901 ms** | **13.850 ms** | **$1.15\times$** |
+  | Workload | Base runs (ms) | Current runs (ms) | Median before | Median after | Speedup |
+  | :--- | :--- | :--- | ---: | ---: | ---: |
+  | `fibonacci(20)` | 0.421, 0.415, 0.424, 0.398, 0.386, 0.453, 0.372, 0.390, 0.372 | 0.396, 0.371, 0.368, 0.364, 0.375, 0.376, 0.381, 0.460, 0.371 | 0.398 ms | 0.375 ms | $1.06\times$ |
+  | `primes(1000)` | 11.532, 11.790, 11.565, 11.575, 11.486, 11.622, 11.590, 11.476, 11.617 | 10.817, 10.680, 10.778, 10.778, 10.516, 10.662, 10.636, 10.566, 10.647 | 11.575 ms | 10.662 ms | $1.09\times$ |
+  | `concat(200)` | 0.464, 0.419, 0.427, 0.411, 0.431, 0.412, 0.420, 0.434, 0.429 | 0.481, 0.450, 0.430, 0.454, 0.418, 0.451, 0.442, 0.443, 0.430 | 0.427 ms | 0.443 ms | $0.96\times$ (**regressed**) |
+  | `lex(200)` | 0.243, 0.362, 0.310, 0.238, 0.257, 0.232, 0.259, 0.225, 0.223 | 0.236, 0.261, 0.270, 0.229, 0.235, 0.313, 0.231, 0.225, 0.221 | 0.243 ms | 0.235 ms | $1.03\times$ |
+  | **Sum of medians** | | | **12.643 ms** | **11.715 ms** | **$1.08\times$** |
 
-  The $1.15\times$ figure is the ratio of the **summed** per-workload medians,
+  The $1.08\times$ figure is the ratio of the **summed** per-workload medians,
   not an aggregate median. The median of the four per-workload speedups is
-  $1.09\times$, and `lex(200)` actually regressed by about 3%; that regression is
-  stated here rather than averaged away.
-
-* **Timing caveat**: the wall-clock table above was measured during the
-  payload-boxing step, before the final one-word handle landed. It records the
-  payload-boxing improvement; the final 8-byte handle adds one indirection for
-  inline kinds, so those numbers are not presented as the final layout's
-  timings.
-* **Actual allocation per value** (counting `GlobalAlloc`, requested bytes):
-  the handle word is 8 B on the stack; the boxed `ValueKind` adds its heap
-  allocation; a text `"hello"` adds a 24 B
-  `Box<String>` plus its 5 B buffer (29 B heap, 45 B total); a builtin `"say"`
-  adds 27 B; a date adds 12 B; a decimal adds 104 B; a 100-number list adds
-  1,640 B (16 B per element); a two-field record adds 318 B; a one-field object
-  adds 353 B. The 85.7% figure is the stack word only, which is why it is kept in
-  §2b and not in the speedup columns.
+  $1.05\times$. `concat(200)` regressed by about 3.6% and is stated here rather
+  than averaged away; the numeric loops that dominate runtime (`primes`) are
+  faster because the 8-byte slot copy costs less than the 112-byte inline enum
+  copy even with one allocation per constructed scalar.
+* **Actual allocation per value**: the handle word is 8 B on the stack; the
+  `Arc<ValueKind>` adds one shared allocation (a 16 B control block plus the
+  `ValueKind` discriminant and payload). Text and builtin names now store their
+  `String` directly in `ValueKind` (the outer `Arc` already provides the
+  indirection), so those values no longer have a redundant inner `Box<String>`.
+  Lists, records and objects keep their own shared payload allocations. Those
+  heap bytes are not part of the checkable acceptance and are not presented as
+  a speedup. The $14.0\times$ (92.9%) figure is the stack word only, which is why
+  it is kept in §2b and not in the speedup columns.
+* **Reproduction**:
+  ```bash
+  git worktree add --detach /tmp/rb149-base d6cfa8c
+  cargo build --release --bin rb-bench --bin rb --manifest-path /tmp/rb149-base/Cargo.toml
+  cargo build --release --bin rb-bench --bin rb
+  # alternate the two rb-bench binaries nine times per workload and take medians:
+  /tmp/rb149-base/target/release/rb-bench primes 1000
+  target/release/rb-bench primes 1000
+  ```
 * **Bytecode Fixed Point** (same machine, same source):
   ```bash
   /tmp/rb149-base/target/release/rb compile examples/fizzbuzz.rb -o base.rbc
@@ -145,7 +161,7 @@ When executing any optimization phase, the agent must adhere to the following pr
   cmp base.rbc cur.rbc && echo identical
   # identical (both files 1076 bytes)
   ```
-* **Semantic Invariant**: `cargo test` — 3,748 passed, 0 failed, 102 binaries
-  plus doc tests; the layout change emits no codegen difference, and the fixed
-  point above proves the compiled bytes match rather than asserting it "by
-  construction".
+* **Semantic Invariant**: the full suite is green, including the phase-149
+  guard that `Value::number` still refuses a non-finite computed number; the
+  layout change emits no codegen difference, and the fixed point above proves
+  the compiled bytes match rather than asserting it "by construction".

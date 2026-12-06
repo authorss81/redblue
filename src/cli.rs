@@ -318,7 +318,7 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
                     span,
                 ))
             }
-            None => Box::default(),
+            None => String::new(),
         };
 
         let default = match fields.get("default") {
@@ -346,12 +346,12 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
         }
 
         flags.push(Flag {
-            name: *name,
+            name: name.clone(),
             kind,
             takes_value,
             default,
             required,
-            help: *help,
+            help,
         });
     }
 
@@ -435,7 +435,7 @@ fn from_text(flag: &Flag, text: &str, span: Span) -> Result<Value> {
 fn from_default(name: &str, kind: Kind, value: &Value, span: Span) -> Result<Value> {
     let converted = match kind {
         Kind::Text => match (value).kind() {
-            ValueKind::Text(text) => Value::Text(text.clone()),
+            ValueKind::Text(text) => Value::Text(Box::new(text.clone())),
             _ => return Err(default_error(name, kind, value, span)),
         },
         Kind::Number => match (value).kind() {

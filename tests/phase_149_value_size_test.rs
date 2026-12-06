@@ -1,7 +1,7 @@
 use std::mem::size_of;
 
 use redblue::Fields;
-use redblue::{run_source_value, FunctionBody, FunctionValue, Value, ValueKind};
+use redblue::{run_source_value, FunctionBody, FunctionValue, Span, Value, ValueKind};
 
 /// The phase-149 acceptance is eight bytes: one machine word, with every
 /// payload behind the handle whether it is a number, a text, a list or an
@@ -133,6 +133,40 @@ fn edge_cloned_list_append_does_not_reach_the_original() {
     assert_eq!(original, Value::list(vec![Value::Number(1.0)]));
 }
 
+/// The record write path uses `get_var(...).kind()` and `Arc::make_mut` on the
+/// field map, which is a different branch from `Value::append`. A write through
+/// a cloned record must still leave the original binding's fields untouched, so
+/// the outer handle cannot alias two records into one shared write.
+#[test]
+fn edge_cloned_record_field_write_does_not_reach_the_original() {
+    let result = run_source_value(
+        "set original to {x: 1}\nset copy to original\nset copy.x to 2\n[original.x, copy.x]",
+    )
+    .expect("a record field write should run");
+    assert_eq!(
+        result,
+        Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
+        "setting a field on a cloned record must not mutate the original"
+    );
+}
+
+/// A declared object's field write follows the same copy-on-write route as a
+/// record, so an instance produced from a clone keeps its own field value.
+#[test]
+fn edge_cloned_object_field_write_does_not_reach_the_original() {
+    let result = run_source_value(
+        "object Counter\n    has total default 0\nend\n\
+         set original to Counter\nset copy to original\nset copy.total to 3\n\
+         [original.total, copy.total]",
+    )
+    .expect("an object field write should run");
+    assert_eq!(
+        result,
+        Value::list(vec![Value::Number(0.0), Value::Number(3.0)]),
+        "setting a field on a cloned object must not mutate the original"
+    );
+}
+
 /// The boxed representation must still route a wrong-kind operation through the
 /// language's clean error path rather than a panic or a silent answer.
 #[test]
@@ -141,5 +175,110 @@ fn failure_text_arithmetic_is_still_refused() {
     assert!(
         error.to_string().contains("Cannot subtract non-numbers"),
         "the subtraction kind error must name the operation, got: {error}"
+    );
+}
+
+/// The float payload is behind a pointer, but not across a lossy conversion:
+/// the boundaries that break a naive int/float packing keep their exact bits.
+#[test]
+fn edge_numeric_boundaries_survive_the_handle() {
+    let exact = (1u64 << 53) as f64;
+    for number in [
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -0.0,
+        f64::MIN,
+        f64::MAX,
+        exact,
+        exact + 1.0,
+        -2147483648.0,
+    ] {
+        let value = Value::Number(number);
+        match value.into_kind() {
+            ValueKind::Number(round) => assert_eq!(
+                round.to_bits(),
+                number.to_bits(),
+                "{number} must survive the one-word handle bit for bit"
+            ),
+            other => panic!("a number must stay a number, got {other:?}"),
+        }
+    }
+    assert_eq!(Value::Number(0.0), Value::Number(-0.0));
+    assert_ne!(Value::Number(exact), Value::Number(exact + 2.0));
+    assert_eq!(Value::Number(exact), Value::Number(exact + 1.0));
+    assert_ne!(Value::Number(f64::NAN), Value::Number(f64::NAN));
+}
+
+/// The raw variant constructor round-trips non-finite floats so the layout can
+/// be tested at its boundaries, but `Value::number` is the guarded door a
+/// computed number goes through and must still refuse them.
+#[test]
+fn failure_guarded_number_refuses_non_finite() {
+    let at = Span::new(1, 1);
+    for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let error = Value::number(number, at)
+            .expect_err("Value::number must refuse a non-finite computed number");
+        assert!(
+            error.to_string().contains("is not a finite number"),
+            "the refusal must name the finite-number rule, got: {error}"
+        );
+    }
+    assert!(
+        Value::number(1.0, at).is_ok(),
+        "a finite computed number must still pass the guarded door"
+    );
+}
+
+/// Text behind the handle keeps every byte sequence the language accepts,
+/// including the empty string, escapes, emoji, CJK, RTL and combining marks.
+#[test]
+fn edge_unicode_and_empty_text_survive_the_handle() {
+    for text in [
+        "",
+        "\"",
+        "\\",
+        "line\nbreak",
+        "emoji 😀",
+        "日本語",
+        "مرحبا",
+        "e\u{301}",
+    ] {
+        let value = Value::Text(Box::new(text.to_string()));
+        assert_eq!(value.type_name(), "text");
+        assert_eq!(value.to_string(), text);
+        assert_eq!(value, Value::Text(Box::new(text.to_string())));
+        match value.into_kind() {
+            ValueKind::Text(round) => assert_eq!(round.as_str(), text),
+            other => panic!("text must stay text, got {other:?}"),
+        }
+    }
+}
+
+/// Nesting is not flattened by the handle: a list inside a record inside a
+/// list still compares structurally, and an empty list stays empty.
+#[test]
+fn edge_nested_lists_and_records_compare_structurally() {
+    let empty = Value::list(Vec::new());
+    assert_eq!(empty, Value::list(Vec::new()));
+    assert_eq!(empty.to_string(), "[]");
+
+    let mut fields = Fields::new();
+    fields.insert("items".to_string(), Value::list(vec![Value::Number(1.0)]));
+    let record = Value::record(fields);
+
+    let nested = Value::list(vec![record.clone(), Value::list(vec![Value::Nothing()])]);
+    let same = Value::list(vec![record, Value::list(vec![Value::Nothing()])]);
+    assert_eq!(nested, same, "a clone must compare equal to its source");
+}
+
+/// An out-of-bounds index is still a clean runtime error, not a panic that the
+/// one-word handle hides.
+#[test]
+fn failure_out_of_bounds_index_is_a_clean_runtime_error() {
+    let error = run_source_value("set xs to [1, 2]\nxs[999]")
+        .expect_err("index 999 of a two-element list must be refused");
+    assert!(
+        error.to_string().contains("out of bounds"),
+        "the refusal must name the bound, got: {error}"
     );
 }

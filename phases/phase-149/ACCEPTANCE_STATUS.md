@@ -18,18 +18,20 @@ text; it reports that the tree now satisfies it.
 `Value` is now a one-word handle:
 
 ```rust
-#[derive(Debug, Clone)]
-pub struct Value(Box<ValueKind>);
+#[derive(Clone)]
+pub struct Value(Arc<ValueKind>);
 ```
 
 `ValueKind` keeps the full variant set and payloads (`Number(f64)`,
 `Text(Box<String>)`, `List(Shared<Vec<Value>>)`, `Object(Box<ObjectValue>)`,
 `Function(Box<FunctionValue>)`, `Date`, `Duration`, `Decimal`, …). Because the
-handle is a single boxed pointer, `size_of::<Value>()` is the width of a
+handle is a single shared pointer, `size_of::<Value>()` is the width of a
 pointer — **8 bytes on the 64-bit targets** — and every payload is reached
-through that pointer.
+through that pointer. The handle is an `Arc`, so cloning a value on read is a
+refcount increment with no heap allocation; the one writer (`append`) uses
+`Arc::make_mut` before mutating, so copy-on-write semantics are preserved.
 
-The tag (the kind) lives in the boxed `ValueKind` discriminant, so the
+The tag (the kind) lives in the shared `ValueKind` discriminant, so the
 float/int/bool/nil/heap-tag roundtrips are lossless: the variants are real enum
 variants, not bit-patterns with reserved values, so `0.0`, `-0.0`, `NaN`,
 booleans, `nothing` and heap values all keep their identity. In particular the
@@ -52,11 +54,13 @@ the language require.
 
 Stable Rust cannot express an 8-byte enum with an inline `f64` variant: `f64`
 has no niche, so a discriminant is required as soon as there is more than one
-variant. Boxing every payload behind a single `Box<ValueKind>` reaches the
-8-byte word without unsafe code and without rewriting the ~2,000 match sites
-into raw tag arithmetic. The tag is still explicit and lossless; it simply lives
-beside the payload in the boxed enum instead of in the low bits of a `u64`.
+variant. Holding the whole enum behind a single shared pointer
+(`Arc<ValueKind>`) reaches the 8-byte word without unsafe code and without
+rewriting the ~2,000 match sites into raw tag arithmetic. The tag is still
+explicit and lossless; it simply lives beside the payload in the shared enum
+instead of in the low bits of a `u64`.
 
 The earlier 16-byte landing boxed individual payloads but kept a top-level
-discriminant. Wrapping the whole enum in a box removes that discriminant from
-the stack word, which is what takes the size from 16 to 8.
+discriminant. Wrapping the whole enum in one pointer removes that discriminant
+from the stack word, which is what takes the size from 16 to 8. The handle is an
+`Arc` rather than a `Box` so a value read is a refcount clone, not a heap copy.

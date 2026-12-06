@@ -2356,7 +2356,7 @@ impl BytecodeVm {
                             self.span(),
                         ));
                     };
-                    fields.insert(*key.clone(), pair[1].clone());
+                    fields.insert(key.clone(), pair[1].clone());
                 }
                 self.push(Value::record(fields));
                 self.advance(frame);
@@ -3743,7 +3743,7 @@ impl BytecodeVm {
         // the walk below is the same one a direct `Type.method()` takes.
         let object_name = if spelled_object_name == "this" {
             match (self.get_var(crate::value::THIS_TYPE_NAME)).kind() {
-                Some(ValueKind::Text(type_name)) => *type_name,
+                Some(ValueKind::Text(type_name)) => type_name.clone(),
                 _ => spelled_object_name.to_string(),
             }
         } else {

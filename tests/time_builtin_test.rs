@@ -185,11 +185,9 @@ fn edge_a_failing_time_call_is_catchable_by_try_catch() {
             "time.unix",
         ),
     ] {
-        match eval(source).map(Value::into_kind) {
-            Ok(ValueKind::YesNo(true)) => {}
-            Ok(other) => panic!("the {} handler must have run, got {:?}", what, other),
-            Err(e) => panic!("a failing {} call must be catchable, got {:?}", what, e),
-        }
+        let outcome = eval(source).map(Value::into_kind);
+        let caught = matches!(&outcome, Ok(ValueKind::YesNo(true)));
+        assert!(caught, "the {} handler must have run, got {:?}", what, outcome);
     }
 }
 
@@ -235,11 +233,13 @@ fn time_now_seconds_is_a_positive_number() {
             "nanoseconds is a number, not a placeholder",
         ),
     ] {
-        match eval(source).map(Value::into_kind) {
-            Ok(ValueKind::YesNo(true)) => {}
-            Ok(other) => panic!("{}: expected YesNo(true), got {:?}", what, other),
-            Err(e) => panic!("{}: got {:?}", what, e),
-        }
+        let outcome = eval(source).map(Value::into_kind);
+        let positive = matches!(&outcome, Ok(ValueKind::YesNo(true)));
+        assert!(
+            positive,
+            "{}: expected YesNo(true), got {:?}",
+            what, outcome
+        );
     }
 }
 
@@ -278,14 +278,13 @@ fn edge_a_sleep_no_clock_can_wait_is_a_catchable_error() {
 /// `YesNo(false)` here.
 #[test]
 fn time_sleep_of_zero_seconds_is_accepted() {
-    match eval("set slept to time.sleep(0)\nslept is nothing\n").map(Value::into_kind) {
-        Ok(ValueKind::YesNo(true)) => {}
-        Ok(other) => panic!(
-            "a zero-second sleep must be allowed and answer nothing, got {:?}",
-            other
-        ),
-        Err(e) => panic!("a zero-second sleep must be allowed, got {:?}", e),
-    }
+    let outcome = eval("set slept to time.sleep(0)\nslept is nothing\n").map(Value::into_kind);
+    let accepted = matches!(&outcome, Ok(ValueKind::YesNo(true)));
+    assert!(
+        accepted,
+        "a zero-second sleep must be allowed and answer nothing, got {:?}",
+        outcome
+    );
 }
 
 /// `time.unix` parses years `chrono` accepts but `time.format` cannot represent,
