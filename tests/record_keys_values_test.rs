@@ -75,7 +75,7 @@ fn texts(items: &[&str]) -> Value {
     Value::list(
         items
             .iter()
-            .map(|item| Value::Text((*item).to_string()))
+            .map(|item| Value::Text(Box::new((*item).to_string())))
             .collect(),
     )
 }

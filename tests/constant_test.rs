@@ -196,7 +196,7 @@ fn import_binds_a_modules_constants() {
     );
     assert_eq!(
         eval("import MathUtils\ntype_of(TAU)"),
-        Value::Text("number".to_string()),
+        Value::Text(Box::new("number".to_string())),
         "an imported constant should still be a number"
     );
 }
@@ -295,7 +295,7 @@ fn edge_importing_the_same_module_twice_binds_its_names_once() {
     );
     assert_eq!(
         eval("import MathUtils\nimport MathUtils to M\ngive back M"),
-        Value::Nothing,
+        Value::Nothing(),
         "the alias of a second import is still bound"
     );
 }

@@ -421,7 +421,7 @@ fn regex_is_answerable_by_a_program_on_both_engines() {
     let (_vm, walked) = redblue::run_isolated(&ast);
     assert_eq!(
         walked.expect("the tree-walker answers the regex program"),
-        redblue::Value::Nothing,
+        redblue::Value::Nothing(),
         "the probe program should have printed its capture and ended with nothing"
     );
 
@@ -429,7 +429,7 @@ fn regex_is_answerable_by_a_program_on_both_engines() {
     let compiled = redblue::bytecode::vm::BytecodeVm::new()
         .run(&chunk)
         .expect("the bytecode VM answers the regex program");
-    assert_eq!(compiled, redblue::Value::Nothing);
+    assert_eq!(compiled, redblue::Value::Nothing());
 
     let mut users: Vec<PathBuf> = Vec::new();
     let src = repo_root().join("src");

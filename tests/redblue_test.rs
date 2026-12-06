@@ -155,7 +155,7 @@ fn edge_the_value_a_program_ends_on_is_a_number_and_not_its_rendering() {
     assert_eq!(lines, vec!["10".to_string()]);
     assert_eq!(
         value,
-        Value::Text("10".to_string()),
+        Value::Text(Box::new("10".to_string())),
         "`10` as text is not `10` as a number, even though both print alike"
     );
 }

@@ -102,6 +102,12 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | **F-115-03** | `phase-115/FINDINGS.md` §3 | `src/parser.rs` (record literal) | Record literals only parse when the opening brace, fields and closing brace share one line: `set r to {a: 1}` parses, but a newline after `{` is `ParserError: Expected field name`. Phase 115 documents the one-line restriction in `docs/GRAMMAR.md` §1.4 and pins the multiline refusal with a conformance sample; the parser limitation itself remains for the owner of record literals. | **Phase 130** | `[RESOLVED by phase-132]` |
 | **F-115-04** | `phase-115/FINDINGS.md` §4 | `docs/GRAMMAR.md:131-134` | `and_op` still lists `&&` and `or_op` still lists `||`, but the lexer reads neither spelling: `say yes && no` and `say yes || no` are refused. Phase 115 marks both spellings with structured partial Not Implemented notes and pins the refusals with refused conformance samples rather than changing the lexer. | **Phase 180** | `[OPEN]` |
 
+### H. Value Representation & Runtime Layout
+
+| Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **F-149-01** | `phase-149/ACCEPTANCE_STATUS.md` | `src/value.rs` | **RESOLVED.** The 8-byte acceptance is met by a one-word handle, `pub struct Value(Box<ValueKind>)`: the tag is the boxed enum discriminant, so float/int/bool/nil/heap-tag roundtrips stay lossless and `size_of::<Value>() == 8` on 64-bit targets (pinned by an equality test). The manual quiet-NaN `struct Value(u64)` is no longer required; `phase-149b` is superseded. | **Phase 149** | `[RESOLVED]` |
+
 ---
 
 ## 4. Complete Remediation Workflow (Phases 172–180)

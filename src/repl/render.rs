@@ -26,7 +26,7 @@
 //! The three are pure functions over a [`Value`], so each can be tested
 //! without a REPL, a terminal or a session.
 
-use crate::value::Value;
+use crate::value::{Value, ValueKind};
 
 /// How many spaces one level of nesting is indented by.
 ///
@@ -79,8 +79,8 @@ fn write_json(value: &Value, depth: usize, out: &mut String) -> Result<(), Strin
         return Err(too_deep());
     }
 
-    match value {
-        Value::List(items) => {
+    match (value).kind() {
+        ValueKind::List(items) => {
             out.push('[');
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
@@ -90,7 +90,7 @@ fn write_json(value: &Value, depth: usize, out: &mut String) -> Result<(), Strin
             }
             out.push(']');
         }
-        Value::Record(fields) => {
+        ValueKind::Record(fields) => {
             out.push('{');
             for (index, (key, field)) in fields.iter().enumerate() {
                 if index > 0 {
@@ -105,7 +105,7 @@ fn write_json(value: &Value, depth: usize, out: &mut String) -> Result<(), Strin
         // JSON has no literal for any of these three, and `null` is a lie
         // about them: `null` is what `nothing` is, and none of them is
         // nothing. So the document is refused rather than written wrong.
-        Value::Function(_) | Value::Builtin(_) | Value::Object(_, _) => {
+        ValueKind::Function(_) | ValueKind::Builtin(_) | ValueKind::Object(_) => {
             return Err(format!(
                 "Error: JSON has no literal for a value of the kind `{}`, and `null` would \
                  say 'nothing' about a value that is not nothing.",
@@ -115,7 +115,7 @@ fn write_json(value: &Value, depth: usize, out: &mut String) -> Result<(), Strin
         // Everything else — a number, a text, a yes/no, `nothing` — is a leaf,
         // and a leaf is written by the language's own JSON writer so that the
         // escaping is the escaping `json.stringify` uses.
-        leaf => out.push_str(&crate::runtime::json_stringify(leaf)?),
+        _ => out.push_str(&crate::runtime::json_stringify(value)?),
     }
     Ok(())
 }
@@ -154,8 +154,8 @@ fn write_pretty(value: &Value, depth: usize, out: &mut String) -> Result<(), Str
         return Err(too_deep());
     }
 
-    match value {
-        Value::List(items) if !items.is_empty() => {
+    match (value).kind() {
+        ValueKind::List(items) if !items.is_empty() => {
             out.push_str("[\n");
             for (index, item) in items.iter().enumerate() {
                 push_indent(depth + 1, out);
@@ -168,7 +168,7 @@ fn write_pretty(value: &Value, depth: usize, out: &mut String) -> Result<(), Str
             push_indent(depth, out);
             out.push(']');
         }
-        Value::Record(fields) if !fields.is_empty() => {
+        ValueKind::Record(fields) if !fields.is_empty() => {
             out.push_str("{\n");
             for (index, (key, field)) in fields.iter().enumerate() {
                 push_indent(depth + 1, out);
@@ -188,13 +188,13 @@ fn write_pretty(value: &Value, depth: usize, out: &mut String) -> Result<(), Str
         // as the `null` the JSON writer would give them. `null` is what
         // `nothing` is, and a function is not nothing: a display command that
         // answers "null" about a function is telling the reader a lie.
-        Value::Function(_) | Value::Builtin(_) | Value::Object(_, _) => {
+        ValueKind::Function(_) | ValueKind::Builtin(_) | ValueKind::Object(_) => {
             out.push_str(&value.to_string());
         }
         // Everything else — a number, a text, a yes/no, `nothing` — is a leaf,
         // and a leaf is written by the language's own JSON writer so that the
         // escaping is the escaping `json.stringify` uses.
-        leaf => out.push_str(&crate::runtime::json_stringify(leaf)?),
+        _ => out.push_str(&crate::runtime::json_stringify(value)?),
     }
     Ok(())
 }
@@ -218,8 +218,8 @@ fn push_indent(depth: usize, out: &mut String) {
 /// with no rows under it — and when a cell holds a value nested past
 /// [`MAX_RENDER_DEPTH`], which no row can be drawn around.
 pub fn table(value: &Value) -> Result<String, String> {
-    let items = match value {
-        Value::List(items) => items,
+    let items = match (value).kind() {
+        ValueKind::List(items) => items,
         other => {
             return Err(format!(
                 "Error: .table needs a list of records, but this is a {}.",
@@ -233,7 +233,7 @@ pub fn table(value: &Value) -> Result<String, String> {
     }
 
     for (index, item) in items.iter().enumerate() {
-        if !matches!(item, Value::Record(_)) {
+        if !matches!((item).kind(), ValueKind::Record(_)) {
             return Err(format!(
                 "Error: .table needs a list of records, but item {} is a {}.",
                 index + 1,
@@ -262,7 +262,7 @@ pub fn table(value: &Value) -> Result<String, String> {
 fn keys_of(items: &[Value]) -> Vec<String> {
     let mut keys: Vec<String> = Vec::new();
     for item in items {
-        if let Value::Record(fields) = item {
+        if let ValueKind::Record(fields) = (item).kind() {
             for key in fields.keys() {
                 if !keys.iter().any(|held| held == key) {
                     keys.push(key.clone());
@@ -276,7 +276,7 @@ fn keys_of(items: &[Value]) -> Vec<String> {
 /// The cell `key` has in `item`, or the empty string when `item` does not hold
 /// it.
 fn cell_of(item: &Value, key: &str) -> Result<String, String> {
-    let Value::Record(fields) = item else {
+    let ValueKind::Record(fields) = (item).kind() else {
         return Ok(String::new());
     };
     match fields.get(key) {
@@ -306,15 +306,15 @@ fn single_line_at(value: &Value, depth: usize) -> Result<String, String> {
         return Err(too_deep());
     }
 
-    match value {
-        Value::List(items) => {
+    match (value).kind() {
+        ValueKind::List(items) => {
             let mut parts = Vec::with_capacity(items.len());
             for item in items.iter() {
                 parts.push(single_line_at(item, depth + 1)?);
             }
             Ok(format!("[{}]", parts.join(", ")))
         }
-        Value::Record(fields) => {
+        ValueKind::Record(fields) => {
             let mut parts = Vec::with_capacity(fields.len());
             for (key, field) in fields.iter() {
                 parts.push(format!("{}: {}", key, single_line_at(field, depth + 1)?));
@@ -880,12 +880,12 @@ mod tests {
 
     /// A function named `name`, with no body worth calling.
     fn function(name: &str) -> Value {
-        Value::Function(crate::value::FunctionValue::new(
+        Value::Function(Box::new(crate::value::FunctionValue::new(
             name.to_string(),
             Vec::new(),
             crate::value::FunctionBody::Statements(std::sync::Arc::new(Vec::new())),
             std::sync::Arc::new(Vec::new()),
-        ))
+        )))
     }
 
     /// The lines of `text`, with the trailing newline removed.
@@ -897,12 +897,12 @@ mod tests {
     #[test]
     fn pretty_indents_one_level_per_depth() {
         let value = record(vec![
-            ("name", Value::Text("ada".to_string())),
+            ("name", Value::Text(Box::new("ada".to_string()))),
             (
                 "tags",
                 Value::list(vec![
-                    Value::Text("x".to_string()),
-                    Value::Text("y".to_string()),
+                    Value::Text(Box::new("x".to_string())),
+                    Value::Text(Box::new("y".to_string())),
                 ]),
             ),
             ("meta", record(vec![("ok", Value::YesNo(true))])),
@@ -925,8 +925,11 @@ mod tests {
         assert_eq!(pretty(&Value::list(Vec::new())).unwrap(), "[]");
         assert_eq!(pretty(&record(Vec::new())).unwrap(), "{}");
         assert_eq!(pretty(&Value::Number(1.5)).unwrap(), "1.5");
-        assert_eq!(pretty(&Value::Text("hi".to_string())).unwrap(), "\"hi\"");
-        assert_eq!(pretty(&Value::Nothing).unwrap(), "null");
+        assert_eq!(
+            pretty(&Value::Text(Box::new("hi".to_string()))).unwrap(),
+            "\"hi\""
+        );
+        assert_eq!(pretty(&Value::Nothing()).unwrap(), "null");
         assert_eq!(pretty(&Value::YesNo(false)).unwrap(), "false");
     }
 
@@ -998,10 +1001,10 @@ mod tests {
     #[test]
     fn json_is_valid_json_per_serde_json() {
         let value = record(vec![
-            ("name", Value::Text("ada".to_string())),
+            ("name", Value::Text(Box::new("ada".to_string()))),
             ("count", Value::Number(3.0)),
             ("flag", Value::YesNo(true)),
-            ("nothing", Value::Nothing),
+            ("nothing", Value::Nothing()),
             (
                 "list",
                 Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
@@ -1051,11 +1054,11 @@ mod tests {
     fn table_aligns_its_columns_under_one_header_row() {
         let rows = Value::list(vec![
             record(vec![
-                ("name", Value::Text("ada".to_string())),
+                ("name", Value::Text(Box::new("ada".to_string()))),
                 ("age", Value::Number(36.0)),
             ]),
             record(vec![
-                ("name", Value::Text("bartholomew".to_string())),
+                ("name", Value::Text(Box::new("bartholomew".to_string()))),
                 ("age", Value::Number(4.0)),
             ]),
         ]);
@@ -1076,10 +1079,10 @@ mod tests {
     fn edge_table_of_ragged_rows_fills_the_missing_cells_with_nothing() {
         let rows = Value::list(vec![
             record(vec![
-                ("name", Value::Text("ada".to_string())),
+                ("name", Value::Text(Box::new("ada".to_string()))),
                 ("age", Value::Number(36.0)),
             ]),
-            record(vec![("name", Value::Text("bob".to_string()))]),
+            record(vec![("name", Value::Text(Box::new("bob".to_string())))]),
         ]);
 
         let shown = table(&rows).expect("a ragged list of records is still a table");
@@ -1148,7 +1151,7 @@ mod tests {
     fn edge_a_cell_holding_a_newline_stays_on_one_line() {
         let rows = Value::list(vec![record(vec![(
             "text",
-            Value::Text("one\ntwo".to_string()),
+            Value::Text(Box::new("one\ntwo".to_string())),
         )])]);
 
         let shown = table(&rows).expect("a record is a table");
@@ -1168,7 +1171,7 @@ mod tests {
     fn edge_a_key_holding_a_newline_stays_on_one_line() {
         let rows = Value::list(vec![record(vec![(
             "one\ntwo",
-            Value::Text("a".to_string()),
+            Value::Text(Box::new("a".to_string())),
         )])]);
 
         let shown = table(&rows).expect("a record is a table");
@@ -1192,11 +1195,11 @@ mod tests {
     fn edge_table_aligns_a_wide_character_column_by_the_cells_it_is_drawn_in() {
         let rows = Value::list(vec![
             record(vec![
-                ("name", Value::Text("日本".to_string())),
+                ("name", Value::Text(Box::new("日本".to_string()))),
                 ("n", Value::Number(1.0)),
             ]),
             record(vec![
-                ("name", Value::Text("ada".to_string())),
+                ("name", Value::Text(Box::new("ada".to_string()))),
                 ("n", Value::Number(2.0)),
             ]),
         ]);
@@ -1230,7 +1233,7 @@ mod tests {
     /// the language escapes it, so the document is still one document.
     #[test]
     fn json_escapes_the_characters_a_text_may_hold() {
-        let value = Value::Text("a \"b\" c\\d\ne".to_string());
+        let value = Value::Text(Box::new("a \"b\" c\\d\ne".to_string()));
         let written = json(&value).expect("a text is writable");
 
         assert_eq!(written, "\"a \\\"b\\\" c\\\\d\\ne\"");
@@ -1244,7 +1247,8 @@ mod tests {
     #[test]
     fn edge_json_keeps_unicode_text_as_it_is() {
         for text in ["café", "日本語", "مرحبا", "🎉", "a\u{301}b"] {
-            let written = json(&Value::Text(text.to_string())).expect("a text is writable");
+            let written =
+                json(&Value::Text(Box::new(text.to_string()))).expect("a text is writable");
             let read: serde_json::Value =
                 serde_json::from_str(&written).expect("the document is valid JSON");
             assert_eq!(
@@ -1302,8 +1306,8 @@ mod tests {
     /// they are.
     #[test]
     fn edge_json_of_a_builtin_or_an_object_is_refused_and_not_null() {
-        let builtin =
-            json(&Value::Builtin("uppercase".to_string())).expect_err("JSON cannot hold a builtin");
+        let builtin = json(&Value::Builtin(Box::new("uppercase".to_string())))
+            .expect_err("JSON cannot hold a builtin");
         assert!(
             builtin.contains("builtin"),
             "a builtin is named for what it is: {}",
@@ -1430,9 +1434,15 @@ mod tests {
     #[test]
     fn edge_a_cell_a_terminal_would_mangle_is_escaped_rather_than_written_out() {
         let rows = Value::list(vec![
-            record(vec![("name", Value::Text("\u{1b}[31mred".to_string()))]),
-            record(vec![("name", Value::Text("a\u{202e}b".to_string()))]),
-            record(vec![("name", Value::Text("ada".to_string()))]),
+            record(vec![(
+                "name",
+                Value::Text(Box::new("\u{1b}[31mred".to_string())),
+            )]),
+            record(vec![(
+                "name",
+                Value::Text(Box::new("a\u{202e}b".to_string())),
+            )]),
+            record(vec![("name", Value::Text(Box::new("ada".to_string())))]),
         ]);
 
         let shown = table(&rows).expect("a record is a table");
@@ -1484,7 +1494,7 @@ mod tests {
     fn edge_a_cell_shows_the_characters_a_terminal_draws_as_they_are() {
         let rows = Value::list(vec![record(vec![(
             "text",
-            Value::Text("He said \"hi\" — it's a\u{301}b".to_string()),
+            Value::Text(Box::new("He said \"hi\" — it's a\u{301}b".to_string())),
         )])]);
 
         let shown = table(&rows).expect("a record is a table");
@@ -1512,12 +1522,12 @@ mod tests {
     fn edge_a_cell_ending_in_spaces_keeps_them_in_every_column() {
         let rows = Value::list(vec![
             record(vec![
-                ("name", Value::Text("ada ".to_string())),
-                ("note", Value::Text("keep ".to_string())),
+                ("name", Value::Text(Box::new("ada ".to_string()))),
+                ("note", Value::Text(Box::new("keep ".to_string()))),
             ]),
             record(vec![
-                ("name", Value::Text("bo".to_string())),
-                ("note", Value::Text("x".to_string())),
+                ("name", Value::Text(Box::new("bo".to_string()))),
+                ("note", Value::Text(Box::new("x".to_string()))),
             ]),
         ]);
 
@@ -1553,10 +1563,10 @@ mod tests {
     fn edge_a_cell_ending_in_spaces_before_an_empty_cell_keeps_them_too() {
         let rows = Value::list(vec![
             record(vec![
-                ("name", Value::Text("ada ".to_string())),
-                ("note", Value::Text("x".to_string())),
+                ("name", Value::Text(Box::new("ada ".to_string()))),
+                ("note", Value::Text(Box::new("x".to_string()))),
             ]),
-            record(vec![("name", Value::Text("ada ".to_string()))]),
+            record(vec![("name", Value::Text(Box::new("ada ".to_string())))]),
         ]);
 
         let shown = table(&rows).expect("a list of records is a table");
