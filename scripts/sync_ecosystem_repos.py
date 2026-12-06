@@ -3024,6 +3024,7 @@ def populate_ops_common(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Synchronize all Redblue ecosystem repositories.")
     parser.add_argument("--dry-run", action="store_true", help="Print changes without pushing.")
+    parser.add_argument("--init-targets", action="store_true", help="Also clone/re-scaffold target repos (rb-apps, rb-packages).")
     args = parser.parse_args()
 
     temp_root = Path(tempfile.mkdtemp(prefix="rb_ecosync_"))
@@ -3241,10 +3242,11 @@ Unlocks at Milestone 1.5 once `rb-pkg` stabilizes and `rb-apps-org` ships flagsh
             updated.append("authorss81/rb-ide-ops")
 
         # 7. Consolidated Personal Account Repos (authorss81/rb-apps{,-ops} + authorss81/rb-packages{,-ops})
-        p_apps = prepare_repo_checkout("authorss81/rb-apps", None, temp_root)
-        write_lf(p_apps / ".coderabbit.yaml", CODERABBIT_YAML)
-        write_lf(p_apps / ".gitignore", PKG_TARGET_GITIGNORE)
-        write_lf(p_apps / "README.md", """# Redblue Applications (`authorss81/rb-apps`)
+        if args.init_targets:
+            p_apps = prepare_repo_checkout("authorss81/rb-apps", None, temp_root)
+            write_lf(p_apps / ".coderabbit.yaml", CODERABBIT_YAML)
+            write_lf(p_apps / ".gitignore", PKG_TARGET_GITIGNORE)
+            write_lf(p_apps / "README.md", """# Redblue Applications (`authorss81/rb-apps`)
 
 Canonical practical CLI/TUI & core application incubator built natively in **Redblue** (disjoint from backend servers in `rb-apps-org`).
 
@@ -3252,26 +3254,26 @@ Canonical practical CLI/TUI & core application incubator built natively in **Red
 - `sysmon`, `todo_cli`, `csv_inspector`, `pass_manager`, `api_tester`, `spreadsheet`, `vector_canvas`, `markdown_ide`
 - `app-httpd`, `app-markdown`, `app-kv`, `app-ssg`, `app-git`, `app-lsp`
 """)
-        write_lf(p_apps / "AGENTS.md", """# AGENTS.md - authorss81/rb-apps
+            write_lf(p_apps / "AGENTS.md", """# AGENTS.md - authorss81/rb-apps
 
 1. All applications live under `apps/<app_name>/{README.md, src/, tests/}` in idiomatic pure Redblue (`.rb`).
 2. Every app must include deterministic tests in `apps/<app_name>/tests/` passing `rb test`.
 3. Missing core language features must be logged as `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 """)
-        write_lf(p_apps / "opencode.json", OPENCODE_PROJECT_JSON)
-        if not (p_apps / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
-            write_lf(p_apps / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
-        write_lf(p_apps / "packages/.gitkeep", "")
-        write_lf(p_apps / "tests/.gitkeep", "")
-        for app_name in [
-            "sysmon", "todo_cli", "csv_inspector", "pass_manager", "api_tester",
-            "spreadsheet", "vector_canvas", "markdown_ide",
-            "app-httpd", "app-markdown", "app-kv", "app-ssg", "app-git", "app-lsp",
-        ]:
-            write_lf(p_apps / f"apps/{app_name}/src/.gitkeep", "")
-            write_lf(p_apps / f"apps/{app_name}/tests/.gitkeep", "")
-        if commit_and_push_if_changed(p_apps, "chore(init): scaffold authorss81/rb-apps canonical app workspace [skip ci]", args.dry_run):
-            updated.append("authorss81/rb-apps")
+            write_lf(p_apps / "opencode.json", OPENCODE_PROJECT_JSON)
+            if not (p_apps / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                write_lf(p_apps / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+            write_lf(p_apps / "packages/.gitkeep", "")
+            write_lf(p_apps / "tests/.gitkeep", "")
+            for app_name in [
+                "sysmon", "todo_cli", "csv_inspector", "pass_manager", "api_tester",
+                "spreadsheet", "vector_canvas", "markdown_ide",
+                "app-httpd", "app-markdown", "app-kv", "app-ssg", "app-git", "app-lsp",
+            ]:
+                write_lf(p_apps / f"apps/{app_name}/src/.gitkeep", "")
+                write_lf(p_apps / f"apps/{app_name}/tests/.gitkeep", "")
+            if commit_and_push_if_changed(p_apps, "chore(init): scaffold authorss81/rb-apps canonical app workspace [skip ci]", args.dry_run):
+                updated.append("authorss81/rb-apps")
 
         p_apps_ops = prepare_repo_checkout("authorss81/rb-apps-ops", None, temp_root)
         shs = populate_ops_common(
@@ -3282,25 +3284,26 @@ Canonical practical CLI/TUI & core application incubator built natively in **Red
         if commit_and_push_if_changed(p_apps_ops, "feat(ops): deploy authorss81/rb-apps-ops workflows & app-001..014 phases [skip ci]", args.dry_run, shs):
             updated.append("authorss81/rb-apps-ops")
 
-        p_pkgs = prepare_repo_checkout("authorss81/rb-packages", None, temp_root)
-        write_lf(p_pkgs / ".coderabbit.yaml", CODERABBIT_YAML)
-        write_lf(p_pkgs / ".gitignore", PKG_TARGET_GITIGNORE)
-        write_lf(p_pkgs / "README.md", """# Redblue Consolidated Packages (`authorss81/rb-packages`)
+        if args.init_targets:
+            p_pkgs = prepare_repo_checkout("authorss81/rb-packages", None, temp_root)
+            write_lf(p_pkgs / ".coderabbit.yaml", CODERABBIT_YAML)
+            write_lf(p_pkgs / ".gitignore", PKG_TARGET_GITIGNORE)
+            write_lf(p_pkgs / "README.md", """# Redblue Consolidated Packages (`authorss81/rb-packages`)
 
 Pure-Redblue multi-domain packages synchronized via atomic CAS leases and capability registry in [`authorss81/rb-pkg`](https://github.com/authorss81/rb-pkg) (zero namespace collision with domain orgs).
 """)
-        write_lf(p_pkgs / "AGENTS.md", """# AGENTS.md - authorss81/rb-packages
+            write_lf(p_pkgs / "AGENTS.md", """# AGENTS.md - authorss81/rb-packages
 
 1. Pure Redblue `.rb` packages under `packages/<pkg_name>/{package.json, rb.toml, README.md, src/, tests/}`.
 2. Every package must pass `rb test packages/<pkg_name>/tests/`.
 3. Registered in `authorss81/rb-pkg` (`leases/`, `index/`, `capabilities/`) so domain orgs never duplicate packages.
 """)
-        write_lf(p_pkgs / "opencode.json", OPENCODE_PROJECT_JSON)
-        if not (p_pkgs / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
-            write_lf(p_pkgs / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
-        write_lf(p_pkgs / "packages/.gitkeep", "")
-        if commit_and_push_if_changed(p_pkgs, "chore(init): scaffold authorss81/rb-packages multi-domain repo [skip ci]", args.dry_run):
-            updated.append("authorss81/rb-packages")
+            write_lf(p_pkgs / "opencode.json", OPENCODE_PROJECT_JSON)
+            if not (p_pkgs / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                write_lf(p_pkgs / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+            write_lf(p_pkgs / "packages/.gitkeep", "")
+            if commit_and_push_if_changed(p_pkgs, "chore(init): scaffold authorss81/rb-packages multi-domain repo [skip ci]", args.dry_run):
+                updated.append("authorss81/rb-packages")
 
         p_pkgs_ops = prepare_repo_checkout("authorss81/rb-packages-ops", None, temp_root)
         shs = populate_ops_common(
