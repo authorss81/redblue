@@ -1172,7 +1172,7 @@ def worker_yml(ops_repo: str, target_repo: str, track: str, org_name: str, cron_
     if track == "rean":
         install_lean4 = """
       - name: Cache Lean 4 Toolchain (elan)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.elan
           key: elan-lean4-stable-${{ runner.os }}
@@ -1232,7 +1232,7 @@ jobs:
       worker_count: ${{ steps.preflight.outputs.worker_count }}
       push_ready: ${{ steps.preflight.outputs.push_ready }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Unblock Resolved [BLOCKED_BY_CORE] Phases & Inspect Queue
         id: preflight
@@ -1345,7 +1345,7 @@ jobs:
 
     steps:
       - name: Checkout Ops Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install System Utilities & OpenCode CLI (>= 1.18.0)
         run: |
@@ -1397,42 +1397,13 @@ __INSTALL_LEAN4__
             rb version
           fi
 
-      - name: Clone Target Repository (__TARGET_REPO__)
+      - name: Clone Target Repository Read-Only (__TARGET_REPO__)
         id: target_git
-        env:
-          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
-          DEPLOY_KEY: ${{ secrets.TARGET_DEPLOY_KEY || secrets.REDBLUE_DEPLOY_KEY }}
         run: |
-          if [ -n "$DEPLOY_KEY" ]; then
-            mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
-            SSHKEY="$HOME/.ssh/target_key"
-            if printf '%s' "$DEPLOY_KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
-              printf '%s' "$DEPLOY_KEY" > "$SSHKEY"
-            else
-              printf '%s' "$DEPLOY_KEY" | base64 -d > "$SSHKEY"
-            fi
-            chmod 600 "$SSHKEY"
-            ssh-keyscan -t ed25519 github.com > "$HOME/.ssh/known_hosts_rb" 2>/dev/null
-            SSHOPTS="ssh -i $SSHKEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_rb -o StrictHostKeyChecking=yes"
-            echo "GIT_SSH_COMMAND=$SSHOPTS" >> "$GITHUB_ENV"
-            export GIT_SSH_COMMAND="$SSHOPTS"
-            git clone --depth 50 "git@github.com:__TARGET_REPO__.git" target-repo
-          elif [ -n "$CROSS_TOKEN" ]; then
-            git clone --depth 50 "https://x-access-token:${CROSS_TOKEN}@github.com/__TARGET_REPO__.git" target-repo
-          else
-            git clone --depth 50 "https://github.com/__TARGET_REPO__.git" target-repo
-            echo "::warning::No GH_PAT or TARGET_DEPLOY_KEY secret configured; target changes will be uploaded as patch artifacts rather than pushed."
-          fi
+          git clone --depth 50 "https://github.com/__TARGET_REPO__.git" target-repo
           git -C target-repo config user.name "rbops-bot"
           git -C target-repo config user.email "rbops-bot@users.noreply.github.com"
-
-          prc=0
-          git -C target-repo push --dry-run origin HEAD:main >/dev/null 2>&1 || prc=$?
-          if [ "$prc" -eq 0 ]; then
-            echo "can_push=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "can_push=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "can_push=${{ needs.prepare.outputs.push_ready }}" >> "$GITHUB_OUTPUT"
 __CLONE_RB_PKG__
       - name: Bind Dedicated OpenCode Key & Run Dispatch
         env:
@@ -1477,15 +1448,34 @@ __CLONE_RB_PKG__
 
       - name: Land Target & Ops State Changes
         if: always()
+        env:
+          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.TARGET_DEPLOY_KEY || secrets.REDBLUE_DEPLOY_KEY }}
         run: |
           PUSHED_TARGET=true
           if [ "${{ steps.target_git.outputs.can_push }}" = "true" ]; then
+            if [ -n "${DEPLOY_KEY:-}" ]; then
+              mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+              SSHKEY="$HOME/.ssh/target_key"
+              if printf '%s' "$DEPLOY_KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
+                printf '%s' "$DEPLOY_KEY" > "$SSHKEY"
+              else
+                printf '%s' "$DEPLOY_KEY" | base64 -d > "$SSHKEY"
+              fi
+              chmod 600 "$SSHKEY"
+              printf '%s\\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$HOME/.ssh/known_hosts_rb"
+              export GIT_SSH_COMMAND="ssh -i $SSHKEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_rb -o StrictHostKeyChecking=yes"
+              git -C target-repo remote set-url origin "git@github.com:__TARGET_REPO__.git"
+            elif [ -n "${CROSS_TOKEN:-}" ]; then
+              git -C target-repo remote set-url origin "https://x-access-token:${CROSS_TOKEN}@github.com/__TARGET_REPO__.git"
+            fi
             git -C target-repo add -A
             if ! git -C target-repo diff --cached --quiet; then
               git -C target-repo commit -m "feat(__ORG_NAME__): worker-${{ matrix.worker_id }} delivery [skip ci]"
               git -C target-repo pull --rebase origin main || true
               git -C target-repo push origin main || PUSHED_TARGET=false
             fi
+            rm -f "$HOME/.ssh/target_key" 2>/dev/null || true
           else
             git -C target-repo add -A
             if ! git -C target-repo diff --cached --quiet; then
@@ -1559,7 +1549,7 @@ __CLONE_RB_PKG__
 
       - name: Upload Worker Logs & Patch Artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: worker-${{ matrix.worker_id }}-artifacts
           path: |
@@ -1572,7 +1562,7 @@ __CLONE_RB_PKG__
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Instant Auto-Retrigger When Pending Phases Remain
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
@@ -1640,17 +1630,17 @@ jobs:
 
     steps:
       - name: Checkout Ops Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Checkout Target Repository (__TARGET_REPO__)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: __TARGET_REPO__
           path: target-repo
 
       - name: Checkout Global Registry (authorss81/rb-pkg)
         if: __IS_PKG__
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: authorss81/rb-pkg
           path: rb-pkg
@@ -2200,10 +2190,10 @@ jobs:
 
     steps:
       - name: Checkout Ops Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Checkout Target Repository (__TARGET_REPO__)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: __TARGET_REPO__
           path: target-repo
@@ -2257,7 +2247,7 @@ __SWEEP_BODY__
     if track == "rean":
         install_lean4 = """
       - name: Cache Lean 4 Toolchain (elan)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.elan
           key: elan-lean4-stable-${{ runner.os }}
@@ -2294,7 +2284,7 @@ jobs:
 
     steps:
       - name: Checkout Ops Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify phases.json Integrity (Zero BOM, Valid JSON)
         run: |
@@ -2395,7 +2385,7 @@ jobs:
 
     steps:
       - name: Checkout Ops Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify Key Ring Partitioning & Dispatch Select
         env:
@@ -2439,10 +2429,10 @@ jobs:
 
     steps:
       - name: Checkout Ops Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Checkout Target Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: __TARGET_REPO__
           path: target-repo

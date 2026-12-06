@@ -32,8 +32,8 @@ jobs:
             upload_compiler: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
       - run: cargo test --locked
       - run: cargo build --release --locked
       # The ladder: stage 1, stage 2, the fixed point, and `compiler.rbc` from
@@ -49,11 +49,11 @@ jobs:
         # whichever finished second overwrote the first or failed as a duplicate.
         # The compiler is a `.rbc`, identical on both runners, so it is uploaded
         # once; the binary is per-OS and stays per-OS.
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: target/release/${{ matrix.bin }}
           generate_release_notes: true
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         if: matrix.upload_compiler
         with:
           files: target/release-bootstrap/compiler.rbc
