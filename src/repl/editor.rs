@@ -24,7 +24,7 @@ use rustyline::config::Config;
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
 use rustyline::hint::Hinter;
-use rustyline::history::{FileHistory, History};
+use rustyline::history::{FileHistory, History, SearchDirection};
 use rustyline::validate::Validator;
 use rustyline::{Context, Editor, Helper};
 
@@ -345,6 +345,38 @@ impl SessionCompleter {
         let qualified = name.replace('.', "_");
         crate::stdlib::builtin_signature(&qualified).map(str::to_string)
     }
+
+    /// The rest of the most recent history line that starts with what the user
+    /// has typed, or `None` when there is nothing to suggest.
+    ///
+    /// Only the end of the line is a place a ghost can be appended: a hint in the
+    /// middle of a word would move the text the reader is writing. The search is
+    /// newest-first and stops at the first match, so two lines with the same
+    /// prefix always suggest the one typed most recently — a session restarted
+    /// from a file suggests what it last ran, not whatever the file listed first.
+    ///
+    /// An exact match and an empty line suggest nothing: the first has no rest,
+    /// and the second would draw the whole of a history line at a fresh prompt
+    /// before the reader has asked for it.
+    fn history_hint(&self, line: &str, pos: usize, ctx: &Context<'_>) -> Option<String> {
+        if pos != line.len() || line.trim().is_empty() {
+            return None;
+        }
+        let history = ctx.history();
+        for index in (0..history.len()).rev() {
+            let Ok(Some(found)) = history.get(index, SearchDirection::Reverse) else {
+                continue;
+            };
+            let entry = found.entry.as_ref();
+            if let Some(rest) = entry.strip_prefix(line) {
+                if rest.is_empty() {
+                    return None;
+                }
+                return Some(rest.to_string());
+            }
+        }
+        None
+    }
 }
 
 impl Completer for SessionCompleter {
@@ -388,8 +420,12 @@ impl Completer for SessionCompleter {
 impl Hinter for SessionCompleter {
     type Hint = String;
 
-    fn hint(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> Option<String> {
+    fn hint(&self, line: &str, pos: usize, ctx: &Context<'_>) -> Option<String> {
+        // A signature is about the call being written and is the more specific
+        // answer; a history ghost is the fallback that offers the rest of a line
+        // the reader has typed before.
         self.signature_hint(line, pos)
+            .or_else(|| self.history_hint(line, pos, ctx))
     }
 }
 
@@ -422,6 +458,16 @@ impl Highlighter for SessionCompleter {
             return Cow::Borrowed(prompt);
         }
         Cow::Owned(self.style.paint(Paint::Prompt, prompt))
+    }
+
+    /// The history ghost, faint so it reads as a suggestion rather than text the
+    /// user has already typed. With colour off it is the hint itself, byte for
+    /// byte.
+    fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
+        if !self.style.enabled() {
+            return Cow::Borrowed(hint);
+        }
+        Cow::Owned(self.style.paint(Paint::Dim, hint))
     }
 }
 
@@ -544,6 +590,22 @@ impl EditSource {
     /// rather than a thing only a terminal can see.
     pub fn signature_hint(&self, line: &str, pos: usize) -> Option<String> {
         self.helper().signature_hint(line, pos)
+    }
+
+    /// The inline hint the editor would draw beside the cursor: a signature
+    /// after `(` or the rest of the most recent matching history line.
+    ///
+    /// The editor's own history is the source, so what a test holds is what a
+    /// reader would be shown at this prompt rather than a table passed in beside
+    /// it.
+    pub fn inline_hint(&self, line: &str, pos: usize) -> Option<String> {
+        let context = Context::new(self.editor.history());
+        self.helper().hint(line, pos, &context)
+    }
+
+    /// The inline hint as the editor would paint it — faint for a history ghost.
+    pub fn painted_hint<'a>(&self, hint: &'a str) -> Cow<'a, str> {
+        Highlighter::highlight_hint(self.helper(), hint)
     }
 
     /// The line as this editor would draw it while it is being typed.
@@ -1497,6 +1559,95 @@ mod tests {
             offered.contains(&"only-in-the-session.rb".to_string()),
             "after the session moves, TAB offers the file in the session directory: \
              {offered:?}"
+        );
+    }
+
+    /// The newest line with this prefix is the one suggested, deterministically:
+    /// the search walks the history backwards and stops at the first match.
+    #[test]
+    fn a_typed_prefix_shows_the_rest_of_the_newest_matching_history_line() {
+        let mut source = editor(live_names(&[]), None);
+        source.record("set greeting to 1");
+        source.record("say greeting");
+        source.record("set total to 2");
+
+        assert_eq!(
+            source.inline_hint("set ", 4).as_deref(),
+            Some("total to 2"),
+            "the most recent matching line is the suggestion"
+        );
+        assert_eq!(
+            source.inline_hint("set gr", 6).as_deref(),
+            Some("eeting to 1"),
+            "and a narrower prefix still finds its own line"
+        );
+        assert_eq!(
+            source.inline_hint("zzz", 3),
+            None,
+            "a prefix nothing starts with suggests nothing"
+        );
+    }
+
+    /// The ghost is faint, so it reads as text the user has not typed yet.
+    #[test]
+    fn the_history_ghost_is_painted_dim() {
+        let mut source = coloured_editor(Style::forced(true));
+        source.record("say hello");
+
+        let hint = source
+            .inline_hint("say he", 6)
+            .expect("the history line completes the prefix");
+        assert_eq!(hint, "llo");
+        assert_eq!(
+            source.painted_hint(&hint).into_owned(),
+            Style::forced(true).paint(Paint::Dim, "llo"),
+            "the suggestion is painted dim rather than as typed text"
+        );
+    }
+
+    /// The three shapes of nothing the suggestion must not draw: an empty
+    /// history, an exact match, and a Unicode prefix whose suffix begins on a
+    /// character boundary rather than a byte inside one.
+    #[test]
+    fn edge_history_ghost_handles_empty_history_unicode_and_exact_prefix() {
+        let mut source = editor(live_names(&[]), None);
+        assert_eq!(
+            source.inline_hint("set ", 4),
+            None,
+            "an empty history suggests nothing"
+        );
+
+        source.record("set café to 1");
+        assert_eq!(
+            source.inline_hint("set caf", 7).as_deref(),
+            Some("é to 1"),
+            "the suffix starts after the typed bytes, at the `é` boundary"
+        );
+        assert_eq!(
+            source.inline_hint("set café to 1", 14),
+            None,
+            "a line that is already complete has no rest to suggest"
+        );
+        assert_eq!(
+            source.inline_hint("set caf", 3),
+            None,
+            "a cursor before the end is not where a ghost is appended"
+        );
+    }
+
+    /// The first matching line from the newest end settles the answer: if that
+    /// line is exact, an older line that merely extends the same text is not a
+    /// ghost. The reader already typed the newest match in full.
+    #[test]
+    fn an_exact_newest_match_suppresses_an_older_longer_prefix() {
+        let mut source = editor(live_names(&[]), None);
+        source.record("say hello world");
+        source.record("say hello");
+
+        assert_eq!(
+            source.inline_hint("say hello", 9),
+            None,
+            "the newest matching line is exact, so an older longer line does not become a ghost"
         );
     }
 }
