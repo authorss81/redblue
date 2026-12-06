@@ -25,7 +25,7 @@
 use crate::lexer::{Lexer, Token, TokenKind};
 use crate::stdlib::BUILTIN_NAMES;
 
-use super::style::{Style, Theme, TokenClass};
+use super::style::{Paint, Style, Theme, TokenClass};
 
 /// The line as [`Lexer`] should read it, to make comments visible.
 ///
@@ -43,27 +43,246 @@ use super::style::{Style, Theme, TokenClass};
 /// invisible, and a `//` *inside* a string stays inside the string token because
 /// the substitution does not change which quote opens or closes it.
 ///
+/// The rewrite records where each `//` began, as a character index into the
+/// original line. That is what makes the comment recoverable without guessing
+/// from the token stream: a user is allowed to type `!!` themselves, and two
+/// adjacent `Not` tokens are not evidence of a comment. The caller keeps only
+/// the positions that are not inside a text literal, which is how a `//` inside
+/// a string stays text while a real comment is still found.
+///
 /// The cost is one pass over the line, not two: the rewritten line is the only
 /// one lexed.
-fn mark_comments(line: &str) -> String {
+struct MarkedLine {
+    /// The line with every `//` rewritten to `!!`.
+    text: String,
+    /// The character index of each rewritten `//`, in order.
+    comments: Vec<usize>,
+}
+
+fn mark_comments(line: &str) -> MarkedLine {
     let mut marked = String::with_capacity(line.len());
+    let mut comments = Vec::new();
     let mut chars = line.chars().peekable();
+    let mut index = 0usize;
     while let Some(ch) = chars.next() {
         if ch == '/' && chars.peek() == Some(&'/') {
             chars.next();
             marked.push_str("!!");
+            comments.push(index);
+            index += 2;
         } else {
             marked.push(ch);
+            index += 1;
         }
     }
-    marked
+    MarkedLine {
+        text: marked,
+        comments,
+    }
 }
 
-/// One byte range of the line as typed, and what the lexer found there.
+/// A matching pair of balanced delimiters, as byte offsets into the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelimiterPair {
+    /// The byte offset of the opening `(`, `[`, or `{`.
+    pub open: usize,
+    /// The byte offset of the closing `)`, `]`, or `}`.
+    pub close: usize,
+}
+
+/// A delimiter with no partner, as byte offset and the character itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnmatchedDelimiter {
+    pub offset: usize,
+    pub delimiter: char,
+}
+
+/// Why a line's delimiters do not balance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelimiterError {
+    /// An opener with nothing closing it.
+    UnmatchedOpen { offset: usize, delimiter: char },
+    /// A closer with nothing opening it.
+    UnmatchedClose { offset: usize, delimiter: char },
+}
+
+/// Every matched `()`/`[]`/`{}` pair and every delimiter left without a partner.
+///
+/// The scan reads the line the way [`crate::lexer`] and [`crate::parser`] do, so
+/// a bracket inside a text literal or a `//` comment is text and not a
+/// delimiter: `say "([)]"` is balanced, because none of its brackets is a
+/// bracket. That is the property a half-typed line needs — the quotes are
+/// exactly what a reader is still in the middle of writing.
+///
+/// The one exception is interpolation: a `{…}` with a matching close inside a
+/// text literal is code, so its own braces and any brackets written inside it
+/// are delimiters again. The pre-pass mirrors `crate::parser::unmatched_opens`:
+/// a `{` no `}` reaches stays ordinary text, which is what keeps a lone brace
+/// from becoming code.
+///
+/// Offset are *bytes*, not characters, so a caller can paint the delimiter
+/// without first converting columns: an `é` before a `(` would otherwise move
+/// every offset after it by one.
+pub fn delimiter_spans(line: &str) -> (Vec<DelimiterPair>, Vec<UnmatchedDelimiter>) {
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut stack: Vec<(char, usize, bool)> = Vec::new();
+    let mut pairs = Vec::new();
+    let mut unmatched = Vec::new();
+    let mut index = 0usize;
+    scan_code(
+        &chars,
+        &mut index,
+        chars.len(),
+        &mut stack,
+        &mut pairs,
+        &mut unmatched,
+    );
+    for (delimiter, offset, _) in stack {
+        unmatched.push(UnmatchedDelimiter { offset, delimiter });
+    }
+    pairs.sort_by_key(|pair| pair.open);
+    unmatched.sort_by_key(|delimiter| delimiter.offset);
+    (pairs, unmatched)
+}
+
+/// Scans `chars[*index..limit]` as code, stopping when the interpolation that
+/// opened this scan closes.
+///
+/// The third field of a stack entry is `true` for the `{` that opened an
+/// interpolation: closing that brace ends this scan, while closing an ordinary
+/// record brace only pops it. `limit` is the end of the enclosing text literal,
+/// so a half-typed interpolation cannot run off the end of the string it was
+/// written in.
+fn scan_code(
+    chars: &[(usize, char)],
+    index: &mut usize,
+    limit: usize,
+    stack: &mut Vec<(char, usize, bool)>,
+    pairs: &mut Vec<DelimiterPair>,
+    unmatched: &mut Vec<UnmatchedDelimiter>,
+) {
+    while *index < limit {
+        let (offset, ch) = chars[*index];
+        match ch {
+            '"' => {
+                *index += 1;
+                scan_text(chars, index, limit, stack, pairs, unmatched);
+            }
+            '/' if *index + 1 < limit && chars[*index + 1].1 == '/' => break,
+            '(' | '[' | '{' => {
+                stack.push((ch, offset, false));
+                *index += 1;
+            }
+            ')' | ']' | '}' => {
+                let expected = match ch {
+                    ')' => '(',
+                    ']' => '[',
+                    _ => '{',
+                };
+                match stack.last() {
+                    Some((open, _, _)) if *open == expected => {
+                        let (_, open_offset, interpolation) =
+                            stack.pop().expect("the last entry was just matched");
+                        pairs.push(DelimiterPair {
+                            open: open_offset,
+                            close: offset,
+                        });
+                        *index += 1;
+                        if interpolation {
+                            return;
+                        }
+                    }
+                    _ => {
+                        unmatched.push(UnmatchedDelimiter {
+                            offset,
+                            delimiter: ch,
+                        });
+                        *index += 1;
+                    }
+                }
+            }
+            _ => *index += 1,
+        }
+    }
+}
+
+/// Scans one text literal starting just after its opening quote, entering an
+/// interpolation for every `{` that a `}` in the literal actually closes.
+fn scan_text(
+    chars: &[(usize, char)],
+    index: &mut usize,
+    limit: usize,
+    stack: &mut Vec<(char, usize, bool)>,
+    pairs: &mut Vec<DelimiterPair>,
+    unmatched: &mut Vec<UnmatchedDelimiter>,
+) {
+    let start = *index;
+    let mut end = start;
+    while end < limit {
+        match chars[end].1 {
+            '\\' => end += 2,
+            '"' => break,
+            _ => end += 1,
+        }
+    }
+    let end = end.min(limit);
+    let literal: Vec<char> = chars[start..end].iter().map(|(_, ch)| *ch).collect();
+    let unmatched_opens = crate::parser::unmatched_opens(&literal);
+    let mut cursor = start;
+    while cursor < end {
+        let (offset, ch) = chars[cursor];
+        match ch {
+            '\\' => cursor += 2,
+            '{' if !unmatched_opens[cursor - start] => {
+                stack.push(('{', offset, true));
+                cursor += 1;
+                scan_code(chars, &mut cursor, end, stack, pairs, unmatched);
+            }
+            _ => cursor += 1,
+        }
+    }
+    *index = if end < limit { end + 1 } else { end };
+}
+
+/// The matched delimiters of `line`, or the first reason they do not balance.
+///
+/// A mismatched pair is reported where the two meet: `([)]` opens a `[` and
+/// meets a `)`, so the closer is the first delimiter that closes nothing the
+/// line opened. An unmatched closer is therefore reported before any opener
+/// left on the stack, even when that opener sits at a lower byte offset.
+pub fn delimiter_pairs(line: &str) -> Result<Vec<DelimiterPair>, DelimiterError> {
+    let (pairs, unmatched) = delimiter_spans(line);
+    if let Some(first) = unmatched
+        .iter()
+        .find(|delimiter| matches!(delimiter.delimiter, ')' | ']' | '}'))
+    {
+        return Err(DelimiterError::UnmatchedClose {
+            offset: first.offset,
+            delimiter: first.delimiter,
+        });
+    }
+    let Some(first) = unmatched.first() else {
+        return Ok(pairs);
+    };
+    Err(DelimiterError::UnmatchedOpen {
+        offset: first.offset,
+        delimiter: first.delimiter,
+    })
+}
+
+/// One byte range of the line as typed, and what should be painted there.
 struct Run {
     start: usize,
     end: usize,
-    class: TokenClass,
+    kind: RunKind,
+}
+
+/// What a run is: a token the lexer found, or a delimiter the matcher found.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Token(TokenClass),
+    Matched,
+    Unmatched,
 }
 
 /// The line as it should be drawn.
@@ -101,7 +320,8 @@ fn runs(line: &str) -> Option<Vec<Run>> {
     // test exists to catch.
     let whitespace: Vec<bool> = line.chars().map(char::is_whitespace).collect();
     let chars = whitespace.len();
-    let tokens: Vec<Token> = Lexer::tokenize(&mark_comments(line)).ok()?;
+    let marked = mark_comments(line);
+    let tokens: Vec<Token> = Lexer::tokenize(&marked.text).ok()?;
 
     // The start of each token, as an index into `line`'s characters, and the
     // token itself. `Eof` and `Newline` are not on the line the user can see,
@@ -115,18 +335,31 @@ fn runs(line: &str) -> Option<Vec<Run>> {
     }
 
     // A comment runs to the end of the line, so it is always the last thing on
-    // it: nothing the lexer read can follow one. Two `Not` tokens on adjacent
-    // columns are the `!!` a `//` became, and the first such pair is where the
-    // comment began.
-    let comment_at = starts
-        .windows(2)
-        .find(|pair| is_not(pair[0].1) && is_not(pair[1].1) && pair[1].0 == pair[0].0 + 1)
-        .map(|pair| pair[0].0);
+    // it: nothing the lexer read can follow one. The marker positions are the
+    // only evidence of a `//`, because `!!` is valid source too — two adjacent
+    // `Not` tokens the user typed are not a comment. A marker inside a text
+    // literal is the `//` of a URL, not a comment, so those positions are
+    // skipped and the first marker outside every string is where it began.
+    let text_spans: Vec<(usize, usize)> = tokens
+        .iter()
+        .filter(|token| matches!(token.kind, TokenKind::Text(_)))
+        .map(|token| {
+            (
+                token.column.saturating_sub(1),
+                token.end_column.saturating_sub(1),
+            )
+        })
+        .collect();
+    let comment_at = marked.comments.iter().copied().find(|&at| {
+        !text_spans
+            .iter()
+            .any(|&(start, end)| at >= start && at < end)
+    });
     if let Some(at) = comment_at {
         starts.retain(|(start, _)| *start < at);
     }
 
-    let mut runs = Vec::new();
+    let mut token_runs = Vec::new();
     for (index, (start, token)) in starts.iter().enumerate() {
         let Some(class) = class_of(token) else {
             continue;
@@ -143,24 +376,91 @@ fn runs(line: &str) -> Option<Vec<Run>> {
         if end <= *start {
             continue;
         }
-        runs.push(Run {
+        token_runs.push(Run {
             start: *offsets.get(*start)?,
             end: *offsets.get(end)?,
-            class,
+            kind: RunKind::Token(class),
         });
     }
 
     if let Some(at) = comment_at {
         let start = *offsets.get(at)?;
         if start < line.len() {
-            runs.push(Run {
+            token_runs.push(Run {
                 start,
                 end: line.len(),
-                class: TokenClass::Comment,
+                kind: RunKind::Token(TokenClass::Comment),
             });
         }
     }
-    Some(runs)
+
+    // Delimiters are not tokens the theme colours, so the matcher adds them
+    // after the lexer has had its say. A delimiter inside a text literal can
+    // sit under the string token — that is exactly what an interpolation brace
+    // does — so the two layers are overlaid with the delimiter winning.
+    let (pairs, unmatched) = delimiter_spans(line);
+    // A line with any unmatched or mismatched delimiter is not balanced, so no
+    // pair on it may be drawn as a valid match: every delimiter is an error.
+    let matched_kind = if unmatched.is_empty() {
+        RunKind::Matched
+    } else {
+        RunKind::Unmatched
+    };
+    let mut delimiter_runs = Vec::new();
+    for pair in pairs {
+        for offset in [pair.open, pair.close] {
+            delimiter_runs.push(Run {
+                start: offset,
+                end: offset + 1,
+                kind: matched_kind,
+            });
+        }
+    }
+    for delimiter in unmatched {
+        delimiter_runs.push(Run {
+            start: delimiter.offset,
+            end: delimiter.offset + delimiter.delimiter.len_utf8(),
+            kind: RunKind::Unmatched,
+        });
+    }
+    Some(overlay(token_runs, delimiter_runs, line.len()))
+}
+
+/// Lays delimiter runs over token runs, one byte at a time, and coalesces the
+/// result back into non-overlapping runs.
+///
+/// A delimiter is one ASCII byte and every token boundary is a character
+/// boundary, so painting per byte can split a token but never a character. The
+/// delimiter layer is applied second because it is the finer, more urgent one:
+/// a bracket inside a string still has to show as a bracket.
+fn overlay(token_runs: Vec<Run>, delimiter_runs: Vec<Run>, len: usize) -> Vec<Run> {
+    let mut kinds: Vec<Option<RunKind>> = vec![None; len];
+    for run in token_runs.iter().chain(delimiter_runs.iter()) {
+        if run.start >= run.end || run.end > len {
+            continue;
+        }
+        for slot in &mut kinds[run.start..run.end] {
+            *slot = Some(run.kind);
+        }
+    }
+    let mut runs = Vec::new();
+    let mut at = 0usize;
+    while at < len {
+        let kind = kinds[at];
+        let start = at;
+        at += 1;
+        while at < len && kinds[at] == kind {
+            at += 1;
+        }
+        if let Some(kind) = kind {
+            runs.push(Run {
+                start,
+                end: at,
+                kind,
+            });
+        }
+    }
+    runs
 }
 
 /// The class the lexer put `token` in, or `None` when the theme has nothing to
@@ -201,10 +501,6 @@ fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.contains(&name)
 }
 
-fn is_not(token: &Token) -> bool {
-    matches!(token.kind, TokenKind::Not)
-}
-
 /// The byte offset of every character in `line`, plus the end of it, so a
 /// column the lexer reported can be turned into a slice boundary without
 /// walking the line once per token.
@@ -229,7 +525,12 @@ fn render(line: &str, style: &Style, theme: &Theme, runs: &[Run]) -> String {
         }
         out.push_str(&line[at..run.start]);
         let text = &line[run.start..run.end];
-        match theme.role(run.class) {
+        let role = match run.kind {
+            RunKind::Token(class) => theme.role(class),
+            RunKind::Matched => Some(Paint::Dim),
+            RunKind::Unmatched => Some(Paint::Error),
+        };
+        match role {
             Some(role) => out.push_str(&style.paint(role, text)),
             None => out.push_str(text),
         }
@@ -243,7 +544,10 @@ fn render(line: &str, style: &Style, theme: &Theme, runs: &[Run]) -> String {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{highlight, mark_comments};
+    use super::{
+        delimiter_pairs, delimiter_spans, highlight, mark_comments, DelimiterError, DelimiterPair,
+        UnmatchedDelimiter,
+    };
     use crate::lexer::Lexer;
     use crate::repl::style::{Paint, Style, Theme, TokenClass};
 
@@ -609,20 +913,25 @@ mod tests {
         ] {
             let marked = mark_comments(line);
             assert_eq!(
-                marked.chars().count(),
+                marked.text.chars().count(),
                 line.chars().count(),
                 "{line:?} must survive the rewrite at the same length"
             );
             assert_eq!(
-                marked.len(),
+                marked.text.len(),
                 line.len(),
                 "{line:?} must survive the rewrite at the same byte length"
             );
         }
+        let marked = mark_comments("set url to \"http://example.com\" // where");
         assert_eq!(
-            mark_comments("set url to \"http://example.com\" // where"),
-            "set url to \"http:!!example.com\" !! where",
+            marked.text, "set url to \"http:!!example.com\" !! where",
             "a `//` is rewritten wherever it stands, including inside a string"
+        );
+        assert_eq!(
+            marked.comments,
+            vec![15, 31],
+            "and each rewrite is recorded where it began, in characters"
         );
     }
 
@@ -656,6 +965,264 @@ mod tests {
         assert!(
             highlight("set r to 5 % 2", &on, &theme).contains(&painted(Paint::Operator, "%")),
             "while the symbol that makes the same token is an operator"
+        );
+    }
+
+    /// The matcher pairs an outer `()` with an inner `[]` and reports the byte
+    /// offsets the painter needs, sorted so the outer pair comes first.
+    #[test]
+    fn a_matching_pair_of_delimiters_comes_back_with_its_offsets() {
+        assert_eq!(
+            delimiter_pairs("(a [b])").expect("the line balances"),
+            vec![
+                DelimiterPair { open: 0, close: 6 },
+                DelimiterPair { open: 3, close: 5 },
+            ]
+        );
+    }
+
+    /// A bracket in a string is text, and a bracket after a `//` is a comment:
+    /// neither is a delimiter for the matcher, however unbalanced it looks.
+    #[test]
+    fn edge_brackets_inside_strings_and_comments_are_not_delimiters() {
+        let line = r#"say "([)]" here ([1])"#;
+        assert_eq!(
+            delimiter_pairs(line).expect("the real brackets balance"),
+            vec![
+                DelimiterPair {
+                    open: 16,
+                    close: 20
+                },
+                DelimiterPair {
+                    open: 17,
+                    close: 19
+                },
+            ],
+            "the brackets inside the quotes are text, not delimiters"
+        );
+        assert_eq!(
+            delimiter_pairs("say (1) // )").expect("the close is outside the comment"),
+            vec![DelimiterPair { open: 4, close: 6 }]
+        );
+        assert!(
+            delimiter_pairs("say (1 // )").is_err(),
+            "a close bracket inside a comment does not close the bracket before it"
+        );
+    }
+
+    /// Offsets are bytes, not columns: a wide character before a bracket must
+    /// not shift the span onto the wrong bytes of the line.
+    #[test]
+    fn edge_delimiter_offsets_are_byte_offsets_after_a_wide_character() {
+        let line = "say é([x])";
+        assert_eq!(
+            delimiter_pairs(line).expect("the line balances"),
+            vec![
+                DelimiterPair { open: 6, close: 10 },
+                DelimiterPair { open: 7, close: 9 },
+            ],
+            "`é` is two bytes, so the `(` starts at byte six"
+        );
+    }
+
+    /// A delimiter with no partner is a failure the caller can report, and the
+    /// unmatched side is named with the byte it stands at.
+    #[test]
+    fn edge_unmatched_and_mismatched_delimiters_are_reported() {
+        assert!(delimiter_pairs("set x to (1").is_err(), "an unclosed `(`");
+        assert!(delimiter_pairs("set x to 1)").is_err(), "a stray `)`");
+        assert_eq!(
+            delimiter_pairs("([)]"),
+            Err(DelimiterError::UnmatchedClose {
+                offset: 2,
+                delimiter: ')'
+            }),
+            "the closer where the mismatch happens is reported, not the opener below it"
+        );
+
+        let (pairs, unmatched) = delimiter_spans("set x to (1");
+        assert!(pairs.is_empty());
+        assert_eq!(
+            unmatched,
+            vec![UnmatchedDelimiter {
+                offset: 9,
+                delimiter: '('
+            }]
+        );
+    }
+
+    /// Braces are delimiters too: the parser builds record literals out of
+    /// them, so an unclosed `{` is as much a half-typed line as an unclosed
+    /// `(`. The nested line exercises all three pairs at once.
+    #[test]
+    fn braces_are_delimiters_like_parens_and_brackets() {
+        assert_eq!(
+            delimiter_pairs("{ [ ( ) ] }").expect("the line balances"),
+            vec![
+                DelimiterPair { open: 0, close: 10 },
+                DelimiterPair { open: 2, close: 8 },
+                DelimiterPair { open: 4, close: 6 },
+            ]
+        );
+        assert_eq!(
+            delimiter_pairs("set r to { x: 1"),
+            Err(DelimiterError::UnmatchedOpen {
+                offset: 9,
+                delimiter: '{'
+            }),
+            "an unclosed record brace is flagged"
+        );
+        assert_eq!(
+            delimiter_pairs("set r to 1 }"),
+            Err(DelimiterError::UnmatchedClose {
+                offset: 11,
+                delimiter: '}'
+            }),
+            "a stray closing brace is flagged"
+        );
+    }
+
+    /// The same three delimiters are painted the same way, including the two
+    /// brace cases that used to be invisible.
+    #[test]
+    fn braces_are_painted_dim_when_matched_and_errors_when_not() {
+        let theme = Theme::standard();
+        let on = on();
+
+        let balanced = highlight("set r to { x: [1] }", &on, &theme);
+        assert!(balanced.contains(&painted(Paint::Dim, "{")));
+        assert!(balanced.contains(&painted(Paint::Dim, "}")));
+        assert_eq!(strip(&balanced), "set r to { x: [1] }");
+
+        let unclosed = highlight("set r to { x: 1", &on, &theme);
+        assert!(
+            unclosed.contains(&painted(Paint::Error, "{")),
+            "the `{{` that never closes is flagged, got {}",
+            unclosed.escape_debug()
+        );
+        assert_eq!(strip(&unclosed), "set r to { x: 1");
+
+        let stray = highlight("set r to 1 }", &on, &theme);
+        assert!(
+            stray.contains(&painted(Paint::Error, "}")),
+            "the `}}` with nothing opening it is flagged, got {}",
+            stray.escape_debug()
+        );
+        assert_eq!(strip(&stray), "set r to 1 }");
+    }
+
+    /// Balanced delimiters are drawn dim and an unmatched one is drawn as the
+    /// error it is, with the visible text unchanged in both cases.
+    #[test]
+    fn matched_delimiters_are_dim_and_unmatched_ones_are_errors() {
+        let theme = Theme::standard();
+        let on = on();
+
+        let balanced = highlight("say (1 + 2)", &on, &theme);
+        assert!(balanced.contains(&painted(Paint::Dim, "(")));
+        assert!(balanced.contains(&painted(Paint::Dim, ")")));
+        assert_eq!(strip(&balanced), "say (1 + 2)");
+
+        let unbalanced = highlight("say (1 + 2", &on, &theme);
+        assert!(
+            unbalanced.contains(&painted(Paint::Error, "(")),
+            "the `(` that never closes is flagged, got {}",
+            unbalanced.escape_debug()
+        );
+        assert_eq!(strip(&unbalanced), "say (1 + 2");
+    }
+
+    /// A `{…}` inside a text literal is interpolation, so its own braces and
+    /// the brackets written inside it are delimiters rather than string text.
+    #[test]
+    fn braces_inside_text_open_code_for_the_brackets_inside_them() {
+        assert_eq!(
+            delimiter_pairs(r#"say "{[1]}""#).expect("the interpolation balances"),
+            vec![
+                DelimiterPair { open: 5, close: 9 },
+                DelimiterPair { open: 6, close: 8 },
+            ],
+            "the interpolation braces and the list brackets inside them both count"
+        );
+        assert!(
+            delimiter_pairs(r#"say "{f(}""#).is_err(),
+            "a half-typed `(` inside an interpolation is not silently balanced"
+        );
+        assert_eq!(
+            delimiter_pairs(r#"say "{f(""#)
+                .expect("an open brace with no close stays ordinary text"),
+            Vec::new(),
+            "an open brace that no close reaches is text, so the bracket beside it is text too"
+        );
+    }
+
+    /// Interpolation is painted, not just matched: the brackets are drawn even
+    /// though the whole literal is one string token, and a half-typed one shows
+    /// the error colour.
+    #[test]
+    fn interpolation_brackets_are_painted_over_the_string_run() {
+        let theme = Theme::standard();
+        let on = on();
+
+        let balanced = highlight(r#"say "{[1]}""#, &on, &theme);
+        assert!(
+            balanced.contains(&painted(Paint::Dim, "{[")),
+            "the `[` inside interpolation takes the delimiter colour, got {}",
+            balanced.escape_debug()
+        );
+        assert!(balanced.contains(&painted(Paint::Dim, "]}")));
+        assert_eq!(strip(&balanced), r#"say "{[1]}""#);
+
+        let half = highlight(r#"say "{[1}""#, &on, &theme);
+        assert!(
+            half.contains(&painted(Paint::Error, "{[")),
+            "the `[` left open inside interpolation is flagged, got {}",
+            half.escape_debug()
+        );
+        assert_eq!(strip(&half), r#"say "{[1}""#);
+    }
+
+    /// A line with any mismatch is not balanced, so no delimiter on it may be
+    /// painted as a valid match — `([)]` draws all four as errors, not the
+    /// inner `[]` as a dim success.
+    #[test]
+    fn a_mismatched_line_paints_every_delimiter_as_an_error() {
+        let line = "([)]";
+        let coloured = highlight(line, &on(), &Theme::standard());
+
+        assert_eq!(
+            count_painted(line, Paint::Dim),
+            0,
+            "an invalid line must not show a delimiter as matched, got {}",
+            coloured.escape_debug()
+        );
+        assert_eq!(
+            coloured,
+            painted(Paint::Error, line),
+            "all four delimiters on `([)]` are errors, got {}",
+            coloured.escape_debug()
+        );
+        assert_eq!(strip(&coloured), line);
+    }
+
+    /// A line the lexer rejects still comes back plain even when it holds an
+    /// unmatched delimiter: colour is only ever a view of a line that lexes.
+    #[test]
+    fn a_rejected_line_with_a_delimiter_stays_plain() {
+        let line = "say (\"abc";
+        assert!(
+            Lexer::tokenize(line).is_err(),
+            "the unterminated string must make the line one the lexer rejects"
+        );
+        let coloured = highlight(line, &on(), &Theme::standard());
+        assert_eq!(
+            coloured, line,
+            "an unmatched `(` does not override the plain-on-reject rule"
+        );
+        assert!(
+            !coloured.contains('\u{1b}'),
+            "and plain means no escape sequences at all, got {}",
+            coloured.escape_debug()
         );
     }
 }
