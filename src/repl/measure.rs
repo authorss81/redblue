@@ -210,6 +210,26 @@ fn scale_of(nanos: f64) -> (f64, &'static str) {
     }
 }
 
+/// How long one evaluated line took, as the annotation the REPL prints.
+///
+/// The largest unit the duration reaches, so a fast line reads `[400.00µs]`
+/// rather than `[0.40ms]` and a slow one reads `[1.24s]` rather than
+/// `[1240.00ms]`. Each threshold sits just below the next unit so a value that
+/// would round up to `1000.00` is shown as `1.00` of the larger unit instead of
+/// as a malformed reading of the smaller one.
+pub fn timing_annotation(elapsed: Duration) -> String {
+    let nanos = elapsed.as_nanos() as f64;
+    if nanos >= 999_995_000.0 {
+        format!("[{:.2}s]", nanos / 1e9)
+    } else if nanos >= 999_995.0 {
+        format!("[{:.2}ms]", nanos / 1e6)
+    } else if nanos >= 1_000.0 {
+        format!("[{:.2}µs]", nanos / 1e3)
+    } else {
+        format!("[{:.2}ns]", nanos)
+    }
+}
+
 /// What was measured, over how many runs, and that the figures are wall time.
 fn header(command: &str, expression: &str, runs: usize) -> String {
     format!("{command}: `{expression}`, {runs} run(s), wall time (figures per run)")
@@ -316,5 +336,34 @@ mod tests {
             lines
         );
         assert!(lines[2].contains("1.000 µs"), "the mean: {:?}", lines);
+    }
+
+    #[test]
+    fn timing_annotation_uses_the_largest_unit_the_duration_reaches() {
+        assert_eq!(
+            timing_annotation(Duration::from_nanos(400_000)),
+            "[400.00µs]",
+            "a sub-millisecond run is reported in microseconds rather than rounded to zero"
+        );
+        assert_eq!(
+            timing_annotation(Duration::from_nanos(999_994_999)),
+            "[999.99ms]",
+            "just below a second stays in milliseconds without rounding up to 1000.00"
+        );
+        assert_eq!(
+            timing_annotation(Duration::from_secs(1)),
+            "[1.00s]",
+            "the exact 1s unit boundary is reported in seconds"
+        );
+        assert_eq!(
+            timing_annotation(Duration::from_millis(1_240)),
+            "[1.24s]",
+            "a run of more than a second is reported in seconds"
+        );
+        assert_eq!(
+            timing_annotation(Duration::from_secs(0)),
+            "[0.00ns]",
+            "a zero-length run is a figure, not an empty annotation"
+        );
     }
 }

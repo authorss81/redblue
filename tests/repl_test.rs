@@ -288,6 +288,29 @@ fn edge_format_with_an_invalid_argument_is_refused_and_the_session_goes_on() {
         .assert_stdout_lacks("Format on entry:");
 }
 
+/// A bare `.timing` reports the preference the session is carrying rather than
+/// changing it. Both states are asserted through the printed answer, and the
+/// round-trip proves the report follows the toggle: `on`, bare → `on`; `off`,
+/// bare → `off`.
+#[test]
+fn timing_reports_the_current_state_and_round_trips_on_and_off() {
+    let s = session(".timing\n.timing on\n.timing\n.timing off\n.timing\n:quit\n");
+
+    s.assert_exited_ok();
+    assert_eq!(
+        s.count_stdout("Inline timing: off."),
+        3,
+        "the fresh session reports off, and the bare .timing after .timing off reports it again\n--- actual ---\n{}",
+        s.stdout
+    );
+    assert_eq!(
+        s.count_stdout("Inline timing: on."),
+        2,
+        ".timing on sets it, and the bare .timing after it reports on\n--- actual ---\n{}",
+        s.stdout
+    );
+}
+
 #[test]
 fn repl_runs_commands_and_quits() {
     let s = session(":help\n:vars\n:funcs\n:history\n:quit\n");

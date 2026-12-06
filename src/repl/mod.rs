@@ -323,6 +323,19 @@ fn check_prompt_format(format: &str) -> Result<(), String> {
     }
 }
 
+/// What a `.timing` argument asks for: `None` reports the current state,
+/// `Some(true|false)` sets it, and an unknown word is refused by name.
+fn timing_preference(argument: Option<&str>) -> Result<Option<bool>, String> {
+    match argument.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(word) if word.eq_ignore_ascii_case("on") => Ok(Some(true)),
+        Some(word) if word.eq_ignore_ascii_case("off") => Ok(Some(false)),
+        Some(word) => Err(format!(
+            "Error: :timing takes 'on' or 'off', not '{word}'. Usage: :timing [on|off]"
+        )),
+    }
+}
+
 /// Whether `input` at a debugger prompt asked to be shown the frame again.
 fn debug_asks_for_frame(input: &str) -> bool {
     let word = input
@@ -774,6 +787,7 @@ struct SessionSnapshot {
     last_file: Option<LastFile>,
     cwd: PathBuf,
     format_on_entry: bool,
+    timing: bool,
     transcript: Transcript,
 }
 
@@ -853,6 +867,12 @@ pub struct Repl {
     /// bindings, and a user who turned formatting on did not ask to have it
     /// turned off by a reset.
     format_on_entry: bool,
+    /// Whether each evaluated line carries its execution duration.
+    ///
+    /// A session preference like [`Self::format_on_entry`]: `:reset` forgets the
+    /// bindings, and a user who turned timing on did not ask to have it turned
+    /// off by a reset.
+    timing: bool,
     /// Where each name this session bound was written, for `.type` and `.which`.
     ///
     /// The VM knows *that* a name is bound and the session knows *where* it was
@@ -1011,6 +1031,7 @@ impl Repl {
             last_file: None,
             cwd: Self::process_directory(),
             format_on_entry: false,
+            timing: false,
             definitions: HashMap::new(),
             transcript: Transcript::new(),
             last_output: Vec::new(),
@@ -2217,6 +2238,10 @@ impl Repl {
                 self.print_bench(&expression);
                 true
             }
+            ReplCommand::Timing(argument) => {
+                self.timing_command(argument.as_deref());
+                true
+            }
             ReplCommand::Mem => {
                 self.print_mem();
                 true
@@ -2452,6 +2477,21 @@ impl Repl {
         }
     }
 
+    /// Dispatches `.timing`: no argument reports the preference, `on` and `off`
+    /// set it, and an unknown argument is refused by name.
+    fn timing_command(&mut self, argument: Option<&str>) {
+        match timing_preference(argument) {
+            Ok(Some(enabled)) => {
+                self.timing = enabled;
+                println!("Inline timing: {}.", if enabled { "on" } else { "off" });
+            }
+            Ok(None) => {
+                println!("Inline timing: {}.", if self.timing { "on" } else { "off" });
+            }
+            Err(message) => println!("{}", self.style.paint(Paint::Error, &message)),
+        }
+    }
+
     /// `.reload`: runs the file the last `:load` or `:run` named, the same way
     /// that command ran it.
     ///
@@ -2607,6 +2647,7 @@ impl Repl {
             last_file: self.last_file.clone(),
             cwd: self.cwd.clone(),
             format_on_entry: self.format_on_entry,
+            timing: self.timing,
             transcript: self.transcript.clone(),
         }
     }
@@ -2649,6 +2690,7 @@ impl Repl {
         self.last_file = snapshot.last_file.clone();
         self.cwd = snapshot.cwd.clone();
         self.format_on_entry = snapshot.format_on_entry;
+        self.timing = snapshot.timing;
         self.transcript = snapshot.transcript.clone();
     }
 
@@ -2984,20 +3026,21 @@ impl Repl {
         // one is a step `.undo` can walk back to. Taken even when the run fails:
         // a half-run line can have bound something before it failed.
         let before = self.snapshot_state();
+        let started = Instant::now();
         let result = self.run_code(code);
+        let elapsed = started.elapsed();
         // What the program said, whatever path it left by. Taken before the
         // `= value` line is added, so the transcript records the program's own
         // output and the session's echo of it separately, as it prints them.
         let mut output = std::mem::take(&mut self.last_output);
 
+        let mut echo: Option<String> = None;
         let outcome = match result {
             Ok(value) => {
                 self.record_definitions(file, line_offset, code);
                 if !matches!(value, Value::Nothing) {
-                    let line = format!("= {}", value);
-                    println!("{}", self.style.paint(Paint::Result, &line));
+                    echo = Some(format!("= {}", value));
                     self.variables.insert("_".to_string(), value.clone());
-                    output.push(line);
                 }
                 Ok(value)
             }
@@ -3016,6 +3059,38 @@ impl Repl {
                 Err(rendered)
             }
         };
+
+        // Automatic inline timing, when the session asked for it. The figure is
+        // appended to the result line itself and recorded with it, so `.export`
+        // carries the numbers the terminal showed. A failed line is not
+        // annotated: the error is the answer, and its own report is longer than
+        // a duration. A line that produced no value has no result line to join,
+        // so its figure stands alone rather than being dropped.
+        if self.timing && outcome.is_ok() {
+            let annotation = measure::timing_annotation(elapsed);
+            let paint = if elapsed >= Duration::from_millis(500) {
+                Paint::Builtin
+            } else {
+                Paint::Dim
+            };
+            match echo {
+                Some(line) => {
+                    println!(
+                        "{} {}",
+                        self.style.paint(Paint::Result, &line),
+                        self.style.paint(paint, &annotation)
+                    );
+                    output.push(format!("{line} {annotation}"));
+                }
+                None => {
+                    println!("{}", self.style.paint(paint, &annotation));
+                    output.push(annotation);
+                }
+            }
+        } else if let Some(line) = echo {
+            println!("{}", self.style.paint(Paint::Result, &line));
+            output.push(line);
+        }
         // `$_` is a view of `_`, not a second binding that can drift from it:
         // putting it back from the last successful value after every line —
         // including a failed one — is what makes the two agree even if the line
@@ -7876,6 +7951,62 @@ mod tests {
         );
     }
 
+    /// Inline timing is a session preference too, so `:reset` leaves it alone.
+    /// Both sides are asserted: a session that turned it on keeps annotating,
+    /// and one that turned it off stays silent after the reset.
+    #[test]
+    fn edge_timing_survives_reset_on_both_sides() {
+        let mut repl = Repl::new();
+
+        assert!(repl.handle_command(".timing on"));
+        feed(&mut repl, &["1 + 1"]);
+        let exchange = repl
+            .transcript
+            .exchanges()
+            .last()
+            .expect("the line was run");
+        assert!(
+            exchange
+                .output
+                .last()
+                .is_some_and(|line| line.starts_with("= 2 [")),
+            "with timing on, the result carries its figure: {:?}",
+            exchange.output
+        );
+
+        assert!(repl.handle_command(":reset"));
+        assert!(repl.timing, "a reset is not a preference change");
+        feed(&mut repl, &["2 + 2"]);
+        let exchange = repl
+            .transcript
+            .exchanges()
+            .last()
+            .expect("the line after the reset was run");
+        assert!(
+            exchange
+                .output
+                .last()
+                .is_some_and(|line| line.starts_with("= 4 [")),
+            "the preference still applies to lines run after the reset: {:?}",
+            exchange.output
+        );
+
+        assert!(repl.handle_command(".timing off"));
+        assert!(repl.handle_command(":reset"));
+        assert!(!repl.timing, "and an off preference survives it too");
+        feed(&mut repl, &["3 + 3"]);
+        let exchange = repl
+            .transcript
+            .exchanges()
+            .last()
+            .expect("the line after the second reset was run");
+        assert!(
+            exchange.output.iter().all(|line| !line.starts_with('[')),
+            "with timing off, no annotation is recorded after a reset: {:?}",
+            exchange.output
+        );
+    }
+
     /// `:vars` is a listing, and a listing whose order changes from one session
     /// to the next for the same bindings cannot be read or compared. `variables`
     /// is a `HashMap`, so the names are sorted rather than printed in whatever
@@ -11396,6 +11527,7 @@ mod tests {
     mod measure {
         use super::{feed, Repl};
         use crate::repl::commands::ReplCommand;
+        use crate::repl::timing_preference;
         use crate::value::Value;
 
         /// The number and unit a labelled line carries, read back out of the text.
@@ -11699,6 +11831,128 @@ mod tests {
                 repl.time_answer("\"héllo \" + \"🙂\"").is_ok(),
                 "a unicode expression is timed like any other"
             );
+        }
+
+        /// `.timing on` puts a duration beside every evaluated line, and
+        /// `.timing off` stops it. The figure itself is wall time, so only its
+        /// shape and placement are asserted.
+        #[test]
+        fn timing_annotates_results_only_while_it_is_on() {
+            let mut repl = Repl::new();
+            feed(&mut repl, &[".timing on", "1 + 1"]);
+
+            let exchange = repl
+                .transcript
+                .exchanges()
+                .last()
+                .expect("the expression was run");
+            let timing = exchange
+                .output
+                .last()
+                .expect("a result and its timing were recorded");
+            assert!(
+                timing.starts_with("= 2 [")
+                    && (timing.ends_with("ns]")
+                        || timing.ends_with("µs]")
+                        || timing.ends_with("ms]")
+                        || timing.ends_with("s]")),
+                "the timing is appended inline to the result line in ns, µs, ms, or s: {:?}",
+                exchange.output
+            );
+            assert!(
+                !exchange
+                    .output
+                    .iter()
+                    .any(|line| line.starts_with('[') && line != timing),
+                "the timing is not a second, separate line: {:?}",
+                exchange.output
+            );
+
+            feed(&mut repl, &[".timing off", "2 + 2"]);
+            let exchange = repl
+                .transcript
+                .exchanges()
+                .last()
+                .expect("the second expression was run");
+            assert!(
+                exchange.output.iter().all(|line| !line.starts_with('[')),
+                "with timing off no annotation is recorded: {:?}",
+                exchange.output
+            );
+        }
+
+        /// A line that produced no value has no `= value` line for its figure to
+        /// join, so the figure stands on its own. Both halves are asserted: the
+        /// timing is recorded, and no `= Nothing` echo is invented to carry it.
+        #[test]
+        fn timing_stands_alone_for_a_line_that_produces_no_value() {
+            let mut repl = Repl::new();
+            feed(&mut repl, &[".timing on", "say \"hi\""]);
+
+            let exchange = repl
+                .transcript
+                .exchanges()
+                .last()
+                .expect("the line was run");
+            let annotations: Vec<&String> = exchange
+                .output
+                .iter()
+                .filter(|line| line.starts_with('['))
+                .collect();
+            assert_eq!(
+                annotations.len(),
+                1,
+                "the no-value line carries exactly one timing line: {:?}",
+                exchange.output
+            );
+            let timing = annotations[0];
+            assert!(
+                timing.ends_with("ns]")
+                    || timing.ends_with("µs]")
+                    || timing.ends_with("ms]")
+                    || timing.ends_with("s]"),
+                "the standalone timing is a complete figure: {:?}",
+                exchange.output
+            );
+            assert!(
+                exchange.output.iter().any(|line| line == "hi"),
+                "the program's own output is still recorded: {:?}",
+                exchange.output
+            );
+            assert!(
+                exchange.output.iter().all(|line| !line.starts_with("= ")),
+                "a line that produced nothing has no `= value` echo: {:?}",
+                exchange.output
+            );
+        }
+
+        /// `.timing` takes `on` or `off` and refuses anything else by name.
+        #[test]
+        fn edge_timing_rejects_an_unknown_argument() {
+            let refused = timing_preference(Some("sometimes"))
+                .expect_err("'sometimes' is not a timing state");
+            assert!(
+                refused.contains("sometimes") && refused.contains("on") && refused.contains("off"),
+                "the refusal names the word and both states: {}",
+                refused
+            );
+            assert_eq!(
+                timing_preference(None),
+                Ok(None),
+                "a bare `.timing` asks for the current state rather than a change"
+            );
+            assert_eq!(
+                timing_preference(Some("")),
+                Ok(None),
+                "an empty argument is still the bare question, not a state"
+            );
+            assert_eq!(
+                timing_preference(Some("   ")),
+                Ok(None),
+                "whitespace is trimmed to the same bare question"
+            );
+            assert_eq!(timing_preference(Some("ON")), Ok(Some(true)));
+            assert_eq!(timing_preference(Some("off")), Ok(Some(false)));
         }
     }
 

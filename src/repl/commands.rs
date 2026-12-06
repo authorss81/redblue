@@ -174,6 +174,12 @@ pub enum ReplCommand {
     Time(String),
     /// The same, reported as a distribution over a hundred runs.
     Bench(String),
+    /// Turns automatic inline timing on or off, or reports which state it is in.
+    ///
+    /// `Option` because the argument is genuinely optional: a bare `.timing`
+    /// asks which state the session is in, while `.timing on` and `.timing off`
+    /// ask for a change.
+    Timing(Option<String>),
     /// What the session is carrying: its bindings, its history, and an estimate
     /// of the heap those bindings hold, each labelled.
     ///
@@ -779,6 +785,14 @@ static COMMAND_TABLE: &[CommandSpec] = &[
         build: |argument| ReplCommand::Bench(argument.unwrap_or_default()),
     },
     CommandSpec {
+        names: &["timing"],
+        description: "Time every evaluated line, or turn inline timing on/off",
+        usage: Some("<on|off>"),
+        optional_argument: true,
+        verbatim_argument: false,
+        build: |argument| ReplCommand::Timing(argument),
+    },
+    CommandSpec {
         names: &["mem", "memory"],
         description: "Show binding count, history weight and heap estimate",
         usage: None,
@@ -1222,6 +1236,7 @@ impl ReplCommand {
             ReplCommand::Bind(Some(value)) => Some(value.as_str()),
             ReplCommand::Macro(Some(value)) => Some(value.as_str()),
             ReplCommand::Format(Some(value)) => Some(value.as_str()),
+            ReplCommand::Timing(Some(value)) => Some(value.as_str()),
             _ => None,
         }
     }
@@ -1289,6 +1304,12 @@ mod tests {
             (".format", "Format", ""),
             (":format on", "Format", "on"),
             (".format off", "Format", "off"),
+            // `.timing` is a question when bare and a change when given a
+            // state, so both shapes are pinned along with the carried word.
+            (":timing", "Timing", ""),
+            (".timing", "Timing", ""),
+            (":timing on", "Timing", "on"),
+            (".timing off", "Timing", "off"),
             (":debug", "Debug", ""),
             (".debug prog.rb", "Debug", "prog.rb"),
             (".watch x", "Watch", "x"),
@@ -1394,6 +1415,9 @@ mod tests {
                 // `.format on|off` carries the word it was given; a bare
                 // `.format` carries nothing and falls to the empty argument.
                 ReplCommand::Format(Some(value)) => value.as_str(),
+                // `.timing on|off` carries its state the same way; a bare
+                // `.timing` carries nothing and falls to the empty argument.
+                ReplCommand::Timing(Some(value)) => value.as_str(),
                 // The alias and macro remainders are carried whole, so a
                 // shortcut to `:load a b.rb` keeps the path with the space in it.
                 ReplCommand::Alias(Some(value))
