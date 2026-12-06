@@ -24,7 +24,7 @@ pub fn is_matrix(name: &str, fields: &Fields) -> bool {
 }
 
 pub fn is_matrix_value(value: &Value) -> bool {
-    matches!(value, Value::Object(name, fields) if is_matrix(name, fields))
+    matches!(value, Value::Object(object) if is_matrix(&object.name, &object.fields))
 }
 
 fn failure(span: Span, message: impl Into<String>) -> Error {
@@ -160,7 +160,9 @@ fn decode_fields(span: Span, fields: &Fields) -> Result<Array2<f64>> {
 
 pub fn array_of(span: Span, value: &Value) -> Result<Array2<f64>> {
     match value {
-        Value::Object(name, fields) if is_matrix(name, fields) => decode_fields(span, fields),
+        Value::Object(object) if is_matrix(&object.name, &object.fields) => {
+            decode_fields(span, &object.fields)
+        }
         other => Err(failure(
             span,
             format!("Expected a matrix, got {}", other.type_name()),

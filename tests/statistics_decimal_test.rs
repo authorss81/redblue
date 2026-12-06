@@ -38,7 +38,7 @@ fn number(source: &str) -> f64 {
 #[track_caller]
 fn decimal(source: &str) -> Decimal {
     match eval(source) {
-        Value::Decimal(decimal) => decimal,
+        Value::Decimal(decimal) => *decimal,
         other => panic!("`{source}` should answer a decimal, got {other:?}"),
     }
 }
@@ -303,7 +303,7 @@ fn edge_decimal_two_to_the_53_boundary_is_where_integers_stop_being_exact() {
         "2^53 + 1 must not silently compare equal to an exact decimal"
     );
     let converted = match eval("decimal.from_number(9007199254740993)") {
-        Value::Decimal(decimal) => decimal,
+        Value::Decimal(decimal) => *decimal,
         other => panic!("expected a decimal, got {other:?}"),
     };
     assert_eq!(converted, Decimal::parse("9007199254740992").unwrap());

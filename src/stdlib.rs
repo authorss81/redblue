@@ -536,17 +536,50 @@ pub fn builtins() -> HashMap<String, Value> {
     globals.insert("E".to_string(), Value::Number(std::f64::consts::E));
 
     // Math functions
-    globals.insert("abs".to_string(), Value::Builtin("abs".to_string()));
-    globals.insert("floor".to_string(), Value::Builtin("floor".to_string()));
-    globals.insert("ceil".to_string(), Value::Builtin("ceil".to_string()));
-    globals.insert("round".to_string(), Value::Builtin("round".to_string()));
-    globals.insert("sqrt".to_string(), Value::Builtin("sqrt".to_string()));
-    globals.insert("pow".to_string(), Value::Builtin("pow".to_string()));
-    globals.insert("sin".to_string(), Value::Builtin("sin".to_string()));
-    globals.insert("cos".to_string(), Value::Builtin("cos".to_string()));
-    globals.insert("tan".to_string(), Value::Builtin("tan".to_string()));
-    globals.insert("log".to_string(), Value::Builtin("log".to_string()));
-    globals.insert("exp".to_string(), Value::Builtin("exp".to_string()));
+    globals.insert(
+        "abs".to_string(),
+        Value::Builtin(Box::new("abs".to_string())),
+    );
+    globals.insert(
+        "floor".to_string(),
+        Value::Builtin(Box::new("floor".to_string())),
+    );
+    globals.insert(
+        "ceil".to_string(),
+        Value::Builtin(Box::new("ceil".to_string())),
+    );
+    globals.insert(
+        "round".to_string(),
+        Value::Builtin(Box::new("round".to_string())),
+    );
+    globals.insert(
+        "sqrt".to_string(),
+        Value::Builtin(Box::new("sqrt".to_string())),
+    );
+    globals.insert(
+        "pow".to_string(),
+        Value::Builtin(Box::new("pow".to_string())),
+    );
+    globals.insert(
+        "sin".to_string(),
+        Value::Builtin(Box::new("sin".to_string())),
+    );
+    globals.insert(
+        "cos".to_string(),
+        Value::Builtin(Box::new("cos".to_string())),
+    );
+    globals.insert(
+        "tan".to_string(),
+        Value::Builtin(Box::new("tan".to_string())),
+    );
+    globals.insert(
+        "log".to_string(),
+        Value::Builtin(Box::new("log".to_string())),
+    );
+    globals.insert(
+        "exp".to_string(),
+        Value::Builtin(Box::new("exp".to_string())),
+    );
     for name in [
         "mean",
         "median",
@@ -556,7 +589,7 @@ pub fn builtins() -> HashMap<String, Value> {
         "percentile",
         "correlation",
     ] {
-        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+        globals.insert(name.to_string(), Value::Builtin(Box::new(name.to_string())));
     }
     for name in [
         "decimal_from_text",
@@ -565,48 +598,96 @@ pub fn builtins() -> HashMap<String, Value> {
         "decimal_to_number",
         "decimal_sum",
     ] {
-        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+        globals.insert(name.to_string(), Value::Builtin(Box::new(name.to_string())));
     }
 
     // Text functions
     globals.insert(
         "uppercase".to_string(),
-        Value::Builtin("uppercase".to_string()),
+        Value::Builtin(Box::new("uppercase".to_string())),
     );
     globals.insert(
         "lowercase".to_string(),
-        Value::Builtin("lowercase".to_string()),
+        Value::Builtin(Box::new("lowercase".to_string())),
     );
-    globals.insert("trim".to_string(), Value::Builtin("trim".to_string()));
-    globals.insert("split".to_string(), Value::Builtin("split".to_string()));
-    globals.insert("join".to_string(), Value::Builtin("join".to_string()));
+    globals.insert(
+        "trim".to_string(),
+        Value::Builtin(Box::new("trim".to_string())),
+    );
+    globals.insert(
+        "split".to_string(),
+        Value::Builtin(Box::new("split".to_string())),
+    );
+    globals.insert(
+        "join".to_string(),
+        Value::Builtin(Box::new("join".to_string())),
+    );
     globals.insert(
         "contains".to_string(),
-        Value::Builtin("contains".to_string()),
+        Value::Builtin(Box::new("contains".to_string())),
     );
     globals.insert(
         "starts_with".to_string(),
-        Value::Builtin("starts_with".to_string()),
+        Value::Builtin(Box::new("starts_with".to_string())),
     );
     globals.insert(
         "ends_with".to_string(),
-        Value::Builtin("ends_with".to_string()),
+        Value::Builtin(Box::new("ends_with".to_string())),
     );
-    globals.insert("replace".to_string(), Value::Builtin("replace".to_string()));
+    globals.insert(
+        "replace".to_string(),
+        Value::Builtin(Box::new("replace".to_string())),
+    );
 
     // List functions
-    globals.insert("length".to_string(), Value::Builtin("length".to_string()));
-    globals.insert("push".to_string(), Value::Builtin("push".to_string()));
-    globals.insert("append".to_string(), Value::Builtin("append".to_string()));
-    globals.insert("pop".to_string(), Value::Builtin("pop".to_string()));
-    globals.insert("shift".to_string(), Value::Builtin("shift".to_string()));
-    globals.insert("keys".to_string(), Value::Builtin("keys".to_string()));
-    globals.insert("values".to_string(), Value::Builtin("values".to_string()));
-    globals.insert("map".to_string(), Value::Builtin("map".to_string()));
-    globals.insert("filter".to_string(), Value::Builtin("filter".to_string()));
-    globals.insert("reduce".to_string(), Value::Builtin("reduce".to_string()));
-    globals.insert("sort".to_string(), Value::Builtin("sort".to_string()));
-    globals.insert("reverse".to_string(), Value::Builtin("reverse".to_string()));
+    globals.insert(
+        "length".to_string(),
+        Value::Builtin(Box::new("length".to_string())),
+    );
+    globals.insert(
+        "push".to_string(),
+        Value::Builtin(Box::new("push".to_string())),
+    );
+    globals.insert(
+        "append".to_string(),
+        Value::Builtin(Box::new("append".to_string())),
+    );
+    globals.insert(
+        "pop".to_string(),
+        Value::Builtin(Box::new("pop".to_string())),
+    );
+    globals.insert(
+        "shift".to_string(),
+        Value::Builtin(Box::new("shift".to_string())),
+    );
+    globals.insert(
+        "keys".to_string(),
+        Value::Builtin(Box::new("keys".to_string())),
+    );
+    globals.insert(
+        "values".to_string(),
+        Value::Builtin(Box::new("values".to_string())),
+    );
+    globals.insert(
+        "map".to_string(),
+        Value::Builtin(Box::new("map".to_string())),
+    );
+    globals.insert(
+        "filter".to_string(),
+        Value::Builtin(Box::new("filter".to_string())),
+    );
+    globals.insert(
+        "reduce".to_string(),
+        Value::Builtin(Box::new("reduce".to_string())),
+    );
+    globals.insert(
+        "sort".to_string(),
+        Value::Builtin(Box::new("sort".to_string())),
+    );
+    globals.insert(
+        "reverse".to_string(),
+        Value::Builtin(Box::new("reverse".to_string())),
+    );
     // The iteration helpers. `zip` and `enumerate` also have dotted spellings
     // (`list.zip` and `list.enumerate`) and are in the member table; the rest
     // are flat builtins with no dotted spelling.
@@ -619,7 +700,7 @@ pub fn builtins() -> HashMap<String, Value> {
         "take",
         "skip",
     ] {
-        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+        globals.insert(name.to_string(), Value::Builtin(Box::new(name.to_string())));
     }
     // Collections module: a counter, a defaultdict, a deque and named records.
     // Every value is an existing Value variant — a record of pairs, a pair of
@@ -640,68 +721,80 @@ pub fn builtins() -> HashMap<String, Value> {
         "collections_namedtuple",
         "collections_field",
     ] {
-        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+        globals.insert(name.to_string(), Value::Builtin(Box::new(name.to_string())));
     }
     // `list.map`, the module spelling SPEC.md § list writes for the same
     // builtin. It is a higher-order call, so the VM resolves it rather than
     // `runtime::builtin`.
     globals.insert(
         "list_map".to_string(),
-        Value::Builtin("list_map".to_string()),
+        Value::Builtin(Box::new("list_map".to_string())),
     );
 
     // Type checking
     globals.insert(
         "is_number".to_string(),
-        Value::Builtin("is_number".to_string()),
+        Value::Builtin(Box::new("is_number".to_string())),
     );
-    globals.insert("is_text".to_string(), Value::Builtin("is_text".to_string()));
-    globals.insert("is_list".to_string(), Value::Builtin("is_list".to_string()));
+    globals.insert(
+        "is_text".to_string(),
+        Value::Builtin(Box::new("is_text".to_string())),
+    );
+    globals.insert(
+        "is_list".to_string(),
+        Value::Builtin(Box::new("is_list".to_string())),
+    );
     globals.insert(
         "is_record".to_string(),
-        Value::Builtin("is_record".to_string()),
+        Value::Builtin(Box::new("is_record".to_string())),
     );
 
     // Conversion
-    globals.insert("to_text".to_string(), Value::Builtin("to_text".to_string()));
+    globals.insert(
+        "to_text".to_string(),
+        Value::Builtin(Box::new("to_text".to_string())),
+    );
     globals.insert(
         "to_number".to_string(),
-        Value::Builtin("to_number".to_string()),
+        Value::Builtin(Box::new("to_number".to_string())),
     );
-    globals.insert("to_list".to_string(), Value::Builtin("to_list".to_string()));
+    globals.insert(
+        "to_list".to_string(),
+        Value::Builtin(Box::new("to_list".to_string())),
+    );
 
     // Files module
     globals.insert(
         "files_read".to_string(),
-        Value::Builtin("files_read".to_string()),
+        Value::Builtin(Box::new("files_read".to_string())),
     );
     globals.insert(
         "files_write".to_string(),
-        Value::Builtin("files_write".to_string()),
+        Value::Builtin(Box::new("files_write".to_string())),
     );
     globals.insert(
         "files_append".to_string(),
-        Value::Builtin("files_append".to_string()),
+        Value::Builtin(Box::new("files_append".to_string())),
     );
     globals.insert(
         "files_exists".to_string(),
-        Value::Builtin("files_exists".to_string()),
+        Value::Builtin(Box::new("files_exists".to_string())),
     );
     globals.insert(
         "files_lines".to_string(),
-        Value::Builtin("files_lines".to_string()),
+        Value::Builtin(Box::new("files_lines".to_string())),
     );
     globals.insert(
         "files_delete".to_string(),
-        Value::Builtin("files_delete".to_string()),
+        Value::Builtin(Box::new("files_delete".to_string())),
     );
     globals.insert(
         "files_copy".to_string(),
-        Value::Builtin("files_copy".to_string()),
+        Value::Builtin(Box::new("files_copy".to_string())),
     );
     globals.insert(
         "files_rename".to_string(),
-        Value::Builtin("files_rename".to_string()),
+        Value::Builtin(Box::new("files_rename".to_string())),
     );
 
     // Path module: the host's path rules rather than string concatenation.
@@ -716,25 +809,25 @@ pub fn builtins() -> HashMap<String, Value> {
         "path_normalize",
         "path_list",
     ] {
-        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+        globals.insert(name.to_string(), Value::Builtin(Box::new(name.to_string())));
     }
 
     // Time module
     globals.insert(
         "time_now".to_string(),
-        Value::Builtin("time_now".to_string()),
+        Value::Builtin(Box::new("time_now".to_string())),
     );
     globals.insert(
         "time_sleep".to_string(),
-        Value::Builtin("time_sleep".to_string()),
+        Value::Builtin(Box::new("time_sleep".to_string())),
     );
     globals.insert(
         "time_format".to_string(),
-        Value::Builtin("time_format".to_string()),
+        Value::Builtin(Box::new("time_format".to_string())),
     );
     globals.insert(
         "time_unix".to_string(),
-        Value::Builtin("time_unix".to_string()),
+        Value::Builtin(Box::new("time_unix".to_string())),
     );
     for name in [
         "time_parse",
@@ -749,21 +842,21 @@ pub fn builtins() -> HashMap<String, Value> {
         "time_add_minutes",
         "time_add_seconds",
     ] {
-        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+        globals.insert(name.to_string(), Value::Builtin(Box::new(name.to_string())));
     }
 
     // Formats module
     globals.insert(
         "json_parse".to_string(),
-        Value::Builtin("json_parse".to_string()),
+        Value::Builtin(Box::new("json_parse".to_string())),
     );
     globals.insert(
         "json_stringify".to_string(),
-        Value::Builtin("json_stringify".to_string()),
+        Value::Builtin(Box::new("json_stringify".to_string())),
     );
     globals.insert(
         "csv_parse".to_string(),
-        Value::Builtin("csv_parse".to_string()),
+        Value::Builtin(Box::new("csv_parse".to_string())),
     );
     for name in [
         "csv_stringify",
@@ -775,7 +868,7 @@ pub fn builtins() -> HashMap<String, Value> {
         "tar_read",
         "tar_write",
     ] {
-        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+        globals.insert(name.to_string(), Value::Builtin(Box::new(name.to_string())));
     }
 
     // Matrix module: a dense numeric array. The kernels are `ndarray`'s, not
@@ -803,17 +896,17 @@ pub fn builtins() -> HashMap<String, Value> {
         "matrix_row",
         "matrix_column",
     ] {
-        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+        globals.insert(name.to_string(), Value::Builtin(Box::new(name.to_string())));
     }
 
     // Network module
     globals.insert(
         "network_get".to_string(),
-        Value::Builtin("network_get".to_string()),
+        Value::Builtin(Box::new("network_get".to_string())),
     );
     globals.insert(
         "network_post".to_string(),
-        Value::Builtin("network_post".to_string()),
+        Value::Builtin(Box::new("network_post".to_string())),
     );
 
     // Regex module. The matching itself is the `regex` crate rather than an
@@ -826,63 +919,75 @@ pub fn builtins() -> HashMap<String, Value> {
         "regex_replace",
         "regex_split",
     ] {
-        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+        globals.insert(name.to_string(), Value::Builtin(Box::new(name.to_string())));
     }
 
     // Testing module
-    globals.insert("expect".to_string(), Value::Builtin("expect".to_string()));
-    globals.insert("assert".to_string(), Value::Builtin("assert".to_string()));
+    globals.insert(
+        "expect".to_string(),
+        Value::Builtin(Box::new("expect".to_string())),
+    );
+    globals.insert(
+        "assert".to_string(),
+        Value::Builtin(Box::new("assert".to_string())),
+    );
 
     // Console module
     globals.insert(
         "console_log".to_string(),
-        Value::Builtin("console_log".to_string()),
+        Value::Builtin(Box::new("console_log".to_string())),
     );
     globals.insert(
         "console_error".to_string(),
-        Value::Builtin("console_error".to_string()),
+        Value::Builtin(Box::new("console_error".to_string())),
     );
     globals.insert(
         "console_clear".to_string(),
-        Value::Builtin("console_clear".to_string()),
+        Value::Builtin(Box::new("console_clear".to_string())),
     );
 
     // Random module
-    globals.insert("random".to_string(), Value::Builtin("random".to_string()));
+    globals.insert(
+        "random".to_string(),
+        Value::Builtin(Box::new("random".to_string())),
+    );
     globals.insert(
         "random_seed".to_string(),
-        Value::Builtin("random_seed".to_string()),
+        Value::Builtin(Box::new("random_seed".to_string())),
     );
     globals.insert(
         "random_number".to_string(),
-        Value::Builtin("random_number".to_string()),
+        Value::Builtin(Box::new("random_number".to_string())),
     );
     globals.insert(
         "random_choice".to_string(),
-        Value::Builtin("random_choice".to_string()),
+        Value::Builtin(Box::new("random_choice".to_string())),
     );
     globals.insert(
         "random_shuffle".to_string(),
-        Value::Builtin("random_shuffle".to_string()),
+        Value::Builtin(Box::new("random_shuffle".to_string())),
     );
 
     // Type conversion
-    globals.insert("type_of".to_string(), Value::Builtin("type_of".to_string()));
+    globals.insert(
+        "type_of".to_string(),
+        Value::Builtin(Box::new("type_of".to_string())),
+    );
 
     // Bytes module: the binary file API. `files` writes text, so without this a
     // program cannot write a byte it cannot spell — which is most of a bytecode
     // file.
     globals.insert(
         "bytes_from_text".to_string(),
-        Value::Builtin("bytes_from_text".to_string()),
+        Value::Builtin(Box::new("bytes_from_text".to_string())),
     );
     globals.insert(
         "bytes_write".to_string(),
-        Value::Builtin("bytes_write".to_string()),
+        Value::Builtin(Box::new("bytes_write".to_string())),
     );
     globals.insert(
         "bytes_text".to_string(),
-        Value::Builtin("bytes_text".to_string()),
+        Value::Builtin(Box::new("bytes_text".to_string())),
     );
 
     // Encodings, digests and identifiers. The algorithms are the crates'
@@ -899,13 +1004,13 @@ pub fn builtins() -> HashMap<String, Value> {
         "uuid_generate",
         "uuid_parse",
     ] {
-        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+        globals.insert(name.to_string(), Value::Builtin(Box::new(name.to_string())));
     }
 
     // Sys module
     globals.insert(
         "sys_argv".to_string(),
-        Value::Builtin("sys_argv".to_string()),
+        Value::Builtin(Box::new("sys_argv".to_string())),
     );
 
     // Input. `runtime::builtin` has answered `input` since phase-028, and it
@@ -918,7 +1023,10 @@ pub fn builtins() -> HashMap<String, Value> {
     //
     // `ask` is deliberately not registered: it is a freed keyword, and
     // `tests/keyword_reservation_test.rs` holds it as an ordinary identifier.
-    globals.insert("input".to_string(), Value::Builtin("input".to_string()));
+    globals.insert(
+        "input".to_string(),
+        Value::Builtin(Box::new("input".to_string())),
+    );
 
     globals
 }
@@ -1085,21 +1193,21 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         // Text functions
         "uppercase" => {
             if let Value::Text(s) = args.first()? {
-                Some(Value::Text(s.to_uppercase()))
+                Some(Value::Text(Box::new(s.to_uppercase())))
             } else {
                 None
             }
         }
         "lowercase" => {
             if let Value::Text(s) = args.first()? {
-                Some(Value::Text(s.to_lowercase()))
+                Some(Value::Text(Box::new(s.to_lowercase())))
             } else {
                 None
             }
         }
         "trim" => {
             if let Value::Text(s) = args.first()? {
-                Some(Value::Text(s.trim().to_string()))
+                Some(Value::Text(Box::new(s.trim().to_string())))
             } else {
                 None
             }
@@ -1114,20 +1222,20 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
                     return Some(Value::Nothing);
                 } else {
                     text.split(by.as_str())
-                        .map(|part| Value::Text(part.to_string()))
+                        .map(|part| Value::Text(Box::new(part.to_string())))
                         .collect()
                 },
             )),
             _ => None,
         },
         "join" => match (args.first()?, args.get(1)?) {
-            (Value::List(items), Value::Text(by)) => Some(Value::Text(
+            (Value::List(items), Value::Text(by)) => Some(Value::Text(Box::new(
                 items
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<String>>()
                     .join(by),
-            )),
+            ))),
             _ => None,
         },
         // `contains` has two meanings in this language and both are load-bearing.
@@ -1155,9 +1263,9 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
             _ => None,
         },
         "replace" => match (args.first()?, args.get(1)?, args.get(2)?) {
-            (Value::Text(text), Value::Text(from), Value::Text(to)) if !from.is_empty() => {
-                Some(Value::Text(text.replace(from.as_str(), to.as_str())))
-            }
+            (Value::Text(text), Value::Text(from), Value::Text(to)) if !from.is_empty() => Some(
+                Value::Text(Box::new(text.replace(from.as_str(), to.as_str()))),
+            ),
             _ => None,
         },
 
@@ -1192,7 +1300,7 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
             Value::List(_) => Some(args[0].clone()),
             Value::Text(text) => Some(Value::list(
                 text.split_whitespace()
-                    .map(|word| Value::Text(word.to_string()))
+                    .map(|word| Value::Text(Box::new(word.to_string())))
                     .collect(),
             )),
             _ => None,
@@ -1313,7 +1421,7 @@ fn text_utility_builtin(
             Value::list(
                 wrap_text(text, width)
                     .into_iter()
-                    .map(Value::Text)
+                    .map(|s| Value::Text(Box::new(s)))
                     .collect(),
             )
         }
@@ -1321,13 +1429,13 @@ fn text_utility_builtin(
             let [Value::Text(old), Value::Text(new)] = args else {
                 return Err(text_utility_error(span, "diff", "needs two texts"));
             };
-            Value::Text(unified_diff(span, old, new)?)
+            Value::Text(Box::new(unified_diff(span, old, new)?))
         }
         "text_dedent" => {
             let [Value::Text(text)] = args else {
                 return Err(text_utility_error(span, "dedent", "needs one text"));
             };
-            Value::Text(dedent_text(text))
+            Value::Text(Box::new(dedent_text(text)))
         }
         "text_template" => {
             let [Value::Text(template), Value::Record(values)] = args else {
@@ -1337,7 +1445,7 @@ fn text_utility_builtin(
                     "needs a text and a record of values",
                 ));
             };
-            Value::Text(template_text(span, template, values)?)
+            Value::Text(Box::new(template_text(span, template, values)?))
         }
         "text_pad" => {
             let [Value::Text(text), width, Value::Text(fill)] = args else {
@@ -1348,7 +1456,7 @@ fn text_utility_builtin(
                 ));
             };
             let width = text_utility_width(span, "pad", width)?;
-            Value::Text(pad_text(span, text, width, fill)?)
+            Value::Text(Box::new(pad_text(span, text, width, fill)?))
         }
         "text_align" => {
             let [Value::Text(text), width, Value::Text(side)] = args else {
@@ -1359,7 +1467,7 @@ fn text_utility_builtin(
                 ));
             };
             let width = text_utility_width(span, "align", width)?;
-            Value::Text(align_text(span, text, width, side)?)
+            Value::Text(Box::new(align_text(span, text, width, side)?))
         }
         "text_slice" => {
             let [Value::Text(text), start, length] = args else {
@@ -1393,7 +1501,9 @@ fn text_utility_builtin(
                     ),
                 ));
             }
-            Value::Text(text.chars().skip(start).take(length).collect())
+            Value::Text(Box::new(
+                text.chars().skip(start).take(length).collect::<String>(),
+            ))
         }
         "text_index_of" => {
             let [Value::Text(text), Value::Text(needle)] = args else {
@@ -2073,7 +2183,7 @@ fn regex_builtin(
             // produce. An empty group that *did* participate still has a span
             // and answers `text("")`.
             match captures.get(group) {
-                Some(matched) => Ok(Value::Text(matched.as_str().to_string())),
+                Some(matched) => Ok(Value::Text(Box::new(matched.as_str().to_string()))),
                 None => Ok(Value::Nothing),
             }
         }
@@ -2092,11 +2202,11 @@ fn regex_builtin(
             };
             let expression = regex_compile(span, pattern)?;
             regex_check_replacement(span, pattern, replacement, &expression)?;
-            Ok(Value::Text(
+            Ok(Value::Text(Box::new(
                 expression
                     .replace_all(text, replacement.as_str())
                     .into_owned(),
-            ))
+            )))
         }
         "regex_split" => {
             let (text, pattern) = regex_text_and_pattern(span, name, args)?;
@@ -2104,7 +2214,7 @@ fn regex_builtin(
             Ok(Value::list(
                 expression
                     .split(text)
-                    .map(|part| Value::Text(part.to_string()))
+                    .map(|part| Value::Text(Box::new(part.to_string())))
                     .collect(),
             ))
         }
@@ -2148,7 +2258,10 @@ fn regex_match_value(text: &str, expression: &regex::Regex) -> Value {
         return Value::Nothing;
     };
     let mut fields = Fields::new();
-    fields.insert("text".to_string(), Value::Text(whole.as_str().to_string()));
+    fields.insert(
+        "text".to_string(),
+        Value::Text(Box::new(whole.as_str().to_string())),
+    );
     fields.insert(
         "start".to_string(),
         Value::Number(text[..whole.start()].chars().count() as f64),
@@ -2163,7 +2276,7 @@ fn regex_match_value(text: &str, expression: &regex::Regex) -> Value {
             captures
                 .iter()
                 .map(|matched| match matched {
-                    Some(matched) => Value::Text(matched.as_str().to_string()),
+                    Some(matched) => Value::Text(Box::new(matched.as_str().to_string())),
                     None => Value::Nothing,
                 })
                 .collect(),
@@ -3381,7 +3494,7 @@ impl Value {
             Value::Number(n) => Value::Number(n.abs()),
             Value::Decimal(decimal) => decimal
                 .absolute()
-                .map(Value::Decimal)
+                .map(|d| Value::Decimal(Box::new(d)))
                 .unwrap_or(Value::Nothing),
             _ => Value::Nothing,
         }
@@ -3390,7 +3503,7 @@ impl Value {
     fn floor(&self) -> Value {
         match self {
             Value::Number(n) => Value::Number(n.floor()),
-            Value::Decimal(decimal) => Value::Decimal(decimal.floor()),
+            Value::Decimal(decimal) => Value::Decimal(Box::new(decimal.floor())),
             _ => Value::Nothing,
         }
     }
@@ -3398,7 +3511,7 @@ impl Value {
     fn ceil(&self) -> Value {
         match self {
             Value::Number(n) => Value::Number(n.ceil()),
-            Value::Decimal(decimal) => Value::Decimal(decimal.ceil()),
+            Value::Decimal(decimal) => Value::Decimal(Box::new(decimal.ceil())),
             _ => Value::Nothing,
         }
     }
@@ -3406,7 +3519,7 @@ impl Value {
     fn round(&self) -> Value {
         match self {
             Value::Number(n) => Value::Number(n.round()),
-            Value::Decimal(decimal) => Value::Decimal(decimal.round()),
+            Value::Decimal(decimal) => Value::Decimal(Box::new(decimal.round())),
             _ => Value::Nothing,
         }
     }

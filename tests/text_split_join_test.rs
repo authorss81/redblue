@@ -57,7 +57,7 @@ fn cells(parts: &[&str]) -> Value {
     Value::list(
         parts
             .iter()
-            .map(|p| Value::Text((*p).to_string()))
+            .map(|p| Value::Text(Box::new((*p).to_string())))
             .collect::<Vec<Value>>(),
     )
 }
@@ -474,7 +474,7 @@ impl Answer {
     fn expected(&self) -> Value {
         match self {
             Answer::Cells(parts) => cells(parts),
-            Answer::Text(text) => Value::Text((*text).to_string()),
+            Answer::Text(text) => Value::Text(Box::new((*text).to_string())),
             Answer::YesNo(b) => Value::YesNo(*b),
             Answer::Number(n) => Value::Number(*n),
             Answer::Record => Value::record(
@@ -483,12 +483,12 @@ impl Answer {
                     .collect(),
             ),
             Answer::Rows(rows) => Value::list(rows.iter().map(|r| cells(r)).collect()),
-            Answer::HelloFile => Value::Text(
+            Answer::HelloFile => Value::Text(Box::new(
                 std::fs::read_to_string(
                     Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/hello.rb"),
                 )
                 .expect("examples/hello.rb should be readable"),
-            ),
+            )),
         }
     }
 }
@@ -603,12 +603,12 @@ fn dotted_and_flat_spellings_agree_for_every_reachable_builtin() {
     let flat_join = eval("join([\"a\", \"b\"], \",\")\n");
     assert_eq!(
         dotted_join,
-        Value::Text("a,b".to_string()),
+        Value::Text(Box::new("a,b".to_string())),
         "`text.join` is wrong dotted"
     );
     assert_eq!(
         flat_join,
-        Value::Text("a,b".to_string()),
+        Value::Text(Box::new("a,b".to_string())),
         "`join` is wrong flat"
     );
 
@@ -685,7 +685,7 @@ fn text_split_reaches_dotted_without_an_import_and_that_is_the_rule() {
     );
     assert_eq!(
         eval("text.join([\"a\", \"b\"], \",\")\n"),
-        Value::Text("a,b".to_string()),
+        Value::Text(Box::new("a,b".to_string())),
         "`text.join` should work with no import"
     );
 
@@ -822,14 +822,14 @@ fn edge_empty_subject_splits_to_one_empty_part() {
 fn edge_empty_list_joins_to_empty_text() {
     assert_eq!(
         eval("import text\ntext.join([], by \",\")\n"),
-        Value::Text(String::new()),
+        Value::Text(Box::default()),
         "an empty list joins to the empty text, not to nothing"
     );
     // A one-element list is the boundary case: the separator appears zero
     // times, so the answer is that element unchanged.
     assert_eq!(
         eval("import text\ntext.join([\"only\"], by \",\")\n"),
-        Value::Text("only".to_string()),
+        Value::Text(Box::new("only".to_string())),
         "one element joins to itself"
     );
 }
@@ -874,7 +874,7 @@ fn edge_empty_separator_is_a_caught_error_and_join_with_one_still_concatenates()
     // joining with it is well defined and concatenates.
     assert_eq!(
         eval("import text\ntext.join([\"a\", \"b\"], by \"\")\n"),
-        Value::Text("ab".to_string()),
+        Value::Text(Box::new("ab".to_string())),
         "joining with an empty separator concatenates"
     );
 }
@@ -949,7 +949,7 @@ fn edge_unicode_subject_splits_on_character_boundaries() {
         eval(&format!(
             "import text\ntext.join([\"{emoji}\", \"{cjk_b}\"], by \"-\")\n"
         )),
-        Value::Text(format!("{emoji}-{cjk_b}")),
+        Value::Text(Box::new(format!("{emoji}-{cjk_b}"))),
         "joining must not truncate at a byte boundary"
     );
     // A combining mark stays attached to the character it modifies.
@@ -1020,7 +1020,7 @@ fn edge_nested_and_deep_subjects_do_not_recurse() {
     ));
     assert_eq!(
         joined,
-        Value::Text(items.join(",")),
+        Value::Text(Box::new(items.join(","))),
         "a thousand-element list joins in order"
     );
 }
@@ -1137,7 +1137,7 @@ fn the_by_label_is_read_for_split_and_join_and_for_no_other_call() {
     );
     assert_eq!(
         eval("text.join([\"a\", \"b\"], by \",\")\n"),
-        Value::Text("a,b".to_string()),
+        Value::Text(Box::new("a,b".to_string())),
         "`text.join` takes a `by` label"
     );
     assert_eq!(
@@ -1147,7 +1147,7 @@ fn the_by_label_is_read_for_split_and_join_and_for_no_other_call() {
     );
     assert_eq!(
         eval("join([\"a\", \"b\"], by \",\")\n"),
-        Value::Text("a,b".to_string()),
+        Value::Text(Box::new("a,b".to_string())),
         "flat `join` takes a `by` label"
     );
 
@@ -1200,7 +1200,7 @@ fn a_by_in_front_of_an_operator_is_a_variable_and_never_a_label() {
     // the drop is `+ ","`, which is not an expression.
     assert_eq!(
         eval("set by to \",\"\ntext.join([\"a\", \"b\"], by + by)\n"),
-        Value::Text("a,,b".to_string()),
+        Value::Text(Box::new("a,,b".to_string())),
         "`by + by` is one expression using the variable twice"
     );
     assert_eq!(

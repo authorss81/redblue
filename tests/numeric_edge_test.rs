@@ -327,9 +327,12 @@ fn edge_json_never_sees_a_non_finite_number() {
     assert!(matches!(eval_err("set x to 1e400"), Error::Runtime(..)));
     assert_eq!(
         eval("json.stringify(99999999999999999999)"),
-        Value::Text("100000000000000000000".to_string())
+        Value::Text(Box::new("100000000000000000000".to_string()))
     );
-    assert_eq!(eval("json.stringify(1.5)"), Value::Text("1.5".to_string()));
+    assert_eq!(
+        eval("json.stringify(1.5)"),
+        Value::Text(Box::new("1.5".to_string()))
+    );
 }
 
 #[test]
@@ -569,7 +572,7 @@ fn edge_a_non_finite_repeat_count_is_refused_by_the_helper_that_reads_one() {
             "a negative count has no turn to start from",
         ),
         (
-            Value::Text("five".to_string()),
+            Value::Text(Box::new("five".to_string())),
             0,
             "a count that is not a number is not a loop",
         ),

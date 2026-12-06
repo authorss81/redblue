@@ -318,7 +318,7 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
                     span,
                 ))
             }
-            None => String::new(),
+            None => Box::default(),
         };
 
         let default = match fields.get("default") {
@@ -345,12 +345,12 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
         }
 
         flags.push(Flag {
-            name,
+            name: *name,
             kind,
             takes_value,
             default,
             required,
-            help,
+            help: *help,
         });
     }
 
@@ -393,7 +393,7 @@ fn parse_kind(kind: &str) -> Option<Kind> {
 /// Converts the text a flag was given.
 fn from_text(flag: &Flag, text: &str, span: Span) -> Result<Value> {
     match flag.kind {
-        Kind::Text => Ok(Value::Text(text.to_string())),
+        Kind::Text => Ok(Value::Text(Box::new(text.to_string()))),
         Kind::Number => {
             let number = text.trim().parse::<f64>().map_err(|_| {
                 Error::Runtime(
@@ -526,10 +526,18 @@ fn build_record(
 
     fields.insert(
         ARGUMENTS_FIELD.to_string(),
-        Value::list(positionals.into_iter().map(Value::Text).collect()),
+        Value::list(
+            positionals
+                .into_iter()
+                .map(|s| Value::Text(Box::new(s)))
+                .collect(),
+        ),
     );
     fields.insert(HELP_FIELD.to_string(), Value::YesNo(help));
-    fields.insert(USAGE_FIELD.to_string(), Value::Text(usage.to_string()));
+    fields.insert(
+        USAGE_FIELD.to_string(),
+        Value::Text(Box::new(usage.to_string())),
+    );
 
     Ok(Value::record(fields))
 }

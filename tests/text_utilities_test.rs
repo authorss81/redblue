@@ -70,7 +70,10 @@ fn diff_direct(old: &str, new: &str) -> Result<Value, redblue::Error> {
     redblue::stdlib::builtin(
         redblue::Span::new(1, 1),
         "text_diff",
-        &[Value::Text(old.to_string()), Value::Text(new.to_string())],
+        &[
+            Value::Text(Box::new(old.to_string())),
+            Value::Text(Box::new(new.to_string())),
+        ],
     )
     .map(|value| value.expect("text_diff is a builtin"))
 }
@@ -240,7 +243,7 @@ fn list_of(items: &[&str]) -> Value {
     Value::list(
         items
             .iter()
-            .map(|item| Value::Text(item.to_string()))
+            .map(|item| Value::Text(Box::new(item.to_string())))
             .collect(),
     )
 }
@@ -299,7 +302,7 @@ fn diff_is_empty_for_identical_text_and_pinpoints_one_changed_line() {
             rb_text("a\nb\nc\n"),
             rb_text("a\nb\nc\n")
         )),
-        Value::Text(String::new()),
+        Value::Text(Box::default()),
         "identical texts have an empty diff"
     );
 
@@ -309,7 +312,7 @@ fn diff_is_empty_for_identical_text_and_pinpoints_one_changed_line() {
     let expected = "--- original\n+++ changed\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n";
     assert_eq!(
         diff,
-        Value::Text(expected.to_string()),
+        Value::Text(Box::new(expected.to_string())),
         "the unified diff must name the changed line exactly"
     );
 
@@ -328,7 +331,9 @@ fn edge_diff_handles_empty_and_no_trailing_newline_inputs() {
     let added = both(&format!("text.diff({}, {})", rb_text(""), rb_text("a\n")));
     assert_eq!(
         added,
-        Value::Text("--- original\n+++ changed\n@@ -0,0 +1 @@\n+a\n".to_string()),
+        Value::Text(Box::new(
+            "--- original\n+++ changed\n@@ -0,0 +1 @@\n+a\n".to_string()
+        )),
         "adding to an empty text uses the standard zero-length range"
     );
 
@@ -376,17 +381,17 @@ fn dedent_removes_the_common_prefix_and_leaves_an_unaligned_line_alone() {
             "text.dedent({})",
             rb_text("    alpha\n    beta\n")
         )),
-        Value::Text("alpha\nbeta\n".to_string()),
+        Value::Text(Box::new("alpha\nbeta\n".to_string())),
         "the longest common leading whitespace is removed"
     );
     assert_eq!(
         both(&format!("text.dedent({})", rb_text("    alpha\nbeta\n"))),
-        Value::Text("    alpha\nbeta\n".to_string()),
+        Value::Text(Box::new("    alpha\nbeta\n".to_string())),
         "when one line has no common prefix, nothing is removed from any line"
     );
     assert_eq!(
         both(&format!("text.dedent({})", rb_text(""))),
-        Value::Text(String::new()),
+        Value::Text(Box::default()),
         "empty text dedents to empty text"
     );
 }
@@ -399,13 +404,13 @@ fn template_substitutes_a_value_escapes_a_delimiter_and_names_an_unknown_placeho
             rb_text("Hello << name >>!"),
             rb_text("Ada")
         )),
-        Value::Text("Hello Ada!".to_string()),
+        Value::Text(Box::new("Hello Ada!".to_string())),
         "a placeholder is replaced by the record field it names"
     );
 
     assert_eq!(
         both(&format!("text.template({}, {{}})", rb_text("<<<<name>>"))),
-        Value::Text("<<name>>".to_string()),
+        Value::Text(Box::new("<<name>>".to_string())),
         "doubling the opening delimiter writes it literally"
     );
 
@@ -423,7 +428,7 @@ fn template_substitutes_a_value_escapes_a_delimiter_and_names_an_unknown_placeho
 fn pad_and_align_produce_exact_character_widths_for_non_ascii_text() {
     assert_eq!(
         both(&format!("text.pad({}, 3, {})", rb_text("é"), rb_text("-"))),
-        Value::Text("é--".to_string()),
+        Value::Text(Box::new("é--".to_string())),
         "padding counts characters, not UTF-8 bytes"
     );
     assert_eq!(
@@ -432,7 +437,7 @@ fn pad_and_align_produce_exact_character_widths_for_non_ascii_text() {
             rb_text("日本"),
             rb_text("right")
         )),
-        Value::Text("   日本".to_string()),
+        Value::Text(Box::new("   日本".to_string())),
         "right alignment counts three characters of padding, not six bytes"
     );
     assert_eq!(
@@ -441,12 +446,12 @@ fn pad_and_align_produce_exact_character_widths_for_non_ascii_text() {
             rb_text("x"),
             rb_text("center")
         )),
-        Value::Text(" x  ".to_string()),
+        Value::Text(Box::new(" x  ".to_string())),
         "an odd amount of centering space goes on the right"
     );
     assert_eq!(
         both(&format!("text.pad({}, 2, {})", rb_text("ab"), rb_text("."))),
-        Value::Text("ab".to_string()),
+        Value::Text(Box::new("ab".to_string())),
         "text already at the width is left unchanged"
     );
 }
@@ -521,7 +526,7 @@ fn dedent_preserves_crlf_line_endings_while_removing_the_common_prefix() {
             "text.dedent({})",
             rb_text("    alpha\r\n    beta\r\n")
         )),
-        Value::Text("alpha\r\nbeta\r\n".to_string()),
+        Value::Text(Box::new("alpha\r\nbeta\r\n".to_string())),
         "dedent removes indentation without rewriting CRLF line endings"
     );
 }
@@ -533,17 +538,17 @@ fn edge_dedent_handles_blank_lines_tabs_and_no_final_newline() {
             "text.dedent({})",
             rb_text("    alpha\n\n    beta")
         )),
-        Value::Text("alpha\n\nbeta".to_string()),
+        Value::Text(Box::new("alpha\n\nbeta".to_string())),
         "a blank line does not vote and a missing final newline is preserved"
     );
     assert_eq!(
         both(&format!("text.dedent({})", rb_text("\t\tone\r\n\t\ttwo"))),
-        Value::Text("one\r\ntwo".to_string()),
+        Value::Text(Box::new("one\r\ntwo".to_string())),
         "tabs are indentation and CRLF without a final newline is preserved"
     );
     assert_eq!(
         both(&format!("text.dedent({})", rb_text("  \r\n  \r\n"))),
-        Value::Text("  \r\n  \r\n".to_string()),
+        Value::Text(Box::new("  \r\n  \r\n".to_string())),
         "text made only of blank lines is left unchanged"
     );
 }
@@ -606,12 +611,12 @@ fn edge_wrap_breaks_a_long_word_after_a_partial_line_and_counts_characters() {
 fn edge_pad_and_align_handle_multicharacter_fill_and_exact_widths() {
     assert_eq!(
         both(&format!("text.pad({}, 6, {})", rb_text("x"), rb_text("ab"))),
-        Value::Text("xababa".to_string()),
+        Value::Text(Box::new("xababa".to_string())),
         "a multi-character fill is repeated and cut to the exact character width"
     );
     assert_eq!(
         both(&format!("text.pad({}, 5, {})", rb_text(""), rb_text("ab"))),
-        Value::Text("ababa".to_string()),
+        Value::Text(Box::new("ababa".to_string())),
         "padding empty text fills the whole width"
     );
     assert_eq!(
@@ -620,7 +625,7 @@ fn edge_pad_and_align_handle_multicharacter_fill_and_exact_widths() {
             rb_text("x"),
             rb_text("\u{e9}\u{65e5}")
         )),
-        Value::Text("x\u{e9}\u{65e5}\u{e9}".to_string()),
+        Value::Text(Box::new("x\u{e9}\u{65e5}\u{e9}".to_string())),
         "a non-ASCII multi-character fill still counts characters"
     );
     assert_eq!(
@@ -629,7 +634,7 @@ fn edge_pad_and_align_handle_multicharacter_fill_and_exact_widths() {
             rb_text("x"),
             rb_text("center")
         )),
-        Value::Text("  x   ".to_string()),
+        Value::Text(Box::new("  x   ".to_string())),
         "center alignment puts the extra column on the right"
     );
 }
@@ -646,7 +651,7 @@ fn edge_pad_with_a_large_multicharacter_fill_reserves_only_the_output() {
             width,
             rb_text(&fill)
         )),
-        Value::Text(expected),
+        Value::Text(Box::new(expected)),
         "a long fill is cycled per output character, so the reservation is the width, not \
          the fill's byte length times the width"
     );
@@ -667,7 +672,7 @@ fn edge_the_six_text_utilities_are_reached_only_through_the_text_module() {
 
     assert_eq!(
         both("to wrap(prefix)\n    give back prefix + \"!\"\nend\nwrap(\"ok\")"),
-        Value::Text("ok!".to_string()),
+        Value::Text(Box::new("ok!".to_string())),
         "the bare `wrap` spelling remains an ordinary name a program may declare"
     );
 }
@@ -680,17 +685,17 @@ fn edge_template_repeats_a_placeholder_and_leaves_a_literal_close_alone() {
             rb_text("<<a>> + <<a>>"),
             rb_text("x")
         )),
-        Value::Text("x + x".to_string()),
+        Value::Text(Box::new("x + x".to_string())),
         "the same placeholder may appear more than once"
     );
     assert_eq!(
         both(&format!("text.template({}, {{}})", rb_text(""))),
-        Value::Text(String::new()),
+        Value::Text(Box::default()),
         "an empty template and an empty record answer empty text"
     );
     assert_eq!(
         both(&format!("text.template({}, {{}})", rb_text("a >> b"))),
-        Value::Text("a >> b".to_string()),
+        Value::Text(Box::new("a >> b".to_string())),
         "a closing delimiter outside a placeholder is literal text"
     );
 }

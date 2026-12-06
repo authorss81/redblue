@@ -68,9 +68,9 @@ pub fn value_bytes(value: &Value) -> usize {
                 }
             }
             Pending::Value(Value::Record(fields)) => pending.push(Pending::Fields(fields)),
-            Pending::Value(Value::Object(name, fields)) => {
-                bytes += name.len();
-                pending.push(Pending::Fields(fields));
+            Pending::Value(Value::Object(object)) => {
+                bytes += object.name.len();
+                pending.push(Pending::Fields(&object.fields));
             }
             Pending::Value(Value::Function(function)) => {
                 bytes +=
@@ -517,16 +517,16 @@ mod tests {
     use super::*;
 
     fn text(bytes: usize) -> Value {
-        Value::Text("x".repeat(bytes))
+        Value::Text(Box::new("x".repeat(bytes)))
     }
 
     fn function_with_body(body: FunctionBody) -> Value {
-        Value::Function(crate::value::FunctionValue::new(
+        Value::Function(Box::new(crate::value::FunctionValue::new(
             "f".to_string(),
             vec!["a".to_string()],
             body,
             std::sync::Arc::new(Vec::new()),
-        ))
+        )))
     }
 
     #[test]
@@ -597,7 +597,7 @@ mod tests {
     fn val_bytes_covers_scalars_builtins_objects_and_functions() {
         assert_eq!(value_bytes(&Value::Number(42.0)), 0);
         assert_eq!(value_bytes(&Value::YesNo(true)), 0);
-        assert_eq!(value_bytes(&Value::Builtin("say".to_string())), 3);
+        assert_eq!(value_bytes(&Value::Builtin(Box::new("say".to_string()))), 3);
 
         let mut object_fields = crate::value::Fields::new();
         object_fields.insert("x".to_string(), text(2));
@@ -615,7 +615,7 @@ mod tests {
             std::sync::Arc::new(vec![captured]),
         );
         assert_eq!(
-            value_bytes(&Value::Function(function)),
+            value_bytes(&Value::Function(Box::new(function))),
             "f".len() + "a".len() + "bb".len() + "x".len() + 5
         );
     }
@@ -706,7 +706,7 @@ mod tests {
     /// The walk is iterative, so the text at the bottom is still counted.
     #[test]
     fn edge_value_bytes_measures_a_deep_value_without_recursing() {
-        let mut value = Value::Text("x".to_string());
+        let mut value = Value::Text(Box::new("x".to_string()));
         for _ in 0..100_000 {
             value = Value::list(vec![value]);
         }
