@@ -704,7 +704,7 @@ The concrete trigger for reversing the deferral is in
         );
 
         for (path, line, symbol) in [
-            ("src/lib.rs", 118, "run_source_in"),
+            ("src/lib.rs", 120, "run_source_in"),
             ("src/bytecode/format.rs", 275, "compile"),
             ("src/bytecode/codegen.rs", 32, "compile"),
             ("src/bytecode/codegen.rs", 7, "Names"),
@@ -721,37 +721,37 @@ The concrete trigger for reversing the deferral is in
             ("src/bytecode/disasm.rs", 102, "render"),
             ("src/bytecode/disasm.rs", 35, "render_compact"),
             ("src/bytecode/disasm.rs", 107, "redblue bytecode"),
-            ("src/bytecode/vm.rs", 760, "BytecodeVm"),
-            ("src/bytecode/vm.rs", 1210, "run"),
-            ("src/bytecode/vm.rs", 1424, "charge_step"),
-            ("src/bytecode/vm.rs", 4040, "call_function"),
+            ("src/bytecode/vm.rs", 761, "BytecodeVm"),
+            ("src/bytecode/vm.rs", 1209, "run"),
+            ("src/bytecode/vm.rs", 1425, "charge_step"),
+            ("src/bytecode/vm.rs", 4045, "call_function"),
             ("src/interpreter.rs", 432, "Vm"),
             ("src/interpreter.rs", 1880, "run"),
             ("src/interpreter.rs", 1971, "captured"),
-            ("src/runtime.rs", 368, "binary_op"),
-            ("src/runtime.rs", 315, "index"),
+            ("src/runtime.rs", 371, "binary_op"),
+            ("src/runtime.rs", 317, "index"),
             ("src/runtime.rs", 256, "property"),
-            ("src/runtime.rs", 3420, "builtin"),
-            ("src/value.rs", 407, "Value"),
+            ("src/runtime.rs", 3433, "builtin"),
+            ("src/value.rs", 419, "Value"),
             ("src/value.rs", 21, "Fields"),
             ("src/value.rs", 37, "Captured"),
             ("src/value.rs", 48, "FunctionBody"),
             ("src/value.rs", 85, "FunctionValue"),
-            ("src/value.rs", 490, "Shared"),
+            ("src/value.rs", 570, "Shared"),
             ("src/stdlib.rs", 531, "builtins"),
             ("docs/BOOTSTRAP.md", 16, "S3"),
             ("docs/BOOTSTRAP.md", 17, "S4"),
             ("docs/BOOTSTRAP.md", 87, "Rust fast path"),
-            ("src/lib.rs", 446, "compile"),
-            ("src/lib.rs", 452, "dis"),
-            ("src/lib.rs", 458, "vm"),
-            ("src/lib.rs", 835, "compile_command"),
-            ("src/lib.rs", 849, "dis_command"),
-            ("src/lib.rs", 868, "vm_command"),
+            ("src/lib.rs", 448, "compile"),
+            ("src/lib.rs", 454, "dis"),
+            ("src/lib.rs", 460, "vm"),
+            ("src/lib.rs", 837, "compile_command"),
+            ("src/lib.rs", 851, "dis_command"),
+            ("src/lib.rs", 870, "vm_command"),
             ("docs/BYTECODE.md", 22, "A byte value already written"),
             ("docs/BYTECODE.md", 56, "reads and writes"),
             ("Cargo.toml", 38, "[dependencies]"),
-            ("docs/PERFORMANCE_HISTORY.md", 28, "Cranelift"),
+            ("docs/PERFORMANCE_HISTORY.md", 29, "Cranelift"),
             ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 139, "Rust"),
             ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 142, "LuaJIT"),
             ("LIBRARIES.md", 15, "readability"),
@@ -786,8 +786,8 @@ The concrete trigger for reversing the deferral is in
             fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/value.rs"))
                 .expect("src/value.rs should be readable");
         let enum_start = value_source
-            .find("pub enum Value {")
-            .expect("src/value.rs should define the Value enum");
+            .find("pub enum ValueKind {")
+            .expect("src/value.rs should define the ValueKind enum");
         let enum_body = &value_source[enum_start..];
         let enum_body = &enum_body[..enum_body
             .find("\n}")
@@ -810,14 +810,14 @@ The concrete trigger for reversing the deferral is in
             .count();
         assert_eq!(
             variant_count, 12,
-            "the Value enum should have exactly twelve variants"
+            "the ValueKind enum should have exactly twelve variants"
         );
         assert!(
-            document.contains("`Value` is a Rust enum with twelve variants"),
-            "NATIVE.md should say Value has twelve variants"
+            document.contains("`ValueKind` is a Rust enum with twelve variants"),
+            "NATIVE.md should say ValueKind has twelve variants"
         );
         assert!(
-            document.contains("`Value` is an enum of twelve\n  variants"),
+            document.contains("`ValueKind` is an enum of twelve\n  variants"),
             "NATIVE.md should repeat the twelve-variant count in its speedup analysis"
         );
     }

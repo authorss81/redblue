@@ -5,7 +5,7 @@
 
 use redblue::bytecode::vm::BytecodeVm;
 use redblue::parser::{parse, Program};
-use redblue::{run_isolated, Error, Value};
+use redblue::{run_isolated, Error, Value, ValueKind};
 
 fn parse_source(source: &str) -> Program {
     let tokens = redblue::lexer::Lexer::tokenize(source)
@@ -39,8 +39,8 @@ fn multiline_list_and_record_literals_run_on_both_engines() {
 
     let record_source = "set r to {\n  a: 1,\n  b: 2\n}\nr\n";
     for value in [run_tree(record_source), run_bytecode(record_source)] {
-        match value.expect("a multiline record literal should run") {
-            Value::Record(fields) => {
+        match (value.expect("a multiline record literal should run")).kind() {
+            ValueKind::Record(fields) => {
                 let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
                 assert_eq!(keys, vec!["a", "b"], "fields keep insertion order");
             }
@@ -80,8 +80,8 @@ fn edge_empty_literals_span_lines() {
     }
     for source in ["set r to {\n}\nr\n", "set r to {\n\n}\nr\n"] {
         for value in [run_tree(source), run_bytecode(source)] {
-            match value.expect("an empty multiline record should run") {
-                Value::Record(fields) => assert!(fields.is_empty(), "the record stays empty"),
+            match (value.expect("an empty multiline record should run")).kind() {
+                ValueKind::Record(fields) => assert!(fields.is_empty(), "the record stays empty"),
                 other => panic!("expected a record, got {other:?}"),
             }
         }
@@ -92,16 +92,16 @@ fn edge_empty_literals_span_lines() {
 fn edge_single_field_trailing_comma_and_nesting() {
     let source = "set r to {\n  a: [\n    1,\n    {b: 2},\n  ],\n}\nr\n";
     for value in [run_tree(source), run_bytecode(source)] {
-        match value.expect("nested multiline literals should run") {
-            Value::Record(fields) => {
+        match (value.expect("nested multiline literals should run")).kind() {
+            ValueKind::Record(fields) => {
                 assert_eq!(fields.len(), 1);
                 let (key, value) = fields.iter().next().expect("one field");
                 assert_eq!(key, "a");
-                let Value::List(items) = value else {
+                let ValueKind::List(items) = (value).kind() else {
                     panic!("a should be a list");
                 };
                 assert_eq!(items.len(), 2);
-                assert!(matches!(&items[1], Value::Record(_)));
+                assert!(matches!(items[1].kind(), ValueKind::Record(_)));
             }
             other => panic!("expected a record, got {other:?}"),
         }
@@ -179,13 +179,13 @@ fn edge_deeply_nested_multiline_literals() {
     let source = "set xs to [\n  {\n    a: [\n      1,\n      2,\n    ],\n  },\n]\nxs\n";
     for value in [run_tree(source), run_bytecode(source)] {
         let value = value.expect("three levels of multiline literals should run");
-        let Value::List(items) = value else {
+        let ValueKind::List(items) = (value).kind() else {
             panic!("the outer literal is a list");
         };
-        let Value::Record(fields) = &items[0] else {
+        let ValueKind::Record(fields) = items[0].kind() else {
             panic!("the inner literal is a record");
         };
-        let Value::List(inner) = &fields.iter().next().expect("one field").1 else {
+        let ValueKind::List(inner) = fields.iter().next().expect("one field").1.kind() else {
             panic!("the innermost literal is a list");
         };
         assert_eq!(inner.len(), 2);
@@ -199,8 +199,8 @@ fn edge_unicode_text_across_lines() {
         assert_eq!(
             value.expect("unicode and escapes across lines should be preserved"),
             Value::list(vec![
-                Value::Text("日本語 🎉".to_string()),
-                Value::Text("quote: \"".to_string()),
+                Value::Text(Box::new("日本語 🎉".to_string())),
+                Value::Text(Box::new("quote: \"".to_string())),
             ])
         );
     }

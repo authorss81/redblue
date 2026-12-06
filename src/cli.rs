@@ -26,7 +26,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::error::{Error, Result, Span};
-use crate::value::{Fields, Value};
+use crate::value::{Fields, Value, ValueKind, ValueKindOption};
 
 /// The field holding the positional arguments a parse did not consume.
 pub const ARGUMENTS_FIELD: &str = "arguments";
@@ -192,7 +192,7 @@ pub fn parse(declaration: &Value, argv: &[String], span: Span) -> Result<Value> 
 
 /// Reads and validates a declaration.
 fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
-    let Value::List(items) = declaration else {
+    let ValueKind::List(items) = (declaration).kind() else {
         return Err(Error::Runtime(
             format!(
                 "sys.parse expects a list of flag declarations, but was given {}",
@@ -206,7 +206,7 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
     let mut names = HashSet::new();
 
     for (position, item) in items.iter().enumerate() {
-        let Value::Record(fields) = item else {
+        let ValueKind::Record(fields) = (item).kind() else {
             return Err(Error::Runtime(
                 format!(
                     "flag declaration {} must be a record, but was given {}",
@@ -217,8 +217,8 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
             ));
         };
 
-        let name = match fields.get("name") {
-            Some(Value::Text(name)) => name.clone(),
+        let name = match (fields.get("name")).kind() {
+            Some(ValueKind::Text(name)) => name.clone(),
             Some(other) => {
                 return Err(Error::Runtime(
                     format!(
@@ -244,8 +244,8 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
             ));
         }
 
-        let kind = match fields.get("type") {
-            Some(Value::Text(kind)) => parse_kind(kind).ok_or_else(|| {
+        let kind = match (fields.get("type")).kind() {
+            Some(ValueKind::Text(kind)) => parse_kind(kind).ok_or_else(|| {
                 Error::Runtime(
                     format!(
                         "Flag '--{name}' has unknown type '{kind}'; expected text, number, yes/no or path"
@@ -270,8 +270,8 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
             }
         };
 
-        let takes_value = match fields.get("takes_value") {
-            Some(Value::YesNo(takes)) => *takes,
+        let takes_value = match (fields.get("takes_value")).kind() {
+            Some(ValueKind::YesNo(takes)) => *takes,
             Some(other) => {
                 return Err(Error::Runtime(
                     format!(
@@ -293,8 +293,8 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
             ));
         }
 
-        let required = match fields.get("required") {
-            Some(Value::YesNo(required)) => *required,
+        let required = match (fields.get("required")).kind() {
+            Some(ValueKind::YesNo(required)) => *required,
             Some(other) => {
                 return Err(Error::Runtime(
                     format!(
@@ -307,8 +307,8 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
             None => false,
         };
 
-        let help = match fields.get("help") {
-            Some(Value::Text(help)) => help.clone(),
+        let help = match (fields.get("help")).kind() {
+            Some(ValueKind::Text(help)) => help.clone(),
             Some(other) => {
                 return Err(Error::Runtime(
                     format!(
@@ -322,7 +322,8 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
         };
 
         let default = match fields.get("default") {
-            Some(Value::Nothing) | None => None,
+            None => None,
+            Some(value) if matches!(value.kind(), ValueKind::Nothing) => None,
             Some(value) => Some(from_default(&name, kind, value, span)?),
         };
         if required && default.is_some() {
@@ -345,7 +346,7 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
         }
 
         flags.push(Flag {
-            name,
+            name: name.clone(),
             kind,
             takes_value,
             default,
@@ -393,7 +394,7 @@ fn parse_kind(kind: &str) -> Option<Kind> {
 /// Converts the text a flag was given.
 fn from_text(flag: &Flag, text: &str, span: Span) -> Result<Value> {
     match flag.kind {
-        Kind::Text => Ok(Value::Text(text.to_string())),
+        Kind::Text => Ok(Value::Text(Box::new(text.to_string()))),
         Kind::Number => {
             let number = text.trim().parse::<f64>().map_err(|_| {
                 Error::Runtime(
@@ -433,16 +434,16 @@ fn from_text(flag: &Flag, text: &str, span: Span) -> Result<Value> {
 /// Converts the value a declaration wrote as a default.
 fn from_default(name: &str, kind: Kind, value: &Value, span: Span) -> Result<Value> {
     let converted = match kind {
-        Kind::Text => match value {
-            Value::Text(text) => Value::Text(text.clone()),
+        Kind::Text => match (value).kind() {
+            ValueKind::Text(text) => Value::Text(Box::new(text.clone())),
             _ => return Err(default_error(name, kind, value, span)),
         },
-        Kind::Number => match value {
-            Value::Number(number) => Value::Number(*number),
+        Kind::Number => match (value).kind() {
+            ValueKind::Number(number) => Value::Number(*number),
             _ => return Err(default_error(name, kind, value, span)),
         },
-        Kind::YesNo => match value {
-            Value::YesNo(answer) => Value::YesNo(*answer),
+        Kind::YesNo => match (value).kind() {
+            ValueKind::YesNo(answer) => Value::YesNo(*answer),
             _ => return Err(default_error(name, kind, value, span)),
         },
         Kind::Path => match crate::path::text_of(value) {
@@ -519,17 +520,25 @@ fn build_record(
         } else if flag.kind == Kind::YesNo {
             Value::YesNo(false)
         } else {
-            Value::Nothing
+            Value::Nothing()
         };
         fields.insert(flag.name.clone(), value);
     }
 
     fields.insert(
         ARGUMENTS_FIELD.to_string(),
-        Value::list(positionals.into_iter().map(Value::Text).collect()),
+        Value::list(
+            positionals
+                .into_iter()
+                .map(|s| Value::Text(Box::new(s)))
+                .collect(),
+        ),
     );
     fields.insert(HELP_FIELD.to_string(), Value::YesNo(help));
-    fields.insert(USAGE_FIELD.to_string(), Value::Text(usage.to_string()));
+    fields.insert(
+        USAGE_FIELD.to_string(),
+        Value::Text(Box::new(usage.to_string())),
+    );
 
     Ok(Value::record(fields))
 }

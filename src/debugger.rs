@@ -482,10 +482,13 @@ mod tests {
     #[test]
     fn hidden_this_type_binding_is_not_a_frame_binding() {
         let mut scope = CapturedScope::new();
-        scope.insert("this".to_string(), Value::Text("receiver".to_string()));
+        scope.insert(
+            "this".to_string(),
+            Value::Text(Box::new("receiver".to_string())),
+        );
         scope.insert(
             THIS_TYPE_NAME.to_string(),
-            Value::Text("Counter".to_string()),
+            Value::Text(Box::new("Counter".to_string())),
         );
         scope.insert("n".to_string(), Value::Number(1.0));
         let scopes = vec![scope];

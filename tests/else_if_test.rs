@@ -11,7 +11,7 @@ use redblue::bytecode::compile_source;
 use redblue::bytecode::vm::BytecodeVm;
 use redblue::lexer::Lexer;
 use redblue::parser::{parse, Program};
-use redblue::{run_source_value, Error, Value};
+use redblue::{run_source_value, Error, Value, ValueKind};
 
 fn lex_and_parse(source: &str) -> Result<Program, Error> {
     parse(Lexer::tokenize(source)?)
@@ -40,8 +40,8 @@ fn assert_spanned_parser_error(error: &Error) -> String {
 
 fn branch_taken_by(source: &str) -> String {
     let source = format!("{source}hit\n");
-    match run_source_value(&source) {
-        Ok(Value::Text(text)) => text,
+    match run_source_value(&source).map(Value::into_kind) {
+        Ok(ValueKind::Text(text)) => *text,
         Ok(other) => panic!("expected text from {source:?}, got {other:?}"),
         Err(error) => panic!("{source:?} should run, got {error:?}"),
     }
@@ -58,12 +58,12 @@ fn assert_both_engines_take(source: &str, expected: &str) {
         .unwrap_or_else(|e| panic!("bytecode VM should run {source:?}: {e}"));
     assert_eq!(
         tree,
-        Value::Text(expected.to_string()),
+        Value::Text(Box::new(expected.to_string())),
         "tree-walking VM took the wrong branch in {source:?}"
     );
     assert_eq!(
         byte,
-        Value::Text(expected.to_string()),
+        Value::Text(Box::new(expected.to_string())),
         "bytecode VM took the wrong branch in {source:?}"
     );
 }

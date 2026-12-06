@@ -21,7 +21,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result, Span};
-use crate::value::{Fields, Value};
+use crate::value::{Fields, Value, ValueKind, ValueKindOption};
 
 /// The object name a path value carries, so both engines can recognise one.
 pub const OBJECT_NAME: &str = "path";
@@ -32,7 +32,7 @@ pub const TEXT_FIELD: &str = "text";
 /// Wraps `text` as a path value.
 pub fn value(text: impl Into<String>) -> Value {
     let mut fields = Fields::new();
-    fields.insert(TEXT_FIELD.to_string(), Value::Text(text.into()));
+    fields.insert(TEXT_FIELD.to_string(), Value::Text(Box::new(text.into())));
     Value::object(OBJECT_NAME.to_string(), fields)
 }
 
@@ -47,8 +47,8 @@ pub fn object_text<'a>(name: &str, fields: &'a Fields) -> Option<&'a str> {
     if name != OBJECT_NAME || fields.len() != 1 {
         return None;
     }
-    match fields.get(TEXT_FIELD) {
-        Some(Value::Text(text)) => Some(text),
+    match (fields.get(TEXT_FIELD)).kind() {
+        Some(ValueKind::Text(text)) => Some(text),
         _ => None,
     }
 }
@@ -58,16 +58,16 @@ pub fn object_text<'a>(name: &str, fields: &'a Fields) -> Option<&'a str> {
 /// This is the one conversion every `files.*` call and every `path.*` argument
 /// goes through, so the string form and the value form cannot answer differently.
 pub fn text_of(value: &Value) -> Option<&str> {
-    match value {
-        Value::Text(text) => Some(text),
-        Value::Object(name, fields) => object_text(name, fields),
+    match (value).kind() {
+        ValueKind::Text(text) => Some(text),
+        ValueKind::Object(object) => object_text(&object.name, &object.fields),
         _ => None,
     }
 }
 
 /// Whether `value` is a path value rather than a text.
 pub fn is_path(value: &Value) -> bool {
-    matches!(value, Value::Object(name, fields) if object_text(name, fields).is_some())
+    matches!((value).kind(), ValueKind::Object(object) if object_text(&object.name, &object.fields).is_some())
 }
 
 /// Joins `parts` with the platform's separator.
@@ -417,20 +417,26 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Value> {
             let text = one_path(span, "path.parent", args)?;
             Ok(match parent(&text) {
                 Some(parent) => value(parent),
-                None => Value::Nothing,
+                None => Value::Nothing(),
             })
         }
         "path_filename" => {
             let text = one_path(span, "path.filename", args)?;
-            Ok(filename(&text).map(Value::Text).unwrap_or(Value::Nothing))
+            Ok(filename(&text)
+                .map(|s| Value::Text(Box::new(s)))
+                .unwrap_or(Value::Nothing()))
         }
         "path_stem" => {
             let text = one_path(span, "path.stem", args)?;
-            Ok(stem(&text).map(Value::Text).unwrap_or(Value::Nothing))
+            Ok(stem(&text)
+                .map(|s| Value::Text(Box::new(s)))
+                .unwrap_or(Value::Nothing()))
         }
         "path_extension" => {
             let text = one_path(span, "path.extension", args)?;
-            Ok(extension(&text).map(Value::Text).unwrap_or(Value::Nothing))
+            Ok(extension(&text)
+                .map(|s| Value::Text(Box::new(s)))
+                .unwrap_or(Value::Nothing()))
         }
         "path_is_absolute" => {
             let text = one_path(span, "path.is_absolute", args)?;
@@ -450,7 +456,12 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Value> {
             let text = one_path(span, "path.list", args)?;
             let entries = list(&text)
                 .map_err(|error| Error::Io(format!("Failed to list '{text}': {error}")))?;
-            Ok(Value::list(entries.into_iter().map(Value::Text).collect()))
+            Ok(Value::list(
+                entries
+                    .into_iter()
+                    .map(|s| Value::Text(Box::new(s)))
+                    .collect(),
+            ))
         }
         _ => Err(Error::Runtime(
             format!("Unknown path function '{name}'"),

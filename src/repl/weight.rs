@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 
 use crate::parser::{Expr, Statement, Stmt};
-use crate::value::{FunctionBody, Value};
+use crate::value::{FunctionBody, Value, ValueKind};
 
 /// How many bindings the largest-first listing names.
 ///
@@ -28,7 +28,7 @@ const MAX_LARGEST_BINDINGS: usize = 10;
 /// for a value a program built a million levels deep instead of overflowing
 /// before it can print a single byte count.
 enum Pending<'a> {
-    Value(&'a Value),
+    Value(&'a ValueKind),
     Fields(&'a std::sync::Arc<crate::value::Fields>),
     Statement(&'a Stmt),
     Expression(&'a Expr),
@@ -44,35 +44,35 @@ enum Pending<'a> {
 /// stack instead.
 pub fn value_bytes(value: &Value) -> usize {
     let mut seen = HashSet::new();
-    let mut pending = vec![Pending::Value(value)];
+    let mut pending = vec![Pending::Value(value.kind())];
     let mut bytes = 0;
 
     while let Some(item) = pending.pop() {
         match item {
-            Pending::Value(
-                Value::Nothing
-                | Value::Number(_)
-                | Value::YesNo(_)
-                | Value::Date(_)
-                | Value::Duration(_),
-            ) => {}
-            Pending::Value(Value::Decimal(_)) => {
+            Pending::Value(ValueKind::Nothing | ValueKind::Number(_) | ValueKind::YesNo(_)) => {}
+            Pending::Value(ValueKind::Date(_)) => {
+                bytes += std::mem::size_of::<chrono::NaiveDateTime>()
+            }
+            Pending::Value(ValueKind::Duration(_)) => {
+                bytes += std::mem::size_of::<chrono::TimeDelta>()
+            }
+            Pending::Value(ValueKind::Decimal(_)) => {
                 bytes += std::mem::size_of::<crate::decimal::Decimal>()
             }
-            Pending::Value(Value::Text(text)) => bytes += text.len(),
-            Pending::Value(Value::Builtin(name)) => bytes += name.len(),
-            Pending::Value(Value::List(items)) => {
+            Pending::Value(ValueKind::Text(text)) => bytes += text.len(),
+            Pending::Value(ValueKind::Builtin(name)) => bytes += name.len(),
+            Pending::Value(ValueKind::List(items)) => {
                 let address = std::sync::Arc::as_ptr(items) as *const () as usize;
                 if seen.insert(address) {
-                    pending.extend(items.iter().map(Pending::Value));
+                    pending.extend(items.iter().map(|value| Pending::Value(value.kind())));
                 }
             }
-            Pending::Value(Value::Record(fields)) => pending.push(Pending::Fields(fields)),
-            Pending::Value(Value::Object(name, fields)) => {
-                bytes += name.len();
-                pending.push(Pending::Fields(fields));
+            Pending::Value(ValueKind::Record(fields)) => pending.push(Pending::Fields(fields)),
+            Pending::Value(ValueKind::Object(object)) => {
+                bytes += object.name.len();
+                pending.push(Pending::Fields(&object.fields));
             }
-            Pending::Value(Value::Function(function)) => {
+            Pending::Value(ValueKind::Function(function)) => {
                 bytes +=
                     function.name.len() + function.params.iter().map(String::len).sum::<usize>();
                 match &function.body {
@@ -95,7 +95,7 @@ pub fn value_bytes(value: &Value) -> usize {
                     for scope in function.captured.iter() {
                         for (name, value) in scope {
                             bytes += name.len();
-                            pending.push(Pending::Value(value));
+                            pending.push(Pending::Value(value.kind()));
                         }
                     }
                 }
@@ -298,7 +298,7 @@ pub fn value_bytes(value: &Value) -> usize {
                 if seen.insert(address) {
                     for (name, value) in fields.iter() {
                         bytes += name.len();
-                        pending.push(Pending::Value(value));
+                        pending.push(Pending::Value(value.kind()));
                     }
                 }
             }
@@ -517,16 +517,16 @@ mod tests {
     use super::*;
 
     fn text(bytes: usize) -> Value {
-        Value::Text("x".repeat(bytes))
+        Value::Text(Box::new("x".repeat(bytes)))
     }
 
     fn function_with_body(body: FunctionBody) -> Value {
-        Value::Function(crate::value::FunctionValue::new(
+        Value::Function(Box::new(crate::value::FunctionValue::new(
             "f".to_string(),
             vec!["a".to_string()],
             body,
             std::sync::Arc::new(Vec::new()),
-        ))
+        )))
     }
 
     #[test]
@@ -581,7 +581,7 @@ mod tests {
 
     #[test]
     fn val_bytes_covers_text_lists_records_and_sharing() {
-        assert_eq!(value_bytes(&Value::Nothing), 0);
+        assert_eq!(value_bytes(&Value::Nothing()), 0);
         assert_eq!(value_bytes(&text(10)), 10);
 
         let shared = std::sync::Arc::new(vec![text(3), text(4)]);
@@ -597,7 +597,7 @@ mod tests {
     fn val_bytes_covers_scalars_builtins_objects_and_functions() {
         assert_eq!(value_bytes(&Value::Number(42.0)), 0);
         assert_eq!(value_bytes(&Value::YesNo(true)), 0);
-        assert_eq!(value_bytes(&Value::Builtin("say".to_string())), 3);
+        assert_eq!(value_bytes(&Value::Builtin(Box::new("say".to_string()))), 3);
 
         let mut object_fields = crate::value::Fields::new();
         object_fields.insert("x".to_string(), text(2));
@@ -615,7 +615,7 @@ mod tests {
             std::sync::Arc::new(vec![captured]),
         );
         assert_eq!(
-            value_bytes(&Value::Function(function)),
+            value_bytes(&Value::Function(Box::new(function))),
             "f".len() + "a".len() + "bb".len() + "x".len() + 5
         );
     }
@@ -706,7 +706,7 @@ mod tests {
     /// The walk is iterative, so the text at the bottom is still counted.
     #[test]
     fn edge_value_bytes_measures_a_deep_value_without_recursing() {
-        let mut value = Value::Text("x".to_string());
+        let mut value = Value::Text(Box::new("x".to_string()));
         for _ in 0..100_000 {
             value = Value::list(vec![value]);
         }

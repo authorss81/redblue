@@ -2,7 +2,7 @@
 //! outcome, and none of them is a panic or a silently fabricated value.
 //!
 //! `items[n]` used to answer an index that names no element with
-//! `Value::Nothing`, so `items[len]`, `items[999]` and `items[-99]` were
+//! `Value::Nothing()`, so `items[len]`, `items[999]` and `items[-99]` were
 //! indistinguishable from a list that genuinely held `nothing`, and `items[0.5]`
 //! silently answered `items[0]`. This file pins the other half of the contract:
 //! an index that names no element is a `Runtime` error naming the index, the
@@ -192,7 +192,7 @@ fn a_legal_index_on_every_boundary_of_the_list_still_answers_the_element() {
     // A list element that is genuinely `nothing` still reads back as
     // `nothing` — the error is about the position, never the value stored
     // there, and a two-deep walk through it is legal.
-    assert_eq!(eval("[[nothing]][0][0]"), Value::Nothing);
+    assert_eq!(eval("[[nothing]][0][0]"), Value::Nothing());
     assert_eq!(eval("[]"), Value::list(vec![]));
 }
 
@@ -281,15 +281,15 @@ fn a_missing_record_key_answers_nothing_and_a_duplicate_key_keeps_the_last() {
     // testing every key first. It is distinguishable from an out-of-bounds
     // list index because the two are different operations with different
     // messages.
-    assert_eq!(eval("set r to {a: 1}\nr.missing"), Value::Nothing);
-    assert_eq!(eval("set r to {}\nr.a"), Value::Nothing);
+    assert_eq!(eval("set r to {a: 1}\nr.missing"), Value::Nothing());
+    assert_eq!(eval("set r to {}\nr.a"), Value::Nothing());
     // A key that was never written and one written to `nothing` are the same
     // value, which is the documented consequence of the choice above.
     assert_eq!(eval("set r to {a: nothing}\nr.a"), eval("set r to {}\nr.a"));
     // Repeated keys keep the last value; the record holds exactly one `a`.
     assert_eq!(eval("set r to {a: 1, a: 2}\nr.a"), Value::Number(2.0));
     // A record reached through a legal index, missing a key.
-    assert_eq!(eval("set l to [{a: 1}]\nl[0].b"), Value::Nothing);
+    assert_eq!(eval("set l to [{a: 1}]\nl[0].b"), Value::Nothing());
     // An empty record literal and a field read out of it.
     assert_eq!(eval("set r to {}\nr"), Value::Record(Default::default()));
 }

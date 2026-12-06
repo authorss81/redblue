@@ -146,7 +146,7 @@ fn edge_an_empty_program_runs_and_answers_nothing() {
     let (_vm, result) = redblue::run_isolated(&ast);
     let value = result.unwrap_or_else(|error| panic!("an empty program was refused: {error}"));
     assert!(
-        matches!(value, redblue::Value::Nothing),
+        matches!(value.kind(), redblue::ValueKind::Nothing),
         "an empty program answered `{value:?}`; it answers `Nothing`."
     );
 }

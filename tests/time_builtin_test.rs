@@ -15,7 +15,7 @@
 //! of review that was otherwise green.
 
 use redblue::bytecode::vm::BytecodeVm;
-use redblue::{Error, Value};
+use redblue::{Error, Value, ValueKind};
 
 #[track_caller]
 fn eval(source: &str) -> Result<Value, Error> {
@@ -52,8 +52,8 @@ fn assert_runtime_error(source: &str, part: &str) {
 /// assertion here is on the last statement's value for that reason.
 #[track_caller]
 fn eval_text(source: &str) -> String {
-    match eval(source) {
-        Ok(Value::Text(text)) => text,
+    match eval(source).map(Value::into_kind) {
+        Ok(ValueKind::Text(text)) => *text,
         Ok(other) => panic!("expected text from `{}`, got {:?}", source, other),
         Err(e) => panic!("`{}` should have produced text, got {:?}", source, e),
     }
@@ -185,11 +185,9 @@ fn edge_a_failing_time_call_is_catchable_by_try_catch() {
             "time.unix",
         ),
     ] {
-        match eval(source) {
-            Ok(Value::YesNo(true)) => {}
-            Ok(other) => panic!("the {} handler must have run, got {:?}", what, other),
-            Err(e) => panic!("a failing {} call must be catchable, got {:?}", what, e),
-        }
+        let outcome = eval(source).map(Value::into_kind);
+        let caught = matches!(&outcome, Ok(ValueKind::YesNo(true)));
+        assert!(caught, "the {} handler must have run, got {:?}", what, outcome);
     }
 }
 
@@ -201,8 +199,8 @@ fn time_now_on_a_current_clock_is_still_a_record_of_seconds() {
     // The `seconds` field must be readable as a number at all — a record that
     // dropped it, or spelled it differently, would fail here rather than being
     // printed and discarded.
-    match eval("set now to time.now()\nnow.seconds + 0\n") {
-        Ok(Value::Number(n)) => assert!(
+    match eval("set now to time.now()\nnow.seconds + 0\n").map(Value::into_kind) {
+        Ok(ValueKind::Number(n)) => assert!(
             n > 0.0,
             "time.now().seconds should be a positive number on a current clock, got {}",
             n
@@ -235,11 +233,13 @@ fn time_now_seconds_is_a_positive_number() {
             "nanoseconds is a number, not a placeholder",
         ),
     ] {
-        match eval(source) {
-            Ok(Value::YesNo(true)) => {}
-            Ok(other) => panic!("{}: expected YesNo(true), got {:?}", what, other),
-            Err(e) => panic!("{}: got {:?}", what, e),
-        }
+        let outcome = eval(source).map(Value::into_kind);
+        let positive = matches!(&outcome, Ok(ValueKind::YesNo(true)));
+        assert!(
+            positive,
+            "{}: expected YesNo(true), got {:?}",
+            what, outcome
+        );
     }
 }
 
@@ -278,14 +278,13 @@ fn edge_a_sleep_no_clock_can_wait_is_a_catchable_error() {
 /// `YesNo(false)` here.
 #[test]
 fn time_sleep_of_zero_seconds_is_accepted() {
-    match eval("set slept to time.sleep(0)\nslept is nothing\n") {
-        Ok(Value::YesNo(true)) => {}
-        Ok(other) => panic!(
-            "a zero-second sleep must be allowed and answer nothing, got {:?}",
-            other
-        ),
-        Err(e) => panic!("a zero-second sleep must be allowed, got {:?}", e),
-    }
+    let outcome = eval("set slept to time.sleep(0)\nslept is nothing\n").map(Value::into_kind);
+    let accepted = matches!(&outcome, Ok(ValueKind::YesNo(true)));
+    assert!(
+        accepted,
+        "a zero-second sleep must be allowed and answer nothing, got {:?}",
+        outcome
+    );
 }
 
 /// `time.unix` parses years `chrono` accepts but `time.format` cannot represent,
@@ -339,8 +338,8 @@ fn time_unix_and_time_format_agree_on_the_window() {
         ),
     ] {
         // `time.unix` reports the timestamp...
-        let seconds = match eval(&format!("time.unix(\"{text}\")")) {
-            Ok(Value::Number(n)) => n,
+        let seconds = match eval(&format!("time.unix(\"{text}\")")).map(Value::into_kind) {
+            Ok(ValueKind::Number(n)) => n,
             Ok(other) => panic!("{} should be a number, got {:?}", what, other),
             Err(e) => panic!("{} is a real date, got {:?}", what, e),
         };
@@ -362,8 +361,8 @@ fn time_unix_and_time_format_agree_on_the_window() {
 
 #[track_caller]
 fn yes(source: &str) -> bool {
-    match eval(source) {
-        Ok(Value::YesNo(answer)) => answer,
+    match eval(source).map(Value::into_kind) {
+        Ok(ValueKind::YesNo(answer)) => answer,
         Ok(other) => panic!("expected yes/no from `{source}`, got {other:?}"),
         Err(error) => panic!("`{source}` should run, got {error:?}"),
     }

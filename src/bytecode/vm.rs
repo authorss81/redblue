@@ -59,6 +59,7 @@ use crate::stdlib;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
     reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Shared, Value,
+    ValueKind, ValueKindOption,
 };
 
 /// The block at `path` of `chunk`, or `None` when a name a file wrote points past
@@ -180,7 +181,7 @@ fn peek(sequence: &Sequence) -> Option<Value> {
         }
         Sequence::Repeat { remaining } => {
             if *remaining > 0 {
-                Some(Value::Nothing)
+                Some(Value::Nothing())
             } else {
                 None
             }
@@ -216,7 +217,7 @@ fn take(sequence: &mut Sequence, span: Span) -> Result<Option<Value>> {
                 return Ok(None);
             }
             *remaining -= 1;
-            Ok(Some(Value::Nothing))
+            Ok(Some(Value::Nothing()))
         }
     }
 }
@@ -1016,7 +1017,7 @@ impl BytecodeVm {
             handlers: Vec::new(),
             guards: Vec::new(),
             pending_objects: Vec::new(),
-            outcome: Value::Nothing,
+            outcome: Value::Nothing(),
             call_depth: 0,
             break_instructions: 0,
             skip_instructions: 0,
@@ -1233,7 +1234,7 @@ impl BytecodeVm {
                 reset_caches(method);
             }
         }
-        self.outcome = Value::Nothing;
+        self.outcome = Value::Nothing();
         self.abrupt_exit = false;
         self.pending_return = None;
         self.return_target = None;
@@ -1854,9 +1855,9 @@ impl BytecodeVm {
     /// The constant at `index` as a value.
     fn constant_value(&self, index: u32) -> Result<Value> {
         match self.constant(index)? {
-            Constant::Nothing => Ok(Value::Nothing),
+            Constant::Nothing => Ok(Value::Nothing()),
             Constant::YesNo(b) => Ok(Value::YesNo(b)),
-            Constant::Text(text) => Ok(Value::Text(text.clone())),
+            Constant::Text(text) => Ok(Value::Text(Box::new(text.clone()))),
             // Checked here rather than at decode, so that a number a file
             // carries as `NaN` is refused when a program uses it rather than
             // making an otherwise sound file unreadable.
@@ -2017,7 +2018,7 @@ impl BytecodeVm {
             }
             return Ok(());
         }
-        let mut value = Value::Nothing;
+        let mut value = Value::Nothing();
         if self.stack.len() > frame.stack_base {
             value = self.stack.pop().expect("the stack holds a value");
         }
@@ -2349,7 +2350,7 @@ impl BytecodeVm {
                 let flat = self.pop_n(instruction.arg.saturating_mul(2))?;
                 let mut fields = Fields::new();
                 for pair in flat.as_chunks::<2>().0 {
-                    let Value::Text(key) = &pair[0] else {
+                    let ValueKind::Text(key) = pair[0].kind() else {
                         return Err(Error::Runtime(
                             "a record key must be text".to_string(),
                             self.span(),
@@ -2367,7 +2368,7 @@ impl BytecodeVm {
                 for part in parts {
                     text.push_str(&part.to_string());
                 }
-                self.push(Value::Text(text));
+                self.push(Value::Text(Box::new(text)));
                 self.advance(frame);
                 Ok(())
             }
@@ -2573,13 +2574,19 @@ impl BytecodeVm {
                 // The same helper the tree-walking VM reads the count through,
                 // so a count one VM refuses is a count both refuse and a
                 // fractional one truncates the same way in both.
-                remaining: expect_repeat_count(operands.first().unwrap_or(&Value::Nothing), span)?,
+                remaining: expect_repeat_count(
+                    operands.first().unwrap_or(&Value::Nothing()),
+                    span,
+                )?,
             },
             _ => {
-                let start =
-                    expect_range_number(operands.first().unwrap_or(&Value::Nothing), "from", span)?;
+                let start = expect_range_number(
+                    operands.first().unwrap_or(&Value::Nothing()),
+                    "from",
+                    span,
+                )?;
                 let end =
-                    expect_range_number(operands.get(1).unwrap_or(&Value::Nothing), "to", span)?;
+                    expect_range_number(operands.get(1).unwrap_or(&Value::Nothing()), "to", span)?;
                 let step = expect_range_number(
                     operands.get(2).unwrap_or(&Value::Number(1.0)),
                     "by",
@@ -2822,7 +2829,7 @@ impl BytecodeVm {
         let Some(sequence) = self.loops[index].iterator.as_mut() else {
             return Err(no_sequence(kind, span));
         };
-        let value = take(sequence, span)?.unwrap_or(Value::Nothing);
+        let value = take(sequence, span)?.unwrap_or(Value::Nothing());
         if binds_iteration_scope(kind) {
             // The turn that just ended keeps its variable only in the closures it
             // handed one to, because those captured a copy of the scope. This
@@ -3374,7 +3381,7 @@ impl BytecodeVm {
         };
         // The tree-walking VM reads the object out of the variable, and an object
         // that is not a record is left alone rather than reported.
-        if let Some(Value::Record(mut fields)) = self.get_var(object) {
+        if let Some(ValueKind::Record(mut fields)) = (self.get_var(object)).kind() {
             Shared::make_mut(&mut fields).insert(field.to_string(), value);
             self.bind(frame, object, Value::Record(fields));
         }
@@ -3472,7 +3479,7 @@ impl BytecodeVm {
             return Ok(());
         }
         if top == target {
-            let value = self.pending_return.take().unwrap_or(Value::Nothing);
+            let value = self.pending_return.take().unwrap_or(Value::Nothing());
             self.return_target = None;
             self.stack.truncate(self.frames[top].stack_base);
             self.stack.push(value);
@@ -3507,7 +3514,7 @@ impl BytecodeVm {
             // spelling — these are ordinary identifiers. The declaration wins,
             // as it did before the utilities were stored under this name; only a
             // call with nothing declared behind it is refused.
-            if let Some(Value::Function(function)) = self.get_var(name) {
+            if let Some(ValueKind::Function(function)) = (self.get_var(name)).kind() {
                 self.call_function(name, &function, args, None)?;
                 self.advance(frame);
                 return Ok(());
@@ -3528,7 +3535,7 @@ impl BytecodeVm {
                 self.refuse_constant_rebind(target)?;
             }
             runtime::append_through(span, target, self.get_var_mut(target), args[1].clone())?;
-            self.push(Value::Nothing);
+            self.push(Value::Nothing());
             self.advance(frame);
             return Ok(());
         }
@@ -3536,7 +3543,8 @@ impl BytecodeVm {
         // not language names, so they are answered here rather than registered
         // as builtins a program could call.
         if name == crate::stdlib::LRU_CACHE_DECLARE {
-            let [Value::Text(declared), Value::Number(capacity)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(declared), ValueKind::Number(capacity)] = kinds.as_slice() else {
                 return Err(Error::Runtime(
                     "lru_cache declaration requires a name and a capacity".to_string(),
                     self.span(),
@@ -3561,18 +3569,18 @@ impl BytecodeVm {
             // leave the module's own function uncached — or refuse the import
             // outright when the local is not a function.
             let declared_function = if self.frames[frame].globals_only {
-                self.globals.get(declared).cloned()
+                self.globals.get(declared.as_str()).cloned()
             } else {
                 self.get_var(declared)
             };
-            let Some(Value::Function(function)) = declared_function else {
+            let Some(ValueKind::Function(function)) = (declared_function).kind() else {
                 return Err(Error::Runtime(
                     format!("lru_cache declaration '{declared}' is not a function"),
                     self.span(),
                 ));
             };
             function.attach_cache(*capacity as usize);
-            self.push(Value::Nothing);
+            self.push(Value::Nothing());
             self.advance(frame);
             return Ok(());
         }
@@ -3581,7 +3589,10 @@ impl BytecodeVm {
         // type rather than bound to a name, so this carries the object and the
         // method as well as the capacity.
         if name == crate::stdlib::LRU_CACHE_DECLARE_METHOD {
-            let [Value::Text(object), Value::Text(method), Value::Number(capacity)] = args else {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(object), ValueKind::Text(method), ValueKind::Number(capacity)] =
+                kinds.as_slice()
+            else {
                 return Err(Error::Runtime(
                     "lru_cache method declaration requires an object, a method and a capacity"
                         .to_string(),
@@ -3596,20 +3607,22 @@ impl BytecodeVm {
                     self.span(),
                 ));
             }
-            let Some(object) = self.objects.get_mut(object) else {
+            let Some(object) = self.objects.get_mut(object.as_str()) else {
                 return Err(Error::Runtime(
                     format!("lru_cache declaration names unknown object '{object}'"),
                     self.span(),
                 ));
             };
-            let Some(Value::Function(function)) = object.methods.get_mut(method) else {
+            let Some(ValueKind::Function(function)) =
+                (object.methods.get_mut(method.as_str())).kind()
+            else {
                 return Err(Error::Runtime(
                     format!("lru_cache declaration '{method}' is not a method"),
                     self.span(),
                 ));
             };
             function.attach_cache(*capacity as usize);
-            self.push(Value::Nothing);
+            self.push(Value::Nothing());
             self.advance(frame);
             return Ok(());
         }
@@ -3620,7 +3633,13 @@ impl BytecodeVm {
         // VM asks the same `stdlib::list_operation` before its own call into
         // `stdlib::builtin`; see [`crate::interpreter::Vm::call`].
         if let Some(operation) = crate::stdlib::list_operation(name) {
-            let [Value::List(items), rest @ ..] = args else {
+            let [first, rest @ ..] = args else {
+                return Err(Error::Runtime(
+                    format!("{operation} requires a list and a function"),
+                    self.span(),
+                ));
+            };
+            let ValueKind::List(items) = first.kind() else {
                 return Err(Error::Runtime(
                     format!("{operation} requires a list and a function"),
                     self.span(),
@@ -3661,8 +3680,8 @@ impl BytecodeVm {
             self.advance(frame);
             return Ok(());
         }
-        match self.get_var(name) {
-            Some(Value::Function(function)) => {
+        match (self.get_var(name)).kind() {
+            Some(ValueKind::Function(function)) => {
                 self.call_function(name, &function, args, None)?;
                 self.advance(frame);
                 Ok(())
@@ -3695,7 +3714,7 @@ impl BytecodeVm {
             let receiver = self.pop()?;
             return match dotted.as_str() {
                 "map" => {
-                    let Value::List(items) = receiver else {
+                    let ValueKind::List(items) = (receiver).kind() else {
                         return Err(Error::Runtime(
                             format!(
                                 "Cannot call method '{dotted}' on {receiver}, which is not an object"
@@ -3723,8 +3742,8 @@ impl BytecodeVm {
         // method call puts beside `this` names that receiver's object type, so
         // the walk below is the same one a direct `Type.method()` takes.
         let object_name = if spelled_object_name == "this" {
-            match self.get_var(crate::value::THIS_TYPE_NAME) {
-                Some(Value::Text(type_name)) => type_name,
+            match (self.get_var(crate::value::THIS_TYPE_NAME)).kind() {
+                Some(ValueKind::Text(type_name)) => type_name.clone(),
                 _ => spelled_object_name.to_string(),
             }
         } else {
@@ -3742,7 +3761,7 @@ impl BytecodeVm {
             object_name.as_str()
         };
         let receiver = if self.objects.contains_key(&object_name) {
-            Some(self.get_var(receiver_name).unwrap_or(Value::Nothing))
+            Some(self.get_var(receiver_name).unwrap_or(Value::Nothing()))
         } else {
             None
         };
@@ -3798,7 +3817,7 @@ impl BytecodeVm {
                 // VM asks it in the same place; see
                 // [`crate::interpreter::Vm::call_method`].
                 if method == "map" {
-                    if let Some(Value::List(items)) = self.get_var(receiver_name) {
+                    if let Some(ValueKind::List(items)) = (self.get_var(receiver_name)).kind() {
                         let function = crate::stdlib::map_function(&args)
                             .map_err(|message| Error::Runtime(message, self.span()))?;
                         self.start_map(frame, items, function.clone())?;
@@ -3813,7 +3832,8 @@ impl BytecodeVm {
             }
             return self.call_named(&qualified, &args, frame, true);
         };
-        let Some(Value::Function(function)) = object.methods.get(method).cloned() else {
+        let Some(ValueKind::Function(function)) = (object.methods.get(method).cloned()).kind()
+        else {
             return Err(Error::Runtime(
                 format!("Object '{object_name}' has no method '{method}'"),
                 self.span(),
@@ -4001,7 +4021,7 @@ impl BytecodeVm {
                     self.frames[frame].pending_list_call = None;
                     let value = match kind {
                         PendingListKind::Map | PendingListKind::Filter => Value::list(results),
-                        PendingListKind::Reduce => accumulator.unwrap_or(Value::Nothing),
+                        PendingListKind::Reduce => accumulator.unwrap_or(Value::Nothing()),
                     };
                     self.push(value);
                     return Ok(());
@@ -4012,7 +4032,7 @@ impl BytecodeVm {
                 let function = call.function.clone();
                 let args = match call.kind {
                     PendingListKind::Reduce => {
-                        vec![call.accumulator.clone().unwrap_or(Value::Nothing), item]
+                        vec![call.accumulator.clone().unwrap_or(Value::Nothing()), item]
                     }
                     PendingListKind::Map | PendingListKind::Filter => vec![item],
                 };
@@ -4092,7 +4112,7 @@ impl BytecodeVm {
             scope.insert("this".to_string(), receiver);
             scope.insert(
                 crate::value::THIS_TYPE_NAME.to_string(),
-                Value::Text(type_name),
+                Value::Text(Box::new(type_name)),
             );
             self.locals.push(scope);
         }
@@ -4102,7 +4122,7 @@ impl BytecodeVm {
         }
         self.locals.push(CapturedScope::new());
         for (index, param) in block.params.iter().enumerate() {
-            let value = args.get(index).cloned().unwrap_or(Value::Nothing);
+            let value = args.get(index).cloned().unwrap_or(Value::Nothing());
             self.locals
                 .last_mut()
                 .expect("a scope to bind into")
@@ -4124,7 +4144,7 @@ impl BytecodeVm {
     /// where the declaration is executed.
     fn make_function(&self, chunk: &Arc<Chunk>, path: &[u32], block: &Block) -> Value {
         let captured: Captured = self.locals.clone();
-        Value::Function(FunctionValue::new(
+        Value::Function(Box::new(FunctionValue::new(
             block.name.clone(),
             block.params.clone(),
             FunctionBody::Block {
@@ -4132,7 +4152,7 @@ impl BytecodeVm {
                 path: path.to_vec(),
             },
             Arc::new(captured),
-        ))
+        )))
     }
 
     /// `DEF_FUNCTION`: the closure whose body is `arg`'s block. The `STORE` the
@@ -4153,7 +4173,7 @@ impl BytecodeVm {
         // because that is how its members are published.
         if !self.frames[frame].globals_only {
             if let Some(scope) = self.locals.last_mut() {
-                scope.insert(block.name.clone(), Value::Nothing);
+                scope.insert(block.name.clone(), Value::Nothing());
             }
         }
         self.push(closure);
@@ -4683,7 +4703,7 @@ impl BytecodeVm {
             // word `error`, which is what it bound before either of them existed.
             let bound = match handler.catch_kind {
                 Some(_) => failure_value(failure),
-                None => Value::Text("error".to_string()),
+                None => Value::Text(Box::new("error".to_string())),
             };
             self.locals
                 .last_mut()
@@ -4945,7 +4965,7 @@ impl BytecodeVm {
         // read a module rather than fail on an unknown variable. The tree-walking
         // VM binds it under the same guard.
         if self.get_var(&name).is_none() {
-            self.set_global(name.clone(), Value::Nothing);
+            self.set_global(name.clone(), Value::Nothing());
         }
 
         self.advance(frame);
@@ -4962,7 +4982,7 @@ impl BytecodeVm {
             Some(next) if next.opcode == Opcode::Store
         );
         if self.get_var(&alias).is_none() {
-            self.push(Value::Nothing);
+            self.push(Value::Nothing());
         } else if follows {
             self.advance(frame);
         }

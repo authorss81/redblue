@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use redblue::bytecode::compile_source;
 use redblue::bytecode::vm::BytecodeVm;
-use redblue::{run_source_value, Span, Value};
+use redblue::{run_source_value, Span, Value, ValueKind};
 
 /// The tree-walking engine's value for `source`.
 #[track_caller]
@@ -466,14 +466,19 @@ fn value_depth(root: &Value) -> usize {
     let mut deepest = 0;
     while let Some((value, depth)) = pending.pop() {
         deepest = deepest.max(depth);
-        match value {
-            Value::List(items) => {
+        match (value).kind() {
+            ValueKind::List(items) => {
                 for item in items.iter() {
                     pending.push((item, depth + 1));
                 }
             }
-            Value::Record(fields) | Value::Object(_, fields) => {
+            ValueKind::Record(fields) => {
                 for field in fields.values() {
+                    pending.push((field, depth + 1));
+                }
+            }
+            ValueKind::Object(object) => {
+                for field in object.fields.values() {
                     pending.push((field, depth + 1));
                 }
             }
@@ -538,7 +543,7 @@ fn named_record(names: &[&str], values: Vec<Value>) -> Value {
             Value::list(
                 names
                     .iter()
-                    .map(|name| Value::Text((*name).to_string()))
+                    .map(|name| Value::Text(Box::new((*name).to_string())))
                     .collect(),
             ),
             Value::list(values),
@@ -591,7 +596,7 @@ fn forged_deque_at_cap() -> Value {
     named_record(
         &["kind", "front", "back"],
         vec![
-            Value::Text("deque".to_string()),
+            Value::Text(Box::new("deque".to_string())),
             Value::list(trees),
             Value::list(Vec::new()),
         ],
@@ -601,9 +606,9 @@ fn forged_deque_at_cap() -> Value {
 /// One field of a record value.
 #[track_caller]
 fn record_field<'a>(value: &'a Value, name: &str) -> &'a Value {
-    let fields = match value {
-        Value::Record(fields) => fields,
-        Value::Object(_, fields) => fields,
+    let fields = match (value).kind() {
+        ValueKind::Record(fields) => fields,
+        ValueKind::Object(object) => &object.fields,
         other => panic!("expected a record or object, got {other:?}"),
     };
     fields
@@ -622,13 +627,13 @@ fn deque_node_ids(deque: &Value) -> Vec<usize> {
 /// The identity of every tree node in a deque stack.
 #[track_caller]
 fn stack_node_ids(stack: &Value) -> Vec<usize> {
-    let Value::List(trees) = stack else {
+    let ValueKind::List(trees) = (stack).kind() else {
         panic!("a stack is a list of trees, got {stack:?}");
     };
     let mut ids = Vec::new();
     let mut pending = trees.iter().collect::<Vec<_>>();
     while let Some(node) = pending.pop() {
-        let Value::Record(fields) = node else {
+        let ValueKind::Record(fields) = (node).kind() else {
             panic!("a stack tree node is a record, got {node:?}");
         };
         ids.push(Arc::as_ptr(fields) as usize);
@@ -806,10 +811,10 @@ fn edge_a_deque_beats_a_list_work_queue_at_the_front() {
             .collect(),
     );
     let skipped = builtin_value("skip", &[list.clone(), Value::Number(1.0)]);
-    let Value::List(original) = &list else {
+    let ValueKind::List(original) = list.kind() else {
         unreachable!("Value::list builds a list")
     };
-    let Value::List(new_storage) = &skipped else {
+    let ValueKind::List(new_storage) = skipped.kind() else {
         panic!("skip must answer a list, got {skipped:?}");
     };
     assert!(
@@ -1003,7 +1008,7 @@ fn edge_a_deque_is_an_opaque_value_rather_than_a_forgeable_record() {
         ])],
     );
     assert!(
-        matches!(&deque, Value::Object(name, _) if name == "deque"),
+        matches!(deque.kind(), ValueKind::Object(object) if object.name == "deque"),
         "a deque must be an opaque value made by the module, not a record whose \
          trees a program can replace: {deque:?}"
     );
@@ -1031,17 +1036,17 @@ fn edge_an_object_named_deque_still_needs_the_kind_marker() {
             named_record(
                 &["kind", "front", "back"],
                 vec![
-                    Value::Text("not a deque".to_string()),
+                    Value::Text(Box::new("not a deque".to_string())),
                     Value::list(Vec::new()),
                     Value::list(Vec::new()),
                 ],
             ),
         ),
     ] {
-        let Value::Record(fields) = fields else {
+        let ValueKind::Record(fields) = (fields).kind() else {
             panic!("named_record builds a record")
         };
-        let forged = Value::object("deque".to_string(), (*fields).clone());
+        let forged = Value::object("deque".to_string(), (**fields).clone());
         let error = redblue::stdlib::builtin(Span::new(1, 1), "collections_pop_left", &[forged])
             .expect_err("an object named deque must still carry the kind marker");
         assert!(

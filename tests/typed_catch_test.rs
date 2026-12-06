@@ -21,7 +21,7 @@
 
 use redblue::bytecode::vm::BytecodeVm;
 use redblue::failure::KINDS;
-use redblue::{compile_source, Error, FailureKind, Value};
+use redblue::{compile_source, Error, FailureKind, Value, ValueKind};
 
 /// What one engine made of a program: the lines it printed, and either its value
 /// or the failure it reported.
@@ -746,8 +746,8 @@ fn the_failure_a_handler_binds_is_the_record_the_host_documents() {
     );
     let value = redblue::failure_value(&error);
 
-    let fields = match &value {
-        Value::Record(fields) => fields,
+    let fields = match value.kind() {
+        ValueKind::Record(fields) => fields,
         other => panic!("a failure must be bound as a record, got {other:?}"),
     };
     let names: Vec<&str> = fields.keys().map(String::as_str).collect();
@@ -756,10 +756,10 @@ fn the_failure_a_handler_binds_is_the_record_the_host_documents() {
         vec!["kind", "message", "line", "column"],
         "the fields and the order a program reads them in"
     );
-    assert_eq!(fields["kind"], Value::Text("Runtime".to_string()));
+    assert_eq!(fields["kind"], Value::Text(Box::new("Runtime".to_string())));
     assert_eq!(
         fields["message"],
-        Value::Text("Cannot add non-numbers".to_string())
+        Value::Text(Box::new("Cannot add non-numbers".to_string()))
     );
     assert_eq!(fields["line"], Value::Number(7.0));
     assert_eq!(fields["column"], Value::Number(5.0));
@@ -767,9 +767,9 @@ fn the_failure_a_handler_binds_is_the_record_the_host_documents() {
     // A failure with no position says so with zeroes, which is a line no source
     // file has, rather than leaving the fields out.
     let io = redblue::failure_value(&Error::Io("no such file".to_string()));
-    match &io {
-        Value::Record(fields) => {
-            assert_eq!(fields["kind"], Value::Text("Io".to_string()));
+    match io.kind() {
+        ValueKind::Record(fields) => {
+            assert_eq!(fields["kind"], Value::Text(Box::new("Io".to_string())));
             assert_eq!(fields["line"], Value::Number(0.0));
             assert_eq!(fields["column"], Value::Number(0.0));
         }
@@ -948,7 +948,7 @@ fn edge_a_typed_catch_changes_no_operand_shape_in_the_bytecode() {
     );
     assert_eq!(
         value,
-        Value::Nothing,
+        Value::Nothing(),
         "the program says its piece and stops"
     );
 }

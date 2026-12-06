@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use redblue::bytecode::vm::BytecodeVm;
-use redblue::{Error, Value};
+use redblue::{Error, Value, ValueKind};
 
 #[track_caller]
 fn eval(source: &str) -> Value {
@@ -31,7 +31,7 @@ fn eval_compiled(source: &str) -> Result<Value, Error> {
 }
 
 fn text(value: &str) -> Value {
-    Value::Text(value.to_string())
+    Value::Text(Box::new(value.to_string()))
 }
 
 fn list(items: Vec<Value>) -> Value {
@@ -132,7 +132,7 @@ catch error of Runtime problem
 end
 caught"#,
     );
-    let Value::Text(message) = value else {
+    let ValueKind::Text(message) = (value).kind() else {
         panic!("the handler did not answer a message: {value:?}");
     };
     assert!(
@@ -149,7 +149,7 @@ catch error of Runtime problem
 end
 caught"#,
     );
-    let Value::Text(message) = named else {
+    let ValueKind::Text(message) = (named).kind() else {
         panic!("the handler did not answer a message: {named:?}");
     };
     assert!(
@@ -171,7 +171,7 @@ catch error of Runtime problem
 end
 caught"#,
     );
-    let Value::Text(message) = value else {
+    let ValueKind::Text(message) = (value).kind() else {
         panic!("the handler did not answer a message: {value:?}");
     };
     assert!(
@@ -203,7 +203,10 @@ fn edge_regex_capture_out_of_bounds_and_non_participating_groups() {
         r#"set m to regex.match("a", "(a)|(b)")
 [m.groups[1], m.groups[2], regex.capture("a", "(a)|(b)", 2)]"#,
     );
-    assert_eq!(value, list(vec![text("a"), Value::Nothing, Value::Nothing]));
+    assert_eq!(
+        value,
+        list(vec![text("a"), Value::Nothing(), Value::Nothing()])
+    );
 }
 
 /// A pattern that occurs nowhere answers `nothing`, not a match record with an
@@ -216,7 +219,11 @@ fn edge_regex_match_answers_nothing_when_the_pattern_does_not_match() {
     );
     assert_eq!(
         value,
-        list(vec![Value::Nothing, Value::YesNo(true), Value::YesNo(true),])
+        list(vec![
+            Value::Nothing(),
+            Value::YesNo(true),
+            Value::YesNo(true),
+        ])
     );
 }
 

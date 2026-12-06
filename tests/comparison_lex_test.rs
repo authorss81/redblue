@@ -19,7 +19,7 @@ use std::process::Command;
 
 use redblue::lexer::{Lexer, Token, TokenKind};
 use redblue::parser::{parse, Statement};
-use redblue::{Error, Value};
+use redblue::{Error, Value, ValueKind};
 
 /// Scratch directory inside the project's own `target/tmp`, never the system
 /// temp dir, so nothing outside the checkout is touched. Each caller names its
@@ -685,7 +685,7 @@ fn edge_malformed_operator_sequences_are_reported_not_guessed() {
 #[test]
 fn edge_comparing_an_absent_record_key_orders_nothing_but_equals_it() {
     // Reading the absent key is `nothing`, which is the defined answer.
-    assert_eq!(eval("set r to {a: 1}\nr.missing"), Value::Nothing);
+    assert_eq!(eval("set r to {a: 1}\nr.missing"), Value::Nothing());
     // Ordering it is not defined, and says so.
     assert_runtime_error(
         "set r to {a: 1}\nr.missing > 0",
@@ -806,7 +806,7 @@ fn edge_ordering_is_total_over_the_extremes() {
                 ("==", &eq),
             ] {
                 assert!(
-                    matches!(result, Value::YesNo(_)),
+                    matches!((result).kind(), ValueKind::YesNo(_)),
                     "`{} {} {}` did not answer a yes/no, got {:?}",
                     a,
                     label,

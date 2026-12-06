@@ -219,8 +219,8 @@ pub fn reset_caches(value: &Value) {
 }
 
 fn reset_caches_in(value: &Value, seen: &mut std::collections::HashSet<usize>) {
-    match value {
-        Value::Function(function) => {
+    match value.kind() {
+        ValueKind::Function(function) => {
             if !seen.insert(function.id) {
                 return;
             }
@@ -231,13 +231,18 @@ fn reset_caches_in(value: &Value, seen: &mut std::collections::HashSet<usize>) {
                 }
             }
         }
-        Value::List(items) => {
+        ValueKind::List(items) => {
             for item in items.iter() {
                 reset_caches_in(item, seen);
             }
         }
-        Value::Record(fields) | Value::Object(_, fields) => {
+        ValueKind::Record(fields) => {
             for field in fields.values() {
+                reset_caches_in(field, seen);
+            }
+        }
+        ValueKind::Object(object) => {
+            for field in object.fields.values() {
                 reset_caches_in(field, seen);
             }
         }
@@ -311,8 +316,8 @@ pub fn finite_number(n: f64, span: Span) -> Result<f64> {
 /// are named in the failure. Silently skipping a loop whose bounds are text
 /// would leave the reader with a program that runs and does nothing.
 pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<f64> {
-    match value {
-        Value::Number(n) => Ok(*n),
+    match value.kind() {
+        ValueKind::Number(n) => Ok(*n),
         other => Err(Error::Runtime(
             format!(
                 "The '{}' value of a range loop must be a number, but it is {}",
@@ -332,8 +337,8 @@ pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<
 /// Both VMs call this, so a non-list iterable is the same clean `Runtime` error
 /// on either engine rather than zero silent turns.
 pub fn expect_for_each_list(value: Value, span: Span) -> Result<Shared<Vec<Value>>> {
-    match value {
-        Value::List(items) => Ok(items),
+    match value.kind() {
+        ValueKind::List(items) => Ok(items.clone()),
         other => Err(Error::Runtime(
             format!(
                 "The 'for each' loop needs a list to draw its values from, but it was given {}",
@@ -370,8 +375,8 @@ pub fn expect_for_each_list(value: Value, span: Span) -> Result<Shared<Vec<Value
 ///
 /// Both VMs call this, so a count cannot be read two ways.
 pub fn expect_repeat_count(value: &Value, span: Span) -> Result<i64> {
-    let count = match value {
-        Value::Number(n) => *n,
+    let count = match value.kind() {
+        ValueKind::Number(n) => *n,
         _ => return Ok(0),
     };
     let count = finite_number(count, span)?;
@@ -403,16 +408,23 @@ pub fn range_has_next(current: f64, end: f64, step: f64) -> bool {
     }
 }
 
+/// The variants a [`Value`] can hold.
+///
+/// This is the full tagged representation, and it is deliberately not the type
+/// a program or the VM stores. A [`Value`] is one machine word: a shared pointer
+/// to one of these, so every stack slot, list element and record field is eight
+/// bytes rather than the width of the widest payload. `ValueKind` exists only so
+/// the variant data has a home behind that pointer.
 #[derive(Debug, Clone)]
-pub enum Value {
+pub enum ValueKind {
     Nothing,
     Number(f64),
     Text(String),
     YesNo(bool),
     List(Shared<Vec<Value>>),
     Record(Shared<Fields>),
-    Object(String, Shared<Fields>),
-    Function(FunctionValue),
+    Object(Box<ObjectValue>),
+    Function(Box<FunctionValue>),
     Builtin(String),
     /// A timezone-naive calendar date and time.
     ///
@@ -420,12 +432,80 @@ pub enum Value {
     /// same wall-clock reading, so adding 24 hours is always one day and no
     /// daylight-saving transition can make an hour disappear. See SPEC.md §
     /// time for the stance.
-    Date(NaiveDateTime),
+    Date(Box<NaiveDateTime>),
     /// A signed span of time, as the difference between two dates.
-    Duration(TimeDelta),
+    Duration(Box<TimeDelta>),
     /// An exact base-10 number, for money and other values an `f64` cannot
     /// hold exactly. See [`crate::decimal`].
-    Decimal(Decimal),
+    Decimal(Box<Decimal>),
+}
+
+/// A Redblue runtime value: one machine word.
+///
+/// The variants live behind a shared pointer in [`ValueKind`], so
+/// `size_of::<Value>()` is the width of a pointer (eight bytes on the supported
+/// 64-bit targets) regardless of how wide an individual payload is. The handle
+/// is an [`Arc`] rather than a `Box` so reading a binding clones the handle: a
+/// refcount increment with no payload copy, whatever the variant. Copy-on-write
+/// is preserved by cloning the shared `ValueKind` through [`Arc::make_mut`]
+/// before the one writer, [`Value::append`], mutates it.
+///
+/// The trade-off is deliberate and measurable: constructing any value,
+/// including a scalar, allocates one `Arc` control block and `ValueKind`, while
+/// reading it is a refcount clone rather than the 112-byte copy the pre-phase
+/// inline enum performed. That is why the shipped benchmarks compare the whole
+/// tree against the pre-phase tree instead of assuming allocation alone decides
+/// the result; the raw alternating-run medians are in
+/// `docs/PERFORMANCE_HISTORY.md` §3. An `Rc` would remove the atomic traffic
+/// but cannot be used here: a [`crate::interpreter::Vm`] carrying `Value`s is
+/// moved to the sized interpreter thread, so `Value` must be `Send`.
+///
+/// Every constructor below is named after the variant it builds, so
+/// `Value::Number(1.0)` and `Value::Text(..)` read exactly as they did when
+/// `Value` was the enum itself.
+#[derive(Clone)]
+pub struct Value(Arc<ValueKind>);
+
+/// Lets a `match` on `Option<Value>` or `Option<&Value>` see the variants, so a
+/// pattern reads `Some(ValueKind::Text(..))` just as `Some(Value::Text(..))`
+/// did when `Value` was the enum itself.
+pub trait ValueKindOption {
+    type Output;
+    fn kind(self) -> Self::Output;
+}
+
+impl<'a> ValueKindOption for Option<&'a Value> {
+    type Output = Option<&'a ValueKind>;
+    fn kind(self) -> Self::Output {
+        self.map(Value::kind)
+    }
+}
+
+impl<'a> ValueKindOption for Option<&'a mut Value> {
+    type Output = Option<&'a mut ValueKind>;
+    fn kind(self) -> Self::Output {
+        self.map(Value::kind_mut)
+    }
+}
+
+impl ValueKindOption for Option<Value> {
+    type Output = Option<ValueKind>;
+    fn kind(self) -> Self::Output {
+        self.map(Value::into_kind)
+    }
+}
+
+/// An object's type name and its fields.
+///
+/// Behind a box so the [`Value`] enum stays small: the name is a `String` and
+/// the fields are shared, which would otherwise make every `Value` as wide as
+/// the widest object.
+#[derive(Debug, Clone)]
+pub struct ObjectValue {
+    /// The object's type name, spelled at its declaration.
+    pub name: String,
+    /// The object's fields, shared with every copy of the value.
+    pub fields: Shared<Fields>,
 }
 
 /// Value equality, with one exception to structural comparison: two deques
@@ -440,32 +520,32 @@ pub enum Value {
 /// is not a well-formed deque falls back to the structural rule below.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Value::Nothing, Value::Nothing) => true,
-            (Value::Number(left), Value::Number(right)) => left == right,
-            (Value::Text(left), Value::Text(right)) => left == right,
-            (Value::YesNo(left), Value::YesNo(right)) => left == right,
-            (Value::List(left), Value::List(right)) => left == right,
-            (Value::Record(left), Value::Record(right)) => left == right,
-            (Value::Object(name, fields), Value::Text(text)) => {
-                crate::path::object_text(name, fields) == Some(text.as_str())
+        match (self.kind(), other.kind()) {
+            (ValueKind::Nothing, ValueKind::Nothing) => true,
+            (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
+            (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
+            (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
+            (ValueKind::List(left), ValueKind::List(right)) => left == right,
+            (ValueKind::Record(left), ValueKind::Record(right)) => left == right,
+            (ValueKind::Object(object), ValueKind::Text(text)) => {
+                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
             }
-            (Value::Text(text), Value::Object(name, fields)) => {
-                crate::path::object_text(name, fields) == Some(text.as_str())
+            (ValueKind::Text(text), ValueKind::Object(object)) => {
+                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
             }
-            (Value::Object(left_name, left_fields), Value::Object(right_name, right_fields)) => {
-                if left_name == "deque" && right_name == "deque" {
+            (ValueKind::Object(left), ValueKind::Object(right)) => {
+                if left.name == "deque" && right.name == "deque" {
                     if let Some(equal) = crate::runtime::deques_equal(self, other) {
                         return equal;
                     }
                 }
-                left_name == right_name && left_fields == right_fields
+                left.name == right.name && left.fields == right.fields
             }
-            (Value::Function(left), Value::Function(right)) => left == right,
-            (Value::Builtin(left), Value::Builtin(right)) => left == right,
-            (Value::Date(left), Value::Date(right)) => left == right,
-            (Value::Duration(left), Value::Duration(right)) => left == right,
-            (Value::Decimal(left), Value::Decimal(right)) => left == right,
+            (ValueKind::Function(left), ValueKind::Function(right)) => left == right,
+            (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
+            (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
+            (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
+            (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
             _ => false,
         }
     }
@@ -497,7 +577,117 @@ pub type Shared<T> = std::sync::Arc<T>;
 /// and the VMs keep it out of a session's user-visible names.
 pub(crate) const THIS_TYPE_NAME: &str = "\u{0}this_type";
 
+#[allow(non_snake_case)]
 impl Value {
+    /// The variant this value holds, borrowed.
+    pub fn kind(&self) -> &ValueKind {
+        &self.0
+    }
+
+    /// The variant this value holds, mutably.
+    ///
+    /// The handle is shared, so this copies the variant first when another
+    /// handle still refers to it. That is what keeps a write through one binding
+    /// from reaching a clone, and it is why the only writer goes through
+    /// [`Value::append`] rather than holding onto a `&mut` across a read.
+    pub fn kind_mut(&mut self) -> &mut ValueKind {
+        Arc::make_mut(&mut self.0)
+    }
+
+    /// The variants a slice of values holds, borrowed in order.
+    ///
+    /// Slice patterns need a slice of the same element type, and the variants
+    /// are behind each value's pointer, so this collects their borrows. The
+    /// original slice stays available for bindings that need a `&Value`.
+    pub(crate) fn kinds(values: &[Value]) -> Vec<&ValueKind> {
+        values.iter().map(Value::kind).collect()
+    }
+
+    /// Wraps a variant behind the one-word handle.
+    pub fn from_kind(kind: ValueKind) -> Value {
+        Value(Arc::new(kind))
+    }
+
+    /// The variant this value holds, moved out of the handle.
+    ///
+    /// When this value holds the last handle the variant moves without copying.
+    /// When another handle still shares it the variant is cloned, because the
+    /// caller asked to own one and the other binding must keep its value.
+    pub fn into_kind(self) -> ValueKind {
+        match Arc::try_unwrap(self.0) {
+            Ok(kind) => kind,
+            Err(shared) => (*shared).clone(),
+        }
+    }
+
+    /// The `nothing` value.
+    pub fn Nothing() -> Value {
+        Value::from_kind(ValueKind::Nothing)
+    }
+
+    /// A number, as a `f64`.
+    pub fn Number(number: f64) -> Value {
+        Value::from_kind(ValueKind::Number(number))
+    }
+
+    /// A text value.
+    ///
+    /// The public constructor still takes a `Box` so every existing caller
+    /// keeps its signature, but the boxed `ValueKind` already owns the string:
+    /// unwrapping the box here stores the `String` directly in the variant and
+    /// avoids the extra `Box<String>` indirection inside the handle.
+    pub fn Text(text: Box<String>) -> Value {
+        Value::from_kind(ValueKind::Text(*text))
+    }
+
+    /// A `yes`/`no` value.
+    pub fn YesNo(flag: bool) -> Value {
+        Value::from_kind(ValueKind::YesNo(flag))
+    }
+
+    /// A list backed by shared storage.
+    pub fn List(items: Shared<Vec<Value>>) -> Value {
+        Value::from_kind(ValueKind::List(items))
+    }
+
+    /// A record backed by shared storage.
+    pub fn Record(fields: Shared<Fields>) -> Value {
+        Value::from_kind(ValueKind::Record(fields))
+    }
+
+    /// An object payload.
+    pub fn Object(object: Box<ObjectValue>) -> Value {
+        Value::from_kind(ValueKind::Object(object))
+    }
+
+    /// A function payload.
+    pub fn Function(function: Box<FunctionValue>) -> Value {
+        Value::from_kind(ValueKind::Function(function))
+    }
+
+    /// A builtin's name.
+    ///
+    /// As with [`Value::Text`], the box is unwrapped because the shared
+    /// `ValueKind` already provides the indirection.
+    pub fn Builtin(name: Box<String>) -> Value {
+        Value::from_kind(ValueKind::Builtin(*name))
+    }
+
+    /// A calendar date and time.
+    pub fn Date(date: Box<NaiveDateTime>) -> Value {
+        Value::from_kind(ValueKind::Date(date))
+    }
+
+    /// A span of time.
+    pub fn Duration(duration: Box<TimeDelta>) -> Value {
+        Value::from_kind(ValueKind::Duration(duration))
+    }
+
+    /// An exact base-10 number.
+    pub fn Decimal(decimal: Box<Decimal>) -> Value {
+        Value::from_kind(ValueKind::Decimal(decimal))
+    }
+
     /// A list holding `items`.
     pub fn list(items: Vec<Value>) -> Value {
         Value::List(Shared::new(items))
@@ -510,7 +700,10 @@ impl Value {
 
     /// An object of type `name` holding `fields`.
     pub fn object(name: String, fields: Fields) -> Value {
-        Value::Object(name, Shared::new(fields))
+        Value::Object(Box::new(ObjectValue {
+            name,
+            fields: Shared::new(fields),
+        }))
     }
 
     /// Appends `value` to this list if it is a list, growing the storage in
@@ -523,8 +716,8 @@ impl Value {
     /// grow a list another binding can see, which is what makes sharing the
     /// storage invisible.
     pub fn append(&mut self, value: Value) -> bool {
-        match self {
-            Value::List(items) => {
+        match self.kind_mut() {
+            ValueKind::List(items) => {
                 Shared::make_mut(items).push(value);
                 true
             }
@@ -545,11 +738,28 @@ pub(crate) fn date_text(date: NaiveDateTime) -> String {
     date.format("%Y-%m-%d %H:%M:%S%.f").to_string()
 }
 
+/// Debug prints the variant directly, `Nothing` rather than `Value(Nothing)`.
+///
+/// `Value` used to be the enum itself, so its derived `Debug` rendered the
+/// variant name. It is now a one-word handle, and delegating keeps that output
+/// identical for every caller that renders a `Value` with `{:?}`.
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.kind().fmt(f)
+    }
+}
+
+impl fmt::Display for ValueKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Value::Nothing => write!(f, "nothing"),
-            Value::Number(n) => {
+            ValueKind::Nothing => write!(f, "nothing"),
+            ValueKind::Number(n) => {
                 if let Some(text) = non_finite_display(*n) {
                     write!(f, "{}", text)
                 } else if n.fract() == 0.0 && n.abs() <= MAX_EXACT_INT {
@@ -558,34 +768,34 @@ impl fmt::Display for Value {
                     write!(f, "{}", n)
                 }
             }
-            Value::Text(s) => write!(f, "{}", s),
-            Value::YesNo(b) => write!(f, "{}", if *b { "yes" } else { "no" }),
-            Value::List(items) => {
+            ValueKind::Text(s) => write!(f, "{}", s),
+            ValueKind::YesNo(b) => write!(f, "{}", if *b { "yes" } else { "no" }),
+            ValueKind::List(items) => {
                 let items: Vec<String> = items.iter().map(|v| v.to_string()).collect();
                 write!(f, "[{}]", items.join(", "))
             }
-            Value::Record(fields) => {
+            ValueKind::Record(fields) => {
                 let fields: Vec<String> = fields
                     .iter()
                     .map(|(k, v)| format!("{}: {}", k, v))
                     .collect();
                 write!(f, "{{{}}}", fields.join(", "))
             }
-            Value::Function(function) => write!(f, "<function {}>", function.name),
-            Value::Builtin(name) => write!(f, "<builtin {}>", name),
-            Value::Object(name, fields) => {
-                if let Some(text) = crate::matrix::text(name, fields) {
+            ValueKind::Function(function) => write!(f, "<function {}>", function.name),
+            ValueKind::Builtin(name) => write!(f, "<builtin {}>", name),
+            ValueKind::Object(object) => {
+                if let Some(text) = crate::matrix::text(&object.name, &object.fields) {
                     write!(f, "{}", text)
                 } else {
-                    match crate::path::object_text(name, fields) {
+                    match crate::path::object_text(&object.name, &object.fields) {
                         Some(text) => write!(f, "{}", text),
                         None => write!(f, "<object>"),
                     }
                 }
             }
-            Value::Date(date) => write!(f, "{}", date_text(*date)),
-            Value::Duration(duration) => write!(f, "{}", display_duration(*duration)),
-            Value::Decimal(decimal) => write!(f, "{}", decimal),
+            ValueKind::Date(date) => write!(f, "{}", date_text(**date)),
+            ValueKind::Duration(duration) => write!(f, "{}", display_duration(**duration)),
+            ValueKind::Decimal(decimal) => write!(f, "{}", decimal),
         }
     }
 }
@@ -635,10 +845,13 @@ fn display_duration(duration: TimeDelta) -> String {
 impl Value {
     /// Wraps `n` as a `Value::Number`, refusing the values that are not finite.
     ///
-    /// This is the one door every computed number goes through, so `NaN`,
-    /// `infinity` and `-infinity` cannot enter `Value::Number` silently:
-    /// `5 % 0` and `1e308 * 1e308` are `Runtime` errors rather than values
-    /// that print as `not a number` and compare false against everything.
+    /// This is the guarded door every computed number goes through, so `NaN`,
+    /// `infinity` and `-infinity` cannot enter a value silently: `5 % 0` and
+    /// `1e308 * 1e308` are `Runtime` errors rather than values that print as
+    /// `not a number` and compare false against everything. [`Value::Number`] is
+    /// the raw variant constructor and does not re-check, which is what lets a
+    /// Rust caller or a boundary test round-trip a non-finite float; a program's
+    /// computed numbers never take that path.
     pub fn number(n: f64, span: Span) -> Result<Value> {
         finite_number(n, span).map(Value::Number)
     }
@@ -646,40 +859,56 @@ impl Value {
     /// The name `type_of` reports, and the name a `Runtime` error quotes when
     /// it has to say what it was handed instead of the type it wanted.
     pub fn type_name(&self) -> &'static str {
+        self.kind().type_name()
+    }
+
+    pub fn is_truthy(&self) -> bool {
+        self.kind().is_truthy()
+    }
+}
+
+#[allow(non_snake_case)]
+impl ValueKind {
+    /// The name `type_of` reports for a variant.
+    pub fn type_name(&self) -> &'static str {
         match self {
-            Value::Nothing => "nothing",
-            Value::Number(_) => "number",
-            Value::Text(_) => "text",
-            Value::YesNo(_) => "yes/no",
-            Value::List(_) => "list",
-            Value::Record(_) => "record",
-            Value::Object(name, fields) if crate::matrix::is_matrix(name, fields) => "matrix",
-            Value::Object(name, fields) if crate::path::object_text(name, fields).is_some() => {
+            ValueKind::Nothing => "nothing",
+            ValueKind::Number(_) => "number",
+            ValueKind::Text(_) => "text",
+            ValueKind::YesNo(_) => "yes/no",
+            ValueKind::List(_) => "list",
+            ValueKind::Record(_) => "record",
+            ValueKind::Object(object) if crate::matrix::is_matrix(&object.name, &object.fields) => {
+                "matrix"
+            }
+            ValueKind::Object(object)
+                if crate::path::object_text(&object.name, &object.fields).is_some() =>
+            {
                 "path"
             }
-            Value::Object(_, _) => "object",
-            Value::Function(_) => "function",
-            Value::Builtin(_) => "builtin",
-            Value::Date(_) => "date",
-            Value::Duration(_) => "duration",
-            Value::Decimal(_) => "decimal",
+            ValueKind::Object(_) => "object",
+            ValueKind::Function(_) => "function",
+            ValueKind::Builtin(_) => "builtin",
+            ValueKind::Date(_) => "date",
+            ValueKind::Duration(_) => "duration",
+            ValueKind::Decimal(_) => "decimal",
         }
     }
 
     pub fn is_truthy(&self) -> bool {
         match self {
-            Value::Nothing => false,
-            Value::YesNo(b) => *b,
-            Value::Number(n) => *n != 0.0,
-            Value::Text(s) => !s.is_empty(),
-            Value::List(items) => !items.is_empty(),
-            Value::Record(_) => true,
-            Value::Object(_, _) => true,
-            Value::Function(_) => true,
-            Value::Builtin(_) => true,
-            Value::Date(_) => true,
-            Value::Duration(_) => true,
-            Value::Decimal(decimal) => !decimal.is_zero(),
+            ValueKind::Nothing => false,
+            ValueKind::YesNo(b) => *b,
+            ValueKind::Number(n) => *n != 0.0,
+            ValueKind::Text(s) => !s.is_empty(),
+            ValueKind::List(items) => !items.is_empty(),
+            ValueKind::Record(_) => true,
+            ValueKind::Object(_) => true,
+            ValueKind::Function(_) => true,
+            ValueKind::Builtin(_) => true,
+            ValueKind::Date(_) => true,
+            ValueKind::Duration(_) => true,
+            ValueKind::Decimal(decimal) => !decimal.is_zero(),
         }
     }
 }

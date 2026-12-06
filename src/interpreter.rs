@@ -16,8 +16,8 @@ use crate::stdlib;
 use crate::testing::coverage::Coverage;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
-    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Value,
-    THIS_TYPE_NAME,
+    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Value, ValueKind,
+    ValueKindOption, THIS_TYPE_NAME,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1070,8 +1070,8 @@ impl Vm {
     /// a function: a builtin has no body to read, and a caller that reached a
     /// builtin reads [`stdlib::EFFECTFUL_BUILTINS`] instead.
     pub fn function_body(&self, name: &str) -> Option<&FunctionBody> {
-        match self.get_var_ref(name) {
-            Some(Value::Function(function)) => Some(&function.body),
+        match (self.get_var_ref(name)).kind() {
+            Some(ValueKind::Function(function)) => Some(&function.body),
             _ => None,
         }
     }
@@ -1249,7 +1249,7 @@ impl Vm {
         let bound = match variable {
             Some(variable) => {
                 self.declare(variable);
-                self.set_var(variable, value.unwrap_or(Value::Nothing))
+                self.set_var(variable, value.unwrap_or(Value::Nothing()))
             }
             None => Ok(()),
         };
@@ -1494,7 +1494,7 @@ impl Vm {
                 if crate::stdlib::member_resolves(module, member) {
                     members.insert(
                         (*member).to_string(),
-                        Value::Builtin(format!("{module}.{member}")),
+                        Value::Builtin(Box::new(format!("{module}.{member}"))),
                     );
                 }
             }
@@ -1551,9 +1551,9 @@ impl Vm {
     /// shape when the expression names one of them; without a matching hint an
     /// ambiguous shape is a plain record rather than a guess.
     pub fn object_type_of_value(&self, value: &Value, hint: Option<&str>) -> Option<String> {
-        match value {
-            Value::Object(name, _) => Some(name.clone()),
-            Value::Record(fields) => {
+        match (value).kind() {
+            ValueKind::Object(object) => Some(object.name.clone()),
+            ValueKind::Record(fields) => {
                 let mut matches: Vec<&String> = self
                     .context
                     .objects
@@ -1624,7 +1624,7 @@ impl Vm {
     pub fn user_functions(&self) -> Vec<String> {
         self.user_names()
             .into_iter()
-            .filter(|name| matches!(self.user_value(name), Some(Value::Function(_))))
+            .filter(|name| matches!((self.user_value(name)).kind(), Some(ValueKind::Function(_))))
             .collect()
     }
 
@@ -1864,7 +1864,7 @@ impl Vm {
             // out of an abrupt exit.
             self.record_declared_module(name);
             self.context.declared_modules.remove(name);
-            return Ok(Value::Nothing);
+            return Ok(Value::Nothing());
         }
 
         self.record_declared_module(name);
@@ -1874,7 +1874,7 @@ impl Vm {
         if !self.context.module_aliases.contains_key(name) {
             self.set_module_alias(name.to_string(), name.to_string());
         }
-        Ok(Value::Nothing)
+        Ok(Value::Nothing())
     }
 
     pub fn run(&mut self, program: &Program) -> Result<Value> {
@@ -1942,7 +1942,7 @@ impl Vm {
                 reset_caches(method);
             }
         }
-        let mut result = Value::Nothing;
+        let mut result = Value::Nothing();
 
         for statement in &program.statements {
             result = self.execute_statement(statement)?;
@@ -1969,12 +1969,12 @@ impl Vm {
     /// changes a global — a counter, a registry — is written to do.
     fn make_function(&self, name: &str, params: &[String], body: &[Stmt]) -> Value {
         let captured: Captured = self.locals.clone();
-        Value::Function(FunctionValue::new(
+        Value::Function(Box::new(FunctionValue::new(
             name.to_string(),
             params.to_vec(),
             FunctionBody::Statements(Arc::new(body.to_vec())),
             Arc::new(captured),
-        ))
+        )))
     }
 
     fn get_var(&self, name: &str) -> Option<Value> {
@@ -2317,7 +2317,7 @@ impl Vm {
 
     fn declare(&mut self, name: &str) {
         if let Some(scope) = self.locals.last_mut() {
-            scope.insert(name.to_string(), Value::Nothing);
+            scope.insert(name.to_string(), Value::Nothing());
         }
     }
 
@@ -2490,7 +2490,7 @@ impl Vm {
                 let line = value.to_string();
                 self.charge_output(&line)?;
                 self.output.push(line);
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Print(expr) => {
                 let value = self.evaluate(expr)?;
@@ -2505,12 +2505,12 @@ impl Vm {
                 if !self.asking_a_question {
                     crate::wasm::emit(&value.to_string());
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Set { name, value } => {
                 let val = self.evaluate(value)?;
                 self.set_var(name, val)?;
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::SetMultiple { names, values } => {
                 let mut evaluated = Vec::with_capacity(values.len());
@@ -2544,12 +2544,12 @@ impl Vm {
                 for (name, val) in names.iter().rev().zip(evaluated.into_iter().rev()) {
                     self.set_var(name, val)?;
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Constant { name, value } => {
                 let val = self.evaluate(value)?;
                 self.bind_constant(name, val)?;
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::SetProperty {
                 object,
@@ -2557,11 +2557,11 @@ impl Vm {
                 value,
             } => {
                 let val = self.evaluate(value)?;
-                if let Some(Value::Record(mut fields)) = self.get_var(object) {
+                if let Some(ValueKind::Record(mut fields)) = (self.get_var(object)).kind() {
                     std::sync::Arc::make_mut(&mut fields).insert(property.clone(), val);
                     self.set_var(object, Value::Record(fields))?;
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::If {
                 condition,
@@ -2582,7 +2582,7 @@ impl Vm {
                     self.record_branch(line, column, 1);
                     self.run_block(else_branch)?;
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Unless { condition, body } => {
                 // The body is taken exactly when the condition is false, so a
@@ -2604,7 +2604,7 @@ impl Vm {
                 } else {
                     self.record_branch(line, column, 1);
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::ForEach {
                 variable,
@@ -2622,7 +2622,7 @@ impl Vm {
                         break;
                     }
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::ForRange {
                 variable,
@@ -2666,7 +2666,7 @@ impl Vm {
                     // would put an infinity in the loop variable.
                     i = finite_number(i + step, self.span())?;
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Repeat { count, body } => {
                 let count_val = self.evaluate(count)?;
@@ -2684,7 +2684,7 @@ impl Vm {
                         break;
                     }
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             // `repeat ... until <condition>`: the body has its turn and the
             // condition is read afterwards, so the first turn is one whatever
@@ -2716,7 +2716,7 @@ impl Vm {
                         break;
                     }
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::While { condition, body } => {
                 let mut loop_iterations = 0;
@@ -2728,29 +2728,29 @@ impl Vm {
                         break;
                     }
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Break => {
                 self.break_statements += 1;
                 self.raise_loop_control("break", LoopControl::Break)?;
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Skip => {
                 self.skip_statements += 1;
                 self.raise_loop_control("skip", LoopControl::Skip)?;
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Return(expr) | Statement::GiveBack(expr) => {
                 let value = match expr {
                     Some(e) => self.evaluate(e)?,
-                    None => Value::Nothing,
+                    None => Value::Nothing(),
                 };
                 // At the top level there is no function to leave, so the value
                 // stays the statement's own and the program carries on exactly
                 // as it did before this statement could unwind.
                 if self.call_depth > 0 {
                     self.return_value = Some(value);
-                    Ok(Value::Nothing)
+                    Ok(Value::Nothing())
                 } else {
                     Ok(value)
                 }
@@ -2766,16 +2766,16 @@ impl Vm {
                 // that declares a cached function cannot grow an unreachable
                 // cache per turn. A closure that escaped keeps its own memory
                 // because the clone it escaped as shares this value's cache.
-                let function = match (cache, self.make_function(name, params, body)) {
-                    (Some(capacity), Value::Function(function)) => {
-                        Value::Function(function.with_cache(*capacity))
+                let function = match (cache, (self.make_function(name, params, body)).into_kind()) {
+                    (Some(capacity), ValueKind::Function(function)) => {
+                        Value::Function(Box::new((*function).with_cache(*capacity)))
                     }
-                    (_, function) => function,
+                    (_, function) => Value::from_kind(function),
                 };
                 self.declare(name);
                 self.set_var(name, function)?;
 
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Method {
                 name,
@@ -2784,14 +2784,14 @@ impl Vm {
                 cache,
                 ..
             } => {
-                let method = match (cache, self.make_function(name, params, body)) {
-                    (Some(capacity), Value::Function(function)) => {
-                        Value::Function(function.with_cache(*capacity))
+                let method = match (cache, (self.make_function(name, params, body)).into_kind()) {
+                    (Some(capacity), ValueKind::Function(function)) => {
+                        Value::Function(Box::new((*function).with_cache(*capacity)))
                     }
-                    (_, method) => method,
+                    (_, method) => Value::from_kind(method),
                 };
                 self.set_var(name, method)?;
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Has { name, .. } => Err(Error::Runtime(
                 format!("'has {name}' is only valid inside an object declaration"),
@@ -2820,7 +2820,7 @@ impl Vm {
                 // same as catch_var being Some: `catch` with no name binding parses
                 // to catch_var == None with a non-empty body. Testing the Option
                 // therefore (a) never ran a bare catch and (b) fell through to
-                // `Ok(Value::Nothing)` below, silently swallowing the error. A
+                // `Ok(Value::Nothing())` below, silently swallowing the error. A
                 // swallowed error is the interpreter lying about what happened.
                 let has_catch = catch_var.is_some() || !catch_body.is_empty();
 
@@ -2863,14 +2863,14 @@ impl Vm {
                         if self.loop_control.is_none() && self.return_value.is_none() {
                             return Err(failure);
                         }
-                        return Ok(Value::Nothing);
+                        return Ok(Value::Nothing());
                     }
                     self.run_catch_body(*catch_kind, catch_var.as_deref(), &failure, catch_body)?;
                 }
 
                 self.run_finally_body(finally_body)?;
 
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Import(items) => {
                 for item in items {
@@ -2943,22 +2943,22 @@ impl Vm {
                     // already holds is that program's, and an import does not
                     // take it over.
                     if self.get_var(&item.name).is_none() {
-                        self.bind_module_name(&item.name, Value::Nothing)?;
+                        self.bind_module_name(&item.name, Value::Nothing())?;
                     }
                     if self.get_var(&target_name).is_none() {
-                        self.bind_module_name(&target_name, Value::Nothing)?;
+                        self.bind_module_name(&target_name, Value::Nothing())?;
                     }
                 }
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Module { name, body } => self.declare_module(name, body),
             // An `export` outside a module declaration publishes nothing: there
             // is no module for it to publish into.
-            Statement::Export { .. } => Ok(Value::Nothing),
+            Statement::Export { .. } => Ok(Value::Nothing()),
             Statement::Test { name: _, body } => {
                 // Execute test body
                 self.run_block(body)?;
-                Ok(Value::Nothing)
+                Ok(Value::Nothing())
             }
             Statement::Expr(expr) => self.evaluate(expr),
         }
@@ -2985,7 +2985,7 @@ impl Vm {
     ) -> Result<()> {
         let bound = match catch_kind {
             Some(_) => failure_value(failure),
-            None => Value::Text("error".to_string()),
+            None => Value::Text(Box::new("error".to_string())),
         };
         let scope_base = self.locals.len();
         self.push_scope();
@@ -3057,7 +3057,7 @@ impl Vm {
     /// caller to hand over, rather than returned here, so that every block in
     /// the language stops at one and none of them can swallow it.
     fn execute_statements(&mut self, statements: &[Stmt]) -> Result<Value> {
-        let mut result = Value::Nothing;
+        let mut result = Value::Nothing();
         for stmt in statements {
             result = self.execute_statement(stmt)?;
             if self.loop_control.is_some() || self.return_is_pending() {
@@ -3083,9 +3083,9 @@ impl Vm {
     fn evaluate(&mut self, expr: &Expr) -> Result<Value> {
         match expr {
             Expr::Number(n) => Value::number(*n, self.span()),
-            Expr::Text(s) => Ok(Value::Text(s.clone())),
+            Expr::Text(s) => Ok(Value::Text(Box::new(s.clone()))),
             Expr::YesNo(b) => Ok(Value::YesNo(*b)),
-            Expr::Nothing => Ok(Value::Nothing),
+            Expr::Nothing => Ok(Value::Nothing()),
             Expr::Variable(name, _) => self.get_var(name).ok_or_else(|| {
                 if name == "$_" {
                     Error::Runtime(
@@ -3129,7 +3129,7 @@ impl Vm {
                 for part in parts {
                     result.push_str(&self.evaluate(part)?.to_string());
                 }
-                Ok(Value::Text(result))
+                Ok(Value::Text(Box::new(result)))
             }
             Expr::List(items) => {
                 let values: Result<Vec<Value>> = items.iter().map(|i| self.evaluate(i)).collect();
@@ -3182,7 +3182,7 @@ impl Vm {
                         {
                             return Err(failure);
                         }
-                        Ok(Value::Nothing)
+                        Ok(Value::Nothing())
                     }
                 }
             }
@@ -3190,7 +3190,7 @@ impl Vm {
                 let a = self.evaluate(actual)?;
                 let e = self.evaluate(expected)?;
                 match crate::testing::assertions::assert_values_equal(&e, &a) {
-                    Ok(()) => Ok(Value::Nothing),
+                    Ok(()) => Ok(Value::Nothing()),
                     Err(failure) => {
                         self.expectation_failure = Some(failure.clone());
                         self.assertions_failed += 1;
@@ -3231,7 +3231,7 @@ impl Vm {
             // spelling — these are ordinary identifiers. The declaration wins,
             // as it did before the utilities were stored under this name; only a
             // call with nothing declared behind it is refused.
-            if let Some(Value::Function(function)) = self.get_var(name) {
+            if let Some(ValueKind::Function(function)) = (self.get_var(name)).kind() {
                 return self.call_user_function(name, &function, args);
             }
             return Err(Error::Runtime(
@@ -3260,7 +3260,7 @@ impl Vm {
             let span = self.span();
             let target = runtime::append_target(span, args)?;
             runtime::append_through(span, target, self.get_var_mut(target), args[1].clone())?;
-            return Ok(Value::Nothing);
+            return Ok(Value::Nothing());
         }
         // `stdlib::builtin` is the one place a builtin name resolves, so a name
         // answered here cannot be missing from the bytecode VM. `runtime::builtin`
@@ -3286,8 +3286,8 @@ impl Vm {
         if let Some(value) = stdlib::builtin(self.span(), stdlib::resolve(name), args)? {
             return Ok(value);
         }
-        match self.get_var(name) {
-            Some(Value::Function(function)) => self.call_user_function(name, &function, args),
+        match (self.get_var(name)).kind() {
+            Some(ValueKind::Function(function)) => self.call_user_function(name, &function, args),
             _ => Err(Error::Runtime(
                 format!("Unknown function '{}'", name),
                 self.span(),
@@ -3315,7 +3315,13 @@ impl Vm {
     /// first argument that is not a list is refused here, because that is the
     /// receiver and no argument check could describe it.
     fn map_builtin(&mut self, args: &[Value]) -> Result<Value> {
-        let [Value::List(items), rest @ ..] = args else {
+        let [first, rest @ ..] = args else {
+            return Err(Error::Runtime(
+                "map requires a list and a function".to_string(),
+                self.span(),
+            ));
+        };
+        let ValueKind::List(items) = first.kind() else {
             return Err(Error::Runtime(
                 "map requires a list and a function".to_string(),
                 self.span(),
@@ -3357,7 +3363,13 @@ impl Vm {
     /// is untouched; a failure inside the predicate fails the whole call before
     /// any partial answer can be returned.
     fn filter_builtin(&mut self, args: &[Value]) -> Result<Value> {
-        let [Value::List(items), rest @ ..] = args else {
+        let [first, rest @ ..] = args else {
+            return Err(Error::Runtime(
+                "filter requires a list and a function".to_string(),
+                self.span(),
+            ));
+        };
+        let ValueKind::List(items) = first.kind() else {
             return Err(Error::Runtime(
                 "filter requires a list and a function".to_string(),
                 self.span(),
@@ -3387,7 +3399,13 @@ impl Vm {
     /// shape, so the documented reducer-first order wins: the first function is
     /// the reducer and the second is the start value.
     fn reduce_builtin(&mut self, args: &[Value]) -> Result<Value> {
-        let [Value::List(items), rest @ ..] = args else {
+        let [first, rest @ ..] = args else {
+            return Err(Error::Runtime(
+                "reduce requires a list and a function".to_string(),
+                self.span(),
+            ));
+        };
+        let ValueKind::List(items) = first.kind() else {
             return Err(Error::Runtime(
                 "reduce requires a list and a function".to_string(),
                 self.span(),
@@ -3434,10 +3452,12 @@ impl Vm {
         let args = arg_values?;
 
         let name = match receiver {
-            Expr::Variable(name, _) if name == "this" => match self.get_var(THIS_TYPE_NAME) {
-                Some(Value::Text(type_name)) => type_name,
-                _ => name.clone(),
-            },
+            Expr::Variable(name, _) if name == "this" => {
+                match (self.get_var(THIS_TYPE_NAME)).kind() {
+                    Some(ValueKind::Text(type_name)) => type_name.clone(),
+                    _ => name.clone(),
+                }
+            }
             Expr::Variable(name, _) => name.clone(),
             _ => {
                 let this = self.evaluate(receiver)?;
@@ -3445,10 +3465,10 @@ impl Vm {
                 // and a list is the one receiver that is not an object and still
                 // has a method. Every other receiver is still the error below.
                 if method == "map" {
-                    if let Value::List(items) = this {
+                    if let ValueKind::List(items) = this.kind() {
                         let function = stdlib::map_function(&args)
                             .map_err(|message| Error::Runtime(message, self.span()))?;
-                        return self.apply_map(&items, function);
+                        return self.apply_map(items, function);
                     }
                 }
                 return Err(Error::Runtime(
@@ -3515,7 +3535,7 @@ impl Vm {
                     // bound to a list and called as `list.map(f)` is `list_map`
                     // with one argument, and stays the refusal that says so.
                     if method == "map" {
-                        if let Some(Value::List(items)) = self.get_var(&name) {
+                        if let Some(ValueKind::List(items)) = (self.get_var(&name)).kind() {
                             let function = stdlib::map_function(&args)
                                 .map_err(|message| Error::Runtime(message, self.span()))?;
                             return self.apply_map(&items, function);
@@ -3530,8 +3550,8 @@ impl Vm {
             }
         };
 
-        let function = match object.methods.get(method) {
-            Some(Value::Function(function)) => function.clone(),
+        let function = match (object.methods.get(method)).kind() {
+            Some(ValueKind::Function(function)) => function.clone(),
             Some(_) | None => {
                 return Err(Error::Runtime(
                     format!("Object '{name}' has no method '{method}'"),
@@ -3545,7 +3565,7 @@ impl Vm {
         self.declare("this");
         self.set_var("this", this)?;
         self.declare(THIS_TYPE_NAME);
-        self.set_var(THIS_TYPE_NAME, Value::Text(name.clone()))?;
+        self.set_var(THIS_TYPE_NAME, Value::Text(Box::new(name.clone())))?;
         let result = self.call_user_function(method, &function, &args);
         self.pop_scope();
         result
@@ -3588,7 +3608,7 @@ impl Vm {
                     self.record_line(stmt.span.line);
                     let value = match default {
                         Some(expr) => self.evaluate(expr)?,
-                        None => Value::Nothing,
+                        None => Value::Nothing(),
                     };
                     fields.insert(field.clone(), value);
                 }
@@ -3600,11 +3620,14 @@ impl Vm {
                     ..
                 } => {
                     self.record_line(stmt.span.line);
-                    let function = match (cache, self.make_function(method, params, body)) {
-                        (Some(capacity), Value::Function(function)) => {
-                            Value::Function(function.with_cache(*capacity))
+                    let function = match (
+                        cache,
+                        (self.make_function(method, params, body)).into_kind(),
+                    ) {
+                        (Some(capacity), ValueKind::Function(function)) => {
+                            Value::Function(Box::new((*function).with_cache(*capacity)))
                         }
-                        (_, function) => function,
+                        (_, function) => Value::from_kind(function),
                     };
                     methods.insert(method.clone(), function);
                 }
@@ -3666,7 +3689,7 @@ impl Vm {
         // nested `object` in the body may extend this one.
         self.run_block(&rest)?;
 
-        Ok(Value::Nothing)
+        Ok(Value::Nothing())
     }
 
     fn call_user_function(
@@ -3707,7 +3730,7 @@ impl Vm {
         self.frame_scope_base = self.locals.len();
         self.push_scope();
         for (index, param) in function.params.iter().enumerate() {
-            let value = args.get(index).cloned().unwrap_or(Value::Nothing);
+            let value = args.get(index).cloned().unwrap_or(Value::Nothing());
             self.declare(param);
             self.set_var(param, value)?;
         }
@@ -3887,7 +3910,7 @@ classify({})
             let value = crate::run_source_value(&source.replace("{}", &argument.to_string()))
                 .expect("the classified program runs");
             assert!(
-                matches!(value, Value::Text(ref text) if text == expected),
+                matches!(value.kind(), ValueKind::Text(ref text) if text.as_str() == expected),
                 "classify({argument}) should answer {expected:?}, not {value:?}"
             );
         }
@@ -3910,7 +3933,7 @@ classify({})
         )
         .expect("the nested-loop program runs");
         assert!(
-            matches!(value, Value::Number(answer) if answer == 3.0),
+            matches!(value.kind(), ValueKind::Number(answer) if *answer == 3.0),
             "the return should leave both loops with 1 + 2, not {value:?}"
         );
     }
@@ -3945,7 +3968,7 @@ classify({})
         )
         .expect("the nested-function program runs");
         assert!(
-            matches!(value, Value::Number(answer) if answer == 1.0),
+            matches!(value.kind(), ValueKind::Number(answer) if *answer == 1.0),
             "the inner function's return must stay inside the finally, not replace the outer answer: {value:?}"
         );
     }
@@ -3967,7 +3990,7 @@ classify({})
         )
         .expect("the valueless-return program runs");
         assert!(
-            matches!(value, Value::Nothing),
+            matches!(value.kind(), ValueKind::Nothing),
             "a valueless return from a loop must answer nothing, not the trailing answer: {value:?}"
         );
     }
