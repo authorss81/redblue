@@ -16,7 +16,7 @@ fn eval(source: &str) -> Value {
 }
 
 fn text(value: &str) -> Value {
-    Value::Text(value.to_string())
+    Value::Text(Box::new(value.to_string()))
 }
 
 fn rows(rows: &[&[&str]]) -> Value {
@@ -25,7 +25,7 @@ fn rows(rows: &[&[&str]]) -> Value {
             .map(|row| {
                 Value::list(
                     row.iter()
-                        .map(|cell| Value::Text((*cell).to_string()))
+                        .map(|cell| Value::Text(Box::new((*cell).to_string())))
                         .collect(),
                 )
             })

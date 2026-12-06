@@ -20,7 +20,7 @@ fn eval_err(source: &str) -> Error {
 }
 
 fn text(value: &str) -> Value {
-    Value::Text(value.to_string())
+    Value::Text(Box::new(value.to_string()))
 }
 
 fn bytes(values: &[u8]) -> Value {

@@ -984,18 +984,19 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
                 );
                 shapes.entry(label.clone()).or_insert(label);
             }
-            Value::Object(name, fields) => {
+            Value::Object(object) => {
                 let label = format!(
                     "object {} {{{}}}",
-                    name,
-                    fields
+                    object.name,
+                    object
+                        .fields
                         .keys()
                         .map(String::as_str)
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
                 let methods = vm
-                    .object_type_members(name)
+                    .object_type_members(&object.name)
                     .map(|(_, methods)| methods)
                     .unwrap_or_default();
                 let rendered = if methods.is_empty() {
@@ -3841,13 +3842,13 @@ impl Repl {
                     .map(|(_, methods)| methods)
                     .unwrap_or_default(),
             ),
-            Value::Object(name, fields) => {
+            Value::Object(object) => {
                 let methods = self
                     .vm
-                    .object_type_members(name)
+                    .object_type_members(&object.name)
                     .map(|(_, methods)| methods)
                     .unwrap_or_default();
-                (Some(fields.clone()), methods)
+                (Some(object.fields.clone()), methods)
             }
             _ => (None, Vec::new()),
         };
@@ -12147,7 +12148,7 @@ mod tests {
             let mut repl = Repl::new();
             let bytes = 5 * 1024 * 1024;
             repl.variables
-                .insert("huge".to_string(), Value::Text("y".repeat(bytes)));
+                .insert("huge".to_string(), Value::Text(Box::new("y".repeat(bytes))));
 
             let lines = repl.memory_answer();
             let joined = lines.join("\n");
@@ -14493,7 +14494,7 @@ mod tests {
             let mut repl = Repl::new();
             let payload = "x".repeat(1024 * 1024);
             repl.variables
-                .insert("_".to_string(), Value::Text(payload.clone()));
+                .insert("_".to_string(), Value::Text(Box::new(payload.clone())));
 
             let outcome = repl
                 .pipe_last("cat")

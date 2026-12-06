@@ -103,8 +103,8 @@ fn edge_append_grows_the_list_its_name_is_bound_to() {
         ),
         Value::list(vec![
             Value::Number(2.0),
-            Value::Text("first".to_string()),
-            Value::Text("last".to_string()),
+            Value::Text(Box::new("first".to_string())),
+            Value::Text(Box::new("last".to_string())),
         ]),
         "append put the values somewhere other than the ends of the list"
     );
@@ -163,8 +163,8 @@ fn edge_append_stores_the_value_it_was_given() {
              [xs[0].kind, tok.kind]\n"
         ),
         Value::list(vec![
-            Value::Text("number".to_string()),
-            Value::Text("text".to_string()),
+            Value::Text(Box::new("number".to_string())),
+            Value::Text(Box::new("text".to_string())),
         ]),
         "the value appended changed with the name it was read from, or the change did not take"
     );

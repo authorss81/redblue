@@ -489,7 +489,10 @@ mod tests {
 
     #[test]
     fn type_mismatch_is_a_runtime_error_naming_the_item() {
-        let bad = Value::list(vec![Value::Number(1.0), Value::Text("two".to_string())]);
+        let bad = Value::list(vec![
+            Value::Number(1.0),
+            Value::Text(Box::new("two".to_string())),
+        ]);
         let error = run("mean", &[bad]).expect_err("text in a number list should fail");
         assert!(error.to_string().contains("item 1 is text"), "{error}");
     }

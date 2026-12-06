@@ -68,7 +68,7 @@ fn both_refuse(source: &str, needle: &str) {
 
 /// A text value.
 fn text(value: &str) -> Value {
-    Value::Text(value.to_string())
+    Value::Text(Box::new(value.to_string()))
 }
 
 /// The `slice` and search examples, in characters rather than bytes.

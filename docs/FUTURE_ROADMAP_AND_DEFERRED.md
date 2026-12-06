@@ -145,10 +145,16 @@ They run in the dedicated `rb-apps` pipeline powered by autonomous OpenCode agen
 
 The following VM and memory optimizations are queued to close the performance gap:
 
-### Phase 149: NaN-Boxing Value Representation
-- **Goal**: Compress Redblue's runtime `Value` enum from 24 bytes down to an 8-byte IEEE-754 floating-point `u64`.
-- **How it works**: Uses unallocated quiet NaN bit patterns to pack integers, booleans, nil, symbols, and heap pointers into a single CPU register.
-- **Impact**: Doubles CPU cache density, eliminates pointer dereferences for primitives, and speeds up stack operations by $25\%\text{--}40\%$.
+### Phase 149: Safe `Value` Layout Compression (partial; phase remains open)
+- **Partial goal landed**: Compress Redblue's runtime `Value` enum from 112 bytes down to a 16-byte word, with every payload wider than one machine word behind a pointer. This is **not** the authoritative acceptance: that remains 8 bytes, is unmet, and is tracked as Phase 149b below.
+- **How it works**: Boxes `Text`, `Builtin`, `Function`, `Object`, `Date`, `Duration` and `Decimal`; lists and records keep their shared `Arc` storage.
+- **Impact**: Shrinks every stack slot, list element and record field from seven machine words to two, improving cache density without changing bytecode or observable answers. This is a **partial** landing: the authoritative phase acceptance still asks for 8 bytes and is unmet, so phase-149 stays open. The unmodified enum measured 112 bytes, not the stale 24-byte premise.
+
+### Phase 149b: 8-byte NaN-Boxing Value Representation (deferred, tracked)
+- **Goal**: Replace the 16-byte safe enum with a manual-tagged `struct Value(u64)` that compresses primitives and heap-tag handles into one IEEE-754 quiet-NaN word.
+- **How it works**: Reserves quiet-NaN payload tags for non-number variants, canonicalises real `NaN`, and stores heap handles in the payload bits with explicit `Arc`/`Box` ownership.
+- **Why it is separate**: stable Rust cannot express an 8-byte enum with an `f64` variant, and matching through `Deref` requires the nightly-only `DerefPure` marker. The rewrite touches roughly 2,000 `Value::…` pattern sites and is unsafe, so it is tracked separately from the safe boxing change instead of being claimed by phase-149.
+- **Tracked by**: ledger finding `F-149-01`; not yet promoted to the dispatch manifest.
 
 ### Phase 150: Bytecode Peephole Optimizer & Constant Folding
 - **Goal**: Add a multi-pass optimization pipeline to the bytecode compiler.
@@ -204,7 +210,7 @@ $$\text{Rust Compiler (S1)} \to \text{Self-Compiled Bytecode (S2)} \to \text{Fix
    - With an unoptimized tree-walking interpreter and linear table scans, a single self-compilation pass took ~6–10 seconds. Running multiple stages across 84 test binaries would add minutes to every PR, risking CI timeouts.
 2. **How CI Workflow Velocity is Preserved**:
    - **Phase 074 Hash Interning**: Replaces the linear symbol table scan with $\mathcal{O}(1)$ hashing, slashing compiler codegen time by >25%–50%.
-   - **Phases 149–153 (NaN-Boxing & Inline Caching)**: Accelerates the bytecode VM by $3\times\text{--}5\times$, dropping full self-compilation of `bootstrap/compiler.rb` from 6 seconds down to **under 500 ms**.
+   - **Phases 149–153 (Value Layout, NaN-Boxing & Inline Caching)**: Phase 149 compresses `Value` to 16 bytes, Phase 149b takes it to 8 bytes, and Phases 150–153 add inlining. Together they accelerate the bytecode VM by $3\times\text{--}5\times$, dropping full self-compilation of `bootstrap/compiler.rb` from 6 seconds down to **under 500 ms**.
    - **Phases 186–193 (Monomorphic Unboxing & Cranelift JIT)**: Compiles the self-hosted compiler into raw native machine code, dropping execution time to **under 150 ms** (matching native Rust).
    - **Artifact Caching in CI**: `stage1_of_the_compiler()` caches the compiled artifact in `target/` so it is compiled only **once per test run**, not re-compiled on every individual test function.
    - **Selective CI Execution**: Full 3-stage fixed-point verification (`cmp stage1 stage2`) is triggered only when files in `bootstrap/` or `src/bytecode/` are modified, while everyday stdlib/docs changes run ordinary fast unit tests.
@@ -404,7 +410,7 @@ However, adopting traditional package managers introduces catastrophic industry 
 The original roadmap scheduled the spinning up of `authorss81/rbos` at **Phase 126**. However, analyzing the engine requirements reveals a critical divide:
 - **At Phase 126**: Redblue has a rich standard library (Matrix, Decimals, Crypto, Formats, VFS), but its memory model still relies on host-level Rust `Arc` allocations and the bytecode VM lacks low-level hardware optimizations.
 - **At Phase 162**: Redblue will possess:
-  - NaN-boxed 8-byte value registers (Phases 149).
+  - 16-byte safe `Value` registers (Phase 149), with 8-byte NaN-boxed registers in Phase 149b.
   - In-place mutation with zero GC pauses via Perceus (Phases 155–157).
   - Per-fiber $\mathcal{O}(1)$ bump arenas for task memory (Phase 159).
   - Capability-based sandboxing and hermetic packaging (Phases 160–162).
@@ -2283,7 +2289,7 @@ Prior to Phase 126, the language core underwent rapid pre-1.0 grammar stabilizat
    - The base stabilization (`phase-123`) synchronized `Cargo.toml`, `rb version`, and `SPEC.md` at `0.2.0`.
    - Starting at **`phase-127`**, `rbops.yml` differentiates **MAJOR**, **MINOR**, and **PATCH** bumps automatically from git diff/metadata (`auto`, `version_bump` field in `phases.json`, or `workflow_dispatch` input):
      - **PATCH (`0.2.X` → `0.2.(X+1)`)**: Bug fixes, small repairs, warning cleanups, doc fixes (`Phase 127` nested return fix → `0.2.1`, `Phase 128` loop closure fix → `0.2.2`, `Phase 129` parser loop → `0.2.3`, `Phase 130` `BYTECODE.md` → `0.2.4`).
-     - **MINOR (`0.Y.Z` → `0.(Y+1).0`)**: New backward-compatible features, new stdlib modules, keywords, VM opcodes, or Milestone gates (`Phase 136` Ecosystem Launch, `Phase 142` `tui` module, `Phase 149` NaN-Boxing, `Phase 160+` Gradual Typing → `0.3.0`, `0.4.0`...). Pre-`1.0.0` breaking changes also bump `MINOR` per SemVer `0.y.z` rules.
+     - **MINOR (`0.Y.Z` → `0.(Y+1).0`)**: New backward-compatible features, new stdlib modules, keywords, VM opcodes, or Milestone gates (`Phase 136` Ecosystem Launch, `Phase 142` `tui` module, `Phase 149` Value layout / `Phase 149b` NaN-Boxing, `Phase 160+` Gradual Typing → `0.3.0`, `0.4.0`...). Pre-`1.0.0` breaking changes also bump `MINOR` per SemVer `0.y.z` rules.
      - **MAJOR (`1.0.0` Production Maturity & Beyond)**:
        - **`v1.0.0` Milestone**: Explicitly unlocked via `version_bump=major` when Redblue achieves full production maturity — core compiler stabilized (`127–130` + Section 14 ledger clean) **AND ecosystem proof achieved** (**10,000+ native packages** in `authorss81/rb-pkg` + flagship real-world production backends/apps verified green via `nightly_sweep.yml`).
        - **`v2.0.0+`**: Reserved strictly for post-`1.0.0` breaking language/ABI changes.

@@ -236,8 +236,13 @@ fn reset_caches_in(value: &Value, seen: &mut std::collections::HashSet<usize>) {
                 reset_caches_in(item, seen);
             }
         }
-        Value::Record(fields) | Value::Object(_, fields) => {
+        Value::Record(fields) => {
             for field in fields.values() {
+                reset_caches_in(field, seen);
+            }
+        }
+        Value::Object(object) => {
+            for field in object.fields.values() {
                 reset_caches_in(field, seen);
             }
         }
@@ -407,25 +412,38 @@ pub fn range_has_next(current: f64, end: f64, step: f64) -> bool {
 pub enum Value {
     Nothing,
     Number(f64),
-    Text(String),
+    Text(Box<String>),
     YesNo(bool),
     List(Shared<Vec<Value>>),
     Record(Shared<Fields>),
-    Object(String, Shared<Fields>),
-    Function(FunctionValue),
-    Builtin(String),
+    Object(Box<ObjectValue>),
+    Function(Box<FunctionValue>),
+    Builtin(Box<String>),
     /// A timezone-naive calendar date and time.
     ///
     /// There is no zone behind it: every component is read and written as the
     /// same wall-clock reading, so adding 24 hours is always one day and no
     /// daylight-saving transition can make an hour disappear. See SPEC.md §
     /// time for the stance.
-    Date(NaiveDateTime),
+    Date(Box<NaiveDateTime>),
     /// A signed span of time, as the difference between two dates.
-    Duration(TimeDelta),
+    Duration(Box<TimeDelta>),
     /// An exact base-10 number, for money and other values an `f64` cannot
     /// hold exactly. See [`crate::decimal`].
-    Decimal(Decimal),
+    Decimal(Box<Decimal>),
+}
+
+/// An object's type name and its fields.
+///
+/// Behind a box so the [`Value`] enum stays small: the name is a `String` and
+/// the fields are shared, which would otherwise make every `Value` as wide as
+/// the widest object.
+#[derive(Debug, Clone)]
+pub struct ObjectValue {
+    /// The object's type name, spelled at its declaration.
+    pub name: String,
+    /// The object's fields, shared with every copy of the value.
+    pub fields: Shared<Fields>,
 }
 
 /// Value equality, with one exception to structural comparison: two deques
@@ -447,19 +465,19 @@ impl PartialEq for Value {
             (Value::YesNo(left), Value::YesNo(right)) => left == right,
             (Value::List(left), Value::List(right)) => left == right,
             (Value::Record(left), Value::Record(right)) => left == right,
-            (Value::Object(name, fields), Value::Text(text)) => {
-                crate::path::object_text(name, fields) == Some(text.as_str())
+            (Value::Object(object), Value::Text(text)) => {
+                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
             }
-            (Value::Text(text), Value::Object(name, fields)) => {
-                crate::path::object_text(name, fields) == Some(text.as_str())
+            (Value::Text(text), Value::Object(object)) => {
+                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
             }
-            (Value::Object(left_name, left_fields), Value::Object(right_name, right_fields)) => {
-                if left_name == "deque" && right_name == "deque" {
+            (Value::Object(left), Value::Object(right)) => {
+                if left.name == "deque" && right.name == "deque" {
                     if let Some(equal) = crate::runtime::deques_equal(self, other) {
                         return equal;
                     }
                 }
-                left_name == right_name && left_fields == right_fields
+                left.name == right.name && left.fields == right.fields
             }
             (Value::Function(left), Value::Function(right)) => left == right,
             (Value::Builtin(left), Value::Builtin(right)) => left == right,
@@ -510,7 +528,10 @@ impl Value {
 
     /// An object of type `name` holding `fields`.
     pub fn object(name: String, fields: Fields) -> Value {
-        Value::Object(name, Shared::new(fields))
+        Value::Object(Box::new(ObjectValue {
+            name,
+            fields: Shared::new(fields),
+        }))
     }
 
     /// Appends `value` to this list if it is a list, growing the storage in
@@ -573,18 +594,18 @@ impl fmt::Display for Value {
             }
             Value::Function(function) => write!(f, "<function {}>", function.name),
             Value::Builtin(name) => write!(f, "<builtin {}>", name),
-            Value::Object(name, fields) => {
-                if let Some(text) = crate::matrix::text(name, fields) {
+            Value::Object(object) => {
+                if let Some(text) = crate::matrix::text(&object.name, &object.fields) {
                     write!(f, "{}", text)
                 } else {
-                    match crate::path::object_text(name, fields) {
+                    match crate::path::object_text(&object.name, &object.fields) {
                         Some(text) => write!(f, "{}", text),
                         None => write!(f, "<object>"),
                     }
                 }
             }
-            Value::Date(date) => write!(f, "{}", date_text(*date)),
-            Value::Duration(duration) => write!(f, "{}", display_duration(*duration)),
+            Value::Date(date) => write!(f, "{}", date_text(**date)),
+            Value::Duration(duration) => write!(f, "{}", display_duration(**duration)),
             Value::Decimal(decimal) => write!(f, "{}", decimal),
         }
     }
@@ -653,11 +674,15 @@ impl Value {
             Value::YesNo(_) => "yes/no",
             Value::List(_) => "list",
             Value::Record(_) => "record",
-            Value::Object(name, fields) if crate::matrix::is_matrix(name, fields) => "matrix",
-            Value::Object(name, fields) if crate::path::object_text(name, fields).is_some() => {
+            Value::Object(object) if crate::matrix::is_matrix(&object.name, &object.fields) => {
+                "matrix"
+            }
+            Value::Object(object)
+                if crate::path::object_text(&object.name, &object.fields).is_some() =>
+            {
                 "path"
             }
-            Value::Object(_, _) => "object",
+            Value::Object(_) => "object",
             Value::Function(_) => "function",
             Value::Builtin(_) => "builtin",
             Value::Date(_) => "date",
@@ -674,7 +699,7 @@ impl Value {
             Value::Text(s) => !s.is_empty(),
             Value::List(items) => !items.is_empty(),
             Value::Record(_) => true,
-            Value::Object(_, _) => true,
+            Value::Object(_) => true,
             Value::Function(_) => true,
             Value::Builtin(_) => true,
             Value::Date(_) => true,

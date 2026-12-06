@@ -199,8 +199,8 @@ fn edge_unicode_text_across_lines() {
         assert_eq!(
             value.expect("unicode and escapes across lines should be preserved"),
             Value::list(vec![
-                Value::Text("日本語 🎉".to_string()),
-                Value::Text("quote: \"".to_string()),
+                Value::Text(Box::new("日本語 🎉".to_string())),
+                Value::Text(Box::new("quote: \"".to_string())),
             ])
         );
     }

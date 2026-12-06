@@ -256,11 +256,13 @@ mod module_binding_order_tests {
 pub fn property(span: Span, object: Value, name: &str) -> Result<Value> {
     match object {
         Value::Record(fields) => Ok(fields.get(name).cloned().unwrap_or(Value::Nothing)),
-        Value::Object(kind, fields) if crate::path::object_text(&kind, &fields).is_some() => {
-            Ok(fields.get(name).cloned().unwrap_or(Value::Nothing))
+        Value::Object(object)
+            if crate::path::object_text(&object.name, &object.fields).is_some() =>
+        {
+            Ok(object.fields.get(name).cloned().unwrap_or(Value::Nothing))
         }
-        Value::Date(date) => Ok(date_property(date, name)),
-        Value::Duration(duration) => Ok(duration_property(duration, name)),
+        Value::Date(date) => Ok(date_property(*date, name)),
+        Value::Duration(duration) => Ok(duration_property(*duration, name)),
         _ => Err(Error::Runtime(
             "Cannot access property on non-object".to_string(),
             span,
@@ -370,8 +372,8 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
         BinaryOp::Add => match (left, right) {
             (Value::Number(a), Value::Number(b)) => Value::number(a + b, span),
             (Value::Decimal(a), Value::Decimal(b)) => a
-                .sum_with(b)
-                .map(Value::Decimal)
+                .sum_with(*b)
+                .map(|d| Value::Decimal(Box::new(d)))
                 .map_err(|message| Error::Runtime(message, span)),
             (Value::Decimal(_), other) => {
                 Err(decimal_mixed(span, "add", "a decimal", other.type_name()))
@@ -379,12 +381,12 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
             (other, Value::Decimal(_)) => {
                 Err(decimal_mixed(span, "add", other.type_name(), "a decimal"))
             }
-            (Value::Text(a), Value::Text(b)) => Ok(Value::Text(format!("{}{}", a, b))),
-            (Value::Date(date), Value::Duration(delta)) => date_add(span, date, delta),
-            (Value::Duration(delta), Value::Date(date)) => date_add(span, date, delta),
+            (Value::Text(a), Value::Text(b)) => Ok(Value::Text(Box::new(format!("{}{}", a, b)))),
+            (Value::Date(date), Value::Duration(delta)) => date_add(span, *date, *delta),
+            (Value::Duration(delta), Value::Date(date)) => date_add(span, *date, *delta),
             (Value::Duration(a), Value::Duration(b)) => a
                 .checked_add(&b)
-                .map(Value::Duration)
+                .map(|d| Value::Duration(Box::new(d)))
                 .ok_or_else(|| Error::Runtime("The duration is too large".to_string(), span)),
             (Value::Date(_), Value::Date(_)) => Err(Error::Runtime(
                 "Cannot add two dates; add a duration to a date".to_string(),
@@ -395,8 +397,8 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
         BinaryOp::Sub => match (left, right) {
             (Value::Number(a), Value::Number(b)) => Value::number(a - b, span),
             (Value::Decimal(a), Value::Decimal(b)) => a
-                .difference(b)
-                .map(Value::Decimal)
+                .difference(*b)
+                .map(|d| Value::Decimal(Box::new(d)))
                 .map_err(|message| Error::Runtime(message, span)),
             (Value::Decimal(_), other) => Err(decimal_mixed(
                 span,
@@ -410,11 +412,11 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
                 other.type_name(),
                 "a decimal",
             )),
-            (Value::Date(a), Value::Date(b)) => Ok(Value::Duration(a - b)),
-            (Value::Date(date), Value::Duration(delta)) => date_sub(span, date, delta),
+            (Value::Date(a), Value::Date(b)) => Ok(Value::Duration(Box::new(*a - *b))),
+            (Value::Date(date), Value::Duration(delta)) => date_sub(span, *date, *delta),
             (Value::Duration(a), Value::Duration(b)) => a
                 .checked_sub(&b)
-                .map(Value::Duration)
+                .map(|d| Value::Duration(Box::new(d)))
                 .ok_or_else(|| Error::Runtime("The duration is too large".to_string(), span)),
             (Value::Duration(_), Value::Date(_)) => Err(Error::Runtime(
                 "Cannot subtract a date from a duration".to_string(),
@@ -428,8 +430,8 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
         BinaryOp::Mul => match (left, right) {
             (Value::Number(a), Value::Number(b)) => Value::number(a * b, span),
             (Value::Decimal(a), Value::Decimal(b)) => a
-                .product(b)
-                .map(Value::Decimal)
+                .product(*b)
+                .map(|d| Value::Decimal(Box::new(d)))
                 .map_err(|message| Error::Runtime(message, span)),
             (Value::Decimal(_), other) => Err(decimal_mixed(
                 span,
@@ -457,8 +459,8 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
                 }
             }
             (Value::Decimal(a), Value::Decimal(b)) => a
-                .quotient(b)
-                .map(Value::Decimal)
+                .quotient(*b)
+                .map(|d| Value::Decimal(Box::new(d)))
                 .map_err(|message| Error::Runtime(message, span)),
             (Value::Decimal(_), other) => Err(decimal_mixed(
                 span,
@@ -486,8 +488,8 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
                 }
             }
             (Value::Decimal(a), Value::Decimal(b)) => a
-                .remainder(b)
-                .map(Value::Decimal)
+                .remainder(*b)
+                .map(|d| Value::Decimal(Box::new(d)))
                 .map_err(|message| Error::Runtime(message, span)),
             (Value::Decimal(_), other) => Err(decimal_mixed(
                 span,
@@ -559,7 +561,7 @@ fn decimal_mixed(span: Span, operation: &str, left: &str, right: &str) -> Error 
 /// calendar.
 fn date_add(span: Span, date: NaiveDateTime, delta: TimeDelta) -> Result<Value> {
     date.checked_add_signed(delta)
-        .map(Value::Date)
+        .map(|d| Value::Date(Box::new(d)))
         .ok_or_else(|| {
             Error::Runtime(
                 "The date is too far from the calendar this language can name".to_string(),
@@ -571,7 +573,7 @@ fn date_add(span: Span, date: NaiveDateTime, delta: TimeDelta) -> Result<Value> 
 /// `date - duration`, refusing a span that leaves the calendar.
 fn date_sub(span: Span, date: NaiveDateTime, delta: TimeDelta) -> Result<Value> {
     date.checked_sub_signed(delta)
-        .map(Value::Date)
+        .map(|d| Value::Date(Box::new(d)))
         .ok_or_else(|| {
             Error::Runtime(
                 "The date is too far from the calendar this language can name".to_string(),
@@ -661,9 +663,9 @@ fn find_mixed_kinds(
             b.get(name)
                 .and_then(|other| find_mixed_kinds(value, other, direct))
         }),
-        (Value::Object(a_name, a_fields), Value::Object(b_name, b_fields)) if a_name == b_name => {
-            a_fields.iter().find_map(|(name, value)| {
-                b_fields
+        (Value::Object(a), Value::Object(b)) if a.name == b.name => {
+            a.fields.iter().find_map(|(name, value)| {
+                b.fields
                     .get(name)
                     .and_then(|other| find_mixed_kinds(value, other, direct))
             })
@@ -717,7 +719,7 @@ fn compare(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result<Value
     let ordering = match (&left, &right) {
         (Value::Number(a), Value::Number(b)) => a.partial_cmp(b),
         (Value::Decimal(a), Value::Decimal(b)) => Some(
-            a.compare(*b)
+            a.compare(**b)
                 .map_err(|message| Error::Runtime(message, span))?,
         ),
         (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
@@ -789,7 +791,7 @@ pub fn unary_op(span: Span, op: &UnaryOp, value: Value) -> Result<Value> {
             Value::Number(n) => Ok(Value::Number(-n)),
             Value::Decimal(decimal) => decimal
                 .negated()
-                .map(Value::Decimal)
+                .map(|d| Value::Decimal(Box::new(d)))
                 .map_err(|message| Error::Runtime(message, span)),
             _ => Err(Error::Runtime("Cannot negate non-number".to_string(), span)),
         },
@@ -1457,7 +1459,7 @@ fn formatted_date(
             span,
         )
     })?;
-    Ok(Value::Text(rendered))
+    Ok(Value::Text(Box::new(rendered)))
 }
 
 /// The epoch seconds `time.unix` reports for a date value.
@@ -1645,7 +1647,7 @@ fn date_from_arguments(
 /// The date a date-arithmetic builtin was given, refusing any other kind.
 fn expect_date(value: Option<&Value>, builtin: &str, span: Span) -> Result<NaiveDateTime> {
     match value {
-        Some(Value::Date(date)) => Ok(*date),
+        Some(Value::Date(date)) => Ok(**date),
         Some(other) => Err(Error::Runtime(
             format!(
                 "{builtin} requires a date, but was given a {}",
@@ -1711,7 +1713,7 @@ fn add_calendar(
         date.checked_sub_months(Months::new(magnitude as u32))
     };
     moved
-        .map(Value::Date)
+        .map(|d| Value::Date(Box::new(d)))
         .ok_or_else(|| Error::Runtime(format!("{builtin} cannot move the date that far"), span))
 }
 
@@ -1725,7 +1727,7 @@ fn add_fixed(
     let delta = delta
         .ok_or_else(|| Error::Runtime(format!("{builtin} cannot move the date that far"), span))?;
     date.checked_add_signed(delta)
-        .map(Value::Date)
+        .map(|d| Value::Date(Box::new(d)))
         .ok_or_else(|| Error::Runtime(format!("{builtin} cannot move the date that far"), span))
 }
 
@@ -2043,16 +2045,17 @@ fn cache_value_eq(left: &Value, right: &Value) -> bool {
                         .is_some_and(|other| cache_value_eq(value, other))
                 })
         }
-        (Value::Object(an, af), Value::Object(bn, bf)) => {
-            if an == "deque" && bn == "deque" {
+        (Value::Object(a), Value::Object(b)) => {
+            if a.name == "deque" && b.name == "deque" {
                 if let Some(equal) = deque_cache_equal(left, right) {
                     return equal;
                 }
             }
-            an == bn
-                && af.len() == bf.len()
-                && af.iter().all(|(name, value)| {
-                    bf.get(name)
+            a.name == b.name
+                && a.fields.len() == b.fields.len()
+                && a.fields.iter().all(|(name, value)| {
+                    b.fields
+                        .get(name)
                         .is_some_and(|other| cache_value_eq(value, other))
                 })
         }
@@ -2095,23 +2098,25 @@ fn sort_key(span: Span, value: &Value, field: Option<&str>) -> Result<Value> {
     let Some(field) = field else {
         return Ok(value.clone());
     };
-    match value {
-        Value::Record(fields) | Value::Object(_, fields) => {
-            fields.get(field).cloned().ok_or_else(|| {
-                Error::Runtime(
-                    format!("sort has no field '{field}' on a {}", value.type_name()),
-                    span,
-                )
-            })
+    let fields = match value {
+        Value::Record(fields) => fields,
+        Value::Object(object) => &object.fields,
+        _ => {
+            return Err(Error::Runtime(
+                format!(
+                    "sort with a field requires records, but was given a {}",
+                    value.type_name()
+                ),
+                span,
+            ))
         }
-        _ => Err(Error::Runtime(
-            format!(
-                "sort with a field requires records, but was given a {}",
-                value.type_name()
-            ),
+    };
+    fields.get(field).cloned().ok_or_else(|| {
+        Error::Runtime(
+            format!("sort has no field '{field}' on a {}", value.type_name()),
             span,
-        )),
-    }
+        )
+    })
 }
 
 /// Whether `sort` has a natural ascending order for a value of this kind.
@@ -2139,7 +2144,7 @@ fn sort_order(span: Span, left: &Value, right: &Value) -> Result<std::cmp::Order
         (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
         (Value::YesNo(a), Value::YesNo(b)) => Some(a.cmp(b)),
         (Value::Decimal(a), Value::Decimal(b)) => Some(
-            a.compare(*b)
+            a.compare(**b)
                 .map_err(|message| Error::Runtime(message, span))?,
         ),
         (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
@@ -2293,17 +2298,17 @@ fn group_value_hash(value: &Value) -> u64 {
             hash
         }
         Value::Record(fields) => group_fields_hash(HASH_RECORD, fields),
-        Value::Object(name, fields) => {
-            if let Some(text) = crate::path::object_text(name, fields) {
+        Value::Object(object) => {
+            if let Some(text) = crate::path::object_text(&object.name, &object.fields) {
                 return hash_tagged_bytes(HASH_TEXT, text.as_bytes());
             }
-            if name == "deque" {
+            if object.name == "deque" {
                 if let Some(hash) = deque_items_hash(value) {
                     return hash;
                 }
             }
-            let mut hash = hash_tagged_bytes(HASH_OBJECT_NAME, name.as_bytes());
-            hash = combine_hash(hash, group_fields_hash(HASH_OBJECT_FIELDS, fields));
+            let mut hash = hash_tagged_bytes(HASH_OBJECT_NAME, object.name.as_bytes());
+            hash = combine_hash(hash, group_fields_hash(HASH_OBJECT_FIELDS, &object.fields));
             hash
         }
         Value::Function(function) => group_function_hash(function),
@@ -2530,7 +2535,10 @@ const DEQUE_MARKER_NAME: &str = "__collections_deque_marker";
 
 fn deque_value(front: Value, back: Value) -> Value {
     let mut fields = Fields::new();
-    fields.insert("kind".to_string(), Value::Text("deque".to_string()));
+    fields.insert(
+        "kind".to_string(),
+        Value::Text(Box::new("deque".to_string())),
+    );
     fields.insert("front".to_string(), front);
     fields.insert("back".to_string(), back);
     fields.insert(
@@ -2554,23 +2562,23 @@ fn deque_value(front: Value, back: Value) -> Value {
 /// refuses it rather than trusting a `kind` a program can write.
 fn deque_parts(span: Span, deque: &Value) -> Result<(Value, Value)> {
     let (front, back, trusted) = match deque {
-        Value::Object(name, fields) if name == "deque" => {
-            let Some(Value::Text(kind)) = fields.get("kind") else {
+        Value::Object(object) if object.name == "deque" => {
+            let Some(Value::Text(kind)) = object.fields.get("kind") else {
                 return Err(deque_error(span));
             };
-            if kind != "deque" {
+            if kind.as_str() != "deque" {
                 return Err(deque_error(span));
             }
-            let Some(Value::Object(marker, _)) = fields.get(DEQUE_MARKER_FIELD) else {
+            let Some(Value::Object(marker)) = object.fields.get(DEQUE_MARKER_FIELD) else {
                 return Err(deque_error(span));
             };
-            if marker != DEQUE_MARKER_NAME {
+            if marker.name.as_str() != DEQUE_MARKER_NAME {
                 return Err(deque_error(span));
             }
-            let Some(front) = fields.get("front") else {
+            let Some(front) = object.fields.get("front") else {
                 return Err(deque_error(span));
             };
-            let Some(back) = fields.get("back") else {
+            let Some(back) = object.fields.get("back") else {
                 return Err(deque_error(span));
             };
             (front, back, true)
@@ -2579,7 +2587,7 @@ fn deque_parts(span: Span, deque: &Value) -> Result<(Value, Value)> {
             let Some(Value::Text(kind)) = fields.get("kind") else {
                 return Err(deque_error(span));
             };
-            if kind != "deque" {
+            if kind.as_str() != "deque" {
                 return Err(deque_error(span));
             }
             let Some(front) = fields.get("front") else {
@@ -3070,9 +3078,9 @@ fn deque_pop(value: Value, deque: Value) -> Value {
 /// value.
 fn looks_like_deque(value: &Value) -> bool {
     match value {
-        Value::Object(name, _) => name == "deque",
+        Value::Object(object) => object.name.as_str() == "deque",
         Value::Record(fields) => {
-            matches!(fields.get("kind"), Some(Value::Text(kind)) if kind == "deque")
+            matches!(fields.get("kind"), Some(Value::Text(kind)) if kind.as_str() == "deque")
         }
         _ => false,
     }
@@ -3318,7 +3326,7 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
                 }
             };
             crate::decimal::Decimal::parse(text)
-                .map(Value::Decimal)
+                .map(|d| Value::Decimal(Box::new(d)))
                 .map_err(|message| Error::Runtime(message, span))?
         }
         "decimal_from_number" => {
@@ -3341,12 +3349,12 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
                 }
             };
             crate::decimal::Decimal::from_f64(number)
-                .map(Value::Decimal)
+                .map(|d| Value::Decimal(Box::new(d)))
                 .map_err(|message| Error::Runtime(message, span))?
         }
         "decimal_to_text" => {
             let decimal = decimal_argument(span, "decimal.to_text", args)?;
-            Value::Text(decimal.to_string())
+            Value::Text(Box::new(decimal.to_string()))
         }
         "decimal_to_number" => {
             let decimal = decimal_argument(span, "decimal.to_number", args)?;
@@ -3382,11 +3390,11 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
                         span,
                     ));
                 };
-                decimals.push(*decimal);
+                decimals.push(**decimal);
             }
             let total = crate::decimal::Decimal::sum_all(&decimals)
                 .map_err(|message| Error::Runtime(message, span))?;
-            Value::Decimal(total)
+            Value::Decimal(Box::new(total))
         }
         _ => return Ok(None),
     };
@@ -3395,7 +3403,7 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
 
 fn decimal_argument(span: Span, name: &str, args: &[Value]) -> Result<crate::decimal::Decimal> {
     match args.first() {
-        Some(Value::Decimal(decimal)) => Ok(*decimal),
+        Some(Value::Decimal(decimal)) => Ok(**decimal),
         Some(other) => Err(Error::Runtime(
             format!(
                 "{name} requires a decimal, but was given {}",
@@ -3449,7 +3457,11 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         // refuses what it cannot measure.
         "keys" | "values" => match args.first() {
             Some(Value::Record(fields)) if name == "keys" => Ok(Some(Value::list(
-                fields.keys().cloned().map(Value::Text).collect(),
+                fields
+                    .keys()
+                    .cloned()
+                    .map(|s| Value::Text(Box::new(s)))
+                    .collect(),
             ))),
             Some(Value::Record(fields)) => {
                 Ok(Some(Value::list(fields.values().cloned().collect())))
@@ -3938,13 +3950,13 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                             span,
                         ));
                     };
-                    if fields.contains_key(name) {
+                    if fields.contains_key(name.as_str()) {
                         return Err(Error::Runtime(
                             format!("collections.namedtuple has duplicate field '{name}'"),
                             span,
                         ));
                     }
-                    fields.insert(name.clone(), values[index].clone());
+                    fields.insert((**name).clone(), values[index].clone());
                 }
                 Ok(Some(Value::record(fields)))
             }
@@ -3954,7 +3966,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             )),
         },
         "collections_field" => match args {
-            [Value::Record(fields), Value::Text(name)] => match fields.get(name) {
+            [Value::Record(fields), Value::Text(name)] => match fields.get(name.as_str()) {
                 Some(value) => Ok(Some(value.clone())),
                 None => Err(Error::Runtime(
                     format!("Named record has no field '{name}'"),
@@ -3966,7 +3978,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 span,
             )),
         },
-        "input" => read_line(args, span).map(|line| Some(Value::Text(line))),
+        "input" => read_line(args, span).map(|line| Some(Value::Text(Box::new(line)))),
         "random" => {
             let (min, max) = random_range(span, "random", args, 100.0)?;
             random_int(span, min, max).map(Some)
@@ -4019,7 +4031,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 }
             };
             crate::vfs::read_to_string(path)
-                .map(Value::Text)
+                .map(|s| Value::Text(Box::new(s)))
                 .map(Some)
                 .map_err(|e| Error::Io(format!("Failed to read '{}': {}", path, e)))
         }
@@ -4033,7 +4045,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     ))
                 }
             };
-            crate::vfs::write(path, content)
+            crate::vfs::write(path, content.as_bytes())
                 .map_err(|e| Error::Io(format!("Failed to write '{}': {}", path, e)))?;
             Ok(Some(Value::Nothing))
         }
@@ -4077,7 +4089,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 .map_err(|e| Error::Io(format!("Failed to read '{}': {}", path, e)))?;
             let lines: Vec<Value> = content
                 .lines()
-                .map(|l| Value::Text(l.to_string()))
+                .map(|l| Value::Text(Box::new(l.to_string())))
                 .collect();
             Ok(Some(Value::list(lines)))
         }
@@ -4156,7 +4168,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         "time_format" => {
             let format = match args.get(1) {
                 Some(Value::Text(fmt)) => fmt.clone(),
-                None => "%Y-%m-%d %H:%M:%S".to_string(),
+                None => Box::new("%Y-%m-%d %H:%M:%S".to_string()),
                 Some(_) => {
                     return Err(Error::Runtime(
                         "time.format requires a date or a number and optional text".to_string(),
@@ -4197,7 +4209,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     // surface `time.parse` documents.
                     Err(error) => parse_legacy_unix_text(text).ok_or(error)?,
                 },
-                Some(Value::Date(date)) => *date,
+                Some(Value::Date(date)) => **date,
                 _ => {
                     return Err(Error::Runtime(
                         "time.unix requires a text timestamp or a date".to_string(),
@@ -4259,7 +4271,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     ))
                 }
             };
-            Ok(Some(Value::Date(date)))
+            Ok(Some(Value::Date(Box::new(date))))
         }
         "time_from_unix" => {
             let Some(Value::Number(timestamp)) = args.first() else {
@@ -4278,21 +4290,23 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     span,
                 )
             })?;
-            Ok(Some(Value::Date(instant.naive_utc())))
+            Ok(Some(Value::Date(Box::new(instant.naive_utc()))))
         }
-        "time_date" => Ok(Some(Value::Date(date_from_arguments(
+        "time_date" => Ok(Some(Value::Date(Box::new(date_from_arguments(
             args,
             "time.date",
             false,
             span,
-        )?))),
-        "time_datetime" => Ok(Some(Value::Date(date_from_arguments(
+        )?)))),
+        "time_datetime" => Ok(Some(Value::Date(Box::new(date_from_arguments(
             args,
             "time.datetime",
             true,
             span,
-        )?))),
-        "time_duration" => Ok(Some(Value::Duration(duration_from_arguments(args, span)?))),
+        )?)))),
+        "time_duration" => Ok(Some(Value::Duration(Box::new(duration_from_arguments(
+            args, span,
+        )?)))),
         "time_add_years" => {
             let date = expect_date(args.first(), "time.add_years", span)?;
             let amount = whole_argument(args, 1, "time.add_years", "years", span)?;
@@ -4376,7 +4390,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 }
             };
             let text = json_stringify(&value).map_err(|message| Error::Runtime(message, span))?;
-            Ok(Some(Value::Text(text)))
+            Ok(Some(Value::Text(Box::new(text))))
         }
         "csv_parse" => {
             let text = match args.first() {
@@ -4391,7 +4405,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 .ok_or_else(|| Error::Runtime("csv.stringify requires rows".to_string(), span))?;
             let text = crate::formats::csv_stringify(value)
                 .map_err(|message| Error::Runtime(format!("csv.stringify: {message}"), span))?;
-            Ok(Some(Value::Text(text)))
+            Ok(Some(Value::Text(Box::new(text))))
         }
         "json_parse_lines" => {
             let text = match args.first() {
@@ -4416,7 +4430,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             let text = crate::formats::json_stringify_lines(value).map_err(|message| {
                 Error::Runtime(format!("json.stringify_lines: {message}"), span)
             })?;
-            Ok(Some(Value::Text(text)))
+            Ok(Some(Value::Text(Box::new(text))))
         }
         "toml_parse" => {
             let text = match args.first() {
@@ -4593,7 +4607,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     span,
                 ));
             }
-            Ok(Some(Value::Text(crate::logging::level())))
+            Ok(Some(Value::Text(Box::new(crate::logging::level()))))
         }
         "logging_set_timestamps" => {
             let on = match args {
@@ -4681,7 +4695,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         // Type conversion
         "type_of" => {
             let type_name = args.first().map(|v| v.type_name()).unwrap_or("nothing");
-            Ok(Some(Value::Text(type_name.to_string())))
+            Ok(Some(Value::Text(Box::new(type_name.to_string()))))
         }
         // The conversion and list builtins `stdlib::builtins` registers and
         // this function did not answer. A program could name every one of them
@@ -4717,7 +4731,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     ))
                 }
             };
-            Ok(Some(Value::Text(text)))
+            Ok(Some(Value::Text(Box::new(text))))
         }
         "push" => {
             let (items, value) = match (args.first(), args.get(1)) {
@@ -4832,7 +4846,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             // Not every byte list is text, and the failure names the byte
             // rather than reporting a replacement character three files later.
             match String::from_utf8(out) {
-                Ok(text) => Ok(Some(Value::Text(text))),
+                Ok(text) => Ok(Some(Value::Text(Box::new(text)))),
                 Err(e) => Err(Error::Runtime(
                     format!("bytes.text was given bytes that are not text: {e}"),
                     span,
@@ -4841,7 +4855,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         }
         "hex_encode" => {
             let bytes = bytes_argument(span, "hex.encode", args.first())?;
-            Ok(Some(Value::Text(hex::encode(bytes))))
+            Ok(Some(Value::Text(Box::new(hex::encode(bytes)))))
         }
         "hex_decode" => {
             let text = match args.first() {
@@ -4862,7 +4876,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         }
         "base64_encode" => {
             let bytes = bytes_argument(span, "base64.encode", args.first())?;
-            Ok(Some(Value::Text(STANDARD.encode(bytes))))
+            Ok(Some(Value::Text(Box::new(STANDARD.encode(bytes)))))
         }
         "base64_decode" => {
             let text = match args.first() {
@@ -4883,11 +4897,15 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         }
         "hash_sha256" => {
             let bytes = bytes_argument(span, "hash.sha256", args.first())?;
-            Ok(Some(Value::Text(hex::encode(Sha256::digest(bytes)))))
+            Ok(Some(Value::Text(Box::new(hex::encode(Sha256::digest(
+                bytes,
+            ))))))
         }
         "hash_sha512" => {
             let bytes = bytes_argument(span, "hash.sha512", args.first())?;
-            Ok(Some(Value::Text(hex::encode(Sha512::digest(bytes)))))
+            Ok(Some(Value::Text(Box::new(hex::encode(Sha512::digest(
+                bytes,
+            ))))))
         }
         "uuid_generate" => {
             let mut bytes = [0u8; 16];
@@ -4897,11 +4915,11 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     span,
                 )
             })?;
-            Ok(Some(Value::Text(
+            Ok(Some(Value::Text(Box::new(
                 uuid::Builder::from_random_bytes(bytes)
                     .into_uuid()
                     .to_string(),
-            )))
+            ))))
         }
         "uuid_parse" => {
             let text = match args.first() {
@@ -4914,7 +4932,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 }
             };
             match uuid::Uuid::parse_str(text) {
-                Ok(id) => Ok(Some(Value::Text(id.hyphenated().to_string()))),
+                Ok(id) => Ok(Some(Value::Text(Box::new(id.hyphenated().to_string())))),
                 Err(_) => Err(Error::Runtime(
                     format!("uuid.parse: '{text}' is not a UUID"),
                     span,
@@ -4924,7 +4942,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         "sys_argv" => Ok(Some(Value::list(
             program_args()
                 .iter()
-                .map(|argument| Value::Text(argument.clone()))
+                .map(|argument| Value::Text(Box::new(argument.clone())))
                 .collect(),
         ))),
         "sys_parse" => {
@@ -4940,7 +4958,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     let mut arguments = Vec::with_capacity(items.len());
                     for (index, item) in items.iter().enumerate() {
                         match item {
-                            Value::Text(text) => arguments.push(text.clone()),
+                            Value::Text(text) => arguments.push((**text).clone()),
                             other => {
                                 return Err(Error::Runtime(
                                     format!(
@@ -5066,7 +5084,7 @@ fn network_get(url: &str, span: Span) -> Result<Value> {
     let body = response
         .text()
         .map_err(|e| Error::Runtime(format!("Failed to read response: {}", e), span))?;
-    Ok(Value::Text(body))
+    Ok(Value::Text(Box::new(body)))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -5085,7 +5103,7 @@ fn network_post(url: &str, data: &str, span: Span) -> Result<Value> {
     let body = response
         .text()
         .map_err(|e| Error::Runtime(format!("Failed to read response: {}", e), span))?;
-    Ok(Value::Text(body))
+    Ok(Value::Text(Box::new(body)))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -5100,7 +5118,7 @@ fn parse_json(json: &str, span: Span) -> Result<Value> {
     } else if json.starts_with('[') {
         parse_json_array(json, span)
     } else if json.starts_with('"') {
-        Ok(Value::Text(parse_json_string(json, span)?))
+        Ok(Value::Text(Box::new(parse_json_string(json, span)?)))
     } else if json == "null" {
         Ok(Value::Nothing)
     } else if json == "true" {
@@ -5225,7 +5243,7 @@ fn parse_csv(text: &str, span: Span) -> Result<Value> {
                 } else {
                     field.trim().to_string()
                 };
-                row.push(Value::Text(cell));
+                row.push(Value::Text(Box::new(cell)));
                 field.clear();
                 was_quoted = false;
                 at_field_start = true;
@@ -5262,7 +5280,7 @@ fn parse_csv(text: &str, span: Span) -> Result<Value> {
     } else {
         field.trim().to_string()
     };
-    row.push(Value::Text(cell));
+    row.push(Value::Text(Box::new(cell)));
     rows.push(Value::list(row));
     Ok(Value::list(rows))
 }
@@ -5470,16 +5488,16 @@ pub(crate) fn json_stringify(value: &Value) -> std::result::Result<String, Strin
         }
         Value::Function(_) => Ok("null".to_string()),
         Value::Builtin(_) => Ok("null".to_string()),
-        Value::Object(name, _) if name == "deque" => Err(
+        Value::Object(object) if object.name == "deque" => Err(
             "JSON has no literal for a deque, and null would say 'nothing' about a \
              value that is not nothing"
                 .to_string(),
         ),
-        Value::Object(name, fields) => match crate::path::object_text(name, fields) {
+        Value::Object(object) => match crate::path::object_text(&object.name, &object.fields) {
             Some(text) => Ok(json_escape_text(text)),
             None => Ok("null".to_string()),
         },
-        Value::Date(date) => Ok(json_escape_text(&crate::value::date_text(*date))),
+        Value::Date(date) => Ok(json_escape_text(&crate::value::date_text(**date))),
         Value::Duration(duration) => Ok(format!("{}", duration.as_seconds_f64())),
         // A decimal is written as an unquoted JSON number, using its exact
         // base-10 text. JSON numbers have no fixed precision, so nothing is
@@ -5528,8 +5546,14 @@ mod tests {
     fn edge_a_hash_collision_does_not_refuse_two_distinct_keys() {
         let constant_hash = |_: &Value| 0;
         let distinct = Value::list(vec![
-            Value::list(vec![Value::Text("a".to_string()), Value::Number(1.0)]),
-            Value::list(vec![Value::Text("b".to_string()), Value::Number(2.0)]),
+            Value::list(vec![
+                Value::Text(Box::new("a".to_string())),
+                Value::Number(1.0),
+            ]),
+            Value::list(vec![
+                Value::Text(Box::new("b".to_string())),
+                Value::Number(2.0),
+            ]),
         ]);
         let pairs =
             collection_pairs_with_hash(Span::new(1, 1), &distinct, "a counter", constant_hash)
@@ -5537,8 +5561,14 @@ mod tests {
         assert_eq!(pairs.len(), 2, "both distinct keys must be kept");
 
         let duplicate = Value::list(vec![
-            Value::list(vec![Value::Text("a".to_string()), Value::Number(1.0)]),
-            Value::list(vec![Value::Text("a".to_string()), Value::Number(2.0)]),
+            Value::list(vec![
+                Value::Text(Box::new("a".to_string())),
+                Value::Number(1.0),
+            ]),
+            Value::list(vec![
+                Value::Text(Box::new("a".to_string())),
+                Value::Number(2.0),
+            ]),
         ]);
         let error =
             collection_pairs_with_hash(Span::new(1, 1), &duplicate, "a counter", constant_hash)
@@ -5559,12 +5589,12 @@ mod tests {
         use std::sync::Arc;
 
         let function = |name: &str| {
-            Value::Function(FunctionValue::new(
+            Value::Function(Box::new(FunctionValue::new(
                 name.to_string(),
                 vec!["x".to_string()],
                 FunctionBody::Statements(Arc::new(Vec::new())),
                 Arc::new(Vec::new()),
-            ))
+            )))
         };
         let first = function("f");
         let second = function("f");
@@ -5867,7 +5897,10 @@ mod expect_builtin_tests {
         for name in ["expect", "assert"] {
             let value = call(
                 name,
-                &[Value::Text("a".to_string()), Value::Text("a".to_string())],
+                &[
+                    Value::Text(Box::new("a".to_string())),
+                    Value::Text(Box::new("a".to_string())),
+                ],
             )
             .unwrap_or_else(|e| panic!("`{}` must accept equal values, got {}", name, e));
             assert!(
@@ -5897,8 +5930,8 @@ mod expect_builtin_tests {
             (Value::Nothing, Value::Nothing, "nothing"),
             (Value::Number(0.0), Value::Number(-0.0), "signed zero"),
             (
-                Value::Text(String::new()),
-                Value::Text(String::new()),
+                Value::Text(Box::default()),
+                Value::Text(Box::default()),
                 "empty text",
             ),
             (Value::list(vec![]), Value::list(vec![]), "empty list"),
@@ -5914,11 +5947,11 @@ mod expect_builtin_tests {
         for (actual, expected, what) in [
             (
                 Value::list(vec![]),
-                Value::Text(String::new()),
+                Value::Text(Box::default()),
                 "empty list",
             ),
             (
-                Value::Text(String::new()),
+                Value::Text(Box::default()),
                 Value::list(vec![]),
                 "empty text",
             ),

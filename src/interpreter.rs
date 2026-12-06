@@ -1494,7 +1494,7 @@ impl Vm {
                 if crate::stdlib::member_resolves(module, member) {
                     members.insert(
                         (*member).to_string(),
-                        Value::Builtin(format!("{module}.{member}")),
+                        Value::Builtin(Box::new(format!("{module}.{member}"))),
                     );
                 }
             }
@@ -1552,7 +1552,7 @@ impl Vm {
     /// ambiguous shape is a plain record rather than a guess.
     pub fn object_type_of_value(&self, value: &Value, hint: Option<&str>) -> Option<String> {
         match value {
-            Value::Object(name, _) => Some(name.clone()),
+            Value::Object(object) => Some(object.name.clone()),
             Value::Record(fields) => {
                 let mut matches: Vec<&String> = self
                     .context
@@ -1969,12 +1969,12 @@ impl Vm {
     /// changes a global — a counter, a registry — is written to do.
     fn make_function(&self, name: &str, params: &[String], body: &[Stmt]) -> Value {
         let captured: Captured = self.locals.clone();
-        Value::Function(FunctionValue::new(
+        Value::Function(Box::new(FunctionValue::new(
             name.to_string(),
             params.to_vec(),
             FunctionBody::Statements(Arc::new(body.to_vec())),
             Arc::new(captured),
-        ))
+        )))
     }
 
     fn get_var(&self, name: &str) -> Option<Value> {
@@ -2768,7 +2768,7 @@ impl Vm {
                 // because the clone it escaped as shares this value's cache.
                 let function = match (cache, self.make_function(name, params, body)) {
                     (Some(capacity), Value::Function(function)) => {
-                        Value::Function(function.with_cache(*capacity))
+                        Value::Function(Box::new((*function).with_cache(*capacity)))
                     }
                     (_, function) => function,
                 };
@@ -2786,7 +2786,7 @@ impl Vm {
             } => {
                 let method = match (cache, self.make_function(name, params, body)) {
                     (Some(capacity), Value::Function(function)) => {
-                        Value::Function(function.with_cache(*capacity))
+                        Value::Function(Box::new((*function).with_cache(*capacity)))
                     }
                     (_, method) => method,
                 };
@@ -2985,7 +2985,7 @@ impl Vm {
     ) -> Result<()> {
         let bound = match catch_kind {
             Some(_) => failure_value(failure),
-            None => Value::Text("error".to_string()),
+            None => Value::Text(Box::new("error".to_string())),
         };
         let scope_base = self.locals.len();
         self.push_scope();
@@ -3083,7 +3083,7 @@ impl Vm {
     fn evaluate(&mut self, expr: &Expr) -> Result<Value> {
         match expr {
             Expr::Number(n) => Value::number(*n, self.span()),
-            Expr::Text(s) => Ok(Value::Text(s.clone())),
+            Expr::Text(s) => Ok(Value::Text(Box::new(s.clone()))),
             Expr::YesNo(b) => Ok(Value::YesNo(*b)),
             Expr::Nothing => Ok(Value::Nothing),
             Expr::Variable(name, _) => self.get_var(name).ok_or_else(|| {
@@ -3129,7 +3129,7 @@ impl Vm {
                 for part in parts {
                     result.push_str(&self.evaluate(part)?.to_string());
                 }
-                Ok(Value::Text(result))
+                Ok(Value::Text(Box::new(result)))
             }
             Expr::List(items) => {
                 let values: Result<Vec<Value>> = items.iter().map(|i| self.evaluate(i)).collect();
@@ -3435,7 +3435,7 @@ impl Vm {
 
         let name = match receiver {
             Expr::Variable(name, _) if name == "this" => match self.get_var(THIS_TYPE_NAME) {
-                Some(Value::Text(type_name)) => type_name,
+                Some(Value::Text(type_name)) => *type_name,
                 _ => name.clone(),
             },
             Expr::Variable(name, _) => name.clone(),
@@ -3545,7 +3545,7 @@ impl Vm {
         self.declare("this");
         self.set_var("this", this)?;
         self.declare(THIS_TYPE_NAME);
-        self.set_var(THIS_TYPE_NAME, Value::Text(name.clone()))?;
+        self.set_var(THIS_TYPE_NAME, Value::Text(Box::new(name.clone())))?;
         let result = self.call_user_function(method, &function, &args);
         self.pop_scope();
         result
@@ -3602,7 +3602,7 @@ impl Vm {
                     self.record_line(stmt.span.line);
                     let function = match (cache, self.make_function(method, params, body)) {
                         (Some(capacity), Value::Function(function)) => {
-                            Value::Function(function.with_cache(*capacity))
+                            Value::Function(Box::new((*function).with_cache(*capacity)))
                         }
                         (_, function) => function,
                     };
@@ -3887,7 +3887,7 @@ classify({})
             let value = crate::run_source_value(&source.replace("{}", &argument.to_string()))
                 .expect("the classified program runs");
             assert!(
-                matches!(value, Value::Text(ref text) if text == expected),
+                matches!(value, Value::Text(ref text) if text.as_str() == expected),
                 "classify({argument}) should answer {expected:?}, not {value:?}"
             );
         }

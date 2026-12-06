@@ -57,7 +57,7 @@ fn assert_spanned_parser_error(error: &Error) -> String {
 fn branch_taken_by(source: &str) -> String {
     let source = format!("{source}hit\n");
     match run_source_value(&source) {
-        Ok(Value::Text(text)) => text,
+        Ok(Value::Text(text)) => *text,
         Ok(other) => panic!("expected text from {source:?}, got {other:?}"),
         Err(error) => panic!("{source:?} should run, got {error:?}"),
     }

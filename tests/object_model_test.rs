@@ -152,7 +152,7 @@ fn object_method_dispatch_binds_this() {
          set Person.name to \"Ada\"\n\
          Person.greet(\"hello\")\n",
     );
-    assert_eq!(result, Value::Text("hello, Ada".to_string()));
+    assert_eq!(result, Value::Text(Box::new("hello, Ada".to_string())));
 }
 
 /// The nearest declaration of a method name is the one that answers, and the
@@ -181,7 +181,7 @@ fn object_field_and_method_of_the_same_name() {
          expect Row.name to be \"field\"\n\
          Row.name()\n",
     );
-    assert_eq!(result, Value::Text("method".to_string()));
+    assert_eq!(result, Value::Text(Box::new("method".to_string())));
 }
 
 /// A method writes to `this` and hands the object back, which is SPEC.md's
@@ -271,7 +271,7 @@ fn object_single_field_round_trips() {
          set Box.item to \"crate\"\n\
          Box.item\n",
     );
-    assert_eq!(result, Value::Text("crate".to_string()));
+    assert_eq!(result, Value::Text(Box::new("crate".to_string())));
 }
 
 /// The same field declared twice is one field, and the later default is the one
@@ -306,7 +306,7 @@ fn object_named_like_a_module_takes_the_call() {
          to can parse(text)\n        give back \"object parse\"\n    end\nend\n\
          json.parse(\"{}\")\n",
     );
-    assert_eq!(result, Value::Text("object parse".to_string()));
+    assert_eq!(result, Value::Text(Box::new("object parse".to_string())));
 }
 
 /// Unicode in a field name, a default and a method body survives the round
