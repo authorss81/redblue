@@ -8,7 +8,7 @@
 //! rank, and mode answers every tied value in ascending order.
 
 use crate::error::{Error, Result, Span};
-use crate::value::Value;
+use crate::value::{Value, ValueKind, ValueKindOption};
 
 /// Answers the statistics builtins, or `None` when `name` is not one of them.
 pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -42,8 +42,8 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         }
         "percentile" => {
             let numbers = one_list(span, name, args)?;
-            let rank = match args.get(1) {
-                Some(Value::Number(rank)) => *rank,
+            let rank = match (args.get(1)).kind() {
+                Some(ValueKind::Number(rank)) => *rank,
                 Some(other) => {
                     return Err(Error::Runtime(
                         format!(
@@ -72,8 +72,8 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
 }
 
 fn one_list(span: Span, name: &str, args: &[Value]) -> Result<Vec<f64>> {
-    match args.first() {
-        Some(Value::List(items)) => numbers_from(span, name, items),
+    match (args.first()).kind() {
+        Some(ValueKind::List(items)) => numbers_from(span, name, items),
         Some(other) => Err(Error::Runtime(
             format!(
                 "{name} requires a list of numbers, but was given {}",
@@ -90,8 +90,8 @@ fn one_list(span: Span, name: &str, args: &[Value]) -> Result<Vec<f64>> {
 
 fn two_lists(span: Span, name: &str, args: &[Value]) -> Result<(Vec<f64>, Vec<f64>)> {
     let left = one_list(span, name, args)?;
-    let right = match args.get(1) {
-        Some(Value::List(items)) => numbers_from(span, name, items)?,
+    let right = match (args.get(1)).kind() {
+        Some(ValueKind::List(items)) => numbers_from(span, name, items)?,
         Some(other) => {
             return Err(Error::Runtime(
                 format!(
@@ -115,8 +115,8 @@ fn numbers_from(span: Span, name: &str, items: &[Value]) -> Result<Vec<f64>> {
     items
         .iter()
         .enumerate()
-        .map(|(index, item)| match item {
-            Value::Number(number) => Ok(*number),
+        .map(|(index, item)| match (item).kind() {
+            ValueKind::Number(number) => Ok(*number),
             other => Err(Error::Runtime(
                 format!(
                     "{name} requires a list of numbers, but item {index} is {}",
@@ -444,14 +444,14 @@ mod tests {
     fn correlation_of_a_line_is_one_and_of_opposites_is_minus_one() {
         let x = numbers(&["1", "2", "3"]);
         let y = numbers(&["2", "4", "6"]);
-        let rising = match run("correlation", &[list(&x), list(&y)]).unwrap() {
-            Value::Number(number) => number,
+        let rising = match run("correlation", &[list(&x), list(&y)]).unwrap().kind() {
+            ValueKind::Number(number) => *number,
             other => panic!("correlation should answer a number, got {other:?}"),
         };
         assert!((rising - 1.0).abs() < 1e-12, "the rising line was {rising}");
         let z = numbers(&["6", "4", "2"]);
-        let falling = match run("correlation", &[list(&x), list(&z)]).unwrap() {
-            Value::Number(number) => number,
+        let falling = match run("correlation", &[list(&x), list(&z)]).unwrap().kind() {
+            ValueKind::Number(number) => *number,
             other => panic!("correlation should answer a number, got {other:?}"),
         };
         assert!(
@@ -470,9 +470,10 @@ mod tests {
         );
         let maximum = numbers(&["1.7976931348623157e308", "-1.7976931348623157e308"]);
         let answer = run("correlation", &[list(&maximum), list(&right)]).unwrap();
-        let Value::Number(answer) = answer else {
+        let ValueKind::Number(answer) = answer.kind() else {
             panic!("correlation should answer a number, got {answer:?}");
         };
+        let answer = *answer;
         assert!(
             (answer + 1.0).abs() < 1e-12,
             "the extreme falling line was {answer}"
@@ -489,7 +490,10 @@ mod tests {
 
     #[test]
     fn type_mismatch_is_a_runtime_error_naming_the_item() {
-        let bad = Value::list(vec![Value::Number(1.0), Value::Text("two".to_string())]);
+        let bad = Value::list(vec![
+            Value::Number(1.0),
+            Value::Text(Box::new("two".to_string())),
+        ]);
         let error = run("mean", &[bad]).expect_err("text in a number list should fail");
         assert!(error.to_string().contains("item 1 is text"), "{error}");
     }

@@ -68,7 +68,7 @@ fn both_refuse(source: &str, needle: &str) {
 
 /// A text value.
 fn text(value: &str) -> Value {
-    Value::Text(value.to_string())
+    Value::Text(Box::new(value.to_string()))
 }
 
 /// The `slice` and search examples, in characters rather than bytes.
@@ -115,8 +115,8 @@ fn edge_slice_and_search_count_unicode_scalars() {
 #[test]
 fn edge_empty_one_character_and_boundary_indices() {
     assert_eq!(both(r#"text.slice("", 0, 0)"#), text(""));
-    assert_eq!(both(r#"text.index_of("", "x")"#), Value::Nothing);
-    assert_eq!(both(r#"text.last_index_of("", "x")"#), Value::Nothing);
+    assert_eq!(both(r#"text.index_of("", "x")"#), Value::Nothing());
+    assert_eq!(both(r#"text.last_index_of("", "x")"#), Value::Nothing());
     assert_eq!(both(r#"text.count("", "x")"#), Value::Number(0.0));
 
     assert_eq!(both(r#"text.slice("a", 0, 1)"#), text("a"));
@@ -141,8 +141,8 @@ fn edge_empty_one_character_and_boundary_indices() {
         both(r#"text.last_index_of("abcabc", "abc")"#),
         Value::Number(3.0)
     );
-    assert_eq!(both(r#"text.index_of("abc", "z")"#), Value::Nothing);
-    assert_eq!(both(r#"text.last_index_of("abc", "z")"#), Value::Nothing);
+    assert_eq!(both(r#"text.index_of("abc", "z")"#), Value::Nothing());
+    assert_eq!(both(r#"text.last_index_of("abc", "z")"#), Value::Nothing());
     assert_eq!(both(r#"text.count("abc", "z")"#), Value::Number(0.0));
 
     // Non-overlapping occurrences, as `count` promises.

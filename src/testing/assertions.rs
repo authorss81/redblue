@@ -1,4 +1,4 @@
-use crate::value::Value;
+use crate::value::{Value, ValueKind};
 
 #[derive(Clone)]
 pub struct TestAssertionError {
@@ -39,8 +39,8 @@ pub fn assert_values_equal(expected: &Value, actual: &Value) -> Result<(), TestA
 }
 
 pub fn assert_value_is_number(value: &Value) -> Result<(), TestAssertionError> {
-    match value {
-        Value::Number(_) => Ok(()),
+    match (value).kind() {
+        ValueKind::Number(_) => Ok(()),
         _ => Err(TestAssertionError {
             message: format!("Expected number but got {:?}", value),
             expected: Some("number".to_string()),
@@ -50,8 +50,8 @@ pub fn assert_value_is_number(value: &Value) -> Result<(), TestAssertionError> {
 }
 
 pub fn assert_value_is_text(value: &Value) -> Result<(), TestAssertionError> {
-    match value {
-        Value::Text(_) => Ok(()),
+    match (value).kind() {
+        ValueKind::Text(_) => Ok(()),
         _ => Err(TestAssertionError {
             message: format!("Expected text but got {:?}", value),
             expected: Some("text".to_string()),
@@ -61,8 +61,8 @@ pub fn assert_value_is_text(value: &Value) -> Result<(), TestAssertionError> {
 }
 
 pub fn assert_value_is_list(value: &Value) -> Result<(), TestAssertionError> {
-    match value {
-        Value::List(_) => Ok(()),
+    match (value).kind() {
+        ValueKind::List(_) => Ok(()),
         _ => Err(TestAssertionError {
             message: format!("Expected list but got {:?}", value),
             expected: Some("list".to_string()),
@@ -72,8 +72,8 @@ pub fn assert_value_is_list(value: &Value) -> Result<(), TestAssertionError> {
 }
 
 pub fn assert_value_is_yes_no(value: &Value) -> Result<(), TestAssertionError> {
-    match value {
-        Value::YesNo(_) => Ok(()),
+    match (value).kind() {
+        ValueKind::YesNo(_) => Ok(()),
         _ => Err(TestAssertionError {
             message: format!("Expected yes/no but got {:?}", value),
             expected: Some("yes/no".to_string()),
@@ -83,8 +83,8 @@ pub fn assert_value_is_yes_no(value: &Value) -> Result<(), TestAssertionError> {
 }
 
 pub fn assert_value_is_record(value: &Value) -> Result<(), TestAssertionError> {
-    match value {
-        Value::Record(_) => Ok(()),
+    match (value).kind() {
+        ValueKind::Record(_) => Ok(()),
         _ => Err(TestAssertionError {
             message: format!("Expected record but got {:?}", value),
             expected: Some("record".to_string()),
@@ -94,8 +94,8 @@ pub fn assert_value_is_record(value: &Value) -> Result<(), TestAssertionError> {
 }
 
 pub fn assert_list_length(list: &Value, expected: usize) -> Result<(), TestAssertionError> {
-    match list {
-        Value::List(items) => {
+    match (list).kind() {
+        ValueKind::List(items) => {
             if items.len() == expected {
                 Ok(())
             } else {

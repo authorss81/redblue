@@ -19,7 +19,7 @@ use redblue::lsp::diagnostics;
 use redblue::parser::{parse, Program};
 use redblue::run_isolated;
 use redblue::run_source_value;
-use redblue::{analyzer, Error, Value};
+use redblue::{analyzer, Error, Value, ValueKind};
 
 fn lex_and_parse(source: &str) -> Result<Program, Error> {
     parse(Lexer::tokenize(source)?)
@@ -56,8 +56,8 @@ fn assert_spanned_parser_error(error: &Error) -> String {
 /// the read-back so the assertion is on a value the VM produced.
 fn branch_taken_by(source: &str) -> String {
     let source = format!("{source}hit\n");
-    match run_source_value(&source) {
-        Ok(Value::Text(text)) => text,
+    match run_source_value(&source).map(Value::into_kind) {
+        Ok(ValueKind::Text(text)) => *text,
         Ok(other) => panic!("expected text from {source:?}, got {other:?}"),
         Err(error) => panic!("{source:?} should run, got {error:?}"),
     }

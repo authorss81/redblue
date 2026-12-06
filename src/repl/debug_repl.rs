@@ -24,7 +24,7 @@ use crate::parser::Program;
 use crate::repl::commands::ReplCommand;
 use crate::repl::style::{Paint, Style};
 use crate::repl::{failure_line, parse_only, render_error, Repl};
-use crate::value::{CapturedScope, Value};
+use crate::value::{CapturedScope, Value, ValueKind};
 
 use super::introspect::SESSION_FILE;
 use super::BLOCK_REPORT_LINES;
@@ -410,7 +410,7 @@ impl DebugRepl {
         }
         match result {
             Ok(value) => {
-                if !matches!(value, Value::Nothing) {
+                if !matches!((value).kind(), ValueKind::Nothing) {
                     let line = self.style.paint(Paint::Result, &format!("= {}", value));
                     // The sub-REPL's `_` is its own binding just as the parent's
                     // is; keeping it in the VM is what makes a later `_` read

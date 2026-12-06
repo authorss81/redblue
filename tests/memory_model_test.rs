@@ -16,7 +16,7 @@
 //! pinning that. The hand-built node cycle below is `Rc`, because it is never
 //! sent anywhere.
 
-use redblue::Value;
+use redblue::{Value, ValueKind};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -110,7 +110,7 @@ fn values_are_arc_shared_and_reading_copies_rather_than_aliases() {
     // Reading a variable produces a copy, so there is no language-level way to
     // make two bindings refer to the same list.
     let value = Value::List(Arc::clone(&read));
-    assert!(matches!(value, Value::List(_)));
+    assert!(matches!((value).kind(), ValueKind::List(_)));
     assert!(
         !format!("{value:?}").contains("Weak"),
         "no Value variant should expose a weak handle"

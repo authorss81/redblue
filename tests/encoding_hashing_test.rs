@@ -6,7 +6,7 @@
 //! than a Rust helper. A byte is the existing `bytes` representation: a list of
 //! whole numbers from 0 to 255.
 
-use redblue::{Error, Value};
+use redblue::{Error, Value, ValueKind};
 
 #[track_caller]
 fn eval(source: &str) -> Value {
@@ -20,7 +20,7 @@ fn eval_err(source: &str) -> Error {
 }
 
 fn text(value: &str) -> Value {
-    Value::Text(value.to_string())
+    Value::Text(Box::new(value.to_string()))
 }
 
 fn bytes(values: &[u8]) -> Value {
@@ -79,7 +79,7 @@ set bytes to bytes.from_text(original)
 set text to bytes.text({encoded}.decode({encoded}.encode(bytes)))
 [original, text]"#
         ));
-        let Value::List(items) = value else {
+        let ValueKind::List(items) = (value).kind() else {
             panic!("expected [original, text], got {value:?}");
         };
         assert_eq!(items[0], items[1], "{encoded} changed a UTF-8 text");
@@ -190,7 +190,7 @@ catch error of Runtime problem
 end
 caught"#,
     );
-    let Value::Text(message) = value else {
+    let ValueKind::Text(message) = (value).kind() else {
         panic!("the handler should have bound a text message, got {value:?}");
     };
     assert!(
@@ -228,7 +228,7 @@ fn edge_hashes_match_literal_known_digests() {
     }
 
     let same = eval(r#"[hash.sha256("abc"), hash.sha256("abc"), hash.sha256("abd")]"#);
-    let Value::List(items) = same else {
+    let ValueKind::List(items) = (same).kind() else {
         panic!("expected a list of digests, got {same:?}");
     };
     assert_eq!(items[0], items[1], "the same content must hash equally");
@@ -249,12 +249,12 @@ fn edge_hashes_match_literal_known_digests() {
 #[test]
 fn edge_uuid_generates_parseable_values_and_parses_every_format() {
     let generated = eval("set id to uuid.generate()\n[uuid.parse(id), length(id), id]");
-    let Value::List(items) = generated else {
+    let ValueKind::List(items) = (generated).kind() else {
         panic!("expected [parsed, length, raw], got {generated:?}");
     };
     assert_eq!(items[0], items[2], "a generated UUID must parse to itself");
     assert_eq!(items[1], Value::Number(36.0), "a UUID is 36 characters");
-    let Value::Text(raw) = &items[2] else {
+    let ValueKind::Text(raw) = items[2].kind() else {
         panic!("expected the generated UUID as text, got {:?}", items[2]);
     };
     assert_eq!(

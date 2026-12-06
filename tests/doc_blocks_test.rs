@@ -1096,7 +1096,7 @@ fn edge_then_on_the_following_line_is_accepted() {
         .expect("`then` on the line after an `if` condition must be accepted");
     assert_eq!(
         value,
-        redblue::Value::Nothing,
+        redblue::Value::Nothing(),
         "the split-header `if` must run to completion, got: {value:?}"
     );
 
@@ -1104,7 +1104,7 @@ fn edge_then_on_the_following_line_is_accepted() {
         .expect("`then` on the line after an `unless` condition must be accepted");
     assert_eq!(
         value,
-        redblue::Value::Nothing,
+        redblue::Value::Nothing(),
         "the split-header `unless` must run to completion, got: {value:?}"
     );
 }
