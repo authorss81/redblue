@@ -26,6 +26,7 @@ pub mod statistics;
 pub mod stdlib;
 pub mod suggest;
 pub mod testing;
+pub mod tui;
 mod value;
 pub mod vfs;
 pub mod wasm;

@@ -1287,6 +1287,41 @@ say "slept""#
             "{name: Ada}\n".into(),
         ),
         (
+            "tui_frame",
+            r#"say tui.frame("Hi", 4, 3)"#.into(),
+            "+--+\n|Hi|\n+--+\n".into(),
+        ),
+        (
+            "tui_hsplit",
+            r#"say tui.hsplit("a", "b", 0)"#.into(),
+            "ab\n".into(),
+        ),
+        (
+            "tui_vsplit",
+            r#"say tui.vsplit("a", "b")"#.into(),
+            "a\nb\n".into(),
+        ),
+        (
+            "tui_gauge",
+            "say tui.gauge(0.5, 4)".into(),
+            "[##--] 50%\n".into(),
+        ),
+        (
+            "tui_list",
+            r#"say tui.list(["a", "b"], 0)"#.into(),
+            "> a\n  b\n".into(),
+        ),
+        (
+            "tui_select",
+            r#"say tui.select(["a", "b"], 0, "down")"#.into(),
+            "1\n".into(),
+        ),
+        (
+            "tui_poll_key",
+            "say tui.poll_key([])".into(),
+            "nothing\n".into(),
+        ),
+        (
             "zip_write",
             format!(
                 "zip.write(\"{}\", {{a: \"alpha\"}})\nsay \"ok\"",

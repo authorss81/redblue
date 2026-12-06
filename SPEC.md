@@ -2293,6 +2293,38 @@ cannot turn a small amount of source into an unbounded native loop. A product of
 two `1,000 by 1,000` matrices is past that limit (it needs a billion
 multiply-adds); a `700 by 700` product is under it.
 
+### tui
+
+The `tui` module renders terminal dashboards without reading a real terminal.
+Every function is a pure function of its arguments, so the same call writes the
+same characters on `rb run` and `rb vm`, and no test waits on a keypress.
+
+```redblue
+say tui.frame("Status", 12, 4)
+say tui.hsplit(tui.frame("L", 5, 3), tui.frame("R", 5, 3), 1)
+say tui.vsplit("top", "bottom")
+say tui.gauge(0.5, 10)
+say tui.list(["one", "two"], 1)
+say tui.select(["one", "two"], 0, "down")
+say tui.poll_key([])
+```
+
+`tui.frame(title, width, height)` draws a box of `width` display columns and `height`
+rows; both are whole numbers from 2 to 1024, a title with a line break is refused, and a
+title wider than the interior is truncated by display columns. Double-width CJK and emoji
+glyphs count as two, so the border stays aligned. `tui.hsplit(left, right, gap)` places
+two rendered blocks side by side, padding the shorter one; `gap` is a whole number from
+0 to 1024, and `tui.vsplit(top, bottom)` stacks them. A split past 4 MiB of rendered
+output is refused. `tui.gauge(ratio, width)` draws a bar for a ratio from 0 to 1
+inclusive, with a width from 1 to 1024. `tui.list(options, selected)` marks the selected
+option with `> ` and requires at least one one-line text option and an in-range index.
+`tui.select(options, selected, key)` also requires one-line text options and answers the
+index after `up`/`down`/`home`/`end` (or `k`/`j`), wrapping at the ends, and leaves it
+alone for any other key. `tui.poll_key(events)` is the non-blocking poll that answers
+the first queued key text, or `nothing` when empty. Negative or fractional dimensions, a
+gauge ratio outside 0..1, an empty option list, an out-of-range index, a split past the
+output ceiling and a non-text event are catchable `RuntimeError`s naming the function.
+
 ## Iteration and memoisation
 
 ### Iteration helpers

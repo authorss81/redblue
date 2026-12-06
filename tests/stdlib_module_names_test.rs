@@ -1368,6 +1368,11 @@ say network.post("{address}/echo", "ping")"#
             "{name: Ada}\n".to_string(),
         ),
         (
+            "tui",
+            r#"say tui.frame("Hi", 4, 3)"#.to_string(),
+            "+--+\n|Hi|\n+--+\n".to_string(),
+        ),
+        (
             "zip",
             format!(
                 r#"zip.write("{scratch}/names.zip", {{a: "alpha"}})
