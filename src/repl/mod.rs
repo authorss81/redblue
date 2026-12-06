@@ -118,7 +118,7 @@ const SCRATCH_DIR_ATTEMPTS: usize = 64;
 
 /// The prompt a program stopped by the debugger waits at.
 ///
-/// Distinct from `>>> ` and `..  2 ` because it is asked by a running program
+/// Distinct from `>>> ` and `... 2 ` because it is asked by a running program
 /// rather than typed at, and a session has to be able to tell the three apart.
 const DEBUG_PROMPT: &str = "(rb-debug) ";
 
@@ -1346,9 +1346,9 @@ impl Repl {
 
     /// The prompt the next line is read at, as plain text the reader paints.
     ///
-    /// Two shapes, and the second is numbered: inside a block, `..  2` says this
-    /// is line 2 of the block and `..  3` says line 3, where a flat `..  ` said
-    /// neither. A block the user pasted from a file, or a traceback quoting line
+    /// Two shapes, and the second is numbered: inside a block, `... 2` says this
+    /// is line 2 of the block and `... 3` says line 3. A block the user pasted
+    /// from a file, or a traceback quoting line
     /// 17 of one, is only readable if the session's own lines are numbered to
     /// match. The number is the line about to be typed, so it never skips one and
     /// never repeats one.
@@ -1358,13 +1358,13 @@ impl Repl {
     /// without a gap put the first character a user types against them.
     fn prompt_for_next_line(&self) -> String {
         // The sub-REPL's prompt, while one is open: the block numbering is its
-        // own, because the block is its own — `..  2` inside a sub-REPL says
+        // own, because the block is its own — `... 2` inside a sub-REPL says
         // line 2 of the block being typed there, not of any parent buffer.
         if let Some(debug) = &self.debug_repl {
             return debug.prompt();
         }
         if self.in_multiline {
-            return format!("..  {} ", self.multiline_buffer.len() + 1);
+            return format!("... {} ", self.multiline_buffer.len() + 1);
         }
         self.render_prompt_format()
     }
@@ -10795,8 +10795,74 @@ mod tests {
 
             assert_eq!(
                 prompts,
-                vec![">>> ", "..  2 ", "..  3 ", ">>> "],
+                vec![">>> ", "... 2 ", "... 3 ", ">>> "],
                 "each line of the block is asked for by its own number"
+            );
+        }
+
+        /// A block's continuation prompt is the roadmap's three-dot form, and
+        /// nesting does not restart the count: the number is the line of the
+        /// block that is about to be typed, however many blocks are open.
+        #[test]
+        fn edge_nested_blocks_are_numbered_from_the_continuation_prompt() {
+            let mut repl = Repl::new();
+            let prompts = prompts_for(
+                &mut repl,
+                &[
+                    "repeat 1 times",
+                    "    if 1 is greater than 0 then",
+                    "        say \"NESTED\"",
+                    "    end",
+                    "end",
+                    ":quit",
+                ],
+            );
+
+            assert_eq!(
+                prompts,
+                vec![">>> ", "... 2 ", "... 3 ", "... 4 ", "... 5 ", ">>> ",],
+                "the continuation prompt numbers every line of the nested block, and \
+                 the closing line returns to the primary prompt"
+            );
+        }
+
+        /// An empty line typed inside a block is not a line of that block: it is
+        /// skipped, so it neither takes a number of its own nor makes the block
+        /// skip one. The prompt after it still asks for line 2.
+        #[test]
+        fn edge_an_empty_continuation_line_does_not_consume_a_number() {
+            let mut repl = Repl::new();
+            let prompts = prompts_for(&mut repl, &["repeat 1 times", "", "end", ":quit"]);
+
+            assert_eq!(
+                prompts,
+                vec![">>> ", "... 2 ", "... 2 ", ">>> "],
+                "the blank line is skipped, so line 2 of the block is still the \
+                 line about to be typed"
+            );
+        }
+
+        /// A text literal the lexer cannot close is not an open block: asking for
+        /// an `end` would hang the session on a line the user has to retype. It
+        /// is a parse failure, reported at the primary prompt, and the next line
+        /// is read there too.
+        #[test]
+        fn edge_an_unclosed_string_is_a_parse_error_not_a_continuation() {
+            let mut repl = Repl::new();
+            let prompts = prompts_for(
+                &mut repl,
+                &["say \"unterminated", "say \"closed\"", ":quit"],
+            );
+
+            assert!(
+                super::super::parse_only("say \"unterminated").is_err(),
+                "an unterminated text literal is a parse failure"
+            );
+            assert_eq!(
+                prompts,
+                vec![">>> ", ">>> ", ">>> "],
+                "the failed line does not open continuation mode, so the next line is \
+                 read at the primary prompt"
             );
         }
 
@@ -10882,7 +10948,7 @@ mod tests {
 
             assert_eq!(
                 repl.prompt_answer(),
-                "..  2 ",
+                "... 2 ",
                 "a block's next line is read at the numbered continuation prompt"
             );
             assert_eq!(
@@ -11480,11 +11546,11 @@ mod tests {
 
             assert_eq!(prompts[0], ">>> >>> ", "the user's prompt is used as typed");
             assert_eq!(
-                prompts[1], "..  2 ",
+                prompts[1], "... 2 ",
                 "and line 2 of the block still has the numbered continuation prompt"
             );
             assert_eq!(
-                prompts[2], "..  3 ",
+                prompts[2], "... 3 ",
                 "and line 3 is numbered from the block, not from the prompt text"
             );
             assert_eq!(

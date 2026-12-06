@@ -960,7 +960,7 @@ fn edge_the_report_of_an_unclosed_block_counts_the_lines_it_did_not_echo() {
         .assert_stdout_lacks("BODY 39")
         // The value form of what the block would have produced, not the bare
         // digits: a continuation prompt is numbered, so a block this long prints
-        // `..  42` of its own accord and a bare "42" no longer says the block ran.
+        // `... 42` of its own accord and a bare "42" no longer says the block ran.
         .assert_stdout_lacks("= 42");
 }
 
@@ -1066,30 +1066,30 @@ fn edge_the_banner_names_the_crate_version_and_not_a_stale_one() {
 
 /// A block is read one line at a time, and the prompt says which line.
 ///
-/// A pasted traceback or a multi-line program means nothing without them: `..  `
-/// is the same four characters for line 2 and line 30, so the reader has to count
-/// the lines they typed rather than copy the block somewhere.
+/// A pasted traceback or a multi-line program means nothing without the numbers:
+/// a flat marker was the same text for line 2 and line 30, so the reader had to
+/// count the lines they typed rather than copy the block somewhere.
 #[test]
 fn a_block_is_read_at_a_prompt_that_numbers_its_continuations() {
     let s = session("repeat 1 times\n    say \"body\"\nend\n:quit\n");
 
     s.assert_exited_ok().assert_stdout_contains("body");
     assert_eq!(
-        s.count_stdout("..  2 "),
+        s.count_stdout("... 2 "),
         1,
-        "the second line of the block is read at `..  2 `, with the gap the \
+        "the second line of the block is read at `... 2 `, with the gap the \
          primary prompt has\nstdout:\n{}",
         s.stdout
     );
     assert_eq!(
-        s.count_stdout("..  3 "),
+        s.count_stdout("... 3 "),
         1,
-        "and the third at `..  3 `, so a pasted block maps back to what was typed\n\
+        "and the third at `... 3 `, so a pasted block maps back to what was typed\n\
          stdout:\n{}",
         s.stdout
     );
     assert_eq!(
-        s.count_stdout("..  4"),
+        s.count_stdout("... 4"),
         0,
         "and nothing asks for a fourth line of a three-line block\nstdout:\n{}",
         s.stdout

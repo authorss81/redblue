@@ -225,7 +225,7 @@ impl DebugRepl {
         if self.buffer.is_empty() {
             "debug> ".to_string()
         } else {
-            format!("..  {} ", self.buffer.len() + 1)
+            format!("... {} ", self.buffer.len() + 1)
         }
     }
 
