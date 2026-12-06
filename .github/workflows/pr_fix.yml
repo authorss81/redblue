@@ -1,0 +1,49 @@
+name: CodeRabbit PR Auto-Fix
+
+on:
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  fix_review:
+    if: github.event.review.state == 'changes_requested' && (secrets.OPENCODE_API_KEY != '' || secrets.OPENCODE_KEY_1 != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout PR Branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+          token: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Install OpenCode CLI
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq jq curl
+          curl -fsSL https://opencode.ai/install | bash -s -- --version 1.18.34
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+      - name: Address CodeRabbit Review Feedback
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
+          RAW_KEY: ${{ secrets.OPENCODE_API_KEY || secrets.OPENCODE_KEY_1 }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          export OPENCODE_API_KEY="$(printf '%s' "${RAW_KEY:-}" | tr -dc '\041-\176')"
+          COMMENTS=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUM}/comments" --jq '[.[] | {path: .path, line: .line, body: .body}]' 2>/dev/null || echo "[]")
+          BODY=$(jq -r '.review.body // ""' "$GITHUB_EVENT_PATH")
+          PROMPT="Fix every CodeRabbit review finding on PR #${PR_NUM} without deleting existing working functionality:
+          Review summary: ${BODY}
+          Inline comments: ${COMMENTS}
+          Run tests and ensure everything passes cleanly."
+          opencode run --model opencode/deepseek-v4.1-flash-free "$PROMPT" || opencode run --model opencode/big-pickle "$PROMPT" || true
+          git config user.name "rbops-bot"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "fix(review): address CodeRabbit feedback on PR #${PR_NUM}"
+            git push origin "HEAD:${{ github.event.pull_request.head.ref }}"
+          fi
