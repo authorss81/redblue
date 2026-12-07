@@ -283,7 +283,7 @@ fn files_reads_back_what_it_wrote_in_a_temp_dir() {
          say files.exists(\"{path}.moved\")\n\
          files.delete(\"{path}\")\n\
          say files.exists(\"{path}\")\n",
-        path = path.display()
+        path = path.to_string_lossy().replace('\\', "/")
     );
 
     let out = wasm::run_program(&source).unwrap_or_else(|e| panic!("files round trip failed: {e}"));
@@ -309,7 +309,7 @@ fn edge_reading_a_file_that_was_never_written_is_a_catchable_error() {
          catch error\n\
              say \"caught\"\n\
          end\n",
-        missing = missing.display()
+        missing = missing.to_string_lossy().replace('\\', "/")
     );
 
     let out = wasm::run_program(&source)
@@ -716,7 +716,7 @@ fn bytes_write_and_files_read_agree_on_where_the_bytes_went() {
          say files.exists(\"{path}\")\n\
          files.delete(\"{path}\")\n\
          say files.exists(\"{path}\")\n",
-        path = path.display()
+        path = path.to_string_lossy().replace('\\', "/")
     );
 
     let out =
@@ -1896,9 +1896,9 @@ fn edge_bytes_that_are_not_text_say_the_same_thing_in_both_builds() {
     let dir = temp_dir("wasm_not_text");
     let path = dir.join("blob.bin");
     std::fs::write(&path, [0xffu8, 0xfe]).expect("the native file should be writable");
+    let path_str = path.to_string_lossy().replace('\\', "/");
     let native = wasm::run_program(&format!(
-        "say files.read(\"{path}\")\n",
-        path = path.display()
+        "say files.read(\"{path_str}\")\n",
     ))
     .expect_err("bytes that are not text are not text");
     assert!(
@@ -1906,7 +1906,7 @@ fn edge_bytes_that_are_not_text_say_the_same_thing_in_both_builds() {
         "the message must say what is wrong with the file, got: {native}"
     );
     assert_eq!(
-        native.matches(&path.display().to_string()).count(),
+        native.matches(&path_str).count(),
         1,
         "the path must appear once, from the caller's own prefix: {native}"
     );

@@ -183,11 +183,46 @@ jobs:
       - run: cargo test --test bootstrap_selfhost_test
       - run: cargo test --test bootstrap_ship_test
 
+  # Windows compatibility gate: catches Windows path/CRLF/OS bugs before
+  # release.yml runs on windows-latest.
+  windows:
+    needs: fast
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: target
+          key: cargo-target-win-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-target-win-${{ hashFiles('Cargo.lock') }}-
+      - run: cargo test --lib
+      - name: Run integration targets on Windows
+        shell: bash
+        run: |
+          HEAVY="differential_test bootstrap_selfhost_test bootstrap_ship_test"
+          rc=0
+          for f in tests/*.rs; do
+            t="$(basename "$f" .rs)"
+            case " $HEAVY " in *" $t "*) continue;; esac
+            echo "::group::$t"
+            if ! cargo test --test "$t"; then
+              echo "::endgroup::"
+              echo "::error::Windows target $t failed"
+              rc=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $rc
+
   # Fails the workflow when any tier failed. Without this a matrix job can
   # fail while the run is still reported green, which is the exact failure mode
   # this job exists to prevent.
   result:
-    needs: [shard, corpus]
+    needs: [shard, corpus, windows]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -203,4 +238,6 @@ jobs:
             echo "::error::shard matrix finished as ${{ needs.shard.result }}"; rc=1; }
           [ "${{ needs.corpus.result }}" = "success" ] || {
             echo "::error::corpus finished as ${{ needs.corpus.result }}"; rc=1; }
+          [ "${{ needs.windows.result }}" = "success" ] || {
+            echo "::error::windows finished as ${{ needs.windows.result }}"; rc=1; }
           exit $rc
