@@ -2857,12 +2857,26 @@ to compile_statement(stmt, depth, reads_value, body_kind)
         emit_name(8, cat(cat(stmt.o, [46]), stmt.p), 0, stmt.l)
     end
     if stmt.s is "if" then
-        compile_expr(stmt.c, stmt.l)
-        set compile_statement_r to emit_jump_at(35, stmt.l)
-        // The slot travels as a parameter into the branch: a name in a variable
-        // would not survive the nested parse of that branch, because a name a
-        // Redblue function assigns is one program-wide name.
-        compile_if_branches(stmt, depth, compile_statement_r)
+        // A condition written as `yes` or `no` already says which branch runs,
+        // so only that branch is compiled. No jump has been emitted yet, so
+        // pruning one cannot leave a target pointing at an instruction that is
+        // no longer there.
+        if stmt.c.k is "yes" then
+            compile_statements(stmt.t, depth, no, "statements")
+        end
+        if stmt.c.k is "no" then
+            compile_statements(stmt.e, depth, no, "statements")
+        end
+        if stmt.c.k is not "yes" then
+            if stmt.c.k is not "no" then
+                compile_expr(stmt.c, stmt.l)
+                set compile_statement_r to emit_jump_at(35, stmt.l)
+                // The slot travels as a parameter into the branch: a name in a variable
+                // would not survive the nested parse of that branch, because a name a
+                // Redblue function assigns is one program-wide name.
+                compile_if_branches(stmt, depth, compile_statement_r)
+            end
+        end
     end
     if stmt.s is "unless" then
         compile_expr(stmt.c, stmt.l)
@@ -3254,7 +3268,110 @@ to binary_opcode(op)
     give back binary_opcode_opcode
 end
 
+// The numeric value an expression already has, when it is a literal or a
+// chain of literal arithmetic. `["none", 0]` says it is not one, and the caller
+// compiles the expression normally.
+//
+// The value travels as a parameter between the two sides because a `set` inside
+// a Redblue function writes a program-wide name: the left side's result would
+// otherwise be overwritten by the recursive call that computes the right side.
+// Arithmetic that the tree-walking VM refuses — a non-finite result, a division
+// or remainder by zero — is caught here and left as instructions, exactly where
+// `src/bytecode/codegen.rs` leaves it.
+//
+// Unlike the Rust folder this one keeps no per-node memo: stage 2 is the
+// byte-parity reference, not a performance gate, and its expression records have
+// no stable address to key on. The near-MAX_NESTING_DEPTH left-deep chain in
+// `tests/bootstrap_selfhost_test.rs` pins the worst case — including a deep node
+// that cannot fold — against stage 1's bytes.
+to fold_num(expr)
+    if expr.k is "num" then
+        give back ["num", expr.v]
+    end
+    if expr.k is "bin" then
+        give back fold_num_bin(expr.op, fold_num(expr.l), expr.r)
+    end
+    give back ["none", 0]
+end
+
+to fold_num_bin(op, left, right_expr)
+    set fold_num_bin_right to fold_num(right_expr)
+    set fold_num_bin_out to ["none", 0]
+    if left[0] is "num" then
+        if fold_num_bin_right[0] is "num" then
+            set fold_num_bin_arithmetic to no
+            if op is "add" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "sub" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "mul" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "div" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if op is "mod" then
+                set fold_num_bin_arithmetic to yes
+            end
+            if fold_num_bin_arithmetic is yes then
+                set fold_num_bin_value to 0
+                set fold_num_bin_ok to yes
+                // Division and remainder by zero are decided here so the
+                // outcome does not depend on which failure the `try` happens to
+                // catch. A non-finite result needs no separate guard: Redblue's
+                // `+ - * / mod` build their result through the same number
+                // constructor the VM uses, which raises for an infinity or NaN,
+                // so the `try` already turns overflow into "do not fold".
+                if op is "div" then
+                    if fold_num_bin_right[1] is 0 then
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if op is "mod" then
+                    if fold_num_bin_right[1] is 0 then
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if fold_num_bin_ok is yes then
+                    try
+                        set fold_num_bin_value to fold_num_apply(op, left[1], fold_num_bin_right[1])
+                    catch error fold_num_bin_failure
+                        set fold_num_bin_ok to no
+                    end
+                end
+                if fold_num_bin_ok is yes then
+                    set fold_num_bin_out to ["num", fold_num_bin_value]
+                end
+            end
+        end
+    end
+    give back fold_num_bin_out
+end
+
+to fold_num_apply(op, left, right)
+    if op is "add" then
+        give back left + right
+    end
+    if op is "sub" then
+        give back left - right
+    end
+    if op is "mul" then
+        give back left * right
+    end
+    if op is "div" then
+        give back left / right
+    end
+    give back left mod right
+end
+
 to compile_expr(expr, line)
+    set compile_expr_folded to fold_num(expr)
+    if compile_expr_folded[0] is "num" then
+        emit_const(1, number_bytes(compile_expr_folded[1]), line)
+    end
+    if compile_expr_folded[0] is not "num" then
     if expr.k is "num" then
         emit_const(1, number_bytes(expr.v), line)
     end
@@ -3341,6 +3458,7 @@ to compile_expr(expr, line)
         compile_expr(expr.a, line)
         compile_expr(expr.b, line)
         emit(45, 0, 0, line)
+    end
     end
     end
 
