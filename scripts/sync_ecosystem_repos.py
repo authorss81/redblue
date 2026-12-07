@@ -1133,7 +1133,7 @@ else
     for lf in "$REAN_DIR/lean/"*.lean; do
         [ -f "$lf" ] || continue
         echo "[LEAN 4] Type-checking $(basename "$lf")..."
-        (cd "$REAN_DIR" && "$LEAN_BIN" "$lf")
+        (cd "$REAN_DIR" && "$LEAN_BIN" "lean/$(basename "$lf")")
         LEAN_RAN=$((LEAN_RAN + 1))
     done
 fi
@@ -1573,7 +1573,7 @@ __CLONE_RB_PKG__
           echo "Pending phases remaining: $PENDING (low_watermark=$LOW_WATERMARK, execute=${{ needs.execute.result }})"
           if [ "$PENDING" -le "$LOW_WATERMARK" ]; then
             echo "Queue at/below watermark ($PENDING <= $LOW_WATERMARK); triggering auditor.yml to prefetch next batch."
-            gh workflow run auditor.yml -R "${{ github.repository }}" || echo "::warning::Auditor dispatch failed."
+            gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auditor dispatch failed."
           fi
           if [ "$PENDING" -gt 0 ] && [ "${{ needs.prepare.outputs.worker_count }}" != "0" ]; then
             if [ "${{ needs.execute.result }}" != "success" ]; then
@@ -1581,7 +1581,7 @@ __CLONE_RB_PKG__
             else
               sleep 5
             fi
-            gh workflow run worker.yml -R "${{ github.repository }}" || echo "::warning::Auto-retrigger dispatch failed (check GH_PAT)."
+            gh workflow run worker.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auto-retrigger dispatch failed (check GH_PAT)."
           fi
 """
     safe_group = ops_repo.replace("/", "-")
@@ -2077,7 +2077,7 @@ jobs:
               fi
             fi
             echo "Synthesized $ADDED_COUNT new phase(s); waking worker.yml."
-            gh workflow run worker.yml -R "${{ github.repository }}" || echo "::warning::Worker dispatch failed (check GH_PAT)."
+            gh workflow run worker.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Worker dispatch failed (check GH_PAT)."
           fi
 """
     return (

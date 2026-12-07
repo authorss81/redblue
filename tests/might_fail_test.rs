@@ -240,7 +240,7 @@ fn a_succeeding_call_yields_its_value_not_nothing() {
 
     let source = format!(
         "set data to might fail files.read(\"{}\")\nsay data",
-        path.display()
+        path.to_string_lossy().replace('\\', "/")
     );
     both_print(&source, &["written bytes"]);
 }
