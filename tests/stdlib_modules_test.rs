@@ -1451,12 +1451,15 @@ say path.filename(path.join(base, "file.txt"))"#,
         dir = dir.path.to_string_lossy().replace('\\', "/")
     );
     let lines = both_engines(&source);
-    let expected = dir
+    let mut expected = dir
         .path
         .join("sub")
         .join("file.txt")
         .to_string_lossy()
         .into_owned();
+    if std::path::MAIN_SEPARATOR == '\\' {
+        expected = expected.replace('/', "\\");
+    }
     assert_eq!(lines, [expected, "file.txt".to_string()]);
 }
 

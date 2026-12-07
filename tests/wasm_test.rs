@@ -1499,9 +1499,14 @@ fn edge_a_native_parent_segment_cannot_climb_out_of_a_file_or_a_missing_director
 
     let through_file = dir.join("top.txt").join("..").join("x.txt");
     let file_error = std::fs::read_to_string(&through_file).expect_err("a file is not a directory");
+    let expected_file_kind = if cfg!(windows) {
+        std::io::ErrorKind::NotFound
+    } else {
+        std::io::ErrorKind::NotADirectory
+    };
     assert_eq!(
         file_error.kind(),
-        std::io::ErrorKind::NotADirectory,
+        expected_file_kind,
         "native `std::fs` must refuse a `..` that climbs out of a file"
     );
 
