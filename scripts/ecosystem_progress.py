@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Fast parallel ecosystem progress, slice-depth, and workflow health auditor."""
+"""Fast parallel ecosystem progress, slice-depth, time-wasted, and delta auditor."""
 
 from __future__ import annotations
 
+import argparse
 import base64
 import json
 import random
 import subprocess
+import tempfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
+
+
+SNAPSHOT_PATH = Path(tempfile.gettempdir()) / "redblue_ecosystem_progress_snapshot.json"
 
 
 def _gh_json(path: str) -> Any:
@@ -23,20 +29,34 @@ def _gh_json(path: str) -> Any:
         return None
 
 
-def _duration_s(created: str | None, updated: str | None) -> str:
-    if not created or not updated:
-        return "-"
+def _parse_iso(ts: str | None) -> datetime | None:
+    if not ts:
+        return None
     try:
-        t0 = datetime.fromisoformat(created.replace("Z", "+00:00"))
-        t1 = datetime.fromisoformat(updated.replace("Z", "+00:00"))
-        secs = max(0, int((t1 - t0).total_seconds()))
-        return f"{secs // 60}m{secs % 60:02d}s" if secs >= 60 else f"{secs}s"
+        return datetime.fromisoformat(ts.replace("Z", "+00:00"))
     except Exception:
-        return "-"
+        return None
 
 
-def _workflow_runs_summary(repo: str, limit: int = 20) -> dict[str, list[dict[str, Any]]]:
-    """Group recent runs by workflowName so queued/parallel runs never mask failures or active jobs."""
+def _fmt_secs(secs: int) -> str:
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60}m{secs % 60:02d}s"
+    hrs = secs // 3600
+    mins = (secs % 3600) // 60
+    return f"{hrs}h{mins:02d}m"
+
+
+def _duration_secs(created: str | None, updated: str | None) -> int:
+    t0, t1 = _parse_iso(created), _parse_iso(updated)
+    if not t0 or not t1:
+        return 0
+    return max(0, int((t1 - t0).total_seconds()))
+
+
+def _workflow_runs_summary(repo: str, limit: int = 100) -> dict[str, Any]:
+    """Group recent runs by workflowName and compute exact wasted runner time."""
     p = subprocess.run(
         [
             "gh",
@@ -53,25 +73,61 @@ def _workflow_runs_summary(repo: str, limit: int = 20) -> dict[str, list[dict[st
         text=True,
     )
     if p.returncode != 0 or not p.stdout.strip():
-        return {}
+        return {"grouped": {}, "waste": {}}
     runs = json.loads(p.stdout)
     grouped: dict[str, list[dict[str, Any]]] = {}
+    waste_by_concl: Counter[str] = Counter()
+    count_by_concl: Counter[str] = Counter()
+    success_secs = 0
+    success_runs = 0
+    active_runs = 0
+
     for r in runs:
         wf = r.get("workflowName") or "unknown"
+        secs = _duration_secs(r.get("createdAt"), r.get("updatedAt"))
+        status = r.get("status") or ""
+        concl = r.get("conclusion") or ""
+        if status in ("in_progress", "queued", "pending", "waiting"):
+            active_runs += 1
+        elif concl == "success":
+            success_runs += 1
+            success_secs += secs
+        elif concl in ("failure", "cancelled", "timed_out", "startup_failure", "action_required"):
+            count_by_concl[concl] += 1
+            waste_by_concl[concl] += secs
+
         lst = grouped.setdefault(wf, [])
         if len(lst) < 3:
             lst.append(
                 {
                     "id": r.get("databaseId"),
-                    "status": r.get("status"),
-                    "conclusion": r.get("conclusion") or "",
+                    "status": status,
+                    "conclusion": concl,
                     "branch": r.get("headBranch"),
                     "event": r.get("event"),
-                    "dur": _duration_s(r.get("createdAt"), r.get("updatedAt")),
+                    "dur": _fmt_secs(secs) if secs or status == "completed" else "-",
                     "at": r.get("createdAt"),
                 }
             )
-    return grouped
+
+    wasted_secs = sum(waste_by_concl.values())
+    total_finished_secs = wasted_secs + success_secs
+    waste = {
+        "runs_inspected": len(runs),
+        "active_runs": active_runs,
+        "success_runs": success_runs,
+        "success_time": _fmt_secs(success_secs),
+        "failed_runs": count_by_concl.get("failure", 0),
+        "failed_time": _fmt_secs(waste_by_concl.get("failure", 0)),
+        "cancelled_runs": count_by_concl.get("cancelled", 0),
+        "cancelled_time": _fmt_secs(waste_by_concl.get("cancelled", 0)),
+        "timed_out_runs": count_by_concl.get("timed_out", 0),
+        "wasted_secs": wasted_secs,
+        "wasted_time": _fmt_secs(wasted_secs),
+        "success_secs": success_secs,
+        "waste_pct": round((wasted_secs * 100.0) / total_finished_secs, 1) if total_finished_secs else 0.0,
+    }
+    return {"grouped": grouped, "waste": waste}
 
 
 def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
@@ -86,15 +142,33 @@ def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
         for x in ph
         if x.get("status") not in ("completed", "pending")
     ]
+
+    now = datetime.now(timezone.utc)
+    recent_24h = 0
+    recent_1h = 0
+    for x in ph:
+        if x.get("status") == "completed":
+            ts = _parse_iso(x.get("completed_at") or x.get("updated_at"))
+            if ts:
+                age = (now - ts).total_seconds()
+                if age <= 86400:
+                    recent_24h += 1
+                if age <= 3600:
+                    recent_1h += 1
+
     res: dict[str, Any] = {
         "total": len(ph),
         "counts": counts,
+        "completed_last_1h": recent_1h,
+        "completed_last_24h": recent_24h,
         "harden_cursor": data.get("harden_cursor"),
         "other": other,
     }
     if item_key:
         slices = Counter(x.get(item_key) for x in ph if x.get(item_key) and x.get("status") == "completed")
         res["unique_completed"] = len(slices)
+        res["slices_3plus_count"] = sum(1 for v in slices.values() if v >= 3)
+        res["slices_10plus_count"] = sum(1 for v in slices.values() if v >= 10)
         res["under_3_slices"] = sorted([k for k, v in slices.items() if v < 3])
         res["under_10_slices_count"] = sum(1 for v in slices.values() if v < 10)
         res["slice_dist"] = dict(Counter(slices.values()))
@@ -105,6 +179,17 @@ def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
 def _tree_paths(repo: str) -> list[str]:
     t = _gh_json(f"repos/{repo}/git/trees/HEAD?recursive=1")
     return [x["path"] for x in t["tree"] if x["type"] == "blob"] if t and "tree" in t else []
+
+
+def _open_prs_count(repo: str) -> int:
+    prs = _gh_json(f"repos/{repo}/pulls?state=open&per_page=100")
+    return len(prs) if isinstance(prs, list) else 0
+
+
+def _commits_24h(repo: str) -> int:
+    since = (datetime.now(timezone.utc) - timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    commits = _gh_json(f"repos/{repo}/commits?since={since}&per_page=100")
+    return len(commits) if isinstance(commits, list) else 0
 
 
 def _sample_packages(pkg_names: list[str], count: int = 3) -> dict[str, Any]:
@@ -128,38 +213,119 @@ def _sample_packages(pkg_names: list[str], count: int = 3) -> dict[str, Any]:
     return out
 
 
+def _sample_apps(app_names: list[str], app_paths: list[str], count: int = 2) -> dict[str, Any]:
+    picks = random.sample(app_names, min(count, len(app_names))) if app_names else []
+    out: dict[str, Any] = {}
+    for name in picks:
+        prefix = f"apps/{name}/"
+        files = [p for p in app_paths if p.startswith(prefix)]
+        rb_files = [p for p in files if p.endswith(".rb")]
+        test_files = [p for p in rb_files if "test" in p.lower()]
+        out[name] = {
+            "total_files": len(files),
+            "rb_files": len(rb_files),
+            "test_files": len(test_files),
+        }
+    return out
+
+
+def _domain_breakdown(names: list[str]) -> dict[str, int]:
+    prefixes = Counter()
+    for n in names:
+        head = n.split("_")[0] if "_" in n else "other"
+        prefixes[head] += 1
+    return dict(prefixes.most_common())
+
+
 def _check_org_restored() -> dict[str, Any]:
     p = subprocess.run(["gh", "workflow", "run", "smoke_test.yml", "-R", "rb-pkg-math/ops"], capture_output=True, text=True)
     return {"restored": p.returncode == 0, "rc": p.returncode, "err": p.stderr.strip()[:140]}
 
 
+def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
+    prev: dict[str, Any] | None = None
+    if SNAPSHOT_PATH.exists():
+        try:
+            prev = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            prev = None
+
+    if save:
+        try:
+            SNAPSHOT_PATH.write_text(json.dumps(cur_snap, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+    if not prev:
+        return {"first_run": True, "snapshot_path": str(SNAPSHOT_PATH)}
+
+    elapsed = _duration_secs(prev.get("timestamp"), cur_snap.get("timestamp"))
+    prev_pkgs = set(prev.get("packages", []))
+    cur_pkgs = set(cur_snap.get("packages", []))
+    prev_apps = set(prev.get("apps", []))
+    cur_apps = set(cur_snap.get("apps", []))
+    prev_lean = set(prev.get("lean_proofs", []))
+    cur_lean = set(cur_snap.get("lean_proofs", []))
+    prev_rbops = set(prev.get("rbops_done", []))
+    cur_rbops = set(cur_snap.get("rbops_done", []))
+
+    return {
+        "prev_timestamp": prev.get("timestamp"),
+        "elapsed": _fmt_secs(elapsed),
+        "new_packages": sorted(cur_pkgs - prev_pkgs),
+        "removed_packages": sorted(prev_pkgs - cur_pkgs),
+        "new_apps": sorted(cur_apps - prev_apps),
+        "new_lean_proofs": sorted(cur_lean - prev_lean),
+        "new_rbops_done": sorted(cur_rbops - prev_rbops),
+        "rbos_files_delta": cur_snap.get("rbos_file_count", 0) - prev.get("rbos_file_count", 0),
+        "pkg_completed_delta": cur_snap.get("pkg_completed", 0) - prev.get("pkg_completed", 0),
+        "pkg_slices_3plus_delta": cur_snap.get("pkg_slices_3plus", 0) - prev.get("pkg_slices_3plus", 0),
+        "app_completed_delta": cur_snap.get("app_completed", 0) - prev.get("app_completed", 0),
+        "app_slices_3plus_delta": cur_snap.get("app_slices_3plus", 0) - prev.get("app_slices_3plus", 0),
+    }
+
+
 def main() -> int:
-    with ThreadPoolExecutor(max_workers=14) as ex:
+    parser = argparse.ArgumentParser(description="Redblue ecosystem progress auditor")
+    parser.add_argument("--no-save", action="store_true", help="Do not update the local delta snapshot")
+    args = parser.parse_args()
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    with ThreadPoolExecutor(max_workers=20) as ex:
         f_pkgs_t = ex.submit(_tree_paths, "authorss81/rb-packages")
         f_pkgs_ph = ex.submit(_phases_detail, "authorss81/rb-packages-ops", "package")
-        f_pkgs_r = ex.submit(_workflow_runs_summary, "authorss81/rb-packages-ops", 20)
+        f_pkgs_r = ex.submit(_workflow_runs_summary, "authorss81/rb-packages-ops", 100)
+        f_pkgs_c24 = ex.submit(_commits_24h, "authorss81/rb-packages")
+        f_pkgs_prs = ex.submit(_open_prs_count, "authorss81/rb-packages")
         f_rbpkg_t = ex.submit(_tree_paths, "authorss81/rb-pkg")
 
         f_apps_t = ex.submit(_tree_paths, "authorss81/rb-apps")
         f_apps_ph = ex.submit(_phases_detail, "authorss81/rb-apps-ops", "app")
-        f_apps_r = ex.submit(_workflow_runs_summary, "authorss81/rb-apps-ops", 20)
+        f_apps_r = ex.submit(_workflow_runs_summary, "authorss81/rb-apps-ops", 100)
+        f_apps_c24 = ex.submit(_commits_24h, "authorss81/rb-apps")
+        f_apps_prs = ex.submit(_open_prs_count, "authorss81/rb-apps")
 
         f_rbos_t = ex.submit(_tree_paths, "authorss81/rbos")
         f_rbos_ph = ex.submit(_phases_detail, "authorss81/rbos-ops", "component")
-        f_rbos_r = ex.submit(_workflow_runs_summary, "authorss81/rbos-ops", 20)
+        f_rbos_r = ex.submit(_workflow_runs_summary, "authorss81/rbos-ops", 100)
+        f_rbos_c24 = ex.submit(_commits_24h, "authorss81/rbos")
 
         f_rean_t = ex.submit(_tree_paths, "rb-lean/rean")
         f_rean_ph = ex.submit(_phases_detail, "rb-lean/rean-ops", "component")
-        f_rean_r = ex.submit(_workflow_runs_summary, "rb-lean/rean-ops", 20)
+        f_rean_r = ex.submit(_workflow_runs_summary, "rb-lean/rean-ops", 100)
 
+        f_ide_r = ex.submit(_workflow_runs_summary, "authorss81/rb-ide-ops", 50)
         f_rbops_t = ex.submit(_tree_paths, "authorss81/rbops")
-        f_rbops_r = ex.submit(_workflow_runs_summary, "authorss81/rbops", 20)
-        f_rb_r = ex.submit(_workflow_runs_summary, "authorss81/redblue", 20)
+        f_rbops_r = ex.submit(_workflow_runs_summary, "authorss81/rbops", 100)
+        f_rb_r = ex.submit(_workflow_runs_summary, "authorss81/redblue", 100)
+        f_rb_prs = ex.submit(_open_prs_count, "authorss81/redblue")
         f_org = ex.submit(_check_org_restored)
 
     pkg_paths = f_pkgs_t.result()
     pkgs = sorted({p.split("/")[1] for p in pkg_paths if p.startswith("packages/") and not p.endswith(".gitkeep")})
-    apps = sorted({p.split("/")[1] for p in f_apps_t.result() if p.startswith("apps/") and not p.endswith(".gitkeep")})
+    app_paths = f_apps_t.result()
+    apps = sorted({p.split("/")[1] for p in app_paths if p.startswith("apps/") and not p.endswith(".gitkeep")})
     rbpkg_f = f_rbpkg_t.result()
     rbos_f = [p for p in f_rbos_t.result() if (p.startswith("sim/") or p.startswith("kernel/") or p.startswith("modules/")) and not p.endswith(".gitkeep")]
     rean_lean = sorted([p for p in f_rean_t.result() if p.startswith("lean/") and p.endswith(".lean")])
@@ -167,39 +333,98 @@ def main() -> int:
     rbops_done = sorted([p for p in rbops_p if p.startswith("phases/phase-") and p.endswith("/.done")])
     rbops_blk = sorted([p for p in rbops_p if p.startswith("phases/phase-") and p.endswith("/.blocked")])
 
+    pkgs_ph = f_pkgs_ph.result() or {}
+    apps_ph = f_apps_ph.result() or {}
+
+    runs_map = {
+        "redblue": f_rb_r.result(),
+        "rbops": f_rbops_r.result(),
+        "rb_packages_ops": f_pkgs_r.result(),
+        "rb_apps_ops": f_apps_r.result(),
+        "rbos_ops": f_rbos_r.result(),
+        "rean_ops": f_rean_r.result(),
+        "rb_ide_ops": f_ide_r.result(),
+    }
+
+    total_wasted_secs = sum(v["waste"].get("wasted_secs", 0) for v in runs_map.values() if v.get("waste"))
+    total_success_secs = sum(v["waste"].get("success_secs", 0) for v in runs_map.values() if v.get("waste"))
+    total_failed = sum(v["waste"].get("failed_runs", 0) for v in runs_map.values() if v.get("waste"))
+    total_cancelled = sum(v["waste"].get("cancelled_runs", 0) for v in runs_map.values() if v.get("waste"))
+    total_timed_out = sum(v["waste"].get("timed_out_runs", 0) for v in runs_map.values() if v.get("waste"))
+
+    cur_snap = {
+        "timestamp": now_iso,
+        "packages": pkgs,
+        "apps": apps,
+        "lean_proofs": rean_lean,
+        "rbops_done": rbops_done,
+        "rbos_file_count": len(rbos_f),
+        "pkg_completed": (pkgs_ph.get("counts") or {}).get("completed", 0),
+        "pkg_slices_3plus": pkgs_ph.get("slices_3plus_count", 0),
+        "app_completed": (apps_ph.get("counts") or {}).get("completed", 0),
+        "app_slices_3plus": apps_ph.get("slices_3plus_count", 0),
+    }
+
     report = {
+        "generated_at": now_iso,
+        "delta_since_last_run": _compute_delta(cur_snap, save=not args.no_save),
+        "ecosystem_time_wasted": {
+            "total_wasted_time": _fmt_secs(total_wasted_secs),
+            "total_wasted_secs": total_wasted_secs,
+            "total_success_time": _fmt_secs(total_success_secs),
+            "overall_waste_pct": round((total_wasted_secs * 100.0) / (total_wasted_secs + total_success_secs), 1)
+            if (total_wasted_secs + total_success_secs)
+            else 0.0,
+            "failed_runs": total_failed,
+            "cancelled_runs": total_cancelled,
+            "timed_out_runs": total_timed_out,
+            "by_repo": {k: v["waste"] for k, v in runs_map.items()},
+        },
         "org_reinstatement": f_org.result(),
-        "redblue": {"workflows": f_rb_r.result()},
+        "redblue": {
+            "open_prs": f_rb_prs.result(),
+            "workflows": runs_map["redblue"]["grouped"],
+        },
         "rbops": {
             "done_count": len(rbops_done),
             "last_done": rbops_done[-5:],
             "blocked": rbops_blk,
-            "workflows": f_rbops_r.result(),
+            "workflows": runs_map["rbops"]["grouped"],
         },
         "rb_packages": {
             "dir_count": len(pkgs),
+            "commits_24h": f_pkgs_c24.result(),
+            "open_prs": f_pkgs_prs.result(),
+            "domain_breakdown": _domain_breakdown(pkgs),
             "all_packages": pkgs,
             "rb_pkg_indexed": sum(1 for p in rbpkg_f if p.startswith("index/") and p.endswith(".json")),
             "active_leases": sorted([p for p in rbpkg_f if p.startswith("leases/") and p.endswith(".json")]),
-            "phases": f_pkgs_ph.result(),
-            "workflows": f_pkgs_r.result(),
+            "phases": pkgs_ph,
+            "workflows": runs_map["rb_packages_ops"]["grouped"],
             "random_inspect": _sample_packages(pkgs, 3),
         },
         "rb_apps": {
             "dir_count": len(apps),
+            "commits_24h": f_apps_c24.result(),
+            "open_prs": f_apps_prs.result(),
             "all_apps": apps,
-            "phases": f_apps_ph.result(),
-            "workflows": f_apps_r.result(),
+            "phases": apps_ph,
+            "workflows": runs_map["rb_apps_ops"]["grouped"],
+            "random_inspect": _sample_apps(apps, app_paths, 2),
         },
         "rbos": {
             "file_count": len(rbos_f),
+            "commits_24h": f_rbos_c24.result(),
             "phases": f_rbos_ph.result(),
-            "workflows": f_rbos_r.result(),
+            "workflows": runs_map["rbos_ops"]["grouped"],
         },
         "rean": {
             "lean_proofs": rean_lean,
             "phases": f_rean_ph.result(),
-            "workflows": f_rean_r.result(),
+            "workflows": runs_map["rean_ops"]["grouped"],
+        },
+        "rb_ide": {
+            "workflows": runs_map["rb_ide_ops"]["grouped"],
         },
     }
     print(json.dumps(report, indent=2))
