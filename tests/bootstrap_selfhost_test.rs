@@ -322,6 +322,40 @@ fn edge_source_shapes_are_byte_identical() {
         "say 1 + 2 * 3 - 4 / 2 mod 3 + 1\nsay 1 < 2 and 3 > 4 or 5 < 6\n",
     );
 
+    // Constant folding must make the same keep/drop decision in both compilers:
+    // a division or remainder by zero and an overflowed product stay run-time
+    // operations rather than becoming constants.
+    assert_identical(
+        "edge_unfoldable_literal_arithmetic",
+        "say 1 / 0\nsay 1 mod 0\nsay 1e308 * 10\nsay 2 + 3\n",
+    );
+
+    // Literal-branch pruning where the kept branch is empty. A dangling jump
+    // or a mis-patched target on the empty-branch shape shows up here as a
+    // byte difference between the two compilers.
+    assert_identical(
+        "edge_literal_if_branches",
+        "if yes then end\nif no then say \"dead\" end\nif yes then else say \"dead\" end\nif no then else say \"live\" end\nif no then say \"dead\" else say \"live\" end\nif yes then say \"live\" else say \"dead\" end\n",
+    );
+
+    // Negative and fractional remainders: the folded `MOD` must agree with the
+    // live one, including the dividend's sign, so this pins the stage-2
+    // folder's `%` against stage 1 for the same operands.
+    assert_identical(
+        "edge_negative_fractional_modulo",
+        "say (0 - 7) mod 3\nsay 7 mod (0 - 3)\nsay (0 - 7.5) mod 2\nsay 7.5 mod (0 - 2)\n",
+    );
+
+    // The deepest left-deep literal chain the parser accepts. The stage-2
+    // folder walks that chain by mutual recursion, so this pins that it does
+    // not run out of call depth where stage 1 still compiles.
+    let mut deep_chain = String::from("say 1 / 0");
+    for _ in 0..redblue::parser::MAX_NESTING_DEPTH {
+        deep_chain.push_str(" + 1");
+    }
+    deep_chain.push('\n');
+    assert_identical("edge_deep_literal_chain", &deep_chain);
+
     // A line with no trailing newline *inside* a block, and a blank line
     // between every pair of statements: both are places two statement readers
     // can disagree about what a statement is.

@@ -348,13 +348,12 @@ fn expressions_compile_to_the_documented_instruction_sequences() {
             "SAY",
             // `"n is {1 + 2}"` is two parts — the text `n is ` and the sum. The
             // empty run after the closing brace is dropped, because joining
-            // nothing adds nothing, so the constant, the arithmetic and the
-            // BUILD_TEXT that joins them are all there to be seen.
+            // nothing adds nothing, and the sum is folded to its value, so the
+            // two constants and the BUILD_TEXT that joins them are all there
+            // to be seen.
             "NOP",
             "PUSH_CONST",
             "PUSH_CONST",
-            "PUSH_CONST",
-            "ADD",
             "BUILD_TEXT",
             "SAY",
         ],
@@ -378,7 +377,7 @@ fn expressions_compile_to_the_documented_instruction_sequences() {
         "LOAD_PROPERTY names the field through the constant pool"
     );
     assert_eq!(
-        chunk.main.code[24].arg, 2,
+        chunk.main.code[22].arg, 2,
         "BUILD_TEXT carries its part count, which the parser now produces"
     );
 }
@@ -835,9 +834,7 @@ fn a_field_default_is_compiled_before_the_declaration_that_consumes_it() {
         names(body),
         vec![
             "PUSH_CONST",
-            "PUSH_CONST",
-            "ADD",
-            "DEF_FIELD", // size, defaulted to 5 + 2
+            "DEF_FIELD", // size, defaulted to the folded 7
             "PUSH_CONST",
             "DEF_FIELD", // label, with no default
         ],
@@ -846,22 +843,22 @@ fn a_field_default_is_compiled_before_the_declaration_that_consumes_it() {
 
     assert_eq!(
         chunk.constants[body.code[0].arg as usize],
-        Constant::Number(5.0),
-        "the default's own constants are in the pool: {:?}",
+        Constant::Number(7.0),
+        "the folded default is in the pool: {:?}",
         chunk.constants
     );
     assert_eq!(
-        chunk.constants[body.code[3].arg as usize],
+        chunk.constants[body.code[1].arg as usize],
         Constant::Text("size".to_string()),
         "DEF_FIELD names the field; its value came off the stack"
     );
     assert_eq!(
-        chunk.constants[body.code[4].arg as usize],
+        chunk.constants[body.code[2].arg as usize],
         Constant::Nothing,
         "a field with no `default` starts as nothing, which is what the VM gives it"
     );
     assert_eq!(
-        chunk.constants[body.code[5].arg as usize],
+        chunk.constants[body.code[3].arg as usize],
         Constant::Text("label".to_string()),
         "and the second field is named the same way"
     );
@@ -872,9 +869,14 @@ fn a_field_default_is_compiled_before_the_declaration_that_consumes_it() {
         chunk,
         "a compiled default must survive a round trip"
     );
+    let rendered = disassemble(&chunk);
     assert!(
-        disassemble(&chunk).contains("ADD"),
-        "the default should be visible in the disassembly"
+        rendered.contains("7") && rendered.contains("DEF_FIELD"),
+        "the folded default should be visible in the disassembly: {rendered}"
+    );
+    assert!(
+        !rendered.contains("ADD"),
+        "the default should be folded rather than left as an ADD: {rendered}"
     );
 }
 
@@ -1638,19 +1640,11 @@ fn edge_an_interpolated_text_becomes_build_text_over_its_parts() {
 
     assert_eq!(
         names(&chunk.main),
-        vec![
-            "NOP",
-            "PUSH_CONST",
-            "PUSH_CONST",
-            "PUSH_CONST",
-            "ADD",
-            "BUILD_TEXT",
-            "SAY"
-        ],
+        vec!["NOP", "PUSH_CONST", "PUSH_CONST", "BUILD_TEXT", "SAY"],
         "an interpolated text is its parts, then BUILD_TEXT over them"
     );
     assert_eq!(
-        chunk.main.code[5].arg, 2,
+        chunk.main.code[3].arg, 2,
         "BUILD_TEXT carries its part count"
     );
     assert_eq!(

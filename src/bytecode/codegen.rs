@@ -33,6 +33,7 @@ pub fn compile(program: &Program) -> Result<Chunk> {
     let mut compiler = Compiler {
         constants: Vec::new(),
         names: IndexMap::new(),
+        unfoldable: std::collections::HashSet::new(),
     };
 
     let main = compiler.block(
@@ -95,6 +96,25 @@ struct Compiler {
     /// one entry and the pool is the same whichever way round the source used
     /// them.
     names: IndexMap<String, u32>,
+    /// The expression nodes already found *not* to be numeric constants,
+    /// keyed by the node's address for the life of one compilation. The key is
+    /// only a memo key and never affects the emitted bytes.
+    ///
+    /// Only failures are remembered. Without the memo, a left-deep chain whose
+    /// deepest node cannot fold (for example `1 / 0 + 1 + 1 …`) would be
+    /// re-walked from every ancestor and make compilation quadratic in the
+    /// chain length. Successes are deliberately not cached: a fully literal
+    /// expression is folded from its root in one walk and then emitted as one
+    /// constant, so caching every intermediate would only add work to the
+    /// common case.
+    ///
+    /// The address is a valid key for exactly this compilation because
+    /// [`compile`] borrows the `Program` immutably (`&Program`) and never
+    /// clones or moves a node: every `Expr` behind these pointers keeps the
+    /// same address until the cache is dropped. A future path that clones or
+    /// relocates an expression while the cache is live would need an explicit
+    /// node id instead.
+    unfoldable: std::collections::HashSet<*const Expr>,
 }
 
 impl Compiler {
@@ -311,33 +331,47 @@ impl Compiler {
                 then_branch,
                 else_branch,
             } => {
-                self.expr(condition, code, blocks, depth, line)?;
-                // The `end` of an `if` with no `else` is where a false
-                // condition lands, so there is one jump either way.
-                let to_else = jump(code, Opcode::JumpIfFalse, line);
-                self.statements(
-                    then_branch,
-                    code,
-                    blocks,
-                    depth,
-                    false,
-                    BodyKind::Statements,
-                )?;
-                if else_branch.is_empty() {
-                    patch_here(code, to_else);
+                // A condition written as `yes` or `no` already says which
+                // branch runs, so only that branch is compiled. Removing the
+                // other one cannot leave a jump pointing at an instruction that
+                // is no longer there: no jump has been emitted yet, and the
+                // branch that is kept is compiled in place of the whole `if`.
+                //
+                // Any other condition is a value the program has to compute —
+                // `if f() then` is the reason this is only a literal — so it is
+                // compiled as it was.
+                if let Expr::YesNo(taken) = condition {
+                    let branch = if *taken { then_branch } else { else_branch };
+                    self.statements(branch, code, blocks, depth, false, BodyKind::Statements)?;
                 } else {
-                    let to_end = jump(code, Opcode::Jump, line);
-                    let else_start = code.len() as u32;
-                    patch(code, to_else, else_start);
+                    self.expr(condition, code, blocks, depth, line)?;
+                    // The `end` of an `if` with no `else` is where a false
+                    // condition lands, so there is one jump either way.
+                    let to_else = jump(code, Opcode::JumpIfFalse, line);
                     self.statements(
-                        else_branch,
+                        then_branch,
                         code,
                         blocks,
                         depth,
                         false,
                         BodyKind::Statements,
                     )?;
-                    patch_here(code, to_end);
+                    if else_branch.is_empty() {
+                        patch_here(code, to_else);
+                    } else {
+                        let to_end = jump(code, Opcode::Jump, line);
+                        let else_start = code.len() as u32;
+                        patch(code, to_else, else_start);
+                        self.statements(
+                            else_branch,
+                            code,
+                            blocks,
+                            depth,
+                            false,
+                            BodyKind::Statements,
+                        )?;
+                        patch_here(code, to_end);
+                    }
                 }
             }
             Statement::Unless { condition, body } => {
@@ -779,9 +813,26 @@ impl Compiler {
                 emit(code, Opcode::Load, name, 0, line);
             }
             Expr::Binary { op, left, right } => {
-                self.expr(left, code, blocks, depth, line)?;
-                self.expr(right, code, blocks, depth, line)?;
-                emit(code, binary_opcode(op), 0, 0, line);
+                // A binary expression whose two sides are both numeric
+                // literals is worth a constant, not two pushes and an
+                // instruction. The result is folded here rather than at run
+                // time, so the file already holds the answer and a `2 + 3`
+                // costs one `PUSH_CONST` instead of three instructions.
+                //
+                // Only the five arithmetic operators `+`, `-`, `*`, `/` and
+                // `mod` are folded. A division or remainder by zero is left in
+                // the file, because the tree-walking VM refuses it at run time
+                // and folding it would either turn an error into a value or
+                // move the error to compile time; a result that is not finite
+                // is left in the file for the same reason.
+                if let Some(value) = self.fold_numeric(op, left, right) {
+                    let index = self.constant(Constant::Number(value));
+                    emit(code, Opcode::PushConst, index, 0, line);
+                } else {
+                    self.expr(left, code, blocks, depth, line)?;
+                    self.expr(right, code, blocks, depth, line)?;
+                    emit(code, binary_opcode(op), 0, 0, line);
+                }
             }
             Expr::Unary { op, expr: inner } => {
                 self.expr(inner, code, blocks, depth, line)?;
@@ -974,6 +1025,62 @@ impl Compiler {
             Expr::Variable(name, _) => self.text(&format!("{name}.{method}")),
             _ => self.text(method),
         }
+    }
+
+    /// The value of a binary arithmetic expression whose two sides are both
+    /// numeric constants, or `None` when it must stay a run-time operation.
+    ///
+    /// Only `+`, `-`, `*`, `/` and `mod` over numbers are folded. Division and
+    /// remainder by zero are refused at run time by the tree-walking VM, so they
+    /// are not folded here; neither is a result the `Value::number` constructor
+    /// would refuse for being infinite or NaN. The recursive calls mean a chain
+    /// like `1 + 2 - 3 * 4` folds to one constant without the parser having to
+    /// flatten it.
+    fn fold_numeric(&mut self, op: &BinaryOp, left: &Expr, right: &Expr) -> Option<f64> {
+        let left = self.numeric_constant(left)?;
+        let right = self.numeric_constant(right)?;
+        let value = match op {
+            BinaryOp::Add => left + right,
+            BinaryOp::Sub => left - right,
+            BinaryOp::Mul => left * right,
+            BinaryOp::Div => {
+                if right == 0.0 {
+                    return None;
+                }
+                left / right
+            }
+            BinaryOp::Mod => {
+                if right == 0.0 {
+                    return None;
+                }
+                left % right
+            }
+            _ => return None,
+        };
+        if value.is_finite() {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    /// The number an expression is already worth, if it is one.
+    fn numeric_constant(&mut self, expr: &Expr) -> Option<f64> {
+        if let Expr::Number(value) = expr {
+            return Some(*value);
+        }
+        let key = expr as *const Expr;
+        if self.unfoldable.contains(&key) {
+            return None;
+        }
+        let value = match expr {
+            Expr::Binary { op, left, right } => self.fold_numeric(op, left, right),
+            _ => None,
+        };
+        if value.is_none() {
+            self.unfoldable.insert(key);
+        }
+        value
     }
 }
 

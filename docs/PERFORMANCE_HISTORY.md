@@ -21,6 +21,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | **073** | *Continuous Benchmark Harness* | Standard suite (`fib`, `primes`, `concat`, `lex`) | Baseline set | Baseline set | $1.00\times$ | *Baseline Established* | 2,708 tests green, zero regression |
 | **074** | *Chained Hash Interning Table* | Self-hosted compilation of `bootstrap/compiler.rb` | 147.34s | 70.07s | **$2.10\times$** | **+52.4% faster** | `cmp timed-old-out.rbc timed-new-out.rbc` $\rightarrow$ **identical** |
 | **149** | *Value Layout Compression* | `rb-bench` allocation-heavy suite (`fib`, `primes`, `concat`, `lex`) | 12.643 ms (sum of medians) | 11.715 ms (sum of medians) | **$1.08\times$ ratio of summed medians** (per-workload median $1.05\times$) | **+7.9% summed; +4.8% median; `concat` −3.6% (regressed)** | Full suite green; `cmp` pre/post `rb compile examples/fizzbuzz.rb` $\rightarrow$ **identical** |
+| **150** | *Bytecode Constant Folding & Literal-Branch Pruning* | 20,000 literal-arithmetic statements (compile) and a 300,000-iteration literal loop (run) | 49.024 ms compile / 391.565 ms run | 43.613 ms compile / 214.444 ms run | **$1.12\times$ compile; $1.83\times$ run** | compile **+11.0%**; run **+45.2%** | Loop output unchanged; stage 1 vs stage 2 `cmp` $\rightarrow$ **identical** |
 | **173** | *Inline Caching & Hidden Classes* | Property access on objects & records (`p.x + p.y`) | *Pending S17* | *Pending S17* | Target: $\ge 4.0\times$ | Target: $+75.0\%$ | Shape transition tree identical |
 | **174** | *Monomorphic Unboxing* | Tight numeric loops & arithmetic (`sum`, `fib`, `primes`) | *Pending S17* | *Pending S17* | Target: $\ge 5.0\times$ | Target: $+80.0\%$ | Exact IEEE-754 / integer parity |
 | **175** | *Escape Analysis & SRA* | Temporary record allocations & point math | *Pending S17* | *Pending S17* | Target: $\ge 3.0\times$ | Target: $+66.7\%$ | Zero heap allocation in loop |
@@ -169,3 +170,77 @@ When executing any optimization phase, the agent must adhere to the following pr
   guard that `Value::number` still refuses a non-finite computed number; the
   layout change emits no codegen difference, and the fixed point above proves
   the compiled bytes match rather than asserting it "by construction".
+
+---
+
+### Phase 150: Bytecode Constant Folding & Literal-Branch Pruning
+* **Optimization Mechanism**:
+  `src/bytecode/codegen.rs` folds a binary expression whose two sides are
+  numeric literals into one `PUSH_CONST`, and compiles only the taken arm of an
+  `if yes` / `if no`. Division or remainder by zero and non-finite results are
+  deliberately left as run-time operations so the VM's refusals are unchanged.
+  `bootstrap/compiler.rb` mirrors both decisions, so stage 2 still emits the
+  same bytes as stage 1. The Rust folder memoizes only nodes that *cannot* fold,
+  which keeps a left-deep chain with an unfoldable bottom linear without adding
+  hash work to the fully-literal common case.
+* **Hardware**: GitHub Actions `ubuntu-latest` runner — AMD EPYC 9V45
+  (96-Core, 4 vCPU visible), Linux 7.0.0-1020-azure, x86_64,
+  `rustc 1.100.1`, release build with `lto = true`
+  (`cargo build --release --bin rb`). The CPU model is read from
+  `/proc/cpuinfo` on the same runner.
+* **Base tree**: `ae0fbdf` in `/tmp/rb150-base`, built beside the current tree
+  with the same `rustc`. Both binaries are warmed once, then nine runs
+  alternate the order of the two sides so neither always benefits from the
+  page-cache warming of the other. Medians are per side.
+* **Workloads**:
+  * compile: 20,000 statements of `say 2 + 3 * 4 - 5 / 6 mod 7` (each statement
+    is fully literal, so the optimized compiler emits one constant instead of
+    ten instructions and a larger file).
+  * run: a `repeat 300000 times` loop whose body evaluates the same literal
+    arithmetic, precompiled by each side to its own `.rbc`, then run with
+    `rb vm` so parse/compile time is excluded.
+* **Wall-clock (back-to-back, alternating order, median of nine runs)**:
+
+  | Workload | Base runs (ms) | Current runs (ms) | Median before | Median after | Speedup |
+  | :--- | :--- | :--- | ---: | ---: | ---: |
+  | compile 20,000 literal statements | 52.462, 50.953, 51.626, 47.465, 50.388, 49.024, 46.374, 46.955, 48.195 | 42.523, 43.184, 45.745, 44.200, 45.644, 46.868, 43.613, 42.891, 42.172 | 49.024 ms | 43.613 ms | $1.12\times$ |
+  | run 300,000-iteration literal loop | 384.822, 406.727, 414.726, 389.938, 391.339, 395.373, 390.342, 391.565, 392.692 | 211.321, 215.743, 214.618, 212.870, 214.926, 213.842, 214.444, 215.353, 213.304 | 391.565 ms | 214.444 ms | $1.83\times$ |
+
+  The run multiplier is the important one: the loop executes the folded
+  `PUSH_CONST` once per iteration instead of the arithmetic opcodes, so the
+  improvement grows with the dynamic instruction count. The compile multiplier
+  is smaller because parsing and the rest of codegen dominate; the optimized
+  side still wins because it stops recursing into a literal subtree once the
+  root folds.
+* **Semantic Invariant**: the loop prints `3949999.9999831016` from both
+  binaries. A fully literal 2,000-statement file compiles to the same bytes in
+  the Rust compiler and `bootstrap/compiler.rb` (fixed point below), and the
+  full suite stays green, including the phase-150 zero-divisor, overflow and
+  deep-chain tests.
+* **Reproduction**:
+  ```bash
+  git worktree add --detach /tmp/rb150-base ae0fbdf
+  cargo build --release --bin rb --manifest-path /tmp/rb150-base/Cargo.toml
+  cargo build --release --bin rb
+
+  # compile workload
+  python3 - <<'PY'
+  lines = ["say 2 + 3 * 4 - 5 / 6 mod 7" for _ in range(20000)]
+  open('/tmp/rb150/compile_many.rb', 'w').write("\n".join(lines) + "\n")
+  PY
+  /tmp/rb150-base/target/release/rb compile /tmp/rb150/compile_many.rb -o /tmp/rb150/base.rbc
+  target/release/rb         compile /tmp/rb150/compile_many.rb -o /tmp/rb150/cur.rbc
+
+  # run workload: compile the loop with each side, then time `rb vm`
+  /tmp/rb150-base/target/release/rb compile /tmp/rb150/loop.rb -o /tmp/rb150/loop-base.rbc
+  target/release/rb         compile /tmp/rb150/loop.rb -o /tmp/rb150/loop-cur.rbc
+  /tmp/rb150-base/target/release/rb vm /tmp/rb150/loop-base.rbc
+  target/release/rb         vm /tmp/rb150/loop-cur.rbc
+  ```
+* **Bytecode Fixed Point** (same machine, same source):
+  ```bash
+  target/release/rb compile /tmp/rb150/compile_2000.rb -o /tmp/rb150/m2000-stage1.rbc
+  target/release/rb run bootstrap/compiler.rb /tmp/rb150/compile_2000.rb /tmp/rb150/m2000-stage2.rbc
+  cmp /tmp/rb150/m2000-stage1.rbc /tmp/rb150/m2000-stage2.rbc && echo identical
+  # identical (both files 96035 bytes)
+  ```
