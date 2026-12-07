@@ -130,6 +130,63 @@ def _workflow_runs_summary(repo: str, limit: int = 100) -> dict[str, Any]:
     return {"grouped": grouped, "waste": waste}
 
 
+def _failure_diagnostics(repo: str, grouped: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Fetch failed jobs, steps, and key error lines for the latest failed run of each failing workflow."""
+    targets: list[tuple[str, dict[str, Any]]] = []
+    for wf, lst in grouped.items():
+        latest_fail = next((r for r in lst if r.get("conclusion") in ("failure", "timed_out", "startup_failure")), None)
+        latest_done = next((r for r in lst if r.get("status") == "completed"), None)
+        # Inspect if the latest completed run failed, or if any recent run in last 3 failed
+        pick = latest_done if (latest_done and latest_done.get("conclusion") in ("failure", "timed_out", "startup_failure")) else latest_fail
+        if pick and pick.get("id"):
+            targets.append((wf, pick))
+
+    def _inspect_one(item: tuple[str, dict[str, Any]]) -> dict[str, Any]:
+        wf, run = item
+        rid = str(run["id"])
+        pj = subprocess.run(["gh", "run", "view", rid, "-R", repo, "--json", "jobs"], capture_output=True, text=True)
+        failed_jobs: list[dict[str, Any]] = []
+        if pj.returncode == 0 and pj.stdout.strip():
+            try:
+                for j in json.loads(pj.stdout).get("jobs", []):
+                    if j.get("conclusion") in ("failure", "timed_out", "startup_failure"):
+                        steps = [s.get("name") for s in j.get("steps", []) if s.get("conclusion") == "failure"]
+                        failed_jobs.append({"job": j.get("name"), "failed_steps": steps})
+            except Exception:
+                pass
+        pl = subprocess.run(["gh", "run", "view", rid, "-R", repo, "--log-failed"], capture_output=True, text=True)
+        err_lines: list[str] = []
+        if pl.returncode == 0 and pl.stdout:
+            needles = ("panicked at", "error: test failed", "test result: FAILED", "::error::", "AssertionError", "Traceback", "FAIL", "error[", "exit code", "HTTP 4", "HTTP 5")
+            for ln in pl.stdout.splitlines():
+                if any(k in ln for k in needles):
+                    clean = ln.strip()
+                    if len(clean) > 220:
+                        clean = clean[:220] + "..."
+                    if clean not in err_lines:
+                        err_lines.append(clean)
+                    if len(err_lines) >= 8:
+                        break
+        return {
+            "repo": repo,
+            "workflow": wf,
+            "run_id": run.get("id"),
+            "branch": run.get("branch"),
+            "at": run.get("at"),
+            "is_latest_completed": any(
+                r.get("id") == run.get("id")
+                for r in grouped.get(wf, [])[:1]
+            ) or (next((r.get("id") for r in grouped.get(wf, []) if r.get("status") == "completed"), None) == run.get("id")),
+            "failed_jobs": failed_jobs,
+            "error_excerpt": err_lines,
+        }
+
+    if not targets:
+        return []
+    with ThreadPoolExecutor(max_workers=min(6, len(targets))) as ex:
+        return list(ex.map(_inspect_one, targets))
+
+
 def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
     obj = _gh_json(f"repos/{repo}/contents/phases.json")
     if not obj or "content" not in obj:
@@ -316,6 +373,10 @@ def main() -> int:
         f_rean_r = ex.submit(_workflow_runs_summary, "rb-lean/rean-ops", 100)
 
         f_ide_r = ex.submit(_workflow_runs_summary, "authorss81/rb-ide-ops", 50)
+        f_rbos_repo_r = ex.submit(_workflow_runs_summary, "authorss81/rbos", 50)
+        f_pkgs_repo_r = ex.submit(_workflow_runs_summary, "authorss81/rb-packages", 50)
+        f_apps_repo_r = ex.submit(_workflow_runs_summary, "authorss81/rb-apps", 50)
+        f_rean_repo_r = ex.submit(_workflow_runs_summary, "rb-lean/rean", 50)
         f_rbops_t = ex.submit(_tree_paths, "authorss81/rbops")
         f_rbops_r = ex.submit(_workflow_runs_summary, "authorss81/rbops", 100)
         f_rb_r = ex.submit(_workflow_runs_summary, "authorss81/redblue", 100)
@@ -340,11 +401,32 @@ def main() -> int:
         "redblue": f_rb_r.result(),
         "rbops": f_rbops_r.result(),
         "rb_packages_ops": f_pkgs_r.result(),
+        "rb_packages": f_pkgs_repo_r.result(),
         "rb_apps_ops": f_apps_r.result(),
+        "rb_apps": f_apps_repo_r.result(),
         "rbos_ops": f_rbos_r.result(),
+        "rbos": f_rbos_repo_r.result(),
         "rean_ops": f_rean_r.result(),
+        "rean": f_rean_repo_r.result(),
         "rb_ide_ops": f_ide_r.result(),
     }
+
+    repo_slugs = {
+        "redblue": "authorss81/redblue",
+        "rbops": "authorss81/rbops",
+        "rb_packages_ops": "authorss81/rb-packages-ops",
+        "rb_packages": "authorss81/rb-packages",
+        "rb_apps_ops": "authorss81/rb-apps-ops",
+        "rb_apps": "authorss81/rb-apps",
+        "rbos_ops": "authorss81/rbos-ops",
+        "rbos": "authorss81/rbos",
+        "rean_ops": "rb-lean/rean-ops",
+        "rean": "rb-lean/rean",
+        "rb_ide_ops": "authorss81/rb-ide-ops",
+    }
+    with ThreadPoolExecutor(max_workers=8) as fex:
+        diag_futs = {k: fex.submit(_failure_diagnostics, repo_slugs[k], runs_map[k]["grouped"]) for k in runs_map}
+    failure_details = {k: fut.result() for k, fut in diag_futs.items() if fut.result()}
 
     total_wasted_secs = sum(v["waste"].get("wasted_secs", 0) for v in runs_map.values() if v.get("waste"))
     total_success_secs = sum(v["waste"].get("success_secs", 0) for v in runs_map.values() if v.get("waste"))
@@ -368,6 +450,7 @@ def main() -> int:
     report = {
         "generated_at": now_iso,
         "delta_since_last_run": _compute_delta(cur_snap, save=not args.no_save),
+        "failure_details": failure_details,
         "ecosystem_time_wasted": {
             "total_wasted_time": _fmt_secs(total_wasted_secs),
             "total_wasted_secs": total_wasted_secs,
