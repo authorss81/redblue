@@ -53,7 +53,7 @@ To achieve maximum throughput while maintaining zero cognitive overhead for the 
 
 | Architecture | Mechanism | Target Speedup | Best Use Case |
 | :--- | :--- | :---: | :--- |
-| **Small-Value Inlining** | Store small strings ($\le 24$ bytes) and lists ($\le 4$ items) inline on the stack without heap allocation (`SmallVec`). | **25%–35% faster** | Scripting, loops, arithmetic |
+| **Small-Value Inlining** | Store small strings ($\le 24$ bytes) and lists ($\le 2$ items) inline in the existing `ValueKind` allocation, avoiding a second allocation (`SmallVec`). | **Removes one allocation** (de-scoped from the original 25%–35% wall-clock target; see Phase 152 go/no-go) | Scripting, loops, arithmetic |
 | **Thread-Local `Rc` / Arena** | Replace cross-thread atomic operations (`Arc`) with thread-local `Rc` or generational arenas for single-threaded sessions. | **15%–20% faster** | REPL, CLI commands |
 | **Persistent Structural Sharing (RRB-Trees)** | Shared lists use Relaxed Radix Balanced Trees (Clojure/Scala style) so mutations copy only an $O(\log n)$ tree spine instead of the full buffer. | **$10\times$ faster** on large lists | Data processing, large collections |
 | **Cycle-Breaking Drop Pass** | A lightweight heuristic cycle breaker on container drops to reclaim circular graphs without a full tracing GC. | Zero cycle leaks | Long-running daemons |

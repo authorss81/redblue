@@ -382,7 +382,9 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
             (other, ValueKind::Decimal(_)) => {
                 Err(decimal_mixed(span, "add", other.type_name(), "a decimal"))
             }
-            (ValueKind::Text(a), ValueKind::Text(b)) => Ok(Value::Text(format!("{}{}", a, b))),
+            (ValueKind::Text(a), ValueKind::Text(b)) => Ok(Value::Text(
+                crate::value::SmallString::concat(a.as_str(), b.as_str()),
+            )),
             (ValueKind::Date(date), ValueKind::Duration(delta)) => date_add(span, *date, *delta),
             (ValueKind::Duration(delta), ValueKind::Date(date)) => date_add(span, *date, *delta),
             (ValueKind::Duration(a), ValueKind::Duration(b)) => a
@@ -2969,7 +2971,7 @@ fn stack_cons(span: Span, stack: &Value, value: Value) -> Result<Value> {
     for tree in trees.iter() {
         stack_tree_node_parts(span, tree)?;
     }
-    let mut trees = trees.as_ref().clone();
+    let mut trees = trees.to_vec();
     if trees.len() >= 2 {
         let first_size = stack_tree_size(span, &trees[0])?;
         let second_size = stack_tree_size(span, &trees[1])?;
@@ -3958,7 +3960,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                             span,
                         ));
                     }
-                    fields.insert((*name).clone(), values[index].clone());
+                    fields.insert(name.to_string(), values[index].clone());
                 }
                 Ok(Some(Value::record(fields)))
             }
@@ -4175,7 +4177,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         }
         "time_format" => {
             let format = match (args.get(1)).kind() {
-                Some(ValueKind::Text(fmt)) => fmt.clone(),
+                Some(ValueKind::Text(fmt)) => fmt.to_string(),
                 None => "%Y-%m-%d %H:%M:%S".to_string(),
                 Some(_) => {
                     return Err(Error::Runtime(
@@ -4684,7 +4686,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         }
         "random_shuffle" => {
             if let Some(ValueKind::List(items)) = (args.first().cloned()).kind() {
-                let mut shuffled = (*items).clone();
+                let mut shuffled = items.to_vec();
                 // Fisher-Yates, drawing a fresh index at each step. It used to
                 // compute one `seed` and use `seed % (i + 1)` for every swap,
                 // which is not a shuffle at all: the permutation was a fixed
@@ -4754,7 +4756,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 }
             };
             let mut pushed = items.clone();
-            crate::value::Shared::make_mut(&mut pushed).push(value.clone());
+            pushed.push(value.clone());
             Ok(Some(Value::List(pushed)))
         }
         // `bytes.from_text` and `bytes.write` are the whole of a binary file
@@ -4967,7 +4969,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     let mut arguments = Vec::with_capacity(items.len());
                     for (index, item) in items.iter().enumerate() {
                         match (item).kind() {
-                            ValueKind::Text(text) => arguments.push((*text).clone()),
+                            ValueKind::Text(text) => arguments.push(text.to_string()),
                             other => {
                                 return Err(Error::Runtime(
                                     format!(

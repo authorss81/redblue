@@ -53,7 +53,7 @@ fn assert_runtime_error(source: &str, part: &str) {
 #[track_caller]
 fn eval_text(source: &str) -> String {
     match eval(source).map(Value::into_kind) {
-        Ok(ValueKind::Text(text)) => text,
+        Ok(ValueKind::Text(text)) => text.to_string(),
         Ok(other) => panic!("expected text from `{}`, got {:?}", source, other),
         Err(e) => panic!("`{}` should have produced text, got {:?}", source, e),
     }

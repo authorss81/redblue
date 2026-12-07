@@ -3090,7 +3090,7 @@ impl Vm {
     fn evaluate(&mut self, expr: &Expr) -> Result<Value> {
         match expr {
             Expr::Number(n) => Value::number(*n, self.span()),
-            Expr::Text(s) => Ok(Value::Text(s.clone())),
+            Expr::Text(s) => Ok(Value::Text(s.as_str())),
             Expr::YesNo(b) => Ok(Value::YesNo(*b)),
             Expr::Nothing => Ok(Value::Nothing()),
             Expr::Variable(name, _) => self.get_var(name).ok_or_else(|| {
@@ -3461,7 +3461,7 @@ impl Vm {
         let name = match receiver {
             Expr::Variable(name, _) if name == "this" => {
                 match (self.get_var(THIS_TYPE_NAME)).kind() {
-                    Some(ValueKind::Text(type_name)) => type_name.clone(),
+                    Some(ValueKind::Text(type_name)) => type_name.to_string(),
                     _ => name.clone(),
                 }
             }

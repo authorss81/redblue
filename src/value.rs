@@ -1,4 +1,5 @@
 use std::fmt;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -336,7 +337,7 @@ pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<
 /// draw, and skipping the loop would answer a question the program never asked.
 /// Both VMs call this, so a non-list iterable is the same clean `Runtime` error
 /// on either engine rather than zero silent turns.
-pub fn expect_for_each_list(value: Value, span: Span) -> Result<Shared<Vec<Value>>> {
+pub fn expect_for_each_list(value: Value, span: Span) -> Result<SmallList> {
     match value.kind() {
         ValueKind::List(items) => Ok(items.clone()),
         other => Err(Error::Runtime(
@@ -419,9 +420,9 @@ pub fn range_has_next(current: f64, end: f64, step: f64) -> bool {
 pub enum ValueKind {
     Nothing,
     Number(f64),
-    Text(String),
+    Text(SmallString),
     YesNo(bool),
-    List(Shared<Vec<Value>>),
+    List(SmallList),
     Record(Shared<Fields>),
     Object(Box<ObjectValue>),
     Function(Box<FunctionValue>),
@@ -574,6 +575,676 @@ impl PartialEq for Value {
 /// to make a change a program cannot see through the name it made it with.
 pub type Shared<T> = std::sync::Arc<T>;
 
+/// How many bytes a [`SmallString`] can hold without allocating.
+pub const SMALL_STRING_CAPACITY: usize = 24;
+
+/// How many items a [`SmallList`] can hold without allocating.
+///
+/// Two is the largest inline list that fits in the same 24-byte payload a text
+/// value uses. A four-item array would be 32 bytes and would push
+/// `size_of::<ValueKind>()` from 32 to 40, growing *every* scalar allocation
+/// (a bare number, `yes`, `nothing`) to make short lists cheaper. This phase
+/// keeps the scalar footprint unchanged and inlines the two-item case instead.
+pub const SMALL_LIST_CAPACITY: usize = 2;
+
+/// A byte that never appears in valid UTF-8, used as the inline end marker.
+///
+/// An inline string stores its bytes first and fills the rest of the slot with
+/// this marker, so its length is the index of the first marker. Valid UTF-8
+/// cannot contain `0xFF`, so no real byte can be mistaken for the end.
+const SMALL_STRING_PAD: u8 = 0xFF;
+
+/// A byte that never appears in valid UTF-8, used to mark the heap variant.
+///
+/// The heap variant stores a `Box<str>` in the first bytes of the slot and puts
+/// this marker in the last byte. An inline slot never holds it: its content is
+/// valid UTF-8 and its unused tail is [`SMALL_STRING_PAD`].
+const SMALL_STRING_HEAP: u8 = 0xFE;
+
+/// The union that keeps a [`SmallString`] one [`SMALL_STRING_CAPACITY`] slot
+/// wide whatever it holds.
+///
+/// The inline array is the widest field, so `size_of::<SmallString>()` is the
+/// capacity (24) rather than the capacity plus a discriminant. That matters:
+/// a [`SmallString`] is stored directly in [`ValueKind`], and a separate tag
+/// would grow *every* value's allocation, including a bare number's.
+#[repr(C)]
+union SmallStringRepr {
+    inline: [u8; SMALL_STRING_CAPACITY],
+    heap: std::mem::ManuallyDrop<Box<str>>,
+}
+
+/// A text value that keeps short UTF-8 strings inline instead of on the heap.
+///
+/// A short string does not need the `String` buffer it used to own: the bytes
+/// fit in the [`ValueKind`] that is already allocated behind the [`Value`]
+/// handle, so the second allocation every `Value::Text` used to perform is
+/// gone. A string longer than [`SMALL_STRING_CAPACITY`] falls back to owning a
+/// `Box<str>`, so large text keeps the same storage it always had.
+///
+/// The storage is private so an inline value can only be built from valid UTF-8
+/// through the constructors below; that is what lets [`SmallString::as_str`]
+/// trust the live prefix. The inline variant only stores whole byte strings, so
+/// it never splits a multi-byte character: a string is inlined by byte length,
+/// and the bytes are copied verbatim.
+pub struct SmallString {
+    repr: SmallStringRepr,
+}
+
+// The heap marker lives in the last slot byte, past the fat `Box<str>` pointer.
+const _: () = assert!(std::mem::size_of::<Box<str>>() < SMALL_STRING_CAPACITY);
+
+impl SmallString {
+    /// An empty inline string.
+    pub fn new() -> Self {
+        Self {
+            repr: SmallStringRepr {
+                inline: [SMALL_STRING_PAD; SMALL_STRING_CAPACITY],
+            },
+        }
+    }
+
+    /// Whether the heap variant is live.
+    fn is_heap(&self) -> bool {
+        // Every byte of the union is initialized by every constructor, so
+        // reading the inline view only reads initialized storage.
+        unsafe { self.repr.inline[SMALL_STRING_CAPACITY - 1] == SMALL_STRING_HEAP }
+    }
+
+    /// The live length of the inline variant.
+    fn inline_len(&self) -> usize {
+        unsafe {
+            self.repr
+                .inline
+                .iter()
+                .position(|&byte| byte == SMALL_STRING_PAD)
+                .unwrap_or(SMALL_STRING_CAPACITY)
+        }
+    }
+
+    /// Moves `text` into the heap variant, writing the variant marker.
+    fn set_heap(&mut self, text: String) {
+        let mut repr = SmallStringRepr {
+            heap: std::mem::ManuallyDrop::new(text.into_boxed_str()),
+        };
+        // The `Box<str>` initializes the pointer and length. Only the last byte
+        // is read to tell the variants apart, so the unused middle bytes are
+        // deliberately left uninitialized; the inline view is never read while
+        // this marker is set.
+        unsafe {
+            let bytes = &mut repr as *mut SmallStringRepr as *mut u8;
+            *bytes.add(SMALL_STRING_CAPACITY - 1) = SMALL_STRING_HEAP;
+        }
+        self.repr = repr;
+    }
+
+    /// The text, whichever variant holds it.
+    pub fn as_str(&self) -> &str {
+        if self.is_heap() {
+            let text: &str = unsafe { &self.repr.heap };
+            text
+        } else {
+            let len = self.inline_len();
+            let bytes = unsafe { &self.repr.inline };
+            std::str::from_utf8(&bytes[..len]).expect("inline text is copied from valid UTF-8")
+        }
+    }
+
+    /// Appends `text`, staying inline while the result fits and spilling to a
+    /// heap `Box<str>` once it does not.
+    ///
+    /// This is the allocation-free path short string construction takes: a
+    /// caller that knows the pieces of a short result can build it here instead
+    /// of assembling a `String` and then copying it into the value.
+    pub fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.is_heap() {
+            let used = self.inline_len();
+            let total = used + text.len();
+            if total <= SMALL_STRING_CAPACITY {
+                unsafe {
+                    self.repr.inline[used..total].copy_from_slice(text.as_bytes());
+                }
+                return;
+            }
+        }
+        let mut owned = if self.is_heap() {
+            let boxed = unsafe {
+                let empty = std::mem::ManuallyDrop::new(Box::from(""));
+                std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut self.repr.heap, empty))
+            };
+            let mut owned = String::from(boxed);
+            owned.reserve(text.len());
+            owned
+        } else {
+            let mut owned = String::with_capacity(self.as_str().len() + text.len());
+            owned.push_str(self.as_str());
+            owned
+        };
+        owned.push_str(text);
+        self.set_heap(owned);
+    }
+
+    /// The concatenation of two pieces, inline when the result fits.
+    pub fn concat(left: &str, right: &str) -> Self {
+        let mut text = Self::new();
+        text.push_str(left);
+        text.push_str(right);
+        text
+    }
+
+    /// Whether this text is stored inline rather than on the heap.
+    pub fn is_inline(&self) -> bool {
+        !self.is_heap()
+    }
+}
+
+impl Clone for SmallString {
+    fn clone(&self) -> Self {
+        if self.is_heap() {
+            let mut clone = Self::new();
+            clone.set_heap(self.as_str().to_string());
+            clone
+        } else {
+            Self {
+                repr: SmallStringRepr {
+                    inline: unsafe { self.repr.inline },
+                },
+            }
+        }
+    }
+}
+
+impl Drop for SmallString {
+    fn drop(&mut self) {
+        if self.is_heap() {
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.repr.heap) };
+        }
+    }
+}
+
+impl Default for SmallString {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for SmallString {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for SmallString {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::borrow::Borrow<str> for SmallString {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<&str> for SmallString {
+    fn from(text: &str) -> Self {
+        if text.len() <= SMALL_STRING_CAPACITY {
+            let mut inline = [SMALL_STRING_PAD; SMALL_STRING_CAPACITY];
+            inline[..text.len()].copy_from_slice(text.as_bytes());
+            Self {
+                repr: SmallStringRepr { inline },
+            }
+        } else {
+            let mut value = Self::new();
+            value.set_heap(text.to_string());
+            value
+        }
+    }
+}
+
+impl From<String> for SmallString {
+    fn from(text: String) -> Self {
+        if text.len() <= SMALL_STRING_CAPACITY {
+            SmallString::from(text.as_str())
+        } else {
+            let mut value = Self::new();
+            value.set_heap(text);
+            value
+        }
+    }
+}
+
+impl From<&String> for SmallString {
+    fn from(text: &String) -> Self {
+        SmallString::from(text.as_str())
+    }
+}
+
+impl From<SmallString> for String {
+    fn from(mut text: SmallString) -> Self {
+        if text.is_heap() {
+            let boxed = unsafe {
+                let empty = std::mem::ManuallyDrop::new(Box::from(""));
+                std::mem::ManuallyDrop::into_inner(std::mem::replace(&mut text.repr.heap, empty))
+            };
+            String::from(boxed)
+        } else {
+            text.as_str().to_string()
+        }
+    }
+}
+
+impl PartialEq for SmallString {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SmallString {}
+
+impl PartialOrd for SmallString {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SmallString {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.as_str().cmp(other.as_str())
+    }
+}
+
+impl std::hash::Hash for SmallString {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self.as_str(), state)
+    }
+}
+
+impl PartialEq<str> for SmallString {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SmallString {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for SmallString {
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl fmt::Debug for SmallString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for SmallString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The inline payload of a [`SmallList`]: the items then the live length.
+///
+/// Only the first `len` item slots are initialized. The unused slots are
+/// [`MaybeUninit`] padding, so building a short list never has to fabricate
+/// placeholder [`Value`] handles for them; a placeholder would clone a global
+/// `Arc` and spend atomic refcount traffic on a slot that holds no item.
+#[repr(C)]
+struct SmallListInline {
+    items: [MaybeUninit<Value>; SMALL_LIST_CAPACITY],
+    len: u8,
+}
+
+/// A byte that never appears in a live inline list's padding, used to mark the
+/// heap variant. Inline padding is zeroed, so the last slot byte is `0` there
+/// and [`SMALL_LIST_HEAP`] only on the heap.
+const SMALL_LIST_HEAP: u8 = 0xFE;
+
+/// The size of the widest [`SmallList`] payload. The union is this wide whatever
+/// it holds, so a list value is the same 24 bytes a short text is and does not
+/// grow [`ValueKind`] past the pre-phase footprint.
+const SMALL_LIST_SLOT: usize = std::mem::size_of::<SmallListInline>();
+
+/// The union behind [`SmallList`].
+#[repr(C)]
+union SmallListRepr {
+    inline: std::mem::ManuallyDrop<SmallListInline>,
+    heap: std::mem::ManuallyDrop<Shared<Vec<Value>>>,
+}
+
+/// A list that keeps up to [`SMALL_LIST_CAPACITY`] items inline.
+///
+/// Like [`SmallString`], the inline variant removes the storage allocation for
+/// small lists; a list with more items keeps the shared `Vec` that gives the
+/// copy-on-write behaviour its cheap reads. `Deref` to a slice means every read
+/// sees the same items whichever variant holds them.
+///
+/// The storage is private so the length can never disagree with the initialized
+/// prefix; external code builds a list through [`SmallList::new`] or
+/// [`SmallList::from_values`], never by naming a variant.
+pub struct SmallList {
+    repr: SmallListRepr,
+}
+
+const _: () = assert!(std::mem::size_of::<Shared<Vec<Value>>>() < SMALL_LIST_SLOT);
+
+impl SmallList {
+    /// A list holding `items`, inline when it is short enough.
+    pub fn new(items: Vec<Value>) -> Self {
+        if items.len() <= SMALL_LIST_CAPACITY {
+            Self::from_values(items)
+        } else {
+            Self::from_arc(Shared::new(items))
+        }
+    }
+
+    /// A list built directly from an iterator, inline when it is short enough.
+    ///
+    /// Building from the iterator rather than from a `Vec` is what lets a short
+    /// list literal skip the temporary storage allocation: only the first
+    /// [`SMALL_LIST_CAPACITY`] values are read into the inline slots, and a
+    /// longer iterator falls back to one shared `Vec`.
+    pub fn from_values<I>(values: I) -> Self
+    where
+        I: IntoIterator<Item = Value>,
+    {
+        let mut values = values.into_iter();
+        // A source that already knows it is longer than the inline slot (a
+        // four-item `split`, say) goes straight to the shared `Vec` instead of
+        // reading three values only to discard the inline work.
+        if values.size_hint().0 > SMALL_LIST_CAPACITY {
+            return Self::from_arc(Shared::new(values.collect()));
+        }
+        let first = values.next();
+        let second = values.next();
+        let third = values.next();
+        match (first, second, third) {
+            (None, _, _) => Self::from_inline([None, None], 0),
+            (Some(first), None, _) => Self::from_inline([Some(first), None], 1),
+            (Some(first), Some(second), None) => Self::from_inline([Some(first), Some(second)], 2),
+            (Some(first), Some(second), Some(third)) => {
+                let mut items = Vec::with_capacity(3 + values.size_hint().0);
+                items.push(first);
+                items.push(second);
+                items.push(third);
+                items.extend(values);
+                Self::from_arc(Shared::new(items))
+            }
+        }
+    }
+
+    /// Builds the inline variant and zeroes the padding so the heap marker can
+    /// never be mistaken for it.
+    ///
+    /// `items` carries only the live item slots as `Some`; the remaining slots
+    /// stay uninitialized instead of being filled with a placeholder value.
+    fn from_inline(items: [Option<Value>; SMALL_LIST_CAPACITY], len: u8) -> Self {
+        let mut slots: [MaybeUninit<Value>; SMALL_LIST_CAPACITY] =
+            std::array::from_fn(|_| MaybeUninit::uninit());
+        for (slot, item) in slots.iter_mut().zip(items) {
+            if let Some(value) = item {
+                slot.write(value);
+            }
+        }
+        Self {
+            repr: Self::inline_repr(slots, len),
+        }
+    }
+
+    /// The inline storage, with the padding zeroed.
+    fn inline_repr(items: [MaybeUninit<Value>; SMALL_LIST_CAPACITY], len: u8) -> SmallListRepr {
+        let mut repr = SmallListRepr {
+            inline: std::mem::ManuallyDrop::new(SmallListInline { items, len }),
+        };
+        unsafe {
+            let bytes = &mut repr as *mut SmallListRepr as *mut u8;
+            let used = std::mem::size_of::<[MaybeUninit<Value>; SMALL_LIST_CAPACITY]>() + 1;
+            for index in used..SMALL_LIST_SLOT {
+                *bytes.add(index) = 0;
+            }
+        }
+        repr
+    }
+
+    /// Builds the heap variant, initializing the marker tail so the inline view
+    /// is never read uninitialized.
+    fn from_arc(items: Shared<Vec<Value>>) -> Self {
+        Self {
+            repr: Self::heap_repr(items),
+        }
+    }
+
+    /// The heap storage, with the variant marker written.
+    fn heap_repr(items: Shared<Vec<Value>>) -> SmallListRepr {
+        let mut repr = SmallListRepr {
+            heap: std::mem::ManuallyDrop::new(items),
+        };
+        // Only the last byte is read to tell the variants apart; the unused
+        // middle bytes stay uninitialized and are never read on this path.
+        unsafe {
+            let bytes = &mut repr as *mut SmallListRepr as *mut u8;
+            *bytes.add(SMALL_LIST_SLOT - 1) = SMALL_LIST_HEAP;
+        }
+        repr
+    }
+
+    /// Whether the heap variant is live.
+    fn is_heap(&self) -> bool {
+        unsafe {
+            let bytes = &self.repr as *const SmallListRepr as *const u8;
+            *bytes.add(SMALL_LIST_SLOT - 1) == SMALL_LIST_HEAP
+        }
+    }
+
+    /// The items, whichever variant holds them.
+    pub fn as_slice(&self) -> &[Value] {
+        if self.is_heap() {
+            let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
+            items.as_slice()
+        } else {
+            let inline = unsafe { &self.repr.inline };
+            let len = inline.len as usize;
+            let pointer = inline.items.as_ptr() as *const Value;
+            // Only the first `len` slots are initialized; that prefix is a
+            // contiguous `[Value]` because `MaybeUninit<Value>` has the same
+            // layout as `Value`.
+            unsafe { std::slice::from_raw_parts(pointer, len) }
+        }
+    }
+
+    /// Whether this list is stored inline rather than on the heap.
+    pub fn is_inline(&self) -> bool {
+        !self.is_heap()
+    }
+
+    /// A process-unique address for cycle detection.
+    ///
+    /// A heap-backed list is identified by its shared `Vec` allocation, so two
+    /// handles to the same storage agree. An inline list has no allocation of
+    /// its own, so it is identified by the `ValueKind` allocation that owns it:
+    /// the caller must pass the `&ValueKind` from which `self` was borrowed.
+    /// Keying on `owner` rather than on `self`'s own address means moving the
+    /// `SmallList` within a stack frame cannot change its identity.
+    pub fn identity(&self, owner: &ValueKind) -> usize {
+        if self.is_heap() {
+            let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
+            Arc::as_ptr(items) as *const () as usize
+        } else {
+            owner as *const ValueKind as usize
+        }
+    }
+
+    /// The number of items.
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    /// Whether the list holds no items.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The items in order.
+    pub fn iter(&self) -> std::slice::Iter<'_, Value> {
+        self.as_slice().iter()
+    }
+
+    /// An owned vector holding the same items.
+    pub fn to_vec(&self) -> Vec<Value> {
+        self.as_slice().to_vec()
+    }
+
+    /// Removes and returns the last item, or `None` when the list is empty.
+    ///
+    /// Taking the item out before the list is dropped is what lets a caller
+    /// dismantle a deep chain of one-element lists without the recursive drop
+    /// that would overflow the stack.
+    pub fn pop_last(&mut self) -> Option<Value> {
+        if self.is_heap() {
+            let items: &mut Shared<Vec<Value>> = unsafe { &mut self.repr.heap };
+            return Shared::make_mut(items).pop();
+        }
+        let inline = unsafe { &mut self.repr.inline };
+        if inline.len == 0 {
+            return None;
+        }
+        inline.len -= 1;
+        let index = inline.len as usize;
+        // Moves the live value out and leaves its slot uninitialized, which the
+        // `len` bound already excludes from every read.
+        Some(unsafe { inline.items[index].assume_init_read() })
+    }
+
+    /// Appends `value`, growing inline storage until it spills to the heap.
+    ///
+    /// A heap-backed list keeps the copy-on-write rule: when another handle to
+    /// the `Vec` still exists, `Arc::make_mut` clones it before writing, so the
+    /// append is never visible through another binding.
+    pub fn push(&mut self, value: Value) {
+        if self.is_heap() {
+            let items: &mut Shared<Vec<Value>> = unsafe { &mut self.repr.heap };
+            Shared::make_mut(items).push(value);
+            return;
+        }
+        let grown = {
+            let inline = unsafe { &mut self.repr.inline };
+            let used = inline.len as usize;
+            if used < SMALL_LIST_CAPACITY {
+                inline.items[used].write(value);
+                inline.len += 1;
+                return;
+            }
+            let mut grown = Vec::with_capacity(used + 1);
+            for slot in inline.items.iter().take(used) {
+                grown.push(unsafe { slot.assume_init_ref() }.clone());
+            }
+            grown.push(value);
+            // The inline items were cloned into `grown`; drop the originals so
+            // their handles are released exactly once when the union switches.
+            let pointer = inline.items.as_mut_ptr() as *mut Value;
+            unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(pointer, used)) };
+            grown
+        };
+        self.repr = Self::heap_repr(Shared::new(grown));
+    }
+}
+
+impl Clone for SmallList {
+    fn clone(&self) -> Self {
+        if self.is_heap() {
+            let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
+            Self::from_arc(Arc::clone(items))
+        } else {
+            let inline = unsafe { &self.repr.inline };
+            let len = inline.len;
+            let mut items: [Option<Value>; SMALL_LIST_CAPACITY] = std::array::from_fn(|_| None);
+            for (slot, source) in items.iter_mut().zip(inline.items.iter()).take(len as usize) {
+                *slot = Some(unsafe { source.assume_init_ref() }.clone());
+            }
+            Self::from_inline(items, len)
+        }
+    }
+}
+
+impl Drop for SmallList {
+    fn drop(&mut self) {
+        unsafe {
+            if self.is_heap() {
+                std::mem::ManuallyDrop::drop(&mut self.repr.heap);
+            } else {
+                let inline = &mut self.repr.inline;
+                let len = inline.len as usize;
+                let pointer = inline.items.as_mut_ptr() as *mut Value;
+                // Drop only the live prefix; the padding is uninitialized.
+                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(pointer, len));
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for SmallList {
+    type Target = [Value];
+
+    fn deref(&self) -> &[Value] {
+        self.as_slice()
+    }
+}
+
+impl From<Vec<Value>> for SmallList {
+    fn from(items: Vec<Value>) -> Self {
+        SmallList::new(items)
+    }
+}
+
+impl From<Shared<Vec<Value>>> for SmallList {
+    fn from(items: Shared<Vec<Value>>) -> Self {
+        if items.len() <= SMALL_LIST_CAPACITY {
+            SmallList::new((*items).clone())
+        } else {
+            Self::from_arc(items)
+        }
+    }
+}
+
+impl FromIterator<Value> for SmallList {
+    fn from_iter<I: IntoIterator<Item = Value>>(values: I) -> Self {
+        SmallList::from_values(values)
+    }
+}
+
+impl PartialEq for SmallList {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl fmt::Debug for SmallList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallList {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// The hidden binding a method call puts beside `this`, holding the name of
 /// the object type the receiver is an instance of.
 ///
@@ -636,8 +1307,11 @@ impl Value {
     }
 
     /// A text value.
-    pub fn Text(text: String) -> Value {
-        Value::from_kind(ValueKind::Text(text))
+    ///
+    /// Anything that converts to [`SmallString`] is accepted, so a short
+    /// literal can be stored inline without building a `String` first.
+    pub fn Text(text: impl Into<SmallString>) -> Value {
+        Value::from_kind(ValueKind::Text(text.into()))
     }
 
     /// A `yes`/`no` value.
@@ -645,9 +1319,9 @@ impl Value {
         Value::from_kind(ValueKind::YesNo(flag))
     }
 
-    /// A list backed by shared storage.
-    pub fn List(items: Shared<Vec<Value>>) -> Value {
-        Value::from_kind(ValueKind::List(items))
+    /// A list backed by the given storage, inlined when it is short enough.
+    pub fn List(items: impl Into<SmallList>) -> Value {
+        Value::from_kind(ValueKind::List(items.into()))
     }
 
     /// A record backed by shared storage.
@@ -687,7 +1361,7 @@ impl Value {
 
     /// A list holding `items`.
     pub fn list(items: Vec<Value>) -> Value {
-        Value::List(Shared::new(items))
+        Value::List(SmallList::new(items))
     }
 
     /// A record holding `fields`.
@@ -715,7 +1389,7 @@ impl Value {
     pub fn append(&mut self, value: Value) -> bool {
         match self.kind_mut() {
             ValueKind::List(items) => {
-                Shared::make_mut(items).push(value);
+                items.push(value);
                 true
             }
             _ => false,

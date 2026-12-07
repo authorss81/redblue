@@ -40,7 +40,7 @@ impl Typed {
         match (value).kind() {
             ValueKind::Nothing => Typed::Nothing,
             ValueKind::Number(n) => Typed::Number(*n),
-            ValueKind::Text(s) => Typed::Text(s.clone()),
+            ValueKind::Text(s) => Typed::Text(s.to_string()),
             ValueKind::YesNo(b) => Typed::YesNo(*b),
             ValueKind::List(items) => Typed::List(items.iter().map(Typed::of).collect()),
             ValueKind::Record(fields) => {

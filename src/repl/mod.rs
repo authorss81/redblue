@@ -14762,11 +14762,11 @@ mod tests {
         /// recursing, so the test's own cleanup cannot overflow the stack the
         /// behaviour under test is about.
         fn drop_nested(mut value: Value) {
-            while let crate::value::ValueKind::List(items) = value.into_kind() {
-                let Ok(mut items) = std::sync::Arc::try_unwrap(items) else {
+            while let crate::value::ValueKind::List(mut items) = value.into_kind() {
+                let Some(next) = items.pop_last() else {
                     break;
                 };
-                value = items.pop().unwrap_or(Value::Nothing());
+                value = next;
             }
         }
 

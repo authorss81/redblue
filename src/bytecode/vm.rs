@@ -58,7 +58,7 @@ use crate::runtime;
 use crate::stdlib;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
-    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Shared, Value,
+    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, SmallList, Value,
     ValueKind, ValueKindOption,
 };
 
@@ -154,10 +154,7 @@ enum Sequence {
     /// `for each x in items`. A list is its own sequence; anything else has none
     /// at all, which is what makes `for each x in 5` run no times rather than
     /// fail — the behaviour the tree-walking VM has.
-    Each {
-        items: Shared<Vec<Value>>,
-        index: usize,
-    },
+    Each { items: SmallList, index: usize },
     /// `for each x from start to end by step`.
     Range { current: f64, end: f64, step: f64 },
     /// `repeat n times`. The count arrives already turned into a whole number of
@@ -570,7 +567,7 @@ enum PendingListKind {
 /// was started. See [`BytecodeVm::start_list_call`] for why that is not a Rust
 /// stack.
 struct PendingListCall {
-    items: Shared<Vec<Value>>,
+    items: SmallList,
     next: usize,
     results: Vec<Value>,
     function: FunctionValue,
@@ -1973,7 +1970,7 @@ impl BytecodeVm {
         match self.constant(index)? {
             Constant::Nothing => Ok(Value::Nothing()),
             Constant::YesNo(b) => Ok(Value::YesNo(b)),
-            Constant::Text(text) => Ok(Value::Text(text.clone())),
+            Constant::Text(text) => Ok(Value::Text(text.as_str())),
             // Checked here rather than at decode, so that a number a file
             // carries as `NaN` is refused when a program uses it rather than
             // making an otherwise sound file unreadable.
@@ -2450,8 +2447,18 @@ impl BytecodeVm {
                 Ok(())
             }
             Opcode::BuildList => {
-                let values = self.pop_n(instruction.arg)?;
-                self.push(Value::list(values));
+                let count = instruction.arg as usize;
+                let floor = self.frames.last().map_or(0, |frame| frame.stack_base);
+                let available = self.stack.len().saturating_sub(floor);
+                if count > available {
+                    return Err(Error::Runtime(
+                        format!("bytecode asked for {count} values its frame never pushed"),
+                        self.span(),
+                    ));
+                }
+                let base = self.stack.len() - count;
+                let items = SmallList::from_values(self.stack.drain(base..));
+                self.push(Value::from_kind(ValueKind::List(items)));
                 self.advance(frame);
                 Ok(())
             }
@@ -2465,19 +2472,34 @@ impl BytecodeVm {
                             self.span(),
                         ));
                     };
-                    fields.insert(key.clone(), pair[1].clone());
+                    fields.insert(key.to_string(), pair[1].clone());
                 }
                 self.push(Value::record(fields));
                 self.advance(frame);
                 Ok(())
             }
             Opcode::BuildText => {
-                let parts = self.pop_n(instruction.arg)?;
-                let mut text = String::new();
-                for part in parts {
-                    text.push_str(&part.to_string());
+                let count = instruction.arg as usize;
+                let floor = self.frames.last().map_or(0, |frame| frame.stack_base);
+                let available = self.stack.len().saturating_sub(floor);
+                if count > available {
+                    return Err(Error::Runtime(
+                        format!("bytecode asked for {count} values its frame never pushed"),
+                        self.span(),
+                    ));
                 }
-                self.push(Value::Text(text));
+                let base = self.stack.len() - count;
+                let mut text = crate::value::SmallString::new();
+                for part in self.stack.drain(base..) {
+                    match part.kind() {
+                        ValueKind::Text(part) => text.push_str(part.as_str()),
+                        _ => {
+                            let rendered = part.to_string();
+                            text.push_str(&rendered);
+                        }
+                    }
+                }
+                self.push(Value::from_kind(ValueKind::Text(text)));
                 self.advance(frame);
                 Ok(())
             }
@@ -3945,7 +3967,7 @@ impl BytecodeVm {
         // the walk below is the same one a direct `Type.method()` takes.
         let object_name = if spelled_object_name == "this" {
             match (self.get_var(crate::value::THIS_TYPE_NAME)).kind() {
-                Some(ValueKind::Text(type_name)) => type_name.clone(),
+                Some(ValueKind::Text(type_name)) => type_name.to_string(),
                 _ => spelled_object_name.to_string(),
             }
         } else {
@@ -4070,12 +4092,7 @@ impl BytecodeVm {
     /// Each element is one [`Self::call_function`], so the call-depth budget is
     /// charged and released exactly as it is for a call a program writes, and
     /// [`Self::unwind_frame`] is what hands the next element its turn.
-    fn start_map(
-        &mut self,
-        frame: usize,
-        items: Shared<Vec<Value>>,
-        function: FunctionValue,
-    ) -> Result<()> {
+    fn start_map(&mut self, frame: usize, items: SmallList, function: FunctionValue) -> Result<()> {
         self.start_list_call(frame, items, function, PendingListKind::Map, None, 0)
     }
 
@@ -4083,7 +4100,7 @@ impl BytecodeVm {
     fn start_filter(
         &mut self,
         frame: usize,
-        items: Shared<Vec<Value>>,
+        items: SmallList,
         function: FunctionValue,
     ) -> Result<()> {
         self.start_list_call(frame, items, function, PendingListKind::Filter, None, 0)
@@ -4098,7 +4115,7 @@ impl BytecodeVm {
     fn start_reduce(
         &mut self,
         frame: usize,
-        items: Shared<Vec<Value>>,
+        items: SmallList,
         function: FunctionValue,
         initial: Option<Value>,
     ) -> Result<()> {
@@ -4133,7 +4150,7 @@ impl BytecodeVm {
     fn start_list_call(
         &mut self,
         frame: usize,
-        items: Shared<Vec<Value>>,
+        items: SmallList,
         function: FunctionValue,
         kind: PendingListKind,
         accumulator: Option<Value>,
