@@ -399,3 +399,69 @@ fn edge_collected_cycle_cannot_be_upgraded() {
     // Failure assertion: a collected cycle has no storage left to upgrade to.
     let _revived = watch.upgrade().expect("cycle storage is gone");
 }
+
+#[test]
+fn edge_direct_self_field_cycle_is_reclaimed() {
+    let record = Value::record(Fields::new());
+    let watch = Arc::downgrade(fields_of(&record));
+    force_insert(&record, "self", record.clone());
+
+    drop(record);
+    collect_cycles();
+
+    assert!(
+        watch.upgrade().is_none(),
+        "a record whose field directly holds itself must be reclaimed, not leaked"
+    );
+}
+
+#[test]
+fn edge_two_independent_cycles_are_both_reclaimed() {
+    let (first, first_watch) = self_cycle();
+    let (second, second_watch) = self_cycle();
+    drop(first);
+    drop(second);
+
+    collect_cycles();
+
+    assert!(
+        first_watch.upgrade().is_none(),
+        "the first independent self-cycle must be freed"
+    );
+    assert!(
+        second_watch.upgrade().is_none(),
+        "the second independent self-cycle must be freed in the same deterministic pass"
+    );
+}
+
+#[test]
+fn edge_cycle_held_by_live_list_survives_until_the_list_is_dropped() {
+    let (record, watch) = self_cycle();
+    let list = Value::list(vec![record.clone()]);
+    drop(record);
+
+    collect_cycles();
+    assert!(
+        watch.upgrade().is_some(),
+        "a cycle reachable from a live list must not be collected"
+    );
+
+    drop(list);
+    collect_cycles();
+    assert!(
+        watch.upgrade().is_none(),
+        "once the live list is dropped the cycle must be reclaimed"
+    );
+}
+
+#[test]
+#[should_panic(expected = "cycle storage is gone")]
+fn edge_repeated_collection_leaves_no_upgradable_cycle() {
+    let (record, watch) = self_cycle();
+    drop(record);
+    collect_cycles();
+    // Collection must be idempotent: a second pass may not revive the cycle.
+    collect_cycles();
+
+    let _revived = watch.upgrade().expect("cycle storage is gone");
+}

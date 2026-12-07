@@ -28,9 +28,11 @@ failed before the change and passes after it.
 | src/interpreter.rs | +11 / -2 | `run_statements` wraps the whole uncollected run in `collect_then`, so collection runs on both `Ok` and `Err` with the returned value held as a root. |
 | src/bytecode/vm.rs | +48 / -1 | `BytecodeVm::run` wraps `result.map(|()| self.outcome.clone())` in `collect_then`, the same rule for the bytecode engine, with a unit test that observes a real run reclaiming a cycle. |
 | src/lib.rs | +2 / -0 | Re-exports `collect_cycles` for hosts that drop their last handle outside a VM run. The existing value export block is unchanged. |
-| tests/phase_153_cycle_collector_test.rs | +265 / -0 | Ten tests: self-cycle, two-record cycle, a genuine 5,000-link deep cycle that stays alive until collection, deep acyclic chain, live-root preservation, empty graph, failure assertion, an interpreter-run integration test, and two shared-container tests (one field map, one heap list). A further test in `src/bytecode/vm.rs` covers the bytecode run wiring, and one in `src/value.rs` checks the registry does not grow without bound after 5,000 dead records. |
+| tests/phase_153_cycle_collector_test.rs | +331 / -0 | Fourteen tests: self-cycle, direct self-field cycle, two-record cycle, two independent cycles, a genuine 5,000-link deep cycle that stays alive until collection, deep acyclic chain, live-root preservation (record and list roots), empty graph, two failure assertions (collected and twice-collected storage cannot be upgraded), an interpreter-run integration test, and two shared-container tests (one field map, one heap list). A further test in `src/bytecode/vm.rs` covers the bytecode run wiring, and one in `src/value.rs` checks the registry does not grow without bound after 5,000 dead records. |
 | tests/memory_model_test.rs | +7 / -9 | Comments only: the hand-built `Rc` cycle now names `collect_cycles` as the runtime remedy instead of claiming Redblue can never break a cycle. No assertion was weakened. |
 | MEMORY.md | +50 / -40 | Replaces the "a cycle leaks" limitation with the trial-deletion design, its roots rule and the deterministic/no-background distinction; refreshes the `Shared` and `FunctionValue::body` citation lines. |
+| src/bytecode/format.rs | +1 / -1 | Resume fix: the pinned `builtin` citation moves from `src/runtime.rs:3434` to the current line `:3442` after earlier line shifts; the native-study test now checks the live line. |
+| NATIVE.md | +2 / -2 | Same `src/runtime.rs` citation update in both places that name `builtin`. |
 
 The source-line citations in `NATIVE.md` were preserved by keeping the edits to
 `src/lib.rs`, `src/interpreter.rs`, `src/bytecode/vm.rs` and the existing part of
@@ -47,7 +49,7 @@ The source-line citations in `NATIVE.md` were preserved by keeping the edits to
 - `CycleCell<T>: Sync` now requires `T: Send + Sync`, because `Value::kind` hands out a shared `&T` and sharing it across threads is sound only when `T: Sync`. A compile-time assertion anchors `ValueKind: Send + Sync` (and therefore `Value: Send + Sync`), so a future payload that is not `Sync` fails to build instead of silently making `Value` unsound.
 - Added `shared_field_map_is_counted_once_and_keeps_a_held_cycle` and `shared_heap_list_is_counted_once_and_keeps_a_held_cycle`. Each builds two value nodes over one `Shared<Fields>` or one heap `Shared<Vec<Value>>` that points into a held cycle, keeps both nodes alive through a garbage cycle so the duplicate is actually in the snapshot, and asserts the held cycle is not misclassified as garbage or cleared. The previous suite built every node with its own container, so the dedup branches were unpinned.
 - `self_cycle` now closes its edge through the owned field map rather than `set_field`, so the test's closure captures the same node the record holds; previously copy-on-write could leave the closure pointing at the pre-copy node.
-- Recorded the real gate count for the test file and listed the integration test in the table below; with the two shared-container tests the file now has ten tests, and the gate row records `10 passed`.
+- Recorded the real gate count for the test file and listed the integration test in the table below; with the two shared-container tests the file now has fourteen tests, and the gate row records the observed count.
 - Documented the collector's true cost: one pass at the end of a run over every still-live record/object/list/closure on the thread, acyclic included, not just nodes that ever acquired a back-edge. This is bounded by the live graph, not total allocations, but a program holding a large acyclic data set still pays one full scan per run.
 
 ## Tests added
@@ -63,6 +65,10 @@ The source-line citations in `NATIVE.md` were preserved by keeping the edits to
 | integration_tree_walk_run_reclaims_a_dropped_cycle | interpreter `run` end-of-run collection frees a cycle whose only binding was reassigned |
 | shared_field_map_is_counted_once_and_keeps_a_held_cycle | two record nodes over one field map: duplicate storage counted once, held cycle neither over-counted nor cleared |
 | shared_heap_list_is_counted_once_and_keeps_a_held_cycle | two list nodes over one heap `Vec`: duplicate storage counted once, held cycle neither over-counted nor cleared |
+| edge_direct_self_field_cycle_is_reclaimed | a record field holding the record directly (no closure) is reclaimed |
+| edge_two_independent_cycles_are_both_reclaimed | two separate garbage cycles are both freed in one deterministic pass |
+| edge_cycle_held_by_live_list_survives_until_the_list_is_dropped | a live list root keeps a cycle alive, then releases it |
+| edge_repeated_collection_leaves_no_upgradable_cycle | failure assertion: idempotent collection cannot revive freed storage |
 
 ## Mandatory edge-case matrix
 - empty — covered (`edge_empty_graph_collection_is_a_noop`).
@@ -83,7 +89,7 @@ The source-line citations in `NATIVE.md` were preserved by keeping the edits to
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 806 passed, 0 failed |
-| cargo test --test phase_153_cycle_collector_test | 10 passed, 0 failed |
+| cargo test --test phase_153_cycle_collector_test | 14 passed, 0 failed |
 | cargo test --test {phase_149_allocation,phase_149_value_size,phase_152_small_value,memory_model}_test | 2 + 19 + 11 + 6 passed, 0 failed |
 | cargo test --test {collections,object_model,closure_capture,record_keys_values,phase_088_value_contract,bytecode}_test | 49 + 39 + 35 + 6 + 6 + 51 passed, 0 failed |
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
@@ -121,8 +127,14 @@ The source-line citations in `NATIVE.md` were preserved by keeping the edits to
   beyond that the registry spills to a `Vec`. This changes allocation behaviour,
   not which nodes the collector can see, and the allocation-sensitive Phase 149
   and 152 tests pass.
-- The two-record test uses one test-local `unsafe` `force_insert` to step past
-  copy-on-write, because the language surface cannot build that shape. The
-  shipped code contains no test-only escape hatch.
+- Several graph-building tests use one test-local `unsafe` `force_insert` to
+  step past copy-on-write, because the language surface cannot build that shape.
+  The shipped code contains no test-only escape hatch.
 - No performance claim is made: this phase adds one bounded, deterministic walk
   at the end of a run. It is not a speedup and does not change bytecode.
+- The resumed run's first gate failure was the native-study citation test: the
+  pinned `builtin` line had moved from `src/runtime.rs:3434` to `:3442`. That
+  citation is fixed; the preflight still prints an under-claimed test-count
+  warning because the verifier reads the parent copy of this report before the
+  working tree is synced. The warning is reported as a PASS; the gate rows below
+  state the counts actually observed in this run.
