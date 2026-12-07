@@ -62,7 +62,7 @@ pub fn value_bytes(value: &Value) -> usize {
             Pending::Value(ValueKind::Text(text)) => bytes += text.len(),
             Pending::Value(ValueKind::Builtin(name)) => bytes += name.len(),
             Pending::Value(ValueKind::List(items)) => {
-                let address = std::sync::Arc::as_ptr(items) as *const () as usize;
+                let address = items.identity();
                 if seen.insert(address) {
                     pending.extend(items.iter().map(|value| Pending::Value(value.kind())));
                 }

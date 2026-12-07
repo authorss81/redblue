@@ -308,7 +308,7 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
         };
 
         let help = match (fields.get("help")).kind() {
-            Some(ValueKind::Text(help)) => help.clone(),
+            Some(ValueKind::Text(help)) => help.to_string(),
             Some(other) => {
                 return Err(Error::Runtime(
                     format!(
@@ -346,7 +346,7 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
         }
 
         flags.push(Flag {
-            name: name.clone(),
+            name: name.to_string(),
             kind,
             takes_value,
             default,
