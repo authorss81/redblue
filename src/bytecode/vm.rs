@@ -58,7 +58,7 @@ use crate::runtime;
 use crate::stdlib;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
-    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Shared, Value,
+    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, SmallList, Value,
     ValueKind, ValueKindOption,
 };
 
@@ -154,10 +154,7 @@ enum Sequence {
     /// `for each x in items`. A list is its own sequence; anything else has none
     /// at all, which is what makes `for each x in 5` run no times rather than
     /// fail — the behaviour the tree-walking VM has.
-    Each {
-        items: Shared<Vec<Value>>,
-        index: usize,
-    },
+    Each { items: SmallList, index: usize },
     /// `for each x from start to end by step`.
     Range { current: f64, end: f64, step: f64 },
     /// `repeat n times`. The count arrives already turned into a whole number of
@@ -570,7 +567,7 @@ enum PendingListKind {
 /// was started. See [`BytecodeVm::start_list_call`] for why that is not a Rust
 /// stack.
 struct PendingListCall {
-    items: Shared<Vec<Value>>,
+    items: SmallList,
     next: usize,
     results: Vec<Value>,
     function: FunctionValue,
@@ -2465,7 +2462,7 @@ impl BytecodeVm {
                             self.span(),
                         ));
                     };
-                    fields.insert(key.clone(), pair[1].clone());
+                    fields.insert(key.to_string(), pair[1].clone());
                 }
                 self.push(Value::record(fields));
                 self.advance(frame);
@@ -3945,7 +3942,7 @@ impl BytecodeVm {
         // the walk below is the same one a direct `Type.method()` takes.
         let object_name = if spelled_object_name == "this" {
             match (self.get_var(crate::value::THIS_TYPE_NAME)).kind() {
-                Some(ValueKind::Text(type_name)) => type_name.clone(),
+                Some(ValueKind::Text(type_name)) => type_name.to_string(),
                 _ => spelled_object_name.to_string(),
             }
         } else {
@@ -4070,12 +4067,7 @@ impl BytecodeVm {
     /// Each element is one [`Self::call_function`], so the call-depth budget is
     /// charged and released exactly as it is for a call a program writes, and
     /// [`Self::unwind_frame`] is what hands the next element its turn.
-    fn start_map(
-        &mut self,
-        frame: usize,
-        items: Shared<Vec<Value>>,
-        function: FunctionValue,
-    ) -> Result<()> {
+    fn start_map(&mut self, frame: usize, items: SmallList, function: FunctionValue) -> Result<()> {
         self.start_list_call(frame, items, function, PendingListKind::Map, None, 0)
     }
 
@@ -4083,7 +4075,7 @@ impl BytecodeVm {
     fn start_filter(
         &mut self,
         frame: usize,
-        items: Shared<Vec<Value>>,
+        items: SmallList,
         function: FunctionValue,
     ) -> Result<()> {
         self.start_list_call(frame, items, function, PendingListKind::Filter, None, 0)
@@ -4098,7 +4090,7 @@ impl BytecodeVm {
     fn start_reduce(
         &mut self,
         frame: usize,
-        items: Shared<Vec<Value>>,
+        items: SmallList,
         function: FunctionValue,
         initial: Option<Value>,
     ) -> Result<()> {
@@ -4133,7 +4125,7 @@ impl BytecodeVm {
     fn start_list_call(
         &mut self,
         frame: usize,
-        items: Shared<Vec<Value>>,
+        items: SmallList,
         function: FunctionValue,
         kind: PendingListKind,
         accumulator: Option<Value>,

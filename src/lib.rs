@@ -1297,3 +1297,5 @@ mod doc_link_tests {
         );
     }
 }
+
+pub use value::{SmallList, SmallString, SMALL_LIST_CAPACITY, SMALL_STRING_CAPACITY};

@@ -3461,7 +3461,7 @@ impl Vm {
         let name = match receiver {
             Expr::Variable(name, _) if name == "this" => {
                 match (self.get_var(THIS_TYPE_NAME)).kind() {
-                    Some(ValueKind::Text(type_name)) => type_name.clone(),
+                    Some(ValueKind::Text(type_name)) => type_name.to_string(),
                     _ => name.clone(),
                 }
             }
