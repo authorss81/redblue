@@ -1907,12 +1907,12 @@ impl Vm {
         self.run_statements(program)
     }
 
-    /// The statements, without the printing [`Vm::run`] does afterwards.
+    /// The statements, without the printing or the collection [`Vm::run`] does.
     ///
     /// Split out so the two entry points cannot disagree about what a program
     /// *does* — a failure returns here in both, before any output is emitted,
     /// exactly as it did when [`Vm::run`] returned straight from the loop.
-    fn run_statements(&mut self, program: &Program) -> Result<Value> {
+    fn run_statements_uncollected(&mut self, program: &Program) -> Result<Value> {
         // The program's own manifest is checked before it runs, whatever its
         // statements are. An import in a branch that is never taken, or a
         // statement that fails first, must not let an out-of-range program
@@ -1975,6 +1975,15 @@ impl Vm {
             FunctionBody::Statements(Arc::new(body.to_vec())),
             Arc::new(captured),
         )))
+    }
+
+    /// Runs `program` and collects unreachable cycle-capable values afterwards.
+    ///
+    /// Collection runs on both `Ok` and `Err`: a run that fails after creating
+    /// an unreachable cycle must not leave it for a later host call. Wrapping
+    /// the whole result keeps an `Ok` value alive across the walk as a root.
+    fn run_statements(&mut self, program: &Program) -> Result<Value> {
+        crate::value::collect_then(self.run_statements_uncollected(program))
     }
 
     fn get_var(&self, name: &str) -> Option<Value> {

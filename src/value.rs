@@ -465,7 +465,7 @@ pub enum ValueKind {
 /// `Value::Number(1.0)` and `Value::Text(..)` read exactly as they did when
 /// `Value` was the enum itself.
 #[derive(Clone)]
-pub struct Value(Arc<ValueKind>);
+pub struct Value(Arc<CycleCell<ValueKind>>);
 
 /// Lets a `match` on `Option<Value>` or `Option<&Value>` see the variants, so a
 /// pattern reads `Some(ValueKind::Text(..))` just as `Some(Value::Text(..))`
@@ -483,10 +483,10 @@ impl<'a> ValueKindOption for Option<&'a Value> {
 }
 
 impl<'a> ValueKindOption for Option<&'a mut Value> {
-    type Output = Option<&'a mut ValueKind>;
+    type Output = Option<KindMut<'a>>;
     /// A mutable borrow, so this has write intent: it goes through
     /// [`Value::kind_mut`] and copies a shared variant before handing out the
-    /// `&mut`. A caller that only wants to *read* a variant must take the
+    /// write. A caller that only wants to *read* a variant must take the
     /// `Option<&Value>` implementation above instead, which borrows without
     /// touching the allocator.
     fn kind(self) -> Self::Output {
@@ -1094,6 +1094,19 @@ impl SmallList {
         }
     }
 
+    /// The strong count of this list's shared heap storage.
+    ///
+    /// An inline list lives inside its owning node and cannot be held by a
+    /// container outside the value graph, so it answers `None`.
+    fn heap_strong_count(&self) -> Option<usize> {
+        if self.is_heap() {
+            let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
+            Some(Arc::strong_count(items))
+        } else {
+            None
+        }
+    }
+
     /// The number of items.
     pub fn len(&self) -> usize {
         self.as_slice().len()
@@ -1268,17 +1281,24 @@ pub(crate) const THIS_TYPE_NAME: &str = "\u{0}this_type";
 impl Value {
     /// The variant this value holds, borrowed.
     pub fn kind(&self) -> &ValueKind {
-        &self.0
+        // `CycleCell` wraps an `UnsafeCell`, and the only write through it is
+        // the collector's, which never touches a reachable value.
+        unsafe { &*self.0.get() }
     }
 
     /// The variant this value holds, mutably.
     ///
-    /// The handle is shared, so this copies the variant first when another
-    /// handle still refers to it. That is what keeps a write through one binding
-    /// from reaching a clone, and it is why the only writer goes through
+    /// The handle is shared, and the collector may hold a weak handle to any
+    /// cycle-capable node, so this always copies the variant into a fresh node
+    /// before handing out the write. The fresh node is not registered until the
+    /// returned `KindMut` is dropped, so no collector can reach it while the
+    /// caller still holds the `&mut`. That is what keeps a write through one
+    /// binding from reaching a clone, and it is why the only writer goes through
     /// [`Value::append`] rather than holding onto a `&mut` across a read.
-    pub fn kind_mut(&mut self) -> &mut ValueKind {
-        Arc::make_mut(&mut self.0)
+    pub fn kind_mut(&mut self) -> KindMut<'_> {
+        let kind = self.kind().clone();
+        self.0 = Arc::new(CycleCell::new(kind));
+        KindMut { value: self }
     }
 
     /// The variants a slice of values holds, borrowed in order.
@@ -1292,7 +1312,9 @@ impl Value {
 
     /// Wraps a variant behind the one-word handle.
     pub fn from_kind(kind: ValueKind) -> Value {
-        Value(Arc::new(kind))
+        let value = Value(Arc::new(CycleCell::new(kind)));
+        register_cycle_node(&value.0);
+        value
     }
 
     /// The variant this value holds, moved out of the handle.
@@ -1302,8 +1324,8 @@ impl Value {
     /// caller asked to own one and the other binding must keep its value.
     pub fn into_kind(self) -> ValueKind {
         match Arc::try_unwrap(self.0) {
-            Ok(kind) => kind,
-            Err(shared) => (*shared).clone(),
+            Ok(kind) => kind.into_inner(),
+            Err(shared) => unsafe { (*shared.get()).clone() },
         }
     }
 
@@ -1398,7 +1420,7 @@ impl Value {
     /// grow a list another binding can see, which is what makes sharing the
     /// storage invisible.
     pub fn append(&mut self, value: Value) -> bool {
-        match self.kind_mut() {
+        match &mut *self.kind_mut() {
             ValueKind::List(items) => {
                 items.push(value);
                 true
@@ -1415,7 +1437,7 @@ impl Value {
     /// one kind while it works on the other. Any other kind is left alone and
     /// reported by the `false` answer rather than replaced with a field map.
     pub fn set_field(&mut self, name: &str, value: Value) -> bool {
-        match self.kind_mut() {
+        match &mut *self.kind_mut() {
             ValueKind::Record(fields) => {
                 Shared::make_mut(fields).insert(name.to_string(), value);
                 true
@@ -1427,6 +1449,601 @@ impl Value {
             _ => false,
         }
     }
+}
+
+use std::cell::UnsafeCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::{MutexGuard, Weak};
+
+/// A cell whose contents only [`collect_cycles`] mutates through a shared
+/// handle.
+///
+/// Normal writes still copy first in [`Value::kind_mut`], so safe code cannot
+/// reach the interior mutability. The collector writes only to a node that
+/// trial deletion has proved unreachable, meaning every strong handle to it is
+/// an edge inside the graph being collected. The manual `Send`/`Sync` say that:
+/// a reachable value always has an outside reference and is never written, so a
+/// handle sent to another thread is never raced by the collector.
+struct CycleCell<T>(UnsafeCell<T>);
+
+impl<T> CycleCell<T> {
+    fn new(value: T) -> Self {
+        Self(UnsafeCell::new(value))
+    }
+
+    fn get(&self) -> *mut T {
+        self.0.get()
+    }
+
+    fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+}
+
+/// A mutable borrow of a [`Value`]'s variant that registers the new node for
+/// cycle collection when the borrow ends.
+///
+/// [`Value::kind_mut`] always copies the variant into a fresh, unregistered
+/// node, so while this guard is alive no collector can see the node being
+/// written. Dropping the guard is what publishes it to a later collection.
+pub struct KindMut<'a> {
+    value: &'a mut Value,
+}
+
+impl std::ops::Deref for KindMut<'_> {
+    type Target = ValueKind;
+
+    fn deref(&self) -> &ValueKind {
+        self.value.kind()
+    }
+}
+
+impl std::ops::DerefMut for KindMut<'_> {
+    fn deref_mut(&mut self) -> &mut ValueKind {
+        // SAFETY: `kind_mut` installed an unregistered node behind `value.0`,
+        // and this guard is the only handle to it; no collector can upgrade a
+        // weak handle that does not exist yet.
+        unsafe { &mut *self.value.0.get() }
+    }
+}
+
+impl Drop for KindMut<'_> {
+    fn drop(&mut self) {
+        register_cycle_node(&self.value.0);
+    }
+}
+
+// SAFETY: the collector is the only interior writer, and it writes a node only
+// after proving no handle outside the unreachable graph exists. There is no
+// sound way for another thread to hold such a node while it is written. `Sync`
+// additionally requires `T: Sync` because [`Value::kind`] hands out `&T` from
+// the interior cell, and a shared `&T` across threads is sound only when `T`
+// is `Sync`; `T: Send` alone would let a `Send`-but-not-`Sync` payload be read
+// concurrently.
+unsafe impl<T: Send> Send for CycleCell<T> {}
+unsafe impl<T: Send + Sync> Sync for CycleCell<T> {}
+
+// The `Sync` bound above only makes `Value` soundly `Sync` if the variant it
+// shares (`ValueKind`) is itself `Sync`. Anchor that here so the auto-trait is
+// a checked fact rather than an assumption: if a future payload stops being
+// `Sync`, this fails to compile instead of silently making `Value` unsound.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ValueKind>();
+    assert_send_sync::<Value>();
+};
+
+const CYCLE_INLINE_NODES: usize = 1024;
+
+/// The process-wide cycle registry.
+///
+/// The first [`CYCLE_INLINE_NODES`] entries live in the fixed array, so creating
+/// a record, list or closure does not allocate just to remember that it can take
+/// part in a cycle. A program that creates more cycle-capable values than that
+/// spills into a `Vec`; this only changes allocation behaviour at that point, not
+/// which values the collector can see.
+struct CycleNodes {
+    slots: [Option<Weak<CycleCell<ValueKind>>>; CYCLE_INLINE_NODES],
+    len: usize,
+    spill: Vec<Weak<CycleCell<ValueKind>>>,
+    compact_at: usize,
+}
+
+impl CycleNodes {
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; CYCLE_INLINE_NODES],
+            len: 0,
+            spill: Vec::new(),
+            compact_at: CYCLE_INLINE_NODES,
+        }
+    }
+
+    fn push(&mut self, node: Weak<CycleCell<ValueKind>>) {
+        if self.len < CYCLE_INLINE_NODES {
+            self.slots[self.len] = Some(node);
+            self.len += 1;
+        } else {
+            self.spill.push(node);
+            if self.spill.len() >= self.compact_at {
+                self.compact();
+            }
+        }
+    }
+
+    /// Drops the dead handles and moves the survivors back into the inline
+    /// slots. Without this the spill would grow for the whole life of the
+    /// thread, remembering every cycle-capable value ever created rather than
+    /// the ones still alive, and end-of-run collection would be linear in total
+    /// allocations. The trigger doubles with the live set, so a large but
+    /// stable graph is not compacted on every push.
+    fn compact(&mut self) {
+        let mut seen = HashSet::new();
+        let live: Vec<_> = self
+            .entries()
+            .filter(|weak| weak.strong_count() > 0)
+            .filter(|weak| seen.insert(weak.as_ptr() as usize))
+            .cloned()
+            .collect();
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+        self.len = 0;
+        self.spill.clear();
+        for weak in live {
+            if self.len < CYCLE_INLINE_NODES {
+                self.slots[self.len] = Some(weak);
+                self.len += 1;
+            } else {
+                self.spill.push(weak);
+            }
+        }
+        self.compact_at = self.spill.len().saturating_mul(2).max(CYCLE_INLINE_NODES);
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &Weak<CycleCell<ValueKind>>> {
+        self.slots[..self.len]
+            .iter()
+            .filter_map(Option::as_ref)
+            .chain(self.spill.iter())
+    }
+}
+
+impl Default for CycleNodes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static CYCLE_NODES: Mutex<CycleNodes> = Mutex::new(CycleNodes::new());
+
+/// Serialises collectors so two threads never walk the same node at once.
+///
+/// Taking the registry empties it, so two concurrent collectors normally see
+/// disjoint snapshots. A node can still be re-registered by its owning thread
+/// while the first collector is walking it, which would let a second collector
+/// pick it up and process it concurrently. This lock rules that out; it is held
+/// only for the duration of a collection, never by ordinary value construction.
+static CYCLE_COLLECTION: Mutex<()> = Mutex::new(());
+
+/// Locks the process-wide cycle registry, recovering from a poisoned mutex.
+///
+/// A panic while the registry is borrowed must not disable collection for the
+/// rest of the process, so the poisoning payload is ignored: the registry holds
+/// only weak handles and its invariants do not depend on the panicking code.
+fn lock_cycle_registry() -> MutexGuard<'static, CycleNodes> {
+    CYCLE_NODES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Locks the collection mutex, recovering from a poisoned mutex.
+fn lock_cycle_collection() -> MutexGuard<'static, ()> {
+    CYCLE_COLLECTION
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether a variant can be an edge in a cycle.
+///
+/// Scalars cannot: none of them holds another `Value`. Lists, records, objects
+/// and function captures can, so those are the nodes trial deletion manages.
+fn is_cycle_node(kind: &ValueKind) -> bool {
+    matches!(
+        kind,
+        ValueKind::List(_) | ValueKind::Record(_) | ValueKind::Object(_) | ValueKind::Function(_)
+    )
+}
+
+/// Remembers `node` so [`collect_cycles`] can find a cycle that keeps itself
+/// alive after its last program binding is gone.
+fn register_cycle_node(node: &Arc<CycleCell<ValueKind>>) {
+    if is_cycle_node(unsafe { &*node.get() }) {
+        lock_cycle_registry().push(Arc::downgrade(node));
+    }
+}
+
+/// The address of the variant behind a value, used as the node's identity.
+fn cycle_node_address(value: &Value) -> usize {
+    Arc::as_ptr(&value.0) as *const () as usize
+}
+
+/// Calls `visit` on every value directly held by `kind`.
+///
+/// Two handles to the same list `Vec`, field map, captured scope or function
+/// cache share one edge set. `counted` remembers each container address already
+/// walked, so shared storage contributes its edges once instead of once per
+/// handle. A function has two independent containers — its captured scopes and
+/// its `lru_cache` memory — and each is deduplicated on its own address, because
+/// two function values can share one without sharing the other.
+///
+/// The cache is walked because it holds both argument keys and remembered
+/// answers as strong references. Ignoring it would leave a cycle that closes
+/// through a memoised answer looking externally rooted, and the function (and
+/// its cache) could never be reclaimed.
+fn visit_cycle_edges(
+    kind: &ValueKind,
+    counted: &mut HashSet<usize>,
+    mut visit: impl FnMut(&Value),
+) {
+    match kind {
+        ValueKind::Record(fields) => {
+            let address = Arc::as_ptr(fields) as *const () as usize;
+            if counted.insert(address) {
+                for value in fields.values() {
+                    visit(value);
+                }
+            }
+        }
+        ValueKind::Object(object) => {
+            let address = Arc::as_ptr(&object.fields) as *const () as usize;
+            if counted.insert(address) {
+                for value in object.fields.values() {
+                    visit(value);
+                }
+            }
+        }
+        ValueKind::List(items) => {
+            let address = items.identity(kind);
+            if counted.insert(address) {
+                for value in items.iter() {
+                    visit(value);
+                }
+            }
+        }
+        ValueKind::Function(function) => {
+            let address = Arc::as_ptr(&function.captured) as *const () as usize;
+            if counted.insert(address) {
+                for scope in function.captured.iter() {
+                    for value in scope.values() {
+                        visit(value);
+                    }
+                }
+            }
+            if let Some(cache) = function.cache.get() {
+                let address = Arc::as_ptr(&function.cache) as *const () as usize;
+                if counted.insert(address) {
+                    let cache = cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for (args, value) in cache.entries() {
+                        for arg in args {
+                            visit(arg);
+                        }
+                        visit(value);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Tallies every container directly held by a cycle node: how many handles the
+/// snapshot takes on it, and how many strong handles exist in the process.
+///
+/// A container with more strong handles than snapshot handles is held outside
+/// the graph — by a host that kept an `Arc<Fields>`, a heap list's `Arc<Vec>`,
+/// or a captured scope — even when the node that exposed it is garbage.
+fn count_cycle_containers(
+    kind: &ValueKind,
+    handles: &mut HashMap<usize, usize>,
+    strong: &mut HashMap<usize, usize>,
+) {
+    match kind {
+        ValueKind::Record(fields) => {
+            let address = Arc::as_ptr(fields) as *const () as usize;
+            *handles.entry(address).or_insert(0) += 1;
+            strong
+                .entry(address)
+                .or_insert_with(|| Arc::strong_count(fields));
+        }
+        ValueKind::Object(object) => {
+            let fields = &object.fields;
+            let address = Arc::as_ptr(fields) as *const () as usize;
+            *handles.entry(address).or_insert(0) += 1;
+            strong
+                .entry(address)
+                .or_insert_with(|| Arc::strong_count(fields));
+        }
+        ValueKind::List(items) => {
+            let Some(count) = items.heap_strong_count() else {
+                return;
+            };
+            let address = items.identity(kind);
+            *handles.entry(address).or_insert(0) += 1;
+            strong.entry(address).or_insert(count);
+        }
+        ValueKind::Function(function) => {
+            let captured = &function.captured;
+            let address = Arc::as_ptr(captured) as *const () as usize;
+            *handles.entry(address).or_insert(0) += 1;
+            strong
+                .entry(address)
+                .or_insert_with(|| Arc::strong_count(captured));
+            if function.cache.get().is_some() {
+                let address = Arc::as_ptr(&function.cache) as *const () as usize;
+                *handles.entry(address).or_insert(0) += 1;
+                strong
+                    .entry(address)
+                    .or_insert_with(|| Arc::strong_count(&function.cache));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Visits the values held by each externally held container of `kind`.
+///
+/// Clearing a garbage node's share of a shared container copies it, so a host's
+/// copy is safe. The values inside that copy are not: they are still strong
+/// handles the host can reach, so they have to be treated as roots and walked
+/// for liveness rather than cleared with the garbage node.
+fn visit_external_container_edges(
+    kind: &ValueKind,
+    external: &HashSet<usize>,
+    walked: &mut HashSet<usize>,
+    mut visit: impl FnMut(&Value),
+) {
+    match kind {
+        ValueKind::Record(fields) => {
+            let address = Arc::as_ptr(fields) as *const () as usize;
+            if external.contains(&address) && walked.insert(address) {
+                for value in fields.values() {
+                    visit(value);
+                }
+            }
+        }
+        ValueKind::Object(object) => {
+            let fields = &object.fields;
+            let address = Arc::as_ptr(fields) as *const () as usize;
+            if external.contains(&address) && walked.insert(address) {
+                for value in fields.values() {
+                    visit(value);
+                }
+            }
+        }
+        ValueKind::List(items) => {
+            if items.is_inline() {
+                return;
+            }
+            let address = items.identity(kind);
+            if external.contains(&address) && walked.insert(address) {
+                for value in items.iter() {
+                    visit(value);
+                }
+            }
+        }
+        ValueKind::Function(function) => {
+            let captured = &function.captured;
+            let address = Arc::as_ptr(captured) as *const () as usize;
+            if external.contains(&address) && walked.insert(address) {
+                for scope in captured.iter() {
+                    for value in scope.values() {
+                        visit(value);
+                    }
+                }
+            }
+            if let Some(cache) = function.cache.get() {
+                let address = Arc::as_ptr(&function.cache) as *const () as usize;
+                if external.contains(&address) && walked.insert(address) {
+                    let cache = cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for (args, value) in cache.entries() {
+                        for arg in args {
+                            visit(arg);
+                        }
+                        visit(value);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Drops the outgoing edges of a node the collector has proved unreachable.
+///
+/// Clearing the field map through [`Shared::make_mut`] leaves a copy-on-write
+/// clone alone if a live node still shares the storage. Lists and captured
+/// scopes are replaced the same way, so breaking a cycle can never reach a value
+/// the program can still name.
+fn clear_cycle_edges(kind: &mut ValueKind) {
+    match kind {
+        ValueKind::Record(fields) => Shared::make_mut(fields).clear(),
+        ValueKind::Object(object) => Shared::make_mut(&mut object.fields).clear(),
+        ValueKind::List(items) => *items = SmallList::new(Vec::new()),
+        ValueKind::Function(function) => {
+            function.captured = Arc::new(Vec::new());
+            if function.cache.get().is_some() {
+                function.cache = Arc::new(OnceLock::new());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Reclaims record, object, list and closure cycles that reference counting
+/// cannot free on its own.
+///
+/// The collector is a bounded trial deletion. It snapshots every cycle-capable
+/// value in the process-wide registry, counts the references that come from
+/// inside that snapshot, and treats a node with a reference left over as
+/// reachable. A node with no outside reference is reachable only if a reachable
+/// node points at it; the rest are garbage, and their outgoing edges are cleared
+/// so dropping them finally takes their counts to zero.
+///
+/// Every step uses an explicit work list. A chain ten thousand records deep is
+/// walked by index, not by recursion, so collection cannot overflow the native
+/// stack on a deep acyclic chain. The result is deterministic: the same graph
+/// always leaves the same nodes live and frees the same nodes, with no pause and
+/// no background thread.
+///
+/// The cost is O(live): every still-live record, object, list and closure the
+/// process holds is snapshotted and walked, acyclic ones included, not only the
+/// values that ever acquired a back-edge. It is bounded by the live graph rather
+/// than total allocations, but a program holding a large acyclic data set still
+/// pays one full scan at the end of each run.
+pub fn collect_cycles() {
+    let _collection = lock_cycle_collection();
+    let registry = {
+        let mut registry = lock_cycle_registry();
+        std::mem::take(&mut *registry)
+    };
+
+    let mut seen = HashSet::new();
+    let mut nodes: Vec<Arc<CycleCell<ValueKind>>> = Vec::new();
+    let mut weaks: Vec<Weak<CycleCell<ValueKind>>> = Vec::new();
+    for weak in registry.entries() {
+        if let Some(node) = weak.upgrade() {
+            // `kind_mut` publishes every node it hands out a write for, so a
+            // scalar that was never converted to a candidate can still be in
+            // the registry. Skip it here so the snapshot holds only the
+            // cycle-capable nodes the collector can actually walk.
+            if !is_cycle_node(unsafe { &*node.get() }) {
+                continue;
+            }
+            let address = Arc::as_ptr(&node) as *const () as usize;
+            if seen.insert(address) {
+                nodes.push(node);
+                weaks.push(weak.clone());
+            }
+        }
+    }
+
+    if nodes.is_empty() {
+        return;
+    }
+
+    let mut index = HashMap::with_capacity(nodes.len());
+    for (position, node) in nodes.iter().enumerate() {
+        index.insert(Arc::as_ptr(node) as *const () as usize, position);
+    }
+
+    // References that come from the snapshot itself. Each container is counted
+    // once even when two handles share its storage.
+    let mut internal = vec![0usize; nodes.len()];
+    let mut counted_containers = HashSet::new();
+    for node in &nodes {
+        let kind = unsafe { &*node.get() };
+        visit_cycle_edges(kind, &mut counted_containers, |value| {
+            if let Some(&target) = index.get(&cycle_node_address(value)) {
+                internal[target] += 1;
+            }
+        });
+    }
+
+    // A container with more strong handles than the snapshot accounts for is
+    // still held by a host. Its contents are roots even if the node that
+    // exposed the container is garbage, because the host can reach them through
+    // its own handle after the garbage node is cleared.
+    let mut container_handles = HashMap::new();
+    let mut container_strong = HashMap::new();
+    for node in &nodes {
+        let kind = unsafe { &*node.get() };
+        count_cycle_containers(kind, &mut container_handles, &mut container_strong);
+    }
+    let external_containers: HashSet<usize> = container_handles
+        .iter()
+        .filter(|(address, handles)| {
+            container_strong.get(*address).copied().unwrap_or(0) > **handles
+        })
+        .map(|(address, _)| *address)
+        .collect();
+
+    // A node still held after its internal references are subtracted is either
+    // named by the program or held by a container the collector does not own.
+    // Both mean "do not collect": only the unmarked nodes are garbage.
+    let mut live = vec![false; nodes.len()];
+    let mut pending = Vec::new();
+    for (position, node) in nodes.iter().enumerate() {
+        let outside = Arc::strong_count(node) as isize - internal[position] as isize - 1;
+        if outside > 0 {
+            live[position] = true;
+            pending.push(position);
+        }
+    }
+
+    // Seed liveness from the contents of externally held containers too. A
+    // garbage node and the host can share one field map; the host's share keeps
+    // the values inside it alive even though the node itself is collected.
+    let mut external_walked = HashSet::new();
+    for node in &nodes {
+        let kind = unsafe { &*node.get() };
+        visit_external_container_edges(kind, &external_containers, &mut external_walked, |value| {
+            if let Some(&target) = index.get(&cycle_node_address(value)) {
+                if !live[target] {
+                    live[target] = true;
+                    pending.push(target);
+                }
+            }
+        });
+    }
+
+    // Reachability, again by work list rather than recursion.
+    let mut walked = HashSet::new();
+    while let Some(position) = pending.pop() {
+        let node = &nodes[position];
+        let kind = unsafe { &*node.get() };
+        visit_cycle_edges(kind, &mut walked, |value| {
+            if let Some(&target) = index.get(&cycle_node_address(value)) {
+                if !live[target] {
+                    live[target] = true;
+                    pending.push(target);
+                }
+            }
+        });
+    }
+
+    for (position, node) in nodes.iter().enumerate() {
+        if !live[position] {
+            clear_cycle_edges(unsafe { &mut *node.get() });
+        }
+    }
+
+    // Releasing the snapshot is what lets the cleared garbage reach zero. The
+    // survivors stay registered so a later cycle through them is still visible.
+    drop(nodes);
+    let survivors: Vec<_> = weaks
+        .into_iter()
+        .filter(|weak| weak.strong_count() > 0)
+        .collect();
+    let mut registry = lock_cycle_registry();
+    for weak in survivors {
+        registry.push(weak);
+    }
+}
+
+/// Runs the cycle collector and then answers `value`.
+///
+/// A single-expression call is what lets both VMs collect on the same line they
+/// already returned on, so adding collection does not move any documented source
+/// location. The value is held by the caller across the collection, so it is an
+/// outside reference and stays live.
+pub(crate) fn collect_then<T>(value: T) -> T {
+    collect_cycles();
+    value
 }
 
 /// The text a date prints as: `YYYY-MM-DD HH:MM:SS`, with the fractional
@@ -1448,7 +2065,7 @@ pub(crate) fn date_text(date: NaiveDateTime) -> String {
 /// identical for every caller that renders a `Value` with `{:?}`.
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&*self.0, f)
+        fmt::Debug::fmt(self.kind(), f)
     }
 }
 
@@ -1613,5 +2230,32 @@ impl ValueKind {
             ValueKind::Duration(_) => true,
             ValueKind::Decimal(decimal) => !decimal.is_zero(),
         }
+    }
+}
+
+#[cfg(test)]
+mod cycle_registry_tests {
+    use super::*;
+
+    #[test]
+    fn edge_many_dead_candidates_do_not_grow_the_registry_without_bound() {
+        // Exercise the registry's own compaction directly, so the assertion is
+        // not disturbed by unrelated live values another test thread may have
+        // registered in the process-wide registry.
+        let mut registry = CycleNodes::new();
+        for _ in 0..5_000 {
+            let value = Value::record(Fields::new());
+            registry.push(Arc::downgrade(&value.0));
+            drop(value);
+        }
+
+        let dead = registry
+            .entries()
+            .filter(|weak| weak.strong_count() == 0)
+            .count();
+        assert!(
+            dead <= CYCLE_INLINE_NODES * 2,
+            "the registry kept {dead} dead handles after 5,000 dead records; it must compact the spill"
+        );
     }
 }
