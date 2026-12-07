@@ -167,8 +167,10 @@ The following VM and memory optimizations are queued to close the performance ga
 - **Impact**: Accelerates record and module member lookups to near-native $O(1)$ speeds.
 
 ### Phase 152: Small-Value Inlining (`SmallVec`)
-- **Goal**: Inline small strings ($\le 24$ bytes) and small lists ($\le 4$ elements) directly into the value stack rather than allocating on the system heap.
-- **Impact**: Eliminates heap allocator locks in tight loops ($20\%\text{--}35\%$ speedup).
+- **Goal (de-scoped)**: Inline small strings ($\le 24$ bytes) and small lists ($\le 2$ elements) in the existing `ValueKind` allocation, removing the second payload allocation.
+- **Original acceptance target (not met)**: Inline lists up to 4 elements and a $20\%\text{--}35\%$ wall-clock speedup in allocation-heavy loops.
+- **Go/no-go decision — GO, explicitly de-scoped**: Inlining four items would grow `ValueKind` from 32 to 40 bytes and tax *every* scalar allocation, so the capacity is capped at two. `docs/PERFORMANCE_HISTORY.md` reports near parity (0.94×–1.01×) rather than the promised gain, and three/four-item lists are 2–6% slower because they stay heap-backed while paying the variant branch. The phase is kept, not reverted, because it delivers a measurable structural change that the allocation tests pin: short text and zero-to-two-item lists allocate once instead of twice, with no growth in the scalar footprint. The `unsafe` union is a contained, tested representation whose cost buys that removed allocation; four-item inlining remains deferred until a smaller scalar handle makes it free.
+- **Impact**: Removes one allocation for short text and zero-to-two-item lists. Measured wall-clock is near parity in allocation-light loops; lists of three or four items stay heap-backed to keep `ValueKind` at 32 bytes.
 
 ### Phase 153: Structural Cycle-Break Collector
 - **Goal**: Implement a trial-deletion cycle collector for reference-counted cyclic structures (records referencing records), guaranteeing deterministic memory release without stop-the-world GC pauses.

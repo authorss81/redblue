@@ -1970,7 +1970,7 @@ impl BytecodeVm {
         match self.constant(index)? {
             Constant::Nothing => Ok(Value::Nothing()),
             Constant::YesNo(b) => Ok(Value::YesNo(b)),
-            Constant::Text(text) => Ok(Value::Text(text.clone())),
+            Constant::Text(text) => Ok(Value::Text(text.as_str())),
             // Checked here rather than at decode, so that a number a file
             // carries as `NaN` is refused when a program uses it rather than
             // making an otherwise sound file unreadable.
@@ -2447,8 +2447,18 @@ impl BytecodeVm {
                 Ok(())
             }
             Opcode::BuildList => {
-                let values = self.pop_n(instruction.arg)?;
-                self.push(Value::list(values));
+                let count = instruction.arg as usize;
+                let floor = self.frames.last().map_or(0, |frame| frame.stack_base);
+                let available = self.stack.len().saturating_sub(floor);
+                if count > available {
+                    return Err(Error::Runtime(
+                        format!("bytecode asked for {count} values its frame never pushed"),
+                        self.span(),
+                    ));
+                }
+                let base = self.stack.len() - count;
+                let items = SmallList::from_values(self.stack.drain(base..));
+                self.push(Value::from_kind(ValueKind::List(items)));
                 self.advance(frame);
                 Ok(())
             }
@@ -2469,12 +2479,27 @@ impl BytecodeVm {
                 Ok(())
             }
             Opcode::BuildText => {
-                let parts = self.pop_n(instruction.arg)?;
-                let mut text = String::new();
-                for part in parts {
-                    text.push_str(&part.to_string());
+                let count = instruction.arg as usize;
+                let floor = self.frames.last().map_or(0, |frame| frame.stack_base);
+                let available = self.stack.len().saturating_sub(floor);
+                if count > available {
+                    return Err(Error::Runtime(
+                        format!("bytecode asked for {count} values its frame never pushed"),
+                        self.span(),
+                    ));
                 }
-                self.push(Value::Text(text));
+                let base = self.stack.len() - count;
+                let mut text = crate::value::SmallString::new();
+                for part in self.stack.drain(base..) {
+                    match part.kind() {
+                        ValueKind::Text(part) => text.push_str(part.as_str()),
+                        _ => {
+                            let rendered = part.to_string();
+                            text.push_str(&rendered);
+                        }
+                    }
+                }
+                self.push(Value::from_kind(ValueKind::Text(text)));
                 self.advance(frame);
                 Ok(())
             }

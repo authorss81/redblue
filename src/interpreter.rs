@@ -3090,7 +3090,7 @@ impl Vm {
     fn evaluate(&mut self, expr: &Expr) -> Result<Value> {
         match expr {
             Expr::Number(n) => Value::number(*n, self.span()),
-            Expr::Text(s) => Ok(Value::Text(s.clone())),
+            Expr::Text(s) => Ok(Value::Text(s.as_str())),
             Expr::YesNo(b) => Ok(Value::YesNo(*b)),
             Expr::Nothing => Ok(Value::Nothing()),
             Expr::Variable(name, _) => self.get_var(name).ok_or_else(|| {

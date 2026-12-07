@@ -285,3 +285,90 @@ When executing any optimization phase, the agent must adhere to the following pr
   target/tmp/rb-before vm target/tmp/bench-before.rbc
   target/tmp/rb-after  vm target/tmp/bench-after.rbc
   ```
+
+### Phase 152: Inline Small Strings & Lists
+* **Optimization Mechanism**: `ValueKind::Text` and `ValueKind::List` now hold a
+  24-byte inline payload. `SmallString` keeps up to 24 UTF-8 bytes in a union
+  whose last byte marks the heap variant; `SmallList` keeps up to two items in
+  the same 24-byte slot and otherwise stores the shared `Vec`. Both payloads
+  share one 24-byte slot, so `size_of::<ValueKind>()` stays 32 bytes and every
+  scalar (`number`, `yes`, `nothing`) keeps its pre-phase allocation size.
+  Short text/list construction now costs one allocation (the `Arc<ValueKind>`
+  handle) instead of two; a 25-byte string or a three-item list still spills to
+  the heap.
+* **De-scope / go–no-go (explicit)**: The phase's original acceptance target was
+  inline lists of **up to four elements** with a **20%–35%** wall-clock speedup.
+  Four-item inlining is rejected because it would make `ValueKind` 40 bytes and
+  grow every scalar allocation; the capacity is capped at two and the target is
+  therefore **de-scoped**, not silently re-baselined. The measured result below
+  is near parity (0.94×–1.01×, with three/four-item lists 2–6% slower), so the
+  wall-clock promise is **not met**. The decision is **GO for the de-scoped
+  scope** because the phase still delivers a verifiable structural win the
+  allocation tests pin — short text and zero-to-two-item lists allocate once
+  instead of twice — with the pre-phase `ValueKind` size unchanged. The union's
+  `unsafe` is retained only for that removed second allocation; four-item
+  inlining is deferred until a smaller scalar handle makes it allocation-free
+  rather than a size regression.
+* **Footprint (same machine, `size_of`)**:
+
+  | Type | Before | After |
+  | :--- | ---: | ---: |
+  | `ValueKind` | 32 B | 32 B |
+  | `SmallString` | — (owned `String`) | 24 B |
+  | `SmallList` | — (owned `Shared<Vec<Value>>`) | 24 B |
+  | `Value` | 8 B | 8 B |
+
+  The inline list capacity is two, not four: two `Value`s plus the length fit
+  in 24 bytes, while a four-item array would make `ValueKind` 40 bytes and grow
+  *every* scalar allocation. Keeping the scalar footprint fixed is the point of
+  this phase; three- and four-item lists remain heap-backed exactly as before.
+* **Hardware**: AMD EPYC 7763 (4 vCPU visible), Linux 7.0.0-1020-azure,
+  x86_64, `rustc 1.100.1`, release build (`cargo build --release --bin rb`).
+* **Base tree**: `40c01f2` (`v0.15.0`, phase 151) built beside the current tree
+  with the same `rustc`. Each workload was compiled by each side to its own
+  `.rbc`; every pair is byte-identical (`cmp` reports no difference). Seven
+  runs per side alternate the order of the two binaries and the table reports
+  per-side medians.
+* **Wall-clock (median of seven runs, same machine)**:
+
+  | Workload | Base (ms) | Current (ms) | Ratio |
+  | :--- | ---: | ---: | ---: |
+  | 900k scalar increments | 449.22 | 447.97 | $1.00\times$ |
+  | 900k 8-byte text bindings | 777.49 | 771.27 | $1.01\times$ |
+  | 900k four-item list bindings | 949.39 | 965.94 | $0.98\times$ |
+  | 900k short text concatenations | 719.48 | 720.96 | $1.00\times$ |
+  | 900k `uppercase("abc")` | 718.81 | 718.27 | $1.00\times$ |
+  | 900k `split("a,b,c,d", ",")` | 872.92 | 929.20 | $0.94\times$ |
+  | 900k dynamic four-item lists | 890.85 | 906.46 | $0.98\times$ |
+  | 150k six short text concatenations | 368.62 | 369.24 | $1.00\times$ |
+  | 150k six four-item list literals | 469.16 | 487.90 | $0.96\times$ |
+  | 900k two-item list bindings | 884.74 | 872.23 | $1.01\times$ |
+  | 900k empty list bindings | 636.16 | 641.26 | $0.99\times$ |
+
+  Allocation-light loops are dominated by VM dispatch, so the wall-clock gain
+  is small. Lists of three or four items are the one regression (2–6%): they
+  remain heap-backed but now pay a variant-marker store and branch on access.
+  That cost is accepted to keep `ValueKind` at 32 bytes; the allocation tests
+  below are the direct measure of what the phase changes.
+* **Allocation Invariant**: `tests/phase_152_small_value_test.rs` counts
+  thread-local allocations. `Value::Text("redblue")` and a two-item
+  `Value::list` allocate exactly one handle; a 31-byte text and a three-item
+  list allocate two. The same file pins `size_of::<ValueKind>() == 32`,
+  `size_of::<Value>() == 8` and both payloads at 24 bytes.
+* **Semantic Invariant**: inline and heap text/list values compare, slice,
+  index, hash and mutate identically; the copy-on-write isolation test covers
+  both storage kinds; UTF-8 boundaries are tested at 23/24/25 bytes and with
+  multi-byte emoji and CJK. `cargo test --lib` and the phase test stay green.
+* **Reproduction**:
+  ```bash
+  # size assertions and allocation counts
+  cargo test --test phase_152_small_value_test
+
+  # wall-clock: compile each workload with both binaries, then alternate `rb vm`
+  for w in scalar text list text_concat text_builtin list_split list_dynamic \
+           text_amp list_amp list2 list0; do
+    /tmp/rb152-base/target/release/rb compile /tmp/rb152/$w.rb -o /tmp/rb152/$w-base.rbc
+    target/release/rb compile /tmp/rb152/$w.rb -o /tmp/rb152/$w-cur.rbc
+    cmp /tmp/rb152/$w-base.rbc /tmp/rb152/$w-cur.rbc
+  done
+  ```

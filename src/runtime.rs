@@ -382,7 +382,9 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
             (other, ValueKind::Decimal(_)) => {
                 Err(decimal_mixed(span, "add", other.type_name(), "a decimal"))
             }
-            (ValueKind::Text(a), ValueKind::Text(b)) => Ok(Value::Text(format!("{}{}", a, b))),
+            (ValueKind::Text(a), ValueKind::Text(b)) => Ok(Value::Text(
+                crate::value::SmallString::concat(a.as_str(), b.as_str()),
+            )),
             (ValueKind::Date(date), ValueKind::Duration(delta)) => date_add(span, *date, *delta),
             (ValueKind::Duration(delta), ValueKind::Date(date)) => date_add(span, *date, *delta),
             (ValueKind::Duration(a), ValueKind::Duration(b)) => a

@@ -60,6 +60,62 @@ fn list_of(value: Value) -> redblue::SmallList {
 }
 
 #[test]
+fn edge_value_kind_keeps_the_pre_phase_footprint() {
+    // A value is always one machine word, whatever the pointer width.
+    assert_eq!(std::mem::size_of::<Value>(), std::mem::size_of::<usize>());
+    // The inline text payload is the full 24-byte slot on every target.
+    assert_eq!(
+        std::mem::size_of::<redblue::SmallString>(),
+        SMALL_STRING_CAPACITY
+    );
+
+    // The exact `ValueKind` footprint is a 64-bit invariant: the pre-phase size
+    // is 32 bytes there because the widest payload is the 24-byte inline slot.
+    // On a 32-bit target `[Value; 2]` is smaller, so pin the exact numbers only
+    // where they apply rather than failing correct code elsewhere.
+    #[cfg(target_pointer_width = "64")]
+    {
+        // The inline payloads share a 24-byte slot, so a scalar value is no
+        // larger than it was before this phase. Growing `ValueKind` would tax
+        // every number, `yes` and `nothing` allocation to make short lists
+        // cheaper.
+        assert_eq!(std::mem::size_of::<ValueKind>(), 32);
+        assert_eq!(std::mem::size_of::<Value>(), 8);
+        assert_eq!(std::mem::size_of::<redblue::SmallList>(), 24);
+    }
+}
+
+#[test]
+fn edge_inline_list_identity_is_keyed_on_the_owning_value_kind() {
+    // An inline list has no allocation of its own, so its identity is the
+    // owning `ValueKind` allocation. Copying the `Value` handle keeps that
+    // allocation alive, so both handles must report the same identity.
+    let first = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
+    let shared = first.clone();
+    let ValueKind::List(first_items) = first.kind() else {
+        panic!("Value::list builds a list");
+    };
+    let ValueKind::List(shared_items) = shared.kind() else {
+        panic!("a cloned Value still holds a list");
+    };
+    assert_eq!(
+        first_items.identity(first.kind()),
+        shared_items.identity(shared.kind())
+    );
+
+    // A separate value with the same items is a different allocation and must
+    // not collide, or cycle detection would skip an unrelated list.
+    let other = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
+    let ValueKind::List(other_items) = other.kind() else {
+        panic!("Value::list builds a list");
+    };
+    assert_ne!(
+        first_items.identity(first.kind()),
+        other_items.identity(other.kind())
+    );
+}
+
+#[test]
 fn edge_small_string_boundary_23_24_25_bytes() {
     for length in [0usize, 23, SMALL_STRING_CAPACITY, SMALL_STRING_CAPACITY + 1] {
         let source = "a".repeat(length);
@@ -207,4 +263,56 @@ fn edge_indexing_an_inline_list_out_of_bounds_is_a_clean_error() {
         }
         other => panic!("expected a Runtime error, got {other:?}"),
     }
+}
+
+#[test]
+fn edge_small_string_push_and_concat_spill_at_25_bytes() {
+    let mut text = redblue::SmallString::new();
+    assert!(text.is_empty());
+    text.push_str("abc");
+    assert!(text.is_inline());
+    assert_eq!(text.as_str(), "abc");
+
+    let filler = "d".repeat(SMALL_STRING_CAPACITY - 3);
+    text.push_str(&filler);
+    assert_eq!(text.len(), SMALL_STRING_CAPACITY);
+    assert!(text.is_inline());
+
+    text.push_str("e");
+    assert_eq!(text.len(), SMALL_STRING_CAPACITY + 1);
+    assert!(!text.is_inline());
+    assert_eq!(text.as_str(), format!("abc{filler}e"));
+
+    let short = redblue::SmallString::concat("abc", "def");
+    assert!(short.is_inline());
+    assert_eq!(short.as_str(), "abcdef");
+
+    let left = "a".repeat(20);
+    let right = "b".repeat(10);
+    let long = redblue::SmallString::concat(&left, &right);
+    assert!(!long.is_inline());
+    assert_eq!(long.as_str(), format!("{left}{right}"));
+}
+
+#[test]
+fn edge_small_list_push_pop_round_trip_across_boundary() {
+    let mut list = redblue::SmallList::new(Vec::new());
+    assert!(list.is_empty());
+    list.push(Value::Number(1.0));
+    list.push(Value::Number(2.0));
+    assert!(list.is_inline());
+    assert_eq!(list.len(), 2);
+
+    list.push(Value::Number(3.0));
+    assert!(!list.is_inline());
+    assert_eq!(
+        list.to_vec(),
+        vec![Value::Number(1.0), Value::Number(2.0), Value::Number(3.0)]
+    );
+
+    assert_eq!(list.pop_last(), Some(Value::Number(3.0)));
+    assert_eq!(list.pop_last(), Some(Value::Number(2.0)));
+    assert_eq!(list.pop_last(), Some(Value::Number(1.0)));
+    assert_eq!(list.pop_last(), None);
+    assert!(list.is_empty());
 }

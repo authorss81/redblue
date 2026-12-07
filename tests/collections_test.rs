@@ -818,7 +818,7 @@ fn edge_a_deque_beats_a_list_work_queue_at_the_front() {
         panic!("skip must answer a list, got {skipped:?}");
     };
     assert!(
-        original.identity() != new_storage.identity(),
+        original.identity(list.kind()) != new_storage.identity(skipped.kind()),
         "skip(xs, 1) must build a new list over the remaining items, which is \
          the copy the deque's shared tree nodes avoid"
     );
