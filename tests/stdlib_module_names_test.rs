@@ -1875,7 +1875,10 @@ fn edge_the_bytes_module_answers_a_round_trip_at_both_ends() {
     let path = scratch.join("ends.bin");
     let (ok, _, stderr) = run_named(
         "bytes_ends",
-        &format!(r#"bytes.write("{}", [0, 255])"#, path.to_string_lossy().replace('\\', "/")),
+        &format!(
+            r#"bytes.write("{}", [0, 255])"#,
+            path.to_string_lossy().replace('\\', "/")
+        ),
     );
     assert!(ok, "bytes 0 and 255 were refused:\n--- stderr\n{stderr}");
     assert_eq!(
@@ -1893,7 +1896,10 @@ fn edge_the_bytes_module_answers_a_round_trip_at_both_ends() {
         r#"say bytes.text([256])"#.to_string(),
         r#"say bytes.text([-1])"#.to_string(),
         r#"say bytes.text([0, 255])"#.to_string(),
-        format!(r#"say bytes.write("{}", [256])"#, out_of_range.to_string_lossy().replace('\\', "/")),
+        format!(
+            r#"say bytes.write("{}", [256])"#,
+            out_of_range.to_string_lossy().replace('\\', "/")
+        ),
         r#"say bytes.from_text(1)"#.to_string(),
     ] {
         let (ok, _, stderr) = run_named("bytes_range", &source);

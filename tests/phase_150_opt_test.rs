@@ -317,3 +317,87 @@ fn edge_overflowing_literal_arithmetic_stays_a_runtime_failure() {
         "overflow must fail at run time; it printed {output:?} instead"
     );
 }
+
+#[test]
+fn edge_nested_literal_arithmetic_folds_to_a_single_constant() {
+    let chunk = compile_source("say (2 + 3) * (10 - 4)\n").expect("the program compiles");
+
+    for opcode in [Opcode::Add, Opcode::Sub, Opcode::Mul] {
+        assert_eq!(
+            count(&chunk, opcode),
+            0,
+            "a fully literal parenthesised tree must leave no {opcode:?}"
+        );
+    }
+    assert!(
+        has_constant(&chunk, &Constant::Number(30.0)),
+        "the whole tree must fold to 30: {:?}",
+        chunk.constants
+    );
+    assert_eq!(run(&chunk).0, vec!["30".to_string()]);
+}
+
+#[test]
+fn edge_text_concatenation_is_not_folded() {
+    let chunk = compile_source("say \"héllo\" + \"世界\"\n").expect("the program compiles");
+
+    assert_eq!(
+        count(&chunk, Opcode::Add),
+        1,
+        "text + must stay a run-time ADD, not be folded to a literal"
+    );
+    assert!(
+        !has_constant(&chunk, &Constant::Text("héllo世界".to_string())),
+        "text concatenation must not become a constant: {:?}",
+        chunk.constants
+    );
+    assert_eq!(run(&chunk).0, vec!["héllo世界".to_string()]);
+}
+
+#[test]
+fn edge_non_folding_literal_condition_keeps_evaluation_and_failure() {
+    let chunk =
+        compile_source("if 1 / 0 then\n    say \"live\"\nend\n").expect("the program compiles");
+
+    assert_eq!(
+        count(&chunk, Opcode::Div),
+        1,
+        "a condition that cannot fold must keep its DIV"
+    );
+    assert_eq!(
+        count(&chunk, Opcode::JumpIfFalse),
+        1,
+        "a non-literal condition must keep its jump"
+    );
+    let (output, result) = run(&chunk);
+    assert!(
+        result.is_err(),
+        "evaluating the condition must fail; it printed {output:?} instead"
+    );
+    assert!(
+        result.unwrap_err().contains("Division by zero"),
+        "the failure must be the condition's division-by-zero refusal"
+    );
+    assert!(
+        output.is_empty(),
+        "no branch may run when the condition faults: {output:?}"
+    );
+}
+
+#[test]
+fn edge_comparison_condition_is_not_pruned_as_a_literal() {
+    let chunk = compile_source("if 2 is greater than 1 then\n    say \"live\"\nend\n")
+        .expect("the program compiles");
+
+    assert_eq!(
+        count(&chunk, Opcode::JumpIfFalse),
+        1,
+        "a comparison is not a literal `yes`/`no` and must keep its jump"
+    );
+    assert_eq!(
+        count(&chunk, Opcode::Greater),
+        1,
+        "the comparison itself must still run"
+    );
+    assert_eq!(run(&chunk).0, vec!["live".to_string()]);
+}

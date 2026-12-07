@@ -1897,10 +1897,8 @@ fn edge_bytes_that_are_not_text_say_the_same_thing_in_both_builds() {
     let path = dir.join("blob.bin");
     std::fs::write(&path, [0xffu8, 0xfe]).expect("the native file should be writable");
     let path_str = path.to_string_lossy().replace('\\', "/");
-    let native = wasm::run_program(&format!(
-        "say files.read(\"{path_str}\")\n",
-    ))
-    .expect_err("bytes that are not text are not text");
+    let native = wasm::run_program(&format!("say files.read(\"{path_str}\")\n",))
+        .expect_err("bytes that are not text are not text");
     assert!(
         native.contains(STD_SENTENCE),
         "the message must say what is wrong with the file, got: {native}"

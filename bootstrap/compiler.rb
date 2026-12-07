@@ -69,6 +69,11 @@ set G_BYTES to []
 // emptied by the function that fills it and read there.
 set G_TOKENS to []
 set G_PATCHED to []
+// The number of binary nodes `fold_num` actually folded this compilation. An
+// optional third argument writes it to a file so the self-host test can pin
+// that folding a left-deep chain is linear rather than quadratic; the
+// two-argument form that produces the reference bytes never reads it.
+set G_FOLD_CALLS to 0
 
 // ---------------------------------------------------------------------------
 // Entry
@@ -78,13 +83,18 @@ to main()
     set main_args to 0
     set main_args to sys.argv()
     if length(main_args) is not 2 then
-        refuse(0, "usage: rb run bootstrap/compiler.rb <input.rb> <output.rbc>")
+        if length(main_args) is not 3 then
+            refuse(0, "usage: rb run bootstrap/compiler.rb <input.rb> <output.rbc> [fold-count]")
+        end
     end
     set main_source to read_source(main_args[0])
     set main_tokens to lex(main_source)
     set main_program to parse_program(main_tokens)
     set main_chunk to compile_program(main_program)
     bytes.write(main_args[1], encode(main_chunk))
+    if length(main_args) is 3 then
+        bytes.write(main_args[2], bytes.from_text(to_text(G_FOLD_CALLS)))
+    end
     give back 0
 end
 
@@ -3269,7 +3279,7 @@ to binary_opcode(op)
 end
 
 // The numeric value an expression already has, when it is a literal or a
-// chain of literal arithmetic. `["none", 0]` says it is not one, and the caller
+// chain of literal arithmetic. `["none"]` says it is not one, and the caller
 // compiles the expression normally.
 //
 // The value travels as a parameter between the two sides because a `set` inside
@@ -3279,24 +3289,30 @@ end
 // or remainder by zero — is caught here and left as instructions, exactly where
 // `src/bytecode/codegen.rs` leaves it.
 //
-// Unlike the Rust folder this one keeps no per-node memo: stage 2 is the
-// byte-parity reference, not a performance gate, and its expression records have
-// no stable address to key on. The near-MAX_NESTING_DEPTH left-deep chain in
-// `tests/bootstrap_selfhost_test.rs` pins the worst case — including a deep node
-// that cannot fold — against stage 1's bytes.
+// A binary node that does not fold keeps the fold result of each side:
+// `["none"]` for a non-binary node, and `["none", left, right]` for a binary
+// one. `compile_expr` hands those results to its children, so a line is folded
+// by one post-order walk and compiled from that same walk. Without the child
+// results the compiler re-folded the whole left subtree at every ancestor, and a
+// left-deep chain whose deepest node cannot fold (`1 / 0 + 1 + 1 …`) made
+// stage 2 quadratic where the memoized Rust pass is linear. The near-
+// MAX_NESTING_DEPTH chain in `tests/bootstrap_selfhost_test.rs` is the shape
+// this keeps linear, and `edge_deep_literal_chain` checks its bytes against
+// stage 1.
 to fold_num(expr)
     if expr.k is "num" then
         give back ["num", expr.v]
     end
     if expr.k is "bin" then
+        set G_FOLD_CALLS to G_FOLD_CALLS + 1
         give back fold_num_bin(expr.op, fold_num(expr.l), expr.r)
     end
-    give back ["none", 0]
+    give back ["none"]
 end
 
 to fold_num_bin(op, left, right_expr)
     set fold_num_bin_right to fold_num(right_expr)
-    set fold_num_bin_out to ["none", 0]
+    set fold_num_bin_out to ["none", left, fold_num_bin_right]
     if left[0] is "num" then
         if fold_num_bin_right[0] is "num" then
             set fold_num_bin_arithmetic to no
@@ -3367,11 +3383,17 @@ to fold_num_apply(op, left, right)
 end
 
 to compile_expr(expr, line)
-    set compile_expr_folded to fold_num(expr)
-    if compile_expr_folded[0] is "num" then
-        emit_const(1, number_bytes(compile_expr_folded[1]), line)
+    compile_expr_with_fold(expr, line, fold_num(expr))
+end
+
+// Compile `expr`, reusing the fold result `folded` its parent already computed.
+// A binary node carries the results of both sides, so compiling it never walks
+// a subtree that `fold_num` has already walked.
+to compile_expr_with_fold(expr, line, folded)
+    if folded[0] is "num" then
+        emit_const(1, number_bytes(folded[1]), line)
     end
-    if compile_expr_folded[0] is not "num" then
+    if folded[0] is not "num" then
     if expr.k is "num" then
         emit_const(1, number_bytes(expr.v), line)
     end
@@ -3397,8 +3419,8 @@ to compile_expr(expr, line)
         emit_name(3, expr.n, 0, line)
     end
     if expr.k is "bin" then
-        compile_expr(expr.l, line)
-        compile_expr(expr.r, line)
+        compile_expr_with_fold(expr.l, line, folded[1])
+        compile_expr_with_fold(expr.r, line, folded[2])
         emit(binary_opcode(expr.op), 0, 0, line)
     end
     if expr.k is "un" then

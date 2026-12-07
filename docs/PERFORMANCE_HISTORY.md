@@ -182,7 +182,9 @@ When executing any optimization phase, the agent must adhere to the following pr
   `bootstrap/compiler.rb` mirrors both decisions, so stage 2 still emits the
   same bytes as stage 1. The Rust folder memoizes only nodes that *cannot* fold,
   which keeps a left-deep chain with an unfoldable bottom linear without adding
-  hash work to the fully-literal common case.
+  hash work to the fully-literal common case. The stage-2 folder reuses each
+  side's fold result through `compile_expr`, so its walk is linear by
+  construction rather than by a node-identity memo.
 * **Hardware**: GitHub Actions `ubuntu-latest` runner — AMD EPYC 9V45
   (96-Core, 4 vCPU visible), Linux 7.0.0-1020-azure, x86_64,
   `rustc 1.100.1`, release build with `lto = true`

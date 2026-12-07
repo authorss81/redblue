@@ -119,6 +119,43 @@ fn stage1(name: &str, source: &str) -> Vec<u8> {
     }
 }
 
+/// Runs stage 2 with its optional fold-count argument and reads the count it
+/// wrote, alongside the bytes it compiled.
+///
+/// The count is how many times `fold_num` was entered. It is the only way to
+/// see the folder's work directly: at `MAX_NESTING_DEPTH` the tree-walking
+/// interpreter that runs stage 2 dominates wall-clock time, so a difference
+/// between a linear and a quadratic fold walk is too small to time reliably.
+fn stage2_fold_calls(name: &str, source: &str) -> (u64, Vec<u8>) {
+    let input = scratch(&format!("{name}.rb"));
+    let output = scratch(&format!("{name}.rbc"));
+    let counts = scratch(&format!("{name}.fold"));
+    fs::write(&input, source).expect("write the program to compile");
+    clear_output(&output);
+    clear_output(&counts);
+
+    let run = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .arg("run")
+        .arg(compiler())
+        .arg(&input)
+        .arg(&output)
+        .arg(&counts)
+        .output()
+        .expect("the rb binary runs");
+
+    assert!(
+        run.status.success(),
+        "stage 2 failed on {name}:\n{}\nsource:\n{source}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let text = fs::read_to_string(&counts).expect("stage 2 writes the fold count");
+    let calls = text
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("stage 2's fold count {text:?} is not a number"));
+    (calls, read_output(&output))
+}
+
 /// The one comparison this file makes: stage 2 wrote exactly what stage 1 did.
 fn assert_identical(name: &str, source: &str) {
     let expected = stage1(name, source);
@@ -362,6 +399,54 @@ fn edge_source_shapes_are_byte_identical() {
     assert_identical(
         "edge_blank_lines",
         "if yes then\n\n    say 1\n\n    say 2\n\nend\n",
+    );
+}
+
+/// The stage-2 folder must walk a left-deep chain once, not once per ancestor.
+///
+/// `1 / 0 + 1 + 1 …` is the worst case: the deepest node cannot fold, so every
+/// ancestor inherits a non-literal left side. Before the folder kept each side's
+/// result, the fallback re-folded the whole left subtree at each of the
+/// `MAX_NESTING_DEPTH` levels, making stage 2 quadratic in the chain length
+/// while the memoized Rust pass stayed linear. A byte comparison cannot see
+/// that cost — at 64 levels both walks still produce the right file — so this
+/// measures the walk itself through the compiler's optional fold-count output.
+#[test]
+fn stage2_walks_a_deep_unfoldable_chain_once() {
+    let mut source = String::from("say 1 / 0");
+    for _ in 0..redblue::parser::MAX_NESTING_DEPTH {
+        source.push_str(" + 1");
+    }
+    source.push('\n');
+
+    let started = std::time::Instant::now();
+    let (calls, bytes) = stage2_fold_calls("edge_deep_literal_chain_fold_calls", &source);
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        bytes,
+        stage1("edge_deep_literal_chain_fold_calls", &source),
+        "the counted run must still write exactly stage 1's bytes"
+    );
+
+    // One fold per binary node is `depth + 1` for this chain (the additions plus
+    // the bottom division). The old walk re-folded ancestors and was quadratic —
+    // 2,145 binary-node folds at `MAX_NESTING_DEPTH` — so a bound well below
+    // that is the gate.
+    let linear_upper = 4 * (redblue::parser::MAX_NESTING_DEPTH as u64 + 1);
+    assert!(
+        calls <= linear_upper,
+        "stage 2 folded the maximum-depth chain {calls} times, above the linear \
+         bound {linear_upper}: a fold result was recomputed at an ancestor"
+    );
+
+    // A wall-clock ceiling as well, so a future change that is linear in calls
+    // but pathological in time cannot run unbounded. It is deliberately generous
+    // because the debug tree-walking interpreter, not the folder, dominates this
+    // run.
+    assert!(
+        elapsed < std::time::Duration::from_secs(120),
+        "stage 2 took {elapsed:?} on the maximum-depth chain"
     );
 }
 
