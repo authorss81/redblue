@@ -764,7 +764,7 @@ fn parse_worker_output(
                     "workload '{workload}' worker reported non-UTF-8 text: {error}"
                 ))
             })?;
-            Value::Text(Box::new(text))
+            Value::Text(text)
         }
         other => {
             return Err(BenchError::Load(format!(
@@ -1869,7 +1869,7 @@ mod tests {
         let (text, elapsed) = parse_worker_output("concat", 200, "OK 7 t 6869\n")
             .expect("a well-formed text line parses");
         assert_eq!(elapsed, Duration::from_nanos(7));
-        assert_eq!(text, Value::Text(Box::new("hi".to_string())));
+        assert_eq!(text, Value::Text("hi".to_string()));
     }
 
     #[test]

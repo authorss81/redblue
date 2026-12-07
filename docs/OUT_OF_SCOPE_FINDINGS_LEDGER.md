@@ -106,7 +106,7 @@ Historically, this produced over **416 individual findings scattered across 67 s
 
 | Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **F-149-01** | `phase-149/ACCEPTANCE_STATUS.md` | `src/value.rs` | **RESOLVED.** The 8-byte acceptance is met by a one-word handle, `pub struct Value(Box<ValueKind>)`: the tag is the boxed enum discriminant, so float/int/bool/nil/heap-tag roundtrips stay lossless and `size_of::<Value>() == 8` on 64-bit targets (pinned by an equality test). The manual quiet-NaN `struct Value(u64)` is no longer required; `phase-149b` is superseded. | **Phase 149** | `[RESOLVED]` |
+| **F-149-01** | `phase-149/ACCEPTANCE_STATUS.md` | `src/value.rs` | **OPEN — goal not delivered.** The 8-byte acceptance is met by a one-word handle, `pub struct Value(Arc<ValueKind>)`, with lossless float/int/bool/nil/heap-tag roundtrips pinned by an equality test. But this is not NaN boxing: every scalar, including `Number`/`YesNo`/`Nothing`, still allocates an `Arc<ValueKind>` on construction and is read through a pointer. The original "eliminates pointer dereferences for primitives" benefit is therefore absent. The phase was re-scoped to layout compression only; the inline quiet-NaN `struct Value(u64)` (or another allocation-free scalar representation) remains deferred as Phase 149b. `tests/phase_149_allocation_test.rs` pins both the allocation-free read and the allocation that construction still performs. | **Phase 149b** | `[OPEN]` |
 
 ---
 

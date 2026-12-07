@@ -756,10 +756,10 @@ fn the_failure_a_handler_binds_is_the_record_the_host_documents() {
         vec!["kind", "message", "line", "column"],
         "the fields and the order a program reads them in"
     );
-    assert_eq!(fields["kind"], Value::Text(Box::new("Runtime".to_string())));
+    assert_eq!(fields["kind"], Value::Text("Runtime".to_string()));
     assert_eq!(
         fields["message"],
-        Value::Text(Box::new("Cannot add non-numbers".to_string()))
+        Value::Text("Cannot add non-numbers".to_string())
     );
     assert_eq!(fields["line"], Value::Number(7.0));
     assert_eq!(fields["column"], Value::Number(5.0));
@@ -769,7 +769,7 @@ fn the_failure_a_handler_binds_is_the_record_the_host_documents() {
     let io = redblue::failure_value(&Error::Io("no such file".to_string()));
     match io.kind() {
         ValueKind::Record(fields) => {
-            assert_eq!(fields["kind"], Value::Text(Box::new("Io".to_string())));
+            assert_eq!(fields["kind"], Value::Text("Io".to_string()));
             assert_eq!(fields["line"], Value::Number(0.0));
             assert_eq!(fields["column"], Value::Number(0.0));
         }

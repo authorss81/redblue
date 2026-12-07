@@ -1494,7 +1494,7 @@ impl Vm {
                 if crate::stdlib::member_resolves(module, member) {
                     members.insert(
                         (*member).to_string(),
-                        Value::Builtin(Box::new(format!("{module}.{member}"))),
+                        Value::Builtin(format!("{module}.{member}")),
                     );
                 }
             }
@@ -2557,9 +2557,16 @@ impl Vm {
                 value,
             } => {
                 let val = self.evaluate(value)?;
-                if let Some(ValueKind::Record(mut fields)) = (self.get_var(object)).kind() {
-                    std::sync::Arc::make_mut(&mut fields).insert(property.clone(), val);
-                    self.set_var(object, Value::Record(fields))?;
+                // Records and objects both carry writable fields. The old
+                // record-only match dropped a write to an object such as a
+                // `path` or `matrix` value, so `set p.text to ...` ran and
+                // changed nothing. `Value::set_field` handles both kinds with
+                // the same copy-on-write rule; a kind without fields is left
+                // alone, exactly as the record-only branch did.
+                if let Some(mut target) = self.get_var(object) {
+                    if target.set_field(property, val) {
+                        self.set_var(object, target)?;
+                    }
                 }
                 Ok(Value::Nothing())
             }
@@ -2985,7 +2992,7 @@ impl Vm {
     ) -> Result<()> {
         let bound = match catch_kind {
             Some(_) => failure_value(failure),
-            None => Value::Text(Box::new("error".to_string())),
+            None => Value::Text("error".to_string()),
         };
         let scope_base = self.locals.len();
         self.push_scope();
@@ -3083,7 +3090,7 @@ impl Vm {
     fn evaluate(&mut self, expr: &Expr) -> Result<Value> {
         match expr {
             Expr::Number(n) => Value::number(*n, self.span()),
-            Expr::Text(s) => Ok(Value::Text(Box::new(s.clone()))),
+            Expr::Text(s) => Ok(Value::Text(s.clone())),
             Expr::YesNo(b) => Ok(Value::YesNo(*b)),
             Expr::Nothing => Ok(Value::Nothing()),
             Expr::Variable(name, _) => self.get_var(name).ok_or_else(|| {
@@ -3129,7 +3136,7 @@ impl Vm {
                 for part in parts {
                     result.push_str(&self.evaluate(part)?.to_string());
                 }
-                Ok(Value::Text(Box::new(result)))
+                Ok(Value::Text(result))
             }
             Expr::List(items) => {
                 let values: Result<Vec<Value>> = items.iter().map(|i| self.evaluate(i)).collect();
@@ -3565,7 +3572,7 @@ impl Vm {
         self.declare("this");
         self.set_var("this", this)?;
         self.declare(THIS_TYPE_NAME);
-        self.set_var(THIS_TYPE_NAME, Value::Text(Box::new(name.clone())))?;
+        self.set_var(THIS_TYPE_NAME, Value::Text(name.clone()))?;
         let result = self.call_user_function(method, &function, &args);
         self.pop_scope();
         result

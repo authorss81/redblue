@@ -483,6 +483,11 @@ impl<'a> ValueKindOption for Option<&'a Value> {
 
 impl<'a> ValueKindOption for Option<&'a mut Value> {
     type Output = Option<&'a mut ValueKind>;
+    /// A mutable borrow, so this has write intent: it goes through
+    /// [`Value::kind_mut`] and copies a shared variant before handing out the
+    /// `&mut`. A caller that only wants to *read* a variant must take the
+    /// `Option<&Value>` implementation above instead, which borrows without
+    /// touching the allocator.
     fn kind(self) -> Self::Output {
         self.map(Value::kind_mut)
     }
@@ -631,13 +636,8 @@ impl Value {
     }
 
     /// A text value.
-    ///
-    /// The public constructor still takes a `Box` so every existing caller
-    /// keeps its signature, but the boxed `ValueKind` already owns the string:
-    /// unwrapping the box here stores the `String` directly in the variant and
-    /// avoids the extra `Box<String>` indirection inside the handle.
-    pub fn Text(text: Box<String>) -> Value {
-        Value::from_kind(ValueKind::Text(*text))
+    pub fn Text(text: String) -> Value {
+        Value::from_kind(ValueKind::Text(text))
     }
 
     /// A `yes`/`no` value.
@@ -666,11 +666,8 @@ impl Value {
     }
 
     /// A builtin's name.
-    ///
-    /// As with [`Value::Text`], the box is unwrapped because the shared
-    /// `ValueKind` already provides the indirection.
-    pub fn Builtin(name: Box<String>) -> Value {
-        Value::from_kind(ValueKind::Builtin(*name))
+    pub fn Builtin(name: String) -> Value {
+        Value::from_kind(ValueKind::Builtin(name))
     }
 
     /// A calendar date and time.
@@ -719,6 +716,27 @@ impl Value {
         match self.kind_mut() {
             ValueKind::List(items) => {
                 Shared::make_mut(items).push(value);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Writes `value` to the field `name` of this record or object, copying the
+    /// shared field map first when another binding still refers to it.
+    ///
+    /// Records and objects are both writable by `set x.field to ...`, and both
+    /// go through this one method so a field write cannot silently disappear on
+    /// one kind while it works on the other. Any other kind is left alone and
+    /// reported by the `false` answer rather than replaced with a field map.
+    pub fn set_field(&mut self, name: &str, value: Value) -> bool {
+        match self.kind_mut() {
+            ValueKind::Record(fields) => {
+                Shared::make_mut(fields).insert(name.to_string(), value);
+                true
+            }
+            ValueKind::Object(object) => {
+                Shared::make_mut(&mut object.fields).insert(name.to_string(), value);
                 true
             }
             _ => false,

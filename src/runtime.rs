@@ -382,9 +382,7 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
             (other, ValueKind::Decimal(_)) => {
                 Err(decimal_mixed(span, "add", other.type_name(), "a decimal"))
             }
-            (ValueKind::Text(a), ValueKind::Text(b)) => {
-                Ok(Value::Text(Box::new(format!("{}{}", a, b))))
-            }
+            (ValueKind::Text(a), ValueKind::Text(b)) => Ok(Value::Text(format!("{}{}", a, b))),
             (ValueKind::Date(date), ValueKind::Duration(delta)) => date_add(span, *date, *delta),
             (ValueKind::Duration(delta), ValueKind::Date(date)) => date_add(span, *date, *delta),
             (ValueKind::Duration(a), ValueKind::Duration(b)) => a
@@ -1462,7 +1460,7 @@ fn formatted_date(
             span,
         )
     })?;
-    Ok(Value::Text(Box::new(rendered)))
+    Ok(Value::Text(rendered))
 }
 
 /// The epoch seconds `time.unix` reports for a date value.
@@ -2542,10 +2540,7 @@ const DEQUE_MARKER_NAME: &str = "__collections_deque_marker";
 
 fn deque_value(front: Value, back: Value) -> Value {
     let mut fields = Fields::new();
-    fields.insert(
-        "kind".to_string(),
-        Value::Text(Box::new("deque".to_string())),
-    );
+    fields.insert("kind".to_string(), Value::Text("deque".to_string()));
     fields.insert("front".to_string(), front);
     fields.insert("back".to_string(), back);
     fields.insert(
@@ -3363,7 +3358,7 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
         }
         "decimal_to_text" => {
             let decimal = decimal_argument(span, "decimal.to_text", args)?;
-            Value::Text(Box::new(decimal.to_string()))
+            Value::Text(decimal.to_string())
         }
         "decimal_to_number" => {
             let decimal = decimal_argument(span, "decimal.to_number", args)?;
@@ -3466,11 +3461,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         // refuses what it cannot measure.
         "keys" | "values" => match (args.first()).kind() {
             Some(ValueKind::Record(fields)) if name == "keys" => Ok(Some(Value::list(
-                fields
-                    .keys()
-                    .cloned()
-                    .map(|s| Value::Text(Box::new(s)))
-                    .collect(),
+                fields.keys().cloned().map(Value::Text).collect(),
             ))),
             Some(ValueKind::Record(fields)) => {
                 Ok(Some(Value::list(fields.values().cloned().collect())))
@@ -3989,7 +3980,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 span,
             )),
         },
-        "input" => read_line(args, span).map(|line| Some(Value::Text(Box::new(line)))),
+        "input" => read_line(args, span).map(|line| Some(Value::Text(line))),
         "random" => {
             let (min, max) = random_range(span, "random", args, 100.0)?;
             random_int(span, min, max).map(Some)
@@ -4042,7 +4033,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 }
             };
             crate::vfs::read_to_string(path)
-                .map(|s| Value::Text(Box::new(s)))
+                .map(Value::Text)
                 .map(Some)
                 .map_err(|e| Error::Io(format!("Failed to read '{}': {}", path, e)))
         }
@@ -4106,7 +4097,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 .map_err(|e| Error::Io(format!("Failed to read '{}': {}", path, e)))?;
             let lines: Vec<Value> = content
                 .lines()
-                .map(|l| Value::Text(Box::new(l.to_string())))
+                .map(|l| Value::Text(l.to_string()))
                 .collect();
             Ok(Some(Value::list(lines)))
         }
@@ -4409,7 +4400,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 }
             };
             let text = json_stringify(&value).map_err(|message| Error::Runtime(message, span))?;
-            Ok(Some(Value::Text(Box::new(text))))
+            Ok(Some(Value::Text(text)))
         }
         "csv_parse" => {
             let text = match (args.first()).kind() {
@@ -4424,7 +4415,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 .ok_or_else(|| Error::Runtime("csv.stringify requires rows".to_string(), span))?;
             let text = crate::formats::csv_stringify(value)
                 .map_err(|message| Error::Runtime(format!("csv.stringify: {message}"), span))?;
-            Ok(Some(Value::Text(Box::new(text))))
+            Ok(Some(Value::Text(text)))
         }
         "json_parse_lines" => {
             let text = match (args.first()).kind() {
@@ -4449,7 +4440,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             let text = crate::formats::json_stringify_lines(value).map_err(|message| {
                 Error::Runtime(format!("json.stringify_lines: {message}"), span)
             })?;
-            Ok(Some(Value::Text(Box::new(text))))
+            Ok(Some(Value::Text(text)))
         }
         "toml_parse" => {
             let text = match (args.first()).kind() {
@@ -4626,7 +4617,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     span,
                 ));
             }
-            Ok(Some(Value::Text(Box::new(crate::logging::level()))))
+            Ok(Some(Value::Text(crate::logging::level())))
         }
         "logging_set_timestamps" => {
             let on = match Value::kinds(args).as_slice() {
@@ -4714,7 +4705,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         // Type conversion
         "type_of" => {
             let type_name = args.first().map(|v| v.type_name()).unwrap_or("nothing");
-            Ok(Some(Value::Text(Box::new(type_name.to_string()))))
+            Ok(Some(Value::Text(type_name.to_string())))
         }
         // The conversion and list builtins `stdlib::builtins` registers and
         // this function did not answer. A program could name every one of them
@@ -4750,7 +4741,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     ))
                 }
             };
-            Ok(Some(Value::Text(Box::new(text))))
+            Ok(Some(Value::Text(text)))
         }
         "push" => {
             let (items, value) = match ((args.first()).kind(), args.get(1)) {
@@ -4868,7 +4859,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             // Not every byte list is text, and the failure names the byte
             // rather than reporting a replacement character three files later.
             match String::from_utf8(out) {
-                Ok(text) => Ok(Some(Value::Text(Box::new(text)))),
+                Ok(text) => Ok(Some(Value::Text(text))),
                 Err(e) => Err(Error::Runtime(
                     format!("bytes.text was given bytes that are not text: {e}"),
                     span,
@@ -4877,7 +4868,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         }
         "hex_encode" => {
             let bytes = bytes_argument(span, "hex.encode", args.first())?;
-            Ok(Some(Value::Text(Box::new(hex::encode(bytes)))))
+            Ok(Some(Value::Text(hex::encode(bytes))))
         }
         "hex_decode" => {
             let text = match (args.first()).kind() {
@@ -4898,7 +4889,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         }
         "base64_encode" => {
             let bytes = bytes_argument(span, "base64.encode", args.first())?;
-            Ok(Some(Value::Text(Box::new(STANDARD.encode(bytes)))))
+            Ok(Some(Value::Text(STANDARD.encode(bytes))))
         }
         "base64_decode" => {
             let text = match (args.first()).kind() {
@@ -4919,15 +4910,11 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         }
         "hash_sha256" => {
             let bytes = bytes_argument(span, "hash.sha256", args.first())?;
-            Ok(Some(Value::Text(Box::new(hex::encode(Sha256::digest(
-                bytes,
-            ))))))
+            Ok(Some(Value::Text(hex::encode(Sha256::digest(bytes)))))
         }
         "hash_sha512" => {
             let bytes = bytes_argument(span, "hash.sha512", args.first())?;
-            Ok(Some(Value::Text(Box::new(hex::encode(Sha512::digest(
-                bytes,
-            ))))))
+            Ok(Some(Value::Text(hex::encode(Sha512::digest(bytes)))))
         }
         "uuid_generate" => {
             let mut bytes = [0u8; 16];
@@ -4937,11 +4924,11 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     span,
                 )
             })?;
-            Ok(Some(Value::Text(Box::new(
+            Ok(Some(Value::Text(
                 uuid::Builder::from_random_bytes(bytes)
                     .into_uuid()
                     .to_string(),
-            ))))
+            )))
         }
         "uuid_parse" => {
             let text = match (args.first()).kind() {
@@ -4954,7 +4941,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 }
             };
             match uuid::Uuid::parse_str(text) {
-                Ok(id) => Ok(Some(Value::Text(Box::new(id.hyphenated().to_string())))),
+                Ok(id) => Ok(Some(Value::Text(id.hyphenated().to_string()))),
                 Err(_) => Err(Error::Runtime(
                     format!("uuid.parse: '{text}' is not a UUID"),
                     span,
@@ -4964,7 +4951,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         "sys_argv" => Ok(Some(Value::list(
             program_args()
                 .iter()
-                .map(|argument| Value::Text(Box::new(argument.clone())))
+                .map(|argument| Value::Text(argument.clone()))
                 .collect(),
         ))),
         "sys_parse" => {
@@ -5106,7 +5093,7 @@ fn network_get(url: &str, span: Span) -> Result<Value> {
     let body = response
         .text()
         .map_err(|e| Error::Runtime(format!("Failed to read response: {}", e), span))?;
-    Ok(Value::Text(Box::new(body)))
+    Ok(Value::Text(body))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -5125,7 +5112,7 @@ fn network_post(url: &str, data: &str, span: Span) -> Result<Value> {
     let body = response
         .text()
         .map_err(|e| Error::Runtime(format!("Failed to read response: {}", e), span))?;
-    Ok(Value::Text(Box::new(body)))
+    Ok(Value::Text(body))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -5140,7 +5127,7 @@ fn parse_json(json: &str, span: Span) -> Result<Value> {
     } else if json.starts_with('[') {
         parse_json_array(json, span)
     } else if json.starts_with('"') {
-        Ok(Value::Text(Box::new(parse_json_string(json, span)?)))
+        Ok(Value::Text(parse_json_string(json, span)?))
     } else if json == "null" {
         Ok(Value::Nothing())
     } else if json == "true" {
@@ -5265,7 +5252,7 @@ fn parse_csv(text: &str, span: Span) -> Result<Value> {
                 } else {
                     field.trim().to_string()
                 };
-                row.push(Value::Text(Box::new(cell)));
+                row.push(Value::Text(cell));
                 field.clear();
                 was_quoted = false;
                 at_field_start = true;
@@ -5302,7 +5289,7 @@ fn parse_csv(text: &str, span: Span) -> Result<Value> {
     } else {
         field.trim().to_string()
     };
-    row.push(Value::Text(Box::new(cell)));
+    row.push(Value::Text(cell));
     rows.push(Value::list(row));
     Ok(Value::list(rows))
 }
@@ -5568,14 +5555,8 @@ mod tests {
     fn edge_a_hash_collision_does_not_refuse_two_distinct_keys() {
         let constant_hash = |_: &Value| 0;
         let distinct = Value::list(vec![
-            Value::list(vec![
-                Value::Text(Box::new("a".to_string())),
-                Value::Number(1.0),
-            ]),
-            Value::list(vec![
-                Value::Text(Box::new("b".to_string())),
-                Value::Number(2.0),
-            ]),
+            Value::list(vec![Value::Text("a".to_string()), Value::Number(1.0)]),
+            Value::list(vec![Value::Text("b".to_string()), Value::Number(2.0)]),
         ]);
         let pairs =
             collection_pairs_with_hash(Span::new(1, 1), &distinct, "a counter", constant_hash)
@@ -5583,14 +5564,8 @@ mod tests {
         assert_eq!(pairs.len(), 2, "both distinct keys must be kept");
 
         let duplicate = Value::list(vec![
-            Value::list(vec![
-                Value::Text(Box::new("a".to_string())),
-                Value::Number(1.0),
-            ]),
-            Value::list(vec![
-                Value::Text(Box::new("a".to_string())),
-                Value::Number(2.0),
-            ]),
+            Value::list(vec![Value::Text("a".to_string()), Value::Number(1.0)]),
+            Value::list(vec![Value::Text("a".to_string()), Value::Number(2.0)]),
         ]);
         let error =
             collection_pairs_with_hash(Span::new(1, 1), &duplicate, "a counter", constant_hash)
@@ -5919,10 +5894,7 @@ mod expect_builtin_tests {
         for name in ["expect", "assert"] {
             let value = call(
                 name,
-                &[
-                    Value::Text(Box::new("a".to_string())),
-                    Value::Text(Box::new("a".to_string())),
-                ],
+                &[Value::Text("a".to_string()), Value::Text("a".to_string())],
             )
             .unwrap_or_else(|e| panic!("`{}` must accept equal values, got {}", name, e));
             assert!(
@@ -5952,8 +5924,8 @@ mod expect_builtin_tests {
             (Value::Nothing(), Value::Nothing(), "nothing"),
             (Value::Number(0.0), Value::Number(-0.0), "signed zero"),
             (
-                Value::Text(Box::default()),
-                Value::Text(Box::default()),
+                Value::Text(String::default()),
+                Value::Text(String::default()),
                 "empty text",
             ),
             (Value::list(vec![]), Value::list(vec![]), "empty list"),
@@ -5969,11 +5941,11 @@ mod expect_builtin_tests {
         for (actual, expected, what) in [
             (
                 Value::list(vec![]),
-                Value::Text(Box::default()),
+                Value::Text(String::default()),
                 "empty list",
             ),
             (
-                Value::Text(Box::default()),
+                Value::Text(String::default()),
                 Value::list(vec![]),
                 "empty text",
             ),

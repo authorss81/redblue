@@ -90,15 +90,9 @@ fn edge_a_builtin_that_answers_the_right_characters_and_the_wrong_value_is_caugh
     for (call, expected) in [
         ("sqrt(9)", Value::Number(3.0)),
         ("abs(-3)", Value::Number(3.0)),
-        (
-            r#"uppercase("hi")"#,
-            Value::Text(Box::new("HI".to_string())),
-        ),
-        (
-            r#"text.uppercase("hi")"#,
-            Value::Text(Box::new("HI".to_string())),
-        ),
-        (r#"trim("  x  ")"#, Value::Text(Box::new("x".to_string()))),
+        (r#"uppercase("hi")"#, Value::Text("HI".to_string())),
+        (r#"text.uppercase("hi")"#, Value::Text("HI".to_string())),
+        (r#"trim("  x  ")"#, Value::Text("x".to_string())),
         // A list of two, not one: a `split` that did not split would answer a
         // list of one, and the *rendering* of those two answers is `[a, b]`
         // against `[a]` — so the line already tells them apart, and the value
@@ -106,14 +100,14 @@ fn edge_a_builtin_that_answers_the_right_characters_and_the_wrong_value_is_caugh
         (
             r#"text.split("a,b", ",")"#,
             list(vec![
-                Value::Text(Box::new("a".to_string())),
-                Value::Text(Box::new("b".to_string())),
+                Value::Text("a".to_string()),
+                Value::Text("b".to_string()),
             ]),
         ),
         // The singleton: one element, and it is the whole answer.
         (
             r#"text.split("a", ",")"#,
-            list(vec![Value::Text(Box::new("a".to_string()))]),
+            list(vec![Value::Text("a".to_string())]),
         ),
     ] {
         // The program ends on the *name*, not on the `set`: a `set` answers
@@ -157,7 +151,7 @@ fn edge_a_number_and_the_text_that_renders_the_same_way_are_different_values() {
     );
     assert_eq!(number_lines, text_lines, "the two renderings are identical");
     assert_eq!(number_value, Value::Number(3.0));
-    assert_eq!(text_value, Value::Text(Box::new("3".to_string())));
+    assert_eq!(text_value, Value::Text("3".to_string()));
     assert_ne!(
         number_value, text_value,
         "the values are different even though the renderings are the same, so a \

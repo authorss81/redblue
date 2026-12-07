@@ -1,0 +1,100 @@
+//! What the one-word handle does and does not allocate.
+//!
+//! Phase 149 was re-scoped to a one-word *handle* rather than IEEE-754
+//! NaN-boxing (see `phases/phase-149/ACCEPTANCE_STATUS.md`). In that design a
+//! scalar is still stored in an `Arc<ValueKind>`, so *constructing* one
+//! allocates. What the handle does give is an allocation-free *read*: cloning a
+//! binding is a refcount increment, and `type_name`/`is_truthy`/equality walk
+//! the shared variant without touching the allocator.
+//!
+//! These two tests pin both halves of that statement, so the documentation
+//! cannot drift back into claiming inline primitives that were never shipped.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use redblue::{Value, ValueKind};
+
+/// The two tests share one process-wide allocation counter, so they take turns.
+/// The lock is acquired before either test constructs anything, which keeps one
+/// test's setup out of the other's measured window.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Counts every allocation the test binary makes.
+struct CountingAllocator;
+
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.fetch_add(1, Ordering::SeqCst);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// Reading and cloning an already-built scalar is allocation-free.
+#[test]
+fn edge_reading_a_scalar_does_not_allocate() {
+    let _guard = SERIAL
+        .lock()
+        .expect("the allocation tests share one counter");
+    // Build the handles before the measurement: this design allocates them.
+    let number = Value::Number(42.0);
+    let same = Value::Number(42.0);
+    let flag = Value::YesNo(true);
+    let nothing = Value::Nothing();
+
+    let before = ALLOCATIONS.load(Ordering::SeqCst);
+
+    let number_clone = number.clone();
+    let flag_clone = flag.clone();
+    let nothing_clone = nothing.clone();
+    let equal = number == same;
+    let named = number.type_name();
+    let truthy = flag.is_truthy();
+    let absent = nothing.is_truthy();
+    let is_number = matches!(number.kind(), ValueKind::Number(_));
+
+    let after = ALLOCATIONS.load(Ordering::SeqCst);
+    assert_eq!(
+        after, before,
+        "reading or cloning a scalar must not touch the allocator"
+    );
+
+    // Keep the measured reads alive so they are not optimized away.
+    assert!(equal);
+    assert_eq!(named, "number");
+    assert!(truthy);
+    assert!(!absent);
+    assert!(is_number);
+    assert_eq!(number_clone, number);
+    assert_eq!(flag_clone, flag);
+    assert_eq!(nothing_clone, nothing);
+}
+
+/// The honest other half: constructing a scalar still allocates its
+/// `Arc<ValueKind>` in the one-word-handle design. NaN boxing, which would
+/// remove this allocation, is deferred rather than claimed.
+#[test]
+fn edge_constructing_a_scalar_still_allocates_the_handle() {
+    let _guard = SERIAL
+        .lock()
+        .expect("the allocation tests share one counter");
+    let before = ALLOCATIONS.load(Ordering::SeqCst);
+    let number = Value::Number(1.0);
+    let after = ALLOCATIONS.load(Ordering::SeqCst);
+
+    assert!(
+        after > before,
+        "the one-word handle allocates on construction; inline NaN-boxed scalars are deferred"
+    );
+    assert_eq!(number.type_name(), "number");
+}

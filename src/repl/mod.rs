@@ -12150,7 +12150,7 @@ mod tests {
             let mut repl = Repl::new();
             let bytes = 5 * 1024 * 1024;
             repl.variables
-                .insert("huge".to_string(), Value::Text(Box::new("y".repeat(bytes))));
+                .insert("huge".to_string(), Value::Text("y".repeat(bytes)));
 
             let lines = repl.memory_answer();
             let joined = lines.join("\n");
@@ -14496,7 +14496,7 @@ mod tests {
             let mut repl = Repl::new();
             let payload = "x".repeat(1024 * 1024);
             repl.variables
-                .insert("_".to_string(), Value::Text(Box::new(payload.clone())));
+                .insert("_".to_string(), Value::Text(payload.clone()));
 
             let outcome = repl
                 .pipe_last("cat")

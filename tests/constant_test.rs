@@ -196,7 +196,7 @@ fn import_binds_a_modules_constants() {
     );
     assert_eq!(
         eval("import MathUtils\ntype_of(TAU)"),
-        Value::Text(Box::new("number".to_string())),
+        Value::Text("number".to_string()),
         "an imported constant should still be a number"
     );
 }

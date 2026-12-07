@@ -2524,7 +2524,7 @@ fn edge_both_vms_read_a_repeat_count_the_same_way() {
         ("-5", Value::Number(-5.0), 0),
         ("-0.5", Value::Number(-0.5), 0),
         // Not a count of anything, so not a loop.
-        ("\"five\"", Value::Text(Box::new("five".to_string())), 0),
+        ("\"five\"", Value::Text("five".to_string()), 0),
         ("nothing", Value::Nothing(), 0),
     ];
     let bodies = ["break", "skip", "set n to n + 1"];

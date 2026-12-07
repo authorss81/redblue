@@ -325,10 +325,7 @@ fn edge_length_over_text_has_exactly_one_implementation() {
     //
     // It is deleted, and this test is what stops it coming back.
     assert_eq!(
-        redblue::stdlib::builtin_function(
-            "length",
-            vec![redblue::Value::Text(Box::new("日本".to_string()))]
-        ),
+        redblue::stdlib::builtin_function("length", vec![redblue::Value::Text("日本".to_string())]),
         None,
         "stdlib must not implement `length` over text a second time"
     );

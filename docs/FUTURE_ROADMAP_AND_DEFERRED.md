@@ -145,14 +145,15 @@ They run in the dedicated `rb-apps` pipeline powered by autonomous OpenCode agen
 
 The following VM and memory optimizations are queued to close the performance gap:
 
-### Phase 149: `Value` Layout Compression (DONE — 8-byte word)
-- **Goal met**: `Value` is a one-word handle, `pub struct Value(Box<ValueKind>)`, so `size_of::<Value>() == 8` on 64-bit targets (down from 112). The tag is the boxed enum's discriminant, so float/int/bool/nil/heap-tag roundtrips stay lossless.
-- **How it works**: The variants and payloads are unchanged; every payload wider than a machine word is boxed, and wrapping the whole variant in a box removes the top-level discriminant from the stack word.
-- **Impact**: Shrinks every stack slot, list element and record field from seven machine words to one, improving cache density without changing bytecode or observable answers. The authoritative acceptance is satisfied and pinned by an equality assertion.
+### Phase 149: `Value` Layout Compression (one-word handle)
+- **Delivered**: `Value` is a one-word handle, `pub struct Value(Arc<ValueKind>)`, so `size_of::<Value>() == 8` on 64-bit targets (down from 112). The tag is the shared enum's discriminant, so float/int/bool/nil/heap-tag roundtrips stay lossless.
+- **Not delivered — re-scoped, not superseded**: this is **not** IEEE-754 NaN boxing. Every value, including `Number`, `YesNo` and `Nothing`, is still stored in a heap-allocated `Arc<ValueKind>`, so constructing a scalar allocates and reading it goes through a pointer. The original "eliminates pointer dereferences for primitives" and "25%–40% stack speedup" claims are withdrawn; the measured result is a stack-word shrink with mixed sub-millisecond benchmarks (see `docs/PERFORMANCE_HISTORY.md` §3).
+- **What the handle does buy**: every stack slot, list element and record field drops from seven machine words to one, and *reading* a binding is an allocation-free refcount increment. `tests/phase_149_allocation_test.rs` pins both the allocation-free read and the fact that construction still allocates.
+- **Open follow-up**: inline primitives via a manual quiet-NaN `struct Value(u64)` remain the deferred Phase 149b goal, tracked by ledger finding `F-149-01` as `[OPEN]`.
 
-### Phase 149b: NaN-Boxing Value Representation (superseded)
-- **Status**: Superseded by the one-word handle landed in Phase 149. The 8-byte acceptance is met without unsafe tag arithmetic, so the manual quiet-NaN `struct Value(u64)` is no longer required.
-- **Tracked by**: ledger finding `F-149-01`, now `[RESOLVED]`.
+### Phase 149b: NaN-Boxing Value Representation (deferred, not done)
+- **Status**: Not implemented. The one-word handle landed in Phase 149 meets the 8-byte acceptance, but it does not inline primitives. The manual quiet-NaN `struct Value(u64)` (or another allocation-free scalar representation) is still required to deliver the original goal of eliminating per-scalar allocation and pointer dereferences.
+- **Tracked by**: ledger finding `F-149-01`, still `[OPEN]`.
 
 ### Phase 150: Bytecode Peephole Optimizer & Constant Folding
 - **Goal**: Add a multi-pass optimization pipeline to the bytecode compiler.
@@ -208,7 +209,7 @@ $$\text{Rust Compiler (S1)} \to \text{Self-Compiled Bytecode (S2)} \to \text{Fix
    - With an unoptimized tree-walking interpreter and linear table scans, a single self-compilation pass took ~6–10 seconds. Running multiple stages across 84 test binaries would add minutes to every PR, risking CI timeouts.
 2. **How CI Workflow Velocity is Preserved**:
    - **Phase 074 Hash Interning**: Replaces the linear symbol table scan with $\mathcal{O}(1)$ hashing, slashing compiler codegen time by >25%–50%.
-   - **Phases 149–153 (Value Layout, NaN-Boxing & Inline Caching)**: Phase 149 compresses `Value` to an 8-byte one-word handle, and Phases 150–153 add inlining. Together they accelerate the bytecode VM by $3\times\text{--}5\times$, dropping full self-compilation of `bootstrap/compiler.rb` from 6 seconds down to **under 500 ms**.
+   - **Phases 149–153 (Value Layout, NaN-Boxing & Inline Caching)**: Phase 149 compresses `Value` to an 8-byte one-word handle; Phase 149b adds the still-deferred inline NaN-boxed primitives, and Phases 150–153 add inlining. Together they are the planned path to accelerating the bytecode VM by $3\times\text{--}5\times$, dropping full self-compilation of `bootstrap/compiler.rb` from 6 seconds down to **under 500 ms**.
    - **Phases 186–193 (Monomorphic Unboxing & Cranelift JIT)**: Compiles the self-hosted compiler into raw native machine code, dropping execution time to **under 150 ms** (matching native Rust).
    - **Artifact Caching in CI**: `stage1_of_the_compiler()` caches the compiled artifact in `target/` so it is compiled only **once per test run**, not re-compiled on every individual test function.
    - **Selective CI Execution**: Full 3-stage fixed-point verification (`cmp stage1 stage2`) is triggered only when files in `bootstrap/` or `src/bytecode/` are modified, while everyday stdlib/docs changes run ordinary fast unit tests.
@@ -771,7 +772,7 @@ To address these industry pain points without exceeding Redblue's target of mini
 
 ## 17. Extreme Execution Velocity & Hardware-Near Acceleration (Phases 186–193)
 
-While early VM phases (Phases 149–152) provide baseline efficiency (NaN-boxing, basic inline caching, bytecode peephole optimization) to match interpreted Lua 5.4, reaching **parity with compiled C and Rust ($1.0\times\text{--}1.5\times$ speedup)** on numerical, memory-bound, and concurrent workloads requires hardware-near microarchitectural optimizations:
+While early VM phases (Phases 149–152) provide baseline efficiency (the Phase 149 one-word handle, the still-deferred Phase 149b NaN boxing, basic inline caching, and bytecode peephole optimization) to match interpreted Lua 5.4, reaching **parity with compiled C and Rust ($1.0\times\text{--}1.5\times$ speedup)** on numerical, memory-bound, and concurrent workloads requires hardware-near microarchitectural optimizations:
 
 ### Phase 186: V8-Style Hidden Classes (Shapes) & Transition Trees for Records
 - **Goal**: Eliminate dynamic hash lookups for record property access entirely by structuring records around deterministic `Shape` transition trees (identical to Google V8).

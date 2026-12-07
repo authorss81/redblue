@@ -1857,7 +1857,7 @@ impl BytecodeVm {
         match self.constant(index)? {
             Constant::Nothing => Ok(Value::Nothing()),
             Constant::YesNo(b) => Ok(Value::YesNo(b)),
-            Constant::Text(text) => Ok(Value::Text(Box::new(text.clone()))),
+            Constant::Text(text) => Ok(Value::Text(text.clone())),
             // Checked here rather than at decode, so that a number a file
             // carries as `NaN` is refused when a program uses it rather than
             // making an otherwise sound file unreadable.
@@ -2368,7 +2368,7 @@ impl BytecodeVm {
                 for part in parts {
                     text.push_str(&part.to_string());
                 }
-                self.push(Value::Text(Box::new(text)));
+                self.push(Value::Text(text));
                 self.advance(frame);
                 Ok(())
             }
@@ -3379,11 +3379,13 @@ impl BytecodeVm {
                 self.span(),
             ));
         };
-        // The tree-walking VM reads the object out of the variable, and an object
-        // that is not a record is left alone rather than reported.
-        if let Some(ValueKind::Record(mut fields)) = (self.get_var(object)).kind() {
-            Shared::make_mut(&mut fields).insert(field.to_string(), value);
-            self.bind(frame, object, Value::Record(fields));
+        // Records and objects both carry writable fields, and both go through
+        // `Value::set_field` so the two engines share the copy-on-write rule. A
+        // kind without fields is left alone rather than reported.
+        if let Some(mut target) = self.get_var(object) {
+            if target.set_field(field, value) {
+                self.bind(frame, object, target);
+            }
         }
         // The receiver the `LOAD` before it pushed is consumed too:
         // `docs/BYTECODE.md:182` specifies `SET_PROPERTY` as popping "a value and
@@ -3607,15 +3609,23 @@ impl BytecodeVm {
                     self.span(),
                 ));
             }
-            let Some(object) = self.objects.get_mut(object.as_str()) else {
+            let Some(object_type) = self.objects.get(object.as_str()) else {
                 return Err(Error::Runtime(
                     format!("lru_cache declaration names unknown object '{object}'"),
                     self.span(),
                 ));
             };
-            let Some(ValueKind::Function(function)) =
-                (object.methods.get_mut(method.as_str())).kind()
-            else {
+            let Some(method_value) = object_type.methods.get(method.as_str()) else {
+                return Err(Error::Runtime(
+                    format!("lru_cache declaration '{method}' is not a method"),
+                    self.span(),
+                ));
+            };
+            // A shared borrow, not `get_mut`: attaching the cache only needs
+            // `&self` on the function, and reading through `Option<&mut Value>`
+            // would `Arc::make_mut` the shared handle, cloning the variant just
+            // to observe it.
+            let ValueKind::Function(function) = method_value.kind() else {
                 return Err(Error::Runtime(
                     format!("lru_cache declaration '{method}' is not a method"),
                     self.span(),
@@ -4112,7 +4122,7 @@ impl BytecodeVm {
             scope.insert("this".to_string(), receiver);
             scope.insert(
                 crate::value::THIS_TYPE_NAME.to_string(),
-                Value::Text(Box::new(type_name)),
+                Value::Text(type_name),
             );
             self.locals.push(scope);
         }
@@ -4703,7 +4713,7 @@ impl BytecodeVm {
             // word `error`, which is what it bound before either of them existed.
             let bound = match handler.catch_kind {
                 Some(_) => failure_value(failure),
-                None => Value::Text(Box::new("error".to_string())),
+                None => Value::Text("error".to_string()),
             };
             self.locals
                 .last_mut()

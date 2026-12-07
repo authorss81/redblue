@@ -92,10 +92,13 @@ When executing any optimization phase, the agent must adhere to the following pr
   `pub struct Value(Arc<ValueKind>)`. The variants keep their payloads, but the
   top-level discriminant moves behind the handle, so the stack word is a single
   pointer. On 64-bit targets that is **8 bytes**, down from 112, and it satisfies
-  the authoritative acceptance without unsafe tag arithmetic. The handle is an
-  `Arc` rather than a `Box` so reading a binding clones the handle with a
-  refcount increment and no payload copy; the one writer, `Value::append`, clones
-  through `Arc::make_mut` first, so copy-on-write semantics are unchanged.
+  the authoritative acceptance without unsafe tag arithmetic. This is **not**
+  IEEE-754 NaN boxing: primitives are not inlined, so the "eliminates pointer
+  dereferences for primitives" goal remains deferred as Phase 149b. The handle is
+  an `Arc` rather than a `Box` so reading a binding clones the handle with a
+  refcount increment and no payload copy; the writers (`Value::append`,
+  `Value::set_field`) clone through `Arc::make_mut` first, so copy-on-write
+  semantics are unchanged.
   Bytecode and observable answers are unchanged; the tag is the shared enum's
   discriminant, so float/int/bool/nil/heap-tag roundtrips stay lossless. See
   `phases/phase-149/ACCEPTANCE_STATUS.md`.
@@ -104,7 +107,8 @@ When executing any optimization phase, the agent must adhere to the following pr
   but the allocation is real and is why the table below reports regressions as
   well as gains instead of claiming the layout is free. `Rc` cannot replace the
   `Arc`: a `Vm` carrying `Value`s is moved to the sized interpreter thread, so
-  `Value` must be `Send`.
+  `Value` must be `Send`. `tests/phase_149_allocation_test.rs` pins both the
+  allocation-free read and the allocation that construction still performs.
 * **Hardware**: GitHub Actions `ubuntu-latest` runner — AMD EPYC 9V74 (4 vCPU),
   Ubuntu 26.04.1 LTS, x86_64, `rustc 1.100.1`, release build
   (`cargo build --release --bin rb-bench --bin rb`). The CPU model is reported

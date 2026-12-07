@@ -121,7 +121,7 @@ fn cells(fields: &[&str]) -> Value {
     Value::list(
         fields
             .iter()
-            .map(|f| Value::Text(Box::new((*f).to_string())))
+            .map(|f| Value::Text((*f).to_string()))
             .collect(),
     )
 }
@@ -154,7 +154,7 @@ fn files_write_then_read_round_trips_in_a_temp_dir() {
     );
     assert_eq!(
         eval(&format!("files.read({})", dir.literal("note.txt"))),
-        Value::Text(Box::new("hello\nworld".to_string())),
+        Value::Text("hello\nworld".to_string()),
         "files.read must read back what files.write wrote"
     );
 }
@@ -166,7 +166,7 @@ fn edge_empty_file_reads_as_empty_text() {
     dir.write_file("empty.txt", "");
     assert_eq!(
         eval(&format!("files.read({})", dir.literal("empty.txt"))),
-        Value::Text(Box::default()),
+        Value::Text(String::default()),
         "an empty file is empty text"
     );
     assert_eq!(
@@ -200,7 +200,7 @@ fn files_handles_a_path_with_spaces() {
     ));
     assert_eq!(
         eval(&format!("files.read({})", literal)),
-        Value::Text(Box::new("spaced".to_string())),
+        Value::Text("spaced".to_string()),
         "a path with spaces must name one file"
     );
     assert_eq!(
@@ -230,7 +230,7 @@ fn files_append_creates_then_appends() {
     ));
     assert_eq!(
         eval(&format!("files.read({})", literal)),
-        Value::Text(Box::new("one\ntwo\n".to_string())),
+        Value::Text("one\ntwo\n".to_string()),
         "append must add to the end of what is there"
     );
 }
@@ -244,9 +244,9 @@ fn files_lines_splits_lines_and_keeps_blank_ones() {
     assert_eq!(
         eval(&format!("files.lines({})", dir.literal("lines.txt"))),
         Value::list(vec![
-            Value::Text(Box::new("a".to_string())),
-            Value::Text(Box::default()),
-            Value::Text(Box::new("b".to_string())),
+            Value::Text("a".to_string()),
+            Value::Text(String::default()),
+            Value::Text("b".to_string()),
         ]),
         "three lines: a, a blank one, and b — the trailing newline adds none"
     );
@@ -255,8 +255,8 @@ fn files_lines_splits_lines_and_keeps_blank_ones() {
     assert_eq!(
         eval(&format!("files.lines({})", dir.literal("crlf.txt"))),
         Value::list(vec![
-            Value::Text(Box::new("a".to_string())),
-            Value::Text(Box::new("b".to_string()))
+            Value::Text("a".to_string()),
+            Value::Text("b".to_string())
         ]),
         "a CRLF file must not leave a carriage return on each line"
     );
@@ -299,7 +299,7 @@ fn files_copy_and_rename_move_content() {
     );
     assert_eq!(
         eval(&format!("files.read({})", dir.literal("moved.txt"))),
-        Value::Text(Box::new("payload".to_string())),
+        Value::Text("payload".to_string()),
         "files.rename must keep the content"
     );
 }
@@ -356,7 +356,7 @@ fn edge_files_read_of_a_missing_file_is_a_catchable_error() {
     ));
     assert_eq!(
         caught,
-        Value::Text(Box::new("caught".to_string())),
+        Value::Text("caught".to_string()),
         "try ... catch error must be able to see a missing file"
     );
 
@@ -444,7 +444,7 @@ fn edge_files_unreadable_file_is_an_error_when_unprivileged() {
                 "files.read({})",
                 redblue_text(&secret.to_string_lossy())
             )),
-            Value::Text(Box::new("classified".to_string())),
+            Value::Text("classified".to_string()),
             "a privileged process reads what the host reads"
         ),
     }
@@ -623,7 +623,7 @@ fn edge_csv_unterminated_quote_is_an_error() {
              end\n\
              note"
         ),
-        Value::Text(Box::new("caught".to_string())),
+        Value::Text("caught".to_string()),
         "an unterminated quoted field must be catchable"
     );
 }
@@ -668,17 +668,17 @@ fn edge_csv_row_index_out_of_bounds_is_a_clean_error() {
 fn json_unicode_escape_decodes_to_its_character() {
     assert_eq!(
         eval("json.parse(\"\\\"\\\\u0041\\\"\")"),
-        Value::Text(Box::new("A".to_string())),
+        Value::Text("A".to_string()),
         "\\u0041 is the character U+0041"
     );
     assert_eq!(
         eval("json.parse(\"\\\"\\\\u00e9\\\\u4e2d\\\\ud83c\\\\udf89\\\"\")"),
-        Value::Text(Box::new("\u{e9}\u{4e2d}\u{1f389}".to_string())),
+        Value::Text("\u{e9}\u{4e2d}\u{1f389}".to_string()),
         "a BMP escape, a CJK escape and a surrogate pair all decode"
     );
     assert_eq!(
         eval("json.parse(\"\\\"\\\\u0000\\\\b\\\\f\\\"\")"),
-        Value::Text(Box::new("\u{0}\u{8}\u{c}".to_string())),
+        Value::Text("\u{0}\u{8}\u{c}".to_string()),
         "\\u0000, \\b and \\f decode too"
     );
 }
@@ -706,7 +706,7 @@ fn json_record_keys_are_escaped_when_written() {
                   json.stringify(parsed)";
     assert_eq!(
         eval(source),
-        Value::Text(Box::new("{\"a\\\"b\": 1, \"line\\nbreak\": 2}".to_string())),
+        Value::Text("{\"a\\\"b\": 1, \"line\\nbreak\": 2}".to_string()),
         "a key holding a quote or a newline must come back escaped"
     );
 }
@@ -735,7 +735,7 @@ fn json_round_trips_nesting_unicode_and_empty_containers() {
     );
     assert_eq!(
         eval(&source),
-        Value::Text(Box::new(expected.to_string())),
+        Value::Text(expected.to_string()),
         "the round trip must not change the document, empty containers included"
     );
 }
@@ -746,7 +746,7 @@ fn json_round_trips_nesting_unicode_and_empty_containers() {
 fn json_stringify_keeps_field_order() {
     assert_eq!(
         eval("json.stringify(json.parse(\"{\\\"b\\\": 1, \\\"a\\\": 2, \\\"c\\\": 3}\"))"),
-        Value::Text(Box::new("{\"b\": 1, \"a\": 2, \"c\": 3}".to_string())),
+        Value::Text("{\"b\": 1, \"a\": 2, \"c\": 3}".to_string()),
         "fields must be written in the order they were parsed"
     );
 }
@@ -764,16 +764,10 @@ fn edge_json_singleton_and_scalar_values() {
     assert_eq!(eval("json.parse(\"false\")"), Value::YesNo(false));
     assert_eq!(
         eval("json.parse(\"\\\"\\\"\")"),
-        Value::Text(Box::default())
+        Value::Text(String::default())
     );
-    assert_eq!(
-        eval("json.stringify([])"),
-        Value::Text(Box::new("[]".to_string()))
-    );
-    assert_eq!(
-        eval("json.stringify({})"),
-        Value::Text(Box::new("{}".to_string()))
-    );
+    assert_eq!(eval("json.stringify([])"), Value::Text("[]".to_string()));
+    assert_eq!(eval("json.stringify({})"), Value::Text("{}".to_string()));
 }
 
 /// Numbers at the edges of what a Redblue number can hold: the precision limit,
@@ -826,7 +820,7 @@ fn edge_json_duplicate_key_keeps_the_last_value() {
     );
     assert_eq!(
         eval("json.stringify(json.parse(\"{\\\"a\\\": 1, \\\"a\\\": 2}\"))"),
-        Value::Text(Box::new("{\"a\": 2}".to_string())),
+        Value::Text("{\"a\": 2}".to_string()),
         "a repeated key is written once"
     );
 }
@@ -869,12 +863,12 @@ fn edge_unknown_json_escape_is_an_error_not_silent_corruption() {
 fn edge_json_control_characters_are_escaped_on_write() {
     assert_eq!(
         eval("json.stringify(\"a\u{1}b\")"),
-        Value::Text(Box::new("\"a\\u0001b\"".to_string())),
+        Value::Text("\"a\\u0001b\"".to_string()),
         "a control character must be written as \\u00XX"
     );
     assert_eq!(
         eval("json.parse(json.stringify(\"a\u{1}b\u{7f}\"))"),
-        Value::Text(Box::new("a\u{1}b\u{7f}".to_string())),
+        Value::Text("a\u{1}b\u{7f}".to_string()),
         "and must read back unchanged"
     );
 }
@@ -886,7 +880,7 @@ fn json_unicode_text_survives_stringify_unchanged() {
     let label = "\u{1f389} \u{4e2d}\u{6587} \u{202b}e\u{301}";
     assert_eq!(
         eval(&format!("json.stringify({})", redblue_text(label))),
-        Value::Text(Box::new(format!("\"{}\"", label))),
+        Value::Text(format!("\"{}\"", label)),
         "unicode text is written as itself"
     );
     assert_eq!(
@@ -894,7 +888,7 @@ fn json_unicode_text_survives_stringify_unchanged() {
             "set text to {}\njson.parse(json.stringify(text))",
             redblue_text(label)
         )),
-        Value::Text(Box::new(label.to_string())),
+        Value::Text(label.to_string()),
         "and reads back identical"
     );
 }
@@ -1310,7 +1304,7 @@ path"#,
     };
     let forged = Value::object("path".to_string(), (**fields).clone());
     let real = answered(r#"path.join("x")"#);
-    let same_text = Value::Text(Box::new("x".to_string()));
+    let same_text = Value::Text("x".to_string());
 
     assert_ne!(
         forged, same_text,
@@ -2251,7 +2245,7 @@ mod logging_module {
 
         assert_eq!(
             value,
-            Value::Text(Box::new("off".to_string())),
+            Value::Text("off".to_string()),
             "the second program inherited the first program's threshold"
         );
         assert_eq!(
@@ -2434,18 +2428,16 @@ mod logging_module {
         let written = eval(r#"csv.stringify([["a,b", "say \"hi\"", "line\nbreak"]])"#);
         assert_eq!(
             written,
-            Value::Text(Box::new(
-                "\"a,b\",\"say \"\"hi\"\"\",\"line\nbreak\"".to_string()
-            )),
+            Value::Text("\"a,b\",\"say \"\"hi\"\"\",\"line\nbreak\"".to_string()),
             "the writer quotes the cells that need it"
         );
         let back = eval(r#"csv.parse(csv.stringify([["a,b", "say \"hi\"", "line\nbreak"]]))"#);
         assert_eq!(
             back,
             Value::list(vec![Value::list(vec![
-                Value::Text(Box::new("a,b".to_string())),
-                Value::Text(Box::new("say \"hi\"".to_string())),
-                Value::Text(Box::new("line\nbreak".to_string())),
+                Value::Text("a,b".to_string()),
+                Value::Text("say \"hi\"".to_string()),
+                Value::Text("line\nbreak".to_string()),
             ])]),
             "the existing reader must read back what the new writer wrote"
         );
@@ -3100,8 +3092,8 @@ mod list_surface {
         assert_eq!(
             text,
             Value::list(vec![
-                Value::Text(Box::new("a".to_string())),
-                Value::Text(Box::new("a".to_string()))
+                Value::Text("a".to_string()),
+                Value::Text("a".to_string())
             ]),
             "a predicate that tests text must be applied to text items"
         );
@@ -3180,10 +3172,9 @@ mod list_surface {
     #[test]
     fn edge_builtin_resolver_still_blames_a_real_builtin_with_bad_arguments() {
         let span = redblue::Span::new(1, 1);
-        let error =
-            redblue::stdlib::builtin(span, "sqrt", &[Value::Text(Box::new("nine".to_string()))])
-                .expect_err("sqrt of text must be refused")
-                .to_string();
+        let error = redblue::stdlib::builtin(span, "sqrt", &[Value::Text("nine".to_string())])
+            .expect_err("sqrt of text must be refused")
+            .to_string();
         assert!(
             error.contains("sqrt was called with arguments it cannot use"),
             "a real builtin given a genuinely wrong argument must keep the argument \

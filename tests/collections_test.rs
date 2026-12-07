@@ -543,7 +543,7 @@ fn named_record(names: &[&str], values: Vec<Value>) -> Value {
             Value::list(
                 names
                     .iter()
-                    .map(|name| Value::Text(Box::new((*name).to_string())))
+                    .map(|name| Value::Text((*name).to_string()))
                     .collect(),
             ),
             Value::list(values),
@@ -596,7 +596,7 @@ fn forged_deque_at_cap() -> Value {
     named_record(
         &["kind", "front", "back"],
         vec![
-            Value::Text(Box::new("deque".to_string())),
+            Value::Text("deque".to_string()),
             Value::list(trees),
             Value::list(Vec::new()),
         ],
@@ -1036,7 +1036,7 @@ fn edge_an_object_named_deque_still_needs_the_kind_marker() {
             named_record(
                 &["kind", "front", "back"],
                 vec![
-                    Value::Text(Box::new("not a deque".to_string())),
+                    Value::Text("not a deque".to_string()),
                     Value::list(Vec::new()),
                     Value::list(Vec::new()),
                 ],

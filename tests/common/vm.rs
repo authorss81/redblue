@@ -40,7 +40,7 @@ impl Typed {
         match (value).kind() {
             ValueKind::Nothing => Typed::Nothing,
             ValueKind::Number(n) => Typed::Number(*n),
-            ValueKind::Text(s) => Typed::Text(*s.clone()),
+            ValueKind::Text(s) => Typed::Text(s.clone()),
             ValueKind::YesNo(b) => Typed::YesNo(*b),
             ValueKind::List(items) => Typed::List(items.iter().map(Typed::of).collect()),
             ValueKind::Record(fields) => {
@@ -463,7 +463,7 @@ mod tests {
         let texts = Typed::List(vec![Typed::Text("5".to_string())]);
         assert_eq!(
             Value::list(vec![Value::Number(5.0)]).to_string(),
-            Value::list(vec![Value::Text(Box::new("5".to_string()))]).to_string(),
+            Value::list(vec![Value::Text("5".to_string())]).to_string(),
         );
         assert_ne!(numbers, texts);
         assert_eq!(numbers.tagged(), "list:[number:5]");

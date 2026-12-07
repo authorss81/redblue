@@ -484,7 +484,7 @@ fn edge_random_refuses_the_arguments_it_cannot_use() {
     for seed in [0i64, 1, 99, 12345] {
         assert_eq!(
             eval(&format!("random_seed({seed})\nrandom_choice([\"only\"])")),
-            Value::Text(Box::new("only".to_string())),
+            Value::Text("only".to_string()),
             "the only element of a one-element list is the only answer, for seed {seed}"
         );
     }

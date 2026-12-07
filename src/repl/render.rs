@@ -897,12 +897,12 @@ mod tests {
     #[test]
     fn pretty_indents_one_level_per_depth() {
         let value = record(vec![
-            ("name", Value::Text(Box::new("ada".to_string()))),
+            ("name", Value::Text("ada".to_string())),
             (
                 "tags",
                 Value::list(vec![
-                    Value::Text(Box::new("x".to_string())),
-                    Value::Text(Box::new("y".to_string())),
+                    Value::Text("x".to_string()),
+                    Value::Text("y".to_string()),
                 ]),
             ),
             ("meta", record(vec![("ok", Value::YesNo(true))])),
@@ -925,10 +925,7 @@ mod tests {
         assert_eq!(pretty(&Value::list(Vec::new())).unwrap(), "[]");
         assert_eq!(pretty(&record(Vec::new())).unwrap(), "{}");
         assert_eq!(pretty(&Value::Number(1.5)).unwrap(), "1.5");
-        assert_eq!(
-            pretty(&Value::Text(Box::new("hi".to_string()))).unwrap(),
-            "\"hi\""
-        );
+        assert_eq!(pretty(&Value::Text("hi".to_string())).unwrap(), "\"hi\"");
         assert_eq!(pretty(&Value::Nothing()).unwrap(), "null");
         assert_eq!(pretty(&Value::YesNo(false)).unwrap(), "false");
     }
@@ -1001,7 +998,7 @@ mod tests {
     #[test]
     fn json_is_valid_json_per_serde_json() {
         let value = record(vec![
-            ("name", Value::Text(Box::new("ada".to_string()))),
+            ("name", Value::Text("ada".to_string())),
             ("count", Value::Number(3.0)),
             ("flag", Value::YesNo(true)),
             ("nothing", Value::Nothing()),
@@ -1054,11 +1051,11 @@ mod tests {
     fn table_aligns_its_columns_under_one_header_row() {
         let rows = Value::list(vec![
             record(vec![
-                ("name", Value::Text(Box::new("ada".to_string()))),
+                ("name", Value::Text("ada".to_string())),
                 ("age", Value::Number(36.0)),
             ]),
             record(vec![
-                ("name", Value::Text(Box::new("bartholomew".to_string()))),
+                ("name", Value::Text("bartholomew".to_string())),
                 ("age", Value::Number(4.0)),
             ]),
         ]);
@@ -1079,10 +1076,10 @@ mod tests {
     fn edge_table_of_ragged_rows_fills_the_missing_cells_with_nothing() {
         let rows = Value::list(vec![
             record(vec![
-                ("name", Value::Text(Box::new("ada".to_string()))),
+                ("name", Value::Text("ada".to_string())),
                 ("age", Value::Number(36.0)),
             ]),
-            record(vec![("name", Value::Text(Box::new("bob".to_string())))]),
+            record(vec![("name", Value::Text("bob".to_string()))]),
         ]);
 
         let shown = table(&rows).expect("a ragged list of records is still a table");
@@ -1151,7 +1148,7 @@ mod tests {
     fn edge_a_cell_holding_a_newline_stays_on_one_line() {
         let rows = Value::list(vec![record(vec![(
             "text",
-            Value::Text(Box::new("one\ntwo".to_string())),
+            Value::Text("one\ntwo".to_string()),
         )])]);
 
         let shown = table(&rows).expect("a record is a table");
@@ -1171,7 +1168,7 @@ mod tests {
     fn edge_a_key_holding_a_newline_stays_on_one_line() {
         let rows = Value::list(vec![record(vec![(
             "one\ntwo",
-            Value::Text(Box::new("a".to_string())),
+            Value::Text("a".to_string()),
         )])]);
 
         let shown = table(&rows).expect("a record is a table");
@@ -1195,11 +1192,11 @@ mod tests {
     fn edge_table_aligns_a_wide_character_column_by_the_cells_it_is_drawn_in() {
         let rows = Value::list(vec![
             record(vec![
-                ("name", Value::Text(Box::new("日本".to_string()))),
+                ("name", Value::Text("日本".to_string())),
                 ("n", Value::Number(1.0)),
             ]),
             record(vec![
-                ("name", Value::Text(Box::new("ada".to_string()))),
+                ("name", Value::Text("ada".to_string())),
                 ("n", Value::Number(2.0)),
             ]),
         ]);
@@ -1233,7 +1230,7 @@ mod tests {
     /// the language escapes it, so the document is still one document.
     #[test]
     fn json_escapes_the_characters_a_text_may_hold() {
-        let value = Value::Text(Box::new("a \"b\" c\\d\ne".to_string()));
+        let value = Value::Text("a \"b\" c\\d\ne".to_string());
         let written = json(&value).expect("a text is writable");
 
         assert_eq!(written, "\"a \\\"b\\\" c\\\\d\\ne\"");
@@ -1247,8 +1244,7 @@ mod tests {
     #[test]
     fn edge_json_keeps_unicode_text_as_it_is() {
         for text in ["café", "日本語", "مرحبا", "🎉", "a\u{301}b"] {
-            let written =
-                json(&Value::Text(Box::new(text.to_string()))).expect("a text is writable");
+            let written = json(&Value::Text(text.to_string())).expect("a text is writable");
             let read: serde_json::Value =
                 serde_json::from_str(&written).expect("the document is valid JSON");
             assert_eq!(
@@ -1306,8 +1302,8 @@ mod tests {
     /// they are.
     #[test]
     fn edge_json_of_a_builtin_or_an_object_is_refused_and_not_null() {
-        let builtin = json(&Value::Builtin(Box::new("uppercase".to_string())))
-            .expect_err("JSON cannot hold a builtin");
+        let builtin =
+            json(&Value::Builtin("uppercase".to_string())).expect_err("JSON cannot hold a builtin");
         assert!(
             builtin.contains("builtin"),
             "a builtin is named for what it is: {}",
@@ -1434,15 +1430,9 @@ mod tests {
     #[test]
     fn edge_a_cell_a_terminal_would_mangle_is_escaped_rather_than_written_out() {
         let rows = Value::list(vec![
-            record(vec![(
-                "name",
-                Value::Text(Box::new("\u{1b}[31mred".to_string())),
-            )]),
-            record(vec![(
-                "name",
-                Value::Text(Box::new("a\u{202e}b".to_string())),
-            )]),
-            record(vec![("name", Value::Text(Box::new("ada".to_string())))]),
+            record(vec![("name", Value::Text("\u{1b}[31mred".to_string()))]),
+            record(vec![("name", Value::Text("a\u{202e}b".to_string()))]),
+            record(vec![("name", Value::Text("ada".to_string()))]),
         ]);
 
         let shown = table(&rows).expect("a record is a table");
@@ -1494,7 +1484,7 @@ mod tests {
     fn edge_a_cell_shows_the_characters_a_terminal_draws_as_they_are() {
         let rows = Value::list(vec![record(vec![(
             "text",
-            Value::Text(Box::new("He said \"hi\" — it's a\u{301}b".to_string())),
+            Value::Text("He said \"hi\" — it's a\u{301}b".to_string()),
         )])]);
 
         let shown = table(&rows).expect("a record is a table");
@@ -1522,12 +1512,12 @@ mod tests {
     fn edge_a_cell_ending_in_spaces_keeps_them_in_every_column() {
         let rows = Value::list(vec![
             record(vec![
-                ("name", Value::Text(Box::new("ada ".to_string()))),
-                ("note", Value::Text(Box::new("keep ".to_string()))),
+                ("name", Value::Text("ada ".to_string())),
+                ("note", Value::Text("keep ".to_string())),
             ]),
             record(vec![
-                ("name", Value::Text(Box::new("bo".to_string()))),
-                ("note", Value::Text(Box::new("x".to_string()))),
+                ("name", Value::Text("bo".to_string())),
+                ("note", Value::Text("x".to_string())),
             ]),
         ]);
 
@@ -1563,10 +1553,10 @@ mod tests {
     fn edge_a_cell_ending_in_spaces_before_an_empty_cell_keeps_them_too() {
         let rows = Value::list(vec![
             record(vec![
-                ("name", Value::Text(Box::new("ada ".to_string()))),
-                ("note", Value::Text(Box::new("x".to_string()))),
+                ("name", Value::Text("ada ".to_string())),
+                ("note", Value::Text("x".to_string())),
             ]),
-            record(vec![("name", Value::Text(Box::new("ada ".to_string())))]),
+            record(vec![("name", Value::Text("ada ".to_string()))]),
         ]);
 
         let shown = table(&rows).expect("a list of records is a table");

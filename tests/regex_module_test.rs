@@ -31,7 +31,7 @@ fn eval_compiled(source: &str) -> Result<Value, Error> {
 }
 
 fn text(value: &str) -> Value {
-    Value::Text(Box::new(value.to_string()))
+    Value::Text(value.to_string())
 }
 
 fn list(items: Vec<Value>) -> Value {

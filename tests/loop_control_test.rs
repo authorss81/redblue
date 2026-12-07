@@ -763,7 +763,7 @@ fn edge_break_and_skip_over_unicode_values() {
 
     assert_eq!(
         value,
-        Value::Text(Box::new("日本語".to_string())),
+        Value::Text("日本語".to_string()),
         "the first value was skipped and the second ended the loop"
     );
 }
@@ -1067,7 +1067,7 @@ fn a_failed_turn_does_not_leak_the_scope_of_its_loop_variable() {
 
     assert_eq!(
         last_value(source).expect("the failing loop should be caught"),
-        Value::Text(Box::new("outer".to_string())),
+        Value::Text("outer".to_string()),
         "the loop variable's scope must not survive the turn that failed"
     );
 }
@@ -1097,12 +1097,12 @@ fn a_catch_body_does_not_leave_its_scope_behind() {
 
     assert_eq!(
         last_value(caught_then_left).expect("a caught break should run"),
-        Value::Text(Box::new("outer".to_string())),
+        Value::Text("outer".to_string()),
         "a break must not leave the catch's binding alive in the enclosing block"
     );
     assert_eq!(
         last_value(caught_and_carried_on).expect("a caught failure should run"),
-        Value::Text(Box::new("outer".to_string())),
+        Value::Text("outer".to_string()),
         "a catch that ran to its end must not leave its binding alive either"
     );
 }
@@ -1161,7 +1161,7 @@ fn a_break_in_a_finally_ends_that_block_and_still_ends_the_loop() {
 
     assert_eq!(
         last_value(&format!("{program}log\n")).expect("a break in a finally should run"),
-        Value::Text(Box::new("a".to_string())),
+        Value::Text("a".to_string()),
         "the finally stops at its own break, and nothing after the try runs either"
     );
     assert_eq!(
@@ -1203,7 +1203,7 @@ fn a_break_in_a_catch_body_leaves_the_loop_the_catch_is_written_in() {
 
     assert_eq!(
         last_value(&format!("{program}log\n")).expect("a break in a catch should run"),
-        Value::Text(Box::new("cf.f".to_string())),
+        Value::Text("cf.f".to_string()),
         "the turn that broke still owed its finally, and nothing after the try ran"
     );
     assert_eq!(
@@ -1235,7 +1235,7 @@ fn a_skip_in_a_catch_body_advances_the_loop_the_catch_is_written_in() {
 
     assert_eq!(
         last_value(source).expect("a skip in a catch should run"),
-        Value::Text(Box::new("one!three!".to_string())),
+        Value::Text("one!three!".to_string()),
         "the skipped turn drew the next value and ran none of the rest of its body"
     );
 }
@@ -1261,7 +1261,7 @@ fn a_break_in_a_test_body_leaves_the_loop_the_test_is_written_in() {
 
     assert_eq!(
         last_value(&format!("{program}log\n")).expect("a break in a test should run"),
-        Value::Text(Box::new("t.".to_string())),
+        Value::Text("t.".to_string()),
         "the first turn ran to its end; the second broke and nothing after the test ran"
     );
     assert_eq!(
@@ -1292,7 +1292,7 @@ fn a_break_in_an_object_body_leaves_the_loop_the_declaration_is_written_in() {
 
     assert_eq!(
         last_value(source).expect("a break in an object body should run"),
-        Value::Text(Box::new("a".to_string())),
+        Value::Text("a".to_string()),
         "the declaration's body stopped at its break and the loop ended with it"
     );
 }
@@ -1322,7 +1322,7 @@ fn a_skip_in_a_test_body_advances_the_loop_the_test_is_written_in() {
 
     assert_eq!(
         last_value(&format!("{program}log\n")).expect("a skip in a test should run"),
-        Value::Text(Box::new("t.t.".to_string())),
+        Value::Text("t.t.".to_string()),
         "the skipped turn ran neither the rest of the test body nor the rest of the turn"
     );
     assert_eq!(
@@ -1365,7 +1365,7 @@ fn a_skip_in_an_object_body_advances_the_loop_the_declaration_is_written_in() {
 
     assert_eq!(
         last_value(source).expect("a skip in an object body should run"),
-        Value::Text(Box::new("bc".to_string())),
+        Value::Text("bc".to_string()),
         "the declaration's body stopped at its skip and the loop went on to its next turn"
     );
 }
@@ -1498,7 +1498,7 @@ fn a_finally_a_catch_break_passed_through_still_reads_the_loop_variable() {
     );
     assert_eq!(
         last_value(&format!("{source}i\n")).unwrap_or_else(|e| panic!("i: {e:?}")),
-        Value::Text(Box::new("outer".to_string())),
+        Value::Text("outer".to_string()),
         "and the program's own binding is back once the turn has ended"
     );
 }

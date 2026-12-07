@@ -152,9 +152,9 @@ fn edge_push_stores_the_value_it_was_given_without_aliasing_it() {
         Value::list(vec![
             Value::Number(1.0),
             // Inside the list: the record as it was when it was pushed.
-            Value::Text(Box::new("number".to_string())),
+            Value::Text("number".to_string()),
             // Through the name it was read from: the later field binding.
-            Value::Text(Box::new("text".to_string())),
+            Value::Text("text".to_string()),
         ]),
         "the record pushed into the list changed with the name it was read from, \
          or the change did not take effect at all"

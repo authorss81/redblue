@@ -76,12 +76,12 @@ fn assert_runtime_error(source: &str, expected: &str) {
 fn import_alias_binds_the_module_name() {
     assert_eq!(
         eval("import json as J\nJ.stringify(1)"),
-        Value::Text(Box::new("1".to_string())),
+        Value::Text("1".to_string()),
         "an alias should name the module it imported"
     );
     assert_eq!(
         eval("import json\njson.stringify(1)"),
-        Value::Text(Box::new("1".to_string())),
+        Value::Text("1".to_string()),
         "the module's own name should still work alongside its alias"
     );
 }
@@ -515,12 +515,12 @@ fn edge_duplicate_export_names_publish_once() {
 fn import_alias_accepts_the_older_to_spelling() {
     assert_eq!(
         eval("import json to J\nJ.stringify(2)"),
-        Value::Text(Box::new("2".to_string())),
+        Value::Text("2".to_string()),
         "`import json to J` should still bind the alias"
     );
     assert_eq!(
         eval("import files, json as J\nJ.stringify(3)"),
-        Value::Text(Box::new("3".to_string())),
+        Value::Text("3".to_string()),
         "a multi-import with an alias on the second name should resolve both"
     );
 }
@@ -658,14 +658,11 @@ mod cli_flags {
 
         assert_eq!(cli_field(&parsed, "count"), &Value::Number(3.0));
         assert_eq!(cli_field(&parsed, "verbose"), &Value::YesNo(true));
-        assert_eq!(
-            cli_field(&parsed, "output"),
-            &Value::Text(Box::new("x".to_string()))
-        );
+        assert_eq!(cli_field(&parsed, "output"), &Value::Text("x".to_string()));
         assert_eq!(cli_field(&parsed, "help"), &Value::YesNo(false));
         assert_eq!(
             cli_field(&parsed, "arguments"),
-            &Value::list(vec![Value::Text(Box::new("first".to_string()))]),
+            &Value::list(vec![Value::Text("first".to_string())]),
             "a flag after a positional and the positional itself should both survive"
         );
         assert!(
@@ -709,7 +706,7 @@ mod cli_flags {
         );
         assert_eq!(
             cli_field(&parsed, "name"),
-            &Value::Text(Box::new("value".to_string()))
+            &Value::Text("value".to_string())
         );
 
         let empty = cli_eval(
@@ -718,12 +715,12 @@ mod cli_flags {
         );
         assert_eq!(
             cli_field(&empty, "name"),
-            &Value::Text(Box::default()),
+            &Value::Text(String::default()),
             "an explicitly empty value is a value, not a missing one"
         );
         assert_eq!(
             cli_field(&empty, "arguments"),
-            &Value::list(vec![Value::Text(Box::new("after".to_string()))])
+            &Value::list(vec![Value::Text("after".to_string())])
         );
 
         let none = cli_eval(
@@ -732,7 +729,7 @@ mod cli_flags {
         );
         assert_eq!(
             cli_field(&none, "name"),
-            &Value::Text(Box::new("fallback".to_string())),
+            &Value::Text("fallback".to_string()),
             "no arguments should leave the default in place"
         );
     }
@@ -775,8 +772,8 @@ mod cli_flags {
         assert_eq!(
             cli_field(&after, "arguments"),
             &Value::list(vec![
-                Value::Text(Box::new("--count".to_string())),
-                Value::Text(Box::new("3".to_string()))
+                Value::Text("--count".to_string()),
+                Value::Text("3".to_string())
             ]),
             "everything after `--` is positional, even text that looks like a flag"
         );
@@ -963,7 +960,7 @@ mod cli_flags {
         assert_eq!(cli_field(&parsed, "enabled"), &Value::YesNo(false));
         assert_eq!(
             cli_field(&parsed, "name"),
-            &Value::Text(Box::new("héllo 🌍".to_string()))
+            &Value::Text("héllo 🌍".to_string())
         );
         assert_eq!(
             redblue::path::text_of(cli_field(&parsed, "where")),
@@ -1172,8 +1169,8 @@ mod cli_flags {
         assert_eq!(
             cli_field(&parsed, "arguments"),
             &Value::list(vec![
-                Value::Text(Box::new("-5".to_string())),
-                Value::Text(Box::new("-0.5".to_string()))
+                Value::Text("-5".to_string()),
+                Value::Text("-0.5".to_string())
             ]),
             "negative numbers are positional values, not short flags"
         );
@@ -1204,14 +1201,14 @@ mod cli_flags {
         );
         assert_eq!(
             cli_field(&parsed, "name"),
-            &Value::Text(Box::new("two".to_string())),
+            &Value::Text("two".to_string()),
             "a repeated flag should keep its last value"
         );
         assert_eq!(
             cli_field(&parsed, "arguments"),
             &Value::list(vec![
-                Value::Text(Box::new("first".to_string())),
-                Value::Text(Box::new("second".to_string()))
+                Value::Text("first".to_string()),
+                Value::Text("second".to_string())
             ]),
             "flags between positionals should not become positionals"
         );

@@ -148,11 +148,11 @@ pub fn value_of(error: &Error) -> Value {
     let mut fields = Fields::new();
     fields.insert(
         "kind".to_string(),
-        Value::Text(Box::new(kind_of(error).name().to_string())),
+        Value::Text(kind_of(error).name().to_string()),
     );
     fields.insert(
         "message".to_string(),
-        Value::Text(Box::new(error.message().to_string())),
+        Value::Text(error.message().to_string()),
     );
     fields.insert("line".to_string(), position(line));
     fields.insert("column".to_string(), position(column));

@@ -394,7 +394,7 @@ fn parse_kind(kind: &str) -> Option<Kind> {
 /// Converts the text a flag was given.
 fn from_text(flag: &Flag, text: &str, span: Span) -> Result<Value> {
     match flag.kind {
-        Kind::Text => Ok(Value::Text(Box::new(text.to_string()))),
+        Kind::Text => Ok(Value::Text(text.to_string())),
         Kind::Number => {
             let number = text.trim().parse::<f64>().map_err(|_| {
                 Error::Runtime(
@@ -435,7 +435,7 @@ fn from_text(flag: &Flag, text: &str, span: Span) -> Result<Value> {
 fn from_default(name: &str, kind: Kind, value: &Value, span: Span) -> Result<Value> {
     let converted = match kind {
         Kind::Text => match (value).kind() {
-            ValueKind::Text(text) => Value::Text(Box::new(text.clone())),
+            ValueKind::Text(text) => Value::Text(text.clone()),
             _ => return Err(default_error(name, kind, value, span)),
         },
         Kind::Number => match (value).kind() {
@@ -527,18 +527,10 @@ fn build_record(
 
     fields.insert(
         ARGUMENTS_FIELD.to_string(),
-        Value::list(
-            positionals
-                .into_iter()
-                .map(|s| Value::Text(Box::new(s)))
-                .collect(),
-        ),
+        Value::list(positionals.into_iter().map(Value::Text).collect()),
     );
     fields.insert(HELP_FIELD.to_string(), Value::YesNo(help));
-    fields.insert(
-        USAGE_FIELD.to_string(),
-        Value::Text(Box::new(usage.to_string())),
-    );
+    fields.insert(USAGE_FIELD.to_string(), Value::Text(usage.to_string()));
 
     Ok(Value::record(fields))
 }

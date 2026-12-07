@@ -434,19 +434,13 @@ impl TomlParser {
     fn parse_value_at_current_depth(&mut self) -> Result<Toml, String> {
         match self.peek() {
             Some('"') if self.peek_at(1) == Some('"') && self.peek_at(2) == Some('"') => Ok(
-                Toml::Value(Value::Text(Box::new(self.parse_multiline_basic_string()?))),
+                Toml::Value(Value::Text(self.parse_multiline_basic_string()?)),
             ),
-            Some('\'') if self.peek_at(1) == Some('\'') && self.peek_at(2) == Some('\'') => {
-                Ok(Toml::Value(Value::Text(Box::new(
-                    self.parse_multiline_literal_string()?,
-                ))))
-            }
-            Some('"') => Ok(Toml::Value(Value::Text(Box::new(
-                self.parse_basic_string()?,
-            )))),
-            Some('\'') => Ok(Toml::Value(Value::Text(Box::new(
-                self.parse_literal_string()?,
-            )))),
+            Some('\'') if self.peek_at(1) == Some('\'') && self.peek_at(2) == Some('\'') => Ok(
+                Toml::Value(Value::Text(self.parse_multiline_literal_string()?)),
+            ),
+            Some('"') => Ok(Toml::Value(Value::Text(self.parse_basic_string()?))),
+            Some('\'') => Ok(Toml::Value(Value::Text(self.parse_literal_string()?))),
             Some('[') => self.parse_array(),
             Some('{') => self.parse_inline_table(),
             Some(c) if c == 't' || c == 'f' => self.parse_boolean(),
@@ -902,7 +896,7 @@ fn archive_value(entries: Vec<(String, Vec<u8>)>) -> Value {
     let mut fields = Fields::new();
     for (name, bytes) in entries {
         let value = match String::from_utf8(bytes) {
-            Ok(text) => Value::Text(Box::new(text)),
+            Ok(text) => Value::Text(text),
             Err(error) => Value::list(
                 error
                     .into_bytes()
@@ -1426,10 +1420,7 @@ mod tests {
     fn record(pairs: &[(&str, &str)]) -> Value {
         let mut fields = Fields::new();
         for (name, text) in pairs {
-            fields.insert(
-                (*name).to_string(),
-                Value::Text(Box::new((*text).to_string())),
-            );
+            fields.insert((*name).to_string(), Value::Text((*text).to_string()));
         }
         Value::record(fields)
     }
@@ -1544,7 +1535,7 @@ mod tests {
     fn edge_zip_refuses_an_entry_name_longer_than_its_field() {
         let name = "x".repeat(65_536);
         let mut fields = Fields::new();
-        fields.insert(name, Value::Text(Box::default()));
+        fields.insert(name, Value::Text(String::default()));
         let error = zip_write(&Value::record(fields)).expect_err("the name does not fit");
         assert!(
             error.contains("longer than 65535"),
@@ -1619,7 +1610,7 @@ mod tests {
         };
         assert_eq!(
             fields.get("café"),
-            Some(&Value::Text(Box::new("hi".to_string()))),
+            Some(&Value::Text("hi".to_string())),
             "a name without bit 11 must be decoded as CP437"
         );
     }
@@ -1627,10 +1618,7 @@ mod tests {
     #[test]
     fn edge_archive_refuses_an_entry_name_with_a_nul() {
         let mut fields = Fields::new();
-        fields.insert(
-            "bad\0name".to_string(),
-            Value::Text(Box::new("x".to_string())),
-        );
+        fields.insert("bad\0name".to_string(), Value::Text("x".to_string()));
         let value = Value::record(fields);
         for (what, result) in [("zip", zip_write(&value)), ("tar", tar_write(&value))] {
             let error = result.expect_err("a name with a NUL cannot round-trip");

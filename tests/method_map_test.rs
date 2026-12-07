@@ -286,13 +286,13 @@ fn edge_a_variable_receiver_holding_unicode_text_maps_element_by_element() {
     assert_eq!(
         walked,
         Value::list(vec![
-            Value::Text(Box::new("café!".to_string())),
-            Value::Text(Box::new("日本語!".to_string())),
-            Value::Text(Box::new("مرحبا!".to_string())),
+            Value::Text("café!".to_string()),
+            Value::Text("日本語!".to_string()),
+            Value::Text("مرحبا!".to_string()),
             // The combining acute stays a combining acute: a change that
             // normalised text on the way through would put a precomposed `é!`
             // here and the two are not the same string.
-            Value::Text(Box::new("e\u{301}!".to_string())),
+            Value::Text("e\u{301}!".to_string()),
         ]),
         "a variable-receiver `map` over unicode text mapped the wrong elements"
     );
@@ -458,7 +458,7 @@ fn a_module_receiver_is_not_shadowed_by_the_list_rule() {
     // still reach `uppercase`.
     assert_eq!(
         both("set text to [1, 2, 3]\ntext.uppercase(\"hi\")\n"),
-        Value::Text(Box::new("HI".to_string())),
+        Value::Text("HI".to_string()),
         "a module member was shadowed by a variable of the same name"
     );
 
@@ -487,7 +487,7 @@ fn an_object_receiver_still_dispatches() {
               set Greeter.name to \"Grace\"\n\
               Greeter.greet()\n"
         ),
-        Value::Text(Box::new("hi Grace".to_string())),
+        Value::Text("hi Grace".to_string()),
         "an object method stopped dispatching, or `this` stopped seeing the receiver"
     );
 }
