@@ -40,9 +40,9 @@ components it would consume, with the reason each is or is not reusable.
 | Chunk, block, instruction and constant types | `src/bytecode/format.rs:244` (`Chunk`), `src/bytecode/format.rs:222` (`Block`), `src/bytecode/format.rs:158` (`Instruction`), `src/bytecode/format.rs:111` (`Constant`) | **Yes.** This is the in-memory IR a backend would translate. |
 | Encoder and decoder | `src/bytecode/format.rs:290` (`encode`), `src/bytecode/format.rs:308` (`decode`), version at `src/bytecode/format.rs:81` | **Yes, but should be left alone for the first backend.** The decoder is strict about the version and refuses anything it does not know. |
 | Disassembler | `src/bytecode/disasm.rs:102` (`render`), `src/bytecode/disasm.rs:35` (`render_compact`) | **Yes.** It is a pure function of a chunk and is useful for differential testing the backend's input. |
-| Bytecode VM | `src/bytecode/vm.rs:843` (`BytecodeVm`), `src/bytecode/vm.rs:1305` (`run`), `src/bytecode/vm.rs:4279` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
-| Tree-walking VM | `src/interpreter.rs:432` (`Vm`), `src/interpreter.rs:1880` (`run`), `src/interpreter.rs:1971` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
-| Runtime operations | `src/runtime.rs:371` (`binary_op`), `src/runtime.rs:317` (`index`), `src/runtime.rs:256` (`property`), `src/runtime.rs:3434` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
+| Bytecode VM | `src/bytecode/vm.rs:843` (`BytecodeVm`), `src/bytecode/vm.rs:1305` (`run`), `src/bytecode/vm.rs:4316` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
+| Tree-walking VM | `src/interpreter.rs:432` (`Vm`), `src/interpreter.rs:1883` (`run`), `src/interpreter.rs:1995` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
+| Runtime operations | `src/runtime.rs:371` (`binary_op`), `src/runtime.rs:317` (`index`), `src/runtime.rs:256` (`property`), `src/runtime.rs:3442` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
 | Value model | `src/value.rs:420` (`Value`), `src/value.rs:22` (`Fields`), `src/value.rs:38` (`Captured`), `src/value.rs:49` (`FunctionBody`), `src/value.rs:86` (`FunctionValue`), `src/value.rs:576` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
 | Standard library | `src/stdlib.rs:538` (`builtins`) | **Yes through the same runtime boundary.** Reimplementing it in native code would duplicate behaviour and drift. |
 | Self-hosted compiler and fixed point | `docs/BOOTSTRAP.md:16` (S3), `docs/BOOTSTRAP.md:17` (S4) | **Yes as the acceptance corpus.** A native backend that runs `stage1.rbc` must still produce the same `stage2.rbc` bytes. |
@@ -109,7 +109,7 @@ bounds the gain.
 The bytecode deliberately carries names (`src/bytecode/codegen.rs:7`). A
 function value captures a `Vec<IndexMap<String, Value>>` of whole lexical scopes
 (`src/value.rs:38`, `src/value.rs:86`), and the tree-walker clones the live locals when it
-declares a function (`src/interpreter.rs:1970`). The VM resolves a `LOAD` by
+declares a function (`src/interpreter.rs:1995`). The VM resolves a `LOAD` by
 name against those maps.
 
 **Cost:** a native backend either keeps a hash lookup per variable access, which
@@ -134,7 +134,7 @@ control-flow bugs will live.
 ### 4. The runtime is Rust and the boundary is undefined
 
 Arithmetic, indexing, property access and builtins live in Rust
-(`src/runtime.rs:371`, `src/runtime.rs:317`, `src/runtime.rs:256`, `src/runtime.rs:3434`), and the standard library is a
+(`src/runtime.rs:371`, `src/runtime.rs:317`, `src/runtime.rs:256`, `src/runtime.rs:3442`), and the standard library is a
 large `HashMap` of builtins (`src/stdlib.rs:538`). A native program cannot call
 those functions directly without an ABI: argument passing, ownership, error
 representation, panic boundaries, and the thread or stack on which the runtime
