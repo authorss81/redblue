@@ -2012,7 +2012,7 @@ jobs:
 
           # Dynamic LLM concept synthesis whenever static seeds (or remaining batch slots) need filling (Zero-Token 100k+ scaling)
           need_new = min(8, max(0, batch_size - len(added)))
-          if need_new > 0 and track in ("pkg", "app", "rbos") and os.environ.get("OPENCODE_API_KEY"):
+          if need_new > 0 and track in ("pkg", "app", "rbos", "rean") and os.environ.get("OPENCODE_API_KEY"):
               import re, shutil, time
               if not shutil.which("opencode"):
                   subprocess.run(
@@ -2041,6 +2041,15 @@ jobs:
                           f"porting proven MIT/Apache/BSD tools. Exclude: {json.dumps(excl)} and titles: {json.dumps(sorted(existing_titles)[-25:])}. "
                           "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise distinct specification), "
                           "goal (detailed 2-3 sentence architecture/edge-case spec), accept (array of 3-4 concrete acceptance criteria)."
+                      )
+                  elif track == "rean":
+                      excl = sorted(existing_targets)[-25:]
+                      prompt = (
+                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {min(5, batch_size)} next formal Lean 4 + Redblue "
+                          f"mathematical theorems for Rean (e.g. Euler totient, AM-GM, Bezout identity, Wilson theorem, Fundamental Theorem of Arithmetic). "
+                          f"Exclude: {json.dumps(excl)}. "
+                          "Each item must be an object with keys: component (lowercase snake_case), title (concise theorem name), "
+                          "goal (statement + proof strategy for lean/<component>.lean and modules/ translator), accept (array of 2-3 concrete criteria)."
                       )
                   else:
                       excl = sorted(existing_targets)[-25:]
@@ -2176,6 +2185,20 @@ jobs:
                                   "id": f"rbos-{idx:03d}", "tier": tier, "layer": layer, "component": comp,
                                   "title": title, "goal": title, "accept": [f"ops-core/verify.sh {comp} exits 0"],
                                   "depends_on": [phases[-1]["id"]] if phases else [], "status": "pending", "timeout_min": 120
+                              })
+                              existing_targets.add(comp)
+                              added.append(comp)
+                              idx += 1
+                          elif track == "rean":
+                              comp = str(it.get("component", "")).strip().lower()
+                              title = str(it.get("title") or comp).strip()
+                              if not re.match(r"^[a-z][a-z0-9_]{2,40}$", comp) or comp in existing_targets:
+                                  continue
+                              phases.append({
+                                  "id": f"rean-{idx:03d}", "component": comp, "title": title,
+                                  "goal": str(it.get("goal") or f"Add lean/{comp}.lean, theorems/{comp}.rb and modules/ entry passing verifier invariants").strip(),
+                                  "accept": [f"ops-core/verify.sh {comp} exits 0"] + [str(a) for a in (it.get("accept") or []) if isinstance(a, str)][:3],
+                                  "status": "pending", "timeout_min": 90
                               })
                               existing_targets.add(comp)
                               added.append(comp)
