@@ -79,8 +79,11 @@ fn a_reference_cycle_never_reaches_zero() {
 }
 
 #[test]
-fn a_weak_handle_is_what_would_be_required_and_redblue_has_none() {
-    // Demonstrates the standard remedy exists in Rust and is absent here.
+fn a_weak_handle_can_break_the_scaffolding_cycle() {
+    // The standard remedy for a hand-built `Rc` cycle: keep weak handles, then
+    // drop the strong edges. The shipped runtime uses the same idea differently
+    // (`Weak<CycleCell<ValueKind>>` registration plus trial deletion), so this
+    // test pins the scaffolding remedy and makes no claim that Redblue lacks it.
     let a = node();
     let b = node();
     *a.peer.borrow_mut() = Some(Rc::clone(&b));

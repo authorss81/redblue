@@ -9,10 +9,25 @@
 //! storage was actually freed instead of merely becoming unreachable. No test
 //! reads a wall clock, the network or the filesystem.
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use redblue::parser::Stmt;
 use redblue::{collect_cycles, Fields, FunctionBody, FunctionValue, Value, ValueKind};
+
+/// Serialises the tests in this file.
+///
+/// The cycle registry is process-wide, so a collector run by one test can walk a
+/// value another test is still building with the raw-map `force_insert` escape
+/// hatch. Running the tests one at a time keeps those writes from racing a
+/// reader on another test thread; the production code has no such
+/// unsynchronised writer.
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn test_lock() -> MutexGuard<'static, ()> {
+    TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// The fields storage behind a record value.
 fn fields_of(value: &Value) -> &Arc<Fields> {
@@ -82,6 +97,48 @@ fn force_insert(value: &Value, name: &str, item: Value) {
     }
 }
 
+/// The fields storage behind an object value.
+fn object_fields_of(value: &Value) -> &Arc<Fields> {
+    match value.kind() {
+        ValueKind::Object(object) => &object.fields,
+        other => panic!("expected an object, got {other:?}"),
+    }
+}
+
+/// Writes an object field through the map the object already owns, the object
+/// counterpart of [`force_insert`].
+fn force_insert_object(value: &Value, name: &str, item: Value) {
+    let fields = Arc::as_ptr(object_fields_of(value)) as *mut Fields;
+    // SAFETY: the same single-threaded, unborrowed-map argument as
+    // [`force_insert`]; objects are built the same way and need the same escape
+    // hatch to form a cycle the language surface copies away.
+    unsafe {
+        (*fields).insert(name.to_string(), item);
+    }
+}
+
+/// A function value carrying an `lru_cache` memory of `capacity` entries.
+fn function_with_cache(name: &str, capacity: usize) -> Value {
+    let body = Arc::new(Vec::<Stmt>::new());
+    Value::Function(Box::new(
+        FunctionValue::new(
+            name.to_string(),
+            Vec::new(),
+            FunctionBody::Statements(body),
+            Arc::new(Vec::new()),
+        )
+        .with_cache(capacity),
+    ))
+}
+
+/// The function payload behind a function value.
+fn function_of(value: &Value) -> &FunctionValue {
+    match value.kind() {
+        ValueKind::Function(function) => function,
+        other => panic!("expected a function, got {other:?}"),
+    }
+}
+
 /// Two records whose field maps point at each other.
 fn two_record_cycle() -> (Value, Value, Weak<Fields>, Weak<Fields>) {
     let a = Value::record(Fields::new());
@@ -122,7 +179,7 @@ fn deep_cycle(depth: usize) -> (Value, Weak<Fields>) {
 /// stack that the collector is being tested not to overflow.
 fn dismantle(mut value: Value) {
     loop {
-        let next = match value.kind_mut() {
+        let next = match &mut *value.kind_mut() {
             ValueKind::Record(fields) => {
                 Arc::get_mut(fields).and_then(|fields| fields.shift_remove("next"))
             }
@@ -137,6 +194,7 @@ fn dismantle(mut value: Value) {
 
 #[test]
 fn edge_self_cycle_is_reclaimed_by_trial_deletion() {
+    let _serial = test_lock();
     let (record, watch) = self_cycle();
     drop(record);
 
@@ -150,6 +208,7 @@ fn edge_self_cycle_is_reclaimed_by_trial_deletion() {
 
 #[test]
 fn edge_two_record_cycle_is_reclaimed() {
+    let _serial = test_lock();
     let (a, b, watch_a, watch_b) = two_record_cycle();
     drop(a);
     drop(b);
@@ -168,6 +227,7 @@ fn edge_two_record_cycle_is_reclaimed() {
 
 #[test]
 fn edge_deep_cycle_is_reclaimed_without_recursion() {
+    let _serial = test_lock();
     let depth = 5_000;
     let (root, watch) = deep_cycle(depth);
     drop(root);
@@ -186,6 +246,7 @@ fn edge_deep_cycle_is_reclaimed_without_recursion() {
 
 #[test]
 fn integration_tree_walk_run_reclaims_a_dropped_cycle() {
+    let _serial = test_lock();
     use std::collections::HashMap;
 
     use redblue::Vm;
@@ -199,10 +260,16 @@ fn integration_tree_walk_run_reclaims_a_dropped_cycle() {
     // The VM keeps its own copy; this one is the last handle outside it.
     drop(globals);
 
-    let tokens = redblue::lexer::Lexer::tokenize("set leaked to nothing\n").expect("source lexes");
+    let tokens = redblue::lexer::Lexer::tokenize("say \"collected\"\nset leaked to nothing\n")
+        .expect("source lexes");
     let program = redblue::parser::parse(tokens).expect("source parses");
     vm.run(&program).expect("the program should run");
 
+    assert_eq!(
+        vm.take_output(),
+        vec!["collected".to_string()],
+        "the program must run and answer with what it said"
+    );
     assert!(
         watch.upgrade().is_none(),
         "the interpreter's end-of-run collection must free a cycle whose only binding was reassigned"
@@ -211,6 +278,7 @@ fn integration_tree_walk_run_reclaims_a_dropped_cycle() {
 
 #[test]
 fn edge_deeply_nested_acyclic_chain_is_walked_without_recursion() {
+    let _serial = test_lock();
     let depth = 20_000;
     let mut root = Value::record(Fields::new());
     let watch = Arc::downgrade(fields_of(&root));
@@ -237,6 +305,7 @@ fn edge_deeply_nested_acyclic_chain_is_walked_without_recursion() {
 
 #[test]
 fn a_live_outside_reference_keeps_a_cycle_alive_until_it_is_dropped() {
+    let _serial = test_lock();
     let (record, watch) = self_cycle();
     let mut holder = Value::record(Fields::new());
     assert!(holder.set_field("kept", record.clone()));
@@ -259,6 +328,7 @@ fn a_live_outside_reference_keeps_a_cycle_alive_until_it_is_dropped() {
 
 #[test]
 fn shared_field_map_is_counted_once_and_keeps_a_held_cycle() {
+    let _serial = test_lock();
     let (cycle, cycle_watch) = self_cycle();
 
     let mut shared = Arc::new(Fields::new());
@@ -316,6 +386,7 @@ fn shared_field_map_is_counted_once_and_keeps_a_held_cycle() {
 
 #[test]
 fn shared_heap_list_is_counted_once_and_keeps_a_held_cycle() {
+    let _serial = test_lock();
     let (cycle, cycle_watch) = self_cycle();
 
     let items = Arc::new(vec![cycle.clone(), Value::Number(1.0), Value::Number(2.0)]);
@@ -377,21 +448,36 @@ fn shared_heap_list_is_counted_once_and_keeps_a_held_cycle() {
 
 #[test]
 fn edge_empty_graph_collection_is_a_noop() {
+    let _serial = test_lock();
     let value = Value::record(Fields::new());
     let watch = Arc::downgrade(fields_of(&value));
-    drop(value);
 
+    // The record is the entire graph: it has no edges, so collection has
+    // nothing to break. Holding the only outside handle across the call makes
+    // the test exercise the no-op path instead of observing a record that
+    // reference counting already freed.
     collect_cycles();
 
+    let live = watch
+        .upgrade()
+        .expect("an edge-free record held by the caller must survive collection");
+    assert!(
+        live.is_empty(),
+        "collection must not add or remove fields on an edge-free record"
+    );
+    drop(live);
+
+    drop(value);
     assert!(
         watch.upgrade().is_none(),
-        "a record with no edges is freed by reference counting; collection must not revive it"
+        "reference counting alone frees the edge-free record after its last handle drops"
     );
 }
 
 #[test]
 #[should_panic(expected = "cycle storage is gone")]
 fn edge_collected_cycle_cannot_be_upgraded() {
+    let _serial = test_lock();
     let (record, watch) = self_cycle();
     drop(record);
     collect_cycles();
@@ -402,6 +488,7 @@ fn edge_collected_cycle_cannot_be_upgraded() {
 
 #[test]
 fn edge_direct_self_field_cycle_is_reclaimed() {
+    let _serial = test_lock();
     let record = Value::record(Fields::new());
     let watch = Arc::downgrade(fields_of(&record));
     force_insert(&record, "self", record.clone());
@@ -417,6 +504,7 @@ fn edge_direct_self_field_cycle_is_reclaimed() {
 
 #[test]
 fn edge_two_independent_cycles_are_both_reclaimed() {
+    let _serial = test_lock();
     let (first, first_watch) = self_cycle();
     let (second, second_watch) = self_cycle();
     drop(first);
@@ -436,6 +524,7 @@ fn edge_two_independent_cycles_are_both_reclaimed() {
 
 #[test]
 fn edge_cycle_held_by_live_list_survives_until_the_list_is_dropped() {
+    let _serial = test_lock();
     let (record, watch) = self_cycle();
     let list = Value::list(vec![record.clone()]);
     drop(record);
@@ -457,6 +546,7 @@ fn edge_cycle_held_by_live_list_survives_until_the_list_is_dropped() {
 #[test]
 #[should_panic(expected = "cycle storage is gone")]
 fn edge_repeated_collection_leaves_no_upgradable_cycle() {
+    let _serial = test_lock();
     let (record, watch) = self_cycle();
     drop(record);
     collect_cycles();
@@ -464,4 +554,226 @@ fn edge_repeated_collection_leaves_no_upgradable_cycle() {
     collect_cycles();
 
     let _revived = watch.upgrade().expect("cycle storage is gone");
+}
+
+#[test]
+fn edge_three_record_ring_is_reclaimed() {
+    let _serial = test_lock();
+    let a = Value::record(Fields::new());
+    let b = Value::record(Fields::new());
+    let c = Value::record(Fields::new());
+    let watch_a = Arc::downgrade(fields_of(&a));
+    let watch_b = Arc::downgrade(fields_of(&b));
+    let watch_c = Arc::downgrade(fields_of(&c));
+
+    force_insert(&a, "next", b.clone());
+    force_insert(&b, "next", c.clone());
+    force_insert(&c, "next", a.clone());
+
+    drop(a);
+    drop(b);
+    drop(c);
+    collect_cycles();
+
+    for (label, watch) in [("a", &watch_a), ("b", &watch_b), ("c", &watch_c)] {
+        assert!(
+            watch.upgrade().is_none(),
+            "the {label} record in a three-record ring must be reclaimed"
+        );
+    }
+}
+
+#[test]
+fn edge_cycle_through_a_list_field_is_reclaimed() {
+    let _serial = test_lock();
+    let record = Value::record(Fields::new());
+    let watch = Arc::downgrade(fields_of(&record));
+
+    force_insert(&record, "items", Value::list(vec![record.clone()]));
+
+    drop(record);
+    collect_cycles();
+
+    assert!(
+        watch.upgrade().is_none(),
+        "a record held only by a list it owns must be reclaimed by the collector"
+    );
+}
+
+#[test]
+#[should_panic(expected = "cycle storage is gone")]
+fn edge_collected_two_record_cycle_cannot_be_upgraded() {
+    let _serial = test_lock();
+    let (a, b, watch_a, _watch_b) = two_record_cycle();
+    drop(a);
+    drop(b);
+    collect_cycles();
+
+    let _revived = watch_a.upgrade().expect("cycle storage is gone");
+}
+
+#[test]
+fn edge_object_self_cycle_is_reclaimed() {
+    let _serial = test_lock();
+    let object = Value::object("Node".to_string(), Fields::new());
+    let watch = Arc::downgrade(object_fields_of(&object));
+    force_insert_object(&object, "self", object.clone());
+
+    drop(object);
+    collect_cycles();
+
+    assert!(
+        watch.upgrade().is_none(),
+        "an object whose field holds itself must be reclaimed, not leaked"
+    );
+}
+
+#[test]
+fn edge_two_object_cycle_is_reclaimed() {
+    let _serial = test_lock();
+    let a = Value::object("Node".to_string(), Fields::new());
+    let b = Value::object("Node".to_string(), Fields::new());
+    let watch_a = Arc::downgrade(object_fields_of(&a));
+    let watch_b = Arc::downgrade(object_fields_of(&b));
+
+    force_insert_object(&a, "peer", b.clone());
+    force_insert_object(&b, "peer", a.clone());
+
+    drop(a);
+    drop(b);
+    collect_cycles();
+
+    assert!(
+        watch_a.upgrade().is_none(),
+        "the first object in a two-object cycle must be freed"
+    );
+    assert!(
+        watch_b.upgrade().is_none(),
+        "the second object in a two-object cycle must be freed"
+    );
+}
+
+#[test]
+fn edge_function_cache_answer_cycle_is_reclaimed() {
+    let _serial = test_lock();
+    let function = function_with_cache("memo", 4);
+
+    // The memoised answer is a heap list that points back at the function, so
+    // the only cycle edge out of the function runs through its cache. Ignoring
+    // the cache would leave the function externally "rooted" by its own answer.
+    let items = Arc::new(vec![
+        function.clone(),
+        Value::Number(1.0),
+        Value::Number(2.0),
+    ]);
+    let list_watch = Arc::downgrade(&items);
+    let answer = Value::List(items.clone());
+    function_of(&function).remember(&[], answer.clone());
+
+    drop(answer);
+    drop(function);
+    drop(items);
+
+    collect_cycles();
+
+    assert!(
+        list_watch.upgrade().is_none(),
+        "a cycle closed through a memoised answer must be reclaimed, freeing the cached answer's list storage"
+    );
+}
+
+#[test]
+fn clearing_a_garbage_shared_map_does_not_reach_a_live_node() {
+    let _serial = test_lock();
+    let mut shared = Arc::new(Fields::new());
+    Arc::get_mut(&mut shared)
+        .expect("the shared field map is unique before the nodes are built")
+        .insert("keep".to_string(), Value::Number(42.0));
+    let shared_watch = Arc::downgrade(&shared);
+
+    // `live` and `garbage` are two nodes over one field map. `garbage` is held
+    // only from a garbage self-cycle, so trial deletion clears it, but the map
+    // it clears is the same allocation `live` still reads.
+    let live = Value::Record(shared.clone());
+    let garbage = Value::Record(shared.clone());
+    drop(shared);
+
+    let mut holder = Value::record(Fields::new());
+    let holder_watch = Arc::downgrade(fields_of(&holder));
+    force_insert(&holder, "garbage", garbage.clone());
+    add_self_capture(&mut holder, "holder");
+    drop(garbage);
+    drop(holder);
+
+    collect_cycles();
+
+    assert!(
+        holder_watch.upgrade().is_none(),
+        "the holder self-cycle must be collected"
+    );
+    assert_eq!(
+        fields_of(&live).get("keep"),
+        Some(&Value::Number(42.0)),
+        "clearing a garbage node's shared field map must copy on write, never wipe the live node's fields"
+    );
+    assert!(
+        shared_watch.upgrade().is_some(),
+        "the live node still owns the shared field map after collection"
+    );
+}
+
+#[test]
+fn externally_held_container_keeps_its_cycle_value_alive() {
+    let _serial = test_lock();
+
+    // A host keeps the field map itself, so it can read whatever the map holds
+    // even after every record that used the map is gone.
+    let mut value = Value::record(Fields::new());
+    assert!(value.set_field("keep", Value::Number(42.0)));
+    let value_watch = Arc::downgrade(fields_of(&value));
+
+    let mut shared = Arc::new(Fields::new());
+    Arc::get_mut(&mut shared)
+        .expect("the shared field map is unique before the records are built")
+        .insert("value".to_string(), value.clone());
+    let host = shared.clone();
+    let garbage = Value::Record(shared.clone());
+    drop(shared);
+    drop(value);
+
+    // The garbage record shares the host's map, so the collector sees the map
+    // through a node it is about to clear. Counting that node's edge as
+    // internal must not let it clear the value the host still reaches.
+    let mut holder = Value::record(Fields::new());
+    let holder_watch = Arc::downgrade(fields_of(&holder));
+    force_insert(&holder, "garbage", garbage.clone());
+    add_self_capture(&mut holder, "holder");
+    drop(garbage);
+    drop(holder);
+
+    collect_cycles();
+
+    assert!(
+        holder_watch.upgrade().is_none(),
+        "the garbage record's own cycle must still be collected"
+    );
+    assert!(
+        value_watch.upgrade().is_some(),
+        "a value reachable through the host's container must survive collection"
+    );
+    let kept = host
+        .get("value")
+        .expect("the host's field map still holds the value");
+    assert_eq!(
+        fields_of(kept).get("keep"),
+        Some(&Value::Number(42.0)),
+        "the collector must not clear fields of a value the host's container still reaches"
+    );
+
+    drop(host);
+    collect_cycles();
+    assert!(
+        value_watch.upgrade().is_none(),
+        "once the host releases the container, the value's storage must be freed"
+    );
 }

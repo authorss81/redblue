@@ -77,12 +77,12 @@ neither is ever freed by reference counting alone
 Redblue does not use a tracing collector, and it does not leave that cycle to
 leak. `Value::collect_cycles()` performs a bounded **trial deletion** over the
 values that can take part in a cycle — lists, records, objects and closure
-captures. It snapshots the nodes this thread created, subtracts the references
-that come from inside the snapshot, and treats any node with an outside
-reference as a root. Nodes reachable from a root stay, and the rest have their
-outgoing edges cleared so their counts finally reach zero.
+captures. It snapshots the process-wide registry of cycle-capable nodes,
+subtracts the references that come from inside the snapshot, and treats any node
+with an outside reference as a root. Nodes reachable from a root stay, and the
+rest have their outgoing edges cleared so their counts finally reach zero.
 
-The result is deterministic, runs on the program's own thread, and has no
+The result is deterministic, runs synchronously on the calling thread, and has no
 stop-the-world pause. It is a work-list walk, never recursion, so a chain tens
 of thousands of records deep is collected without overflowing the native stack.
 Both interpreters call it at the end of a run, while the program's globals and
@@ -90,7 +90,7 @@ result are still roots; a host can also call `redblue::collect_cycles()`
 directly after dropping the last handle.
 
 The cost of that pass is **O(live)**: it snapshots every record, object, list
-and closure the thread still holds, whether or not it ever acquired a back-edge,
+and closure the process still holds, whether or not it ever acquired a back-edge,
 and allocates its index and work sets for that whole set. It is bounded by the
 live graph rather than by total allocations, but a program that keeps a large
 acyclic data set alive still pays one full scan at the end of each run. Nothing
