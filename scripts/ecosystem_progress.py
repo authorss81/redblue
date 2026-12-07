@@ -232,6 +232,7 @@ def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
         res["under_10_slices_count"] = sum(1 for v in slices.values() if v < 10)
         res["slice_dist"] = dict(Counter(slices.values()))
         res["max_slice"] = max(slices.values()) if slices else 0
+        res["_slice_map"] = dict(slices)
     return res
 
 
@@ -251,7 +252,7 @@ def _commits_24h(repo: str) -> int:
     return len(commits) if isinstance(commits, list) else 0
 
 
-def _sample_packages(pkg_names: list[str], count: int = 3) -> dict[str, Any]:
+def _sample_packages(pkg_names: list[str], slice_map: dict[str, int], count: int = 3) -> dict[str, Any]:
     picks = random.sample(pkg_names, min(count, len(pkg_names))) if pkg_names else []
     out: dict[str, Any] = {}
     for name in picks:
@@ -260,6 +261,7 @@ def _sample_packages(pkg_names: list[str], count: int = 3) -> dict[str, Any]:
         st = base64.b64decode(s["content"]).decode("utf-8", errors="ignore") if s and "content" in s else ""
         tt = base64.b64decode(t["content"]).decode("utf-8", errors="ignore") if t and "content" in t else ""
         out[name] = {
+            "slices": slice_map.get(name, 0),
             "src_lines": len(st.splitlines()),
             "test_lines": len(tt.splitlines()),
             "test_cases": sum(1 for ln in tt.splitlines() if ln.strip().startswith("test ")),
@@ -272,7 +274,7 @@ def _sample_packages(pkg_names: list[str], count: int = 3) -> dict[str, Any]:
     return out
 
 
-def _sample_apps(app_names: list[str], app_paths: list[str], count: int = 2) -> dict[str, Any]:
+def _sample_apps(app_names: list[str], app_paths: list[str], slice_map: dict[str, int], count: int = 2) -> dict[str, Any]:
     picks = random.sample(app_names, min(count, len(app_names))) if app_names else []
     out: dict[str, Any] = {}
     for name in picks:
@@ -281,11 +283,46 @@ def _sample_apps(app_names: list[str], app_paths: list[str], count: int = 2) -> 
         rb_files = [p for p in files if p.endswith(".rb")]
         test_files = [p for p in rb_files if "test" in p.lower()]
         out[name] = {
+            "slices": slice_map.get(name, 0),
             "total_files": len(files),
             "rb_files": len(rb_files),
             "test_files": len(test_files),
         }
     return out
+
+
+def _worker_phase_timings(repo: str, grouped: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Extract per-phase dispatch durations from the latest worker runs."""
+    runs = grouped.get("Autonomous Pipeline Worker", [])[:3]
+    secs_list: list[int] = []
+    samples: list[dict[str, Any]] = []
+    for r in runs:
+        rid = r.get("id")
+        if not rid:
+            continue
+        p = subprocess.run(["gh", "run", "view", str(rid), "-R", repo, "--json", "jobs"], capture_output=True, text=True)
+        if p.returncode != 0 or not p.stdout.strip():
+            continue
+        try:
+            jobs = json.loads(p.stdout).get("jobs", [])
+        except Exception:
+            continue
+        for j in jobs:
+            for s in j.get("steps", []):
+                if "Run Dispatch" in (s.get("name") or "") and s.get("status") == "completed" and s.get("conclusion") == "success":
+                    dur = _duration_secs(s.get("startedAt"), s.get("completedAt"))
+                    if dur > 0:
+                        secs_list.append(dur)
+                        samples.append({"run_id": rid, "worker": j.get("name"), "step": s.get("name"), "dur": _fmt_secs(dur)})
+    if not secs_list:
+        return {"completed_phase_samples": 0}
+    return {
+        "completed_phase_samples": len(secs_list),
+        "min_time": _fmt_secs(min(secs_list)),
+        "avg_time": _fmt_secs(sum(secs_list) // len(secs_list)),
+        "max_time": _fmt_secs(max(secs_list)),
+        "recent": samples[:12],
+    }
 
 
 def _domain_breakdown(names: list[str]) -> dict[str, int]:
@@ -425,6 +462,26 @@ def main() -> int:
         f_rb_prs = ex.submit(_open_prs_count, "authorss81/redblue")
         f_org = ex.submit(_check_org_restored)
 
+        extra_waste_slugs = [
+            "authorss81/rb-pkg",
+            "authorss81/rb-ide",
+            "rb-pkg-sys/ops",
+            "rb-pkg-web/ops",
+            "rb-pkg-net/ops",
+            "rb-pkg-data/ops",
+            "rb-pkg-math/ops",
+            "rb-pkg-ai/ops",
+            "rb-pkg-crypto/ops",
+            "rb-pkg-media/ops",
+            "rb-pkg-cli/ops",
+            "rb-apps-org/ops",
+            "rb-pkg-sys/rb-pkg-sys",
+            "rb-pkg-web/rb-pkg-web",
+            "rb-pkg-net/rb-pkg-net",
+            "rb-apps-org/apps",
+        ]
+        f_extra_waste = {s: ex.submit(_workflow_runs_summary, s, 50) for s in extra_waste_slugs}
+
     pkg_paths = f_pkgs_t.result()
     pkgs = sorted({p.split("/")[1] for p in pkg_paths if p.startswith("packages/") and not p.endswith(".gitkeep")})
     app_paths = f_apps_t.result()
@@ -438,6 +495,8 @@ def main() -> int:
 
     pkgs_ph = f_pkgs_ph.result() or {}
     apps_ph = f_apps_ph.result() or {}
+    pkg_slice_map = pkgs_ph.pop("_slice_map", {})
+    app_slice_map = apps_ph.pop("_slice_map", {})
 
     runs_map = {
         "redblue": f_rb_r.result(),
@@ -452,6 +511,8 @@ def main() -> int:
         "rean": f_rean_repo_r.result(),
         "rb_ide_ops": f_ide_r.result(),
     }
+    for slug, fut in f_extra_waste.items():
+        runs_map[slug] = fut.result()
 
     repo_slugs = {
         "redblue": "authorss81/redblue",
@@ -467,7 +528,9 @@ def main() -> int:
         "rb_ide_ops": "authorss81/rb-ide-ops",
     }
     with ThreadPoolExecutor(max_workers=8) as fex:
-        diag_futs = {k: fex.submit(_failure_diagnostics, repo_slugs[k], runs_map[k]["grouped"]) for k in runs_map}
+        diag_futs = {k: fex.submit(_failure_diagnostics, repo_slugs[k], runs_map[k]["grouped"]) for k in repo_slugs}
+        f_pkg_timings = fex.submit(_worker_phase_timings, "authorss81/rb-packages-ops", runs_map["rb_packages_ops"]["grouped"])
+        f_app_timings = fex.submit(_worker_phase_timings, "authorss81/rb-apps-ops", runs_map["rb_apps_ops"]["grouped"])
     failure_details = {k: fut.result() for k, fut in diag_futs.items() if fut.result()}
 
     total_wasted_secs = sum(v["waste"].get("wasted_secs", 0) for v in runs_map.values() if v.get("waste"))
@@ -506,7 +569,7 @@ def main() -> int:
             "failed_runs": total_failed,
             "cancelled_runs": total_cancelled,
             "timed_out_runs": total_timed_out,
-            "by_repo": {k: v["waste"] for k, v in runs_map.items()},
+            "by_repo": {k: v["waste"] for k, v in runs_map.items() if v.get("waste", {}).get("runs_inspected", 0) > 0},
         },
         "org_reinstatement": f_org.result(),
         "redblue": {
@@ -531,8 +594,9 @@ def main() -> int:
             "unindexed_packages": unindexed_pkgs,
             "active_leases": sorted([p for p in rbpkg_f if p.startswith("leases/") and p.endswith(".json")]),
             "phases": pkgs_ph,
+            "phase_timings": f_pkg_timings.result(),
             "workflows": runs_map["rb_packages_ops"]["grouped"],
-            "random_inspect": _sample_packages(pkgs, 3),
+            "random_inspect": _sample_packages(pkgs, pkg_slice_map, 3),
         },
         "rb_apps": {
             "dir_count": len(apps),
@@ -541,8 +605,9 @@ def main() -> int:
             "similar_app_pairs": _detect_similar_names(apps),
             "all_apps": apps if len(apps) < 200 else f"<omitted: {len(apps)} apps (>= 200); see new_apps>",
             "phases": apps_ph,
+            "phase_timings": f_app_timings.result(),
             "workflows": runs_map["rb_apps_ops"]["grouped"],
-            "random_inspect": _sample_apps(apps, app_paths, 2),
+            "random_inspect": _sample_apps(apps, app_paths, app_slice_map, 2),
         },
         "rbos": {
             "file_count": len(rbos_f),

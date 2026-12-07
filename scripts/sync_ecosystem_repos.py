@@ -1481,9 +1481,13 @@ __WORKER_ROUNDS__
           git config user.email "rbops-bot@users.noreply.github.com"
           CLAIMED=""
           PENDING_LEFT=0
+          if [ "{rnd}" -eq 1 ]; then
+            sleep $(( (MATRIX_WORKER_ID - 1) % 5 ))
+          fi
           for attempt in 1 2 3 4 5 6 7 8; do
-            git checkout -- phases.json || true
-            git pull --rebase origin main || true
+            git rebase --abort >/dev/null 2>&1 || true
+            git fetch origin main >/dev/null 2>&1 || true
+            git reset --hard origin/main >/dev/null 2>&1 || true
             CLAIMED=$(python3 - "$MATRIX_WORKER_ID" "$FORCED_PHASE" <<'PY'
           import json, sys
           from datetime import datetime, timezone
@@ -1656,8 +1660,9 @@ __WORKER_ROUNDS__
           git config user.name "rbops-bot"
           git config user.email "rbops-bot@users.noreply.github.com"
           for attempt in 1 2 3 4 5 6 7 8; do
-            git checkout -- phases.json || true
-            git pull --rebase origin main || true
+            git rebase --abort >/dev/null 2>&1 || true
+            git fetch origin main >/dev/null 2>&1 || true
+            git reset --hard origin/main >/dev/null 2>&1 || true
             python3 - "$OUTCOME_FILE" "$CLAIMED_PHASE" "$OUT_ST" <<'PY'
           import json, sys
           from pathlib import Path
@@ -1789,7 +1794,20 @@ jobs:
               raise SystemExit(0)
 
           phases = data.get("phases", [])
+          remediated_human = 0
           for p in phases:
+              if p.get("status") == "needs_human":
+                  nh_requeued = int(p.get("needs_human_requeued") or 0)
+                  if nh_requeued < 2:
+                      p["status"] = "pending"
+                      p["attempts"] = 0
+                      p["needs_human_requeued"] = nh_requeued + 1
+                      goal_now = str(p.get("goal") or p.get("title") or "")
+                      hint = "[AUTO-REMEDIATED from needs_human: verify existing code with ops-core/verify.sh and fix only remaining blockers/edge-case tests without deleting working code.]"
+                      if hint not in goal_now:
+                          p["goal"] = (goal_now + " " + hint).strip()
+                      remediated_human += 1
+                      added.append(str(p.get("package") or p.get("app") or p.get("component") or p.get("id")))
               if p.get("status") != "deferred_upstream":
                   continue
               inum = p.get("upstream_issue_number")
@@ -1809,7 +1827,7 @@ jobs:
           pending = [p for p in phases if p.get("status") == "pending"]
           force = os.environ.get("FORCE_AUDIT", "false").lower() == "true"
 
-          if len(pending) > __LOW_WATERMARK__ and not force:
+          if len(pending) > __LOW_WATERMARK__ and not force and remediated_human == 0:
               print(f"Queue healthy with {len(pending)} pending phases (> __LOW_WATERMARK__); no audit synthesis needed.", file=__import__("sys").stderr)
               print("0")
               raise SystemExit(0)
