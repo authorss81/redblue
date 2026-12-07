@@ -1360,7 +1360,7 @@ impl BytecodeVm {
                 crate::wasm::emit(&format!("{}\n", line));
             }
         }
-        result.map(|()| self.outcome.clone())
+        crate::value::collect_then(result.map(|()| self.outcome.clone()))
     }
 
     /// Takes the lines `say` produced, for a caller that wants them rather than
@@ -5546,6 +5546,53 @@ mod globals_only_loop_tests {
             vm.globals.get("out"),
             Some(&Value::list(vec![Value::Number(1.0), Value::Number(2.0)])),
             "each turn's closure must keep its own loop variable"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cycle_collector_tests {
+    use super::*;
+    use std::sync::Weak;
+
+    /// A record whose `self` field holds a closure that captures the record
+    /// again: the same leak the tree-walker test builds, in bytecode's terms.
+    fn self_cycle_record() -> (Value, Weak<Fields>) {
+        let mut record = Value::record(Fields::new());
+        let watch = Arc::downgrade(match record.kind() {
+            ValueKind::Record(fields) => fields,
+            other => panic!("expected a record, got {other:?}"),
+        });
+
+        let mut captured = Fields::new();
+        captured.insert("record".to_string(), record.clone());
+        let body = Arc::new(Vec::<parser::Stmt>::new());
+        let closure = Value::Function(Box::new(FunctionValue::new(
+            "self_cycle".to_string(),
+            Vec::new(),
+            FunctionBody::Statements(body),
+            Arc::new(vec![captured]),
+        )));
+        assert!(record.set_field("self", closure));
+
+        (record, watch)
+    }
+
+    #[test]
+    fn a_run_reclaims_a_cycle_after_its_binding_is_reassigned() {
+        let (record, watch) = self_cycle_record();
+        let mut vm = BytecodeVm::new();
+        vm.seed_binding("leaked", record);
+
+        // The `say` is a non-store instruction, so the previous binding the
+        // store kept for rollback is released before collection runs.
+        let chunk = crate::bytecode::compile_source("set leaked to nothing\nsay \"done\"\n")
+            .expect("source should compile");
+        vm.run(&chunk).expect("the program should run");
+
+        assert!(
+            watch.upgrade().is_none(),
+            "the bytecode VM's end-of-run collection must free a cycle whose only binding was reassigned"
         );
     }
 }

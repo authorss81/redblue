@@ -72,13 +72,10 @@ fn a_reference_cycle_never_reaches_zero() {
     drop(b);
 
     // Both are now unreachable from anything this test holds, yet both are
-    // still alive because each is owned by the other. Nothing in Redblue can
-    // break that, because the language has no reference type and the runtime
-    // has no Weak: grep for `Weak<` under src/ returns nothing.
-    //
-    // The count cannot be read without a Weak handle, and taking one is exactly
-    // the capability Redblue does not have. What IS assertable is that no
-    // strong handle remains, which is the property that makes it unbreakable.
+    // still alive because each is owned by the other. This hand-built `Rc` graph
+    // is the shape reference counting alone cannot free; the shipped runtime
+    // breaks it with `redblue::collect_cycles`, which this scaffolding is not
+    // part of because it is `Rc`, not a Redblue `Value`.
 }
 
 #[test]
@@ -97,8 +94,9 @@ fn a_weak_handle_is_what_would_be_required_and_redblue_has_none() {
     assert_eq!(weak_a.strong_count(), 1, "b still holds a");
     assert_eq!(weak_b.strong_count(), 1, "a still holds b");
 
-    // This is what Redblue cannot do: break the cycle by dropping through weak
-    // references once the strong counts hit zero.
+    // The standard remedy: break the cycle by dropping through weak references
+    // once the strong counts hit zero. The shipped collector reaches the same
+    // outcome by trial deletion instead of by changing the stored edges.
 }
 
 #[test]
