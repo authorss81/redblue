@@ -686,7 +686,15 @@ impl SmallString {
         } else {
             let len = self.inline_len();
             let bytes = unsafe { &self.repr.inline };
-            std::str::from_utf8(&bytes[..len]).expect("inline text is copied from valid UTF-8")
+            // Every constructor copies from a `&str`/`String`, so the live
+            // prefix is valid UTF-8 by construction. Check that invariant in
+            // debug builds and skip the redundant scan in release instead of
+            // adding an abort path to a core accessor.
+            debug_assert!(
+                std::str::from_utf8(&bytes[..len]).is_ok(),
+                "inline text is copied from valid UTF-8"
+            );
+            unsafe { std::str::from_utf8_unchecked(&bytes[..len]) }
         }
     }
 
@@ -1211,7 +1219,10 @@ impl From<Vec<Value>> for SmallList {
 impl From<Shared<Vec<Value>>> for SmallList {
     fn from(items: Shared<Vec<Value>>) -> Self {
         if items.len() <= SMALL_LIST_CAPACITY {
-            SmallList::new((*items).clone())
+            // Fill the inline slots straight from the shared slice. Cloning
+            // into a temporary `Vec` only to copy it into the slots would pay
+            // the very allocation inline storage exists to avoid.
+            SmallList::from_values(items.iter().cloned())
         } else {
             Self::from_arc(items)
         }
