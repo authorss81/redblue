@@ -1794,6 +1794,7 @@ jobs:
               raise SystemExit(0)
 
           phases = data.get("phases", [])
+          added = []
           remediated_human = 0
           for p in phases:
               if p.get("status") == "needs_human":
@@ -1839,7 +1840,6 @@ jobs:
               for p in phases
           }
 
-          added = []
           batch_size = max(6, __LOW_WATERMARK__ * 2)
           if track == "pkg":
               pkg_dir = Path("target-repo/packages")
