@@ -157,7 +157,7 @@ def _failure_diagnostics(repo: str, grouped: dict[str, list[dict[str, Any]]]) ->
         pl = subprocess.run(["gh", "run", "view", rid, "-R", repo, "--log-failed"], capture_output=True, text=True)
         err_lines: list[str] = []
         if pl.returncode == 0 and pl.stdout:
-            needles = ("panicked at", "error: test failed", "test result: FAILED", "::error::", "AssertionError", "Traceback", "FAIL", "error[", "exit code", "HTTP 4", "HTTP 5")
+            needles = ("panicked at", "error: test failed", "test result: FAILED", "::error::", "AssertionError", "Traceback", "FAIL", "error[", "exit code", "HTTP 4", "HTTP 5", "CONFLICT", "Merge conflict", "cannot lock ref", "failed to push", "timed out", "needs_human")
             for ln in pl.stdout.splitlines():
                 if any(k in ln for k in needles):
                     clean = ln.strip()
@@ -165,8 +165,9 @@ def _failure_diagnostics(repo: str, grouped: dict[str, list[dict[str, Any]]]) ->
                         clean = clean[:220] + "..."
                     if clean not in err_lines:
                         err_lines.append(clean)
-                    if len(err_lines) >= 8:
+                    if len(err_lines) >= 10:
                         break
+        has_conflict = any(k in ln for ln in err_lines for k in ("CONFLICT", "Merge conflict", "cannot lock ref", "failed to push"))
         return {
             "repo": repo,
             "workflow": wf,
@@ -178,6 +179,7 @@ def _failure_diagnostics(repo: str, grouped: dict[str, list[dict[str, Any]]]) ->
                 for r in grouped.get(wf, [])[:1]
             ) or (next((r.get("id") for r in grouped.get(wf, []) if r.get("status") == "completed"), None) == run.get("id")),
             "failed_jobs": failed_jobs,
+            "has_merge_or_push_conflict": has_conflict,
             "error_excerpt": err_lines,
         }
 
@@ -213,17 +215,39 @@ def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
                 if age <= 3600:
                     recent_1h += 1
 
+    active_work = []
+    for x in ph:
+        if x.get("status") == "in_progress":
+            claimed_at = x.get("claimed_at")
+            elapsed_s = _duration_secs(claimed_at, now.strftime("%Y-%m-%dT%H:%M:%SZ")) if claimed_at else 0
+            active_work.append({
+                "id": x.get("id"),
+                "target": x.get("package") or x.get("app") or x.get("component"),
+                "type": "hardening" if x.get("is_hardening") else "new",
+                "slice": x.get("slice", 1),
+                "claimed_by": x.get("claimed_by"),
+                "claimed_at": claimed_at,
+                "elapsed": _fmt_secs(elapsed_s) if elapsed_s else "-",
+            })
+
+    hardening_done = sum(1 for x in ph if x.get("status") == "completed" and x.get("is_hardening"))
+    new_done = sum(1 for x in ph if x.get("status") == "completed" and not x.get("is_hardening"))
+
     res: dict[str, Any] = {
         "total": len(ph),
         "counts": counts,
+        "hardening_completed": hardening_done,
+        "new_completed": new_done,
         "completed_last_1h": recent_1h,
         "completed_last_24h": recent_24h,
         "harden_cursor": data.get("harden_cursor"),
+        "active_work": active_work,
         "other": other,
     }
     if item_key:
         slices = Counter(x.get(item_key) for x in ph if x.get(item_key) and x.get("status") == "completed")
         res["unique_completed"] = len(slices)
+        res["total_completed_slices"] = sum(slices.values())
         res["slices_3plus_count"] = sum(1 for v in slices.values() if v >= 3)
         res["slices_10plus_count"] = sum(1 for v in slices.values() if v >= 10)
         res["under_3_slices_count"] = sum(1 for v in slices.values() if v < 3)
@@ -411,10 +435,19 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
         "pkg_completed_before": prev.get("pkg_completed", 0),
         "pkg_completed_now": cur_snap.get("pkg_completed", 0),
         "pkg_completed_delta": pkg_delta,
+        "pkg_new_completed_delta": cur_snap.get("pkg_new_completed", 0) - prev.get("pkg_new_completed", 0),
+        "pkg_hardening_completed_delta": cur_snap.get("pkg_hardening_completed", 0) - prev.get("pkg_hardening_completed", 0),
+        "pkg_total_slices_before": prev.get("pkg_total_slices", 0),
+        "pkg_total_slices_now": cur_snap.get("pkg_total_slices", 0),
+        "pkg_total_slices_delta": cur_snap.get("pkg_total_slices", 0) - prev.get("pkg_total_slices", 0),
+        "pkg_slice_dist_before": prev.get("pkg_slice_dist", {}),
+        "pkg_slice_dist_now": cur_snap.get("pkg_slice_dist", {}),
         "pkg_slices_3plus_delta": cur_snap.get("pkg_slices_3plus", 0) - prev.get("pkg_slices_3plus", 0),
         "app_completed_before": prev.get("app_completed", 0),
         "app_completed_now": cur_snap.get("app_completed", 0),
         "app_completed_delta": cur_snap.get("app_completed", 0) - prev.get("app_completed", 0),
+        "app_hardening_completed_delta": cur_snap.get("app_hardening_completed", 0) - prev.get("app_hardening_completed", 0),
+        "app_total_slices_delta": cur_snap.get("app_total_slices", 0) - prev.get("app_total_slices", 0),
         "app_slices_3plus_delta": cur_snap.get("app_slices_3plus", 0) - prev.get("app_slices_3plus", 0),
         "new_packages_per_hour": round(len(new_pkgs) / hrs, 2) if hrs > 0 else 0.0,
         "pkg_phases_per_hour": round(pkg_delta / hrs, 2) if hrs > 0 else 0.0,
@@ -547,17 +580,32 @@ def main() -> int:
         "rbops_done": rbops_done,
         "rbos_file_count": len(rbos_f),
         "pkg_completed": (pkgs_ph.get("counts") or {}).get("completed", 0),
+        "pkg_new_completed": pkgs_ph.get("new_completed", 0),
+        "pkg_hardening_completed": pkgs_ph.get("hardening_completed", 0),
+        "pkg_total_slices": pkgs_ph.get("total_completed_slices", 0),
+        "pkg_slice_dist": pkgs_ph.get("slice_dist", {}),
         "pkg_slices_3plus": pkgs_ph.get("slices_3plus_count", 0),
         "app_completed": (apps_ph.get("counts") or {}).get("completed", 0),
+        "app_hardening_completed": apps_ph.get("hardening_completed", 0),
+        "app_total_slices": apps_ph.get("total_completed_slices", 0),
         "app_slices_3plus": apps_ph.get("slices_3plus_count", 0),
     }
 
     indexed_pkg_names = {Path(p).stem for p in rbpkg_f if p.startswith("index/") and p.endswith(".json")}
     unindexed_pkgs = sorted(set(pkgs) - indexed_pkg_names)
+    rbos_ph = f_rbos_ph.result() or {}
+    rbos_ph.pop("_slice_map", None)
+    rean_ph = f_rean_ph.result() or {}
+    rean_ph.pop("_slice_map", None)
 
     report = {
         "generated_at": now_iso,
         "delta_since_last_run": _compute_delta(cur_snap, save=not args.no_save),
+        "live_activity": {
+            "rb_packages": pkgs_ph.get("active_work", []),
+            "rb_apps": apps_ph.get("active_work", []),
+            "rbos": rbos_ph.get("active_work", []),
+        },
         "failure_details": failure_details,
         "ecosystem_time_wasted": {
             "total_wasted_time": _fmt_secs(total_wasted_secs),
@@ -612,12 +660,12 @@ def main() -> int:
         "rbos": {
             "file_count": len(rbos_f),
             "commits_24h": f_rbos_c24.result(),
-            "phases": f_rbos_ph.result(),
+            "phases": rbos_ph,
             "workflows": runs_map["rbos_ops"]["grouped"],
         },
         "rean": {
             "lean_proofs": rean_lean,
-            "phases": f_rean_ph.result(),
+            "phases": rean_ph,
             "workflows": runs_map["rean_ops"]["grouped"],
         },
         "rb_ide": {

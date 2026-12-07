@@ -11,6 +11,7 @@
 //! cannot drift back into claiming inline primitives that were never shipped.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -26,9 +27,15 @@ struct CountingAllocator;
 
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static TRACK_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+}
+
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::SeqCst);
+        if TRACK_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::SeqCst);
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -52,6 +59,7 @@ fn edge_reading_a_scalar_does_not_allocate() {
     let flag = Value::YesNo(true);
     let nothing = Value::Nothing();
 
+    TRACK_THIS_THREAD.with(|flag| flag.set(true));
     let before = ALLOCATIONS.load(Ordering::SeqCst);
 
     let number_clone = number.clone();
@@ -64,6 +72,7 @@ fn edge_reading_a_scalar_does_not_allocate() {
     let is_number = matches!(number.kind(), ValueKind::Number(_));
 
     let after = ALLOCATIONS.load(Ordering::SeqCst);
+    TRACK_THIS_THREAD.with(|flag| flag.set(false));
     assert_eq!(
         after, before,
         "reading or cloning a scalar must not touch the allocator"
@@ -88,9 +97,11 @@ fn edge_constructing_a_scalar_still_allocates_the_handle() {
     let _guard = SERIAL
         .lock()
         .expect("the allocation tests share one counter");
+    TRACK_THIS_THREAD.with(|flag| flag.set(true));
     let before = ALLOCATIONS.load(Ordering::SeqCst);
     let number = Value::Number(1.0);
     let after = ALLOCATIONS.load(Ordering::SeqCst);
+    TRACK_THIS_THREAD.with(|flag| flag.set(false));
 
     assert!(
         after > before,
