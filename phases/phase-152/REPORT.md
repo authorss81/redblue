@@ -28,7 +28,7 @@ one allocation (the handle) instead of two.
 | edge_small_list_boundary_and_spill_preserve_order | empty / singleton / boundary / spill |
 | edge_shared_mutation_isolation_inline_and_heap | resource/state: copy-on-write isolation, both storage kinds |
 | edge_short_text_construction_skips_the_string_buffer_allocation | allocation boundary (1 vs 2) |
-| edge_small_list_construction_skips_the_storage_allocation | allocation boundary (1 vs 2) |
+| edge_small_list_construction_skips_the_storage_allocation | allocation boundary: literal iterator path (1) vs pre-phase `Vec` + shared storage (3) |
 | edge_indexing_an_inline_list_out_of_bounds_is_a_clean_error | out_of_bounds: failure is a clean Runtime error |
 | edge_value_kind_keeps_the_pre_phase_footprint | size: one-word `Value` on every target; on 64-bit `ValueKind` 32 B, `Value` 8 B, both payloads 24 B |
 | edge_inline_list_identity_is_keyed_on_the_owning_value_kind | identity: an inline list is keyed on its owning `ValueKind`, stable across handle clones and distinct per value |
@@ -66,8 +66,9 @@ one allocation (the handle) instead of two.
   still compare and mutate with copy-on-write.
 
 ## Known gaps / follow-ups
-- `SmallString::as_str` uses `expect` on bytes that are only ever copied from
-  valid UTF-8; it is unreachable by construction.
+- `SmallString::as_str` trusts the constructors that only copy valid UTF-8:
+  release builds use `str::from_utf8_unchecked`, and a `debug_assert!` validates
+  the invariant in debug builds so the core accessor has no abort path.
 - `SmallList` initializes only the live inline slots; the unused slots are
   `MaybeUninit` padding, so a short list never clones a placeholder `Value` or
   spends atomic refcount traffic on an empty slot.

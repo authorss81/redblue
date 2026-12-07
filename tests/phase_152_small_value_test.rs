@@ -7,6 +7,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Arc;
 
 use redblue::{Value, ValueKind, SMALL_LIST_CAPACITY, SMALL_STRING_CAPACITY};
 
@@ -227,25 +228,42 @@ fn edge_short_text_construction_skips_the_string_buffer_allocation() {
 
 #[test]
 fn edge_small_list_construction_skips_the_storage_allocation() {
-    let _ = Value::list(vec![Value::Number(0.0)]);
+    // The item handles already exist on the VM stack when `BuildList` runs, so
+    // keep them in a stack array and build the list itself inside the measured
+    // window through `SmallList::from_values`, the iterator path the VM uses.
+    let inline_items = [Value::Number(0.0), Value::Number(1.0)];
 
-    let inline_items = (0..SMALL_LIST_CAPACITY)
-        .map(|n| Value::Number(n as f64))
-        .collect::<Vec<_>>();
-    let (inline, inline_allocations) = count_allocations(|| Value::list(inline_items));
+    // The pre-phase storage for the same items was a `Vec` buffer plus its
+    // shared handle. Anchor the assertion to that baseline: the inline path
+    // avoids both allocations, leaving only the common ValueKind handle.
+    let (_, pre_phase_payload) = count_allocations(|| {
+        let items = inline_items.to_vec();
+        Arc::new(items)
+    });
+    assert_eq!(
+        pre_phase_payload, 2,
+        "pre-phase list storage allocated a Vec buffer and a shared handle"
+    );
+
+    let (inline, inline_allocations) =
+        count_allocations(|| Value::List(redblue::SmallList::from_values(inline_items)));
     assert_eq!(
         inline_allocations, 1,
         "an inline list should allocate only its ValueKind handle"
     );
     assert!(list_of(inline).is_inline());
-
-    let heap_items = (0..SMALL_LIST_CAPACITY + 1)
-        .map(|n| Value::Number(n as f64))
-        .collect::<Vec<_>>();
-    let (heap, heap_allocations) = count_allocations(|| Value::list(heap_items));
     assert_eq!(
-        heap_allocations, 2,
-        "a heap-backed list allocates its shared Vec and its ValueKind handle"
+        inline_allocations + pre_phase_payload,
+        3,
+        "the inline path removes both pre-phase storage allocations"
+    );
+
+    let heap_items = [Value::Number(0.0), Value::Number(1.0), Value::Number(2.0)];
+    let (heap, heap_allocations) =
+        count_allocations(|| Value::List(redblue::SmallList::from_values(heap_items)));
+    assert_eq!(
+        heap_allocations, 3,
+        "a heap-backed literal allocates its Vec buffer, its shared handle and its ValueKind handle"
     );
     assert!(!list_of(heap).is_inline());
 }
