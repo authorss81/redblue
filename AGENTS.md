@@ -302,6 +302,7 @@ When Phase 130 lands on `main`, the ecosystem expands beyond the core compiler i
 > - **Redistribute API keys once orgs are restored**: Re-run `.\scripts\setup_org_secrets.ps1` **without `-ActiveOnly`** (and excluding paused `authorss81/rb-packages-ops`) so keys spread across the restored `rb-pkg-*` / `rb-apps-org` organizations instead of staying concentrated on `rb-packages-ops` / `rb-lean`.
 > - Reclaim those 8 `authorss81` runner slots for `rbops` / `rbos-ops` / `rb-apps-ops`, and let the restored domain orgs take over package generation at full 18-worker-per-org parallelism.
 > - **Progress Reporting & Production-Readiness Audit Rule:** Whenever reporting progress, ALWAYS run `python scripts/ecosystem_progress.py` (which groups runs per workflow so queued/parallel jobs never mask failures, reports durations, lists all developed package names, checks `< 3` and `< 10` slices, and randomly inspects packages & slices). Simultaneously inspect any failures or edge-case gaps and assess whether inspected packages are genuinely production-ready (reporting why if any are not).
+> - **Immediate Root-Cause Fix Rule:** Whenever a failure is found while checking progress (in `failure_details`, CI, release, nightly sweeps, or worker/auditor runs), immediately investigate and fix its root cause right then rather than only reporting it — unless it is an out-of-scope compiler-core bug that belongs in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` or requires a blocked external action.
 
 
 ## Resources

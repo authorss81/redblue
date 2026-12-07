@@ -169,10 +169,14 @@ set copy.text to "changed"
 [original.text, copy.text]"#,
     )
     .expect("an object field write should run");
+    let expected_joined = std::path::PathBuf::from("a")
+        .join("b")
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
         result,
         Value::list(vec![
-            Value::Text("a/b".to_string()),
+            Value::Text(expected_joined),
             Value::Text("changed".to_string())
         ]),
         "setting a field on a cloned object must not mutate the original"

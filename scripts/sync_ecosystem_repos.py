@@ -1954,10 +1954,16 @@ jobs:
                       leased_names = {p.stem for p in Path("rb-pkg/leases").glob("*.json")} if Path("rb-pkg/leases").exists() else set()
                       all_taken = existing_targets | existing_dirs | indexed_names | leased_names
                       def stem_of(n):
-                          for suf in ("_parser", "_parse", "_validator", "_validate", "_checksum", "_similarity", "s"):
-                              if n.endswith(suf) and len(n) > len(suf) + 3:
-                                  return n[:-len(suf)]
-                          return n
+                          tok_map = {"sim": "similarity", "qs": "querystring", "tmpl": "template", "cfg": "config", "enc": "encode", "dec": "decode", "fmt": "format", "util": "utils"}
+                          drop_sufs = {"parse", "parser", "validate", "validator", "match", "matcher", "checksum", "similarity", "sieve", "codec", "encode", "decode", "format", "formatter", "builder", "utils", "helper", "helpers"}
+                          raw = n.lower().replace("-", "_").replace("query_string", "querystring")
+                          toks = [tok_map.get(t, t) for t in raw.split("_") if t]
+                          if len(toks) > 1:
+                              core = [t[:-1] if len(t) > 3 and t.endswith("s") and not t.endswith("ss") else t for t in toks if t not in drop_sufs]
+                              if not core:
+                                  core = toks
+                              return "".join(sorted(core))
+                          return raw
                       taken_stems = {stem_of(x) for x in all_taken}
                       for it in items:
                           if not isinstance(it, dict):

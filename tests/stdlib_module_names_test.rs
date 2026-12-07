@@ -1242,7 +1242,7 @@ fn every_module_the_documents_name_answers_a_call() {
     let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/p50names");
     std::fs::create_dir_all(&scratch).expect("scratch directory");
     std::fs::write(scratch.join("exists_probe.rb"), "say 1\n").expect("the file is written");
-    let scratch = scratch.display().to_string();
+    let scratch = scratch.to_string_lossy().replace('\\', "/");
 
     // The server that answers the `network` program. Started before the table so
     // its address can be interpolated into it, and joined after every program
