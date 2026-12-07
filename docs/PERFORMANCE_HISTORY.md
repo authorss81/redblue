@@ -22,6 +22,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | **074** | *Chained Hash Interning Table* | Self-hosted compilation of `bootstrap/compiler.rb` | 147.34s | 70.07s | **$2.10\times$** | **+52.4% faster** | `cmp timed-old-out.rbc timed-new-out.rbc` $\rightarrow$ **identical** |
 | **149** | *Value Layout Compression* | `rb-bench` allocation-heavy suite (`fib`, `primes`, `concat`, `lex`) | 12.643 ms (sum of medians) | 11.715 ms (sum of medians) | **$1.08\times$ ratio of summed medians** (per-workload median $1.05\times$) | **+7.9% summed; +4.8% median; `concat` −3.6% (regressed)** | Full suite green; `cmp` pre/post `rb compile examples/fizzbuzz.rb` $\rightarrow$ **identical** |
 | **150** | *Bytecode Constant Folding & Literal-Branch Pruning* | 20,000 literal-arithmetic statements (compile) and a 300,000-iteration literal loop (run) | 49.024 ms compile / 391.565 ms run | 43.613 ms compile / 214.444 ms run | **$1.12\times$ compile; $1.83\times$ run** | compile **+11.0%**; run **+45.2%** | Loop output unchanged; stage 1 vs stage 2 `cmp` $\rightarrow$ **identical** |
+| **151** | *Inline Caches for Record Property Sites* | 4,000,000 reads of a 200-field record through `rb vm` | 1.87 s | 1.66 s | **$1.13\times$** | **+11.2% faster** | Bytecode byte-identical; all record/property tests green |
 | **173** | *Inline Caching & Hidden Classes* | Property access on objects & records (`p.x + p.y`) | *Pending S17* | *Pending S17* | Target: $\ge 4.0\times$ | Target: $+75.0\%$ | Shape transition tree identical |
 | **174** | *Monomorphic Unboxing* | Tight numeric loops & arithmetic (`sum`, `fib`, `primes`) | *Pending S17* | *Pending S17* | Target: $\ge 5.0\times$ | Target: $+80.0\%$ | Exact IEEE-754 / integer parity |
 | **175** | *Escape Analysis & SRA* | Temporary record allocations & point math | *Pending S17* | *Pending S17* | Target: $\ge 3.0\times$ | Target: $+66.7\%$ | Zero heap allocation in loop |
@@ -245,4 +246,42 @@ When executing any optimization phase, the agent must adhere to the following pr
   target/release/rb run bootstrap/compiler.rb /tmp/rb150/compile_2000.rb /tmp/rb150/m2000-stage2.rbc
   cmp /tmp/rb150/m2000-stage1.rbc /tmp/rb150/m2000-stage2.rbc && echo identical
   # identical (both files 96035 bytes)
+  ```
+
+### Phase 151: Inline Caches for Record Property Sites
+* **Optimization Mechanism**: `LOAD_PROPERTY` keeps a direct-mapped, per-VM
+  table of up to four record shapes per site. A hit is a slot mask, a site-key
+  compare and one `IndexMap::get_index`, so it no longer hashes the field name
+  on every read. A shape miss (storage copied by `Arc::make_mut`, a different
+  record, or a key that moved) falls back to the dynamic lookup and re-learns
+  the offset; a missing field is never cached.
+* **Hardware**: AMD EPYC 7763 (4 vCPU visible), Linux 7.0.0-1020-azure,
+  x86_64, `rustc 1.100.1`, release build (`cargo build --release --bin rb`).
+* **Base tree**: `6cbc444` built beside the current tree with the same `rustc`.
+  Both binaries are warmed once; five runs alternate the order of the two sides
+  and the figures are per-side medians.
+* **Workload**: a record with 200 fields (`f0` … `f199`) and a
+  `repeat 100000 times` loop whose body reads `p.f199` 40 times, precompiled by
+  each side to its own `.rbc` and run with `rb vm` so parse/compile time is
+  excluded (4,000,000 dynamic property reads).
+* **Wall-clock (median of five runs, same machine)**:
+
+  | Workload | Base runs (s) | Current runs (s) | Median before | Median after | Speedup |
+  | :--- | :--- | :--- | ---: | ---: | ---: |
+  | 4,000,000 reads of `p.f199` | 1.87, 1.88, 1.86, 1.86, 1.91 | 1.66, 1.66, 1.66, 1.68, 1.77 | 1.87 s | 1.66 s | $1.13\times$ |
+* **Semantic Invariant**: the optimized binary prints the same result as the
+  base, the `.rbc` files are byte-identical (`cmp` reports no difference), and
+  the record/property suites plus `phase_151_inline_cache_test` stay green.
+* **Reproduction**:
+  ```bash
+  python3 - <<'PY'
+  fields = ", ".join(f"f{i}: {i}" for i in range(200))
+  body = "\n".join("    set total to total + p.f199" for _ in range(40))
+  open('target/tmp/ic_bench4.rb', 'w').write(
+      f"set p to {{{fields}}}\nset total to 0\nrepeat 100000 times\n{body}\nend\nsay total\n")
+  PY
+  target/tmp/rb-before compile target/tmp/ic_bench4.rb -o target/tmp/bench-before.rbc
+  target/tmp/rb-after  compile target/tmp/ic_bench4.rb -o target/tmp/bench-after.rbc
+  target/tmp/rb-before vm target/tmp/bench-before.rbc
+  target/tmp/rb-after  vm target/tmp/bench-after.rbc
   ```

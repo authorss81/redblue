@@ -391,6 +391,91 @@ struct ObjectPending {
     methods: Fields,
 }
 
+/// How many record shapes one `LOAD_PROPERTY` site remembers.
+///
+/// One way is enough for a monomorphic site; a site inside a loop that reads two
+/// record types in turn is polymorphic and needs one entry per shape before it
+/// starts evicting. Four covers the common cases without letting a site that
+/// sees many shapes grow without bound.
+const INLINE_CACHE_WAYS: usize = 4;
+
+/// How many property sites the direct-mapped cache table holds.
+///
+/// A power of two so the slot is a mask, not a division. Two sites that hash to
+/// one slot evict each other and simply miss; the lookup is still correct
+/// because the site key and the cached offset are both checked.
+const INLINE_CACHE_SLOTS: usize = 256;
+
+/// One cached field offset for one record shape at one property site.
+#[derive(Clone, Copy)]
+struct PropertyCacheEntry {
+    /// The identity of the record's field storage. A shape whose storage was
+    /// copied by `Arc::make_mut` has a new identity, so it misses and is
+    /// re-learned rather than being trusted.
+    shape: usize,
+    /// The index the field occupies in that storage at the time it was cached.
+    index: usize,
+}
+
+/// The shapes one `LOAD_PROPERTY` site has seen, and where its field was.
+#[derive(Clone)]
+struct PropertyCache {
+    /// The chunk and constant that name this site's field. A different pair in
+    /// the same slot is a collision and is replaced rather than merged.
+    site: (usize, u32),
+    entries: [PropertyCacheEntry; INLINE_CACHE_WAYS],
+    /// How many of `entries` are live.
+    len: usize,
+    /// The entry a fifth shape replaces.
+    next: usize,
+}
+
+impl PropertyCache {
+    fn new(site: (usize, u32)) -> Self {
+        Self {
+            site,
+            entries: [PropertyCacheEntry { shape: 0, index: 0 }; INLINE_CACHE_WAYS],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    fn position(&self, shape: usize) -> Option<usize> {
+        self.entries[..self.len]
+            .iter()
+            .position(|entry| entry.shape == shape)
+    }
+
+    fn insert(&mut self, shape: usize, index: usize) {
+        if let Some(position) = self.position(shape) {
+            self.entries[position].index = index;
+        } else if self.len < INLINE_CACHE_WAYS {
+            self.entries[self.len] = PropertyCacheEntry { shape, index };
+            self.len += 1;
+        } else {
+            let slot = self.next % INLINE_CACHE_WAYS;
+            self.entries[slot] = PropertyCacheEntry { shape, index };
+            self.next = (self.next + 1) % INLINE_CACHE_WAYS;
+        }
+    }
+
+    fn remove(&mut self, shape: usize) {
+        if let Some(position) = self.position(shape) {
+            self.entries[position] = self.entries[self.len - 1];
+            self.len -= 1;
+        }
+    }
+}
+
+/// The direct-mapped slot for one property site.
+fn property_cache_slot(site: (usize, u32)) -> usize {
+    let (chunk, arg) = site;
+    ((chunk >> 4)
+        .wrapping_mul(0x9E37_79B9)
+        .wrapping_add((arg as usize).wrapping_mul(0x85EB_CA6B)))
+        & (INLINE_CACHE_SLOTS - 1)
+}
+
 /// One `object` declaration, after its parent has been merged into it.
 #[derive(Clone)]
 struct ObjectType {
@@ -953,6 +1038,15 @@ pub struct BytecodeVm {
     /// Where each running import began in [`BytecodeVm::import_undo_log`],
     /// outermost first.
     import_marks: Vec<usize>,
+    /// The inline caches for `LOAD_PROPERTY`, keyed by the chunk and constant
+    /// that name the field. A record's field offset is learned on the first read
+    /// and reused until the record's storage identity changes.
+    property_caches: Vec<Option<PropertyCache>>,
+    /// How many property reads a cache served, for the phase's tests and any
+    /// caller that wants to see the cache working.
+    inline_cache_hits: usize,
+    /// How many property reads fell back to the dynamic lookup.
+    inline_cache_misses: usize,
 }
 
 impl Default for BytecodeVm {
@@ -1037,6 +1131,9 @@ impl BytecodeVm {
             pending_stores: Vec::new(),
             import_undo_log: Vec::new(),
             import_marks: Vec::new(),
+            property_caches: vec![None; INLINE_CACHE_SLOTS],
+            inline_cache_hits: 0,
+            inline_cache_misses: 0,
         }
     }
 
@@ -1215,6 +1312,12 @@ impl BytecodeVm {
         self.guards.clear();
         self.stack.clear();
         self.pending_objects.clear();
+        // A cache entry names a chunk by its address, and the chunk a previous
+        // run used may be gone by now. Nothing learnt from another program is
+        // valid here, so the caches start empty and the counters with them.
+        self.property_caches.fill(None);
+        self.inline_cache_hits = 0;
+        self.inline_cache_misses = 0;
         self.locals.truncate(1);
         for value in self.globals.values() {
             reset_caches(value);
@@ -1269,6 +1372,19 @@ impl BytecodeVm {
         self.output_bytes = 0;
         self.output_full = false;
         std::mem::take(&mut self.output)
+    }
+
+    /// How many `LOAD_PROPERTY` executions the inline caches served since the
+    /// last [`BytecodeVm::run`] began, for a caller that wants to see a
+    /// repeated field read hit.
+    pub fn inline_cache_hits(&self) -> usize {
+        self.inline_cache_hits
+    }
+
+    /// How many `LOAD_PROPERTY` executions fell back to the dynamic field
+    /// lookup since the last [`BytecodeVm::run`] began.
+    pub fn inline_cache_misses(&self) -> usize {
+        self.inline_cache_misses
     }
 
     /// Charges `bytes` to the buffered `say` output, failing once one program's
@@ -2323,14 +2439,7 @@ impl BytecodeVm {
                 self.advance(frame);
                 Ok(())
             }
-            Opcode::LoadProperty => {
-                let object = self.pop()?;
-                let field = self.constant_text(instruction.arg)?;
-                let value = runtime::property(self.span(), object, &field)?;
-                self.push(value);
-                self.advance(frame);
-                Ok(())
-            }
+            Opcode::LoadProperty => self.load_property(instruction, frame),
             Opcode::SetProperty => self.set_property(instruction, frame),
             Opcode::Index => {
                 let index_value = self.pop()?;
@@ -3368,6 +3477,89 @@ impl BytecodeVm {
     }
 
     // -- properties ---------------------------------------------------------
+
+    /// `LOAD_PROPERTY`: reads a field through the site's inline cache.
+    ///
+    /// The uncached path hashed the field name against the record's `IndexMap`
+    /// on every execution. Here a record's storage identity and the field's
+    /// offset are remembered per site, and a hit is one index lookup plus a key
+    /// check. The check is what makes a stale offset harmless: if the field at
+    /// the remembered index is no longer the one the site names, the read falls
+    /// back to the dynamic lookup and re-learns the offset.
+    fn load_property(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
+        let object = self.pop()?;
+        let field = self.constant_text(instruction.arg)?;
+        let chunk = Arc::as_ptr(&self.frames[frame].chunk) as usize;
+        let value = self.cached_property((chunk, instruction.arg), object, &field)?;
+        self.push(value);
+        self.advance(frame);
+        Ok(())
+    }
+
+    /// The field `field` of `object`, through the cache at `site`.
+    ///
+    /// Only records and the path-like objects [`runtime::property`] treats as
+    /// records are cacheable. Every other receiver goes through the uncached
+    /// function, which is what keeps its exact `Cannot access property on
+    /// non-object` failure and the date/duration property set unchanged.
+    fn cached_property(&mut self, site: (usize, u32), object: Value, field: &str) -> Result<Value> {
+        let (fields, shape) = match object.kind() {
+            ValueKind::Record(fields) => (fields, Arc::as_ptr(fields) as usize),
+            ValueKind::Object(object_value) => {
+                if crate::path::object_text(&object_value.name, &object_value.fields).is_none() {
+                    return runtime::property(self.span(), object, field);
+                }
+                (
+                    &object_value.fields,
+                    Arc::as_ptr(&object_value.fields) as usize,
+                )
+            }
+            _ => return runtime::property(self.span(), object, field),
+        };
+
+        let slot = property_cache_slot(site);
+        let hit = match self.property_caches[slot].as_ref() {
+            Some(cache) if cache.site == site => cache.position(shape).and_then(|position| {
+                let entry = cache.entries[position];
+                fields.get_index(entry.index).and_then(|(key, value)| {
+                    if key == field {
+                        Some(value.clone())
+                    } else {
+                        None
+                    }
+                })
+            }),
+            _ => None,
+        };
+        if let Some(value) = hit {
+            self.inline_cache_hits += 1;
+            return Ok(value);
+        }
+
+        self.inline_cache_misses += 1;
+        let value = fields.get(field).cloned().unwrap_or(Value::Nothing());
+        match fields.get_index_of(field) {
+            Some(index) => {
+                let cache =
+                    self.property_caches[slot].get_or_insert_with(|| PropertyCache::new(site));
+                if cache.site != site {
+                    *cache = PropertyCache::new(site);
+                }
+                cache.insert(shape, index);
+            }
+            // A missing field has no offset to remember. Drop any entry for
+            // this shape that was learnt before the field went away, so the
+            // next read does not keep trying a stale index.
+            None => {
+                if let Some(cache) = self.property_caches[slot].as_mut() {
+                    if cache.site == site {
+                        cache.remove(shape);
+                    }
+                }
+            }
+        }
+        Ok(value)
+    }
 
     /// `SET_PROPERTY`: writes a field back to the binding its name denotes.
     fn set_property(&mut self, instruction: Instruction, frame: usize) -> Result<()> {

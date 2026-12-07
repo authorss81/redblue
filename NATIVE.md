@@ -40,7 +40,7 @@ components it would consume, with the reason each is or is not reusable.
 | Chunk, block, instruction and constant types | `src/bytecode/format.rs:244` (`Chunk`), `src/bytecode/format.rs:222` (`Block`), `src/bytecode/format.rs:158` (`Instruction`), `src/bytecode/format.rs:111` (`Constant`) | **Yes.** This is the in-memory IR a backend would translate. |
 | Encoder and decoder | `src/bytecode/format.rs:290` (`encode`), `src/bytecode/format.rs:308` (`decode`), version at `src/bytecode/format.rs:81` | **Yes, but should be left alone for the first backend.** The decoder is strict about the version and refuses anything it does not know. |
 | Disassembler | `src/bytecode/disasm.rs:102` (`render`), `src/bytecode/disasm.rs:35` (`render_compact`) | **Yes.** It is a pure function of a chunk and is useful for differential testing the backend's input. |
-| Bytecode VM | `src/bytecode/vm.rs:761` (`BytecodeVm`), `src/bytecode/vm.rs:1209` (`run`), `src/bytecode/vm.rs:4070` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
+| Bytecode VM | `src/bytecode/vm.rs:846` (`BytecodeVm`), `src/bytecode/vm.rs:1308` (`run`), `src/bytecode/vm.rs:4262` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
 | Tree-walking VM | `src/interpreter.rs:432` (`Vm`), `src/interpreter.rs:1880` (`run`), `src/interpreter.rs:1971` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
 | Runtime operations | `src/runtime.rs:371` (`binary_op`), `src/runtime.rs:317` (`index`), `src/runtime.rs:256` (`property`), `src/runtime.rs:3432` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
 | Value model | `src/value.rs:419` (`Value`), `src/value.rs:21` (`Fields`), `src/value.rs:37` (`Captured`), `src/value.rs:48` (`FunctionBody`), `src/value.rs:85` (`FunctionValue`), `src/value.rs:575` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
@@ -67,7 +67,7 @@ A realistic first backend has this pipeline:
    and edges.
 3. **Lower the operand stack to SSA or virtual registers.** Every opcode has a
    documented stack effect; the existing VM interprets it with an operand stack
-   (`src/bytecode/vm.rs:1209`). A backend needs stack-to-SSA conversion and
+   (`src/bytecode/vm.rs:1308`). A backend needs stack-to-SSA conversion and
    liveness.
 4. **Resolve names, or accept hash lookups.** The compiler emits names on
    purpose (`src/bytecode/codegen.rs:7`). The VM resolves them against captured
@@ -81,7 +81,7 @@ A realistic first backend has this pipeline:
    same line number, same step-budget point, same catchability, same record order,
    same Unicode handling.
 7. **Add an execution command and a differential test.** The cheapest proof is
-   that the native path and `src/bytecode/vm.rs:1209` produce identical output
+   that the native path and `src/bytecode/vm.rs:1308` produce identical output
    and identical failures over `corpus/` (370 programs as of this study),
    `examples/` (7 programs), `modules/`, and `bootstrap/compiler.rb`.
 
@@ -122,7 +122,7 @@ language documents.
 ### 3. The IR is stack bytecode, not SSA, and jumps are block-local
 
 The VM is a stack machine with explicit frames, operand stacks, loop sites and
-handler stacks (`src/bytecode/vm.rs:761`, `src/bytecode/vm.rs:1209`). Bytecode instructions carry
+handler stacks (`src/bytecode/vm.rs:846`, `src/bytecode/vm.rs:1308`). Bytecode instructions carry
 jump targets that are valid only inside their own block.
 
 **Cost:** the backend needs a real CFG builder, stack-height analysis, SSA
@@ -150,7 +150,7 @@ builtins. That is where the design effort goes, not into instruction selection.
 Redblue promises exact error kinds and messages, catchable runtime failures,
 `finally` ordering, `might fail`, record insertion order, deterministic
 disassembly, and resource limits. The bytecode VM already charges one step per
-statement (`src/bytecode/vm.rs:1425`) so both engines stop at the same point.
+statement (`src/bytecode/vm.rs:1541`) so both engines stop at the same point.
 The self-hosted fixed point is byte-for-byte (`docs/BOOTSTRAP.md:16`).
 
 **Cost:** the native backend must instrument statement boundaries or prove it
@@ -279,7 +279,7 @@ Reasoning that bounds the range:
   variants and numbers are `f64` (`src/value.rs:419`). Without type feedback,
   unboxing or shape checks, native code still performs dynamic tests. The
   performance history already separates these: the roadmap's target of at least
-  15x at phase 178 (`docs/PERFORMANCE_HISTORY.md:30`) is for the full
+  15x at phase 178 (`docs/PERFORMANCE_HISTORY.md:31`) is for the full
   monomorphic/JIT stack, not for a baseline code generator.
 - **The project's own comparison table bounds the ambition.** It describes
   Redblue as about 15x to 30x slower than native Rust on pure compute loops
