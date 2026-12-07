@@ -1270,6 +1270,13 @@ jobs:
           phases = data.get("phases", [])
           changed = False
           for p in phases:
+              # Concurrency guarantees no prior worker.yml run is active during prepare,
+              # so any phase left in_progress is an orphan from a crashed/cancelled run.
+              if p.get("status") == "in_progress":
+                  p["status"] = "pending"
+                  p.pop("claimed_by", None)
+                  p.pop("claimed_at", None)
+                  changed = True
               if p.get("status") != "deferred_upstream":
                   continue
               inum = p.get("upstream_issue_number")
@@ -1336,7 +1343,7 @@ jobs:
     needs: [prepare]
     if: needs.prepare.outputs.should_run == 'true' && needs.prepare.outputs.worker_count != '0'
     runs-on: ubuntu-latest
-    timeout-minutes: 130
+    timeout-minutes: 330
     strategy:
       max-parallel: __MAX_WORKERS__
       fail-fast: false
@@ -1346,6 +1353,10 @@ jobs:
     steps:
       - name: Checkout Ops Repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Record Job Start Time
+        id: job_timer
+        run: echo "start_epoch=$(date -u +%s)" >> "$GITHUB_OUTPUT"
 
       - name: Install System Utilities & OpenCode CLI (>= 1.18.0)
         run: |
@@ -1405,147 +1416,7 @@ __INSTALL_LEAN4__
           git -C target-repo config user.email "rbops-bot@users.noreply.github.com"
           echo "can_push=${{ needs.prepare.outputs.push_ready }}" >> "$GITHUB_OUTPUT"
 __CLONE_RB_PKG__
-      - name: Bind Dedicated OpenCode Key & Run Dispatch
-        env:
-          K1: ${{ secrets.OPENCODE_KEY_1 }}
-          K2: ${{ secrets.OPENCODE_KEY_2 }}
-          K3: ${{ secrets.OPENCODE_KEY_3 }}
-          K4: ${{ secrets.OPENCODE_KEY_4 }}
-          K5: ${{ secrets.OPENCODE_KEY_5 }}
-          K6: ${{ secrets.OPENCODE_KEY_6 }}
-          K7: ${{ secrets.OPENCODE_KEY_7 }}
-          K8: ${{ secrets.OPENCODE_KEY_8 }}
-          K9: ${{ secrets.OPENCODE_KEY_9 }}
-          K10: ${{ secrets.OPENCODE_KEY_10 }}
-          K11: ${{ secrets.OPENCODE_KEY_11 }}
-          K12: ${{ secrets.OPENCODE_KEY_12 }}
-          K13: ${{ secrets.OPENCODE_KEY_13 }}
-          K14: ${{ secrets.OPENCODE_KEY_14 }}
-          K15: ${{ secrets.OPENCODE_KEY_15 }}
-          K16: ${{ secrets.OPENCODE_KEY_16 }}
-          K17: ${{ secrets.OPENCODE_KEY_17 }}
-          K18: ${{ secrets.OPENCODE_KEY_18 }}
-          K19: ${{ secrets.OPENCODE_KEY_19 }}
-          K20: ${{ secrets.OPENCODE_KEY_20 }}
-          FORCED_PHASE: ${{ github.event.inputs.phase_id }}
-          OPS_REPO_SLUG: ${{ github.repository }}
-          UPSTREAM_ISSUE_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
-        run: |
-          VAR="K${{ matrix.worker_id }}"
-          export OPENCODE_API_KEY="$(printf '%s' "${!VAR:-}" | tr -dc '\041-\176')"
-          [ -n "$OPENCODE_API_KEY" ] || { echo "No API key bound for slot ${{ matrix.worker_id }}"; exit 1; }
-          export WORKER_ID="worker-${{ matrix.worker_id }}"
-          export WORKER_INDEX=$(( ${{ matrix.worker_id }} - 1 ))
-          export ORG_NAME="__ORG_NAME__"
-          export TARGET_REPO="$PWD/target-repo"
-          export RB_PKG_DIR="$PWD/rb-pkg"
-          chmod +x ops-core/dispatch.sh ops-core/verify.sh
-          if [ -n "$FORCED_PHASE" ] && [ "${{ matrix.worker_id }}" -eq 1 ]; then
-            ops-core/dispatch.sh run "$FORCED_PHASE"
-          else
-            ops-core/dispatch.sh tick
-          fi
-
-      - name: Land Target & Ops State Changes
-        if: always()
-        env:
-          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
-          DEPLOY_KEY: ${{ secrets.TARGET_DEPLOY_KEY || secrets.REDBLUE_DEPLOY_KEY }}
-        run: |
-          PUSHED_TARGET=true
-          if [ "${{ steps.target_git.outputs.can_push }}" = "true" ]; then
-            if [ -n "${DEPLOY_KEY:-}" ]; then
-              mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
-              SSHKEY="$HOME/.ssh/target_key"
-              if printf '%s' "$DEPLOY_KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
-                printf '%s' "$DEPLOY_KEY" > "$SSHKEY"
-              else
-                printf '%s' "$DEPLOY_KEY" | base64 -d > "$SSHKEY"
-              fi
-              chmod 600 "$SSHKEY"
-              printf '%s\\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$HOME/.ssh/known_hosts_rb"
-              export GIT_SSH_COMMAND="ssh -i $SSHKEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_rb -o StrictHostKeyChecking=yes"
-              git -C target-repo remote set-url origin "git@github.com:__TARGET_REPO__.git"
-            elif [ -n "${CROSS_TOKEN:-}" ]; then
-              git -C target-repo remote set-url origin "https://x-access-token:${CROSS_TOKEN}@github.com/__TARGET_REPO__.git"
-            fi
-            git -C target-repo add -A
-            if ! git -C target-repo diff --cached --quiet; then
-              git -C target-repo commit -m "feat(__ORG_NAME__): worker-${{ matrix.worker_id }} delivery [skip ci]"
-              git -C target-repo pull --rebase origin main || true
-              git -C target-repo push origin main || PUSHED_TARGET=false
-            fi
-            rm -f "$HOME/.ssh/target_key" 2>/dev/null || true
-          else
-            git -C target-repo add -A
-            if ! git -C target-repo diff --cached --quiet; then
-              git -C target-repo diff --cached > "work-worker-${{ matrix.worker_id }}.patch" || true
-              PUSHED_TARGET=false
-              echo "::warning::Target changes captured in work-worker-${{ matrix.worker_id }}.patch because GH_PAT / TARGET_DEPLOY_KEY is missing; phase will remain pending instead of falsely marking completed."
-            fi
-          fi
-
-          OUTCOME_FILE="logs/worker-${{ matrix.worker_id }}.outcome.json"
-          if [ -f "$OUTCOME_FILE" ]; then
-            OUT_ST=$(jq -r '.status // "update"' "$OUTCOME_FILE" 2>/dev/null || echo "update")
-            T_NAME=$(jq -r '.target_name // ""' "$OUTCOME_FILE" 2>/dev/null || true)
-            C_ID=$(jq -r '.concept_id // ""' "$OUTCOME_FILE" 2>/dev/null || true)
-            T_TITLE=$(jq -r '.title // ""' "$OUTCOME_FILE" 2>/dev/null || true)
-            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" = "true" ] && [ "__TRACK__" = "pkg" ] && [ -n "$T_NAME" ] && [ -d "rb-pkg/scripts" ]; then
-              SRC_HASH=$(find "target-repo/packages/${T_NAME}/src" -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 || echo "none")
-              chmod +x rb-pkg/scripts/*.sh || true
-              for rtry in 1 2 3 4 5; do
-                git -C rb-pkg fetch origin main >/dev/null 2>&1 || true
-                git -C rb-pkg reset --hard origin/main >/dev/null 2>&1 || true
-                if [ -n "$C_ID" ]; then
-                  rb-pkg/scripts/register_capability.sh "$C_ID" "__ORG_NAME__" "$T_NAME" "$T_TITLE" || true
-                  git -C rb-pkg add capabilities/ || true
-                fi
-                rb-pkg/scripts/register_package.sh "$T_NAME" "__ORG_NAME__" "0.1.0" "$SRC_HASH" && break || true
-                sleep 2
-              done
-            fi
-            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" != "true" ]; then
-              echo "::warning::Skipping phases.json completed transition because target push did not land."
-            else
-              git config user.name "rbops-bot"
-              git config user.email "rbops-bot@users.noreply.github.com"
-              for attempt in 1 2 3 4 5; do
-                git checkout -- phases.json || true
-                git pull --rebase origin main || true
-                python3 - "$OUTCOME_FILE" <<'PY'
-          import json, sys
-          from pathlib import Path
-          out = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          pfile = Path("phases.json")
-          data = json.loads(pfile.read_text(encoding="utf-8"))
-          for p in data.get("phases", []):
-              if p.get("id") == out.get("phase_id"):
-                  p["status"] = out["status"]
-                  p["attempts"] = out.get("attempts", p.get("attempts", 0))
-                  if "reopened_count" in out:
-                      p["reopened_count"] = out["reopened_count"]
-                  if out.get("upstream_issue_number"):
-                      p["upstream_issue_number"] = out["upstream_issue_number"]
-                  if out.get("upstream_issue_url"):
-                      p["upstream_issue_url"] = out["upstream_issue_url"]
-          data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
-          data["completed"] = sum(1 for p in data.get("phases", []) if p.get("status") == "completed")
-          pfile.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
-          PY
-                git add phases.json
-                if ! git diff --cached --quiet; then
-                  git commit -m "chore(phases): record worker-${{ matrix.worker_id }} (${OUT_ST}) [skip ci]" || true
-                  if git push origin main; then
-                    break
-                  fi
-                  sleep 2
-                else
-                  break
-                fi
-              done
-            fi
-          fi
+__WORKER_ROUNDS__
 
       - name: Upload Worker Logs & Patch Artifacts
         if: always()
@@ -1584,9 +1455,251 @@ __CLONE_RB_PKG__
             gh workflow run worker.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auto-retrigger dispatch failed (check GH_PAT)."
           fi
 """
+    rounds_list: list[str] = []
+    for rnd in range(1, 5):
+        forced_env = "          FORCED_PHASE: ${{ github.event.inputs.phase_id }}\n" if rnd == 1 else "          FORCED_PHASE: \"\"\n"
+        rounds_list.append(f"""      - name: Claim Next Phase & Reset Workspace (Round {rnd})
+        id: claim_{rnd}
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{{{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}}}
+          MATRIX_WORKER_ID: ${{{{ matrix.worker_id }}}}
+          JOB_START_EPOCH: ${{{{ steps.job_timer.outputs.start_epoch }}}}
+{forced_env}        run: |
+          NOW_EPOCH=$(date -u +%s)
+          ELAPSED=$(( NOW_EPOCH - ${{JOB_START_EPOCH:-$NOW_EPOCH}} ))
+          if [ "$ELAPSED" -ge 15000 ]; then
+            echo "Time budget reached (${{ELAPSED}}s >= 15000s); skipping Round {rnd}."
+            echo "claimed_phase=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git -C target-repo fetch origin main >/dev/null 2>&1 || true
+          git -C target-repo reset --hard origin/main >/dev/null 2>&1 || true
+          git -C target-repo clean -fd >/dev/null 2>&1 || true
+          rm -f "logs/worker-${{MATRIX_WORKER_ID}}.outcome.json" "work-worker-${{MATRIX_WORKER_ID}}.patch"
+          git config user.name "rbops-bot"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          CLAIMED=""
+          PENDING_LEFT=0
+          for attempt in 1 2 3 4 5 6 7 8; do
+            git checkout -- phases.json || true
+            git pull --rebase origin main || true
+            CLAIMED=$(python3 - "$MATRIX_WORKER_ID" "$FORCED_PHASE" <<'PY'
+          import json, sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+          wid, forced = sys.argv[1], (sys.argv[2] or "").strip()
+          pfile = Path("phases.json")
+          data = json.loads(pfile.read_text(encoding="utf-8"))
+          if data.get("locked", False):
+              print("")
+              sys.exit(0)
+          phases = data.get("phases", [])
+          completed = {{p["id"] for p in phases if p.get("status") == "completed"}}
+          pick = None
+          if forced and wid == "1":
+              for p in phases:
+                  if p.get("id") == forced and p.get("status") == "pending":
+                      pick = p
+                      break
+          if pick is None:
+              for p in phases:
+                  if p.get("status") != "pending":
+                      continue
+                  deps = p.get("depends_on") or []
+                  if all(d in completed for d in deps):
+                      pick = p
+                      break
+          if pick is None:
+              print("")
+              sys.exit(0)
+          pick["status"] = "in_progress"
+          pick["claimed_by"] = f"worker-{{wid}}"
+          pick["claimed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
+          pfile.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+          print(pick["id"])
+          PY
+            )
+            if [ -z "$CLAIMED" ]; then
+              break
+            fi
+            git add phases.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(claim): worker-${{MATRIX_WORKER_ID}} claimed $CLAIMED (r{rnd}) [skip ci]" || true
+              if git push origin main; then
+                break
+              fi
+              CLAIMED=""
+              sleep $(( (RANDOM % 3) + 1 ))
+            else
+              break
+            fi
+          done
+          PENDING_LEFT=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
+          if [ "$PENDING_LEFT" -le __MAX_WORKERS__ ] && [ -z "$CLAIMED" -o {rnd} -gt 1 ]; then
+            gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+          fi
+          echo "claimed_phase=$CLAIMED" >> "$GITHUB_OUTPUT"
+
+      - name: Bind Dedicated OpenCode Key & Run Dispatch (Round {rnd})
+        if: steps.claim_{rnd}.outputs.claimed_phase != ''
+        env:
+          K1: ${{{{ secrets.OPENCODE_KEY_1 }}}}
+          K2: ${{{{ secrets.OPENCODE_KEY_2 }}}}
+          K3: ${{{{ secrets.OPENCODE_KEY_3 }}}}
+          K4: ${{{{ secrets.OPENCODE_KEY_4 }}}}
+          K5: ${{{{ secrets.OPENCODE_KEY_5 }}}}
+          K6: ${{{{ secrets.OPENCODE_KEY_6 }}}}
+          K7: ${{{{ secrets.OPENCODE_KEY_7 }}}}
+          K8: ${{{{ secrets.OPENCODE_KEY_8 }}}}
+          K9: ${{{{ secrets.OPENCODE_KEY_9 }}}}
+          K10: ${{{{ secrets.OPENCODE_KEY_10 }}}}
+          K11: ${{{{ secrets.OPENCODE_KEY_11 }}}}
+          K12: ${{{{ secrets.OPENCODE_KEY_12 }}}}
+          K13: ${{{{ secrets.OPENCODE_KEY_13 }}}}
+          K14: ${{{{ secrets.OPENCODE_KEY_14 }}}}
+          K15: ${{{{ secrets.OPENCODE_KEY_15 }}}}
+          K16: ${{{{ secrets.OPENCODE_KEY_16 }}}}
+          K17: ${{{{ secrets.OPENCODE_KEY_17 }}}}
+          K18: ${{{{ secrets.OPENCODE_KEY_18 }}}}
+          K19: ${{{{ secrets.OPENCODE_KEY_19 }}}}
+          K20: ${{{{ secrets.OPENCODE_KEY_20 }}}}
+          MATRIX_WORKER_ID: ${{{{ matrix.worker_id }}}}
+          CLAIMED_PHASE: ${{{{ steps.claim_{rnd}.outputs.claimed_phase }}}}
+          OPS_REPO_SLUG: ${{{{ github.repository }}}}
+          UPSTREAM_ISSUE_TOKEN: ${{{{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}}}
+        run: |
+          VAR="K${{MATRIX_WORKER_ID}}"
+          export OPENCODE_API_KEY="$(printf '%s' "${{!VAR:-}}" | tr -dc '\\041-\\176')"
+          [ -n "$OPENCODE_API_KEY" ] || {{ echo "No API key bound for slot ${{MATRIX_WORKER_ID}}"; exit 1; }}
+          export WORKER_ID="worker-${{MATRIX_WORKER_ID}}"
+          export WORKER_INDEX=$(( MATRIX_WORKER_ID - 1 ))
+          export ORG_NAME="__ORG_NAME__"
+          export TARGET_REPO="$PWD/target-repo"
+          export RB_PKG_DIR="$PWD/rb-pkg"
+          chmod +x ops-core/dispatch.sh ops-core/verify.sh
+          ops-core/dispatch.sh run "$CLAIMED_PHASE"
+
+      - name: Land Target & Ops State Changes (Round {rnd})
+        if: always() && !cancelled() && steps.claim_{rnd}.outputs.claimed_phase != ''
+        env:
+          CROSS_TOKEN: ${{{{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}}}
+          DEPLOY_KEY: ${{{{ secrets.TARGET_DEPLOY_KEY || secrets.REDBLUE_DEPLOY_KEY }}}}
+          MATRIX_WORKER_ID: ${{{{ matrix.worker_id }}}}
+          CAN_PUSH: ${{{{ steps.target_git.outputs.can_push }}}}
+          CLAIMED_PHASE: ${{{{ steps.claim_{rnd}.outputs.claimed_phase }}}}
+        run: |
+          PUSHED_TARGET=true
+          if [ "$CAN_PUSH" = "true" ]; then
+            if [ -n "${{DEPLOY_KEY:-}}" ]; then
+              mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+              SSHKEY="$HOME/.ssh/target_key"
+              if printf '%s' "$DEPLOY_KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
+                printf '%s' "$DEPLOY_KEY" > "$SSHKEY"
+              else
+                printf '%s' "$DEPLOY_KEY" | base64 -d > "$SSHKEY"
+              fi
+              chmod 600 "$SSHKEY"
+              printf '%s\\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$HOME/.ssh/known_hosts_rb"
+              export GIT_SSH_COMMAND="ssh -i $SSHKEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_rb -o StrictHostKeyChecking=yes"
+              git -C target-repo remote set-url origin "git@github.com:__TARGET_REPO__.git"
+            elif [ -n "${{CROSS_TOKEN:-}}" ]; then
+              git -C target-repo remote set-url origin "https://x-access-token:${{CROSS_TOKEN}}@github.com/__TARGET_REPO__.git"
+            fi
+            git -C target-repo add -A
+            if ! git -C target-repo diff --cached --quiet; then
+              git -C target-repo commit -m "feat(__ORG_NAME__): worker-${{MATRIX_WORKER_ID}} delivery [skip ci]"
+              git -C target-repo pull --rebase origin main || true
+              git -C target-repo push origin main || PUSHED_TARGET=false
+            fi
+            rm -f "$HOME/.ssh/target_key" 2>/dev/null || true
+          else
+            git -C target-repo add -A
+            if ! git -C target-repo diff --cached --quiet; then
+              git -C target-repo diff --cached > "work-worker-${{MATRIX_WORKER_ID}}.patch" || true
+              PUSHED_TARGET=false
+              echo "::warning::Target changes captured in work-worker-${{MATRIX_WORKER_ID}}.patch because GH_PAT / TARGET_DEPLOY_KEY is missing; phase will remain pending."
+            fi
+          fi
+
+          OUTCOME_FILE="logs/worker-${{MATRIX_WORKER_ID}}.outcome.json"
+          OUT_ST="pending"
+          if [ -f "$OUTCOME_FILE" ]; then
+            OUT_ST=$(jq -r '.status // "pending"' "$OUTCOME_FILE" 2>/dev/null || echo "pending")
+            T_NAME=$(jq -r '.target_name // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            C_ID=$(jq -r '.concept_id // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            T_TITLE=$(jq -r '.title // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" = "true" ] && [ "__TRACK__" = "pkg" ] && [ -n "$T_NAME" ] && [ -d "rb-pkg/scripts" ]; then
+              SRC_HASH=$(find "target-repo/packages/${{T_NAME}}/src" -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 || echo "none")
+              chmod +x rb-pkg/scripts/*.sh || true
+              for rtry in 1 2 3 4 5; do
+                git -C rb-pkg fetch origin main >/dev/null 2>&1 || true
+                git -C rb-pkg reset --hard origin/main >/dev/null 2>&1 || true
+                if [ -n "$C_ID" ]; then
+                  rb-pkg/scripts/register_capability.sh "$C_ID" "__ORG_NAME__" "$T_NAME" "$T_TITLE" || true
+                  git -C rb-pkg add capabilities/ || true
+                fi
+                rb-pkg/scripts/register_package.sh "$T_NAME" "__ORG_NAME__" "0.1.0" "$SRC_HASH" && break || true
+                sleep 2
+              done
+            fi
+            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" != "true" ]; then
+              echo "::warning::Releasing $CLAIMED_PHASE back to pending because target push did not land."
+              OUT_ST="pending"
+            fi
+          else
+            echo "::warning::Outcome file missing for $CLAIMED_PHASE; releasing back to pending."
+          fi
+
+          git config user.name "rbops-bot"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          for attempt in 1 2 3 4 5 6 7 8; do
+            git checkout -- phases.json || true
+            git pull --rebase origin main || true
+            python3 - "$OUTCOME_FILE" "$CLAIMED_PHASE" "$OUT_ST" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out_path, claimed_id, forced_st = sys.argv[1:4]
+          out = json.loads(Path(out_path).read_text(encoding="utf-8")) if Path(out_path).exists() else {{}}
+          pfile = Path("phases.json")
+          data = json.loads(pfile.read_text(encoding="utf-8"))
+          pid = out.get("phase_id") or claimed_id
+          for p in data.get("phases", []):
+              if p.get("id") == pid:
+                  p["status"] = forced_st
+                  p.pop("claimed_by", None)
+                  p.pop("claimed_at", None)
+                  if "attempts" in out:
+                      p["attempts"] = out["attempts"]
+                  if "reopened_count" in out:
+                      p["reopened_count"] = out["reopened_count"]
+                  if out.get("upstream_issue_number"):
+                      p["upstream_issue_number"] = out["upstream_issue_number"]
+                  if out.get("upstream_issue_url"):
+                      p["upstream_issue_url"] = out["upstream_issue_url"]
+          data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in data.get("phases", []) if p.get("status") == "completed")
+          pfile.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
+          PY
+            git add phases.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(phases): record worker-${{MATRIX_WORKER_ID}} $CLAIMED_PHASE ($OUT_ST) [skip ci]" || true
+              if git push origin main; then
+                break
+              fi
+              sleep $(( (RANDOM % 3) + 1 ))
+            else
+              break
+            fi
+          done
+          rm -f "$OUTCOME_FILE"
+""")
     safe_group = ops_repo.replace("/", "-")
     return (
-        tmpl.replace("__CRON__", cron_expr)
+        tmpl.replace("__WORKER_ROUNDS__", "\n".join(rounds_list))
+        .replace("__CRON__", cron_expr)
         .replace("__SAFE_GROUP__", safe_group)
         .replace("__TRACK__", track)
         .replace("__TARGET_REPO__", target_repo)
