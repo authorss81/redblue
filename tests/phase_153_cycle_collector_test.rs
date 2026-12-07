@@ -9,7 +9,7 @@
 //! storage was actually freed instead of merely becoming unreachable. No test
 //! reads a wall clock, the network or the filesystem.
 
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard, Weak};
 
 use redblue::parser::Stmt;
 use redblue::{collect_cycles, Fields, FunctionBody, FunctionValue, Value, ValueKind};
@@ -775,5 +775,54 @@ fn externally_held_container_keeps_its_cycle_value_alive() {
     assert!(
         value_watch.upgrade().is_none(),
         "once the host releases the container, the value's storage must be freed"
+    );
+}
+
+#[test]
+fn edge_a_cycle_shared_with_a_live_thread_is_not_collected_or_cleared() {
+    let _serial = test_lock();
+    let (record, watch) = self_cycle();
+
+    // A second live handle on the same node, owned by another thread that keeps
+    // reading it. The collector runs on this thread at the same time.
+    let shared = record.clone();
+    let reading = Arc::new(Barrier::new(2));
+    let finished = Arc::new(Barrier::new(2));
+    let reader = {
+        let reading = Arc::clone(&reading);
+        let finished = Arc::clone(&finished);
+        std::thread::spawn(move || {
+            reading.wait();
+            for _ in 0..10_000 {
+                match shared.kind() {
+                    ValueKind::Record(fields) => {
+                        assert!(
+                            fields.contains_key("self"),
+                            "a live node's fields must stay intact while another thread collects"
+                        );
+                    }
+                    other => panic!("expected a record, got {other:?}"),
+                }
+            }
+            finished.wait();
+        })
+    };
+
+    reading.wait();
+    for _ in 0..100 {
+        collect_cycles();
+    }
+    assert!(
+        watch.upgrade().is_some(),
+        "a cycle-capable value held by another live thread must not be collected"
+    );
+    finished.wait();
+    reader.join().expect("the reader thread should finish");
+
+    drop(record);
+    collect_cycles();
+    assert!(
+        watch.upgrade().is_none(),
+        "the cycle must be reclaimed once its last outside handle drops"
     );
 }

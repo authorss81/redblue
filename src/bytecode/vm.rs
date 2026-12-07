@@ -1315,7 +1315,7 @@ impl BytecodeVm {
         self.property_caches.fill(None);
         self.inline_cache_hits = 0;
         self.inline_cache_misses = 0;
-        self.locals.truncate(1);
+        self.truncate_locals(1);
         for value in self.globals.values() {
             reset_caches(value);
         }
@@ -1778,7 +1778,7 @@ impl BytecodeVm {
 
     fn set_global(&mut self, name: String, value: Value) {
         self.record_global(&name);
-        self.globals.insert(name, value);
+        crate::value::note_released_optional(self.globals.insert(name, value));
     }
 
     fn record_constant(&mut self, name: &str) {
@@ -1893,16 +1893,50 @@ impl BytecodeVm {
     /// declaration draws — the same rule the tree-walking VM writes. A name an
     /// enclosing scope already holds is still that scope's, which the loop above
     /// has already answered.
+    /// Drops the innermost local scope, noting every value it held.
+    ///
+    /// A frame's slots are the only handle to values a call or loop turn built,
+    /// so dropping them is where a cycle can become garbage. Without the note
+    /// the end-of-run pass sees no candidate and skips that graph.
+    fn pop_local_scope(&mut self) {
+        if let Some(scope) = self.locals.pop() {
+            for value in scope.values() {
+                crate::value::note_released_value(value);
+            }
+        }
+    }
+
+    /// Drops local scopes down to `base`, noting what each one released.
+    fn truncate_locals(&mut self, base: usize) {
+        while self.locals.len() > base {
+            self.pop_local_scope();
+        }
+    }
+
+    /// Clears one local scope in place, noting every value it held.
+    ///
+    /// Reusing a loop turn's scope is the same release as dropping it: the turn
+    /// that just ended no longer has those bindings, so a cycle reachable only
+    /// through them must mark a candidate before the map is emptied.
+    fn clear_local_scope(&mut self, index: usize) {
+        if let Some(scope) = self.locals.get_mut(index) {
+            for value in scope.values() {
+                crate::value::note_released_value(value);
+            }
+            scope.clear();
+        }
+    }
+
     fn set_var(&mut self, name: &str, value: Value) {
         for scope in self.locals.iter_mut().rev() {
             if scope.contains_key(name) {
-                scope.insert(name.to_string(), value);
+                crate::value::note_released_optional(scope.insert(name.to_string(), value));
                 return;
             }
         }
         if self.module_depth > 0 {
             if let Some(scope) = self.locals.last_mut() {
-                scope.insert(name.to_string(), value);
+                crate::value::note_released_optional(scope.insert(name.to_string(), value));
             }
             return;
         }
@@ -2109,7 +2143,7 @@ impl BytecodeVm {
         }
         self.unwind_loops(frame.loop_base);
         self.handlers.truncate(frame.handler_base);
-        self.locals.truncate(frame.locals_base);
+        self.truncate_locals(frame.locals_base);
         if frame.is_call {
             self.call_depth = self.call_depth.saturating_sub(1);
         }
@@ -2836,10 +2870,12 @@ impl BytecodeVm {
             match pending.target {
                 StoreTarget::Global => match pending.previous {
                     Some(value) => {
-                        self.globals.insert(pending.name, value);
+                        crate::value::note_released_optional(
+                            self.globals.insert(pending.name, value),
+                        );
                     }
                     None => {
-                        self.globals.remove(&pending.name);
+                        crate::value::note_released_optional(self.globals.remove(&pending.name));
                     }
                 },
                 StoreTarget::Local(index) => {
@@ -2848,10 +2884,10 @@ impl BytecodeVm {
                     };
                     match pending.previous {
                         Some(value) => {
-                            scope.insert(pending.name, value);
+                            crate::value::note_released_optional(scope.insert(pending.name, value));
                         }
                         None => {
-                            scope.shift_remove(&pending.name);
+                            crate::value::note_released_optional(scope.shift_remove(&pending.name));
                         }
                     }
                 }
@@ -2970,9 +3006,9 @@ impl BytecodeVm {
             // new map.
             match self.loops[index].iteration_scope {
                 Some(base) if base < self.locals.len() => {
-                    self.locals.truncate(base + 1);
+                    self.truncate_locals(base + 1);
+                    self.clear_local_scope(base);
                     let scope = &mut self.locals[base];
-                    scope.clear();
                     scope.insert(name.clone(), value);
                 }
                 _ => {
@@ -2996,7 +3032,7 @@ impl BytecodeVm {
             // globals a read of the same name would look past.
             if let Some(index) = self.iteration_scope_holding(frame, name) {
                 if let Some(scope) = self.locals.get_mut(index) {
-                    scope.insert(name.to_string(), value);
+                    crate::value::note_released_optional(scope.insert(name.to_string(), value));
                     return;
                 }
             }
@@ -3107,7 +3143,7 @@ impl BytecodeVm {
             if self.handling_failure {
                 self.deferred_scopes.push(scope);
             } else {
-                self.locals.truncate(scope);
+                self.truncate_locals(scope);
             }
         }
         if let Some(variable) = loop_entry.variable {
@@ -3141,7 +3177,7 @@ impl BytecodeVm {
             self.restore_shadowed(variable);
         }
         for scope in std::mem::take(&mut self.deferred_scopes) {
-            self.locals.truncate(scope);
+            self.truncate_locals(scope);
         }
     }
 
@@ -3160,7 +3196,7 @@ impl BytecodeVm {
                 break;
             };
             if let Some(scope) = loop_entry.iteration_scope {
-                self.locals.truncate(scope);
+                self.truncate_locals(scope);
             }
             if let Some(variable) = loop_entry.variable {
                 self.restore_shadowed(variable);
@@ -3175,19 +3211,20 @@ impl BytecodeVm {
         match shadowed {
             Shadowed::Unbound => {
                 for scope in self.locals.iter_mut().rev() {
-                    if scope.shift_remove(&name).is_some() {
+                    if let Some(value) = scope.shift_remove(&name) {
+                        crate::value::note_released_value(&value);
                         return;
                     }
                 }
-                self.globals.remove(&name);
+                crate::value::note_released_optional(self.globals.remove(&name));
             }
             Shadowed::Local(index, value) => {
                 if let Some(scope) = self.locals.get_mut(index) {
-                    scope.insert(name, value);
+                    crate::value::note_released_optional(scope.insert(name, value));
                 }
             }
             Shadowed::Global(value) => {
-                self.globals.insert(name, value);
+                crate::value::note_released_optional(self.globals.insert(name, value));
             }
         }
     }
@@ -3409,7 +3446,7 @@ impl BytecodeVm {
         }
         self.unwind_loops(frame.loop_base);
         self.handlers.truncate(frame.handler_base);
-        self.locals.truncate(frame.locals_base);
+        self.truncate_locals(frame.locals_base);
         self.stack.truncate(frame.stack_base);
         // An `object` body registers its type however it is left, as it does
         // when it runs to the end: the tree-walking VM registers the type
@@ -4392,7 +4429,9 @@ impl BytecodeVm {
         // because that is how its members are published.
         if !self.frames[frame].globals_only {
             if let Some(scope) = self.locals.last_mut() {
-                scope.insert(block.name.clone(), Value::Nothing());
+                crate::value::note_released_optional(
+                    scope.insert(block.name.clone(), Value::Nothing()),
+                );
             }
         }
         self.push(closure);
@@ -4861,7 +4900,7 @@ impl BytecodeVm {
             }
             self.unwind_loops(frame.loop_base);
             self.handlers.truncate(frame.handler_base);
-            self.locals.truncate(frame.locals_base);
+            self.truncate_locals(frame.locals_base);
             // An abandoned `object` body does not register its type — the
             // tree-walking VM registers one only after its declarations have been
             // collected, and a body dropped with its declarations half-evaluated
@@ -5558,7 +5597,7 @@ mod cycle_collector_tests {
     /// A record whose `self` field holds a closure that captures the record
     /// again: the same leak the tree-walker test builds, in bytecode's terms.
     fn self_cycle_record() -> (Value, Weak<Fields>) {
-        let mut record = Value::record(Fields::new());
+        let record = Value::record(Fields::new());
         let watch = Arc::downgrade(match record.kind() {
             ValueKind::Record(fields) => fields,
             other => panic!("expected a record, got {other:?}"),
@@ -5573,9 +5612,43 @@ mod cycle_collector_tests {
             FunctionBody::Statements(body),
             Arc::new(vec![captured]),
         )));
-        assert!(record.set_field("self", closure));
+        let fields = match record.kind() {
+            ValueKind::Record(fields) => Arc::as_ptr(fields) as *mut Fields,
+            other => panic!("expected a record, got {other:?}"),
+        };
+        // SAFETY: the test is single-threaded and the map is not borrowed across
+        // the call. Writing through the owned map closes the cycle on the node
+        // the closure captured; `set_field` would copy the map and leave the
+        // closure pointing at the pre-copy node.
+        unsafe {
+            (*fields).insert("self".to_string(), closure);
+        }
 
         (record, watch)
+    }
+
+    #[test]
+    fn edge_a_cycle_released_by_a_frame_slot_is_collected_at_run_end() {
+        let (record, watch) = self_cycle_record();
+        let mut vm = BytecodeVm::new();
+
+        // A frame slot above the base is the only outside handle. `run` drops
+        // the stale slot before it executes anything; that release must mark a
+        // candidate so the end-of-run pass reclaims the cycle.
+        vm.locals.push(CapturedScope::new());
+        vm.locals
+            .last_mut()
+            .expect("a slot to bind into")
+            .insert("local".to_string(), record);
+
+        let chunk =
+            crate::bytecode::compile_source("say \"done\"\n").expect("source should compile");
+        vm.run(&chunk).expect("the program should run");
+
+        assert!(
+            watch.upgrade().is_none(),
+            "the bytecode end-of-run pass must reclaim a cycle whose last handle was a frame slot"
+        );
     }
 
     #[test]

@@ -75,9 +75,9 @@ neither is ever freed by reference counting alone
 ```
 
 Redblue does not use a tracing collector, and it does not leave that cycle to
-leak. `Value::collect_cycles()` performs a bounded **trial deletion** over the
+leak. `redblue::collect_cycles()` performs a bounded **trial deletion** over the
 values that can take part in a cycle — lists, records, objects and closure
-captures. It snapshots the process-wide registry of cycle-capable nodes,
+captures. It snapshots the per-thread registries of cycle-capable nodes,
 subtracts the references that come from inside the snapshot, and treats any node
 with an outside reference as a root. Nodes reachable from a root stay, and the
 rest have their outgoing edges cleared so their counts finally reach zero.
@@ -85,16 +85,23 @@ rest have their outgoing edges cleared so their counts finally reach zero.
 The result is deterministic, runs synchronously on the calling thread, and has no
 stop-the-world pause. It is a work-list walk, never recursion, so a chain tens
 of thousands of records deep is collected without overflowing the native stack.
-Both interpreters call it at the end of a run, while the program's globals and
-result are still roots; a host can also call `redblue::collect_cycles()`
-directly after dropping the last handle.
+Both interpreters run it at the end of a run when a cycle candidate was
+recorded, while the program's globals and result are still roots. A candidate
+is recorded when any thread releases a still-shared cycle-capable value from a
+global, local scope or frame slot, or fills an `lru_cache`; the flag is
+process-wide, so the run that collects need not be the one that released the
+value. A host can also call `redblue::collect_cycles()` directly after dropping
+the last handle.
 
-The cost of that pass is **O(live)**: it snapshots every record, object, list
-and closure the process still holds, whether or not it ever acquired a back-edge,
-and allocates its index and work sets for that whole set. It is bounded by the
-live graph rather than by total allocations, but a program that keeps a large
-acyclic data set alive still pays one full scan at the end of each run. Nothing
-is scanned mid-run and nothing runs in the background.
+The cost of a pass is **O(live)**: it snapshots every record, object, list and
+closure the process still holds, whether or not it ever acquired a back-edge,
+and allocates its index and work sets for that whole set. An explicit
+`redblue::collect_cycles()` call always pays that cost. The automatic end-of-run
+pass is gated: it runs only when some thread released a still-shared value, a
+local scope or frame slot dropped one, or an `lru_cache` was filled — the
+operations that can close a cycle without the program naming it. A program that
+only holds a large acyclic graph therefore does not scan it on every run.
+Nothing is scanned mid-run and nothing runs in the background.
 
 A cycle that is still reachable from a live binding is not collected: only a
 graph with no outside reference is garbage.

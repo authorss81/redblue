@@ -1,6 +1,6 @@
 use std::fmt;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{NaiveDateTime, TimeDelta};
@@ -184,14 +184,14 @@ impl FunctionValue {
     }
 
     /// Records `value` as this function's answer for `args`.
+    ///
+    /// A remembered answer can point back at this function, so filling a cache
+    /// marks a cycle candidate for the automatic end-of-run pass.
     pub fn remember(&self, args: &[Value], value: Value) {
         let Some(cache) = self.cache.get() else {
             return;
         };
-        let mut cache = cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.insert(args, value);
+        remember_cycle_answer(cache, args, value);
     }
 }
 
@@ -1464,6 +1464,15 @@ use std::sync::{MutexGuard, Weak};
 /// an edge inside the graph being collected. The manual `Send`/`Sync` say that:
 /// a reachable value always has an outside reference and is never written, so a
 /// handle sent to another thread is never raced by the collector.
+///
+/// That last sentence is the whole thread-safety argument, and it is why a
+/// reader needs no lock. A safe reader must hold a `Value` handle for as long as
+/// it borrows the variant through [`Value::kind`]. That handle is an outside
+/// strong reference, so the root test counts the node as live and the collector
+/// never writes it. The only way to obtain a new handle is to clone one that
+/// already exists (or to upgrade a `Weak`), and no `Weak` to a value is exposed
+/// to a host; a cloned handle's source was already counted. The collector
+/// re-checks the count immediately before a write as a second line of defence.
 struct CycleCell<T>(UnsafeCell<T>);
 
 impl<T> CycleCell<T> {
@@ -1535,11 +1544,11 @@ const _: fn() = || {
 
 const CYCLE_INLINE_NODES: usize = 1024;
 
-/// The process-wide cycle registry.
+/// The cycle registry for one thread.
 ///
 /// The first [`CYCLE_INLINE_NODES`] entries live in the fixed array, so creating
 /// a record, list or closure does not allocate just to remember that it can take
-/// part in a cycle. A program that creates more cycle-capable values than that
+/// part in a cycle. A thread that creates more cycle-capable values than that
 /// spills into a `Vec`; this only changes allocation behaviour at that point, not
 /// which values the collector can see.
 struct CycleNodes {
@@ -1615,26 +1624,66 @@ impl Default for CycleNodes {
     }
 }
 
-static CYCLE_NODES: Mutex<CycleNodes> = Mutex::new(CycleNodes::new());
+/// Every thread's registry, so a collector on one thread can see values created
+/// on another. The weak handle lets a finished thread's registry be pruned
+/// without keeping its storage alive.
+static CYCLE_REGISTRIES: Mutex<Vec<Weak<Mutex<CycleNodes>>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// The registry for the current thread. Registration locks only this mutex,
+    /// so two interpreters on different threads never serialise their value
+    /// construction, and a compaction here cannot stall another thread.
+    static THREAD_CYCLE_NODES: Arc<Mutex<CycleNodes>> = {
+        let registry = Arc::new(Mutex::new(CycleNodes::new()));
+        lock_cycle_registries().push(Arc::downgrade(&registry));
+        registry
+    };
+
+    /// How many collection passes this thread has run, for the perf guard.
+    #[cfg(test)]
+    static COLLECTION_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether any thread has seen an operation that can close a cycle since the
+/// last collection.
+///
+/// The flag is process-wide, not thread-local, because collection is: a value
+/// may be registered by the thread that created it and released by the thread
+/// that drops its last binding. A per-thread counter let the releasing thread
+/// set only its own flag while the collector ran on the creating thread, which
+/// then skipped the pass and leaked the cycle. A single atomic makes the next
+/// `collect_then` on *any* thread observe the candidate.
+static CYCLE_CANDIDATES: AtomicBool = AtomicBool::new(false);
 
 /// Serialises collectors so two threads never walk the same node at once.
 ///
-/// Taking the registry empties it, so two concurrent collectors normally see
-/// disjoint snapshots. A node can still be re-registered by its owning thread
-/// while the first collector is walking it, which would let a second collector
-/// pick it up and process it concurrently. This lock rules that out; it is held
-/// only for the duration of a collection, never by ordinary value construction.
+/// A registry is snapshotted by cloning its weak handles, not by emptying it,
+/// so a value stays registered on the thread that created it. A collector on
+/// another thread must not take the entry away: if it re-registered survivors
+/// on its own registry, a short-lived collector thread would drop those
+/// survivors' only registration when it exited, leaving a later cycle
+/// uncollectable. This lock is still needed so no second collector walks a
+/// node while the first is clearing it, and it is held only for the duration of
+/// a collection, never by ordinary value construction.
 static CYCLE_COLLECTION: Mutex<()> = Mutex::new(());
 
-/// Locks the process-wide cycle registry, recovering from a poisoned mutex.
-///
-/// A panic while the registry is borrowed must not disable collection for the
-/// rest of the process, so the poisoning payload is ignored: the registry holds
-/// only weak handles and its invariants do not depend on the panicking code.
-fn lock_cycle_registry() -> MutexGuard<'static, CycleNodes> {
-    CYCLE_NODES
+/// Locks the list of per-thread registries, recovering from a poisoned mutex.
+fn lock_cycle_registries() -> MutexGuard<'static, Vec<Weak<Mutex<CycleNodes>>>> {
+    CYCLE_REGISTRIES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Locks one thread's registry, recovering from a poisoned mutex.
+fn lock_cycle_registry(registry: &Mutex<CycleNodes>) -> MutexGuard<'_, CycleNodes> {
+    registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The current thread's registry handle.
+fn thread_cycle_registry() -> Arc<Mutex<CycleNodes>> {
+    THREAD_CYCLE_NODES.with(Arc::clone)
 }
 
 /// Locks the collection mutex, recovering from a poisoned mutex.
@@ -1659,8 +1708,65 @@ fn is_cycle_node(kind: &ValueKind) -> bool {
 /// alive after its last program binding is gone.
 fn register_cycle_node(node: &Arc<CycleCell<ValueKind>>) {
     if is_cycle_node(unsafe { &*node.get() }) {
-        lock_cycle_registry().push(Arc::downgrade(node));
+        let registry = thread_cycle_registry();
+        lock_cycle_registry(&registry).push(Arc::downgrade(node));
     }
+}
+
+/// Notes that an operation which can close a cycle happened on some thread.
+///
+/// The flag gates the automatic end-of-run pass. It is process-wide because the
+/// registry is: a cycle created on one thread can be released on another, and
+/// the collector that runs next may be on either.
+fn mark_cycle_candidate() {
+    CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
+}
+
+/// Takes the pending candidate flag, resetting it.
+fn take_cycle_candidates() -> bool {
+    CYCLE_CANDIDATES.swap(false, Ordering::SeqCst)
+}
+
+/// Notes that `value` is being released from a binding.
+///
+/// A value that is still strongly shared after its binding is removed may be
+/// part of a cycle, so the end-of-run pass is needed. A large acyclic value
+/// whose only handle is the binding being replaced has a count of one and is
+/// freed by reference counting, so it does not force a scan.
+pub(crate) fn note_released_value(value: &Value) {
+    if is_cycle_node(unsafe { &*value.0.get() }) && Arc::strong_count(&value.0) > 1 {
+        mark_cycle_candidate();
+    }
+}
+
+/// Notes an optional value being released from a binding.
+pub(crate) fn note_released_optional(value: Option<Value>) {
+    if let Some(value) = value {
+        note_released_value(&value);
+    }
+}
+
+/// Stores an `lru_cache` answer and marks the cycle candidate that filling a
+/// cache can create. Defined here, after the value model, so the helper does
+/// not move the documented source lines.
+fn remember_cycle_answer(cache: &Mutex<LruCache>, args: &[Value], value: Value) {
+    mark_cycle_candidate();
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.insert(args, value);
+}
+
+/// Whether some thread has a pending reason to run the cycle collector.
+#[cfg(test)]
+fn has_cycle_candidates() -> bool {
+    CYCLE_CANDIDATES.load(Ordering::SeqCst)
+}
+
+/// How many collection passes this thread has run, for the perf guard.
+#[cfg(test)]
+fn collection_passes() -> usize {
+    COLLECTION_PASSES.with(std::cell::Cell::get)
 }
 
 /// The address of the variant behind a value, used as the node's identity.
@@ -1888,7 +1994,7 @@ fn clear_cycle_edges(kind: &mut ValueKind) {
 /// cannot free on its own.
 ///
 /// The collector is a bounded trial deletion. It snapshots every cycle-capable
-/// value in the process-wide registry, counts the references that come from
+/// value in the per-thread registries, counts the references that come from
 /// inside that snapshot, and treats a node with a reference left over as
 /// reachable. A node with no outside reference is reachable only if a reachable
 /// node points at it; the rest are garbage, and their outgoing edges are cleared
@@ -1900,34 +2006,42 @@ fn clear_cycle_edges(kind: &mut ValueKind) {
 /// always leaves the same nodes live and frees the same nodes, with no pause and
 /// no background thread.
 ///
-/// The cost is O(live): every still-live record, object, list and closure the
-/// process holds is snapshotted and walked, acyclic ones included, not only the
-/// values that ever acquired a back-edge. It is bounded by the live graph rather
-/// than total allocations, but a program holding a large acyclic data set still
-/// pays one full scan at the end of each run.
+/// The cost is O(live): every still-live record, object, list and closure in the
+/// snapshot is walked. An explicit call always pays that cost. The automatic
+/// end-of-run pass is gated by the cycle-candidate counter, so a program that
+/// never released a shared value and never filled an `lru_cache` does not scan
+/// its live acyclic graph on every `run`.
 pub fn collect_cycles() {
     let _collection = lock_cycle_collection();
-    let registry = {
-        let mut registry = lock_cycle_registry();
-        std::mem::take(&mut *registry)
-    };
+    take_cycle_candidates();
+    #[cfg(test)]
+    COLLECTION_PASSES.with(|passes| passes.set(passes.get() + 1));
 
     let mut seen = HashSet::new();
     let mut nodes: Vec<Arc<CycleCell<ValueKind>>> = Vec::new();
-    let mut weaks: Vec<Weak<CycleCell<ValueKind>>> = Vec::new();
-    for weak in registry.entries() {
-        if let Some(node) = weak.upgrade() {
-            // `kind_mut` publishes every node it hands out a write for, so a
-            // scalar that was never converted to a candidate can still be in
-            // the registry. Skip it here so the snapshot holds only the
-            // cycle-capable nodes the collector can actually walk.
-            if !is_cycle_node(unsafe { &*node.get() }) {
-                continue;
-            }
-            let address = Arc::as_ptr(&node) as *const () as usize;
-            if seen.insert(address) {
-                nodes.push(node);
-                weaks.push(weak.clone());
+    let registries: Vec<Arc<Mutex<CycleNodes>>> = {
+        let mut registries = lock_cycle_registries();
+        registries.retain(|registry| registry.strong_count() > 0);
+        registries.iter().filter_map(Weak::upgrade).collect()
+    };
+    for registry in registries {
+        let snapshot: Vec<Weak<CycleCell<ValueKind>>> = {
+            let registry = lock_cycle_registry(&registry);
+            registry.entries().cloned().collect()
+        };
+        for weak in snapshot {
+            if let Some(node) = weak.upgrade() {
+                // `kind_mut` publishes every node it hands out a write for, so
+                // a scalar that was never converted to a candidate can still
+                // be in the registry. Skip it here so the snapshot holds only
+                // the cycle-capable nodes the collector can actually walk.
+                if !is_cycle_node(unsafe { &*node.get() }) {
+                    continue;
+                }
+                let address = Arc::as_ptr(&node) as *const () as usize;
+                if seen.insert(address) {
+                    nodes.push(node);
+                }
             }
         }
     }
@@ -2018,31 +2132,37 @@ pub fn collect_cycles() {
 
     for (position, node) in nodes.iter().enumerate() {
         if !live[position] {
+            // Re-check immediately before the write. A safe reader must hold a
+            // strong handle for the whole borrow, so if one appeared since the
+            // root test the count is now above the snapshot's own handle plus
+            // the internal edges, and the node must be left alone. No safe path
+            // can clone a handle that did not already exist, so this can only
+            // catch a shape the earlier pass misread; it is still cheap next to
+            // the walk and keeps the invariant local to the write.
+            if Arc::strong_count(node) != internal[position] + 1 {
+                continue;
+            }
             clear_cycle_edges(unsafe { &mut *node.get() });
         }
     }
 
-    // Releasing the snapshot is what lets the cleared garbage reach zero. The
-    // survivors stay registered so a later cycle through them is still visible.
+    // Releasing the snapshot is what lets the cleared garbage reach zero.
+    // Survivors stay in the registries that already held them, because the
+    // snapshot was cloned rather than taken.
     drop(nodes);
-    let survivors: Vec<_> = weaks
-        .into_iter()
-        .filter(|weak| weak.strong_count() > 0)
-        .collect();
-    let mut registry = lock_cycle_registry();
-    for weak in survivors {
-        registry.push(weak);
-    }
 }
 
-/// Runs the cycle collector and then answers `value`.
+/// Runs the cycle collector when any thread has a pending cycle candidate and
+/// then answers `value`.
 ///
 /// A single-expression call is what lets both VMs collect on the same line they
 /// already returned on, so adding collection does not move any documented source
 /// location. The value is held by the caller across the collection, so it is an
 /// outside reference and stays live.
 pub(crate) fn collect_then<T>(value: T) -> T {
-    collect_cycles();
+    if take_cycle_candidates() {
+        collect_cycles();
+    }
     value
 }
 
@@ -2257,5 +2377,137 @@ mod cycle_registry_tests {
             dead <= CYCLE_INLINE_NODES * 2,
             "the registry kept {dead} dead handles after 5,000 dead records; it must compact the spill"
         );
+    }
+
+    #[test]
+    fn edge_acyclic_live_graph_does_not_force_end_of_run_collection() {
+        // A run that only holds a large acyclic graph must not pay a full heap
+        // scan. The graph is built before the measured call, so any candidate
+        // left by another test on this thread is cleared first.
+        let _ = take_cycle_candidates();
+        let graph = Value::list((0..10_000).map(|n| Value::Number(n as f64)).collect());
+
+        let before = collection_passes();
+        let kept = collect_then(graph.clone());
+
+        assert_eq!(
+            collection_passes(),
+            before,
+            "an acyclic live graph must not trigger an end-of-run collection"
+        );
+        assert!(
+            matches!(kept.kind(), ValueKind::List(items) if items.len() == 10_000),
+            "the graph must survive the skipped collection unchanged"
+        );
+        drop(kept);
+        drop(graph);
+    }
+
+    #[test]
+    fn edge_releasing_a_shared_value_marks_a_cycle_candidate() {
+        let _ = take_cycle_candidates();
+        let record = Value::record(Fields::new());
+        let clone = record.clone();
+
+        note_released_value(&clone);
+        assert!(
+            has_cycle_candidates(),
+            "releasing a still-shared cycle-capable value must enable the end-of-run pass"
+        );
+
+        let before = collection_passes();
+        collect_then(());
+        assert_eq!(
+            collection_passes(),
+            before + 1,
+            "a pending candidate must make collect_then run the collector"
+        );
+        assert!(
+            !has_cycle_candidates(),
+            "collection must clear the candidate flag"
+        );
+
+        drop(clone);
+        drop(record);
+    }
+
+    /// Builds a closure whose `lru_cache` answer is a record that points back at
+    /// the closure. Returns the function and a weak handle to the answer's field
+    /// storage, so a test can observe whether the cycle was freed.
+    fn cache_answer_cycle() -> (Value, Weak<Fields>) {
+        let mut answer = Value::record(Fields::new());
+        let watch = Arc::downgrade(match answer.kind() {
+            ValueKind::Record(fields) => fields,
+            other => panic!("expected a record, got {other:?}"),
+        });
+        let function = Value::Function(Box::new(
+            FunctionValue::new(
+                "memo".to_string(),
+                Vec::new(),
+                FunctionBody::Statements(Arc::new(Vec::new())),
+                Arc::new(Vec::new()),
+            )
+            .with_cache(4),
+        ));
+        assert!(answer.set_field("function", function.clone()));
+        if let ValueKind::Function(inner) = function.kind() {
+            inner.remember(&[], answer.clone());
+        } else {
+            panic!("expected a function");
+        }
+        drop(answer);
+        (function, watch)
+    }
+
+    #[test]
+    fn edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end() {
+        let (function, watch) = cache_answer_cycle();
+        // `remember` marked the build as a candidate; clear it so the only mark
+        // this test relies on is the one the releasing thread makes.
+        let _ = take_cycle_candidates();
+
+        let releasing = std::thread::spawn(move || {
+            note_released_value(&function);
+            drop(function);
+        });
+        releasing
+            .join()
+            .expect("the releasing thread should finish");
+
+        // Nothing on this thread marked a candidate. The end-of-run pass must
+        // still observe the release the other thread recorded.
+        collect_then(());
+        assert!(
+            watch.upgrade().is_none(),
+            "a cycle whose last handle dropped on another thread must be reclaimed by this thread's end-of-run pass"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cycle storage is gone")]
+    fn edge_collected_cache_cycle_cannot_be_revived() {
+        let function = Value::Function(Box::new(
+            FunctionValue::new(
+                "memo".to_string(),
+                Vec::new(),
+                FunctionBody::Statements(Arc::new(Vec::new())),
+                Arc::new(Vec::new()),
+            )
+            .with_cache(4),
+        ));
+        let watch = Arc::downgrade(&function.0);
+
+        let answer = Value::list(vec![function.clone(), Value::Number(1.0)]);
+        if let ValueKind::Function(inner) = function.kind() {
+            inner.remember(&[], answer.clone());
+        } else {
+            panic!("expected a function");
+        }
+        drop(answer);
+        drop(function);
+
+        collect_cycles();
+
+        let _revived = watch.upgrade().expect("cycle storage is gone");
     }
 }
