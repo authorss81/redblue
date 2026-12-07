@@ -1507,13 +1507,13 @@ __WORKER_ROUNDS__
                       pick = p
                       break
           if pick is None:
-              for p in phases:
-                  if p.get("status") != "pending":
-                      continue
-                  deps = p.get("depends_on") or []
-                  if all(d in completed for d in deps):
-                      pick = p
-                      break
+              elig = [
+                  p for p in phases
+                  if p.get("status") == "pending"
+                  and all(d in completed for d in (p.get("depends_on") or []))
+              ]
+              if elig:
+                  pick = elig[(int(wid) - 1) % len(elig)]
           if pick is None:
               print("")
               sys.exit(0)
@@ -2010,10 +2010,10 @@ jobs:
                   added.append(f"{cname}:slice{next_slice}")
                   idx += 1
 
-          # Dynamic LLM concept synthesis whenever static seeds (or remaining batch slots) need filling (scales toward 100k+)
-          need_new = max(0, batch_size - len(added))
+          # Dynamic LLM concept synthesis whenever static seeds (or remaining batch slots) need filling (Zero-Token 100k+ scaling)
+          need_new = min(8, max(0, batch_size - len(added)))
           if need_new > 0 and track in ("pkg", "app", "rbos") and os.environ.get("OPENCODE_API_KEY"):
-              import re, shutil
+              import re, shutil, time
               if not shutil.which("opencode"):
                   subprocess.run(
                       ["bash", "-c", "curl -fsSL https://opencode.ai/install | bash -s -- --version 1.18.34"],
@@ -2021,29 +2021,32 @@ jobs:
                   )
               oc_bin = shutil.which("opencode") or os.path.expanduser("~/.opencode/bin/opencode")
               if os.path.exists(oc_bin):
-                  excl = sorted(existing_targets)[-120:]
                   if track == "pkg":
-                      dom_hint = "sys, web, net, data, math, ai, crypto, media, cli" if domain == "all" else domain
+                      doms = ["sys", "web", "net", "data", "math", "ai", "crypto", "media", "cli"]
+                      dom_pick = doms[(len(phases) + int(time.time() // 60)) % len(doms)] if domain == "all" else domain
+                      excl = [x for x in sorted(existing_targets) if x.startswith(dom_pick + "_")][-25:]
                       prompt = (
                           f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {need_new} new pure-Redblue packages "
-                          f"for domain(s): {dom_hint}. Strictly prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages from Rust (crates.io), Python (PyPI), Go, Node (npm), or C. "
-                          f"Exclude all of: {json.dumps(excl)}. "
-                          "Each item must be an object with keys: package (lowercase snake_case), domain (one of sys/web/net/data/math/ai/crypto/media/cli), "
+                          f"for domain '{dom_pick}'. Strictly prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages from Rust (crates.io), Python (PyPI), Go, Node (npm), or C. "
+                          f"Exclude: {json.dumps(excl)}. "
+                          "Each item must be an object with keys: package (lowercase snake_case starting with '{dom_pick}_'), domain ('{dom_pick}'), "
                           "title (short), port_from (e.g. 'crates.io/semver' or 'PyPI/chardet'), goal (detailed 2-3 sentence spec naming invariants, error handling, and boundary/security edge cases), "
                           "required_functions (array of 4-6 snake_case functions), accept (array of 3-4 concrete test/edge-case acceptance criteria)."
                       )
                   elif track == "app":
+                      excl = sorted(existing_targets)[-25:]
                       existing_titles = {str(p.get("title") or "").strip() for p in phases}
                       prompt = (
                           f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {need_new} new real-world Redblue CLI/TUI/server applications "
-                          f"porting proven MIT/Apache/BSD tools. Exclude all of: {json.dumps(excl)} and titles: {json.dumps(sorted(existing_titles)[-40:])}. "
+                          f"porting proven MIT/Apache/BSD tools. Exclude: {json.dumps(excl)} and titles: {json.dumps(sorted(existing_titles)[-25:])}. "
                           "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise distinct specification), "
                           "goal (detailed 2-3 sentence architecture/edge-case spec), accept (array of 3-4 concrete acceptance criteria)."
                       )
                   else:
+                      excl = sorted(existing_targets)[-25:]
                       prompt = (
                           f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {min(5, batch_size)} next bottom-up OS kernel/driver/VFS/userland/QEMU "
-                          f"phases for Redblue OS (rbos). Exclude all of: {json.dumps(excl)}. "
+                          f"phases for Redblue OS (rbos). Exclude: {json.dumps(excl)}. "
                           "Each item must be an object with keys: component (lowercase kebab-case), tier (1 or 2), layer (1..6), title (concise spec), "
                           "goal (detailed technical spec), accept (array of 2-3 concrete acceptance criteria)."
                       )
@@ -2056,7 +2059,7 @@ jobs:
                       env_k = dict(os.environ, OPENCODE_API_KEY=k)
                       for mdl in models:
                           try:
-                              res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=60, env=env_k)
+                              res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=120, env=env_k)
                               out_txt = res.stdout or ""
                               parsed = []
                               for pos in [i for i, ch in enumerate(out_txt) if ch == "["]:
