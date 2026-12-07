@@ -524,6 +524,26 @@ fractional, negative or out-of-range index. A `0x0` matrix is defined: its sum i
 `0`, its rows are `[]`, and its mean, minimum and maximum are refused because an
 empty matrix has none.
 
+### TUI
+```
+tui.frame(title, width, height)   // A box of the given width and height
+tui.hsplit(left, right, gap)      // Two blocks side by side
+tui.vsplit(top, bottom)           // Two blocks stacked
+tui.gauge(ratio, width)           // A progress bar for a ratio from 0 to 1
+tui.list(options, selected)       // Options with the selected one marked
+tui.select(options, selected, key)// The selected index after up/down/home/end (or k/j)
+tui.poll_key(events)              // The next queued key, or nothing when empty
+```
+
+`tui` renders deterministic text and never reads a real terminal: every call is
+a pure function of its arguments, so a dashboard looks the same on `rb run` and
+`rb vm`. Dimensions are whole numbers (2..1024 for a frame, 1..1024 for a
+gauge), a gauge ratio is between 0 and 1 inclusive, and an option list must be
+non-empty with an in-range selection. An `hsplit` gap is a whole number from 0
+to 1024. Widths are measured in display columns, so a double-width glyph counts
+as two, and a split that would render more than 4 MiB is refused. A bad argument
+is a catchable `RuntimeError` naming the function.
+
 ## Project Structure
 
 ```

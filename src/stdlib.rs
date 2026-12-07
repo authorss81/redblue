@@ -39,6 +39,7 @@ pub const MODULES: &[&str] = &[
     "text",
     "time",
     "toml",
+    "tui",
     "uuid",
     "zip",
 ];
@@ -263,6 +264,12 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("toml", &["parse"]),
+    (
+        "tui",
+        &[
+            "frame", "hsplit", "vsplit", "gauge", "list", "select", "poll_key",
+        ],
+    ),
     ("uuid", &["generate", "parse"]),
     ("zip", &["read", "write"]),
     ("tar", &["read", "write"]),
@@ -902,6 +909,21 @@ pub fn builtins() -> HashMap<String, Value> {
         globals.insert(name.to_string(), Value::Builtin(name.to_string()));
     }
 
+    // TUI module: deterministic, zero-terminal renderers. Every function is a
+    // pure function of its arguments, so a dashboard renders identically on
+    // both engines and a test never waits on a keypress.
+    for name in [
+        "tui_frame",
+        "tui_hsplit",
+        "tui_vsplit",
+        "tui_gauge",
+        "tui_list",
+        "tui_select",
+        "tui_poll_key",
+    ] {
+        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+    }
+
     // Sys module
     globals.insert(
         "sys_argv".to_string(),
@@ -1244,6 +1266,9 @@ pub fn builtin(
     // and `uppercase` are one function rather than two.
     let name = resolve(name);
     if let Some(value) = crate::runtime::builtin(span, name, args)? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = crate::tui::builtin(span, name, args)? {
         return Ok(Some(value));
     }
     if matches!(
@@ -2567,6 +2592,13 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "json_parse_lines",
     "json_stringify_lines",
     "toml_parse",
+    "tui_frame",
+    "tui_hsplit",
+    "tui_vsplit",
+    "tui_gauge",
+    "tui_list",
+    "tui_select",
+    "tui_poll_key",
     "tar_read",
     "tar_write",
     "zip_read",
@@ -3046,6 +3078,34 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
         "json_stringify_lines(list) -> text; one JSON value per line",
     ),
     ("toml_parse", "toml_parse(text) -> a record of the TOML document"),
+    (
+        "tui_frame",
+        "tui.frame(text, number, number) -> text; a box of the given width and height",
+    ),
+    (
+        "tui_hsplit",
+        "tui.hsplit(text, text, number) -> text; two blocks side by side, separated by a gap",
+    ),
+    (
+        "tui_vsplit",
+        "tui.vsplit(text, text) -> text; two blocks stacked one above the other",
+    ),
+    (
+        "tui_gauge",
+        "tui.gauge(number, number) -> text; a progress bar for a ratio from 0 to 1",
+    ),
+    (
+        "tui_list",
+        "tui.list(list, number) -> text; options rendered with the selected one marked",
+    ),
+    (
+        "tui_select",
+        "tui.select(list, number, text) -> number; the selected index after a key",
+    ),
+    (
+        "tui_poll_key",
+        "tui.poll_key(list) -> text or nothing; the next queued key, nothing when empty",
+    ),
     ("zip_read", "zip_read(path) -> a record of entry names to contents"),
     (
         "zip_write",
