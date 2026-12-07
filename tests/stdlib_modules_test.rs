@@ -1282,7 +1282,11 @@ fn edge_bad_path_arguments_are_clean_runtime_failures() {
 
 #[test]
 fn edge_a_path_value_serialises_as_its_text_in_json() {
-    let expected = format!("\"a{}b\"", std::path::MAIN_SEPARATOR);
+    let expected = if std::path::MAIN_SEPARATOR == '\\' {
+        "\"a\\\\b\"".to_string()
+    } else {
+        "\"a/b\"".to_string()
+    };
     assert_eq!(
         both_engines(r#"say json.stringify(path.join("a", "b"))"#),
         [expected],
@@ -1327,12 +1331,16 @@ fn edge_empty_text_has_no_components() {
 
 #[test]
 fn path_normalize_keeps_a_relative_path_relative() {
-    assert_eq!(text(answered(r#"path.normalize("a/./b/../c")"#)), "a/c");
+    let separator = std::path::MAIN_SEPARATOR;
+    assert_eq!(
+        text(answered(r#"path.normalize("a/./b/../c")"#)),
+        format!("a{separator}c")
+    );
     assert_eq!(text(answered(r#"path.normalize("./")"#)), ".");
     assert_eq!(text(answered(r#"path.normalize("")"#)), "");
-    let separator = std::path::MAIN_SEPARATOR;
+    let sep_lit = if separator == '\\' { "\\\\" } else { "/" };
     let cleaned = text(answered(&format!(
-        r#"path.normalize("a{separator}..{separator}b")"#
+        r#"path.normalize("a{sep_lit}..{sep_lit}b")"#
     )));
     assert_eq!(cleaned, "b");
     assert!(
@@ -1443,11 +1451,12 @@ say path.filename(path.join(base, "file.txt"))"#,
         dir = dir.path.to_string_lossy().replace('\\', "/")
     );
     let lines = both_engines(&source);
-    let expected = format!(
-        "{}{sep}sub{sep}file.txt",
-        dir.path.to_string_lossy().replace('\\', "/"),
-        sep = std::path::MAIN_SEPARATOR
-    );
+    let expected = dir
+        .path
+        .join("sub")
+        .join("file.txt")
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(lines, [expected, "file.txt".to_string()]);
 }
 

@@ -195,7 +195,7 @@ def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
     ph = data.get("phases", [])
     counts = dict(Counter(x.get("status") for x in ph))
     other = [
-        {k: x.get(k) for k in ("id", "package", "app", "component", "status", "attempts") if x.get(k) is not None}
+        {k: x.get(k) for k in ("id", "package", "app", "component", "status", "attempts", "claimed_by", "claimed_at") if x.get(k) is not None}
         for x in ph
         if x.get("status") not in ("completed", "pending")
     ]
@@ -226,7 +226,9 @@ def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
         res["unique_completed"] = len(slices)
         res["slices_3plus_count"] = sum(1 for v in slices.values() if v >= 3)
         res["slices_10plus_count"] = sum(1 for v in slices.values() if v >= 10)
-        res["under_3_slices"] = sorted([k for k, v in slices.items() if v < 3])
+        res["under_3_slices_count"] = sum(1 for v in slices.values() if v < 3)
+        under3 = sorted([k for k, v in slices.items() if v < 3])
+        res["under_3_slices"] = under3 if len(under3) < 200 else under3[:50]
         res["under_10_slices_count"] = sum(1 for v in slices.values() if v < 10)
         res["slice_dist"] = dict(Counter(slices.values()))
         res["max_slice"] = max(slices.values()) if slices else 0
@@ -294,6 +296,26 @@ def _domain_breakdown(names: list[str]) -> dict[str, int]:
     return dict(prefixes.most_common())
 
 
+def _stem_of(n: str) -> str:
+    tok_map = {"sim": "similarity", "qs": "querystring", "tmpl": "template", "cfg": "config", "enc": "encode", "dec": "decode", "fmt": "format", "util": "utils"}
+    drop_sufs = {"parse", "parser", "validate", "validator", "match", "matcher", "checksum", "similarity", "sieve", "codec", "encode", "decode", "format", "formatter", "builder", "utils", "helper", "helpers"}
+    raw = n.lower().replace("-", "_").replace("query_string", "querystring")
+    toks = [tok_map.get(t, t) for t in raw.split("_") if t]
+    if len(toks) > 1:
+        core = [t[:-1] if len(t) > 3 and t.endswith("s") and not t.endswith("ss") else t for t in toks if t not in drop_sufs]
+        if not core:
+            core = toks
+        return "".join(sorted(core))
+    return raw
+
+
+def _detect_similar_names(names: list[str]) -> list[dict[str, Any]]:
+    groups: dict[str, list[str]] = {}
+    for n in names:
+        groups.setdefault(_stem_of(n), []).append(n)
+    return [{"stem": k, "names": sorted(v)} for k, v in sorted(groups.items()) if len(v) > 1]
+
+
 def _check_org_restored() -> dict[str, Any]:
     p = subprocess.run(["gh", "workflow", "run", "smoke_test.yml", "-R", "rb-pkg-math/ops"], capture_output=True, text=True)
     return {"restored": p.returncode == 0, "rc": p.returncode, "err": p.stderr.strip()[:140]}
@@ -325,20 +347,40 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
     cur_lean = set(cur_snap.get("lean_proofs", []))
     prev_rbops = set(prev.get("rbops_done", []))
     cur_rbops = set(cur_snap.get("rbops_done", []))
+    new_pkgs = sorted(cur_pkgs - prev_pkgs)
+    new_apps = sorted(cur_apps - prev_apps)
+    pkg_delta = cur_snap.get("pkg_completed", 0) - prev.get("pkg_completed", 0)
+    hrs = elapsed / 3600.0 if elapsed > 0 else 0.0
 
     return {
         "prev_timestamp": prev.get("timestamp"),
         "elapsed": _fmt_secs(elapsed),
-        "new_packages": sorted(cur_pkgs - prev_pkgs),
+        "packages_before": len(prev_pkgs),
+        "packages_now": len(cur_pkgs),
+        "new_packages": new_pkgs,
         "removed_packages": sorted(prev_pkgs - cur_pkgs),
-        "new_apps": sorted(cur_apps - prev_apps),
+        "apps_before": len(prev_apps),
+        "apps_now": len(cur_apps),
+        "new_apps": new_apps,
+        "lean_proofs_before": len(prev_lean),
+        "lean_proofs_now": len(cur_lean),
         "new_lean_proofs": sorted(cur_lean - prev_lean),
+        "rbops_done_before": len(prev_rbops),
+        "rbops_done_now": len(cur_rbops),
         "new_rbops_done": sorted(cur_rbops - prev_rbops),
+        "rbos_files_before": prev.get("rbos_file_count", 0),
+        "rbos_files_now": cur_snap.get("rbos_file_count", 0),
         "rbos_files_delta": cur_snap.get("rbos_file_count", 0) - prev.get("rbos_file_count", 0),
-        "pkg_completed_delta": cur_snap.get("pkg_completed", 0) - prev.get("pkg_completed", 0),
+        "pkg_completed_before": prev.get("pkg_completed", 0),
+        "pkg_completed_now": cur_snap.get("pkg_completed", 0),
+        "pkg_completed_delta": pkg_delta,
         "pkg_slices_3plus_delta": cur_snap.get("pkg_slices_3plus", 0) - prev.get("pkg_slices_3plus", 0),
+        "app_completed_before": prev.get("app_completed", 0),
+        "app_completed_now": cur_snap.get("app_completed", 0),
         "app_completed_delta": cur_snap.get("app_completed", 0) - prev.get("app_completed", 0),
         "app_slices_3plus_delta": cur_snap.get("app_slices_3plus", 0) - prev.get("app_slices_3plus", 0),
+        "new_packages_per_hour": round(len(new_pkgs) / hrs, 2) if hrs > 0 else 0.0,
+        "pkg_phases_per_hour": round(pkg_delta / hrs, 2) if hrs > 0 else 0.0,
     }
 
 
@@ -447,6 +489,9 @@ def main() -> int:
         "app_slices_3plus": apps_ph.get("slices_3plus_count", 0),
     }
 
+    indexed_pkg_names = {Path(p).stem for p in rbpkg_f if p.startswith("index/") and p.endswith(".json")}
+    unindexed_pkgs = sorted(set(pkgs) - indexed_pkg_names)
+
     report = {
         "generated_at": now_iso,
         "delta_since_last_run": _compute_delta(cur_snap, save=not args.no_save),
@@ -476,11 +521,14 @@ def main() -> int:
         },
         "rb_packages": {
             "dir_count": len(pkgs),
+            "v1_gate_10k_pct": round(len(pkgs) * 100.0 / 10000.0, 2),
             "commits_24h": f_pkgs_c24.result(),
             "open_prs": f_pkgs_prs.result(),
             "domain_breakdown": _domain_breakdown(pkgs),
-            "all_packages": pkgs,
-            "rb_pkg_indexed": sum(1 for p in rbpkg_f if p.startswith("index/") and p.endswith(".json")),
+            "similar_package_pairs": _detect_similar_names(pkgs),
+            "all_packages": pkgs if len(pkgs) < 200 else f"<omitted: {len(pkgs)} packages (>= 200); see new_packages & domain_breakdown>",
+            "rb_pkg_indexed": len(indexed_pkg_names),
+            "unindexed_packages": unindexed_pkgs,
             "active_leases": sorted([p for p in rbpkg_f if p.startswith("leases/") and p.endswith(".json")]),
             "phases": pkgs_ph,
             "workflows": runs_map["rb_packages_ops"]["grouped"],
@@ -490,7 +538,8 @@ def main() -> int:
             "dir_count": len(apps),
             "commits_24h": f_apps_c24.result(),
             "open_prs": f_apps_prs.result(),
-            "all_apps": apps,
+            "similar_app_pairs": _detect_similar_names(apps),
+            "all_apps": apps if len(apps) < 200 else f"<omitted: {len(apps)} apps (>= 200); see new_apps>",
             "phases": apps_ph,
             "workflows": runs_map["rb_apps_ops"]["grouped"],
             "random_inspect": _sample_apps(apps, app_paths, 2),
