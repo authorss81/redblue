@@ -2182,20 +2182,78 @@ fn visit_external_container_edges(
     }
 }
 
+/// Records one internal edge that clearing `value` actually drops.
+///
+/// `remaining` holds, per snapshot node, how many of the snapshot's own edges
+/// still point at it. Clearing a node always removes the edges it uniquely
+/// owns, so the re-check that runs before a later node is cleared must see a
+/// matching, lower expectation; without this an earlier clear would silently
+/// lower a later node's strong count and let a concurrent handle hide behind
+/// the difference.
+fn count_removed_edge(value: &Value, index: &HashMap<usize, usize>, remaining: &mut [usize]) {
+    if let Some(&target) = index.get(&cycle_node_address(value)) {
+        remaining[target] = remaining[target].saturating_sub(1);
+    }
+}
+
 /// Drops the outgoing edges of a node the collector has proved unreachable.
 ///
 /// Clearing the field map through [`Shared::make_mut`] leaves a copy-on-write
 /// clone alone if a live node still shares the storage. Lists and captured
 /// scopes are replaced the same way, so breaking a cycle can never reach a value
-/// the program can still name.
-fn clear_cycle_edges(kind: &mut ValueKind) {
+/// the program can still name. For each edge that is genuinely dropped (the
+/// container this node uniquely owns), the target's live-edge count in
+/// `remaining` is decremented so the next re-check stays accurate even though a
+/// clear lowers the target's strong count.
+fn clear_cycle_edges(kind: &mut ValueKind, index: &HashMap<usize, usize>, remaining: &mut [usize]) {
     match kind {
-        ValueKind::Record(fields) => Shared::make_mut(fields).clear(),
-        ValueKind::Object(object) => Shared::make_mut(&mut object.fields).clear(),
-        ValueKind::List(items) => *items = SmallList::new(Vec::new()),
+        ValueKind::Record(fields) => {
+            if Arc::strong_count(fields) == 1 {
+                for value in fields.values() {
+                    count_removed_edge(value, index, remaining);
+                }
+            }
+            Shared::make_mut(fields).clear();
+        }
+        ValueKind::Object(object) => {
+            if Arc::strong_count(&object.fields) == 1 {
+                for value in object.fields.values() {
+                    count_removed_edge(value, index, remaining);
+                }
+            }
+            Shared::make_mut(&mut object.fields).clear();
+        }
+        ValueKind::List(items) => {
+            let uniquely_owned = items.heap_strong_count().is_none_or(|count| count == 1);
+            if uniquely_owned {
+                for value in items.iter() {
+                    count_removed_edge(value, index, remaining);
+                }
+            }
+            *items = SmallList::new(Vec::new());
+        }
         ValueKind::Function(function) => {
+            if Arc::strong_count(&function.captured) == 1 {
+                for scope in function.captured.iter() {
+                    for value in scope.values() {
+                        count_removed_edge(value, index, remaining);
+                    }
+                }
+            }
             function.captured = Arc::new(Vec::new());
             if function.cache.get().is_some() {
+                if Arc::strong_count(&function.cache) == 1 {
+                    let cache = function.cache.get().expect("cache is initialised");
+                    let cache = cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for (args, value) in cache.entries() {
+                        for arg in args {
+                            count_removed_edge(arg, index, remaining);
+                        }
+                        count_removed_edge(value, index, remaining);
+                    }
+                }
                 function.cache = Arc::new(OnceLock::new());
             }
         }
@@ -2357,23 +2415,30 @@ fn collect_cycles_locked() {
             .collect()
     });
 
+    // Live-edge counts for the clear pass. These start at the snapshot's
+    // internal edges and drop by one whenever an earlier garbage node actually
+    // removes an edge into a later node. Keeping them current is what makes the
+    // re-check below correct: an earlier clear lowers a later node's strong
+    // count, so comparing against the snapshot's stale `internal` could let a
+    // handle acquired after the reachability pass line up with the stale
+    // expectation and slip past the guard.
+    let mut remaining = internal;
+
     for (position, node) in nodes.iter().enumerate() {
         if !live[position] {
             // Re-check immediately before the write. A safe reader must hold a
             // strong handle for the whole borrow, so if one appeared since the
             // root test the count is now above the snapshot's own handle plus
-            // the internal edges, and the node must be left alone. Earlier
-            // garbage nodes may already have had their edges cleared, which
-            // lowers this node's count below the snapshot measurement; that is
-            // still garbage, so only a count *above* the snapshot is a reason
-            // to skip. No safe path can clone a handle that did not already
-            // exist, so this can only catch a shape the earlier pass misread;
-            // it is still cheap next to the walk and keeps the invariant local
-            // to the write.
-            if Arc::strong_count(node) > internal[position] + 1 {
+            // the edges that still point at this node, and the node must be
+            // left alone. `remaining` tracks those live edges as earlier garbage
+            // nodes clear theirs, so a concurrent handle that only fits within
+            // the snapshot's now-stale count is still caught. A count at or
+            // below the expectation means fewer handles than the snapshot
+            // accounted for, which is still garbage, so it does not skip.
+            if Arc::strong_count(node) > remaining[position] + 1 {
                 continue;
             }
-            clear_cycle_edges(unsafe { &mut *node.get() });
+            clear_cycle_edges(unsafe { &mut *node.get() }, &index, &mut remaining);
         }
     }
 
@@ -2843,6 +2908,84 @@ mod cycle_registry_tests {
         collect_cycles_locked();
         assert!(
             watch.upgrade().is_none(),
+            "the cycle must be reclaimed once no late handle remains"
+        );
+    }
+
+    /// Writes a field through the map a record already owns.
+    ///
+    /// The language surface copies before writing, so this is the test-only
+    /// escape hatch needed to form a cycle (or an incoming edge) on the node a
+    /// clone still points at. Single-threaded, and the map is not borrowed
+    /// across the call.
+    fn force_insert_record(value: &Value, name: &str, item: Value) {
+        let fields = match value.kind() {
+            ValueKind::Record(fields) => Arc::as_ptr(fields) as *mut Fields,
+            other => panic!("expected a record, got {other:?}"),
+        };
+        // SAFETY: the test is the only thread touching the record and the map is
+        // not borrowed across the call.
+        unsafe {
+            (*fields).insert(name.to_string(), item);
+        }
+    }
+
+    #[test]
+    fn edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge() {
+        let _serial = test_lock();
+        // Hold the collector lock across the build and both passes so no other
+        // test's collector can reclaim either node between them.
+        let _collection = lock_cycle_collection();
+
+        // M is registered first, so the clear pass visits it before N and
+        // removes its incoming edge to N before N's re-check runs. That is the
+        // shape where a stale snapshot count would hide a late handle.
+        let m = Value::record(Fields::new());
+
+        // N is built raw (no automatic registration) so it can be registered
+        // after M. It carries a self-cycle so it stays garbage but alive
+        // through the pass that skips it.
+        let n = Value(Arc::new(CycleCell::new(ValueKind::Record(Shared::new(
+            Fields::new(),
+        )))));
+        let n_watch = match n.kind() {
+            ValueKind::Record(fields) => Arc::downgrade(fields),
+            other => panic!("expected a record, got {other:?}"),
+        };
+        register_cycle_node(&n.0);
+
+        // M -> N is the incoming edge an earlier clear removes; N -> N keeps N
+        // alive as garbage; M -> M keeps M in the snapshot until the pass
+        // instead of freeing it by plain reference counting when `m` drops.
+        force_insert_record(&m, "next", n.clone());
+        force_insert_record(&n, "self", n.clone());
+        force_insert_record(&m, "self", m.clone());
+
+        // Ask the next pass to take a strong handle to N after the root pass,
+        // as a clone appearing since the snapshot would.
+        expect_late_handle(&n.0);
+        drop(n);
+        drop(m);
+
+        // First pass: clearing M lowers N's count, then the late handle raises
+        // it back to the count measured at snapshot time. The stale comparison
+        // would clear N while that handle is held; the live-edge accounting must
+        // leave it untouched instead.
+        collect_cycles_locked();
+        let survivor_fields = n_watch.upgrade().expect(
+            "a node with a late handle must survive even after an earlier garbage \
+             node's edge to it was cleared",
+        );
+        assert!(
+            survivor_fields.contains_key("self"),
+            "the re-check must not clear a node that gained a handle after the root pass"
+        );
+        drop(survivor_fields);
+
+        // Second pass with no late handle: N is garbage again and reclaimed.
+        collect_cycles_locked();
+        assert!(
+            n_watch.upgrade().is_none(),
             "the cycle must be reclaimed once no late handle remains"
         );
     }

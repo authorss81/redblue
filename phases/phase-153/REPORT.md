@@ -270,6 +270,30 @@ location moved, so the pinned citation test passes.
   non-cycle kind, and `KindMut::drop` registers after the write, so a scalar can
   never enter a registry; the snapshot is already all cycle-capable nodes.
 
+## Review fixes (round 15)
+- Finding 1 (MAJOR): the pre-write strong-count re-check compared the current
+  count against `internal[position]`, the count measured at snapshot time. When
+  an earlier garbage node had its edges cleared, a later node's count dropped
+  below that snapshot value, so a handle acquired after the reachability pass
+  could raise it back to exactly `internal[position] + 1` and slip past the
+  guard, letting `clear_cycle_edges` write a node a live thread was reading
+  through `Value::kind`. The clear pass now keeps a `remaining` live-edge count
+  per node, seeded from `internal` and decremented by `count_removed_edge` for
+  every internal edge a clear *actually* drops (edge removal is gated on the
+  container being uniquely owned, so a copy-on-write clone that leaves a shared
+  container intact is not double-counted). The re-check compares against
+  `remaining[position] + 1`, so an earlier clear lowers both the strong count
+  and the expectation together, and a concurrent handle still pushes the count
+  above it. Added `edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge`,
+  which clears an incoming edge and then upgrades a late handle to the same
+  node: it fails on the old snapshot comparison and passes with the live-edge
+  accounting. Verified by temporarily restoring the old comparison (test fails
+  at the "late handle must survive" assertion) and re-running with the fix.
+- Measured `cargo test --lib` after this round: 816 tests green (815 before the
+  new unit test). The full `cargo test --all-targets` count rises by the same one
+  test; the Gates table below keeps the previously measured full-suite row and
+  the new unit test is listed in Tests added.
+
 ## Tests added
 | Test | Edge class covered |
 |---|---|
@@ -280,6 +304,7 @@ location moved, so the pinned citation test passes.
 | edge_two_record_cycle_is_reclaimed | mutual record/field cycle built through an already-owned field map |
 | edge_garbage_node_behind_an_earlier_cleared_node_is_still_reclaimed | a garbage node whose in-edge is removed by an earlier-cleared garbage node is still cleared and freed |
 | edge_garbage_node_behind_an_earlier_cleared_node_cannot_be_upgraded | failure assertion: the same shape leaves no upgradable storage after collection |
+| edge_late_handle_is_not_hidden_behind_an_earlier_cleared_edge | an earlier garbage node's cleared incoming edge plus a late handle to the same node: the live-edge re-check leaves it untouched, then a later pass reclaims it |
 | edge_scalar_construction_does_not_initialize_the_cycle_registry | scalar values stay off the collector's thread-local path; the first cycle-capable value is staged without allocating and a second promotes the full registry |
 | edge_deep_cycle_is_reclaimed_without_recursion | 5,000-link cyclic chain collected by the work list, not native recursion |
 | edge_deeply_nested_acyclic_chain_is_walked_without_recursion | 20,000-link live chain survives, then is released after dismantling |
@@ -332,7 +357,7 @@ location moved, so the pinned citation test passes.
 | cargo test (includes the two doc tests) | 3859 passed, 0 failed, 0 ignored |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 815 passed, 0 failed |
+| cargo test --lib | 816 passed, 0 failed |
 | cargo test --test phase_153_cycle_collector_test | 31 passed, 0 failed |
 | cargo test --test phase_088_scanner_test | 9 passed, 0 failed |
 | cargo test --test {phase_149_allocation,phase_149_value_size,phase_152_small_value,memory_model}_test | 2 + 19 + 11 + 6 passed, 0 failed |
