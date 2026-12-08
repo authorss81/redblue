@@ -5122,12 +5122,35 @@ fn network_post(_url: &str, _data: &str, span: Span) -> Result<Value> {
     Err(network_refused("post", span))
 }
 
+/// Parses a JSON document for a caller outside the runtime, such as the
+/// self-updater. The runtime's own reader is reused so there is one definition
+/// of what valid JSON is; the error is reduced to its message because a caller
+/// reading a GitHub response has no source span to attach.
+pub(crate) fn parse_json_document(json: &str) -> std::result::Result<Value, String> {
+    parse_json(json, Span::unknown()).map_err(|error| error.message().to_string())
+}
+
+/// The deepest JSON container nesting the reader will follow. A remote body
+/// (such as a GitHub release response) is untrusted, and the recursive reader
+/// would otherwise exhaust the stack on a body made of many `[`/`{`.
+const MAX_JSON_DEPTH: usize = 128;
+
 fn parse_json(json: &str, span: Span) -> Result<Value> {
+    parse_json_at(json, span, 0)
+}
+
+fn parse_json_at(json: &str, span: Span, depth: usize) -> Result<Value> {
+    if depth > MAX_JSON_DEPTH {
+        return Err(Error::Runtime(
+            format!("Invalid JSON: nesting exceeds the {MAX_JSON_DEPTH}-level limit"),
+            span,
+        ));
+    }
     let json = json.trim();
     if json.starts_with('{') {
-        parse_json_object(json, span)
+        parse_json_object(json, span, depth)
     } else if json.starts_with('[') {
-        parse_json_array(json, span)
+        parse_json_array(json, span, depth)
     } else if json.starts_with('"') {
         Ok(Value::Text(parse_json_string(json, span)?))
     } else if json == "null" {
@@ -5296,7 +5319,7 @@ fn parse_csv(text: &str, span: Span) -> Result<Value> {
     Ok(Value::list(rows))
 }
 
-fn parse_json_object(json: &str, span: Span) -> Result<Value> {
+fn parse_json_object(json: &str, span: Span, depth: usize) -> Result<Value> {
     let json = json.trim();
     if !json.starts_with('{') || !json.ends_with('}') {
         return Err(Error::Runtime("Invalid JSON object".to_string(), span));
@@ -5320,13 +5343,13 @@ fn parse_json_object(json: &str, span: Span) -> Result<Value> {
             continue;
         }
         let key = parse_json_string(parts[0].trim(), span)?;
-        let value = parse_json(parts[1].trim(), span)?;
+        let value = parse_json_at(parts[1].trim(), span, depth + 1)?;
         map.insert(key, value);
     }
     Ok(Value::record(map))
 }
 
-fn parse_json_array(json: &str, span: Span) -> Result<Value> {
+fn parse_json_array(json: &str, span: Span, depth: usize) -> Result<Value> {
     let json = json.trim();
     if !json.starts_with('[') || !json.ends_with(']') {
         return Err(Error::Runtime("Invalid JSON array".to_string(), span));
@@ -5337,7 +5360,7 @@ fn parse_json_array(json: &str, span: Span) -> Result<Value> {
     }
     let mut items = Vec::new();
     for item in split_json_elements(content) {
-        items.push(parse_json(item, span)?);
+        items.push(parse_json_at(item, span, depth + 1)?);
     }
     Ok(Value::list(items))
 }
@@ -5423,22 +5446,30 @@ fn split_json_pairs(content: &str) -> Vec<&str> {
     let mut depth = 0;
     let mut start = 0;
     let mut in_string = false;
-    let mut prev_char: Option<char> = None;
+    let mut escaped = false;
     for (i, c) in content.char_indices() {
-        if c == '"' && prev_char != Some('\\') {
-            in_string = !in_string;
-        }
-        if !in_string {
-            if c == '{' || c == '[' {
-                depth += 1;
-            } else if c == '}' || c == ']' {
-                depth -= 1;
-            } else if c == ',' && depth == 0 {
-                pairs.push(&content[start..i]);
-                start = i + c.len_utf8();
+        if in_string {
+            if escaped {
+                // The previous backslash consumed this character, so a quote
+                // here closes the string even when it follows a literal `\\`.
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
             }
+            continue;
         }
-        prev_char = Some(c);
+        if c == '"' {
+            in_string = true;
+        } else if c == '{' || c == '[' {
+            depth += 1;
+        } else if c == '}' || c == ']' {
+            depth -= 1;
+        } else if c == ',' && depth == 0 {
+            pairs.push(&content[start..i]);
+            start = i + c.len_utf8();
+        }
     }
     if start < content.len() {
         pairs.push(&content[start..]);

@@ -28,6 +28,7 @@ pub mod stdlib;
 pub mod suggest;
 pub mod testing;
 pub mod tui;
+pub mod upgrade;
 mod value;
 pub mod vfs;
 pub mod wasm;
@@ -286,8 +287,22 @@ fn print_coverage(reports: &[testing::CoverageReport]) {
 pub fn run_cli() {
     let args: Vec<String> = env::args().collect();
 
+    // Only a bare interactive start (the REPL) checks for a newer release,
+    // at most once per TTL. `rb run file.rb`, `rb test` and every other
+    // subcommand stay silent so a script or CI job never pays the network
+    // check or sees the notice.
+    if args.len() == 1 {
+        upgrade::maybe_notify();
+    }
+
     match args.len() {
         1 => run_repl(),
+        n if n >= 2 && (args[1] == "upgrade" || args[1] == "update") => {
+            if let Err(message) = upgrade::run(&args[2..]) {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        }
         2 => {
             let cmd = &args[1];
             match cmd.as_str() {
@@ -959,6 +974,7 @@ fn print_help() {
     println!("  rb grammar  Print the TextMate grammar for .rb files");
     println!("  rb keywords  Print the keyword list");
     println!("  rb features  Print the Wave 1 ecosystem features this build supports");
+    println!("  rb upgrade [--check] [--version <tag>]  Update rb from GitHub Releases (alias: rb update)");
     println!("  rb help        Show this help");
     println!("  rb version     Show version");
     println!();

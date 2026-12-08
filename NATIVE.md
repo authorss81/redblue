@@ -34,7 +34,7 @@ components it would consume, with the reason each is or is not reusable.
 
 | Component | Where | Reusable for a native backend? |
 |---|---|---|
-| Lexer, parser, analyzer | `src/lib.rs:121` (`run_source_in`), `src/bytecode/format.rs:275` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
+| Lexer, parser, analyzer | `src/lib.rs:122` (`run_source_in`), `src/bytecode/format.rs:275` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
 | AST-to-bytecode lowering | `src/bytecode/codegen.rs:32` (`compile`) | **Yes as the first IR**, with a caveat: it deliberately emits names, not slots (`src/bytecode/codegen.rs:7`). A backend needs a later name-resolution pass. |
 | Opcode set | `src/bytecode/opcode.rs:60` (`Opcode`), `src/bytecode/opcode.rs:294` (`from_byte`), `src/bytecode/opcode.rs:305` (`name`) | **Yes.** The opcode bytes are stable and documented; a backend can translate the same instruction stream. |
 | Chunk, block, instruction and constant types | `src/bytecode/format.rs:244` (`Chunk`), `src/bytecode/format.rs:222` (`Block`), `src/bytecode/format.rs:158` (`Instruction`), `src/bytecode/format.rs:111` (`Constant`) | **Yes.** This is the in-memory IR a backend would translate. |
@@ -46,7 +46,7 @@ components it would consume, with the reason each is or is not reusable.
 | Value model | `src/value.rs:420` (`Value`), `src/value.rs:22` (`Fields`), `src/value.rs:38` (`Captured`), `src/value.rs:49` (`FunctionBody`), `src/value.rs:86` (`FunctionValue`), `src/value.rs:576` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
 | Standard library | `src/stdlib.rs:538` (`builtins`) | **Yes through the same runtime boundary.** Reimplementing it in native code would duplicate behaviour and drift. |
 | Self-hosted compiler and fixed point | `docs/BOOTSTRAP.md:16` (S3), `docs/BOOTSTRAP.md:17` (S4) | **Yes as the acceptance corpus.** A native backend that runs `stage1.rbc` must still produce the same `stage2.rbc` bytes. |
-| CLI commands | `src/lib.rs:449` (`compile`), `src/lib.rs:455` (`dis`), `src/lib.rs:461` (`vm`), `src/lib.rs:838` (`compile_command`), `src/lib.rs:852` (`dis_command`), `src/lib.rs:871` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+| CLI commands | `src/lib.rs:464` (`compile`), `src/lib.rs:470` (`dis`), `src/lib.rs:476` (`vm`), `src/lib.rs:853` (`compile_command`), `src/lib.rs:867` (`dis_command`), `src/lib.rs:886` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
 
 The important consequence: the backend does **not** need a new parser, a new
 bytecode format, or a new standard library. It needs a lowerer from the existing
