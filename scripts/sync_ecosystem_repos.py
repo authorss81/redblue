@@ -1560,7 +1560,8 @@ __WORKER_ROUNDS__
           echo "claimed_phase=$CLAIMED" >> "$GITHUB_OUTPUT"
 
       - name: Bind Dedicated OpenCode Key & Run Dispatch (Round {rnd})
-        if: steps.claim_{rnd}.outputs.claimed_phase != ''
+        if: always() && !cancelled() && steps.claim_{rnd}.outputs.claimed_phase != ''
+        continue-on-error: true
         env:
           K1: ${{{{ secrets.OPENCODE_KEY_1 }}}}
           K2: ${{{{ secrets.OPENCODE_KEY_2 }}}}
@@ -2024,7 +2025,7 @@ jobs:
               slice_counts = Counter(p.get(tkey) for p in phases if p.get(tkey))
               completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get(tkey)]
               has_under_min = any(slice_counts[p[tkey]] < min_slices for p in completed_base)
-              harden_quota = max(3, batch_size // 2) if has_under_min else max(2, batch_size // 4)
+              harden_quota = batch_size if has_under_min else max(2, batch_size // 4)
               harden_picks = []
               if completed_base:
                   cur = int(data.get("harden_cursor", 0)) % len(completed_base)
@@ -2050,6 +2051,7 @@ jobs:
                           "package": cname,
                           "concept_id": cid,
                           "is_hardening": True,
+                          "priority": "continuous",
                           "slice": next_slice,
                           "title": f"{cname} Slice {next_slice} Hardening: Edge cases, malformed inputs, spec compliance & stress tests",
                           "goal": f"Read existing packages/{cname}/src/ and tests/, preserve all working APIs/tests (never delete), and add comprehensive edge-case handling, error paths, and tests.",
@@ -2062,6 +2064,7 @@ jobs:
                           "id": f"app-{idx:03d}",
                           "app": cname,
                           "is_hardening": True,
+                          "priority": "continuous",
                           "slice": next_slice,
                           "title": f"{cname} Slice {next_slice} Hardening: Persistence, concurrency, error recovery, CLI completeness & edge-case tests",
                           "goal": f"Read existing apps/{cname}/src/ and tests/, preserve all working features/tests (never delete), and add production-grade edge-case handling, real-world features, and tests.",
@@ -2072,8 +2075,8 @@ jobs:
                   added.append(f"{cname}:slice{next_slice}")
                   idx += 1
 
-          # Dynamic LLM concept synthesis whenever static seeds (or remaining batch slots) need filling (Zero-Token 100k+ scaling)
-          need_new = min(8, max(0, batch_size - len(added)))
+          # Dynamic LLM concept synthesis: pause new slice-1 synthesis while completed pkg/app targets still have < 3 slices
+          need_new = 0 if (track in ("pkg", "app") and locals().get("has_under_min", False)) else min(8, max(0, batch_size - len(added)))
           if need_new > 0 and track in ("pkg", "app", "rbos", "rean") and os.environ.get("OPENCODE_API_KEY"):
               import re, shutil, time
               if not shutil.which("opencode"):
