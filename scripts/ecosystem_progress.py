@@ -260,9 +260,25 @@ def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
     return res
 
 
-def _tree_paths(repo: str) -> list[str]:
+def _tree_blobs(repo: str) -> list[dict[str, Any]]:
     t = _gh_json(f"repos/{repo}/git/trees/HEAD?recursive=1")
-    return [x["path"] for x in t["tree"] if x["type"] == "blob"] if t and "tree" in t else []
+    return [x for x in t["tree"] if x.get("type") == "blob"] if t and "tree" in t else []
+
+
+def _tree_paths(repo: str) -> list[str]:
+    return [x["path"] for x in _tree_blobs(repo)]
+
+
+def _check_rbos_makefile() -> dict[str, Any]:
+    obj = _gh_json("repos/authorss81/rbos/contents/Makefile")
+    if not obj or "content" not in obj:
+        return {"ok": False, "reason": "Makefile missing", "lines": 0}
+    txt = base64.b64decode(obj["content"]).decode("utf-8", errors="ignore")
+    lines = len(txt.splitlines())
+    has_iso = any(ln.startswith("iso:") for ln in txt.splitlines())
+    has_sim = any(ln.startswith("sim-test:") for ln in txt.splitlines())
+    ok = lines >= 50 and has_iso and has_sim and "Tier 2 bare-metal ISO build not yet populated" not in txt
+    return {"ok": ok, "lines": lines, "has_iso": has_iso, "has_sim_test": has_sim}
 
 
 def _open_prs_count(repo: str) -> int:
@@ -413,9 +429,20 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
     pkg_delta = cur_snap.get("pkg_completed", 0) - prev.get("pkg_completed", 0)
     hrs = elapsed / 3600.0 if elapsed > 0 else 0.0
 
+    prev_ts = prev.get("timestamp")
+    cur_ts = cur_snap.get("timestamp")
+    elapsed_str = _fmt_secs(elapsed)
+    pkg_new_cnt = len(new_pkgs)
+    app_new_cnt = len(new_apps)
+    lean_new_cnt = len(cur_lean) - len(prev_lean)
+
     return {
-        "prev_timestamp": prev.get("timestamp"),
-        "elapsed": _fmt_secs(elapsed),
+        "prev_timestamp": prev_ts,
+        "cur_timestamp": cur_ts,
+        "time_window": f"{prev_ts} -> {cur_ts} ({elapsed_str})",
+        "elapsed": elapsed_str,
+        "elapsed_secs": elapsed,
+        "window_summary": f"In {elapsed_str} ({prev_ts} -> {cur_ts}): +{pkg_new_cnt} packages, +{app_new_cnt} apps, +{lean_new_cnt} lean proofs, +{pkg_delta} pkg phases",
         "packages_before": len(prev_pkgs),
         "packages_now": len(cur_pkgs),
         "new_packages": new_pkgs,
@@ -462,7 +489,7 @@ def main() -> int:
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     with ThreadPoolExecutor(max_workers=20) as ex:
-        f_pkgs_t = ex.submit(_tree_paths, "authorss81/rb-packages")
+        f_pkgs_t = ex.submit(_tree_blobs, "authorss81/rb-packages")
         f_pkgs_ph = ex.submit(_phases_detail, "authorss81/rb-packages-ops", "package")
         f_pkgs_r = ex.submit(_workflow_runs_summary, "authorss81/rb-packages-ops", 100)
         f_pkgs_c24 = ex.submit(_commits_24h, "authorss81/rb-packages")
@@ -491,6 +518,7 @@ def main() -> int:
         f_rean_repo_r = ex.submit(_workflow_runs_summary, "rb-lean/rean", 50)
         f_rbops_t = ex.submit(_tree_paths, "authorss81/rbops")
         f_rbops_r = ex.submit(_workflow_runs_summary, "authorss81/rbops", 100)
+        f_rbos_mk = ex.submit(_check_rbos_makefile)
         f_rb_r = ex.submit(_workflow_runs_summary, "authorss81/redblue", 100)
         f_rb_prs = ex.submit(_open_prs_count, "authorss81/redblue")
         f_org = ex.submit(_check_org_restored)
@@ -515,7 +543,9 @@ def main() -> int:
         ]
         f_extra_waste = {s: ex.submit(_workflow_runs_summary, s, 50) for s in extra_waste_slugs}
 
-    pkg_paths = f_pkgs_t.result()
+    pkg_blobs = f_pkgs_t.result()
+    pkg_paths = [x["path"] for x in pkg_blobs]
+    empty_pkg_rb = sorted([x["path"] for x in pkg_blobs if x["path"].startswith("packages/") and x["path"].endswith(".rb") and x.get("size", 1) == 0])
     pkgs = sorted({p.split("/")[1] for p in pkg_paths if p.startswith("packages/") and not p.endswith(".gitkeep")})
     app_paths = f_apps_t.result()
     apps = sorted({p.split("/")[1] for p in app_paths if p.startswith("apps/") and not p.endswith(".gitkeep")})
@@ -598,9 +628,39 @@ def main() -> int:
     rean_ph = f_rean_ph.result() or {}
     rean_ph.pop("_slice_map", None)
 
+    delta_info = _compute_delta(cur_snap, save=not args.no_save)
+    rbos_mk = f_rbos_mk.result()
+    regressions_detected: list[str] = []
+    if not rbos_mk.get("ok"):
+        regressions_detected.append(f"rbos Makefile regression: lines={rbos_mk.get('lines')}, has_iso={rbos_mk.get('has_iso')}, has_sim_test={rbos_mk.get('has_sim_test')}")
+    if empty_pkg_rb:
+        regressions_detected.append(f"empty .rb files in rb-packages: {empty_pkg_rb[:10]}")
+    if delta_info.get("removed_packages"):
+        regressions_detected.append(f"packages removed since last check: {delta_info['removed_packages']}")
+    if delta_info.get("rbos_files_delta", 0) < 0:
+        regressions_detected.append(f"rbos file count dropped by {delta_info['rbos_files_delta']}")
+    rb_ci_latest = next((r for r in runs_map["redblue"]["grouped"].get("CI", []) if r.get("status") == "completed"), None)
+    if rb_ci_latest and rb_ci_latest.get("conclusion") != "success":
+        regressions_detected.append(f"redblue latest completed CI failed (run {rb_ci_latest.get('id')})")
+    failed_nightlies = []
+    for k in ("rb_packages_ops", "rb_apps_ops", "rbos_ops", "rean_ops"):
+        nr = next((r for r in runs_map[k]["grouped"].get("Nightly Resumable Ecosystem Sweep", []) if r.get("status") == "completed"), None)
+        if nr and nr.get("conclusion") != "success":
+            failed_nightlies.append(f"{k}:{nr.get('id')}")
+    if failed_nightlies:
+        regressions_detected.append(f"nightly sweep failures: {failed_nightlies}")
+
     report = {
         "generated_at": now_iso,
-        "delta_since_last_run": _compute_delta(cur_snap, save=not args.no_save),
+        "delta_since_last_run": delta_info,
+        "regression_checks": {
+            "regression_status": "REGRESSION_DETECTED" if regressions_detected else "OK",
+            "regressions_detected": regressions_detected,
+            "rbos_makefile": rbos_mk,
+            "empty_pkg_rb_files": empty_pkg_rb,
+            "redblue_latest_ci": rb_ci_latest,
+            "failed_nightly_sweeps": failed_nightlies,
+        },
         "live_activity": {
             "rb_packages": pkgs_ph.get("active_work", []),
             "rb_apps": apps_ph.get("active_work", []),
