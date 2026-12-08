@@ -816,9 +816,13 @@ def find_similar_pkgs(name: str) -> list[str]:
     return [c for _, c in scored[:3]]
 
 sim_cands = find_similar_pkgs(target)
+in_prog_pkgs = {p.get("package") for p in data.get("phases", []) if p.get("status") == "in_progress" and p.get("package")}
 sim_block = ""
 if sim_cands:
-    sim_list = ", ".join(sim_cands)
+    sim_list = ", ".join(
+        f"{c} [IN_PROGRESS BY ANOTHER WORKER — DO NOT HARDEN]" if c in in_prog_pkgs else c
+        for c in sim_cands
+    )
     sim_block = (
         f"\\nFAST SIMILAR-PACKAGE CHECK (<= 15 min budget, do NOT scan all packages):\\n"
         f"Pre-flight stem search found existing candidate(s): {sim_list}\\n"
@@ -826,7 +830,8 @@ if sim_cands:
         f"2. If they solve a genuinely distinct problem/trade-off, implement packages/{target} normally.\\n"
         f"3. If an existing candidate <existing> already performs the same work:\\n"
         f"   - Do NOT create a duplicate packages/{target} directory.\\n"
-        f"   - Option A (preferred if <existing> has <3 slices or gaps): harden packages/<existing>/ (preserve existing APIs/tests, add edge cases/tests, verify `rb test packages/<existing>/tests/<existing>_test.rb` passes), then print `SIMILAR_EXISTS_HARDENED: <existing>` on its own line.\\n"
+        f"   - If <existing> is marked [IN_PROGRESS BY ANOTHER WORKER], do NOT modify or harden it (to avoid worker collisions): print `SIMILAR_EXISTS_SKIP: <existing>` on its own line so this phase closes and you immediately pick the next package.\\n"
+        f"   - Option A (if <existing> is NOT in_progress and has <3 slices or gaps): harden packages/<existing>/ (preserve existing APIs/tests, add edge cases/tests, verify `rb test packages/<existing>/tests/<existing>_test.rb` passes), then print `SIMILAR_EXISTS_HARDENED: <existing>` on its own line.\\n"
         f"   - Option B (if <existing> is already complete/hardened): make no duplicate files and print `SIMILAR_EXISTS_SKIP: <existing>` on its own line so this phase closes immediately.\\n"
     )
 
@@ -926,7 +931,36 @@ run_phase() {
             RBOPS_DUPLICATE_OF="$sim_skip" mark_phase_status "$phase_id" "skipped_duplicate"
             return 0
         elif [ -n "$sim_harden" ] && [ "$sim_harden" != "$target_name" ] && [ -d "$TARGET_REPO/packages/$sim_harden/src" ]; then
+            local target_in_prog="0"
+            git -C "$OPS_ROOT" fetch origin main >/dev/null 2>&1 || true
+            target_in_prog=$(python3 - "$OPS_ROOT" "$sim_harden" "${WORKER_ID:-}" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+ops_root, pkg, wid = sys.argv[1:4]
+raw = ""
+try:
+    raw = subprocess.check_output(["git", "-C", ops_root, "show", "origin/main:phases.json"], text=True, stderr=subprocess.DEVNULL)
+except Exception:
+    p = Path(ops_root) / "phases.json"
+    if p.exists():
+        raw = p.read_text(encoding="utf-8")
+if raw:
+    data = json.loads(raw)
+    for ph in data.get("phases", []):
+        if ph.get("package") == pkg and ph.get("status") == "in_progress" and ph.get("claimed_by") != wid:
+            print("1")
+            sys.exit(0)
+print("0")
+PY
+            )
             rm -rf "$TARGET_REPO/packages/$target_name" 2>/dev/null || true
+            if [ "$target_in_prog" = "1" ]; then
+                git -C "$TARGET_REPO" checkout -- "packages/$sim_harden" 2>/dev/null || true
+                git -C "$TARGET_REPO" clean -fd "packages/$sim_harden" 2>/dev/null || true
+                log "SIMILAR_EXISTS_SKIP: '$target_name' duplicates '$sim_harden' (currently in_progress by another worker) — refusing conflicting hardening; closing so worker picks next pkg."
+                RBOPS_DUPLICATE_OF="$sim_harden" mark_phase_status "$phase_id" "skipped_duplicate"
+                return 0
+            fi
             log "SIMILAR_EXISTS_HARDENED: '$target_name' duplicates '$sim_harden' — gating & hardening existing '$sim_harden'."
             dup_of="$sim_harden"
             hardened_existing="$sim_harden"
