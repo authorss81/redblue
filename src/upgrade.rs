@@ -745,6 +745,8 @@ fn write_staged_binary(staged: &Path, executable: &Path, bytes: &[u8]) -> Result
         file.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|error| format!("cannot make the new binary executable: {error}"))?;
     }
+    #[cfg(not(unix))]
+    let _ = executable;
 
     file.sync_all()
         .map_err(|error| format!("cannot flush the new binary: {error}"))
