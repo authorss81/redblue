@@ -23,6 +23,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | **149** | *Value Layout Compression* | `rb-bench` allocation-heavy suite (`fib`, `primes`, `concat`, `lex`) | 12.643 ms (sum of medians) | 11.715 ms (sum of medians) | **$1.08\times$ ratio of summed medians** (per-workload median $1.05\times$) | **+7.9% summed; +4.8% median; `concat` −3.6% (regressed)** | Full suite green; `cmp` pre/post `rb compile examples/fizzbuzz.rb` $\rightarrow$ **identical** |
 | **150** | *Bytecode Constant Folding & Literal-Branch Pruning* | 20,000 literal-arithmetic statements (compile) and a 300,000-iteration literal loop (run) | 49.024 ms compile / 391.565 ms run | 43.613 ms compile / 214.444 ms run | **$1.12\times$ compile; $1.83\times$ run** | compile **+11.0%**; run **+45.2%** | Loop output unchanged; stage 1 vs stage 2 `cmp` $\rightarrow$ **identical** |
 | **151** | *Inline Caches for Record Property Sites* | 4,000,000 reads of a 200-field record through `rb vm` | 1.87 s | 1.66 s | **$1.13\times$** | **+11.2% faster** | Bytecode byte-identical; all record/property tests green |
+| **153** | *O(1) Cycle-Release Marking* | 1,000 releases of a 25,001-node unshared nested list (`src/value.rs` unit bench) | 284.675 ms (284,675 ns/release) | 3.345 µs (3.3 ns/release) | **$\approx 85{,}000\times$ on the release path** | **−99.999%** | A released cycle-capable value still marks the end-of-run pass; all 26 phase-153 tests green; `rb compile` bytecode identical |
 | **173** | *Inline Caching & Hidden Classes* | Property access on objects & records (`p.x + p.y`) | *Pending S17* | *Pending S17* | Target: $\ge 4.0\times$ | Target: $+75.0\%$ | Shape transition tree identical |
 | **174** | *Monomorphic Unboxing* | Tight numeric loops & arithmetic (`sum`, `fib`, `primes`) | *Pending S17* | *Pending S17* | Target: $\ge 5.0\times$ | Target: $+80.0\%$ | Exact IEEE-754 / integer parity |
 | **175** | *Escape Analysis & SRA* | Temporary record allocations & point math | *Pending S17* | *Pending S17* | Target: $\ge 3.0\times$ | Target: $+66.7\%$ | Zero heap allocation in loop |
@@ -372,3 +373,35 @@ When executing any optimization phase, the agent must adhere to the following pr
     cmp /tmp/rb152/$w-base.rbc /tmp/rb152/$w-cur.rbc
   done
   ```
+
+### Phase 153: O(1) Cycle-Release Marking (regression fix)
+* **Finding**: the structural cycle collector marked a candidate on release by
+  walking every value an unshared list/record/object/function still held. That
+  walk ran on the hot scope/`set_var` release path and was paid even when the
+  ended graph was acyclic, so repeatedly releasing a large unshared structure
+  added O(subtree) work per release.
+* **Fix**: `note_released_value` (`src/value.rs`) now marks the process-wide
+  candidate flag in O(1) for any cycle-capable value, shared or unshared. The
+  flag is consumed once per run, so the conservative mark lets the single
+  O(live) end-of-run pass run instead of paying a per-release traversal. The
+  subtree walk (`push_released_edges`) was removed.
+* **Hardware**: AMD EPYC 9V74 (4 vCPU visible), Linux 7.0.0-1020-azure, x86_64,
+  `rustc 1.100.1`, release build (`cargo build --release --bin rb`).
+* **Microbenchmark (same machine, release)**: a root list of 5,000 lists, each
+  holding 4 numbers (25,001 nodes total), released 1,000 times. The benchmark
+  isolates the release call; construction is outside the timed loop.
+  The old subtree walk was run beside the new code in the same binary:
+
+  | Release shape | Before | After | Ratio |
+  | :--- | ---: | ---: | ---: |
+  | 25,001-node unshared nested list | 284.675 ms / 1,000 (284,675 ns each) | 3.345 µs / 1,000 (3.3 ns each) | **$\approx 85{,}000\times$** |
+
+* **End-to-end list-rebuild (same machine, release)**: 100 iterations rebuilding
+  a 20,000-element numeric list, run through `rb vm`. Both trees measured
+  0.13 s (median of 7), i.e. construction dominates and the removed walk was not
+  a measurable fraction of this shape. There is no end-to-end regression.
+* **Semantic invariant**: `rb compile` of the benchmark program is byte-identical
+  between the two binaries (`cmp` reports no difference). The end-of-run pass is
+  still triggered for a cycle whose only outside root is an unshared list
+  (`edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end`), and the
+  full Phase 153 suite stays green.
