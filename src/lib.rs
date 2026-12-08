@@ -976,6 +976,8 @@ fn print_version() {
     println!("{}", version_heading());
 }
 
+pub use value::collect_cycles;
+
 #[cfg(test)]
 mod version_tests {
     use super::*;

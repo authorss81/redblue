@@ -228,44 +228,72 @@ fn edge_short_text_construction_skips_the_string_buffer_allocation() {
 
 #[test]
 fn edge_small_list_construction_skips_the_storage_allocation() {
-    // The item handles already exist on the VM stack when `BuildList` runs, so
-    // keep them in a stack array and build the list itself inside the measured
-    // window through `SmallList::from_values`, the iterator path the VM uses.
-    let inline_items = [Value::Number(0.0), Value::Number(1.0)];
+    // Run the measurements on a fresh thread so no earlier test on this thread
+    // has already promoted the cycle registry. The cold inline construction is
+    // measured first, with no warm-up: the first cycle-capable value is staged
+    // in the collector's allocation-free single slot, so it must still pay only
+    // its ValueKind handle and never the full registry.
+    let (pre_phase_payload, inline_allocations, inline_is_inline, heap_allocations, heap_is_inline) =
+        std::thread::spawn(|| {
+            // The item handles already exist on the VM stack when `BuildList`
+            // runs, so keep them in a stack array and build the list itself
+            // inside the measured window through `SmallList::from_values`, the
+            // iterator path the VM uses.
+            let inline_items = [Value::Number(0.0), Value::Number(1.0)];
 
-    // The pre-phase storage for the same items was a `Vec` buffer plus its
-    // shared handle. Anchor the assertion to that baseline: the inline path
-    // avoids both allocations, leaving only the common ValueKind handle.
-    let (_, pre_phase_payload) = count_allocations(|| {
-        let items = inline_items.to_vec();
-        Arc::new(items)
-    });
+            // The pre-phase storage for the same items was a `Vec` buffer plus
+            // its shared handle. Anchor the assertion to that baseline: the
+            // inline path avoids both allocations, leaving only the common
+            // ValueKind handle.
+            let (_, pre_phase_payload) = count_allocations(|| {
+                let items = inline_items.to_vec();
+                Arc::new(items)
+            });
+
+            let (inline, inline_allocations) =
+                count_allocations(|| Value::List(redblue::SmallList::from_values(inline_items)));
+            let inline_is_inline = list_of(inline).is_inline();
+
+            // The next cycle-capable value promotes the staged first node into
+            // the full per-thread registry. That one-time cost is outside the
+            // measured windows and is pinned by the cycle-collector tests.
+            let _ = Value::list(vec![Value::Number(0.0)]);
+
+            let heap_items = [Value::Number(0.0), Value::Number(1.0), Value::Number(2.0)];
+            let (heap, heap_allocations) =
+                count_allocations(|| Value::List(redblue::SmallList::from_values(heap_items)));
+            let heap_is_inline = list_of(heap).is_inline();
+
+            (
+                pre_phase_payload,
+                inline_allocations,
+                inline_is_inline,
+                heap_allocations,
+                heap_is_inline,
+            )
+        })
+        .join()
+        .expect("the allocation probe thread should finish");
+
     assert_eq!(
         pre_phase_payload, 2,
         "pre-phase list storage allocated a Vec buffer and a shared handle"
     );
-
-    let (inline, inline_allocations) =
-        count_allocations(|| Value::List(redblue::SmallList::from_values(inline_items)));
     assert_eq!(
         inline_allocations, 1,
         "an inline list should allocate only its ValueKind handle"
     );
-    assert!(list_of(inline).is_inline());
+    assert!(inline_is_inline);
     assert_eq!(
         inline_allocations + pre_phase_payload,
         3,
         "the inline path removes both pre-phase storage allocations"
     );
-
-    let heap_items = [Value::Number(0.0), Value::Number(1.0), Value::Number(2.0)];
-    let (heap, heap_allocations) =
-        count_allocations(|| Value::List(redblue::SmallList::from_values(heap_items)));
     assert_eq!(
         heap_allocations, 3,
         "a heap-backed literal allocates its Vec buffer, its shared handle and its ValueKind handle"
     );
-    assert!(!list_of(heap).is_inline());
+    assert!(!heap_is_inline);
 }
 
 #[test]

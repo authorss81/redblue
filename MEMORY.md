@@ -18,28 +18,31 @@ pub enum Value {
 }
 ```
 
-## There is no garbage collector, and none is planned
+## Reference counting is the collector; unreachable cycles get a trial-deletion pass
 
-`src/value.rs:276` defines the whole ownership strategy in one line:
+`src/value.rs:577` defines the whole ownership strategy in one line:
 
 ```rust
 pub type Shared<T> = std::sync::Arc<T>;
 ```
 
-An `Arc` is freed when its **last reference** goes away. That is the whole
-mechanism. There is no tracing collector, no mark-and-sweep pass, and nothing
-that runs in the background looking for values nothing points at.
+An `Arc` is freed when its **last reference** goes away. There is no tracing
+collector, no mark-and-sweep pass, and nothing that runs in the background
+looking for values nothing points at. A cycle has no last reference, so the end
+of a run also performs one bounded trial-deletion pass over candidate values
+(the next section). That pass is deterministic and runs on the program's own
+thread; it is not a tracing GC.
 
-The practical consequence: memory is reclaimed **predictably**, at the moment a
+Apart from that cycle pass, memory is reclaimed **predictably**, at the moment a
 value becomes unreachable, without waiting for a collection cycle. There is no
-pause, and no memory graph to walk.
+pause, and no background thread walking the heap.
 
 ## Reading a variable copies the value
 
 This is the part most likely to surprise you, so it is worth being precise about.
 
 ```rust
-// src/value.rs:88-90, on FunctionValue::body
+// src/value.rs:107, on FunctionValue::body
 /// Behind an `Arc` because reading any variable clones the value bound to
 /// it, and a recursive call reads the name it was reached through.
 ```
@@ -57,36 +60,51 @@ borrow checker to learn. **What it costs:** copying rather than passing by
 handle. For a language whose first goal is readable English, that is a
 deliberate trade, not an oversight.
 
-## A reference cycle leaks — this is a real limitation
+## A reference cycle is broken by a deterministic trial-deletion collector
 
-There is no `Weak` anywhere in the source tree. A zero-count check is the honest
-description:
-
-```bash
-grep -rc "Weak<" src/    # 0
-```
-
-Because an `Arc` frees only when the **last** reference drops, two values that
-reference each other keep each other alive forever:
+An `Arc` frees only when the **last** reference drops, so two values that
+reference each other would keep each other alive forever:
 
 ```
 list a contains list b
 list b contains list a
       ↓
-neither ever reaches zero references
+neither ever reaches zero references without help
       ↓
-neither is ever freed
+neither is ever freed by reference counting alone
 ```
 
-**This is a genuine limitation of the current design and is documented as one.**
-It is not a bug to be fixed in a later phase — it is a property of reference
-counting without weak references. The fix, if it is ever wanted, is a tracing
-collector; the cost is a background traversal and the loss of deterministic
-reclamation.
+Redblue does not use a tracing collector, and it does not leave that cycle to
+leak. `redblue::collect_cycles()` performs a bounded **trial deletion** over the
+values that can take part in a cycle — lists, records, objects and closure
+captures. It snapshots the per-thread registries of cycle-capable nodes,
+subtracts the references that come from inside the snapshot, and treats any node
+with an outside reference as a root. Nodes reachable from a root stay, and the
+rest have their outgoing edges cleared so their counts finally reach zero.
 
-Most programs never build a cycle, because building one requires *deliberately*
-making two structures reference each other. When one does leak, it leaks
-quietly and slowly, which is the worst way for it to present itself.
+The result is deterministic, runs synchronously on the calling thread, and has no
+stop-the-world pause. It is a work-list walk, never recursion, so a chain tens
+of thousands of records deep is collected without overflowing the native stack.
+Both interpreters run it at the end of a run when a cycle candidate was
+recorded, while the program's globals and result are still roots. A candidate
+is recorded when any thread releases a still-shared cycle-capable value from a
+global, local scope or frame slot, or fills an `lru_cache`; the flag is
+process-wide, so the run that collects need not be the one that released the
+value. A host can also call `redblue::collect_cycles()` directly after dropping
+the last handle.
+
+The cost of a pass is **O(live)**: it snapshots every record, object, list and
+closure the process still holds, whether or not it ever acquired a back-edge,
+and allocates its index and work sets for that whole set. An explicit
+`redblue::collect_cycles()` call always pays that cost. The automatic end-of-run
+pass is gated: it runs only when some thread released a still-shared value, a
+local scope or frame slot dropped one, or an `lru_cache` was filled — the
+operations that can close a cycle without the program naming it. A program that
+only holds a large acyclic graph therefore does not scan it on every run.
+Nothing is scanned mid-run and nothing runs in the background.
+
+A cycle that is still reachable from a live binding is not collected: only a
+graph with no outside reference is garbage.
 
 ## Numbers are `f64`, and integers stop being exact at 2^53
 
@@ -152,8 +170,8 @@ bounds:
 
 | Question | Answer |
 |---|---|
-| Is there a garbage collector? | No. `Arc` frees on last reference. |
-| Is there cycle collection? | No `Weak` exists, so **a cycle leaks**. |
+| Is there a garbage collector? | No tracing GC. `Arc` frees on last reference. |
+| Is there cycle collection? | Yes. A deterministic trial-deletion pass breaks unreachable cycles. |
 | Does assignment alias? | No. Reading a variable **copies**. |
 | Are there references or pointers? | No. Nothing can alias. |
 | Are integers exact? | Up to `2^53`. Past that, floating point. |
