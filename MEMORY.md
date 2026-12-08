@@ -20,7 +20,7 @@ pub enum Value {
 
 ## Reference counting is the collector; unreachable cycles get a trial-deletion pass
 
-`src/value.rs:576` defines the whole ownership strategy in one line:
+`src/value.rs:577` defines the whole ownership strategy in one line:
 
 ```rust
 pub type Shared<T> = std::sync::Arc<T>;
@@ -42,7 +42,7 @@ pause, and no background thread walking the heap.
 This is the part most likely to surprise you, so it is worth being precise about.
 
 ```rust
-// src/value.rs:106, on FunctionValue::body
+// src/value.rs:107, on FunctionValue::body
 /// Behind an `Arc` because reading any variable clones the value bound to
 /// it, and a recursive call reads the name it was reached through.
 ```

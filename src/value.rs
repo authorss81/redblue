@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::fmt;
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1624,24 +1625,74 @@ impl Default for CycleNodes {
     }
 }
 
-/// Every thread's registry, so a collector on one thread can see values created
-/// on another. The weak handle lets a finished thread's registry be pruned
-/// without keeping its storage alive.
+/// Every thread's full registry, so a collector on one thread can see values
+/// created on another. The weak handle lets a finished thread's registry be
+/// pruned without keeping its storage alive.
 static CYCLE_REGISTRIES: Mutex<Vec<Weak<Mutex<CycleNodes>>>> = Mutex::new(Vec::new());
 
+/// The cycle registry state for one thread.
+///
+/// A thread's first cycle-capable value is staged in `pending`, a single weak
+/// handle that costs no allocation. The full registry (and its inline slot
+/// array) is created only when a second value arrives, or when an operation
+/// that can close a cycle runs. That keeps ordinary first-value construction —
+/// the Phase 152 inline-list and short-text hot paths — allocation-free while
+/// still making every node that can take part in a cycle visible to a
+/// collector: a cycle needs either a second node or a cycle-closing write, and
+/// both promote the staged node.
+struct ThreadCycleRegistry {
+    pending: Option<Weak<CycleCell<ValueKind>>>,
+    full: Option<Arc<Mutex<CycleNodes>>>,
+}
+
 thread_local! {
-    /// The registry for the current thread. Registration locks only this mutex,
-    /// so two interpreters on different threads never serialise their value
-    /// construction, and a compaction here cannot stall another thread.
-    static THREAD_CYCLE_NODES: Arc<Mutex<CycleNodes>> = {
-        let registry = Arc::new(Mutex::new(CycleNodes::new()));
-        lock_cycle_registries().push(Arc::downgrade(&registry));
-        registry
-    };
+    /// The cycle registry for the current thread. Registration touches only
+    /// this thread's state, so two interpreters on different threads never
+    /// serialise their value construction, and a compaction here cannot stall
+    /// another thread.
+    static THREAD_CYCLE_REGISTRY: RefCell<ThreadCycleRegistry> =
+        const { RefCell::new(ThreadCycleRegistry { pending: None, full: None }) };
 
     /// How many collection passes this thread has run, for the perf guard.
     #[cfg(test)]
     static COLLECTION_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `visit` against this thread's registry state, or returns `None` once the
+/// thread-local has been destroyed.
+///
+/// `try_with` rather than `with`: a value built from a thread-local destructor
+/// during teardown must not panic merely because the registry is already gone.
+/// Such a value cannot join a live cycle anyway, so registration is skipped.
+fn with_thread_registry<T>(visit: impl FnOnce(&mut ThreadCycleRegistry) -> T) -> Option<T> {
+    THREAD_CYCLE_REGISTRY
+        .try_with(|registry| visit(&mut registry.borrow_mut()))
+        .ok()
+}
+
+/// Whether this thread has a full cycle registry. Test-only.
+#[cfg(test)]
+fn test_registry_created() -> bool {
+    with_thread_registry(|registry| registry.full.is_some()).unwrap_or(false)
+}
+
+/// Moves a staged first value into a full registry, creating it if needed.
+///
+/// A cycle-closing operation calls this so the staged node is visible to a
+/// collector on any thread before the operation returns. Registering a second
+/// cycle-capable value calls it too, because two nodes are the minimum a
+/// multi-node cycle can have.
+fn promote_thread_registry(registry: &mut ThreadCycleRegistry) {
+    if registry.full.is_some() {
+        return;
+    }
+    let Some(pending) = registry.pending.take() else {
+        return;
+    };
+    let full = Arc::new(Mutex::new(CycleNodes::new()));
+    lock_cycle_registry(&full).push(pending);
+    lock_cycle_registries().push(Arc::downgrade(&full));
+    registry.full = Some(full);
 }
 
 /// Whether any thread has seen an operation that can close a cycle since the
@@ -1681,11 +1732,6 @@ fn lock_cycle_registry(registry: &Mutex<CycleNodes>) -> MutexGuard<'_, CycleNode
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The current thread's registry handle.
-fn thread_cycle_registry() -> Arc<Mutex<CycleNodes>> {
-    THREAD_CYCLE_NODES.with(Arc::clone)
-}
-
 /// Locks the collection mutex, recovering from a poisoned mutex.
 fn lock_cycle_collection() -> MutexGuard<'static, ()> {
     CYCLE_COLLECTION
@@ -1706,25 +1752,101 @@ fn is_cycle_node(kind: &ValueKind) -> bool {
 
 /// Remembers `node` so [`collect_cycles`] can find a cycle that keeps itself
 /// alive after its last program binding is gone.
+///
+/// The first node on a thread is staged without allocating; a second node
+/// promotes it into the full registry. A node that can close a cycle also
+/// promotes through [`mark_cycle_candidate`], so the staging never hides a
+/// cycle from a collector.
 fn register_cycle_node(node: &Arc<CycleCell<ValueKind>>) {
-    if is_cycle_node(unsafe { &*node.get() }) {
-        let registry = thread_cycle_registry();
-        lock_cycle_registry(&registry).push(Arc::downgrade(node));
+    if !is_cycle_node(unsafe { &*node.get() }) {
+        return;
     }
+    let _ = with_thread_registry(|registry| {
+        if let Some(full) = &registry.full {
+            lock_cycle_registry(full).push(Arc::downgrade(node));
+            return;
+        }
+        if registry.pending.is_none() {
+            registry.pending = Some(Arc::downgrade(node));
+            return;
+        }
+        promote_thread_registry(registry);
+        if let Some(full) = &registry.full {
+            lock_cycle_registry(full).push(Arc::downgrade(node));
+        }
+    });
 }
 
 /// Notes that an operation which can close a cycle happened on some thread.
 ///
 /// The flag gates the automatic end-of-run pass. It is process-wide because the
 /// registry is: a cycle created on one thread can be released on another, and
-/// the collector that runs next may be on either.
+/// the collector that runs next may be on either. A cycle-closing write also
+/// promotes this thread's staged first node, so it becomes visible to a
+/// collector on any thread.
 fn mark_cycle_candidate() {
     CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
+    let _ = with_thread_registry(promote_thread_registry);
 }
 
 /// Takes the pending candidate flag, resetting it.
 fn take_cycle_candidates() -> bool {
     CYCLE_CANDIDATES.swap(false, Ordering::SeqCst)
+}
+
+/// Pushes the values directly held by `kind` onto a traversal stack.
+///
+/// This mirrors [`visit_cycle_edges`], but the stack holds borrows rather than
+/// clones so checking a child's strong count does not count a handle the
+/// traversal itself created. A non-empty `lru_cache` is conservatively treated
+/// as a cycle candidate: its answers are behind a lock, so they cannot be
+/// borrowed for the whole walk, and [`remember_cycle_answer`] already marks a
+/// candidate when the cache is filled.
+fn push_released_edges<'a>(
+    kind: &'a ValueKind,
+    seen: &mut HashSet<usize>,
+    stack: &mut Vec<&'a Value>,
+) {
+    match kind {
+        ValueKind::Record(fields) => {
+            let address = Arc::as_ptr(fields) as *const () as usize;
+            if seen.insert(address) {
+                stack.extend(fields.values());
+            }
+        }
+        ValueKind::Object(object) => {
+            let address = Arc::as_ptr(&object.fields) as *const () as usize;
+            if seen.insert(address) {
+                stack.extend(object.fields.values());
+            }
+        }
+        ValueKind::List(items) => {
+            let address = items.identity(kind);
+            if seen.insert(address) {
+                stack.extend(items.iter());
+            }
+        }
+        ValueKind::Function(function) => {
+            let address = Arc::as_ptr(&function.captured) as *const () as usize;
+            if seen.insert(address) {
+                for scope in function.captured.iter() {
+                    stack.extend(scope.values());
+                }
+            }
+            if let Some(cache) = function.cache.get() {
+                let address = Arc::as_ptr(&function.cache) as *const () as usize;
+                if seen.insert(address) {
+                    let cache = cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !cache.entries().is_empty() {
+                        mark_cycle_candidate();
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Notes that `value` is being released from a binding.
@@ -1733,9 +1855,35 @@ fn take_cycle_candidates() -> bool {
 /// part of a cycle, so the end-of-run pass is needed. A large acyclic value
 /// whose only handle is the binding being replaced has a count of one and is
 /// freed by reference counting, so it does not force a scan.
+///
+/// An unshared container is the exception: it is about to be dropped, but a
+/// cycle it is the only outside root of would then be decremented by plain
+/// `Drop`, which never notes a release. Its still-shared descendants are
+/// therefore walked here before the drop. The walk is iterative so a deep
+/// acyclic chain cannot overflow the native stack, and it stops at any shared
+/// node because the collector will reach the rest of that graph from the
+/// snapshot.
 pub(crate) fn note_released_value(value: &Value) {
-    if is_cycle_node(unsafe { &*value.0.get() }) && Arc::strong_count(&value.0) > 1 {
+    let kind = value.kind();
+    if !is_cycle_node(kind) {
+        return;
+    }
+    if Arc::strong_count(&value.0) > 1 {
         mark_cycle_candidate();
+        return;
+    }
+    let mut seen = HashSet::new();
+    let mut stack: Vec<&Value> = Vec::new();
+    push_released_edges(kind, &mut seen, &mut stack);
+    while let Some(child) = stack.pop() {
+        if !is_cycle_node(child.kind()) {
+            continue;
+        }
+        if Arc::strong_count(&child.0) > 1 {
+            mark_cycle_candidate();
+        } else {
+            push_released_edges(child.kind(), &mut seen, &mut stack);
+        }
     }
 }
 
@@ -2014,6 +2162,10 @@ fn clear_cycle_edges(kind: &mut ValueKind) {
 pub fn collect_cycles() {
     let _collection = lock_cycle_collection();
     take_cycle_candidates();
+    // This thread's first cycle-capable value may still be staged in the
+    // allocation-free single slot. Promote it so an explicit collection on the
+    // creating thread can see it.
+    let _ = with_thread_registry(promote_thread_registry);
     #[cfg(test)]
     COLLECTION_PASSES.with(|passes| passes.set(passes.get() + 1));
 
@@ -2135,11 +2287,15 @@ pub fn collect_cycles() {
             // Re-check immediately before the write. A safe reader must hold a
             // strong handle for the whole borrow, so if one appeared since the
             // root test the count is now above the snapshot's own handle plus
-            // the internal edges, and the node must be left alone. No safe path
-            // can clone a handle that did not already exist, so this can only
-            // catch a shape the earlier pass misread; it is still cheap next to
-            // the walk and keeps the invariant local to the write.
-            if Arc::strong_count(node) != internal[position] + 1 {
+            // the internal edges, and the node must be left alone. Earlier
+            // garbage nodes may already have had their edges cleared, which
+            // lowers this node's count below the snapshot measurement; that is
+            // still garbage, so only a count *above* the snapshot is a reason
+            // to skip. No safe path can clone a handle that did not already
+            // exist, so this can only catch a shape the earlier pass misread;
+            // it is still cheap next to the walk and keeps the invariant local
+            // to the write.
+            if Arc::strong_count(node) > internal[position] + 1 {
                 continue;
             }
             clear_cycle_edges(unsafe { &mut *node.get() });
@@ -2376,6 +2532,42 @@ mod cycle_registry_tests {
         assert!(
             dead <= CYCLE_INLINE_NODES * 2,
             "the registry kept {dead} dead handles after 5,000 dead records; it must compact the spill"
+        );
+    }
+
+    #[test]
+    fn edge_scalar_construction_does_not_initialize_the_cycle_registry() {
+        // Use a fresh thread so no earlier test on this thread has already
+        // promoted the registry. Scalars cannot hold an edge, so constructing
+        // one must not touch the collector's thread-local path. The first
+        // cycle-capable value is staged in the allocation-free single slot; a
+        // second one promotes the full registry so both can be collected.
+        let (after_scalars, after_first_list, after_second_list) = std::thread::spawn(|| {
+            let _number = Value::Number(1.0);
+            let _text = Value::Text("scalar");
+            let after_scalars = test_registry_created();
+            let first = Value::list(vec![Value::Number(2.0)]);
+            let after_first_list = test_registry_created();
+            let second = Value::list(vec![Value::Number(3.0)]);
+            let after_second_list = test_registry_created();
+            drop(first);
+            drop(second);
+            (after_scalars, after_first_list, after_second_list)
+        })
+        .join()
+        .expect("the probe thread should finish");
+
+        assert!(
+            !after_scalars,
+            "constructing scalars must not create the cycle registry"
+        );
+        assert!(
+            !after_first_list,
+            "the first cycle-capable value must be staged without allocating the full registry"
+        );
+        assert!(
+            after_second_list,
+            "a second cycle-capable value must promote the staged node into the full registry"
         );
     }
 

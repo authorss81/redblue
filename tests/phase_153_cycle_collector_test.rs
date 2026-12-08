@@ -225,6 +225,71 @@ fn edge_two_record_cycle_is_reclaimed() {
     );
 }
 
+/// Builds garbage `a` and `d` that each point into a `b <-> c` ring and are
+/// pointed at back by it, then drops every local. All four records are still
+/// alive only because they form one garbage graph.
+///
+/// Clearing `a` and `d` first removes `a -> b` and `d -> c`, lowering `b` and
+/// `c` below the counts measured at snapshot time. The re-check before clearing
+/// must treat that lower count as still garbage, not as a sign of a new outside
+/// handle.
+fn garbage_behind_an_earlier_cleared_node() -> [Weak<Fields>; 4] {
+    let a = Value::record(Fields::new());
+    let d = Value::record(Fields::new());
+    let b = Value::record(Fields::new());
+    let c = Value::record(Fields::new());
+    let watch_a = Arc::downgrade(fields_of(&a));
+    let watch_d = Arc::downgrade(fields_of(&d));
+    let watch_b = Arc::downgrade(fields_of(&b));
+    let watch_c = Arc::downgrade(fields_of(&c));
+
+    force_insert(&a, "next", b.clone());
+    force_insert(&d, "next", c.clone());
+    force_insert(&b, "next", c.clone());
+    force_insert(&c, "next", b.clone());
+    force_insert(&b, "prev", a.clone());
+    force_insert(&c, "prev", d.clone());
+
+    drop(a);
+    drop(d);
+    drop(b);
+    drop(c);
+
+    [watch_a, watch_d, watch_b, watch_c]
+}
+
+#[test]
+fn edge_garbage_node_behind_an_earlier_cleared_node_is_still_reclaimed() {
+    let _serial = test_lock();
+    let [watch_a, watch_d, watch_b, watch_c] = garbage_behind_an_earlier_cleared_node();
+
+    collect_cycles();
+
+    for (label, watch) in [
+        ("a", &watch_a),
+        ("d", &watch_d),
+        ("b", &watch_b),
+        ("c", &watch_c),
+    ] {
+        assert!(
+            watch.upgrade().is_none(),
+            "garbage record {label} must be reclaimed even when an earlier \
+             garbage node's edges were cleared before its own re-check"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "cycle storage is gone")]
+fn edge_garbage_node_behind_an_earlier_cleared_node_cannot_be_upgraded() {
+    let _serial = test_lock();
+    let [_, _, watch_b, _] = garbage_behind_an_earlier_cleared_node();
+
+    collect_cycles();
+
+    let _revived = watch_b.upgrade().expect("cycle storage is gone");
+}
+
 #[test]
 fn edge_deep_cycle_is_reclaimed_without_recursion() {
     let _serial = test_lock();
@@ -273,6 +338,42 @@ fn integration_tree_walk_run_reclaims_a_dropped_cycle() {
     assert!(
         watch.upgrade().is_none(),
         "the interpreter's end-of-run collection must free a cycle whose only binding was reassigned"
+    );
+}
+
+#[test]
+fn edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end() {
+    let _serial = test_lock();
+    use std::collections::HashMap;
+
+    use redblue::Vm;
+
+    // The record's only outside root is a list that itself has no other
+    // binding. Releasing the list must look through it to notice the record is
+    // still shared with the closure it owns, or the end-of-run pass is skipped
+    // and the record/closure cycle leaks until an explicit collection.
+    let (record, watch) = self_cycle();
+    let boxed = Value::list(vec![record]);
+    let mut globals = HashMap::new();
+    globals.insert("box".to_string(), boxed);
+
+    let mut vm = Vm::new();
+    vm.observe_bindings(&[], &globals);
+    drop(globals);
+
+    let tokens = redblue::lexer::Lexer::tokenize("say \"collected\"\nset box to nothing\n")
+        .expect("source lexes");
+    let program = redblue::parser::parse(tokens).expect("source parses");
+    vm.run(&program).expect("the program should run");
+
+    assert_eq!(
+        vm.take_output(),
+        vec!["collected".to_string()],
+        "the program must run and answer with what it said"
+    );
+    assert!(
+        watch.upgrade().is_none(),
+        "a cycle rooted only in an unshared list must be reclaimed by the end-of-run pass"
     );
 }
 
