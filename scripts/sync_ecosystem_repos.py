@@ -1709,6 +1709,34 @@ __WORKER_ROUNDS__
             elif [ -n "${{CROSS_TOKEN:-}}" ]; then
               git -C target-repo remote set-url origin "https://x-access-token:${{CROSS_TOKEN}}@github.com/__TARGET_REPO__.git"
             fi
+            # Hygiene guard: delete untracked stray root files & control-char/non-ASCII/invalid filenames before staging
+            python3 - <<'PY'
+          import os, pathlib, subprocess
+          root = pathlib.Path("target-repo")
+          allowed_roots = {{
+              ".gitignore", ".gitattributes", ".coderabbit.yaml", ".github", "README.md", "AGENTS.md",
+              "LICENSE", "opencode.json", "Makefile", "Cargo.toml", "Cargo.lock", "run_tests.rb",
+              "lakefile.lean", "lean-toolchain", "rb.toml", "redblue.manifest", "apps", "packages",
+              "docs", "tests", "src", "sim", "kernel", "fs", "userland", "desktop", "modules",
+              "tools", "lean", "theorems", "rb-lsp", "rb-lsp-diag", "textmate", "tree-sitter-redblue", "vscode-client"
+          }}
+          out = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
+          for raw in out.split(b"\\x00"):
+              if not raw:
+                  continue
+              rel = raw.decode("utf-8", errors="surrogateescape")
+              top = rel.split("/")[0]
+              is_stray_root = ("/" not in rel) and (top not in allowed_roots)
+              has_bad_char = any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 or c in '<>:"|?*' for c in rel)
+              if is_stray_root or has_bad_char:
+                  p = root / rel
+                  try:
+                      if p.is_symlink() or p.is_file():
+                          p.unlink()
+                          print(f"::warning::Removed stray/invalid untracked file before commit: {{rel!r}}")
+                  except OSError:
+                      pass
+          PY
             # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
             find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {{}} + 2>/dev/null || true
             git -C target-repo add -A
@@ -1719,6 +1747,34 @@ __WORKER_ROUNDS__
             fi
             rm -f "$HOME/.ssh/target_key" 2>/dev/null || true
           else
+            # Hygiene guard: delete untracked stray root files & control-char/non-ASCII/invalid filenames before staging
+            python3 - <<'PY'
+          import os, pathlib, subprocess
+          root = pathlib.Path("target-repo")
+          allowed_roots = {{
+              ".gitignore", ".gitattributes", ".coderabbit.yaml", ".github", "README.md", "AGENTS.md",
+              "LICENSE", "opencode.json", "Makefile", "Cargo.toml", "Cargo.lock", "run_tests.rb",
+              "lakefile.lean", "lean-toolchain", "rb.toml", "redblue.manifest", "apps", "packages",
+              "docs", "tests", "src", "sim", "kernel", "fs", "userland", "desktop", "modules",
+              "tools", "lean", "theorems", "rb-lsp", "rb-lsp-diag", "textmate", "tree-sitter-redblue", "vscode-client"
+          }}
+          out = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
+          for raw in out.split(b"\\x00"):
+              if not raw:
+                  continue
+              rel = raw.decode("utf-8", errors="surrogateescape")
+              top = rel.split("/")[0]
+              is_stray_root = ("/" not in rel) and (top not in allowed_roots)
+              has_bad_char = any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 or c in '<>:"|?*' for c in rel)
+              if is_stray_root or has_bad_char:
+                  p = root / rel
+                  try:
+                      if p.is_symlink() or p.is_file():
+                          p.unlink()
+                          print(f"::warning::Removed stray/invalid untracked file before commit: {{rel!r}}")
+                  except OSError:
+                      pass
+          PY
             # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
             find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {{}} + 2>/dev/null || true
             git -C target-repo add -A

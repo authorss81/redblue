@@ -576,8 +576,27 @@ def main() -> int:
     app_paths = f_apps_t.result()
     apps = sorted({p.split("/")[1] for p in app_paths if p.startswith("apps/") and not p.endswith(".gitkeep")})
     rbpkg_f = f_rbpkg_t.result()
-    rbos_f = [p for p in f_rbos_t.result() if (p.startswith("sim/") or p.startswith("kernel/") or p.startswith("modules/")) and not p.endswith(".gitkeep")]
-    rean_lean = sorted([p for p in f_rean_t.result() if p.startswith("lean/") and p.endswith(".lean")])
+    rbos_all = f_rbos_t.result()
+    rbos_f = [p for p in rbos_all if (p.startswith("sim/") or p.startswith("kernel/") or p.startswith("modules/")) and not p.endswith(".gitkeep")]
+    rean_all = f_rean_t.result()
+    rean_lean = sorted([p for p in rean_all if p.startswith("lean/") and p.endswith(".lean")])
+
+    allowed_roots = {
+        ".gitignore", ".gitattributes", ".coderabbit.yaml", ".github", "README.md", "AGENTS.md",
+        "LICENSE", "opencode.json", "Makefile", "Cargo.toml", "Cargo.lock", "run_tests.rb",
+        "lakefile.lean", "lean-toolchain", "rb.toml", "redblue.manifest", "apps", "packages",
+        "docs", "tests", "src", "sim", "kernel", "fs", "userland", "desktop", "modules",
+        "tools", "lean", "theorems", "ops-core",
+    }
+    stray_weird_files: dict[str, list[str]] = {}
+    for rname, plist in (("rb-packages", pkg_paths), ("rb-apps", app_paths), ("rbos", rbos_all), ("rean", rean_all)):
+        bad = []
+        for p in plist:
+            top = p.split("/")[0]
+            if ("/" not in p and top not in allowed_roots) or any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 for c in p):
+                bad.append(repr(p) if any(ord(c) < 32 or ord(c) > 126 for c in p) else p)
+        if bad:
+            stray_weird_files[rname] = bad[:20]
     rbops_p = f_rbops_t.result()
     rbops_done = sorted([p for p in rbops_p if p.startswith("phases/phase-") and p.endswith("/.done")])
     rbops_blk = sorted([p for p in rbops_p if p.startswith("phases/phase-") and p.endswith("/.blocked")])
@@ -687,6 +706,8 @@ def main() -> int:
         regressions_detected.append(f"rbos Makefile regression: lines={rbos_mk.get('lines')}, has_iso={rbos_mk.get('has_iso')}, has_sim_test={rbos_mk.get('has_sim_test')}")
     if empty_pkg_rb:
         regressions_detected.append(f"empty .rb files in rb-packages: {empty_pkg_rb[:10]}")
+    if stray_weird_files:
+        regressions_detected.append(f"stray/weird filenames detected: {stray_weird_files}")
     if delta_info.get("removed_packages"):
         regressions_detected.append(f"packages removed since last check: {delta_info['removed_packages']}")
     if delta_info.get("rbos_files_delta", 0) < 0:
@@ -738,6 +759,7 @@ def main() -> int:
             "regressions_detected": regressions_detected,
             "rbos_makefile": rbos_mk,
             "empty_pkg_rb_files": empty_pkg_rb,
+            "stray_or_weird_files": stray_weird_files,
             "redblue_latest_ci": rb_ci_latest,
             "latest_release": rel_info,
             "failed_nightly_sweeps": failed_nightlies,
