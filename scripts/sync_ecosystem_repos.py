@@ -822,16 +822,16 @@ sim_cands = find_similar_pkgs(target)
 sim_block = ""
 if sim_cands:
     sim_list = ", ".join(sim_cands)
-    sim_block = f"""
-FAST SIMILAR-PACKAGE CHECK (<= 15 min budget, do NOT scan all packages):
-Pre-flight stem search found existing candidate(s): {sim_list}
-1. Quickly inspect ONLY their README.md and src/ function signatures (under 15 minutes).
-2. If they solve a genuinely distinct problem/trade-off, implement packages/{target} normally.
-3. If an existing candidate <existing> already performs the same work:
-   - Do NOT create a duplicate packages/{target} directory.
-   - Option A (preferred if <existing> has <3 slices or gaps): harden packages/<existing>/ (preserve existing APIs/tests, add edge cases/tests, verify `rb test packages/<existing>/tests/<existing>_test.rb` passes), then print `SIMILAR_EXISTS_HARDENED: <existing>` on its own line.
-   - Option B (if <existing> is already complete/hardened): make no duplicate files and print `SIMILAR_EXISTS_SKIP: <existing>` on its own line so this phase closes immediately.
-"""
+    sim_block = (
+        f"\\nFAST SIMILAR-PACKAGE CHECK (<= 15 min budget, do NOT scan all packages):\\n"
+        f"Pre-flight stem search found existing candidate(s): {sim_list}\\n"
+        f"1. Quickly inspect ONLY their README.md and src/ function signatures (under 15 minutes).\\n"
+        f"2. If they solve a genuinely distinct problem/trade-off, implement packages/{target} normally.\\n"
+        f"3. If an existing candidate <existing> already performs the same work:\\n"
+        f"   - Do NOT create a duplicate packages/{target} directory.\\n"
+        f"   - Option A (preferred if <existing> has <3 slices or gaps): harden packages/<existing>/ (preserve existing APIs/tests, add edge cases/tests, verify `rb test packages/<existing>/tests/<existing>_test.rb` passes), then print `SIMILAR_EXISTS_HARDENED: <existing>` on its own line.\\n"
+        f"   - Option B (if <existing> is already complete/hardened): make no duplicate files and print `SIMILAR_EXISTS_SKIP: <existing>` on its own line so this phase closes immediately.\\n"
+    )
 
 if track == "pkg":
     print(f'''Implement pure-Redblue package '{target}' ({pid}): {title}.
