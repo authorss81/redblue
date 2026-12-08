@@ -1961,27 +1961,29 @@ jobs:
                       break
 
           # O(1) round-robin Slice hardening cursor: guarantees min_slices >= 3 before moving to Slice 4..10
-          if track in ("pkg", "app") and not added:
+          if track in ("pkg", "app"):
               from collections import Counter
               tkey = "package" if track == "pkg" else "app"
               min_slices = 3
               max_slices = 10
               slice_counts = Counter(p.get(tkey) for p in phases if p.get(tkey))
               completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get(tkey)]
-              harden_quota = max(2, batch_size // 4)
+              has_under_min = any(slice_counts[p[tkey]] < min_slices for p in completed_base)
+              harden_quota = max(3, batch_size // 2) if has_under_min else max(2, batch_size // 4)
               harden_picks = []
               if completed_base:
                   cur = int(data.get("harden_cursor", 0)) % len(completed_base)
-                  # Pass 1: strictly prioritize targets below min_slices (1 -> 2 -> 3), lowest slice count first
-                  for target_cap in (2, min_slices, max_slices):
+                  # Pass 1: advance targets < min_slices (prioritize 2->3 so packages reach 3+, then 1->2), then Pass 2: up to max_slices
+                  for target_cap, min_existing in ((min_slices, 2), (min_slices, 1), (max_slices, 1)):
                       if len(harden_picks) >= harden_quota:
                           break
                       checked = 0
                       while checked < len(completed_base) and len(harden_picks) < harden_quota:
                           cand = completed_base[(cur + checked) % len(completed_base)]
                           cname = cand[tkey]
-                          if slice_counts[cname] < target_cap and cname not in {h[0] for h in harden_picks}:
-                              harden_picks.append((cname, cand.get("concept_id", f"{track}_{cname}"), slice_counts[cname] + 1))
+                          sc = slice_counts[cname]
+                          if min_existing <= sc < target_cap and cname not in {h[0] for h in harden_picks}:
+                              harden_picks.append((cname, cand.get("concept_id", f"{track}_{cname}"), sc + 1))
                           checked += 1
                   data["harden_cursor"] = (cur + max(1, len(harden_picks))) % len(completed_base)
               idx = len(phases) + 1
