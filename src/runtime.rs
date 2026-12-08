@@ -1998,6 +1998,14 @@ impl LruCache {
         Some(value)
     }
 
+    /// The remembered entries, oldest first.
+    ///
+    /// The cycle collector walks these as edges: both the argument key and the
+    /// remembered answer are strong references the cache owns.
+    pub(crate) fn entries(&self) -> &[(Vec<Value>, Value)] {
+        &self.entries
+    }
+
     /// Drops every remembered answer, keeping the capacity for the next run.
     pub fn clear(&mut self) {
         self.entries.clear();
