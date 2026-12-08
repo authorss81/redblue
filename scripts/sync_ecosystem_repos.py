@@ -673,6 +673,10 @@ if issue_url:
 if os.environ.get("RBOPS_ADD_SLICE") == "1":
     outcome["add_slice"] = True
     outcome["next_slice_goal"] = os.environ.get("RBOPS_NEXT_SLICE_GOAL", "")
+if os.environ.get("RBOPS_DUPLICATE_OF"):
+    outcome["duplicate_of"] = os.environ.get("RBOPS_DUPLICATE_OF")
+if os.environ.get("RBOPS_HARDENED_EXISTING"):
+    outcome["hardened_existing"] = os.environ.get("RBOPS_HARDENED_EXISTING")
 Path(out_path).write_text(json.dumps(outcome, indent=2) + "\\n", encoding="utf-8")
 PY
 }
@@ -752,10 +756,10 @@ EOF_ISSUE
 
 build_prompt() {
     local phase_id="$1"
-    python3 - "$OPS_ROOT/phases.json" "$phase_id" "$TRACK" <<'PY'
-import json, sys
+    python3 - "$OPS_ROOT/phases.json" "$phase_id" "$TRACK" "$TARGET_REPO" "${RB_PKG_DIR:-}" <<'PY'
+import json, pathlib, sys
 
-path, pid, track = sys.argv[1], sys.argv[2], sys.argv[3]
+path, pid, track, target_repo, rb_pkg_dir = sys.argv[1:6]
 with open(path, "r", encoding="utf-8") as fh:
     data = json.load(fh)
 
@@ -765,10 +769,74 @@ title = phase.get("title", "")
 goal = phase.get("goal", title)
 accept = "\\n".join("- " + a for a in phase.get("accept", []))
 
+def find_similar_pkgs(name: str) -> list[str]:
+    if track != "pkg" or phase.get("is_hardening"):
+        return []
+    pkg_src = pathlib.Path(target_repo) / "packages" / name / "src"
+    if pkg_src.exists():
+        return []
+    prefixes = ("ai_", "cli_", "crypto_", "data_", "math_", "media_", "net_", "sys_", "web_", "stats_")
+    stops = {"parse", "parser", "codec", "match", "hash", "checksum", "sim", "similarity", "encode", "decode", "validate", "util", "utils", "sieve"}
+    def tokens(s: str) -> set[str]:
+        low = s.lower()
+        for pre in prefixes:
+            if low.startswith(pre):
+                low = low[len(pre):]
+                break
+        out = set()
+        for t in low.split("_"):
+            if not t or t in stops:
+                continue
+            if len(t) > 3 and t.endswith("s"):
+                t = t[:-1]
+            out.add(t)
+        return out
+    t_toks = tokens(name)
+    if not t_toks:
+        return []
+    existing: set[str] = set()
+    pdir = pathlib.Path(target_repo) / "packages"
+    if pdir.is_dir():
+        existing.update(p.name for p in pdir.iterdir() if p.is_dir())
+    if rb_pkg_dir:
+        idir = pathlib.Path(rb_pkg_dir) / "index"
+        if idir.is_dir():
+            existing.update(p.stem for p in idir.glob("*.json"))
+    scored = []
+    for cand in sorted(existing):
+        if cand == name:
+            continue
+        c_toks = tokens(cand)
+        if not c_toks:
+            continue
+        inter = len(t_toks & c_toks)
+        if inter == 0:
+            continue
+        score = inter / len(t_toks | c_toks)
+        if score >= 0.5 or t_toks == c_toks:
+            scored.append((score, cand))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [c for _, c in scored[:3]]
+
+sim_cands = find_similar_pkgs(target)
+sim_block = ""
+if sim_cands:
+    sim_list = ", ".join(sim_cands)
+    sim_block = f"""
+FAST SIMILAR-PACKAGE CHECK (<= 15 min budget, do NOT scan all packages):
+Pre-flight stem search found existing candidate(s): {sim_list}
+1. Quickly inspect ONLY their README.md and src/ function signatures (under 15 minutes).
+2. If they solve a genuinely distinct problem/trade-off, implement packages/{target} normally.
+3. If an existing candidate <existing> already performs the same work:
+   - Do NOT create a duplicate packages/{target} directory.
+   - Option A (preferred if <existing> has <3 slices or gaps): harden packages/<existing>/ (preserve existing APIs/tests, add edge cases/tests, verify `rb test packages/<existing>/tests/<existing>_test.rb` passes), then print `SIMILAR_EXISTS_HARDENED: <existing>` on its own line.
+   - Option B (if <existing> is already complete/hardened): make no duplicate files and print `SIMILAR_EXISTS_SKIP: <existing>` on its own line so this phase closes immediately.
+"""
+
 if track == "pkg":
     print(f'''Implement pure-Redblue package '{target}' ({pid}): {title}.
 Goal: {goal}
-Layout in current repo:
+{sim_block}Layout in current repo:
 - packages/{target}/package.json (name, version, description, author, license, main)
 - packages/{target}/rb.toml ([package] name, version, description, license, concept_id = '{phase.get("concept_id", "")}')
 - packages/{target}/README.md
@@ -850,6 +918,25 @@ run_phase() {
         log "[DRY-RUN] Toolchain not authenticated; skipping live LLM synthesis."
     fi
 
+    local dup_of="" hardened_existing=""
+    if [ "$TRACK" = "pkg" ]; then
+        local sim_skip sim_harden
+        sim_skip="$(grep -Eo 'SIMILAR_EXISTS_SKIP:[[:space:]]*[a-zA-Z0-9_-]+' "$phase_log" 2>/dev/null | tail -n 1 | sed 's/SIMILAR_EXISTS_SKIP:[[:space:]]*//' || true)"
+        sim_harden="$(grep -Eo 'SIMILAR_EXISTS_HARDENED:[[:space:]]*[a-zA-Z0-9_-]+' "$phase_log" 2>/dev/null | tail -n 1 | sed 's/SIMILAR_EXISTS_HARDENED:[[:space:]]*//' || true)"
+        if [ -n "$sim_skip" ] && [ "$sim_skip" != "$target_name" ] && [ -d "$TARGET_REPO/packages/$sim_skip/src" ]; then
+            rm -rf "$TARGET_REPO/packages/$target_name" 2>/dev/null || true
+            log "SIMILAR_EXISTS_SKIP: '$target_name' duplicates '$sim_skip' — closing cleanly without duplicate."
+            RBOPS_DUPLICATE_OF="$sim_skip" mark_phase_status "$phase_id" "skipped_duplicate"
+            return 0
+        elif [ -n "$sim_harden" ] && [ "$sim_harden" != "$target_name" ] && [ -d "$TARGET_REPO/packages/$sim_harden/src" ]; then
+            rm -rf "$TARGET_REPO/packages/$target_name" 2>/dev/null || true
+            log "SIMILAR_EXISTS_HARDENED: '$target_name' duplicates '$sim_harden' — gating & hardening existing '$sim_harden'."
+            dup_of="$sim_harden"
+            hardened_existing="$sim_harden"
+            target_name="$sim_harden"
+        fi
+    fi
+
     log "[GATE 1] Running delta verification gate for $target_name..."
     local gate_ok=0
     "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" && gate_ok=1 || gate_ok=0
@@ -907,7 +994,7 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
             next_slice_goal="$(grep -i 'NEEDS_MORE_SLICES:' "$last_rlog" | tail -n 1 | sed 's/.*NEEDS_MORE_SLICES:[[:space:]]*//I' | head -c 300)"
             log "Reviewer requested follow-up slice for $target_name: $next_slice_goal"
         fi
-        RBOPS_ADD_SLICE="$add_slice_flag" RBOPS_NEXT_SLICE_GOAL="$next_slice_goal" mark_phase_status "$phase_id" "completed"
+        RBOPS_ADD_SLICE="$add_slice_flag" RBOPS_NEXT_SLICE_GOAL="$next_slice_goal" RBOPS_DUPLICATE_OF="$dup_of" RBOPS_HARDENED_EXISTING="$hardened_existing" mark_phase_status "$phase_id" "completed"
         return 0
     elif detect_core_blocker "$target_name" "$phase_log"; then
         local reopened_now issue_info issue_num issue_url
@@ -1701,8 +1788,10 @@ __WORKER_ROUNDS__
                       p["upstream_issue_number"] = out["upstream_issue_number"]
                   if out.get("upstream_issue_url"):
                       p["upstream_issue_url"] = out["upstream_issue_url"]
+                  if out.get("duplicate_of"):
+                      p["duplicate_of"] = out["duplicate_of"]
                   # Continuous slicing: immediately queue slice+1 if slice < 3 or reviewer requested more slices (4+)
-                  if forced_st == "completed" and "__TRACK__" in ("pkg", "app"):
+                  if forced_st == "completed" and "__TRACK__" in ("pkg", "app") and not out.get("duplicate_of"):
                       tkey = "package" if "__TRACK__" == "pkg" else "app"
                       tgt = p.get(tkey)
                       cur_sl = int(p.get("slice") or 1)
@@ -2025,7 +2114,7 @@ jobs:
               slice_counts = Counter(p.get(tkey) for p in phases if p.get(tkey))
               completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get(tkey)]
               has_under_min = any(slice_counts[p[tkey]] < min_slices for p in completed_base)
-              harden_quota = batch_size if has_under_min else max(2, batch_size // 4)
+              harden_quota = min(max(1, batch_size - 2), max(3, batch_size // 2)) if has_under_min else max(2, batch_size // 4)
               harden_picks = []
               if completed_base:
                   cur = int(data.get("harden_cursor", 0)) % len(completed_base)
@@ -2075,8 +2164,8 @@ jobs:
                   added.append(f"{cname}:slice{next_slice}")
                   idx += 1
 
-          # Dynamic LLM concept synthesis: pause new slice-1 synthesis while completed pkg/app targets still have < 3 slices
-          need_new = 0 if (track in ("pkg", "app") and locals().get("has_under_min", False)) else min(8, max(0, batch_size - len(added)))
+          # Dynamic LLM concept synthesis: keep new pkg/app synthesis alive alongside hardening (never freeze to 0)
+          need_new = min(8, max(0, batch_size - len(added)))
           if need_new > 0 and track in ("pkg", "app", "rbos", "rean") and os.environ.get("OPENCODE_API_KEY"):
               import re, shutil, time
               if not shutil.which("opencode"):
