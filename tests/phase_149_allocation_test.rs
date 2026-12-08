@@ -59,6 +59,14 @@ fn edge_reading_a_scalar_does_not_allocate() {
     let flag = Value::YesNo(true);
     let nothing = Value::Nothing();
 
+    // Warm up one-time runtime/TLS state before entering the zero-allocation window.
+    let _ = (
+        number.clone(),
+        number == same,
+        number.type_name(),
+        flag.is_truthy(),
+    );
+
     TRACK_THIS_THREAD.with(|flag| flag.set(true));
     let before = ALLOCATIONS.load(Ordering::SeqCst);
 

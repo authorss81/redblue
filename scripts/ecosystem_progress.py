@@ -650,6 +650,22 @@ def main() -> int:
     if failed_nightlies:
         regressions_detected.append(f"nightly sweep failures: {failed_nightlies}")
 
+    rel_info = {"tag": None, "assets": [], "windows_release_binary": False}
+    try:
+        r_rel = subprocess.run(
+            ["gh", "release", "view", "--repo", "authorss81/redblue", "--json", "tagName,assets"],
+            capture_output=True, text=True, timeout=15,
+        )
+        if r_rel.returncode == 0 and r_rel.stdout.strip():
+            rj = json.loads(r_rel.stdout)
+            assets = [a.get("name") for a in rj.get("assets", []) if a.get("name")]
+            has_win = "rb.exe" in assets
+            rel_info = {"tag": rj.get("tagName"), "assets": assets, "windows_release_binary": has_win}
+            if not has_win:
+                regressions_detected.append(f"windows release binary (rb.exe) missing in {rj.get('tagName')}")
+    except Exception:
+        pass
+
     report = {
         "generated_at": now_iso,
         "delta_since_last_run": delta_info,
@@ -659,6 +675,7 @@ def main() -> int:
             "rbos_makefile": rbos_mk,
             "empty_pkg_rb_files": empty_pkg_rb,
             "redblue_latest_ci": rb_ci_latest,
+            "latest_release": rel_info,
             "failed_nightly_sweeps": failed_nightlies,
         },
         "live_activity": {

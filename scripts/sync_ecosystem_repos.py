@@ -670,6 +670,9 @@ if issue_num:
     outcome["upstream_issue_number"] = int(issue_num)
 if issue_url:
     outcome["upstream_issue_url"] = issue_url
+if os.environ.get("RBOPS_ADD_SLICE") == "1":
+    outcome["add_slice"] = True
+    outcome["next_slice_goal"] = os.environ.get("RBOPS_NEXT_SLICE_GOAL", "")
 Path(out_path).write_text(json.dumps(outcome, indent=2) + "\\n", encoding="utf-8")
 PY
 }
@@ -862,7 +865,7 @@ run_phase() {
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
         last_rlog="$rlog"
         : > "$rlog"
-        local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps."
+        local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
         if toolchain_ok; then
             RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
         else
@@ -898,7 +901,13 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
 
     if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
         log "SUCCESS: Phase $phase_id ($target_name) passed verification gate!"
-        mark_phase_status "$phase_id" "completed"
+        local add_slice_flag="0" next_slice_goal=""
+        if [ -n "${last_rlog:-}" ] && grep -qi 'NEEDS_MORE_SLICES:' "$last_rlog" 2>/dev/null; then
+            add_slice_flag="1"
+            next_slice_goal="$(grep -i 'NEEDS_MORE_SLICES:' "$last_rlog" | tail -n 1 | sed 's/.*NEEDS_MORE_SLICES:[[:space:]]*//I' | head -c 300)"
+            log "Reviewer requested follow-up slice for $target_name: $next_slice_goal"
+        fi
+        RBOPS_ADD_SLICE="$add_slice_flag" RBOPS_NEXT_SLICE_GOAL="$next_slice_goal" mark_phase_status "$phase_id" "completed"
         return 0
     elif detect_core_blocker "$target_name" "$phase_log"; then
         local reopened_now issue_info issue_num issue_url
@@ -1344,7 +1353,7 @@ jobs:
     needs: [prepare]
     if: needs.prepare.outputs.should_run == 'true' && needs.prepare.outputs.worker_count != '0'
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 350
     strategy:
       max-parallel: __MAX_WORKERS__
       fail-fast: false
@@ -1457,7 +1466,7 @@ __WORKER_ROUNDS__
           fi
 """
     rounds_list: list[str] = []
-    for rnd in range(1, 5):
+    for rnd in range(1, 9):
         forced_env = "          FORCED_PHASE: ${{ github.event.inputs.phase_id }}\n" if rnd == 1 else "          FORCED_PHASE: \"\"\n"
         rounds_list.append(f"""      - name: Claim Next Phase & Reset Workspace (Round {rnd})
         id: claim_{rnd}
@@ -1469,8 +1478,8 @@ __WORKER_ROUNDS__
 {forced_env}        run: |
           NOW_EPOCH=$(date -u +%s)
           ELAPSED=$(( NOW_EPOCH - ${{JOB_START_EPOCH:-$NOW_EPOCH}} ))
-          if [ "$ELAPSED" -ge 15000 ]; then
-            echo "Time budget reached (${{ELAPSED}}s >= 15000s); skipping Round {rnd}."
+          if [ "$ELAPSED" -ge 18000 ]; then
+            echo "Time budget reached (${{ELAPSED}}s >= 18000s); skipping Round {rnd}."
             echo "claimed_phase=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -1514,7 +1523,9 @@ __WORKER_ROUNDS__
                   and all(d in completed for d in (p.get("depends_on") or []))
               ]
               if elig:
-                  pick = elig[(int(wid) - 1) % len(elig)]
+                  cont_elig = [p for p in elig if p.get("priority") == "continuous"]
+                  pool = cont_elig if cont_elig else elig
+                  pick = pool[(int(wid) - 1) % len(pool)]
           if pick is None:
               print("")
               sys.exit(0)
@@ -1689,6 +1700,50 @@ __WORKER_ROUNDS__
                       p["upstream_issue_number"] = out["upstream_issue_number"]
                   if out.get("upstream_issue_url"):
                       p["upstream_issue_url"] = out["upstream_issue_url"]
+                  # Continuous slicing: immediately queue slice+1 if slice < 3 or reviewer requested more slices (4+)
+                  if forced_st == "completed" and "__TRACK__" in ("pkg", "app"):
+                      tkey = "package" if "__TRACK__" == "pkg" else "app"
+                      tgt = p.get(tkey)
+                      cur_sl = int(p.get("slice") or 1)
+                      want_next = (cur_sl < 3) or bool(out.get("add_slice"))
+                      if tgt and want_next:
+                          next_sl = cur_sl + 1
+                          already = any(
+                              x.get(tkey) == tgt and int(x.get("slice") or 1) == next_sl and x.get("status") in ("pending", "in_progress", "completed")
+                              for x in data.get("phases", [])
+                          )
+                          if not already:
+                              n_idx = len(data.get("phases", [])) + 1
+                              custom_goal = (out.get("next_slice_goal") or "").strip()
+                              if "__TRACK__" == "pkg":
+                                  cid = p.get("concept_id") or f"pkg_{{tgt}}"
+                                  dom_tag = cid.split("_")[0] if "_" in cid else "pkg"
+                                  data["phases"].append({{
+                                      "id": f"pkg-{{dom_tag}}-{{n_idx:03d}}",
+                                      "package": tgt,
+                                      "concept_id": cid,
+                                      "is_hardening": True,
+                                      "priority": "continuous",
+                                      "slice": next_sl,
+                                      "title": f"{{tgt}} Slice {{next_sl}} Hardening: " + (custom_goal[:80] if custom_goal else "Edge cases, malformed inputs, spec compliance & stress tests"),
+                                      "goal": custom_goal or f"Read existing packages/{{tgt}}/src/ and tests/, preserve all working APIs/tests (never delete), and add comprehensive edge-case handling, error paths, and tests.",
+                                      "accept": [f"ops-core/verify.sh {{tgt}} exits 0"],
+                                      "status": "pending",
+                                      "timeout_min": 90,
+                                  }})
+                              else:
+                                  data["phases"].append({{
+                                      "id": f"app-{{n_idx:03d}}",
+                                      "app": tgt,
+                                      "is_hardening": True,
+                                      "priority": "continuous",
+                                      "slice": next_sl,
+                                      "title": f"{{tgt}} Slice {{next_sl}} Hardening: " + (custom_goal[:80] if custom_goal else "Persistence, concurrency, error recovery, CLI completeness & edge-case tests"),
+                                      "goal": custom_goal or f"Read existing apps/{{tgt}}/src/ and tests/, preserve all working features/tests (never delete), and add production-grade edge-case handling, real-world features, and tests.",
+                                      "accept": [f"ops-core/verify.sh {{tgt}} exits 0"],
+                                      "status": "pending",
+                                      "timeout_min": 120,
+                                  }})
           data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
           data["completed"] = sum(1 for p in data.get("phases", []) if p.get("status") == "completed")
           pfile.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
