@@ -2581,3 +2581,11 @@ run and print normally.
 Colour detection is unchanged: `REDBLUE_COLOR=always|never|auto` overrides it,
 `NO_COLOR` disables colour, and otherwise stdout being a terminal decides. A
 theme only chooses colours when colour is enabled.
+
+---
+
+## File Extensions
+
+- **`.rbl`** (canonical): Recommended extension for all new Redblue source files, packages, applications, OS modules, and test suites. Avoids OS/editor/GitHub Linguist collisions with Ruby (`.rb`).
+- **`.redblue`** (explicit): Supported unambiguous extension for standalone scripts and configurations.
+- **`.rb`** (legacy compatibility): Continues to be accepted by `rb` (`run`, `compile`, `disasm`, `test`, `bundle`, and module resolution) for backwards compatibility with existing corpora and scripts.

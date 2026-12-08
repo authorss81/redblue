@@ -359,11 +359,14 @@ reviews:
     base_branches:
       - "main"
   path_instructions:
-    - path: "**/*.rb"
+    - path: "**/*.rbl"
       instructions: |
         - Enforce Redblue plain-English idioms (e.g. `if condition then ...`, `set x to y`).
         - Zero-shim policy: Ensure no unauthorized C/Rust FFI wrappers, mock stubs, or placeholder implementations.
         - Verify comprehensive test coverage with Redblue assertions (`expect A to be B`).
+    - path: "**/*.rb"
+      instructions: |
+        - Legacy Redblue extension; enforce Redblue plain-English idioms and zero-shim policy.
     - path: "**/src/**"
       instructions: |
         - Verify clean modular architecture and boundary separation.
@@ -429,7 +432,7 @@ and `docs/FUTURE_ROADMAP_AND_DEFERRED.md` Section 31.1 (`[BLOCKED_BY_CORE]` / `[
 
 BUILDER_AGENT_MD = """# Redblue Ecosystem Builder Agent
 
-You synthesize pure Redblue (`.rb`) implementations and thorough deterministic tests.
+You synthesize pure Redblue (`.rbl` canonical; `.rb` for existing legacy files) implementations and thorough deterministic tests.
 
 ## Non-Negotiable Rules
 1. **Battle-Proven Porting**: Prefer porting proven MIT/Apache-2.0/BSD/ISC libraries from Rust (`crates.io`), Python (`PyPI`), Go, Node (`npm`), or C into idiomatic Redblue (recording upstream attribution in `rb.toml`) rather than inventing algorithms from scratch.
@@ -458,8 +461,8 @@ Your job is to find what is WRONG, subtly broken, or exploitable—not to praise
 
 ## Output Format
 List each concrete finding with `file:line` and fix:
-- `[BLOCKER] path/file.rb:42 — <what is wrong/exploitable> — <concrete fix>`
-- `[MAJOR] path/file.rb:88 — <missing edge case/error test>`
+- `[BLOCKER] path/file.rbl:42 — <what is wrong/exploitable> — <concrete fix>`
+- `[MAJOR] path/file.rbl:88 — <missing edge case/error test>`
 If and ONLY if all checks pass with zero edge-case or security gaps, end with `VERDICT: CLEAN`.
 """
 
@@ -469,7 +472,7 @@ Final automated gate verifier before a phase commit lands on `main`.
 
 ## Checklist
 1. `ops-core/verify.sh <target> <repo_path>` exits with code `0`.
-2. Zero UTF-8 BOMs in `.json`, `.rb`, `.sh`, or `.yml` files.
+2. Zero UTF-8 BOMs in `.json`, `.rbl`, `.rb`, `.sh`, or `.yml` files.
 3. All `rb test` / `rb run` assertions execute and pass cleanly.
 4. For package tracks: atomic lease cleaned and package registered cleanly in `authorss81/rb-pkg` when cross-repo auth is active.
 """
@@ -838,28 +841,28 @@ if sim_cands:
 if track == "pkg":
     print(f'''Implement pure-Redblue package '{target}' ({pid}): {title}.
 Goal: {goal}
-{sim_block}Layout in current repo:
+{sim_block}Layout in current repo (use canonical `.rbl` for new files; `.rb` remains supported for existing packages):
 - packages/{target}/package.json (name, version, description, author, license, main)
 - packages/{target}/rb.toml ([package] name, version, description, license, concept_id = '{phase.get("concept_id", "")}')
 - packages/{target}/README.md
-- packages/{target}/src/{target}.rb (or modular files imported cleanly)
-- packages/{target}/tests/{target}_test.rb (nominal + edge/failure assertions using Redblue `test ... expect ... to be ... end`)
+- packages/{target}/src/{target}.rbl (or modular files imported cleanly)
+- packages/{target}/tests/{target}_test.rbl (nominal + edge/failure assertions using Redblue `test ... expect ... to be ... end`)
 Acceptance criteria:
 {accept}
 Rules:
 1. Pure Redblue syntax only. Zero C/Rust FFI shims, zero placeholders/TODOs.
 2. Prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages (crates.io, PyPI, Go, npm, C) with attribution in rb.toml.
 3. If packages/{target}/src/ already exists, preserve all existing working code/tests (never delete) and extend/harden with real-world edge cases.
-4. Run `rb test` on packages/{target}/tests/{target}_test.rb and verify exit code 0.
+4. Run `rb test` on packages/{target}/tests/ and verify exit code 0.
 5. If blocked by missing Redblue compiler/stdlib support, log `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md) and stop.''')
 elif track == "app":
     print(f'''Implement Redblue application '{target}' ({pid}): {title}.
 Goal: {goal}
-Layout in current repo:
+Layout in current repo (use canonical `.rbl` for new files; `.rb` remains supported for existing apps):
 - apps/{target}/package.json or rb.toml
 - apps/{target}/README.md
-- apps/{target}/src/{target}.rb (plus helper modules)
-- apps/{target}/tests/{target}_test.rb (thorough unit & integration assertions)
+- apps/{target}/src/{target}.rbl (plus helper modules)
+- apps/{target}/tests/{target}_test.rbl (thorough unit & integration assertions)
 Acceptance criteria:
 {accept}
 Rules:
@@ -885,7 +888,7 @@ else:
 Goal: {goal}
 Requirements:
 1. Write a real, sorry-free Lean 4 proof in `lean/{target}.lean` verified by `lean` (no `sorry` or `admit`).
-2. Translate/integrate it in `theorems/{target}.rb`, `modules/`, and `tests/{target}_test.rb` (and wire into `run_tests.rb` / `tests/run.rb`).
+2. Translate/integrate it in `theorems/{target}.rbl`, `modules/`, and `tests/{target}_test.rbl` (and wire into `run_tests.rb` / `tests/run.rb`, or `.rbl` equivalents). Use `.rbl` for all new Redblue files.
 Acceptance criteria:
 {accept}
 Verify both `lean lean/{target}.lean` and `rb run run_tests.rb` pass without stubs or placeholders.''')
@@ -1111,7 +1114,7 @@ RB_BIN="$(command -v rb || true)"
 [ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 7; }
 
 RAN=0
-for tf in "$PKG_DIR/tests/"*.rb; do
+for tf in "$PKG_DIR/tests/"*.rbl "$PKG_DIR/tests/"*.redblue "$PKG_DIR/tests/"*.rb; do
     [ -f "$tf" ] || continue
     RAN=$((RAN + 1))
     if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
@@ -1121,7 +1124,7 @@ for tf in "$PKG_DIR/tests/"*.rb; do
     fi
 done
 
-[ "$RAN" -gt 0 ] || { echo "[FAIL] No .rb test files found in $PKG_DIR/tests" >&2; exit 8; }
+[ "$RAN" -gt 0 ] || { echo "[FAIL] No .rbl/.redblue/.rb test files found in $PKG_DIR/tests" >&2; exit 8; }
 echo "[PASS] Package '$PKG' passed delta verification ($RAN test file(s))."
 """
     if track == "app":
@@ -1153,7 +1156,7 @@ RB_BIN="$(command -v rb || true)"
 [ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 6; }
 
 RAN=0
-for tf in "$APP_DIR/tests/"*.rb; do
+for tf in "$APP_DIR/tests/"*.rbl "$APP_DIR/tests/"*.redblue "$APP_DIR/tests/"*.rb; do
     [ -f "$tf" ] || continue
     RAN=$((RAN + 1))
     if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
@@ -1163,7 +1166,7 @@ for tf in "$APP_DIR/tests/"*.rb; do
     fi
 done
 
-[ "$RAN" -gt 0 ] || { echo "[FAIL] No .rb test files found in $APP_DIR/tests" >&2; exit 7; }
+[ "$RAN" -gt 0 ] || { echo "[FAIL] No .rbl/.redblue/.rb test files found in $APP_DIR/tests" >&2; exit 7; }
 echo "[PASS] Application '$APP' passed delta verification ($RAN test file(s))."
 """
     if track == "rbos":
@@ -1187,7 +1190,7 @@ RB_BIN="$(command -v rb || true)"
 case "$COMP" in
     sim-*)
         RAN=0
-        for tf in "$REPO_DIR/sim/tests/"*.rb; do
+        for tf in "$REPO_DIR/sim/tests/"*.rbl "$REPO_DIR/sim/tests/"*.redblue "$REPO_DIR/sim/tests/"*.rb; do
             [ -f "$tf" ] || continue
             RAN=$((RAN + 1))
             if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
@@ -2539,7 +2542,7 @@ def nightly_sweep_yml(ops_repo: str, target_repo: str, track: str) -> str:
               exit 0
             fi
 
-            if [ -n "$(find "$TDIR/tests" -maxdepth 1 -name '*.rb' 2>/dev/null)" ]; then
+            if [ -n "$(find "$TDIR/tests" -maxdepth 1 \( -name '*.rbl' -o -name '*.redblue' -o -name '*.rb' \) 2>/dev/null)" ]; then
               echo "--- Verifying $NAME ---"
               if ! ops-core/verify.sh "$NAME" target-repo; then
                 FAILED+=("$NAME")
@@ -2557,9 +2560,12 @@ def nightly_sweep_yml(ops_repo: str, target_repo: str, track: str) -> str:
           FAILED=()
           COMPLETED=0
           if [ "__TRACK__" = "rbos" ]; then
-            for tf in target-repo/sim/tests/*.rb; do
+            for tf in target-repo/sim/tests/*.rbl target-repo/sim/tests/*.redblue target-repo/sim/tests/*.rb; do
               [ -f "$tf" ] || continue
-              NAME=$(basename "$tf" .rb)
+              NAME=$(basename "$tf")
+              NAME="${NAME%.rbl}"
+              NAME="${NAME%.redblue}"
+              NAME="${NAME%.rb}"
               echo "--- Verifying $NAME ---"
               (cd target-repo/sim && (rb test "tests/$(basename "$tf")" || rb run "tests/$(basename "$tf")")) || FAILED+=("$NAME")
               COMPLETED=$((COMPLETED + 1))
@@ -2881,7 +2887,7 @@ Directives for autonomous agents working inside `{org}/packages`.
 - **Industry Benchmarks**: {bms}
 
 ## 2. Pure Redblue & Open-Source Porting Standard
-1. **Pure Redblue Syntax (`.rb`)**: Never write C/Rust FFI shims or placeholder stubs.
+1. **Pure Redblue Syntax (`.rbl` canonical; `.rb` legacy)**: Never write C/Rust FFI shims or placeholder stubs.
 2. **Permissive Porting**: Prioritize porting proven MIT / Apache-2.0 / BSD / ISC algorithms to idiomatic Redblue, recording upstream attribution cleanly in `rb.toml`.
 3. **Standard Package Layout**:
    ```
@@ -2889,12 +2895,12 @@ Directives for autonomous agents working inside `{org}/packages`.
    ├── package.json
    ├── rb.toml
    ├── README.md
-   ├── src/<pkg_name>.rb
-   └── tests/<pkg_name>_test.rb
+   ├── src/<pkg_name>.rbl
+   └── tests/<pkg_name>_test.rbl
    ```
 
 ## 3. Single-Target Delta Testing & Blockers
-- Every change must pass `rb test packages/<pkg_name>/tests/<pkg_name>_test.rb`.
+- Every change must pass `rb test packages/<pkg_name>/tests/<pkg_name>_test.rbl` (or `_test.rb` for legacy packages).
 - If a missing core language syntax or stdlib feature blocks completion, record `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` and proceed to the next unblocked package.
 """
 
@@ -3395,6 +3401,7 @@ def populate_ops_common(
 ) -> list[Path]:
     write_lf(repo / ".coderabbit.yaml", CODERABBIT_YAML)
     write_lf(repo / ".gitignore", OPS_GITIGNORE)
+    write_lf(repo / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
     write_lf(repo / "README.md", build_ops_readme_md(ops_slug, target_slug, desc))
     write_lf(repo / "AGENTS.md", build_ops_agents_md(ops_slug, target_slug))
 
@@ -3493,6 +3500,7 @@ def main() -> int:
             pkg_repo = prepare_repo_checkout(pkg_slug, local_pkg, temp_root, args.dry_run)
             write_lf(pkg_repo / ".coderabbit.yaml", CODERABBIT_YAML)
             write_lf(pkg_repo / ".gitignore", PKG_TARGET_GITIGNORE)
+            write_lf(pkg_repo / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
             write_lf(pkg_repo / "README.md", build_pkg_readme_md(d))
             write_lf(pkg_repo / "AGENTS.md", build_pkg_agents_md(d))
             write_lf(pkg_repo / "opencode.json", OPENCODE_PROJECT_JSON)
@@ -3515,6 +3523,7 @@ def main() -> int:
         apps_repo = prepare_repo_checkout("rb-apps-org/apps", None, temp_root)
         write_lf(apps_repo / ".coderabbit.yaml", CODERABBIT_YAML)
         write_lf(apps_repo / ".gitignore", PKG_TARGET_GITIGNORE)
+        write_lf(apps_repo / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
         write_lf(apps_repo / "README.md", """# Redblue Applications Incubator (`rb-apps-org/apps`)
 
 Practical desktop, TUI, CLI, and production backend applications built natively in **Redblue**.
@@ -3650,6 +3659,7 @@ clean:
         rb_ide = prepare_repo_checkout("authorss81/rb-ide", None, temp_root)
         write_lf(rb_ide / ".coderabbit.yaml", CODERABBIT_YAML)
         write_lf(rb_ide / ".gitignore", PKG_TARGET_GITIGNORE)
+        write_lf(rb_ide / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
         write_lf(rb_ide / "AGENTS.md", """# AGENTS.md - authorss81/rb-ide
 
 Wave 2 Tooling & IDE workspace (LSP 3.17, TextMate/Tree-sitter grammars, VS Code integration).
@@ -3676,6 +3686,7 @@ Unlocks at Milestone 1.5 once `rb-pkg` stabilizes and `rb-apps-org` ships flagsh
             p_apps = prepare_repo_checkout("authorss81/rb-apps", None, temp_root)
             write_lf(p_apps / ".coderabbit.yaml", CODERABBIT_YAML)
             write_lf(p_apps / ".gitignore", PKG_TARGET_GITIGNORE)
+            write_lf(p_apps / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
             write_lf(p_apps / "README.md", """# Redblue Applications (`authorss81/rb-apps`)
 
 Canonical practical CLI/TUI & core application incubator built natively in **Redblue** (disjoint from backend servers in `rb-apps-org`).
@@ -3718,6 +3729,7 @@ Canonical practical CLI/TUI & core application incubator built natively in **Red
             p_pkgs = prepare_repo_checkout("authorss81/rb-packages", None, temp_root)
             write_lf(p_pkgs / ".coderabbit.yaml", CODERABBIT_YAML)
             write_lf(p_pkgs / ".gitignore", PKG_TARGET_GITIGNORE)
+            write_lf(p_pkgs / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
             write_lf(p_pkgs / "README.md", """# Redblue Consolidated Packages (`authorss81/rb-packages`)
 
 Pure-Redblue multi-domain packages synchronized via atomic CAS leases and capability registry in [`authorss81/rb-pkg`](https://github.com/authorss81/rb-pkg) (zero namespace collision with domain orgs).

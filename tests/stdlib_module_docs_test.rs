@@ -541,6 +541,9 @@ fn loopback_http() -> (String, std::thread::JoinHandle<()>) {
             }
             let Some(mut stream) = stream else { break };
             stream
+                .set_nonblocking(false)
+                .expect("accepted stream must be blocking");
+            stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .expect("a read deadline");
 

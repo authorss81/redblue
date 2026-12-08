@@ -113,23 +113,23 @@ $env:PATH += ";$env:USERPROFILE\3D Objects\a\rb\redblue\target\release"
 Then `rb`, `rb help` and so on work from any directory.
 
 ```bash
-# Run a file
-rb run hello.rb
+# Run a file (canonical .rbl; .redblue and legacy .rb also supported)
+rb run hello.rbl
 
 # Start REPL
 rb
 
 # Format code
-rb format hello.rb
+rb format hello.rbl
 
 # Lint code
-rb lint hello.rb
+rb lint hello.rbl
 
-# Run tests
+# Run tests (discovers *_test.rbl, *_test.redblue, and *_test.rb)
 rb test
 
 # Compile to bytecode, inspect it, run it on the VM
-rb compile hello.rb
+rb compile hello.rbl
 rb dis hello.rbc
 rb vm hello.rbc
 ```
@@ -646,3 +646,9 @@ Theme names are case-insensitive and ignore surrounding whitespace. An unknown
 name is reported with the themes that do exist (and a suggestion when the typo
 is close), and switching to `none` or mistyping a name leaves the session
 usable.
+
+---
+
+## File Extensions
+
+Redblue's canonical extension is **`.rbl`** (unambiguous across GitHub Linguist, editors, and OS file associations even when Ruby is installed); **`.redblue`** (explicit) and legacy **`.rb`** remain fully supported by `rb`.

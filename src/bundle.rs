@@ -815,6 +815,8 @@ impl Bundler<'_> {
         if let Some(pinned) = pinned {
             relative.push(pinned);
         }
+        relative.push(format!("modules/{name}.rbl"));
+        relative.push(format!("modules/{name}.redblue"));
         relative.push(format!("modules/{name}.rb"));
         relative.push(format!("./modules/{name}"));
         relative.push(name.to_string());
@@ -1450,8 +1452,16 @@ fn default_bundle_path(entry: &str) -> String {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or(entry);
-    let stem = stem.strip_suffix(".rb").unwrap_or(stem);
-    path.with_file_name(format!("{stem}.bundle.rb"))
+    let (stem, ext) = if let Some(s) = stem.strip_suffix(".rbl") {
+        (s, "rbl")
+    } else if let Some(s) = stem.strip_suffix(".redblue") {
+        (s, "redblue")
+    } else if let Some(s) = stem.strip_suffix(".rb") {
+        (s, "rb")
+    } else {
+        (stem, "rb")
+    };
+    path.with_file_name(format!("{stem}.bundle.{ext}"))
         .to_string_lossy()
         .into_owned()
 }

@@ -730,6 +730,8 @@ fn module_search_paths(pinned: Option<String>, name: &str) -> Vec<String> {
         paths.push(pinned);
     }
     paths.extend([
+        format!("modules/{name}.rbl"),
+        format!("modules/{name}.redblue"),
         format!("modules/{name}.rb"),
         format!("./modules/{name}"),
         name.to_string(),

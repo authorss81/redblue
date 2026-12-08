@@ -296,8 +296,16 @@ def _sample_packages(pkg_names: list[str], slice_map: dict[str, int], count: int
     picks = random.sample(pkg_names, min(count, len(pkg_names))) if pkg_names else []
     out: dict[str, Any] = {}
     for name in picks:
-        s = _gh_json(f"repos/authorss81/rb-packages/contents/packages/{name}/src/{name}.rb")
-        t = _gh_json(f"repos/authorss81/rb-packages/contents/packages/{name}/tests/{name}_test.rb")
+        s = (
+            _gh_json(f"repos/authorss81/rb-packages/contents/packages/{name}/src/{name}.rbl")
+            or _gh_json(f"repos/authorss81/rb-packages/contents/packages/{name}/src/{name}.redblue")
+            or _gh_json(f"repos/authorss81/rb-packages/contents/packages/{name}/src/{name}.rb")
+        )
+        t = (
+            _gh_json(f"repos/authorss81/rb-packages/contents/packages/{name}/tests/{name}_test.rbl")
+            or _gh_json(f"repos/authorss81/rb-packages/contents/packages/{name}/tests/{name}_test.redblue")
+            or _gh_json(f"repos/authorss81/rb-packages/contents/packages/{name}/tests/{name}_test.rb")
+        )
         st = base64.b64decode(s["content"]).decode("utf-8", errors="ignore") if s and "content" in s else ""
         tt = base64.b64decode(t["content"]).decode("utf-8", errors="ignore") if t and "content" in t else ""
         out[name] = {
@@ -320,7 +328,7 @@ def _sample_apps(app_names: list[str], app_paths: list[str], slice_map: dict[str
     for name in picks:
         prefix = f"apps/{name}/"
         files = [p for p in app_paths if p.startswith(prefix)]
-        rb_files = [p for p in files if p.endswith(".rb")]
+        rb_files = [p for p in files if p.endswith((".rbl", ".redblue", ".rb"))]
         test_files = [p for p in rb_files if "test" in p.lower()]
         out[name] = {
             "slices": slice_map.get(name, 0),
@@ -571,7 +579,7 @@ def main() -> int:
 
     pkg_blobs = f_pkgs_t.result()
     pkg_paths = [x["path"] for x in pkg_blobs]
-    empty_pkg_rb = sorted([x["path"] for x in pkg_blobs if x["path"].startswith("packages/") and x["path"].endswith(".rb") and x.get("size", 1) == 0])
+    empty_pkg_rb = sorted([x["path"] for x in pkg_blobs if x["path"].startswith("packages/") and x["path"].endswith((".rbl", ".redblue", ".rb")) and x.get("size", 1) == 0])
     pkgs = sorted({p.split("/")[1] for p in pkg_paths if p.startswith("packages/") and not p.endswith(".gitkeep")})
     app_paths = f_apps_t.result()
     apps = sorted({p.split("/")[1] for p in app_paths if p.startswith("apps/") and not p.endswith(".gitkeep")})

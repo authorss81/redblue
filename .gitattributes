@@ -5,3 +5,5 @@
 # Binaries must never be normalized.
 *.rbc binary
 *.exe binary
+# Prevent GitHub Linguist from mislabeling Redblue's legacy .rb files as Ruby.
+*.rb linguist-detectable=false

@@ -7,7 +7,7 @@ Instructions for agentic coding agents working on the Redblue project.
 **Redblue** is a programming language designed to be as readable as plain English.
 
 - **Language Syntax**: Plain English, e.g., `if count is greater than 10 then say "Hello"`
-- **File Extension**: `.rb`
+- **File Extension**: `.rbl` (canonical, unambiguous; `.redblue` and legacy `.rb` also remain supported by `rb`)
 - **Implementation**: Rust
 - **Binary**: `rb` (run with `cargo run --bin rb`)
 

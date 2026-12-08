@@ -206,7 +206,12 @@ fn collect_test_files(dir: &Path, depth: usize) -> Result<Vec<PathBuf>> {
         })?;
         if file_type.is_dir() {
             files.extend(collect_test_files(&path, depth + 1)?);
-        } else if file_type.is_file() && path.extension() == Some("rb".as_ref()) {
+        } else if file_type.is_file()
+            && matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("rbl" | "redblue" | "rb")
+            )
+        {
             files.push(path);
         }
     }

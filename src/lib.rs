@@ -907,12 +907,12 @@ fn disasm_command(path: &str) -> Result<(), String> {
     let chunk = if path.ends_with(".rbc") {
         let bytes = fs::read(path).map_err(|e| Error::Io(e.to_string()).to_string())?;
         bytecode::Chunk::decode(&bytes).map_err(|e| e.to_string())?
-    } else if path.ends_with(".rb") {
+    } else if path.ends_with(".rbl") || path.ends_with(".redblue") || path.ends_with(".rb") {
         let text = fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()).to_string())?;
         bytecode::compile_source(&text).map_err(|e| e.render(&text, Some(path)))?
     } else {
         return Err(format!(
-            "Error: {path} is neither Redblue source (.rb) nor bytecode (.rbc)"
+            "Error: {path} is neither Redblue source (.rbl/.redblue/.rb) nor bytecode (.rbc)"
         ));
     };
 
@@ -971,7 +971,7 @@ fn print_help() {
     println!("  rb bootstrap [out-dir] --compiler <file>  Build a compiler other than bootstrap/compiler.rb");
     println!("  rb bootstrap [out-dir] --rollback  Cut the release from the Rust frontend instead");
     println!("  rb diagnostics <file>  Report errors as JSON for editors");
-    println!("  rb grammar  Print the TextMate grammar for .rb files");
+    println!("  rb grammar  Print the TextMate grammar for .rbl/.rb files");
     println!("  rb keywords  Print the keyword list");
     println!("  rb features  Print the Wave 1 ecosystem features this build supports");
     println!("  rb upgrade [--check] [--version <tag>]  Update rb from GitHub Releases (alias: rb update)");
