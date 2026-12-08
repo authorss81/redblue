@@ -207,6 +207,68 @@ fn edge_self_cycle_is_reclaimed_by_trial_deletion() {
 }
 
 #[test]
+fn edge_cycle_created_on_a_finished_thread_is_collected() {
+    let _serial = test_lock();
+    // Build the cycle on a short-lived thread and move the value to this one.
+    // The creating thread's registry must survive its exit, or this thread's
+    // collector would have no handle to the node and the cycle would leak.
+    let record = std::thread::spawn(|| self_cycle().0)
+        .join()
+        .expect("the creating thread should finish");
+    let watch = Arc::downgrade(fields_of(&record));
+    drop(record);
+
+    collect_cycles();
+
+    assert!(
+        watch.upgrade().is_none(),
+        "a cycle created on a thread that has since exited must still be collected"
+    );
+}
+
+#[test]
+fn edge_cycle_orphaned_on_a_finished_thread_is_collected() {
+    let _serial = test_lock();
+    // The cycle is garbage before the creating thread exits (its only outside
+    // handle is dropped on that thread), but no collection has run. The
+    // registry left behind must still be scanned by this thread's collector.
+    let watch = std::thread::spawn(|| {
+        let (record, watch) = self_cycle();
+        drop(record);
+        watch
+    })
+    .join()
+    .expect("the creating thread should finish");
+
+    assert!(
+        watch.upgrade().is_some(),
+        "the orphaned cycle must stay alive until a collector runs"
+    );
+
+    collect_cycles();
+
+    assert!(
+        watch.upgrade().is_none(),
+        "a cycle orphaned on a thread that has since exited must still be collected"
+    );
+}
+
+#[test]
+#[should_panic(expected = "cycle storage is gone")]
+fn edge_collected_cycle_from_a_finished_thread_cannot_be_upgraded() {
+    let _serial = test_lock();
+    let record = std::thread::spawn(|| self_cycle().0)
+        .join()
+        .expect("the creating thread should finish");
+    let watch = Arc::downgrade(fields_of(&record));
+    drop(record);
+
+    collect_cycles();
+
+    let _revived = watch.upgrade().expect("cycle storage is gone");
+}
+
+#[test]
 fn edge_two_record_cycle_is_reclaimed() {
     let _serial = test_lock();
     let (a, b, watch_a, watch_b) = two_record_cycle();

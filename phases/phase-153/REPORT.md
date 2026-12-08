@@ -24,12 +24,12 @@ failed before the change and passes after it.
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/value.rs | +1108 / -20 | `Value` keeps its one-word `Arc` handle, now over a `CycleCell<ValueKind>` with the collector's controlled interior write. `collect_cycles()` performs trial deletion over per-thread registries of weak nodes for lists, records, objects and closures, merged into one snapshot at collection: it deduplicates shared containers, subtracts internal edges, marks nodes reached from an outside reference, clears the outgoing edges of the rest, and lets reference counting free them. Concurrent collectors are serialised by a second mutex so two threads never walk the same re-registered node at once. The registry keeps its first 1,024 entries inline so ordinary value construction does not allocate merely to register a candidate, and it compacts the spill when it reaches the live-set threshold so the registry remembers live nodes rather than every node ever created. `from_kind` registers cycle-capable values without forcing the full thread registry to exist: the first value is staged in an allocation-free single slot, and a second value or a cycle-closing write promotes it. Scalar construction therefore stays off the collector's path, and the allocation-sensitive Phase 149/152 tests keep their pre-phase counts without a warm-up. |
+| src/value.rs | +1257 / -20 | `Value` keeps its one-word `Arc` handle, now over a `CycleCell<ValueKind>` with the collector's controlled interior write. `collect_cycles()` performs trial deletion over per-thread registries of weak nodes for lists, records, objects and closures, merged into one snapshot at collection: it deduplicates shared containers, subtracts internal edges, marks nodes reached from an outside reference, clears the outgoing edges of the rest, and lets reference counting free them. Concurrent collectors are serialised by a second mutex so two threads never walk the same re-registered node at once. The registry keeps its first 1,024 entries inline so ordinary value construction does not allocate merely to register a candidate, and it compacts the spill when it reaches the live-set threshold so the registry remembers live nodes rather than every node ever created. `from_kind` registers cycle-capable values without forcing the full thread registry to exist: the first value is staged in an allocation-free single slot, and a second value or a cycle-closing write promotes it. Scalar construction therefore stays off the collector's path, and the allocation-sensitive Phase 149/152 tests keep their pre-phase counts without a warm-up. Each thread's registry is held strongly in the process-global list, so a value moved to another thread stays registered after its creating thread exits; the slot is marked detached at thread teardown and released by the next collection once the last node it remembered is freed. |
 | src/interpreter.rs | +104 / -13 | `run_statements` wraps the whole uncollected run in `collect_then`, so collection runs on both `Ok` and `Err` with the returned value held as a root. |
 | src/bytecode/vm.rs | +143 / -23 | `BytecodeVm::run` wraps `result.map(|()| self.outcome.clone())` in `collect_then`, the same rule for the bytecode engine, with a unit test that observes a real run reclaiming a cycle. |
 | src/lib.rs | +2 / -0 | Re-exports `collect_cycles` for hosts that drop their last handle outside a VM run. The existing value export block is unchanged. |
 | src/runtime.rs | +8 / -0 | Adds `LruCache::entries()` as a `pub(crate)` accessor so the collector can walk the memo cache's keys and answers as strong edges. |
-| tests/phase_153_cycle_collector_test.rs | +929 / -0 | Twenty-eight tests: self-cycle, direct self-field cycle, two-record cycle, three-record ring, a record held only by a list it owns, object self- and mutual-cycles, a cycle closed through a memoised `lru_cache` answer, two independent cycles, a genuine 5,000-link deep cycle that stays alive until collection, deep acyclic chain, live-root preservation (record and list roots), a garbage node sharing a field map with a live node, a garbage node whose in-edge comes from an earlier-cleared garbage node (both reclamation and a failure assertion that it cannot be upgraded), empty graph, three failure assertions (collected self-cycle, collected two-record cycle, and twice-collected storage cannot be upgraded), an interpreter-run integration test, a cycle rooted only in an unshared list, and two shared-container tests (one field map, one heap list). A further test in `src/bytecode/vm.rs` covers the bytecode run wiring, and six in `src/value.rs` check that the registry does not grow without bound after 5,000 dead records, that scalar construction stays off the registry path while the first cycle-capable value is staged and a second promotes it, that an acyclic live graph skips the end-of-run pass, that releasing a shared value marks a candidate, that a cycle released on another thread is collected by this thread's end-of-run pass, and that a collected cache cycle cannot be revived. Two more cover an unshared-record root and its failure assertion. |
+| tests/phase_153_cycle_collector_test.rs | +1061 / -0 | Thirty-one tests: self-cycle, direct self-field cycle, two-record cycle, three-record ring, a record held only by a list it owns, object self- and mutual-cycles, a cycle closed through a memoised `lru_cache` answer, two independent cycles, a genuine 5,000-link deep cycle that stays alive until collection, deep acyclic chain, live-root preservation (record and list roots), a garbage node sharing a field map with a live node, a garbage node whose in-edge comes from an earlier-cleared garbage node (both reclamation and a failure assertion that it cannot be upgraded), empty graph, three failure assertions (collected self-cycle, collected two-record cycle, and twice-collected storage cannot be upgraded), an interpreter-run integration test, a cycle rooted only in an unshared list, two shared-container tests (one field map, one heap list), and three cross-thread tests (a cycle built on a child thread and moved to the parent, a cycle orphaned on a child thread, and the matching failure assertion). A further test in `src/bytecode/vm.rs` covers the bytecode run wiring, and six in `src/value.rs` check that the registry does not grow without bound after 5,000 dead records, that scalar construction stays off the registry path while the first cycle-capable value is staged and a second promotes it, that an acyclic live graph skips the end-of-run pass, that releasing a shared value marks a candidate, that a cycle released on another thread is collected by this thread's end-of-run pass, and that a collected cache cycle cannot be revived. Two more cover an unshared-record root and its failure assertion. |
 | tests/phase_152_small_value_test.rs | +49 / -21 | The inline-list allocation test keeps its original cold measurement on a fresh thread and asserts one allocation with no pre-warm; the first cycle-capable value is staged without allocating the full registry, so the hot path stays at the pre-phase count. |
 | tests/memory_model_test.rs | +12 / -11 | Comments and one test name only: the hand-built `Rc` cycle now names `collect_cycles` as the runtime remedy, and the weak-handle test no longer claims Redblue has no `Weak` (the collector registers with `Weak<CycleCell<ValueKind>>`). No assertion was weakened. |
 | MEMORY.md | +49 / -31 | Replaces the "a cycle leaks" limitation with the trial-deletion design, its roots rule and the deterministic/no-background distinction; refreshes the `Shared` and `FunctionValue::body` citation lines. |
@@ -197,10 +197,86 @@ location moved, so the pinned citation test passes.
   `edge_cycle_rooted_only_in_an_unshared_list_cannot_be_revived` (the collected
   storage cannot be upgraded).
 
+## Review fixes (round 12)
+- Finding 1 (MAJOR): a cycle created on a thread that later exited could leak.
+  `CYCLE_REGISTRIES` held only weak handles to each thread's `CycleNodes`, while
+  the sole strong `Arc` lived in that thread's TLS, so tearing the thread down
+  dropped every node it had registered. Collection then skipped the dead slot
+  and a cycle moved to another thread by value (`std::thread::spawn(move || …)`,
+  no clone, so no re-registration) was invisible forever. Each registry is now a
+  `RegistrySlot` held **strongly** in the process-global list; exiting a thread
+  only marks the slot `detached`. A detached slot stays scannable while any node
+  it remembered is still alive, and is released once its last node is freed, so
+  short-lived threads do not accumulate registries. A staged first node that the
+  thread moved elsewhere is promoted into its own detached slot during TLS
+  teardown, so the allocation-free staging path cannot hide a cross-thread node
+  either. Added `edge_cycle_created_on_a_finished_thread_is_collected`,
+  `edge_cycle_orphaned_on_a_finished_thread_is_collected`, and the failure
+  assertion `edge_collected_cycle_from_a_finished_thread_cannot_be_upgraded`;
+  the first moves a cycle built on a child thread to the parent after joining,
+  and the second drops the only outside handle on the child before it exits.
+- Finding 2 (MINOR): corrected the `MEMORY.md` gating sentence. The automatic
+  end-of-run pass is armed by any release of a cycle-capable value (the common
+  case), not only by a cycle-closing write; the doc now says a program that only
+  holds a large acyclic graph without releasing any cycle-capable binding skips
+  the scan. The process-wide collection mutex is unchanged, and the registry
+  lifetime note now states that a slot survives its creating thread.
+
+## Review fixes (round 13)
+- Finding 1 (MAJOR): the `--lib` tests that observe `CYCLE_CANDIDATES` or run a
+  collection could race. The candidate flag is process-wide while
+  `COLLECTION_PASSES` is thread-local, so a parallel test on another thread could
+  set the flag between `take_cycle_candidates()` and a
+  `collect_then(...)`/`collection_passes()` measurement (or consume a flag the
+  test had just set), making the "pass did not run" and "pass ran once"
+  assertions scheduling-dependent. The `cycle_registry_tests` module now has the
+  same `static TEST_LOCK: Mutex<()>` / `test_lock()` serialisation as the
+  integration suite, and every test in it takes the lock before it can touch the
+  flag or a registry; the flag is cleared while the lock is held. No assertion
+  was relaxed.
+- Finding 2 (MINOR): `visit_cycle_edges` and `visit_external_container_edges`
+  now copy a function cache's entries into a temporary vector under the cache
+  lock and release the lock before visiting them. The collector therefore holds
+  the same mutex `remember_cycle_answer` takes only to snapshot, so a program
+  thread calling a memoised function is not blocked for the rest of the walk.
+  `MEMORY.md` now states this instead of claiming a completely pause-free pass.
+- Finding 3 (MINOR): corrected the registry-slot documentation. A detached slot
+  is not released the instant its last node dies; the next collection prunes it.
+  The comment on `live_cycle_registries` and the `What changed` row now say
+  "released by the next collection".
+
+## Review fixes (round 14)
+- Finding 1 (MAJOR): the end-of-run gate could miss a cycle closed by a write.
+  `register_cycle_node` only staged or registered a node; it never armed the
+  pass, and `mark_cycle_candidate` was reachable only from
+  `note_released_value` and `remember_cycle_answer`. A cycle closed by
+  `set_field`/`append` whose only outside binding then disappeared through a
+  path that never calls `note_released_value` (a whole scope or global map
+  dropped at once, or a non-binding handle dropped) therefore left the
+  allocation-free pending node un-promoted and the flag clear, so
+  `collect_then` skipped the pass and the cycle leaked. `KindMut::drop` now
+  checks the published variant and, for a list, record, object or closure,
+  calls `mark_cycle_candidate()` after registering the node. A write that can
+  close a cycle therefore always arms the next pass and promotes the staged
+  node, whichever teardown path follows. The `register_cycle_node` doc comment
+  no longer claims the node itself promotes through `mark_cycle_candidate`; it
+  names `KindMut::drop` as the write path that does. Added
+  `edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass`, which closes a
+  self-cycle through a real `kind_mut` write (not the test-only raw-map escape
+  hatch), drops the only outside binding without a release note, and asserts
+  both that the write armed the flag and that the pass frees the storage.
+- Finding 2 (MINOR): removed the dead scalar skip and its comment from
+  `collect_cycles_locked`. `register_cycle_node` returns before registering a
+  non-cycle kind, and `KindMut::drop` registers after the write, so a scalar can
+  never enter a registry; the snapshot is already all cycle-capable nodes.
+
 ## Tests added
 | Test | Edge class covered |
 |---|---|
 | edge_self_cycle_is_reclaimed_by_trial_deletion | self-reference through a closure capture; the original leak |
+| edge_cycle_created_on_a_finished_thread_is_collected | a cycle built on a spawned thread and moved to the parent is still collected after the creating thread joins and exits |
+| edge_cycle_orphaned_on_a_finished_thread_is_collected | a cycle whose only outside handle is dropped on the creating thread is still collected after that thread exits |
+| edge_collected_cycle_from_a_finished_thread_cannot_be_upgraded | failure assertion: a cross-thread cycle's storage is gone after collection |
 | edge_two_record_cycle_is_reclaimed | mutual record/field cycle built through an already-owned field map |
 | edge_garbage_node_behind_an_earlier_cleared_node_is_still_reclaimed | a garbage node whose in-edge is removed by an earlier-cleared garbage node is still cleared and freed |
 | edge_garbage_node_behind_an_earlier_cleared_node_cannot_be_upgraded | failure assertion: the same shape leaves no upgradable storage after collection |
@@ -228,6 +304,7 @@ location moved, so the pinned citation test passes.
 | edge_function_cache_answer_cycle_is_reclaimed | a cycle closed through a memoised `lru_cache` answer is reclaimed and the cached answer's storage freed |
 | clearing_a_garbage_shared_map_does_not_reach_a_live_node | a garbage node sharing a field map with a live node clears by copy-on-write, leaving the live fields intact |
 | edge_acyclic_live_graph_does_not_force_end_of_run_collection | a 10,000-item acyclic live list does not trigger an end-of-run collection pass |
+| edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass | a cycle closed by a `kind_mut` field write arms the end-of-run pass and is freed even when no release note follows |
 | edge_releasing_a_shared_value_marks_a_cycle_candidate | releasing a still-shared cycle-capable value enables the next end-of-run pass, which then clears the flag |
 | edge_collected_cache_cycle_cannot_be_revived | failure assertion: a collected `lru_cache` cycle's storage cannot be upgraded |
 | edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end | a cycle released on another thread marks a process-wide candidate and is reclaimed by this thread's end-of-run pass |
@@ -251,18 +328,18 @@ location moved, so the pinned citation test passes.
 ## Gates
 | Gate | Result |
 |---|---|
-| cargo test --all-targets (the command `rbops/verify.sh` measures) | 3853 passed, 0 failed, 0 ignored |
-| cargo test (includes the two doc tests) | 3855 passed, 0 failed, 0 ignored |
+| cargo test --all-targets (the command `rbops/verify.sh` measures) | 3857 passed, 0 failed, 0 ignored |
+| cargo test (includes the two doc tests) | 3859 passed, 0 failed, 0 ignored |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 814 passed, 0 failed |
-| cargo test --test phase_153_cycle_collector_test | 28 passed, 0 failed |
+| cargo test --lib | 815 passed, 0 failed |
+| cargo test --test phase_153_cycle_collector_test | 31 passed, 0 failed |
 | cargo test --test phase_088_scanner_test | 9 passed, 0 failed |
 | cargo test --test {phase_149_allocation,phase_149_value_size,phase_152_small_value,memory_model}_test | 2 + 19 + 11 + 6 passed, 0 failed |
 | cargo test --test {collections,object_model,closure_capture,record_keys_values,phase_088_value_contract,bytecode}_test | 49 + 39 + 35 + 6 + 6 + 51 passed, 0 failed |
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — base `HEAD` diff `+271/−106`, 3 new Rust tests, 3 `edge_*`, 1 failure-asserting; report/section, diff-hygiene, and report-honesty checks pass. This is the exact command the phase prompt asks for. |
-| RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=2979beb ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — the recorded run base, diff `+2888/−142`, 38 Rust tests, 31 `edge_*`, 6 failure-asserting; this is the base the dispatcher reads from `.base`, so the full gate sees the preserved phase work plus this round. |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — base `HEAD` diff `+311/−53`, 3 new Rust tests, 3 `edge_*`, 1 failure-asserting; report/section, diff-hygiene, and report-honesty checks pass. This is the exact command the phase prompt asks for. |
+| RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=2979beb ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — the recorded run base, diff `+3150/−142`, 38 Rust tests, 31 `edge_*`, 6 failure-asserting; this is the base the dispatcher reads from `.base`, so the full gate sees the preserved phase work plus this round. |
 
 ## Invariants touched
 - `Value` stays one machine word; `ValueKind`, `SmallString` and `SmallList`
@@ -280,12 +357,16 @@ location moved, so the pinned citation test passes.
   through a single-line helper so no documented source location moved.
 
 ## Known gaps / follow-ups
-- Registries are per-thread, while collection is process-wide. A cycle created
-  on one thread is therefore reclaimed even if its last outside handle is dropped
-  on another, including a returned result that crosses the interpreter-thread
-  join. Registration locks only the current thread's registry, so value
-  construction on independent interpreters does not serialise. Collection is
-  serialised across threads, so only one collector walks a snapshot at a time.
+- Registries are per-thread for construction, while collection is process-wide.
+  A cycle created on one thread is therefore reclaimed even if its last outside
+  handle is dropped on another, including a returned result that crosses the
+  interpreter-thread join. The global list holds each registry strongly, so it
+  outlives its creating thread; a slot left behind is marked detached at thread
+  exit, stays scannable while any node it remembered is alive, and is released
+  once the last one dies. Registration locks only the current thread's registry,
+  so value construction on independent interpreters does not serialise.
+  Collection is serialised across threads, so only one collector walks a
+  snapshot at a time.
 - Automatic collection happens once when a top-level `run` returns, and only
   when some thread recorded a cycle candidate (a released cycle-capable value, a
   local scope or frame slot that dropped a value, or a filled `lru_cache`). The
@@ -296,16 +377,20 @@ location moved, so the pinned citation test passes.
 - An explicit collection is O(live), not O(garbage): it snapshots every
   still-live record, object, list and closure in the process, including acyclic
   values that can never cycle, and allocates its index/work sets for that whole
-  set. The automatic pass is gated by the candidate counter, so an acyclic live
-  graph is not rescanned on every run. A cycle built entirely through a host's
-  `unsafe` interior write is not detected by the automatic pass; the host must
-  call `redblue::collect_cycles()` after dropping it.
+  set. The automatic pass is gated by the candidate counter. A program that only
+  holds a large acyclic graph without releasing any cycle-capable binding does
+  not rescan it on every run; any release does arm one pass, because the release
+  is what can orphan a cycle. A cycle built entirely through a host's `unsafe`
+  interior write is not detected by the automatic pass; the host must call
+  `redblue::collect_cycles()` after dropping it.
 - The first cycle-capable value on a thread is staged in a single weak slot
   without allocating; a second value, a cycle-closing write, or an explicit
   collection creates the full per-thread registry (whose first 1,024 entries are
-  inline, spilling to a `Vec` beyond that). This changes allocation behaviour,
-  not which nodes the collector can see, and the allocation-sensitive Phase 149
-  and 152 tests pass.
+  inline, spilling to a `Vec` beyond that). If the thread exits with only the
+  staged node and that node is still alive on another thread, the slot is
+  promoted into a detached registry at teardown so it remains visible. This
+  changes allocation behaviour, not which nodes the collector can see, and the
+  allocation-sensitive Phase 149 and 152 tests pass.
 - Several graph-building tests use one test-local `unsafe` `force_insert` to
   step past copy-on-write, because the language surface cannot build that shape.
   The shipped code contains no test-only escape hatch.
@@ -323,6 +408,7 @@ location moved, so the pinned citation test passes.
   called `vm.run(..)` and asserted only on a `Weak`. The test now also compares
   the program's `take_output()`, so it is no longer reachability-only.
 - The report-honesty check reads the first gate row and compares it with the
-  full-suite total. That row now records the measured `cargo test --all-targets`
-  count (3850), and the `cargo test` row records 3852 (the same suite plus the
-  two doc tests); the `cargo test --lib` count (813) is listed separately.
+  full-suite total. That row records the measured `cargo test --all-targets`
+  count (3857) after this round's field-write test was added to the 3856-test
+  preserved suite. The `cargo test` row records 3859 (the same suite plus the
+  two doc tests); the `cargo test --lib` count (815) is listed separately.

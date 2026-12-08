@@ -1495,7 +1495,14 @@ impl<T> CycleCell<T> {
 ///
 /// [`Value::kind_mut`] always copies the variant into a fresh, unregistered
 /// node, so while this guard is alive no collector can see the node being
-/// written. Dropping the guard is what publishes it to a later collection.
+/// written. Dropping the guard is what publishes it to a later collection, and
+/// a guard that published a cycle-capable node also arms the next end-of-run
+/// pass. A write can close a cycle on the node it just installed, and that
+/// cycle may then lose its last outside binding through a path that never calls
+/// [`note_released_value`] (a whole scope or global map dropped at once, or a
+/// non-binding handle dropped). Marking the candidate here, on the same write
+/// that could close the cycle, means those paths cannot hide a cycle behind the
+/// allocation-free staging slot.
 pub struct KindMut<'a> {
     value: &'a mut Value,
 }
@@ -1519,7 +1526,14 @@ impl std::ops::DerefMut for KindMut<'_> {
 
 impl Drop for KindMut<'_> {
     fn drop(&mut self) {
+        let cycle_capable = is_cycle_node(self.value.kind());
         register_cycle_node(&self.value.0);
+        if cycle_capable {
+            // A write can close a cycle, and the cycle can then be torn down
+            // without any `note_released_value` call. Arm the end-of-run pass
+            // from the write itself so that shape is still collected.
+            mark_cycle_candidate();
+        }
     }
 }
 
@@ -1625,10 +1639,36 @@ impl Default for CycleNodes {
     }
 }
 
-/// Every thread's full registry, so a collector on one thread can see values
-/// created on another. The weak handle lets a finished thread's registry be
-/// pruned without keeping its storage alive.
-static CYCLE_REGISTRIES: Mutex<Vec<Weak<Mutex<CycleNodes>>>> = Mutex::new(Vec::new());
+/// One registry slot owned by a thread that is still running, or retained after
+/// that thread exits while nodes it remembered are still alive.
+///
+/// A `Value` is `Send`, so a cycle built on one thread can be moved to another
+/// and outlive the thread that created it. The slot therefore cannot live only
+/// in the creating thread's TLS: when that thread exits, its handle to the slot
+/// drops, but the process-global list keeps the slot strongly while any of its
+/// nodes are still alive. `detached` records that the creating thread has
+/// finished, which lets a later collection release the slot once the last node
+/// it remembered is freed instead of leaking the inline slot array forever.
+struct RegistrySlot {
+    nodes: Mutex<CycleNodes>,
+    detached: AtomicBool,
+}
+
+impl RegistrySlot {
+    fn new(detached: bool) -> Self {
+        Self {
+            nodes: Mutex::new(CycleNodes::new()),
+            detached: AtomicBool::new(detached),
+        }
+    }
+}
+
+/// Every live registry, so a collector on one thread can see values created on
+/// another. Slots are held strongly: a `Weak` entry here would drop the slot when
+/// the creating thread exits and make a cycle moved to another thread invisible
+/// to every later collector. Detached slots whose nodes have all been freed are
+/// pruned during collection.
+static CYCLE_REGISTRIES: Mutex<Vec<Arc<RegistrySlot>>> = Mutex::new(Vec::new());
 
 /// The cycle registry state for one thread.
 ///
@@ -1642,7 +1682,30 @@ static CYCLE_REGISTRIES: Mutex<Vec<Weak<Mutex<CycleNodes>>>> = Mutex::new(Vec::n
 /// both promote the staged node.
 struct ThreadCycleRegistry {
     pending: Option<Weak<CycleCell<ValueKind>>>,
-    full: Option<Arc<Mutex<CycleNodes>>>,
+    full: Option<Arc<RegistrySlot>>,
+}
+
+impl Drop for ThreadCycleRegistry {
+    /// Detaches the slot when the thread exits, so a cycle moved to another
+    /// thread stays registered, and preserves a staged first node the same way.
+    fn drop(&mut self) {
+        if let Some(full) = &self.full {
+            full.detached.store(true, Ordering::SeqCst);
+            return;
+        }
+        // The thread may have moved its only staged node to another thread
+        // before it exited. Keep that node visible to a later collector instead
+        // of letting the weak slot vanish with the TLS.
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        if pending.strong_count() == 0 {
+            return;
+        }
+        let slot = Arc::new(RegistrySlot::new(true));
+        lock_cycle_registry(&slot.nodes).push(pending);
+        lock_cycle_registries().push(slot);
+    }
 }
 
 thread_local! {
@@ -1696,9 +1759,9 @@ fn promote_thread_registry(registry: &mut ThreadCycleRegistry) {
     let Some(pending) = registry.pending.take() else {
         return;
     };
-    let full = Arc::new(Mutex::new(CycleNodes::new()));
-    lock_cycle_registry(&full).push(pending);
-    lock_cycle_registries().push(Arc::downgrade(&full));
+    let full = Arc::new(RegistrySlot::new(false));
+    lock_cycle_registry(&full.nodes).push(pending);
+    lock_cycle_registries().push(Arc::clone(&full));
     registry.full = Some(full);
 }
 
@@ -1726,7 +1789,7 @@ static CYCLE_CANDIDATES: AtomicBool = AtomicBool::new(false);
 static CYCLE_COLLECTION: Mutex<()> = Mutex::new(());
 
 /// Locks the list of per-thread registries, recovering from a poisoned mutex.
-fn lock_cycle_registries() -> MutexGuard<'static, Vec<Weak<Mutex<CycleNodes>>>> {
+fn lock_cycle_registries() -> MutexGuard<'static, Vec<Arc<RegistrySlot>>> {
     CYCLE_REGISTRIES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1746,6 +1809,50 @@ fn lock_cycle_collection() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Snapshots every registry a collection must scan, pruning detached slots
+/// whose nodes have all been freed.
+///
+/// A slot is detached when its creating thread has exited. It cannot receive new
+/// nodes after that, but it must stay visible while any node it remembered is
+/// still alive: the value may have been moved to another thread, and dropping
+/// the slot at thread exit is exactly the leak this design removes. The next
+/// collection releases the slot once the last node it remembered has died, so a
+/// process that keeps spawning short-lived threads does not accumulate one
+/// inline slot array per thread indefinitely.
+fn live_cycle_registries() -> Vec<Arc<RegistrySlot>> {
+    let mut kept = Vec::new();
+    let mut orphaned = Vec::new();
+    {
+        let mut registries = lock_cycle_registries();
+        kept.reserve(registries.len());
+        for slot in registries.drain(..) {
+            if slot.detached.load(Ordering::SeqCst) {
+                orphaned.push(slot);
+            } else {
+                kept.push(slot);
+            }
+        }
+        // Re-add the still-owned slots now so a concurrent promotion is free to
+        // push after this lock is released; orphaned survivors are re-added
+        // below once their live set is known.
+        registries.extend(kept.iter().cloned());
+    }
+    // Inspect orphans without holding the list lock, which keeps the
+    // registry-then-list ordering used by registration from being inverted.
+    for slot in orphaned {
+        let live = {
+            let nodes = lock_cycle_registry(&slot.nodes);
+            let any_live = nodes.entries().any(|weak| weak.strong_count() > 0);
+            any_live
+        };
+        if live {
+            lock_cycle_registries().push(Arc::clone(&slot));
+            kept.push(slot);
+        }
+    }
+    kept
+}
+
 /// Whether a variant can be an edge in a cycle.
 ///
 /// Scalars cannot: none of them holds another `Value`. Lists, records, objects
@@ -1761,16 +1868,17 @@ fn is_cycle_node(kind: &ValueKind) -> bool {
 /// alive after its last program binding is gone.
 ///
 /// The first node on a thread is staged without allocating; a second node
-/// promotes it into the full registry. A node that can close a cycle also
-/// promotes through [`mark_cycle_candidate`], so the staging never hides a
-/// cycle from a collector.
+/// promotes it into the full registry. A write that can close a cycle arms the
+/// next end-of-run pass (and promotes the staged node) through
+/// [`mark_cycle_candidate`]; see [`KindMut::drop`]. That is what keeps a cycle
+/// closed by a write visible even when no `note_released_value` call follows.
 fn register_cycle_node(node: &Arc<CycleCell<ValueKind>>) {
     if !is_cycle_node(unsafe { &*node.get() }) {
         return;
     }
     let _ = with_thread_registry(|registry| {
         if let Some(full) = &registry.full {
-            lock_cycle_registry(full).push(Arc::downgrade(node));
+            lock_cycle_registry(&full.nodes).push(Arc::downgrade(node));
             return;
         }
         if registry.pending.is_none() {
@@ -1779,7 +1887,7 @@ fn register_cycle_node(node: &Arc<CycleCell<ValueKind>>) {
         }
         promote_thread_registry(registry);
         if let Some(full) = &registry.full {
-            lock_cycle_registry(full).push(Arc::downgrade(node));
+            lock_cycle_registry(&full.nodes).push(Arc::downgrade(node));
         }
     });
 }
@@ -1921,10 +2029,17 @@ fn visit_cycle_edges(
             if let Some(cache) = function.cache.get() {
                 let address = Arc::as_ptr(&function.cache) as *const () as usize;
                 if counted.insert(address) {
-                    let cache = cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for (args, value) in cache.entries() {
+                    // Snapshot the entries and release the cache lock before
+                    // visiting. The lock is the one `remember_cycle_answer`
+                    // takes, so holding it for the rest of the walk would stop a
+                    // program thread calling this memoised function.
+                    let entries: Vec<(Vec<Value>, Value)> = {
+                        let cache = cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        cache.entries().to_vec()
+                    };
+                    for (args, value) in &entries {
                         for arg in args {
                             visit(arg);
                         }
@@ -2045,10 +2160,16 @@ fn visit_external_container_edges(
             if let Some(cache) = function.cache.get() {
                 let address = Arc::as_ptr(&function.cache) as *const () as usize;
                 if external.contains(&address) && walked.insert(address) {
-                    let cache = cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for (args, value) in cache.entries() {
+                    // Snapshot and release the cache lock before visiting, as
+                    // `visit_cycle_edges` does, so a concurrent call into the
+                    // memoised function is not blocked for the whole walk.
+                    let entries: Vec<(Vec<Value>, Value)> = {
+                        let cache = cache
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        cache.entries().to_vec()
+                    };
+                    for (args, value) in &entries {
                         for arg in args {
                             visit(arg);
                         }
@@ -2124,25 +2245,14 @@ fn collect_cycles_locked() {
 
     let mut seen = HashSet::new();
     let mut nodes: Vec<Arc<CycleCell<ValueKind>>> = Vec::new();
-    let registries: Vec<Arc<Mutex<CycleNodes>>> = {
-        let mut registries = lock_cycle_registries();
-        registries.retain(|registry| registry.strong_count() > 0);
-        registries.iter().filter_map(Weak::upgrade).collect()
-    };
+    let registries = live_cycle_registries();
     for registry in registries {
         let snapshot: Vec<Weak<CycleCell<ValueKind>>> = {
-            let registry = lock_cycle_registry(&registry);
+            let registry = lock_cycle_registry(&registry.nodes);
             registry.entries().cloned().collect()
         };
         for weak in snapshot {
             if let Some(node) = weak.upgrade() {
-                // `kind_mut` publishes every node it hands out a write for, so
-                // a scalar that was never converted to a candidate can still
-                // be in the registry. Skip it here so the snapshot holds only
-                // the cycle-capable nodes the collector can actually walk.
-                if !is_cycle_node(unsafe { &*node.get() }) {
-                    continue;
-                }
                 let address = Arc::as_ptr(&node) as *const () as usize;
                 if seen.insert(address) {
                     nodes.push(node);
@@ -2476,10 +2586,30 @@ impl ValueKind {
 
 #[cfg(test)]
 mod cycle_registry_tests {
+    use std::sync::MutexGuard;
+
     use super::*;
+
+    /// Serialises the tests in this module.
+    ///
+    /// `#[test]` functions in one binary run in parallel, and the cycle
+    /// candidate flag is process-wide while the pass counter is thread-local.
+    /// Without this lock a test on another thread can set or consume the shared
+    /// flag between a test's `take_cycle_candidates` and its measurement, so an
+    /// "a pass did not run" assertion could see a pass (or the reverse). Every
+    /// test that can touch the flag or run a collection holds this lock, and
+    /// clears the flag while holding it.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_lock() -> MutexGuard<'static, ()> {
+        TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn edge_many_dead_candidates_do_not_grow_the_registry_without_bound() {
+        let _serial = test_lock();
         // Exercise the registry's own compaction directly, so the assertion is
         // not disturbed by unrelated live values another test thread may have
         // registered in the process-wide registry.
@@ -2502,6 +2632,7 @@ mod cycle_registry_tests {
 
     #[test]
     fn edge_scalar_construction_does_not_initialize_the_cycle_registry() {
+        let _serial = test_lock();
         // Use a fresh thread so no earlier test on this thread has already
         // promoted the registry. Scalars cannot hold an edge, so constructing
         // one must not touch the collector's thread-local path. The first
@@ -2538,6 +2669,7 @@ mod cycle_registry_tests {
 
     #[test]
     fn edge_acyclic_live_graph_does_not_force_end_of_run_collection() {
+        let _serial = test_lock();
         // A run that only holds a large acyclic graph must not pay a full heap
         // scan. The graph is built before the measured call, so any candidate
         // left by another test on this thread is cleared first.
@@ -2562,6 +2694,7 @@ mod cycle_registry_tests {
 
     #[test]
     fn edge_releasing_a_shared_value_marks_a_cycle_candidate() {
+        let _serial = test_lock();
         let _ = take_cycle_candidates();
         let record = Value::record(Fields::new());
         let clone = record.clone();
@@ -2586,6 +2719,47 @@ mod cycle_registry_tests {
 
         drop(clone);
         drop(record);
+    }
+
+    #[test]
+    fn edge_cycle_closed_by_a_field_write_arms_the_end_of_run_pass() {
+        let _serial = test_lock();
+        let _collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+
+        // Close a self-cycle through a real field write (`kind_mut`) rather
+        // than the test-only raw-map escape hatch. The write installs a fresh
+        // node and stores a handle to that same node in its own field, so the
+        // cycle is closed on the node the write published.
+        let mut record = Value::record(Fields::new());
+        {
+            let mut write = record.kind_mut();
+            let node = Arc::clone(&write.value.0);
+            match &mut *write {
+                ValueKind::Record(fields) => {
+                    Shared::make_mut(fields).insert("self".to_string(), Value(node));
+                }
+                other => panic!("expected a record, got {other:?}"),
+            }
+        }
+        let watch = Arc::downgrade(&record.0);
+
+        assert!(
+            has_cycle_candidates(),
+            "a cycle-capable field write must arm the end-of-run pass"
+        );
+
+        // Drop the only outside binding without `note_released_value`, as a
+        // wholesale scope or global map teardown would, then collect. The write
+        // above is the only thing that recorded the possible cycle, so this
+        // fails before the write path marks a candidate.
+        drop(record);
+        collect_cycles_locked();
+
+        assert!(
+            watch.upgrade().is_none(),
+            "a cycle closed by a write must be reclaimed even when no release note follows"
+        );
     }
 
     /// Builds a closure whose `lru_cache` answer is a record that points back at
@@ -2618,6 +2792,7 @@ mod cycle_registry_tests {
 
     #[test]
     fn edge_handle_appearing_after_the_root_pass_is_not_cleared() {
+        let _serial = test_lock();
         // Hold the collector lock across the build and both passes so no other
         // test's collector can reclaim the garbage node between them.
         let _collection = lock_cycle_collection();
@@ -2674,6 +2849,7 @@ mod cycle_registry_tests {
 
     #[test]
     fn edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end() {
+        let _serial = test_lock();
         let (function, watch) = cache_answer_cycle();
         // `remember` marked the build as a candidate; clear it so the only mark
         // this test relies on is the one the releasing thread makes.
@@ -2699,6 +2875,7 @@ mod cycle_registry_tests {
     #[test]
     #[should_panic(expected = "cycle storage is gone")]
     fn edge_collected_cache_cycle_cannot_be_revived() {
+        let _serial = test_lock();
         let function = Value::Function(Box::new(
             FunctionValue::new(
                 "memo".to_string(),

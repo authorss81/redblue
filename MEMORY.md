@@ -80,17 +80,24 @@ values that can take part in a cycle — lists, records, objects and closure
 captures. It snapshots the per-thread registries of cycle-capable nodes,
 subtracts the references that come from inside the snapshot, and treats any node
 with an outside reference as a root. Nodes reachable from a root stay, and the
-rest have their outgoing edges cleared so their counts finally reach zero.
+rest have their outgoing edges cleared so their counts finally reach zero. A
+registry outlives the thread that built it while any node it remembered is still
+alive, so a cycle moved to another thread is still collected after its creator
+exits.
 
-The result is deterministic, runs synchronously on the calling thread, and has no
-stop-the-world pause. It is a work-list walk, never recursion, so a chain tens
+The result is deterministic and runs synchronously on the calling thread. It
+takes each function cache lock only long enough to snapshot that cache's entries,
+so a program thread calling a memoised function is not stopped for the rest of
+the walk. It is a work-list walk, never recursion, so a chain tens
 of thousands of records deep is collected without overflowing the native stack.
 Both interpreters run it at the end of a run when a cycle candidate was
 recorded, while the program's globals and result are still roots. A candidate
 is recorded when any thread releases a cycle-capable value from a global, local
-scope or frame slot, or fills an `lru_cache`; the flag is
-process-wide, so the run that collects need not be the one that released the
-value. A host can also call `redblue::collect_cycles()` directly after dropping
+scope or frame slot, writes a list, record, object or closure, or fills an
+`lru_cache`; the flag is process-wide, so the run that collects need not be the
+one that recorded it. A write arms the pass because it can close a cycle on the
+node it publishes, and that cycle can then be torn down without any release
+note. A host can also call `redblue::collect_cycles()` directly after dropping
 the last handle.
 
 The cost of a pass is **O(live)**: it snapshots every record, object, list and
@@ -98,10 +105,12 @@ closure the process still holds, whether or not it ever acquired a back-edge,
 and allocates its index and work sets for that whole set. An explicit
 `redblue::collect_cycles()` call always pays that cost. The automatic end-of-run
 pass is gated: it runs only when some thread released a cycle-capable value, a
-local scope or frame slot dropped one, or an `lru_cache` was filled — the
-operations that can close a cycle without the program naming it. A program that
-only holds a large acyclic graph therefore does not scan it on every run.
-Nothing is scanned mid-run and nothing runs in the background.
+local scope or frame slot dropped one, wrote a cycle-capable node, or filled an
+`lru_cache` — the operations that can orphan or close a cycle without the
+program naming it. A program that only holds a large acyclic graph, without
+releasing or writing any cycle-capable binding, therefore does not scan it on
+every run; reassigning, dropping or writing even one list or record does arm one
+pass. Nothing is scanned mid-run and nothing runs in the background.
 
 Separately, releasing an *unshared* container marks the same candidate in
 **O(1)**. It may be the only handle into a cycle it owns: plain `Drop` would
