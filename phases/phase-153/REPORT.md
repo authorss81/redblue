@@ -29,7 +29,7 @@ failed before the change and passes after it.
 | src/bytecode/vm.rs | +143 / -23 | `BytecodeVm::run` wraps `result.map(|()| self.outcome.clone())` in `collect_then`, the same rule for the bytecode engine, with a unit test that observes a real run reclaiming a cycle. |
 | src/lib.rs | +2 / -0 | Re-exports `collect_cycles` for hosts that drop their last handle outside a VM run. The existing value export block is unchanged. |
 | src/runtime.rs | +8 / -0 | Adds `LruCache::entries()` as a `pub(crate)` accessor so the collector can walk the memo cache's keys and answers as strong edges. |
-| tests/phase_153_cycle_collector_test.rs | +929 / -0 | Twenty-six tests: self-cycle, direct self-field cycle, two-record cycle, three-record ring, a record held only by a list it owns, object self- and mutual-cycles, a cycle closed through a memoised `lru_cache` answer, two independent cycles, a genuine 5,000-link deep cycle that stays alive until collection, deep acyclic chain, live-root preservation (record and list roots), a garbage node sharing a field map with a live node, a garbage node whose in-edge comes from an earlier-cleared garbage node (both reclamation and a failure assertion that it cannot be upgraded), empty graph, three failure assertions (collected self-cycle, collected two-record cycle, and twice-collected storage cannot be upgraded), an interpreter-run integration test, a cycle rooted only in an unshared list, and two shared-container tests (one field map, one heap list). A further test in `src/bytecode/vm.rs` covers the bytecode run wiring, and six in `src/value.rs` check that the registry does not grow without bound after 5,000 dead records, that scalar construction stays off the registry path while the first cycle-capable value is staged and a second promotes it, that an acyclic live graph skips the end-of-run pass, that releasing a shared value marks a candidate, that a cycle released on another thread is collected by this thread's end-of-run pass, and that a collected cache cycle cannot be revived. |
+| tests/phase_153_cycle_collector_test.rs | +929 / -0 | Twenty-eight tests: self-cycle, direct self-field cycle, two-record cycle, three-record ring, a record held only by a list it owns, object self- and mutual-cycles, a cycle closed through a memoised `lru_cache` answer, two independent cycles, a genuine 5,000-link deep cycle that stays alive until collection, deep acyclic chain, live-root preservation (record and list roots), a garbage node sharing a field map with a live node, a garbage node whose in-edge comes from an earlier-cleared garbage node (both reclamation and a failure assertion that it cannot be upgraded), empty graph, three failure assertions (collected self-cycle, collected two-record cycle, and twice-collected storage cannot be upgraded), an interpreter-run integration test, a cycle rooted only in an unshared list, and two shared-container tests (one field map, one heap list). A further test in `src/bytecode/vm.rs` covers the bytecode run wiring, and six in `src/value.rs` check that the registry does not grow without bound after 5,000 dead records, that scalar construction stays off the registry path while the first cycle-capable value is staged and a second promotes it, that an acyclic live graph skips the end-of-run pass, that releasing a shared value marks a candidate, that a cycle released on another thread is collected by this thread's end-of-run pass, and that a collected cache cycle cannot be revived. Two more cover an unshared-record root and its failure assertion. |
 | tests/phase_152_small_value_test.rs | +49 / -21 | The inline-list allocation test keeps its original cold measurement on a fresh thread and asserts one allocation with no pre-warm; the first cycle-capable value is staged without allocating the full registry, so the hot path stays at the pre-phase count. |
 | tests/memory_model_test.rs | +12 / -11 | Comments and one test name only: the hand-built `Rc` cycle now names `collect_cycles` as the runtime remedy, and the weak-handle test no longer claims Redblue has no `Weak` (the collector registers with `Weak<CycleCell<ValueKind>>`). No assertion was weakened. |
 | MEMORY.md | +49 / -31 | Replaces the "a cycle leaks" limitation with the trial-deletion design, its roots rule and the deterministic/no-background distinction; refreshes the `Shared` and `FunctionValue::body` citation lines. |
@@ -153,7 +153,8 @@ location moved, so the pinned citation test passes.
   inside a list that is the only outside root. The walk is iterative (a work
   list, never recursion) so a deep acyclic chain cannot overflow the native
   stack, and it stops at any shared node because the collector reaches the rest
-  of that graph from the snapshot. Added
+  of that graph from the snapshot. (Round 11 replaces this O(subtree) walk with
+  an O(1) candidate mark; see below.) Added
   `edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end`, which
   builds `box = [record]` with `record.self` closing a cycle and runs a program
   that reassigns `box` to `nothing`; it asserts both the program's output and
@@ -172,6 +173,30 @@ location moved, so the pinned citation test passes.
   `cargo test` (which adds the two doc tests) — instead of labelling one count
   as the other.
 
+## Review fixes (round 11)
+- Finding 1 (MAJOR): `note_released_value` no longer walks the released
+  subtree. That walk was O(subtree) on every scope truncation and `set_var`
+  displacement, so releasing a large unshared container rebuilt each loop turn
+  paid O(n) extra per release even when the graph was acyclic. It now marks the
+  process-wide candidate flag in O(1) for any cycle-capable value, shared or
+  unshared. The flag is consumed once per run, so a conservative mark only lets
+  the single O(live) end-of-run pass run; it never scans per release. Removed
+  `push_released_edges`. Measured on the same machine in a release build: 1,000
+  releases of a 25,001-node unshared nested list cost 284.675 ms before and
+  3.345 µs after (≈85,000× on the release path); an end-to-end 20,000-element
+  list-rebuild loop is unchanged at 0.13 s because construction dominates.
+  Recorded in `docs/PERFORMANCE_HISTORY.md`; `rb compile` bytecode is identical.
+- Findings 3 and 4 (MINOR): rewrote the `MEMORY.md` release paragraph. There is
+  no mid-run subtree scan anymore, so it no longer contradicts "Nothing is
+  scanned mid-run", and it no longer claims an unshared value can root a cycle.
+  It now states that an unshared container can hold the only outside handle into
+  a cycle and that the release marks the candidate in O(1).
+- Added two integration tests for the same release path:
+  `edge_cycle_rooted_only_in_an_unshared_record_is_collected_at_run_end` (the
+  unshared root is a record, not a list) and the failure assertion
+  `edge_cycle_rooted_only_in_an_unshared_list_cannot_be_revived` (the collected
+  storage cannot be upgraded).
+
 ## Tests added
 | Test | Edge class covered |
 |---|---|
@@ -186,7 +211,9 @@ location moved, so the pinned citation test passes.
 | edge_empty_graph_collection_is_a_noop | empty candidate graph; a held edge-free record survives collection unchanged, then reference counting frees it after the last handle drops |
 | edge_collected_cycle_cannot_be_upgraded | failure assertion: a collected cycle's storage cannot be upgraded after collection |
 | integration_tree_walk_run_reclaims_a_dropped_cycle | interpreter `run` end-of-run collection frees a cycle whose only binding was reassigned |
-| edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end | a cycle whose only outside root is an unshared list is detected by walking the container on release and freed by the end-of-run pass |
+| edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end | a cycle whose only outside root is an unshared list marks the candidate in O(1) on release and is freed by the end-of-run pass |
+| edge_cycle_rooted_only_in_an_unshared_record_is_collected_at_run_end | the same release path with an unshared record as the only outside root |
+| edge_cycle_rooted_only_in_an_unshared_list_cannot_be_revived | failure assertion: the unshared-list cycle's storage is gone after the end-of-run pass |
 | shared_field_map_is_counted_once_and_keeps_a_held_cycle | two record nodes over one field map: duplicate storage counted once, held cycle neither over-counted nor cleared |
 | shared_heap_list_is_counted_once_and_keeps_a_held_cycle | two list nodes over one heap `Vec`: duplicate storage counted once, held cycle neither over-counted nor cleared |
 | edge_direct_self_field_cycle_is_reclaimed | a record field holding the record directly (no closure) is reclaimed |
@@ -224,17 +251,18 @@ location moved, so the pinned citation test passes.
 ## Gates
 | Gate | Result |
 |---|---|
-| cargo test --all-targets (the command `rbops/verify.sh` measures) | 3850 passed, 0 failed, 0 ignored |
-| cargo test (includes the two doc tests) | 3852 passed, 0 failed, 0 ignored |
+| cargo test --all-targets (the command `rbops/verify.sh` measures) | 3853 passed, 0 failed, 0 ignored |
+| cargo test (includes the two doc tests) | 3855 passed, 0 failed, 0 ignored |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 813 passed, 0 failed |
-| cargo test --test phase_153_cycle_collector_test | 26 passed, 0 failed |
+| cargo test --lib | 814 passed, 0 failed |
+| cargo test --test phase_153_cycle_collector_test | 28 passed, 0 failed |
 | cargo test --test phase_088_scanner_test | 9 passed, 0 failed |
 | cargo test --test {phase_149_allocation,phase_149_value_size,phase_152_small_value,memory_model}_test | 2 + 19 + 11 + 6 passed, 0 failed |
 | cargo test --test {collections,object_model,closure_capture,record_keys_values,phase_088_value_contract,bytecode}_test | 49 + 39 + 35 + 6 + 6 + 51 passed, 0 failed |
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=7d27095 ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — diff `+2721/−140`, 35 Rust tests, 28 `edge_*`, 5 failure-asserting; report/section, diff-hygiene, and report-honesty checks pass. `7d27095` is the parent of the resumed checkpoint, so the diff includes the preserved phase work rather than only this round's `src/value.rs` fix. |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — base `HEAD` diff `+271/−106`, 3 new Rust tests, 3 `edge_*`, 1 failure-asserting; report/section, diff-hygiene, and report-honesty checks pass. This is the exact command the phase prompt asks for. |
+| RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=2979beb ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — the recorded run base, diff `+2888/−142`, 38 Rust tests, 31 `edge_*`, 6 failure-asserting; this is the base the dispatcher reads from `.base`, so the full gate sees the preserved phase work plus this round. |
 
 ## Invariants touched
 - `Value` stays one machine word; `ValueKind`, `SmallString` and `SmallList`
@@ -259,8 +287,9 @@ location moved, so the pinned citation test passes.
   construction on independent interpreters does not serialise. Collection is
   serialised across threads, so only one collector walks a snapshot at a time.
 - Automatic collection happens once when a top-level `run` returns, and only
-  when some thread recorded a cycle candidate (a released shared value, a local
-  scope or frame slot that dropped a value, or a filled `lru_cache`). The flag is
+  when some thread recorded a cycle candidate (a released cycle-capable value, a
+  local scope or frame slot that dropped a value, or a filled `lru_cache`). The
+  flag is
   process-wide, so the run that observes it need not be the one that marked it.
   A host that keeps a `Value` after that must drop the last handle itself and
   call `redblue::collect_cycles()`; this is documented by the public re-export.
@@ -280,8 +309,11 @@ location moved, so the pinned citation test passes.
 - Several graph-building tests use one test-local `unsafe` `force_insert` to
   step past copy-on-write, because the language surface cannot build that shape.
   The shipped code contains no test-only escape hatch.
-- No performance claim is made: this phase adds one bounded, deterministic walk
-  at the end of a run. It is not a speedup and does not change bytecode.
+- No performance claim is made for the collector itself: it adds one bounded,
+  deterministic walk at the end of a run and does not change bytecode. The
+  release path is a separate fix: it now marks the candidate in O(1) instead of
+  walking the released subtree, measured at ≈85,000× on the isolated release
+  benchmark in `docs/PERFORMANCE_HISTORY.md`.
 - The first resumed gate failure was the native-study citation test: the pinned
   `builtin` line had moved from `src/runtime.rs:3434` to `:3442`. That citation
   was fixed in the checkpoint.

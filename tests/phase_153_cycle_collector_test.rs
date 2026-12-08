@@ -349,9 +349,9 @@ fn edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end() {
     use redblue::Vm;
 
     // The record's only outside root is a list that itself has no other
-    // binding. Releasing the list must look through it to notice the record is
-    // still shared with the closure it owns, or the end-of-run pass is skipped
-    // and the record/closure cycle leaks until an explicit collection.
+    // binding. Releasing the list marks the end-of-run pass in O(1) for any
+    // cycle-capable container; plain `Drop` would otherwise decrement the
+    // shared record unobserved and leak the cycle until an explicit collection.
     let (record, watch) = self_cycle();
     let boxed = Value::list(vec![record]);
     let mut globals = HashMap::new();
@@ -375,6 +375,73 @@ fn edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end() {
         watch.upgrade().is_none(),
         "a cycle rooted only in an unshared list must be reclaimed by the end-of-run pass"
     );
+}
+
+#[test]
+fn edge_cycle_rooted_only_in_an_unshared_record_is_collected_at_run_end() {
+    let _serial = test_lock();
+    use std::collections::HashMap;
+
+    use redblue::Vm;
+
+    // A record, not a list, is the cycle's only outside root. Releasing any
+    // cycle-capable container must mark the end-of-run pass, because a plain
+    // `Drop` of the unshared record never observes the shared descendant.
+    let (record, watch) = self_cycle();
+    let mut outer = Value::record(Fields::new());
+    assert!(outer.set_field("inner", record));
+    let mut globals = HashMap::new();
+    globals.insert("box".to_string(), outer);
+
+    let mut vm = Vm::new();
+    vm.observe_bindings(&[], &globals);
+    drop(globals);
+
+    let tokens = redblue::lexer::Lexer::tokenize("say \"collected\"\nset box to nothing\n")
+        .expect("source lexes");
+    let program = redblue::parser::parse(tokens).expect("source parses");
+    vm.run(&program).expect("the program should run");
+
+    assert_eq!(
+        vm.take_output(),
+        vec!["collected".to_string()],
+        "the program must run and answer with what it said"
+    );
+    assert!(
+        watch.upgrade().is_none(),
+        "a cycle rooted only in an unshared record must be reclaimed by the end-of-run pass"
+    );
+}
+
+#[test]
+#[should_panic(expected = "cycle storage is gone")]
+fn edge_cycle_rooted_only_in_an_unshared_list_cannot_be_revived() {
+    let _serial = test_lock();
+    use std::collections::HashMap;
+
+    use redblue::Vm;
+
+    // Failure assertion for the record above: after the end-of-run pass the
+    // cycle's storage must be gone, not merely unreachable.
+    let (record, watch) = self_cycle();
+    let mut globals = HashMap::new();
+    globals.insert("box".to_string(), Value::list(vec![record]));
+
+    let mut vm = Vm::new();
+    vm.observe_bindings(&[], &globals);
+    drop(globals);
+
+    let tokens = redblue::lexer::Lexer::tokenize("say \"collected\"\nset box to nothing\n")
+        .expect("source lexes");
+    let program = redblue::parser::parse(tokens).expect("source parses");
+    vm.run(&program).expect("the program should run");
+
+    assert_eq!(
+        vm.take_output(),
+        vec!["collected".to_string()],
+        "the program must run and answer with what it said"
+    );
+    let _revived = watch.upgrade().expect("cycle storage is gone");
 }
 
 #[test]
@@ -910,6 +977,10 @@ fn edge_a_cycle_shared_with_a_live_thread_is_not_collected_or_cleared() {
     };
 
     reading.wait();
+    // The reader's clone is now the only outside handle. Drop this thread's
+    // handle before collecting, or the root test would see it and keep the
+    // node alive regardless of the reader.
+    drop(record);
     for _ in 0..100 {
         collect_cycles();
     }
@@ -920,7 +991,6 @@ fn edge_a_cycle_shared_with_a_live_thread_is_not_collected_or_cleared() {
     finished.wait();
     reader.join().expect("the reader thread should finish");
 
-    drop(record);
     collect_cycles();
     assert!(
         watch.upgrade().is_none(),

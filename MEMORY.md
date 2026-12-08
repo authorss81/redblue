@@ -87,8 +87,8 @@ stop-the-world pause. It is a work-list walk, never recursion, so a chain tens
 of thousands of records deep is collected without overflowing the native stack.
 Both interpreters run it at the end of a run when a cycle candidate was
 recorded, while the program's globals and result are still roots. A candidate
-is recorded when any thread releases a still-shared cycle-capable value from a
-global, local scope or frame slot, or fills an `lru_cache`; the flag is
+is recorded when any thread releases a cycle-capable value from a global, local
+scope or frame slot, or fills an `lru_cache`; the flag is
 process-wide, so the run that collects need not be the one that released the
 value. A host can also call `redblue::collect_cycles()` directly after dropping
 the last handle.
@@ -97,11 +97,20 @@ The cost of a pass is **O(live)**: it snapshots every record, object, list and
 closure the process still holds, whether or not it ever acquired a back-edge,
 and allocates its index and work sets for that whole set. An explicit
 `redblue::collect_cycles()` call always pays that cost. The automatic end-of-run
-pass is gated: it runs only when some thread released a still-shared value, a
+pass is gated: it runs only when some thread released a cycle-capable value, a
 local scope or frame slot dropped one, or an `lru_cache` was filled — the
 operations that can close a cycle without the program naming it. A program that
 only holds a large acyclic graph therefore does not scan it on every run.
 Nothing is scanned mid-run and nothing runs in the background.
+
+Separately, releasing an *unshared* container marks the same candidate in
+**O(1)**. It may be the only handle into a cycle it owns: plain `Drop` would
+free the acyclic prefix without ever observing the still-shared descendant, so
+the end-of-run pass must not be skipped. The mark is conservative — an unshared
+acyclic container marks a pass that then finds nothing to collect — but it is a
+single atomic store, so releasing a large structure costs no more than the
+reference-count decrement. The flag is consumed once per run, so at most one
+O(live) pass is paid, never a per-release subtree scan.
 
 A cycle that is still reachable from a live binding is not collected: only a
 graph with no outside reference is garbage.

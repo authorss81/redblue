@@ -751,7 +751,7 @@ The concrete trigger for reversing the deferral is in
             ("docs/BYTECODE.md", 22, "A byte value already written"),
             ("docs/BYTECODE.md", 56, "reads and writes"),
             ("Cargo.toml", 38, "[dependencies]"),
-            ("docs/PERFORMANCE_HISTORY.md", 31, "Cranelift"),
+            ("docs/PERFORMANCE_HISTORY.md", 32, "Cranelift"),
             ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 139, "Rust"),
             ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 142, "LuaJIT"),
             ("LIBRARIES.md", 15, "readability"),

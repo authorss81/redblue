@@ -1656,6 +1656,13 @@ thread_local! {
     /// How many collection passes this thread has run, for the perf guard.
     #[cfg(test)]
     static COLLECTION_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+
+    /// Weak handles that the next collection on this thread upgrades *after*
+    /// the root pass, modelling a handle that appears between the snapshot and
+    /// the write. Test-only, so production collection never pays for it.
+    #[cfg(test)]
+    static LATE_COLLECTION_HANDLES: RefCell<Vec<Weak<CycleCell<ValueKind>>>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// Runs `visit` against this thread's registry state, or returns `None` once the
@@ -1794,96 +1801,25 @@ fn take_cycle_candidates() -> bool {
     CYCLE_CANDIDATES.swap(false, Ordering::SeqCst)
 }
 
-/// Pushes the values directly held by `kind` onto a traversal stack.
-///
-/// This mirrors [`visit_cycle_edges`], but the stack holds borrows rather than
-/// clones so checking a child's strong count does not count a handle the
-/// traversal itself created. A non-empty `lru_cache` is conservatively treated
-/// as a cycle candidate: its answers are behind a lock, so they cannot be
-/// borrowed for the whole walk, and [`remember_cycle_answer`] already marks a
-/// candidate when the cache is filled.
-fn push_released_edges<'a>(
-    kind: &'a ValueKind,
-    seen: &mut HashSet<usize>,
-    stack: &mut Vec<&'a Value>,
-) {
-    match kind {
-        ValueKind::Record(fields) => {
-            let address = Arc::as_ptr(fields) as *const () as usize;
-            if seen.insert(address) {
-                stack.extend(fields.values());
-            }
-        }
-        ValueKind::Object(object) => {
-            let address = Arc::as_ptr(&object.fields) as *const () as usize;
-            if seen.insert(address) {
-                stack.extend(object.fields.values());
-            }
-        }
-        ValueKind::List(items) => {
-            let address = items.identity(kind);
-            if seen.insert(address) {
-                stack.extend(items.iter());
-            }
-        }
-        ValueKind::Function(function) => {
-            let address = Arc::as_ptr(&function.captured) as *const () as usize;
-            if seen.insert(address) {
-                for scope in function.captured.iter() {
-                    stack.extend(scope.values());
-                }
-            }
-            if let Some(cache) = function.cache.get() {
-                let address = Arc::as_ptr(&function.cache) as *const () as usize;
-                if seen.insert(address) {
-                    let cache = cache
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if !cache.entries().is_empty() {
-                        mark_cycle_candidate();
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Notes that `value` is being released from a binding.
 ///
-/// A value that is still strongly shared after its binding is removed may be
-/// part of a cycle, so the end-of-run pass is needed. A large acyclic value
-/// whose only handle is the binding being replaced has a count of one and is
-/// freed by reference counting, so it does not force a scan.
+/// Any cycle-capable value that leaves a binding can be the last outside root
+/// of a cycle, whichever kind it is. A still-shared value is obviously a
+/// candidate, but an *unshared* container can be the only handle into a cycle
+/// it owns: plain `Drop` frees the acyclic prefix without ever noting the
+/// shared descendant, so the end-of-run pass would be skipped and the cycle
+/// would leak until an explicit collection.
 ///
-/// An unshared container is the exception: it is about to be dropped, but a
-/// cycle it is the only outside root of would then be decremented by plain
-/// `Drop`, which never notes a release. Its still-shared descendants are
-/// therefore walked here before the drop. The walk is iterative so a deep
-/// acyclic chain cannot overflow the native stack, and it stops at any shared
-/// node because the collector will reach the rest of that graph from the
-/// snapshot.
+/// Marking the candidate is a single atomic store, O(1) in the size of the
+/// value. An earlier version walked the released subtree to decide whether it
+/// contained a shared descendant; that walk ran on every release and turned a
+/// loop that rebuilt a large list each turn into extra O(n) work per release
+/// (O(n²) across the loop). The flag is consumed once per run, so the
+/// conservative mark merely lets the single O(live) end-of-run pass run
+/// instead of paying a per-release traversal.
 pub(crate) fn note_released_value(value: &Value) {
-    let kind = value.kind();
-    if !is_cycle_node(kind) {
-        return;
-    }
-    if Arc::strong_count(&value.0) > 1 {
+    if is_cycle_node(value.kind()) {
         mark_cycle_candidate();
-        return;
-    }
-    let mut seen = HashSet::new();
-    let mut stack: Vec<&Value> = Vec::new();
-    push_released_edges(kind, &mut seen, &mut stack);
-    while let Some(child) = stack.pop() {
-        if !is_cycle_node(child.kind()) {
-            continue;
-        }
-        if Arc::strong_count(&child.0) > 1 {
-            mark_cycle_candidate();
-        } else {
-            push_released_edges(child.kind(), &mut seen, &mut stack);
-        }
     }
 }
 
@@ -1915,6 +1851,14 @@ fn has_cycle_candidates() -> bool {
 #[cfg(test)]
 fn collection_passes() -> usize {
     COLLECTION_PASSES.with(std::cell::Cell::get)
+}
+
+/// Test-only: asks the next collection on this thread to take a strong handle
+/// to `node` after the root pass but before the write, as a clone that appeared
+/// since the snapshot would.
+#[cfg(test)]
+fn expect_late_handle(node: &Arc<CycleCell<ValueKind>>) {
+    LATE_COLLECTION_HANDLES.with(|handles| handles.borrow_mut().push(Arc::downgrade(node)));
 }
 
 /// The address of the variant behind a value, used as the node's identity.
@@ -2161,6 +2105,15 @@ fn clear_cycle_edges(kind: &mut ValueKind) {
 /// its live acyclic graph on every `run`.
 pub fn collect_cycles() {
     let _collection = lock_cycle_collection();
+    collect_cycles_locked();
+}
+
+/// Runs one collection pass while the caller already holds the collection lock.
+///
+/// The public entry point takes the lock; this split lets a test hold it across
+/// a build-and-collect sequence so no other collector can observe a half-built
+/// graph.
+fn collect_cycles_locked() {
     take_cycle_candidates();
     // This thread's first cycle-capable value may still be staged in the
     // allocation-free single slot. Promote it so an explicit collection on the
@@ -2281,6 +2234,18 @@ pub fn collect_cycles() {
             }
         });
     }
+
+    // Test-only: take the handles a test asked us to create after the root
+    // pass. Holding them in this local keeps them alive across the write, so
+    // the re-check below sees the same count a live reader would.
+    #[cfg(test)]
+    let _late_handles: Vec<Arc<CycleCell<ValueKind>>> = LATE_COLLECTION_HANDLES.with(|handles| {
+        let mut handles = handles.borrow_mut();
+        handles
+            .drain(..)
+            .filter_map(|weak| weak.upgrade())
+            .collect()
+    });
 
     for (position, node) in nodes.iter().enumerate() {
         if !live[position] {
@@ -2649,6 +2614,62 @@ mod cycle_registry_tests {
         }
         drop(answer);
         (function, watch)
+    }
+
+    #[test]
+    fn edge_handle_appearing_after_the_root_pass_is_not_cleared() {
+        // Hold the collector lock across the build and both passes so no other
+        // test's collector can reclaim the garbage node between them.
+        let _collection = lock_cycle_collection();
+
+        let function = Value::Function(Box::new(
+            FunctionValue::new(
+                "late_handle".to_string(),
+                Vec::new(),
+                FunctionBody::Statements(Arc::new(Vec::new())),
+                Arc::new(Vec::new()),
+            )
+            .with_cache(4),
+        ));
+        let watch = Arc::downgrade(&function.0);
+
+        // Close a one-node self cycle: the function's cache holds the function.
+        if let ValueKind::Function(inner) = function.kind() {
+            inner.remember(&[], function.clone());
+        } else {
+            panic!("expected a function");
+        }
+
+        // Ask the next pass to take a strong handle after the root pass, as a
+        // clone that slipped in since the snapshot would.
+        expect_late_handle(&function.0);
+        drop(function);
+
+        // First pass: the node is garbage at the root test, but the late handle
+        // appears before the write, so the re-check must leave it untouched.
+        collect_cycles_locked();
+        let node = Value(
+            watch
+                .upgrade()
+                .expect("the node must survive the pass that skipped it"),
+        );
+        let still_cached = match node.kind() {
+            ValueKind::Function(inner) => inner.cached(&[]).is_some(),
+            other => panic!("expected a function, got {other:?}"),
+        };
+        assert!(
+            still_cached,
+            "the re-check must not clear a node that gained a handle after the root pass"
+        );
+        drop(node);
+
+        // Second pass with no late handle: the node is garbage again and the
+        // re-check lets it be cleared and freed.
+        collect_cycles_locked();
+        assert!(
+            watch.upgrade().is_none(),
+            "the cycle must be reclaimed once no late handle remains"
+        );
     }
 
     #[test]
