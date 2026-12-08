@@ -416,9 +416,12 @@ where
         Ok(release) => {
             // A TTL refresh of the same release must not forget that it was
             // already announced; only a genuinely different release resets
-            // the notice throttle.
+            // the notice throttle. Key off `notified` (not `latest`) so a
+            // failed check in between — which clears `latest` but preserves
+            // `notified` — cannot re-arm the notice for a version the user
+            // has already seen.
             let notified = previous.as_ref().and_then(|cache| {
-                if cache.latest == Some(release.tag) {
+                if cache.notified == Some(release.tag) {
                     cache.notified
                 } else {
                     None
@@ -564,15 +567,40 @@ fn apply_release<F>(
 where
     F: Fn(&str) -> Result<Vec<u8>, String>,
 {
+    // `--check` reports on any host; it must not demand that this platform
+    // has a downloadable asset, only an install does.
+    if action.check {
+        return Ok(check_outcome(action, current, release));
+    }
+    let asset_name = current_asset()?;
+    apply_release_for_asset(action, current, release, executable, asset_name, download)
+}
+
+fn check_outcome(action: &UpgradeAction, current: Version, release: &Release) -> UpdateOutcome {
+    let target = release.tag;
+    if action.version.is_some() || is_newer(&current, &target) {
+        UpdateOutcome::Available { current, target }
+    } else {
+        UpdateOutcome::UpToDate { current }
+    }
+}
+
+/// The host-independent body of [`apply_release`]. `asset_name` is passed in
+/// so the local-release tests can name a supported asset on any host instead
+/// of depending on the machine running the suite.
+fn apply_release_for_asset<F>(
+    action: &UpgradeAction,
+    current: Version,
+    release: &Release,
+    executable: &Path,
+    asset_name: &str,
+    download: F,
+) -> Result<UpdateOutcome, String>
+where
+    F: Fn(&str) -> Result<Vec<u8>, String>,
+{
     let target = release.tag;
     let explicit = action.version.is_some();
-
-    if action.check {
-        if explicit || is_newer(&current, &target) {
-            return Ok(UpdateOutcome::Available { current, target });
-        }
-        return Ok(UpdateOutcome::UpToDate { current });
-    }
 
     // The latest-release path keeps its "only newer" guard. An explicit
     // `--version` installs exactly the release the user named, including a
@@ -581,7 +609,6 @@ where
         return Ok(UpdateOutcome::UpToDate { current });
     }
 
-    let asset_name = current_asset()?;
     let asset = release
         .asset(asset_name)
         .ok_or_else(|| format!("release v{target} does not publish a '{asset_name}' asset"))?;
@@ -748,6 +775,19 @@ fn github_client(total_secs: u64) -> Result<reqwest::blocking::Client, String> {
         .map_err(|error| format!("cannot create the GitHub client: {error}"))
 }
 
+/// How long a release-asset transfer may take in total. The metadata request
+/// is a few kilobytes and deserves a short budget, but the binary is several
+/// megabytes and must survive a throttled, mobile, or congested CI link. The
+/// client keeps the 5-second connect timeout, so an unreachable host still
+/// fails fast while a reachable one gets time to finish the body.
+#[cfg(not(target_arch = "wasm32"))]
+const DOWNLOAD_TIMEOUT_SECS: u64 = 15 * 60;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn download_client() -> Result<reqwest::blocking::Client, String> {
+    github_client(DOWNLOAD_TIMEOUT_SECS)
+}
+
 /// Fetches one release: the latest when `tag` is `None`, otherwise that tag.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_release(tag: Option<&Version>) -> Result<Release, String> {
@@ -825,7 +865,7 @@ fn read_capped<R: std::io::Read>(
 /// Downloads an asset body, refusing one larger than the size limit.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn download(url: &str) -> Result<Vec<u8>, String> {
-    let response = github_client(10)?
+    let response = download_client()?
         .get(url)
         .send()
         .map_err(|error| format!("cannot download the release asset: {error}"))?
@@ -869,8 +909,11 @@ mod tests {
         root.join(if cfg!(windows) { "rb.exe" } else { "rb" })
     }
 
-    fn release_with_assets(target: Version, payload: &[u8]) -> (Release, String, String) {
-        let asset_name = current_asset().expect("the host has a release asset");
+    fn release_with_assets(
+        target: Version,
+        asset_name: &str,
+        payload: &[u8],
+    ) -> (Release, String, String) {
         let checksum_name = checksum_asset_name(asset_name);
         let digest = hex::encode(Sha256::digest(payload));
         let release = Release {
@@ -1031,25 +1074,114 @@ mod tests {
     }
 
     #[test]
-    fn edge_apply_release_installs_a_local_release() {
-        let root = unique_temp_dir("apply-release");
-        let executable = host_executable(&root);
-        fs::write(&executable, b"old binary").expect("fixture binary");
+    #[cfg(not(target_arch = "wasm32"))]
+    fn edge_failed_check_does_not_rearm_the_notice_throttle() {
+        let root = unique_temp_dir("failed-check-notified");
+        let path = root.join("update-check");
+        let now = 1_700_000_000;
+        let latest = version(0, 16, 0);
 
-        let payload = b"new binary from the mocked release";
-        let (release, checksum_name, digest) = release_with_assets(version(99, 0, 0), payload);
-        let asset_name = current_asset().unwrap();
+        let seeded = UpdateCache {
+            latest: Some(latest),
+            checked_at: now - CACHE_TTL_SECS,
+            notified: Some(latest),
+        };
+        write_cache(&path, &seeded).expect("seed cache");
+
+        let failed = cache_for_notice(&path, now, || Err("offline".to_string()));
+        assert_eq!(
+            failed.latest, None,
+            "a failed check clears the cached latest version"
+        );
+        assert_eq!(
+            failed.notified,
+            Some(latest),
+            "a failed check must preserve the notice throttle"
+        );
+
+        let recovered = cache_for_notice(&path, now + CACHE_TTL_SECS, || {
+            Ok(Release {
+                tag: latest,
+                assets: Vec::new(),
+            })
+        });
+        assert_eq!(
+            recovered.notified,
+            Some(latest),
+            "recovering after a failed check must not forget the release was announced"
+        );
+        assert!(
+            !recovered.should_notify(&version(0, 15, 1), &latest),
+            "a version the user already saw must not be announced again after an offline window"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_apply_release_refuses_a_release_without_the_host_asset() {
+        let release = Release {
+            tag: version(9, 0, 0),
+            assets: vec![Asset {
+                name: "rb-some-other-platform".to_string(),
+                url: "https://example.invalid/other".to_string(),
+                digest: None,
+            }],
+        };
         let action = UpgradeAction {
             check: false,
             version: None,
             help: false,
         };
 
-        let outcome = apply_release(
+        let result = apply_release_for_asset(
+            &action,
+            version(1, 0, 0),
+            &release,
+            Path::new("unused"),
+            "rb",
+            |_| Err("no download expected for a release without the asset".to_string()),
+        );
+
+        let error = result.expect_err("a release without the host asset must be refused");
+        assert!(
+            error.contains("does not publish"),
+            "the refusal must name the missing asset, got: {error}"
+        );
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn edge_download_budget_is_not_the_metadata_budget() {
+        let budget = std::hint::black_box(DOWNLOAD_TIMEOUT_SECS);
+        assert!(
+            budget > 10,
+            "a multi-megabyte body must not share the 10-second metadata budget"
+        );
+    }
+
+    #[test]
+    fn edge_apply_release_installs_a_local_release() {
+        let root = unique_temp_dir("apply-release");
+        let executable = host_executable(&root);
+        fs::write(&executable, b"old binary").expect("fixture binary");
+
+        let payload = b"new binary from the mocked release";
+        let asset_name = "rb";
+        let (release, checksum_name, digest) =
+            release_with_assets(version(99, 0, 0), asset_name, payload);
+        let action = UpgradeAction {
+            check: false,
+            version: None,
+            help: false,
+        };
+
+        let outcome = apply_release_for_asset(
             &action,
             version(1, 0, 0),
             &release,
             &executable,
+            asset_name,
             serve(&checksum_name, asset_name, &digest, payload),
         )
         .expect("a local release with a valid checksum must install");
@@ -1070,7 +1202,7 @@ mod tests {
 
     #[test]
     fn edge_apply_release_refuses_a_release_without_a_checksum() {
-        let asset_name = current_asset().expect("the host has a release asset");
+        let asset_name = "rb";
         let release = Release {
             tag: version(9, 0, 0),
             assets: vec![Asset {
@@ -1085,11 +1217,12 @@ mod tests {
             help: false,
         };
 
-        let result = apply_release(
+        let result = apply_release_for_asset(
             &action,
             version(1, 0, 0),
             &release,
             Path::new("unused"),
+            asset_name,
             |_| Ok(b"unverified binary".to_vec()),
         );
 
@@ -1107,7 +1240,7 @@ mod tests {
         fs::write(&executable, b"old binary").expect("fixture binary");
 
         let payload = b"new binary from the current release workflow";
-        let asset_name = current_asset().expect("the host has a release asset");
+        let asset_name = "rb";
         let digest = format!("sha256:{}", hex::encode(Sha256::digest(payload)));
         let release = Release {
             tag: version(99, 0, 0),
@@ -1123,9 +1256,14 @@ mod tests {
             help: false,
         };
 
-        let outcome = apply_release(&action, version(1, 0, 0), &release, &executable, |_| {
-            Ok(payload.to_vec())
-        })
+        let outcome = apply_release_for_asset(
+            &action,
+            version(1, 0, 0),
+            &release,
+            &executable,
+            asset_name,
+            |_| Ok(payload.to_vec()),
+        )
         .expect("the digest GitHub publishes must verify a release with no separate checksum");
 
         assert_eq!(
@@ -1147,19 +1285,21 @@ mod tests {
         fs::write(&executable, b"old binary").expect("fixture binary");
 
         let payload = b"pinned rebuild";
-        let (release, checksum_name, digest) = release_with_assets(version(1, 0, 0), payload);
-        let asset_name = current_asset().unwrap();
+        let asset_name = "rb";
+        let (release, checksum_name, digest) =
+            release_with_assets(version(1, 0, 0), asset_name, payload);
         let action = UpgradeAction {
             check: false,
             version: Some(version(1, 0, 0)),
             help: false,
         };
 
-        let outcome = apply_release(
+        let outcome = apply_release_for_asset(
             &action,
             version(1, 0, 0),
             &release,
             &executable,
+            asset_name,
             serve(&checksum_name, asset_name, &digest, payload),
         )
         .expect("an explicit --version must install even when it is not newer");

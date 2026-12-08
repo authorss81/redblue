@@ -67,7 +67,7 @@
 |---|---|
 | cargo fmt --check | pass |
 | cargo clippy -- -D warnings | pass |
-| cargo test --lib | 813 passed, 0 failed |
+| cargo test --lib | 816 passed, 0 failed |
 | cargo test --test upgrade_test | 23 passed, 0 failed |
 | cargo test --test version_surface_test | 5 passed, 0 failed |
 | rbops/verify.sh phase-202 (preflight) | pass — preflight clean, 32 rust tests / 31 edge / 34 failure assertions |
