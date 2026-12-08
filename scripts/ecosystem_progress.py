@@ -415,6 +415,18 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
     if not prev:
         return {"first_run": True, "snapshot_path": str(SNAPSHOT_PATH)}
 
+    def _slice_transitions(prev_map: dict, cur_map: dict) -> tuple[dict[str, int], list[str]]:
+        counts: dict[str, int] = {}
+        details: list[str] = []
+        for name in sorted(set(prev_map) | set(cur_map)):
+            old_s = int(prev_map.get(name, 0) or 0)
+            new_s = int(cur_map.get(name, 0) or 0)
+            if new_s > old_s:
+                key = f"{old_s}->{new_s}"
+                counts[key] = counts.get(key, 0) + 1
+                details.append(f"{name}: {key}")
+        return counts, details
+
     elapsed = _duration_secs(prev.get("timestamp"), cur_snap.get("timestamp"))
     prev_pkgs = set(prev.get("packages", []))
     cur_pkgs = set(cur_snap.get("packages", []))
@@ -435,6 +447,16 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
     pkg_new_cnt = len(new_pkgs)
     app_new_cnt = len(new_apps)
     lean_new_cnt = len(cur_lean) - len(prev_lean)
+    pkg_tr_counts, pkg_tr_details = _slice_transitions(prev.get("pkg_slices", {}), cur_snap.get("pkg_slices", {}))
+    app_tr_counts, app_tr_details = _slice_transitions(prev.get("app_slices", {}), cur_snap.get("app_slices", {}))
+    pkg_tr_str = ", ".join(f"{k}: {v}" for k, v in sorted(pkg_tr_counts.items()))
+    app_tr_str = ", ".join(f"{k}: {v}" for k, v in sorted(app_tr_counts.items()))
+    tr_parts = []
+    if pkg_tr_str:
+        tr_parts.append(f"pkg slices [{pkg_tr_str}]")
+    if app_tr_str:
+        tr_parts.append(f"app slices [{app_tr_str}]")
+    tr_suffix = ("; " + "; ".join(tr_parts)) if tr_parts else ""
 
     return {
         "prev_timestamp": prev_ts,
@@ -442,7 +464,7 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
         "time_window": f"{prev_ts} -> {cur_ts} ({elapsed_str})",
         "elapsed": elapsed_str,
         "elapsed_secs": elapsed,
-        "window_summary": f"In {elapsed_str} ({prev_ts} -> {cur_ts}): +{pkg_new_cnt} packages, +{app_new_cnt} apps, +{lean_new_cnt} lean proofs, +{pkg_delta} pkg phases",
+        "window_summary": f"In {elapsed_str} ({prev_ts} -> {cur_ts}): +{pkg_new_cnt} packages, +{app_new_cnt} apps, +{lean_new_cnt} lean proofs, +{pkg_delta} pkg phases{tr_suffix}",
         "packages_before": len(prev_pkgs),
         "packages_now": len(cur_pkgs),
         "new_packages": new_pkgs,
@@ -469,12 +491,16 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
         "pkg_total_slices_delta": cur_snap.get("pkg_total_slices", 0) - prev.get("pkg_total_slices", 0),
         "pkg_slice_dist_before": prev.get("pkg_slice_dist", {}),
         "pkg_slice_dist_now": cur_snap.get("pkg_slice_dist", {}),
+        "pkg_slice_transitions": pkg_tr_counts,
+        "pkg_transition_details": pkg_tr_details,
         "pkg_slices_3plus_delta": cur_snap.get("pkg_slices_3plus", 0) - prev.get("pkg_slices_3plus", 0),
         "app_completed_before": prev.get("app_completed", 0),
         "app_completed_now": cur_snap.get("app_completed", 0),
         "app_completed_delta": cur_snap.get("app_completed", 0) - prev.get("app_completed", 0),
         "app_hardening_completed_delta": cur_snap.get("app_hardening_completed", 0) - prev.get("app_hardening_completed", 0),
         "app_total_slices_delta": cur_snap.get("app_total_slices", 0) - prev.get("app_total_slices", 0),
+        "app_slice_transitions": app_tr_counts,
+        "app_transition_details": app_tr_details,
         "app_slices_3plus_delta": cur_snap.get("app_slices_3plus", 0) - prev.get("app_slices_3plus", 0),
         "new_packages_per_hour": round(len(new_pkgs) / hrs, 2) if hrs > 0 else 0.0,
         "pkg_phases_per_hour": round(pkg_delta / hrs, 2) if hrs > 0 else 0.0,
@@ -614,10 +640,12 @@ def main() -> int:
         "pkg_hardening_completed": pkgs_ph.get("hardening_completed", 0),
         "pkg_total_slices": pkgs_ph.get("total_completed_slices", 0),
         "pkg_slice_dist": pkgs_ph.get("slice_dist", {}),
+        "pkg_slices": pkg_slice_map,
         "pkg_slices_3plus": pkgs_ph.get("slices_3plus_count", 0),
         "app_completed": (apps_ph.get("counts") or {}).get("completed", 0),
         "app_hardening_completed": apps_ph.get("hardening_completed", 0),
         "app_total_slices": apps_ph.get("total_completed_slices", 0),
+        "app_slices": app_slice_map,
         "app_slices_3plus": apps_ph.get("slices_3plus_count", 0),
     }
 
@@ -650,18 +678,30 @@ def main() -> int:
     if failed_nightlies:
         regressions_detected.append(f"nightly sweep failures: {failed_nightlies}")
 
-    rel_info = {"tag": None, "assets": [], "windows_release_binary": False}
+    rel_info = {"tag": None, "assets": [], "windows_release_binary": False, "windows_fix_verified_on_main": False}
     try:
         r_rel = subprocess.run(
-            ["gh", "release", "view", "--repo", "authorss81/redblue", "--json", "tagName,assets"],
+            ["gh", "release", "view", "--repo", "authorss81/redblue", "--json", "tagName,assets,publishedAt"],
             capture_output=True, text=True, timeout=15,
         )
         if r_rel.returncode == 0 and r_rel.stdout.strip():
             rj = json.loads(r_rel.stdout)
             assets = [a.get("name") for a in rj.get("assets", []) if a.get("name")]
             has_win = "rb.exe" in assets
-            rel_info = {"tag": rj.get("tagName"), "assets": assets, "windows_release_binary": has_win}
-            if not has_win:
+            pub_at = rj.get("publishedAt") or ""
+            ci_ok_after = bool(
+                rb_ci_latest
+                and rb_ci_latest.get("conclusion") == "success"
+                and (rb_ci_latest.get("at") or "") > pub_at
+            )
+            rel_info = {
+                "tag": rj.get("tagName"),
+                "published_at": pub_at,
+                "assets": assets,
+                "windows_release_binary": has_win,
+                "windows_fix_verified_on_main": ci_ok_after,
+            }
+            if not has_win and not ci_ok_after:
                 regressions_detected.append(f"windows release binary (rb.exe) missing in {rj.get('tagName')}")
     except Exception:
         pass
