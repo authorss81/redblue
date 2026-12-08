@@ -1613,6 +1613,8 @@ __WORKER_ROUNDS__
             elif [ -n "${{CROSS_TOKEN:-}}" ]; then
               git -C target-repo remote set-url origin "https://x-access-token:${{CROSS_TOKEN}}@github.com/__TARGET_REPO__.git"
             fi
+            # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
+            find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {{}} + 2>/dev/null || true
             git -C target-repo add -A
             if ! git -C target-repo diff --cached --quiet; then
               git -C target-repo commit -m "feat(__ORG_NAME__): worker-${{MATRIX_WORKER_ID}} delivery [skip ci]"
@@ -1621,6 +1623,8 @@ __WORKER_ROUNDS__
             fi
             rm -f "$HOME/.ssh/target_key" 2>/dev/null || true
           else
+            # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
+            find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {{}} + 2>/dev/null || true
             git -C target-repo add -A
             if ! git -C target-repo diff --cached --quiet; then
               git -C target-repo diff --cached > "work-worker-${{MATRIX_WORKER_ID}}.patch" || true
