@@ -597,6 +597,11 @@ pub struct Vm {
     /// life of the VM and never restored by `try`, so a caught error cannot buy
     /// a program more budget.
     steps: usize,
+    /// A countdown to the next mid-run cycle-collection check. A long-running
+    /// loop that builds and drops a cycle each turn must not pin every dropped
+    /// cycle until the run returns; see
+    /// [`crate::value::CYCLE_COLLECTION_INTERVAL`].
+    cycle_countdown: usize,
     max_steps: usize,
     /// The per-loop iteration cap, applied afresh to every loop so nesting does
     /// not multiply it.
@@ -906,6 +911,7 @@ impl Vm {
             frame_writes: Vec::new(),
             max_call_depth: resolve_max_call_depth(),
             steps: 0,
+            cycle_countdown: crate::value::CYCLE_COLLECTION_INTERVAL,
             max_steps: resolve_max_steps(),
             max_iterations: resolve_max_iterations(),
             loop_depth: 0,
@@ -2377,6 +2383,15 @@ impl Vm {
         // raised would make every later statement look nested inside it.
         self.statement_depth -= 1;
         self.current_span = previous_span;
+        // A loop can build and drop a cycle on every turn, so waiting for the
+        // run to return would keep each dropped cycle alive for the whole run.
+        // Check on a cadence instead; `collect_then` consumes the candidate
+        // flag and does nothing when the work since the last check made none.
+        self.cycle_countdown -= 1;
+        if self.cycle_countdown == 0 {
+            self.cycle_countdown = crate::value::CYCLE_COLLECTION_INTERVAL;
+            crate::value::collect_then(());
+        }
         result
     }
 
@@ -4108,5 +4123,62 @@ classify({})
             watch.upgrade().is_none(),
             "the end-of-run pass must reclaim a cycle whose last handle was a loop scope slot"
         );
+    }
+
+    #[test]
+    fn edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence() {
+        let (record, watch) = self_cycle_record();
+        let mut vm = Vm::new();
+        vm.set_global_binding("box", Some(record));
+
+        // The first statement drops the cycle's only outside binding; the rest
+        // are trivial statements that carry the run past the mid-run cadence.
+        // Executing them one at a time mirrors the loop `run` drives, so a
+        // collection observed here happens *during* the run, not in the
+        // end-of-run pass that wraps it.
+        let mut source = String::from("set box to nothing\nset n to 0\n");
+        for _ in 0..crate::value::CYCLE_COLLECTION_INTERVAL {
+            source.push_str("set n to n + 1\n");
+        }
+        let tokens = crate::lexer::Lexer::tokenize(&source).expect("source lexes");
+        let program = crate::parser::parse(tokens).expect("source parses");
+
+        let mut collected_mid_run = false;
+        for statement in &program.statements {
+            vm.execute_statement(statement)
+                .expect("the statement should run");
+            if watch.upgrade().is_none() {
+                collected_mid_run = true;
+                break;
+            }
+        }
+
+        assert!(
+            collected_mid_run,
+            "a cycle dropped inside a run must be reclaimed by the mid-run cadence, not only at return"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cycle storage is gone")]
+    fn edge_a_mid_run_collected_cycle_cannot_be_revived() {
+        let (record, watch) = self_cycle_record();
+        let mut vm = Vm::new();
+        vm.set_global_binding("box", Some(record));
+
+        // Run the whole statement list by hand so only the mid-run cadence can
+        // have collected the dropped cycle; there is no end-of-run pass here.
+        let mut source = String::from("set box to nothing\nset n to 0\n");
+        for _ in 0..crate::value::CYCLE_COLLECTION_INTERVAL {
+            source.push_str("set n to n + 1\n");
+        }
+        let tokens = crate::lexer::Lexer::tokenize(&source).expect("source lexes");
+        let program = crate::parser::parse(tokens).expect("source parses");
+        for statement in &program.statements {
+            vm.execute_statement(statement)
+                .expect("the statement should run");
+        }
+
+        let _revived = watch.upgrade().expect("cycle storage is gone");
     }
 }

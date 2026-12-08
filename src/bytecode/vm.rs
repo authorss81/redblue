@@ -969,6 +969,11 @@ pub struct BytecodeVm {
     call_depth: usize,
     max_call_depth: usize,
     steps: usize,
+    /// A countdown to the next mid-run cycle-collection check. A long-running
+    /// loop that builds and drops a cycle each turn must not pin every dropped
+    /// cycle until the run returns; see
+    /// [`crate::value::CYCLE_COLLECTION_INTERVAL`].
+    cycle_countdown: usize,
     max_steps: usize,
     max_iterations: usize,
     /// Whether [`BytecodeVm::run`] prints what the program said.
@@ -1114,6 +1119,7 @@ impl BytecodeVm {
             skip_instructions: 0,
             max_call_depth: resolve_max_call_depth(),
             steps: 0,
+            cycle_countdown: crate::value::CYCLE_COLLECTION_INTERVAL,
             max_steps: resolve_max_steps(),
             max_iterations: resolve_max_iterations(),
             echo: true,
@@ -2358,6 +2364,15 @@ impl BytecodeVm {
         let previous_span = std::mem::replace(&mut self.current_span, line_span(instruction.line));
         let outcome = self.execute(instruction, frame);
         self.current_span = previous_span;
+        // A loop can build and drop a cycle on every turn, so waiting for the
+        // run to return would keep each dropped cycle alive for the whole run.
+        // Check on a cadence instead; `collect_then` consumes the candidate
+        // flag and does nothing when the work since the last check made none.
+        self.cycle_countdown -= 1;
+        if self.cycle_countdown == 0 {
+            self.cycle_countdown = crate::value::CYCLE_COLLECTION_INTERVAL;
+            crate::value::collect_then(());
+        }
         outcome
     }
 
@@ -5666,6 +5681,44 @@ mod cycle_collector_tests {
         assert!(
             watch.upgrade().is_none(),
             "the bytecode VM's end-of-run collection must free a cycle whose only binding was reassigned"
+        );
+    }
+
+    #[test]
+    fn edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence() {
+        let (record, watch) = self_cycle_record();
+        let mut vm = BytecodeVm::new();
+        vm.seed_binding("box", record);
+
+        // The first statement drops the cycle's only outside binding; the rest
+        // are trivial statements that carry the run past the mid-run cadence.
+        // Stepping the instruction loop by hand keeps control between
+        // instructions, so a collection observed here happens *during* the run,
+        // not in the end-of-run pass that wraps it.
+        let mut source = String::from("set box to nothing\nset n to 0\n");
+        for _ in 0..crate::value::CYCLE_COLLECTION_INTERVAL {
+            source.push_str("set n to n + 1\n");
+        }
+        let chunk = crate::bytecode::compile_source(&source).expect("source should compile");
+        let chunk = Arc::new(chunk);
+        vm.frames.push(vm.frame_for(&chunk, Vec::new()));
+
+        let mut collected_mid_run = false;
+        while !vm.frames.is_empty() {
+            if vm.top_finished() {
+                vm.unwind_frame().expect("the frame should unwind");
+                continue;
+            }
+            vm.step().expect("the instruction should run");
+            if watch.upgrade().is_none() {
+                collected_mid_run = true;
+                break;
+            }
+        }
+
+        assert!(
+            collected_mid_run,
+            "a cycle dropped inside a run must be reclaimed by the mid-run cadence, not only at return"
         );
     }
 }

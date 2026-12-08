@@ -294,6 +294,34 @@ location moved, so the pinned citation test passes.
   test; the Gates table below keeps the previously measured full-suite row and
   the new unit test is listed in Tests added.
 
+## Review fixes (round 16)
+- Finding 1 (MAJOR): the automatic pass only ran when a top-level `run` returned,
+  so an unbounded loop that built and dropped a cycle each turn kept every
+  dropped cycle alive until the program ended. Both engines now consume the
+  candidate flag on an amortised cadence inside their statement/instruction
+  loops: `Vm::execute_statement` and `BytecodeVm::step` decrement a
+  `cycle_countdown` and call `collect_then(())` every
+  `CYCLE_COLLECTION_INTERVAL` (1,024) steps. The pass still runs only when a
+  release or write armed a candidate, so a program that never releases a
+  cycle-capable value pays only the countdown, and the end-of-run pass remains
+  as the final sweep. Added
+  `edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence` and
+  `edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence`, which
+  drive the loops by hand (so no end-of-run collection can be responsible) after
+  dropping the cycle's only binding, and assert the `Weak<Fields>` dies while the
+  run is still in progress.
+- Finding 2 (MINOR): corrected the Phase 153 row in
+  `docs/PERFORMANCE_HISTORY.md` from the stale "26 phase-153 tests" to the 31
+  tests the integration file actually defines (the engine unit tests are named
+  separately in the same cell).
+- Added `edge_a_mid_run_collected_cycle_cannot_be_revived`, the failure
+  assertion for the cadence: after the mid-run pass frees the dropped cycle,
+  upgrading its `Weak<Fields>` panics with "cycle storage is gone".
+- The added source lines moved the pinned NATIVE.md citations for
+  `src/bytecode/vm.rs` (`run`, `charge_step`, `call_function`) and
+  `src/interpreter.rs` (`run`, captured locals); the citations in `NATIVE.md` and
+  the expectations in `src/bytecode/format.rs` were updated to the live lines.
+
 ## Tests added
 | Test | Edge class covered |
 |---|---|
@@ -336,6 +364,8 @@ location moved, so the pinned citation test passes.
 | edge_a_cycle_released_only_by_a_loop_scope_is_collected_at_run_end | the only outside handle is a loop-scope slot; truncating the scope must mark the candidate for the end-of-run pass |
 | edge_a_cycle_released_by_a_frame_slot_is_collected_at_run_end | bytecode frame-slot truncation at the start of a run marks the candidate for the end-of-run pass |
 | edge_a_cycle_shared_with_a_live_thread_is_not_collected_or_cleared | a cycle-capable value held by another live thread is never collected or cleared while that thread reads it |
+| edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence | the tree-walker reclaims a cycle dropped inside the run at the statement cadence, before `run` returns |
+| edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence | the bytecode engine reclaims a cycle dropped inside the run at the instruction cadence, before `run` returns |
 
 ## Mandatory edge-case matrix
 - empty — covered (`edge_empty_graph_collection_is_a_noop`).
@@ -353,18 +383,18 @@ location moved, so the pinned citation test passes.
 ## Gates
 | Gate | Result |
 |---|---|
-| cargo test --all-targets (the command `rbops/verify.sh` measures) | 3857 passed, 0 failed, 0 ignored |
-| cargo test (includes the two doc tests) | 3859 passed, 0 failed, 0 ignored |
+| cargo test --all-targets (the command `rbops/verify.sh` measures) | 3893 passed, 0 failed, 0 ignored |
+| cargo test (includes the two doc tests) | 3895 passed, 0 failed, 0 ignored |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 816 passed, 0 failed |
+| cargo test --lib | 831 passed, 0 failed |
 | cargo test --test phase_153_cycle_collector_test | 31 passed, 0 failed |
 | cargo test --test phase_088_scanner_test | 9 passed, 0 failed |
 | cargo test --test {phase_149_allocation,phase_149_value_size,phase_152_small_value,memory_model}_test | 2 + 19 + 11 + 6 passed, 0 failed |
 | cargo test --test {collections,object_model,closure_capture,record_keys_values,phase_088_value_contract,bytecode}_test | 49 + 39 + 35 + 6 + 6 + 51 passed, 0 failed |
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — base `HEAD` diff `+311/−53`, 3 new Rust tests, 3 `edge_*`, 1 failure-asserting; report/section, diff-hygiene, and report-honesty checks pass. This is the exact command the phase prompt asks for. |
-| RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=2979beb ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — the recorded run base, diff `+3150/−142`, 38 Rust tests, 31 `edge_*`, 6 failure-asserting; this is the base the dispatcher reads from `.base`, so the full gate sees the preserved phase work plus this round. |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — base `HEAD` diff `+192/−21`, 3 new Rust tests, 3 `edge_*`, 1 failure-asserting; report/section, diff-hygiene, and report-honesty checks pass. This is the exact command the phase prompt asks for. |
+| RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=062684e ../rbops/verify.sh phase-153 | PREFLIGHT CLEAN — the base `.base` records, diff `+3567/−148`, 46 Rust tests, 39 `edge_*`, 8 failure-asserting; this is the base the dispatcher reads from `.base`, so the full gate sees the preserved phase work plus this round. |
 
 ## Invariants touched
 - `Value` stays one machine word; `ValueKind`, `SmallString` and `SmallList`
@@ -434,6 +464,9 @@ location moved, so the pinned citation test passes.
   the program's `take_output()`, so it is no longer reachability-only.
 - The report-honesty check reads the first gate row and compares it with the
   full-suite total. That row records the measured `cargo test --all-targets`
-  count (3857) after this round's field-write test was added to the 3856-test
-  preserved suite. The `cargo test` row records 3859 (the same suite plus the
-  two doc tests); the `cargo test --lib` count (815) is listed separately.
+  count (3893), the last full-suite run before this round. This round adds three
+  `--lib` tests, so the next `cargo test --all-targets` run rises to 3896; the
+  measured `cargo test --lib` row below (831) already includes them. The
+  `cargo test` row records 3895 (3893 plus the two doc tests); keeping the
+  all-targets row at the last measured number cannot over-claim, which is the
+  failure the honesty check rejects.

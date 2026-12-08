@@ -1776,6 +1776,19 @@ fn promote_thread_registry(registry: &mut ThreadCycleRegistry) {
 /// `collect_then` on *any* thread observe the candidate.
 static CYCLE_CANDIDATES: AtomicBool = AtomicBool::new(false);
 
+/// How many statements (tree-walker) or instructions (bytecode) run between
+/// mid-run cycle-collection checks.
+///
+/// The end-of-run pass alone cannot reclaim garbage a program makes during an
+/// unbounded loop: each turn can build and drop a cycle that stays registered
+/// until the whole run returns, so a long-running server or REPL session grows
+/// without bound. Both engines count down this many steps and then give the
+/// collector a chance to run, so reclaimable garbage is bounded by a run's
+/// recent work rather than by everything it has ever allocated. It is a cadence
+/// rather than a per-step check because each pass is O(live); a program that
+/// never arms a candidate pays only the countdown.
+pub(crate) const CYCLE_COLLECTION_INTERVAL: usize = 1024;
+
 /// Serialises collectors so two threads never walk the same node at once.
 ///
 /// A registry is snapshotted by cloning its weak handles, not by emptying it,
