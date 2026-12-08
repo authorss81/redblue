@@ -693,9 +693,6 @@ detect_core_blocker() {
             return 0
         fi
     fi
-    if [ -f "$ledger" ] && grep -E "^\|" "$ledger" | grep -F "[BLOCKED_BY_CORE]" | grep -qF "$target_name"; then
-        return 0
-    fi
     if grep -qE "^[[:space:]]*BLOCKED_BY_CORE:" "$phase_log" 2>/dev/null; then
         return 0
     fi

@@ -616,11 +616,35 @@ def main() -> int:
         "rean": "rb-lean/rean",
         "rb_ide_ops": "authorss81/rb-ide-ops",
     }
+    def _open_prs_and_issues() -> dict:
+        repos = [
+            "authorss81/redblue", "authorss81/rbops", "authorss81/rb-packages", "authorss81/rb-packages-ops",
+            "authorss81/rb-apps", "authorss81/rb-apps-ops", "authorss81/rbos", "authorss81/rbos-ops",
+            "rb-lean/rean", "rb-lean/rean-ops", "authorss81/rb-ide", "authorss81/rb-ide-ops", "authorss81/rb-pkg",
+        ]
+        out: dict[str, dict] = {}
+        def _fetch_one(repo: str) -> tuple[str, dict]:
+            prs, issues = [], []
+            r1 = subprocess.run(["gh", "pr", "list", "-R", repo, "--state", "open", "--json", "number,title,author,createdAt,url"], capture_output=True, text=True, timeout=15)
+            if r1.returncode == 0 and r1.stdout.strip():
+                prs = json.loads(r1.stdout)
+            r2 = subprocess.run(["gh", "issue", "list", "-R", repo, "--state", "open", "--json", "number,title,author,createdAt,labels,url"], capture_output=True, text=True, timeout=15)
+            if r2.returncode == 0 and r2.stdout.strip():
+                issues = json.loads(r2.stdout)
+            return repo, {"open_prs": prs, "open_issues": issues}
+        with ThreadPoolExecutor(max_workers=13) as pex:
+            for repo, res in pex.map(_fetch_one, repos):
+                if res["open_prs"] or res["open_issues"]:
+                    out[repo] = res
+        return out
+
     with ThreadPoolExecutor(max_workers=8) as fex:
         diag_futs = {k: fex.submit(_failure_diagnostics, repo_slugs[k], runs_map[k]["grouped"]) for k in repo_slugs}
         f_pkg_timings = fex.submit(_worker_phase_timings, "authorss81/rb-packages-ops", runs_map["rb_packages_ops"]["grouped"])
         f_app_timings = fex.submit(_worker_phase_timings, "authorss81/rb-apps-ops", runs_map["rb_apps_ops"]["grouped"])
+        f_prs_issues = fex.submit(_open_prs_and_issues)
     failure_details = {k: fut.result() for k, fut in diag_futs.items() if fut.result()}
+    open_prs_issues = f_prs_issues.result()
 
     total_wasted_secs = sum(v["waste"].get("wasted_secs", 0) for v in runs_map.values() if v.get("waste"))
     total_success_secs = sum(v["waste"].get("success_secs", 0) for v in runs_map.values() if v.get("waste"))
@@ -724,6 +748,7 @@ def main() -> int:
             "rbos": rbos_ph.get("active_work", []),
         },
         "failure_details": failure_details,
+        "open_prs_and_issues": open_prs_issues,
         "ecosystem_time_wasted": {
             "total_wasted_time": _fmt_secs(total_wasted_secs),
             "total_wasted_secs": total_wasted_secs,
