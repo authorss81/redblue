@@ -843,6 +843,9 @@ enum ImportUndo {
 
 /// Runs a compiled Redblue program.
 pub struct BytecodeVm {
+    /// The standard library this VM binds and resolves calls into. `Full` unless
+    /// a caller selected `Core`; see [`crate::stdlib::StdlibProfile`].
+    profile: crate::stdlib::StdlibProfile,
     /// The directory modules are resolved from: where the `redblue.manifest`
     /// that pins them is, and what every path an `import` returns is read
     /// against.
@@ -1084,8 +1087,20 @@ impl BytecodeVm {
         Self::in_dir(root)
     }
 
+    /// Builds a VM that resolves its imports against `root` and binds `profile`.
+    pub fn new_in_with_profile(
+        root: &std::path::Path,
+        profile: crate::stdlib::StdlibProfile,
+    ) -> Self {
+        let mut vm = Self::in_dir(root);
+        vm.profile = profile;
+        vm.globals = stdlib::builtins_for(profile);
+        vm
+    }
+
     fn in_dir(root: &std::path::Path) -> Self {
         Self {
+            profile: stdlib::StdlibProfile::Full,
             root: root.to_path_buf(),
             pins: crate::manifest::Pins::for_running(root),
             globals: stdlib::builtins(),
@@ -3901,7 +3916,7 @@ impl BytecodeVm {
         }
         // The same single resolver the tree-walker uses, so the two engines
         // cannot disagree about which names exist. See `stdlib::builtin`.
-        if let Some(value) = crate::stdlib::builtin(self.span(), name, args)? {
+        if let Some(value) = crate::stdlib::builtin_for(self.profile, self.span(), name, args)? {
             self.push(value);
             self.advance(frame);
             return Ok(());
@@ -4011,6 +4026,15 @@ impl BytecodeVm {
                 .cloned()
                 .unwrap_or_else(|| receiver_name.to_string());
             let qualified = qualified_member(&module, method);
+            // A profile that omits this module refuses the call by name before
+            // the dotted-call rule, which would otherwise report the member as
+            // missing from a module the language does have. A module the
+            // program declared itself is left to that rule.
+            if !self.is_declared_module(&module) {
+                if let Some(message) = crate::stdlib::profile_module_error(self.profile, &module) {
+                    return Err(Error::Runtime(message, self.span()));
+                }
+            }
             // The whole rule for a receiver that is not an object lives in
             // `stdlib::dotted_call_reaches`, which the tree-walking VM asks
             // through the same function; see
