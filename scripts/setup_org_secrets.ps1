@@ -42,10 +42,9 @@ param (
     ),
     [int]$MaxSlotsPerTarget = 18,
     [hashtable]$TargetCaps = @{
-        "authorss81/rb-packages-ops" = 8
+        "authorss81/rb-packages-ops" = 12
         "authorss81/rb-apps-ops"     = 4
         "authorss81/rbos-ops"        = 1
-        "rb-lean"                    = 18
     },
     [switch]$ActiveOnly,
     [switch]$SkipExisting
@@ -121,8 +120,8 @@ if ($totalKeys -eq 0) {
 # 4. Build unified ordered target list (with per-target slot caps; -ActiveOnly targets only non-suspended repos/orgs and cleans suspended org secrets)
 $suspendedOrgs = @()
 if ($ActiveOnly) {
-    $suspendedOrgs = @($Orgs | Where-Object { $_ -and $_ -ne "rb-lean" })
-    $Orgs = @("rb-lean")
+    $suspendedOrgs = @($Orgs)
+    $Orgs = @()
     $Repos = @(
         "authorss81/rb-packages-ops",
         "authorss81/rb-apps-ops",

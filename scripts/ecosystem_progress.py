@@ -731,6 +731,26 @@ def main() -> int:
     if failed_nightlies:
         regressions_detected.append(f"nightly sweep failures: {failed_nightlies}")
 
+    rean_active_runs = [
+        r.get("id")
+        for wf_runs in runs_map.get("rean_ops", {}).get("grouped", {}).values()
+        for r in wf_runs
+        if r.get("status") in ("in_progress", "queued", "pending", "waiting")
+    ]
+    if rean_active_runs:
+        regressions_detected.append(f"rb-lean/rean-ops is paused/stopped but has active runs: {rean_active_runs}")
+
+    pkg_ext_counts = {
+        "rbl": sum(1 for p in pkg_paths if p.startswith("packages/") and p.endswith(".rbl")),
+        "redblue": sum(1 for p in pkg_paths if p.startswith("packages/") and p.endswith(".redblue")),
+        "rb": sum(1 for p in pkg_paths if p.startswith("packages/") and p.endswith(".rb")),
+    }
+    app_ext_counts = {
+        "rbl": sum(1 for p in app_paths if p.startswith("apps/") and p.endswith(".rbl")),
+        "redblue": sum(1 for p in app_paths if p.startswith("apps/") and p.endswith(".redblue")),
+        "rb": sum(1 for p in app_paths if p.startswith("apps/") and p.endswith(".rb")),
+    }
+
     rel_info = {"tag": None, "assets": [], "windows_release_binary": False, "windows_fix_verified_on_main": False}
     try:
         r_rel = subprocess.run(
@@ -804,6 +824,7 @@ def main() -> int:
         },
         "rb_packages": {
             "dir_count": len(pkgs),
+            "extension_counts": pkg_ext_counts,
             "v1_gate_10k_pct": round(len(pkgs) * 100.0 / 10000.0, 2),
             "commits_24h": f_pkgs_c24.result(),
             "open_prs": f_pkgs_prs.result(),
@@ -820,6 +841,7 @@ def main() -> int:
         },
         "rb_apps": {
             "dir_count": len(apps),
+            "extension_counts": app_ext_counts,
             "commits_24h": f_apps_c24.result(),
             "open_prs": f_apps_prs.result(),
             "similar_app_pairs": _detect_similar_names(apps),

@@ -424,7 +424,16 @@ OPENCODE_PROJECT_JSON = """{
       "permission": {
         "edit": "deny",
         "write": "deny",
-        "bash": "deny"
+        "bash": "deny",
+        "task": "deny",
+        "webfetch": "deny",
+        "websearch": "deny",
+        "external_directory": "deny",
+        "todowrite": "deny",
+        "skill": "deny",
+        "lsp": "deny",
+        "question": "deny",
+        "doom_loop": "deny"
       }
     }
   }
@@ -588,7 +597,7 @@ rev = (d.get("agent") or {}).get("reviewer") or {}
 if rev.get("mode") != "primary":
     sys.exit(1)
 perm = rev.get("permission") or {}
-for k in ("edit", "write", "bash"):
+for k in ("edit", "write", "bash", "task", "webfetch", "websearch", "external_directory", "todowrite", "skill", "lsp", "question", "doom_loop"):
     if perm.get(k) != "deny":
         sys.exit(1)
 PY
@@ -614,7 +623,8 @@ run_agent() {
         if assert_reviewer_read_only; then
             extra_args+=(--agent reviewer)
         else
-            log "WARN: reviewer config missing strict read-only permissions; running default agent"
+            log "REVIEW REFUSED: reviewer config missing strict read-only deny permissions"
+            return 1
         fi
     fi
 
@@ -628,11 +638,18 @@ run_agent() {
         call_msg="Read and execute the full task instructions stored in ${pfile}."
     fi
 
-    local m code pre post growth cur_bytes last_bytes last_act_ts now_ts idle_for eff_idle stalled tree_before cur_tree ag_pid
+    local nowork_count=0 nowork_note=""
+    local m code pre post growth cur_bytes last_bytes last_act_ts now_ts idle_for eff_idle stalled tree_before tree_after cur_tree ag_pid
     for m in $(echo "$models" | tr ',' ' '); do
         m="$(echo "$m" | tr -d ' \\r')"
         [ -n "$m" ] || continue
         log "invoking model -> $m (role: $role)"
+
+        local eff_msg="$call_msg"
+        if [ -n "$eff_msg" ] && [ -n "$nowork_note" ]; then
+            eff_msg="${nowork_note}
+${eff_msg}"
+        fi
 
         pre=$(wc -c < "$logfile" 2>/dev/null || echo 0)
         tree_before="$(tree_fingerprint)"
@@ -641,12 +658,18 @@ run_agent() {
         stalled=0
         code=0
 
-        if [ -n "$call_msg" ]; then
-            timeout "$call_timeout" opencode run --model "$m" "${extra_args[@]}" "$@" "$call_msg" >>"$logfile" 2>&1 &
+        if [ -n "$eff_msg" ]; then
+            timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "$@" "$eff_msg" >>"$logfile" 2>&1 &
         else
-            timeout "$call_timeout" opencode run --model "$m" "${extra_args[@]}" "$@" >>"$logfile" 2>&1 &
+            timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "$@" >>"$logfile" 2>&1 &
         fi
         ag_pid=$!
+
+        local _q=0
+        while [ "$_q" -lt 5 ] && kill -0 "$ag_pid" 2>/dev/null; do
+            sleep 0.5
+            _q=$((_q + 1))
+        done
 
         while kill -0 "$ag_pid" 2>/dev/null; do
             sleep 15
@@ -680,6 +703,19 @@ run_agent() {
 
         post=$(wc -c < "$logfile" 2>/dev/null || echo 0)
         growth=$((post - pre))
+        tree_after="$(tree_fingerprint)"
+
+        if [ "$role" = "build" ] && [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && [ "$tree_after" = "$tree_before" ] && [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" != "1" ]; then
+            nowork_count=$((nowork_count + 1))
+            log "model $m exited 0 (+$growth bytes) but made zero workspace edits (no_work=$nowork_count)"
+            nowork_note="NOTE: Prior model '$m' exited without editing any files. You MUST inspect the workspace and write/edit the required source and test files."
+            if [ "$nowork_count" -ge 2 ]; then
+                [ -z "$pfile" ] || rm -f "$pfile"
+                log "ERROR: 2 consecutive build models made zero workspace edits."
+                return 76
+            fi
+            continue
+        fi
 
         if [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && { [ "$growth" -ge "$min_output" ] || [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" = "1" ]; }; then
             [ -z "$pfile" ] || rm -f "$pfile"
@@ -1211,15 +1247,20 @@ PY
     local round=1
     local max_rounds=3
     local review_clean=0
+    local review_failed=0
     local last_rlog=""
-    while [ "$round" -le "$max_rounds" ]; do
+    while [ "$round" -le "$((max_rounds + 1))" ]; do
         log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
         last_rlog="$rlog"
         : > "$rlog"
         local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
         if toolchain_ok; then
-            RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO" || true
+            if ! RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO"; then
+                log "REVIEW_FAILED: Review round $round failed across all models."
+                review_failed=1
+                break
+            fi
         else
             review_clean=1
             break
@@ -1228,8 +1269,17 @@ PY
             review_clean=1
             break
         fi
+        if ! grep -qE '\\[(BLOCKER|CRITICAL|MAJOR)\\]' "$rlog" 2>/dev/null; then
+            log "REVIEW_INVALID: Review round $round produced neither VERDICT: CLEAN nor [BLOCKER]/[CRITICAL]/[MAJOR] findings."
+            review_failed=1
+            break
+        fi
+        if [ "$round" -gt "$max_rounds" ]; then
+            log "REVIEW_MAX_ROUNDS: Verification-only round $((max_rounds + 1)) still found issues."
+            break
+        fi
         local before_fp after_fp
-        before_fp="$(git -C "$TARGET_REPO" status --porcelain; git -C "$TARGET_REPO" diff --stat 2>/dev/null || true)"
+        before_fp="$(tree_fingerprint)"
         local gate_out
         gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
         local fix_msg="Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
@@ -1237,7 +1287,7 @@ $gate_out
 $(tail -n 40 "$rlog" 2>/dev/null || true)
 Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$fix_msg" --dir "$TARGET_REPO" || true
-        after_fp="$(git -C "$TARGET_REPO" status --porcelain; git -C "$TARGET_REPO" diff --stat 2>/dev/null || true)"
+        after_fp="$(tree_fingerprint)"
         if [ "$before_fp" = "$after_fp" ]; then
             log "REVIEW_NOOP: Fix round $round did not modify any files in $TARGET_REPO — refusing silent pass."
             break
@@ -1245,8 +1295,8 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         round=$((round + 1))
     done
 
-    if [ "$review_clean" -ne 1 ] && grep -qE '\\[(BLOCKER|CRITICAL)\\]' "${last_rlog:-/dev/null}" 2>/dev/null; then
-        log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL] review findings; refusing to ship."
+    if [ "$review_clean" -ne 1 ] && { [ "$review_failed" -eq 1 ] || grep -qE '\\[(BLOCKER|CRITICAL|MAJOR)\\]' "${last_rlog:-/dev/null}" 2>/dev/null; }; then
+        log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL]/[MAJOR] or failed review; refusing to ship."
         mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
         stop_checkpoint_loop 1
         trap - EXIT INT TERM
@@ -1764,7 +1814,16 @@ __INSTALL_LEAN4__
                 "permission": {
                   "edit": "deny",
                   "write": "deny",
-                  "bash": "deny"
+                  "bash": "deny",
+                  "task": "deny",
+                  "webfetch": "deny",
+                  "websearch": "deny",
+                  "external_directory": "deny",
+                  "todowrite": "deny",
+                  "skill": "deny",
+                  "lsp": "deny",
+                  "question": "deny",
+                  "doom_loop": "deny"
                 }
               }
             },
@@ -1825,6 +1884,7 @@ __WORKER_ROUNDS__
           path: |
             logs/
             work-worker-*.patch
+          retention-days: 14
           if-no-files-found: ignore
 
   retrigger:
@@ -1837,6 +1897,7 @@ __WORKER_ROUNDS__
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
+          [ ! -f phases/.stop ] || { echo "phases/.stop present; skipping retrigger."; exit 0; }
           PENDING=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
           LOW_WATERMARK=__MAX_WORKERS__
           [ "$LOW_WATERMARK" -lt 2 ] && LOW_WATERMARK=2
@@ -1846,8 +1907,13 @@ __WORKER_ROUNDS__
             gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auditor dispatch failed."
           fi
           if [ "$PENDING" -gt 0 ] && [ "${{ needs.prepare.outputs.worker_count }}" != "0" ]; then
+            ACTIVE_RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/worker.yml/runs?per_page=10" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued")] | length' 2>/dev/null || echo 0)
+            if [ "${ACTIVE_RUNS:-0}" -gt 1 ]; then
+              echo "Another worker.yml run is already queued/in_progress ($ACTIVE_RUNS); skipping duplicate retrigger."
+              exit 0
+            fi
             if [ "${{ needs.execute.result }}" != "success" ]; then
-              sleep 30
+              sleep 300
             else
               sleep 5
             fi
@@ -2775,6 +2841,34 @@ jobs:
         .replace("__IS_PKG__", "true" if track == "pkg" else "false")
         .replace("__LOW_WATERMARK__", str(low_watermark))
     )
+
+
+def cleanup_yml() -> str:
+    return """name: Artifact & Log Retention Cleanup
+on:
+  schedule:
+    - cron: "15 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  prune_artifacts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Prune Workflow Artifacts Older Than 14 Days
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CUTOFF=$(date -u -d '14 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" --jq ".artifacts[] | select(.created_at < \\"$CUTOFF\\") | .id" | while read -r aid; do
+            [ -n "$aid" ] || continue
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$aid" >/dev/null 2>&1 || true
+          done
+"""
 
 
 def nightly_sweep_yml(ops_repo: str, target_repo: str, track: str) -> str:
@@ -3733,6 +3827,7 @@ def populate_ops_common(
     write_lf(wf_dir / "smoke_test.yml", smoke_test_yml(ops_slug, target_slug))
     write_lf(wf_dir / "smoke_parallel.yml", smoke_parallel_yml(ops_slug))
     write_lf(wf_dir / "triage_evaluator.yml", triage_evaluator_yml(target_slug))
+    write_lf(wf_dir / "cleanup.yml", cleanup_yml())
 
     return [dsh, vsh]
 
@@ -3928,11 +4023,16 @@ clean:
             updated.append("rb-lean/rean")
 
         rean_ops = prepare_repo_checkout("rb-lean/rean-ops", ROOT_WSL / "rean-ops", temp_root, args.dry_run)
+        rean_ph = rean_phases_data()
+        rean_ph["locked"] = True
         shs = populate_ops_common(
             rean_ops, "rb-lean/rean-ops", "rb-lean/rean", "rean", "formal_math", "45 */4 * * *",
-            "rb-lean", "Lean 4 <-> Redblue Mathematical Bridge", rean_phases_data(), overwrite_phases=True,
+            "rb-lean", "Lean 4 <-> Redblue Mathematical Bridge (PAUSED)", rean_ph, overwrite_phases=True,
         )
-        if commit_and_push_if_changed(rean_ops, "feat(rean-ops): seed rean-001..005 theorem phases & fix workflows [skip ci]", args.dry_run, shs):
+        write_lf(rean_ops / "phases/.stop", "Permanently stopped: rean theorem-translation track paused to preserve API keys & runners.\n")
+        for wf_file in (rean_ops / ".github/workflows").glob("*.yml"):
+            wf_file.unlink()
+        if commit_and_push_if_changed(rean_ops, "chore(rean-ops): permanently stop workflows and add phases/.stop marker [skip ci]", args.dry_run, shs):
             updated.append("rb-lean/rean-ops")
 
         # 6. authorss81/rb-ide & authorss81/rb-ide-ops (Wave 2: keep locked=true!)
@@ -4030,8 +4130,8 @@ Pure-Redblue multi-domain packages synchronized via atomic CAS leases and capabi
         p_pkgs_ops = prepare_repo_checkout("authorss81/rb-packages-ops", None, temp_root)
         shs = populate_ops_common(
             p_pkgs_ops, "authorss81/rb-packages-ops", "authorss81/rb-packages", "pkg", "all", "25 */3 * * *",
-            "authorss81", "Redblue Consolidated Packages (<=8 Workers, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
-            overwrite_phases=True, max_workers=8,
+            "authorss81", "Redblue Consolidated Packages (<=12 Workers, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
+            overwrite_phases=True, max_workers=12,
         )
         if commit_and_push_if_changed(p_pkgs_ops, "feat(ops): deploy authorss81/rb-packages-ops workflows & 18 multi-domain phases [skip ci]", args.dry_run, shs):
             updated.append("authorss81/rb-packages-ops")
