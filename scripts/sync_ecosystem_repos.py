@@ -1549,6 +1549,16 @@ __INSTALL_LEAN4__
 __CLONE_RB_PKG__
 __WORKER_ROUNDS__
 
+      - name: Snapshot Unlanded Worker Patch (if any)
+        if: always()
+        shell: bash
+        run: |
+          if [ -d target-repo/.git ] && [ ! -s "work-worker-${{ matrix.worker_id }}.patch" ]; then
+            git -C target-repo add -N . 2>/dev/null || true
+            git -C target-repo diff HEAD > "work-worker-${{ matrix.worker_id }}.patch" 2>/dev/null || true
+            [ -s "work-worker-${{ matrix.worker_id }}.patch" ] || rm -f "work-worker-${{ matrix.worker_id }}.patch"
+          fi
+
       - name: Upload Worker Logs & Patch Artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
