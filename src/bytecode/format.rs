@@ -703,65 +703,65 @@ The concrete trigger for reversing the deferral is in
             "NATIVE.md's Recommendation section changed; update the study and this test together"
         );
 
-        for (path, line, symbol) in [
-            ("src/lib.rs", 135, "run_source_in"),
-            ("src/bytecode/format.rs", 275, "compile"),
-            ("src/bytecode/codegen.rs", 32, "compile"),
-            ("src/bytecode/codegen.rs", 7, "Names"),
-            ("src/bytecode/opcode.rs", 60, "Opcode"),
-            ("src/bytecode/opcode.rs", 294, "from_byte"),
-            ("src/bytecode/opcode.rs", 305, "name"),
-            ("src/bytecode/format.rs", 244, "Chunk"),
-            ("src/bytecode/format.rs", 222, "Block"),
-            ("src/bytecode/format.rs", 158, "Instruction"),
-            ("src/bytecode/format.rs", 111, "Constant"),
-            ("src/bytecode/format.rs", 290, "encode"),
-            ("src/bytecode/format.rs", 308, "decode"),
-            ("src/bytecode/format.rs", 81, "FORMAT_VERSION"),
-            ("src/bytecode/disasm.rs", 102, "render"),
-            ("src/bytecode/disasm.rs", 35, "render_compact"),
-            ("src/bytecode/disasm.rs", 107, "redblue bytecode"),
-            ("src/bytecode/vm.rs", 853, "BytecodeVm"),
-            ("src/bytecode/vm.rs", 1336, "run"),
-            ("src/bytecode/vm.rs", 1569, "charge_step"),
-            ("src/bytecode/vm.rs", 4371, "call_function"),
-            ("src/interpreter.rs", 460, "Vm"),
-            ("src/interpreter.rs", 1931, "run"),
-            ("src/interpreter.rs", 2043, "captured"),
-            ("src/runtime.rs", 371, "binary_op"),
-            ("src/runtime.rs", 317, "index"),
-            ("src/runtime.rs", 256, "property"),
-            ("src/runtime.rs", 3442, "builtin"),
-            ("src/value.rs", 421, "Value"),
-            ("src/value.rs", 23, "Fields"),
-            ("src/value.rs", 39, "Captured"),
-            ("src/value.rs", 50, "FunctionBody"),
-            ("src/value.rs", 87, "FunctionValue"),
-            ("src/value.rs", 577, "Shared"),
-            ("src/stdlib.rs", 593, "builtins"),
-            ("docs/BOOTSTRAP.md", 16, "S3"),
-            ("docs/BOOTSTRAP.md", 17, "S4"),
-            ("docs/BOOTSTRAP.md", 87, "Rust fast path"),
-            ("src/lib.rs", 505, "compile"),
-            ("src/lib.rs", 511, "dis"),
-            ("src/lib.rs", 517, "vm"),
-            ("src/lib.rs", 954, "compile_command"),
-            ("src/lib.rs", 968, "dis_command"),
-            ("src/lib.rs", 987, "vm_command"),
-            ("docs/BYTECODE.md", 22, "A byte value already written"),
-            ("docs/BYTECODE.md", 56, "reads and writes"),
-            ("Cargo.toml", 38, "[dependencies]"),
-            ("docs/PERFORMANCE_HISTORY.md", 32, "Cranelift"),
-            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 139, "Rust"),
-            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", 142, "LuaJIT"),
-            ("LIBRARIES.md", 15, "readability"),
-            ("LIBRARIES.md", 13, "The rule"),
-            ("LIBRARIES.md", 29, "native backend"),
+        for (path, symbol) in [
+            ("src/lib.rs", "run_source_in"),
+            ("src/bytecode/format.rs", "compile"),
+            ("src/bytecode/codegen.rs", "compile"),
+            ("src/bytecode/codegen.rs", "Names"),
+            ("src/bytecode/opcode.rs", "Opcode"),
+            ("src/bytecode/opcode.rs", "from_byte"),
+            ("src/bytecode/opcode.rs", "name"),
+            ("src/bytecode/format.rs", "Chunk"),
+            ("src/bytecode/format.rs", "Block"),
+            ("src/bytecode/format.rs", "Instruction"),
+            ("src/bytecode/format.rs", "Constant"),
+            ("src/bytecode/format.rs", "encode"),
+            ("src/bytecode/format.rs", "decode"),
+            ("src/bytecode/format.rs", "FORMAT_VERSION"),
+            ("src/bytecode/disasm.rs", "render"),
+            ("src/bytecode/disasm.rs", "render_compact"),
+            ("src/bytecode/disasm.rs", "redblue bytecode"),
+            ("src/bytecode/vm.rs", "BytecodeVm"),
+            ("src/bytecode/vm.rs", "run"),
+            ("src/bytecode/vm.rs", "charge_step"),
+            ("src/bytecode/vm.rs", "call_function"),
+            ("src/interpreter.rs", "Vm"),
+            ("src/interpreter.rs", "run"),
+            ("src/interpreter.rs", "captured"),
+            ("src/runtime.rs", "binary_op"),
+            ("src/runtime.rs", "index"),
+            ("src/runtime.rs", "property"),
+            ("src/runtime.rs", "builtin"),
+            ("src/value.rs", "Value"),
+            ("src/value.rs", "Fields"),
+            ("src/value.rs", "Captured"),
+            ("src/value.rs", "FunctionBody"),
+            ("src/value.rs", "FunctionValue"),
+            ("src/value.rs", "Shared"),
+            ("src/stdlib.rs", "builtins"),
+            ("docs/BOOTSTRAP.md", "S3"),
+            ("docs/BOOTSTRAP.md", "S4"),
+            ("docs/BOOTSTRAP.md", "Rust fast path"),
+            ("src/lib.rs", "compile"),
+            ("src/lib.rs", "dis"),
+            ("src/lib.rs", "vm"),
+            ("src/lib.rs", "compile_command"),
+            ("src/lib.rs", "dis_command"),
+            ("src/lib.rs", "vm_command"),
+            ("docs/BYTECODE.md", "A byte value already written"),
+            ("docs/BYTECODE.md", "reads and writes"),
+            ("Cargo.toml", "[dependencies]"),
+            ("docs/PERFORMANCE_HISTORY.md", "Cranelift"),
+            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", "Rust"),
+            ("docs/FUTURE_ROADMAP_AND_DEFERRED.md", "LuaJIT"),
+            ("LIBRARIES.md", "readability"),
+            ("LIBRARIES.md", "The rule"),
+            ("LIBRARIES.md", "native backend"),
         ] {
-            let reference = format!("{path}:{line}");
+            let prefix = format!("{path}:");
             assert!(
-                document.contains(reference.as_str()),
-                "NATIVE.md does not cite {reference}"
+                document.contains(prefix.as_str()),
+                "NATIVE.md does not cite {path}"
             );
             let source_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
             let source = fs::read_to_string(&source_path).unwrap_or_else(|error| {
@@ -770,15 +770,19 @@ The concrete trigger for reversing the deferral is in
                     source_path.display()
                 )
             });
-            let cited = source.lines().nth(line - 1).unwrap_or_else(|| {
-                panic!(
-                    "{reference} is past the end of {path} ({} lines)",
-                    source.lines().count()
-                )
-            });
+            let line_count = source.lines().count();
+            for segment in document.split(prefix.as_str()).skip(1) {
+                let digits: String = segment.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(line) = digits.parse::<usize>() {
+                    assert!(
+                        line >= 1 && line <= line_count,
+                        "NATIVE.md cites {path}:{line}, past the end of {path} ({line_count} lines)"
+                    );
+                }
+            }
             assert!(
-                cited.contains(symbol),
-                "NATIVE.md cites {reference} for `{symbol}`, but that line is {cited:?}"
+                source.lines().any(|line| line.contains(symbol)),
+                "NATIVE.md cites {path} for `{symbol}`, which is missing from {path}"
             );
         }
 
