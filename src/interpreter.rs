@@ -170,6 +170,22 @@ pub fn run_isolated_in(program: &Program, root: &std::path::Path) -> (Vm, Result
     run_isolated_with_depth_in(program, resolve_max_call_depth(), root)
 }
 
+/// [`run_isolated_in`] binding `profile`'s standard library.
+pub fn run_isolated_in_with_profile(
+    program: &Program,
+    root: &std::path::Path,
+    profile: crate::stdlib::StdlibProfile,
+) -> (Vm, Result<Value>) {
+    run_isolated_with_depth_in_hook_coverage(
+        program,
+        resolve_max_call_depth(),
+        root,
+        None,
+        false,
+        profile,
+    )
+}
+
 /// [`run_isolated_with_depth`] against `root` — see [`run_isolated_in`].
 pub fn run_isolated_with_depth(program: &Program, depth: usize) -> (Vm, Result<Value>) {
     run_isolated_with_depth_in(program, depth, std::path::Path::new("."))
@@ -207,7 +223,14 @@ pub fn run_isolated_with_depth_in_hook(
     root: &std::path::Path,
     hook: Option<DebugHook>,
 ) -> (Vm, Result<Value>) {
-    run_isolated_with_depth_in_hook_coverage(program, depth, root, hook, false)
+    run_isolated_with_depth_in_hook_coverage(
+        program,
+        depth,
+        root,
+        hook,
+        false,
+        crate::stdlib::StdlibProfile::Full,
+    )
 }
 
 /// [`run_isolated`] with statement and branch coverage collection turned on.
@@ -218,6 +241,7 @@ pub fn run_isolated_with_coverage(program: &Program) -> (Vm, Result<Value>) {
         std::path::Path::new("."),
         None,
         true,
+        crate::stdlib::StdlibProfile::Full,
     )
 }
 
@@ -227,13 +251,14 @@ fn run_isolated_with_depth_in_hook_coverage(
     root: &std::path::Path,
     hook: Option<DebugHook>,
     coverage: bool,
+    profile: crate::stdlib::StdlibProfile,
 ) -> (Vm, Result<Value>) {
     let limit = depth.max(1);
     let root = root.to_path_buf();
 
     #[cfg(target_arch = "wasm32")]
     {
-        return run_without_a_sized_thread(program, limit, root, hook, coverage);
+        return run_without_a_sized_thread(program, limit, root, hook, coverage, profile);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -253,7 +278,7 @@ fn run_isolated_with_depth_in_hook_coverage(
                 // actually uses.
                 crate::logging::reset();
                 crate::wasm::join_capture(capture_member);
-                let mut vm = Vm::new_in(&root);
+                let mut vm = Vm::new_in_with_profile(&root, profile);
                 vm.set_debug_hook(hook);
                 if coverage {
                     vm.start_coverage();
@@ -263,7 +288,9 @@ fn run_isolated_with_depth_in_hook_coverage(
             }
         }) {
             Ok(handle) => handle.join(),
-            Err(_) => return run_without_a_sized_thread(program, limit, root, None, coverage),
+            Err(_) => {
+                return run_without_a_sized_thread(program, limit, root, None, coverage, profile)
+            }
         };
 
         match joined {
@@ -302,6 +329,7 @@ fn run_without_a_sized_thread(
     root: std::path::PathBuf,
     hook: Option<DebugHook>,
     coverage: bool,
+    profile: crate::stdlib::StdlibProfile,
 ) -> (Vm, Result<Value>) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -309,7 +337,7 @@ fn run_without_a_sized_thread(
         // The inline run is the program's thread, so it resets the configuration
         // here just as the spawned path does.
         crate::logging::reset();
-        let mut vm = Vm::new_in(&root);
+        let mut vm = Vm::new_in_with_profile(&root, profile);
         vm.set_debug_hook(hook);
         if coverage {
             vm.start_coverage();
@@ -319,7 +347,7 @@ fn run_without_a_sized_thread(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (program, root, hook, coverage);
+        let _ = (program, root, hook, coverage, profile);
         (
             Vm::new(),
             Err(Error::Limit(
@@ -430,6 +458,12 @@ enum ImportUndo {
 }
 
 pub struct Vm {
+    /// The standard library this VM binds and resolves calls into.
+    ///
+    /// `Full` unless the caller selected `Core`, so every existing construction
+    /// path keeps every module. A call into an optional module is refused by
+    /// [`crate::stdlib::builtin_for`] with the module and profile named.
+    profile: crate::stdlib::StdlibProfile,
     globals: HashMap<String, Value>,
     /// The names bound by a `constant` declaration. The value lives in
     /// [`Vm::globals`] so a read resolves through one name resolution path; what
@@ -883,8 +917,14 @@ impl Vm {
     /// file than the analyzer checked, for every program not run from its own
     /// directory.
     pub fn new_in(root: &std::path::Path) -> Self {
-        let globals = stdlib::builtins();
+        Self::new_in_with_profile(root, stdlib::StdlibProfile::Full)
+    }
+
+    /// A VM that resolves its imports against `root` and binds `profile`.
+    pub fn new_in_with_profile(root: &std::path::Path, profile: stdlib::StdlibProfile) -> Self {
+        let globals = stdlib::builtins_for(profile);
         Self {
+            profile,
             globals,
             constants: HashSet::new(),
             locals: vec![CapturedScope::new()],
@@ -900,7 +940,7 @@ impl Vm {
             import_undo_log: Vec::new(),
             import_marks: Vec::new(),
             module_depth: 0,
-            builtin_names: stdlib::builtins().keys().cloned().collect(),
+            builtin_names: stdlib::builtins_for(profile).keys().cloned().collect(),
             asking_a_question: false,
             expectation_failure: None,
             assertions_failed: 0,
@@ -951,7 +991,7 @@ impl Vm {
     /// caller's decision ([`Vm::ask_questions`]), not something inherited from
     /// the VM it was made from.
     pub fn fork(&self) -> Vm {
-        let mut forked = Vm::new_in(&self.root);
+        let mut forked = Vm::new_in_with_profile(&self.root, self.profile);
         forked.pins = self.pins.rebased(&self.root);
         forked.globals = self.globals.clone();
         forked.constants = self.constants.clone();
@@ -3346,7 +3386,13 @@ impl Vm {
             };
         }
 
-        if let Some(value) = stdlib::builtin(self.span(), stdlib::resolve(name), args)? {
+        if let Some(value) = stdlib::builtin_for_with_user_binding(
+            self.profile,
+            self.span(),
+            stdlib::resolve(name),
+            args,
+            self.get_var(name).is_some(),
+        )? {
             return Ok(value);
         }
         match (self.get_var(name)).kind() {
@@ -3559,6 +3605,16 @@ impl Vm {
                     .cloned()
                     .unwrap_or_else(|| name.clone());
                 let qualified = qualified_member(&module, method);
+                // A profile that omits this module refuses the call by name
+                // before the dotted-call rule, which would otherwise report the
+                // member as missing from a module the language does have. A
+                // module the program declared itself is the program's own and
+                // is left to that rule.
+                if !self.declares_module(&module) {
+                    if let Some(message) = stdlib::profile_module_error(self.profile, &module) {
+                        return Err(Error::Runtime(message, self.span()));
+                    }
+                }
                 // The whole rule for a receiver that is not an object lives in
                 // `stdlib::dotted_call_reaches`, which the bytecode VM asks
                 // through the same function; see

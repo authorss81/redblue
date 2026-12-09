@@ -775,14 +775,22 @@ fn split_dotted(name: &str) -> Option<(&str, &str)> {
     name.find('.').map(|dot| (&name[..dot], &name[dot + 1..]))
 }
 
-/// The names [`stdlib::builtins`] binds, cached because the set never changes.
+/// The names [`stdlib::builtins_for`] binds for `profile`, cached because each
+/// profile's set never changes.
 ///
 /// `user_bindings` asks this question every time a session switches back from
 /// the bytecode VM, and building the whole builtin table to answer it would
-/// allocate the same owned names on every switch.
-fn builtin_names() -> &'static HashSet<String> {
-    static NAMES: OnceLock<HashSet<String>> = OnceLock::new();
-    NAMES.get_or_init(|| stdlib::builtins().into_keys().collect())
+/// allocate the same owned names on every switch. The cache is per profile:
+/// under `core`, a name that only `full` binds is the program's own binding and
+/// must cross engines rather than be filtered out as if it were a builtin.
+fn builtin_names(profile: stdlib::StdlibProfile) -> &'static HashSet<String> {
+    static CORE: OnceLock<HashSet<String>> = OnceLock::new();
+    static FULL: OnceLock<HashSet<String>> = OnceLock::new();
+    let names = match profile {
+        stdlib::StdlibProfile::Core => &CORE,
+        stdlib::StdlibProfile::Full => &FULL,
+    };
+    names.get_or_init(|| stdlib::builtins_for(profile).into_keys().collect())
 }
 
 /// Where a plain `STORE` lands, so a rolled-back multiple assignment can put
@@ -843,6 +851,9 @@ enum ImportUndo {
 
 /// Runs a compiled Redblue program.
 pub struct BytecodeVm {
+    /// The standard library this VM binds and resolves calls into. `Full` unless
+    /// a caller selected `Core`; see [`crate::stdlib::StdlibProfile`].
+    profile: crate::stdlib::StdlibProfile,
     /// The directory modules are resolved from: where the `redblue.manifest`
     /// that pins them is, and what every path an `import` returns is read
     /// against.
@@ -1089,8 +1100,20 @@ impl BytecodeVm {
         Self::in_dir(root)
     }
 
+    /// Builds a VM that resolves its imports against `root` and binds `profile`.
+    pub fn new_in_with_profile(
+        root: &std::path::Path,
+        profile: crate::stdlib::StdlibProfile,
+    ) -> Self {
+        let mut vm = Self::in_dir(root);
+        vm.profile = profile;
+        vm.globals = stdlib::builtins_for(profile);
+        vm
+    }
+
     fn in_dir(root: &std::path::Path) -> Self {
         Self {
+            profile: stdlib::StdlibProfile::Full,
             root: root.to_path_buf(),
             pins: crate::manifest::Pins::for_running(root),
             globals: stdlib::builtins(),
@@ -1204,7 +1227,7 @@ impl BytecodeVm {
     /// table every VM builds for itself or the mangled spellings that are only
     /// how a call through a module resolves.
     pub(crate) fn user_bindings(&self) -> Vec<(String, Value)> {
-        let builtins = builtin_names();
+        let builtins = builtin_names(self.profile);
         let mut bindings: Vec<(String, Value)> = self
             .globals
             .iter()
@@ -3953,7 +3976,13 @@ impl BytecodeVm {
         }
         // The same single resolver the tree-walker uses, so the two engines
         // cannot disagree about which names exist. See `stdlib::builtin`.
-        if let Some(value) = crate::stdlib::builtin(self.span(), name, args)? {
+        if let Some(value) = crate::stdlib::builtin_for_with_user_binding(
+            self.profile,
+            self.span(),
+            name,
+            args,
+            self.get_var(name).is_some(),
+        )? {
             self.push(value);
             self.advance(frame);
             return Ok(());
@@ -4063,6 +4092,15 @@ impl BytecodeVm {
                 .cloned()
                 .unwrap_or_else(|| receiver_name.to_string());
             let qualified = qualified_member(&module, method);
+            // A profile that omits this module refuses the call by name before
+            // the dotted-call rule, which would otherwise report the member as
+            // missing from a module the language does have. A module the
+            // program declared itself is left to that rule.
+            if !self.is_declared_module(&module) {
+                if let Some(message) = crate::stdlib::profile_module_error(self.profile, &module) {
+                    return Err(Error::Runtime(message, self.span()));
+                }
+            }
             // The whole rule for a receiver that is not an object lives in
             // `stdlib::dotted_call_reaches`, which the tree-walking VM asks
             // through the same function; see
@@ -5602,6 +5640,28 @@ mod globals_only_loop_tests {
             vm.globals.get("out"),
             Some(&Value::list(vec![Value::Number(1.0), Value::Number(2.0)])),
             "each turn's closure must keep its own loop variable"
+        );
+    }
+
+    /// A `core` VM may define a name that only `full` binds as a builtin, such
+    /// as `csv_parse`. That name belongs to the program, so handing session
+    /// bindings to the other engine must not filter it out as if it were a
+    /// builtin the VM had installed itself.
+    #[test]
+    fn core_user_bindings_keep_a_name_that_full_treats_as_a_builtin() {
+        let chunk = crate::bytecode::compile_source("set csv_parse to \"user\"\n")
+            .expect("the program should compile");
+        let mut vm = BytecodeVm::new_in_with_profile(
+            std::path::Path::new("."),
+            crate::stdlib::StdlibProfile::Core,
+        );
+        vm.run(&chunk)
+            .expect("a program may bind a name that only full treats as a builtin");
+
+        let bindings = vm.user_bindings();
+        assert!(
+            bindings.iter().any(|(name, _)| name == "csv_parse"),
+            "core must hand the program's own csv_parse to the other engine: {bindings:?}"
         );
     }
 }
