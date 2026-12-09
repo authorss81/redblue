@@ -177,7 +177,16 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
     (
         "files",
         &[
-            "read", "write", "append", "exists", "lines", "delete", "copy", "rename",
+            "read",
+            "write",
+            "append",
+            "exists",
+            "lines",
+            "delete",
+            "copy",
+            "rename",
+            "create_exclusive",
+            "try_lock",
         ],
     ),
     ("hash", &["sha256", "sha512"]),
@@ -278,13 +287,17 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
             "resolve",
             "normalize",
             "list",
+            "realpath",
+            "readlink",
+            "same_file",
+            "lstat",
         ],
     ),
     (
         "regex",
         &["match", "is_match", "capture", "replace", "split"],
     ),
-    ("sys", &["argv", "parse"]),
+    ("sys", &["argv", "parse", "exit"]),
     (
         "text",
         &[
@@ -2535,6 +2548,13 @@ pub fn is_module_only_builtin(name: &str) -> bool {
             | "text_index_of"
             | "text_last_index_of"
             | "text_count"
+            | "files_create_exclusive"
+            | "files_try_lock"
+            | "path_realpath"
+            | "path_readlink"
+            | "path_same_file"
+            | "path_lstat"
+            | "sys_exit"
             | "sys_parse"
             | "logging_debug"
             | "logging_info"
@@ -3598,7 +3618,14 @@ pub const EFFECTFUL_BUILTINS: &[&str] = &[
     "files_delete",
     "files_copy",
     "files_rename",
+    "files_create_exclusive",
+    "files_try_lock",
     "path_list",
+    "path_realpath",
+    "path_readlink",
+    "path_same_file",
+    "path_lstat",
+    "sys_exit",
     "zip_read",
     "zip_write",
     "tar_read",

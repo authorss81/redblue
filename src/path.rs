@@ -388,6 +388,82 @@ pub fn list(text: &str) -> std::io::Result<Vec<String>> {
     crate::vfs::read_dir(text)
 }
 
+/// The absolute path `text` names after every symlink is followed.
+///
+/// This is the filesystem's answer, not [`resolve`]'s lexical one: it exists
+/// only for a path that is there, and the text it answers is the same text for
+/// two spellings of one file. A lock path and a checkpoint path that alias each
+/// other through a symlink therefore compare equal after this call.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn realpath(text: &str) -> std::io::Result<String> {
+    std::fs::canonicalize(text).map(|path| path.to_string_lossy().into_owned())
+}
+
+/// The target a symbolic link names, without following it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn readlink(text: &str) -> std::io::Result<String> {
+    std::fs::read_link(text).map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Whether `a` and `b` name the same file on disk.
+///
+/// On Unix the answer is the `(device, inode)` pair, so two hard links and a
+/// symlink and its target are the same file, while two files that merely hold
+/// equal bytes are not. Other hosts compare canonical paths, which follows
+/// links and answers the same question.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn same_file(a: &str, b: &str) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let left = std::fs::metadata(a)?;
+        let right = std::fs::metadata(b)?;
+        Ok(left.dev() == right.dev() && left.ino() == right.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(std::fs::canonicalize(a)? == std::fs::canonicalize(b)?)
+    }
+}
+
+/// Metadata about `text` without following a final symbolic link.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn lstat(text: &str) -> std::io::Result<std::fs::Metadata> {
+    std::fs::symlink_metadata(text)
+}
+
+/// The refusal a filesystem-metadata call earns in the WebAssembly playground.
+#[cfg(target_arch = "wasm32")]
+fn no_filesystem_metadata(what: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "path.{what} cannot inspect the filesystem in the WebAssembly playground: \
+             the platform has none. Run it with the native rb binary."
+        ),
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn realpath(_text: &str) -> std::io::Result<String> {
+    Err(no_filesystem_metadata("realpath"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn readlink(_text: &str) -> std::io::Result<String> {
+    Err(no_filesystem_metadata("readlink"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn same_file(_a: &str, _b: &str) -> std::io::Result<bool> {
+    Err(no_filesystem_metadata("same_file"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn lstat(_text: &str) -> std::io::Result<std::fs::Metadata> {
+    Err(no_filesystem_metadata("lstat"))
+}
+
 /// Answers one `path.*` call.
 ///
 /// Both VMs reach this through `crate::runtime::builtin`, so a path cannot
@@ -453,6 +529,65 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Value> {
             let entries = list(&text)
                 .map_err(|error| Error::Io(format!("Failed to list '{text}': {error}")))?;
             Ok(Value::list(entries.into_iter().map(Value::Text).collect()))
+        }
+        "path_realpath" => {
+            let text = one_path(span, "path.realpath", args)?;
+            realpath(&text)
+                .map(value)
+                .map_err(|error| Error::Io(format!("Failed to resolve '{text}': {error}")))
+        }
+        "path_readlink" => {
+            let text = one_path(span, "path.readlink", args)?;
+            readlink(&text)
+                .map(value)
+                .map_err(|error| Error::Io(format!("Failed to read link '{text}': {error}")))
+        }
+        "path_same_file" => {
+            let a = match args.first().and_then(text_of) {
+                Some(text) => text.to_string(),
+                None => {
+                    return Err(Error::Runtime(
+                        "path.same_file requires two text paths or path values".to_string(),
+                        span,
+                    ))
+                }
+            };
+            let b = match args.get(1).and_then(text_of) {
+                Some(text) => text.to_string(),
+                None => {
+                    return Err(Error::Runtime(
+                        "path.same_file requires two text paths or path values".to_string(),
+                        span,
+                    ))
+                }
+            };
+            same_file(&a, &b)
+                .map(Value::YesNo)
+                .map_err(|error| Error::Io(format!("Failed to compare '{a}' and '{b}': {error}")))
+        }
+        "path_lstat" => {
+            let text = one_path(span, "path.lstat", args)?;
+            let metadata = lstat(&text)
+                .map_err(|error| Error::Io(format!("Failed to inspect '{text}': {error}")))?;
+            let kind = metadata.file_type();
+            let kind = if kind.is_symlink() {
+                "symlink"
+            } else if kind.is_dir() {
+                "directory"
+            } else if kind.is_file() {
+                "file"
+            } else {
+                "other"
+            };
+            let record = Fields::from([
+                ("kind".to_string(), Value::Text(kind.to_string())),
+                ("size".to_string(), Value::Number(metadata.len() as f64)),
+                (
+                    "is_symlink".to_string(),
+                    Value::YesNo(metadata.file_type().is_symlink()),
+                ),
+            ]);
+            Ok(Value::record(record))
         }
         _ => Err(Error::Runtime(
             format!("Unknown path function '{name}'"),

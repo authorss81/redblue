@@ -18,6 +18,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -4023,7 +4024,8 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         // Path module. The functions live in `crate::path` so a path is the
         // host's idea of one rather than a second grammar written here.
         "path_join" | "path_parent" | "path_filename" | "path_stem" | "path_extension"
-        | "path_is_absolute" | "path_resolve" | "path_normalize" | "path_list" => {
+        | "path_is_absolute" | "path_resolve" | "path_normalize" | "path_list"
+        | "path_realpath" | "path_readlink" | "path_same_file" | "path_lstat" => {
             crate::path::builtin(span, name, args).map(Some)
         }
         // Files module. Every one of these takes the text form the corpus uses
@@ -4154,6 +4156,77 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
             crate::vfs::rename(from, to)
                 .map(|_| Some(Value::Nothing()))
                 .map_err(|e| Error::Io(format!("Failed to rename '{}' to '{}': {}", from, to, e)))
+        }
+        // Atomically create a file only when nothing is there yet. The second
+        // argument is optional content, so a lock file can name its owner in
+        // the same step that takes the lock.
+        "files_create_exclusive" => {
+            let path = match args.first().and_then(crate::path::text_of) {
+                Some(path) => path,
+                None => {
+                    return Err(Error::Runtime(
+                        "files.create_exclusive requires a text path or a path value".to_string(),
+                        span,
+                    ))
+                }
+            };
+            let content = match (args.get(1)).kind() {
+                None => "",
+                Some(ValueKind::Text(text)) => text.as_str(),
+                Some(_) => {
+                    return Err(Error::Runtime(
+                        "files.create_exclusive content must be text".to_string(),
+                        span,
+                    ))
+                }
+            };
+            crate::vfs::create_exclusive(path, content.as_bytes())
+                .map(|created| Some(Value::YesNo(created)))
+                .map_err(|error| {
+                    Error::Io(format!("Failed to create '{path}' exclusively: {error}"))
+                })
+        }
+        // The lock-file spelling of the same atomic create. A program asks
+        // `files.try_lock` to learn whether it now owns the lock; releasing it
+        // is `files.delete`, and a stale lock is reclaimed by that same call.
+        "files_try_lock" => {
+            let path = match args.first().and_then(crate::path::text_of) {
+                Some(path) => path,
+                None => {
+                    return Err(Error::Runtime(
+                        "files.try_lock requires a text path or a path value".to_string(),
+                        span,
+                    ))
+                }
+            };
+            crate::vfs::create_exclusive(path, b"")
+                .map(|locked| Some(Value::YesNo(locked)))
+                .map_err(|error| Error::Io(format!("Failed to lock '{path}': {error}")))
+        }
+        "sys_exit" => {
+            let code = match (args.first()).kind() {
+                Some(ValueKind::Number(number))
+                    if number.is_finite()
+                        && number.fract() == 0.0
+                        && *number >= i32::MIN as f64
+                        && *number <= i32::MAX as f64 =>
+                {
+                    *number as i32
+                }
+                _ => {
+                    return Err(Error::Runtime(
+                        "sys.exit requires a whole-number status between -2147483648 and \
+                         2147483647"
+                            .to_string(),
+                        span,
+                    ))
+                }
+            };
+            request_exit(code);
+            Err(Error::Runtime(
+                format!("program exited with status {code}"),
+                span,
+            ))
         }
         // Time module
         "time_now" => {
@@ -5044,6 +5117,41 @@ pub fn take_program_args() -> Vec<String> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
     )
+}
+
+/// The status a running program asked to exit with, or `NO_EXIT` when it has
+/// not.
+///
+/// `sys.exit` cannot unwind the Rust call stack the way a `return` can: it is a
+/// language-level request to stop the whole process. The builtin records the
+/// code here and fails the current call, and the CLI turns that recorded code
+/// into the process status. A library caller sees the failure as an ordinary
+/// `Runtime` error and can [`take_requested_exit`] to tell "the program asked to
+/// stop" from "the program broke".
+///
+/// The sentinel is `i64::MIN`, not `-1`: every `i32` is a valid status here, and
+/// `sys.exit(-1)` has to stay distinguishable from "no exit was requested".
+const NO_EXIT: i64 = i64::MIN;
+static REQUESTED_EXIT: AtomicI64 = AtomicI64::new(NO_EXIT);
+
+/// Records that the running program asked to exit with `code`.
+pub fn request_exit(code: i32) {
+    REQUESTED_EXIT.store(code as i64, Ordering::SeqCst);
+}
+
+/// Reads and clears the recorded exit status, if a program asked for one.
+pub fn take_requested_exit() -> Option<i32> {
+    let code = REQUESTED_EXIT.swap(NO_EXIT, Ordering::SeqCst);
+    (code != NO_EXIT).then_some(code as i32)
+}
+
+/// Whether `sys.exit` has been called without its status being consumed.
+///
+/// A VM asks this before reporting a failure so the output the program had
+/// already said is flushed: a deliberate exit is not the run being lost, and a
+/// caller that sees only the last line should not lose the ones before it.
+pub fn exit_requested() -> bool {
+    REQUESTED_EXIT.load(Ordering::SeqCst) != NO_EXIT
 }
 
 /// The whole-request timeout for `network.get` and `network.post`: connect,

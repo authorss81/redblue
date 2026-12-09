@@ -118,6 +118,13 @@ fn run_file_with_diagnostic_and_profile(
 }
 
 fn report(rendered: &str) -> ! {
+    // `sys.exit` requests a process status rather than a diagnostic, so the
+    // code the program named is what the process exits with — including `0`.
+    // Checking before the message is what keeps a deliberate exit from printing
+    // an `Error:` line and being reported as a failure.
+    if let Some(code) = runtime::take_requested_exit() {
+        process::exit(code);
+    }
     eprintln!("Error: {}", rendered);
     process::exit(1);
 }
@@ -516,8 +523,7 @@ pub fn run_cli() {
                 }
                 "vm" => {
                     if let Err(message) = vm_command(path) {
-                        eprintln!("Error: {}", message);
-                        process::exit(1);
+                        report(&message);
                     }
                 }
                 "doc" => match fs::read_to_string(path) {
