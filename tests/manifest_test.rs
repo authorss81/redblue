@@ -1485,11 +1485,13 @@ fn the_lockfile_round_trips_through_its_own_parser() {
                 name: "MathUtils".to_string(),
                 version: Version::parse("1.0.0").unwrap(),
                 path: "modules/MathUtils/1.0.0/MathUtils.rb".to_string(),
+                digest: Some(manifest::content_digest(b"set PI to 3.14")),
             },
             manifest::LockedModule {
                 name: "SuiteKit".to_string(),
                 version: Version::parse("1.0.0").unwrap(),
                 path: "modules/SuiteKit/1.0.0/SuiteKit.rb".to_string(),
+                digest: Some(manifest::content_digest(b"set SUITE to 1")),
             },
         ],
         "what the resolution settles and what the lockfile holds are the same thing"
@@ -3326,4 +3328,499 @@ fn edge_a_repl_session_does_not_inherit_the_working_directory_language_range() {
             "the {engine} session must not report the unrelated directory range\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The lockfile is content-addressed: a digest, not only a path
+// ---------------------------------------------------------------------------
+
+/// A module whose bytes changed after the lock was written is refused, by name.
+///
+/// The lockfile used to record only a name, a version and a path, so the
+/// resolver could not tell the program it had locked `set VALUE to 1` from a
+/// file that now says `set VALUE to 999`. It re-resolved the same version,
+/// checked only that the version had not moved, and ran whatever was on disk.
+/// A content digest makes the lock an agreement about *bytes*, not just a name.
+#[test]
+fn edge_tampered_module_contents_are_refused_by_the_lock() {
+    let root = scratch("manifest_lockfile_tampered");
+    manifest_file(
+        &root,
+        "name report\nversion 0.1.0\ndependency Fixture =1.0.0\n",
+    );
+    publish(&root, "Fixture", "1.0.0", "set VALUE to 1\n");
+
+    manifest::resolve_in(&root).expect("the first resolve locks the bytes it saw");
+    let locked = std::fs::read_to_string(root.join(manifest::LOCKFILE))
+        .expect("the first resolve writes a lockfile");
+
+    std::fs::write(
+        root.join("modules")
+            .join("Fixture")
+            .join("1.0.0")
+            .join("Fixture.rb"),
+        "set VALUE to 999\n",
+    )
+    .expect("the module file should be writable");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("a module whose bytes moved under the lock is not run in silence");
+
+    assert!(
+        refused.message().contains("Fixture"),
+        "the refusal names the module that failed its check, got: {}",
+        refused.message()
+    );
+    assert!(
+        refused.message().contains("integrity"),
+        "the refusal says the failure is an integrity mismatch, got: {}",
+        refused.message()
+    );
+    assert!(
+        refused.message().contains(manifest::LOCKFILE),
+        "and names the lockfile to delete to re-resolve, got: {}",
+        refused.message()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(manifest::LOCKFILE)).ok(),
+        Some(locked),
+        "a refused resolve writes nothing: the lock it could not honour is still there"
+    );
+}
+
+/// A missing lockfile is not an error: the first resolve writes the digest.
+///
+/// The "missing lockfile" edge: a project with a manifest but no lock has
+/// nothing to disagree with, so the resolve must produce a lock whose address
+/// is the module's real bytes, and a second resolve over that lock must settle
+/// on the same bytes.
+#[test]
+fn edge_a_missing_lockfile_resolves_and_writes_its_content_digest() {
+    let root = scratch("manifest_lockfile_missing");
+    manifest_file(
+        &root,
+        "name report\nversion 0.1.0\ndependency Fixture =1.0.0\n",
+    );
+    let source = b"set VALUE to 1\n";
+    publish(&root, "Fixture", "1.0.0", "set VALUE to 1\n");
+    assert!(
+        !root.join(manifest::LOCKFILE).exists(),
+        "the fixture starts with no lockfile"
+    );
+
+    manifest::resolve_in(&root).expect("a missing lockfile is not a disagreement");
+    let written = std::fs::read_to_string(root.join(manifest::LOCKFILE))
+        .expect("the first resolve writes the lockfile");
+    let expected = manifest::content_digest(source);
+    assert!(
+        written.contains(&expected),
+        "the lock carries the SHA-256 address of the module's bytes, wanted {expected}, got:\n{written}"
+    );
+
+    let locked = manifest::parse_lockfile(&written).expect("what was written parses");
+    assert_eq!(
+        locked[0].digest.as_deref(),
+        Some(expected.as_str()),
+        "the parsed line holds the same address that was written"
+    );
+
+    manifest::resolve_in(&root).expect("the same bytes still honour the lock");
+    assert_eq!(
+        std::fs::read_to_string(root.join(manifest::LOCKFILE)).ok(),
+        Some(written),
+        "a re-resolve over an honoured lock rewrites nothing"
+    );
+}
+
+/// A digest of the right shape that does not describe the bytes is refused.
+///
+/// This is the "corrupted digest" edge: a lockfile whose address was edited to
+/// another 64-hex value parses, so the failure has to come from the integrity
+/// check rather than from the grammar.
+#[test]
+fn edge_a_corrupted_digest_is_refused_as_an_integrity_mismatch() {
+    let root = scratch("manifest_lockfile_corrupt_digest");
+    manifest_file(
+        &root,
+        "name report\nversion 0.1.0\ndependency Fixture =1.0.0\n",
+    );
+    publish(&root, "Fixture", "1.0.0", "set VALUE to 1\n");
+    let wrong = format!("sha256:{}", "0".repeat(64));
+    std::fs::write(
+        root.join(manifest::LOCKFILE),
+        format!("module Fixture 1.0.0 modules/Fixture/1.0.0/Fixture.rb {wrong}\n"),
+    )
+    .expect("the lockfile should be writable");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("a digest that does not describe the bytes cannot be honoured");
+    assert!(
+        refused.message().contains("Fixture"),
+        "the refusal names the module, got: {}",
+        refused.message()
+    );
+    assert!(
+        refused.message().contains("integrity"),
+        "the refusal names the integrity failure, got: {}",
+        refused.message()
+    );
+    assert!(
+        refused.message().contains(&wrong),
+        "the refusal shows the address the lock recorded, got: {}",
+        refused.message()
+    );
+}
+
+/// A lockfile path that climbs out of the project is refused before it is used.
+///
+/// The "path traversal" edge: the path is text from a file, so it must never be
+/// joined to the root without a check. Both a `..` path and an absolute path
+/// are malformed lockfile lines.
+#[test]
+fn edge_a_lockfile_path_that_escapes_the_root_is_refused() {
+    for path in ["../../etc/passwd", "/etc/passwd", "modules/../../../secret"] {
+        let text = format!("module Fixture 1.0.0 {path}\n");
+        let message = manifest::parse_lockfile(&text)
+            .err()
+            .unwrap_or_else(|| panic!("'{path}' should be refused"))
+            .message()
+            .to_string();
+        assert!(
+            message.contains("escapes the registry root"),
+            "'{path}' should be refused as escaping, got: {message}"
+        );
+        assert!(
+            message.contains("line 1"),
+            "'{path}' should say which line, got: {message}"
+        );
+    }
+
+    let root = scratch("manifest_lockfile_traversal");
+    manifest_file(
+        &root,
+        "name report\nversion 0.1.0\ndependency Fixture =1.0.0\n",
+    );
+    publish(&root, "Fixture", "1.0.0", "set VALUE to 1\n");
+    std::fs::write(
+        root.join(manifest::LOCKFILE),
+        "module Fixture 1.0.0 ../../etc/passwd\n",
+    )
+    .expect("the lockfile should be writable");
+    let refused =
+        manifest::resolve_in(&root).expect_err("a traversing lockfile path is not honoured");
+    assert!(
+        refused.message().contains("escapes the registry root"),
+        "the resolve refuses the traversing path, got: {}",
+        refused.message()
+    );
+}
+
+/// A digest that is not a SHA-256 address is refused by line, like a bad version.
+#[test]
+fn edge_a_malformed_digest_is_refused_by_line() {
+    for (digest, expected) in [
+        ("sha256:nothex", "not a sha256"),
+        ("sha256:abc", "not a sha256"),
+        ("md5:00000000000000000000000000000000", "not a sha256"),
+        (
+            "sha256:ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789",
+            "not a sha256",
+        ),
+    ] {
+        let text = format!("module Fixture 1.0.0 modules/Fixture/1.0.0/Fixture.rb {digest}\n");
+        let message = manifest::parse_lockfile(&text)
+            .err()
+            .unwrap_or_else(|| panic!("'{digest}' should not parse"))
+            .message()
+            .to_string();
+        assert!(
+            message.contains(expected),
+            "'{digest}' should be refused saying '{expected}', got: {message}"
+        );
+        assert!(
+            message.contains("line 1"),
+            "'{digest}' should say which line, got: {message}"
+        );
+    }
+}
+
+/// An empty module file is still addressed: the empty byte string has a digest.
+///
+/// The "empty" edge of the matrix: a lock must not treat an empty module as
+/// "nothing to pin". Its address is the SHA-256 of zero bytes, and a later
+/// non-empty rewrite is an integrity failure, not a first resolve.
+#[test]
+fn edge_an_empty_module_file_is_still_content_addressed() {
+    let root = scratch("manifest_lockfile_empty_module");
+    manifest_file(
+        &root,
+        "name report\nversion 0.1.0\ndependency Fixture =1.0.0\n",
+    );
+    publish(&root, "Fixture", "1.0.0", "");
+
+    manifest::resolve_in(&root).expect("an empty module still resolves");
+    let written = std::fs::read_to_string(root.join(manifest::LOCKFILE))
+        .expect("the lockfile is written for an empty module");
+    assert!(
+        written.contains(&manifest::content_digest(b"")),
+        "an empty file is addressed by the digest of zero bytes, got:\n{written}"
+    );
+
+    std::fs::write(
+        root.join("modules")
+            .join("Fixture")
+            .join("1.0.0")
+            .join("Fixture.rb"),
+        "set VALUE to 1\n",
+    )
+    .expect("the module file should be writable");
+    let refused = manifest::resolve_in(&root)
+        .expect_err("an empty module that grew is not the module the lock pinned");
+    assert!(
+        refused.message().contains("integrity"),
+        "the change is refused as an integrity failure, got: {}",
+        refused.message()
+    );
+}
+
+/// A lock path that stays inside the root but disagrees with the resolution is
+/// refused by the path check, not left to the digest check.
+///
+/// The traversal test above is rejected by `parse_lockfile` before any resolve
+/// runs, so it cannot exercise the check that compares a well-formed path with
+/// the one the registry actually found. This one is well-formed and relative, so
+/// only the disagreement can refuse it.
+#[test]
+fn edge_a_lockfile_path_that_disagrees_with_the_resolution_is_refused() {
+    let root = scratch("manifest_lockfile_path_disagrees");
+    manifest_file(
+        &root,
+        "name report\nversion 0.1.0\ndependency Fixture =1.0.0\n",
+    );
+    let source = b"set VALUE to 1\n";
+    publish(&root, "Fixture", "1.0.0", "set VALUE to 1\n");
+    let digest = manifest::content_digest(source);
+    std::fs::write(
+        root.join(manifest::LOCKFILE),
+        format!("module Fixture 1.0.0 modules/Fixture/1.0.0/Elsewhere.rb {digest}\n"),
+    )
+    .expect("the lockfile should be writable");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("a lock path the manifest does not resolve to is not honoured");
+
+    assert!(
+        refused.message().contains("Fixture"),
+        "the refusal names the module, got: {}",
+        refused.message()
+    );
+    assert!(
+        refused.message().contains("Elsewhere.rb"),
+        "the refusal shows the path the lock recorded, got: {}",
+        refused.message()
+    );
+    assert!(
+        refused
+            .message()
+            .contains("modules/Fixture/1.0.0/Fixture.rb"),
+        "and the path this resolve found, got: {}",
+        refused.message()
+    );
+    assert!(
+        !refused.message().contains("integrity"),
+        "the path disagreement is refused before the digest is ever compared, got: {}",
+        refused.message()
+    );
+}
+
+/// A genuine four-field line round-trips through the writer and the parser.
+///
+/// A registry that cannot read module bytes has no address to write, so its lock
+/// is the legacy format: four fields, no digest. That format must still parse,
+/// which is what lets an old lockfile be read and diagnosed rather than rejected
+/// as malformed.
+#[test]
+fn the_legacy_four_field_lockfile_round_trips_without_a_digest() {
+    let registry = Memory::default().publish("Fixture", "1.0.0");
+    let resolution = resolve(
+        "name report\nversion 0.1.0\ndependency Fixture =1.0.0\n",
+        &registry,
+    );
+    let text = resolution.lockfile();
+    let module_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("module "))
+        .collect();
+    assert_eq!(
+        module_lines,
+        vec!["module Fixture 1.0.0 modules/Fixture/1.0.0/Fixture.rb"],
+        "a registry with no bytes to address writes the four-field legacy line"
+    );
+
+    let locked = manifest::parse_lockfile(&text).expect("the legacy four-field line parses");
+    assert_eq!(
+        locked,
+        vec![manifest::LockedModule {
+            name: "Fixture".to_string(),
+            version: Version::parse("1.0.0").unwrap(),
+            path: "modules/Fixture/1.0.0/Fixture.rb".to_string(),
+            digest: None,
+        }],
+        "the legacy line round-trips with no digest"
+    );
+}
+
+/// Stripping the digest from a lock does not disarm the integrity check.
+///
+/// A lock that omits the address the resolve can compute is refused, even when
+/// the module was also changed: otherwise deleting one field would let tampered
+/// bytes be re-blessed by the rewrite that follows the check.
+#[test]
+fn edge_a_lock_with_its_digest_stripped_is_refused() {
+    let root = scratch("manifest_lockfile_stripped_digest");
+    manifest_file(
+        &root,
+        "name report\nversion 0.1.0\ndependency Fixture =1.0.0\n",
+    );
+    publish(&root, "Fixture", "1.0.0", "set VALUE to 1\n");
+    manifest::resolve_in(&root).expect("the first resolve writes a digest");
+
+    std::fs::write(
+        root.join(manifest::LOCKFILE),
+        "module Fixture 1.0.0 modules/Fixture/1.0.0/Fixture.rb\n",
+    )
+    .expect("the lockfile should be writable");
+    std::fs::write(
+        root.join("modules")
+            .join("Fixture")
+            .join("1.0.0")
+            .join("Fixture.rb"),
+        "set VALUE to 999\n",
+    )
+    .expect("the module file should be writable");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("a lock stripped of its digest does not licence changed bytes");
+
+    assert!(
+        refused.message().contains("Fixture"),
+        "the refusal names the module, got: {}",
+        refused.message()
+    );
+    assert!(
+        refused.message().contains("digest"),
+        "the refusal names the missing digest, got: {}",
+        refused.message()
+    );
+    assert!(
+        refused.message().contains(manifest::LOCKFILE),
+        "and names the lockfile to delete to re-resolve, got: {}",
+        refused.message()
+    );
+}
+
+/// Editing a locked module's own manifest is refused by the same address.
+///
+/// The content digest must cover the module's `redblue.manifest` as well as its
+/// `.rb`: that manifest chooses the dependencies the module brings, so editing
+/// it could inject or re-point a dependency while the code bytes still hashed
+/// to the locked value. A digest over only the code would leave the dependency
+/// graph unpinned, which is what this test rules out.
+#[test]
+fn edge_a_tampered_module_manifest_is_refused_by_the_lock() {
+    let root = scratch("manifest_lockfile_tampered_manifest");
+    manifest_file(
+        &root,
+        "name report\nversion 0.1.0\ndependency Outer =1.0.0\n",
+    );
+    publish(&root, "Outer", "1.0.0", "set VALUE to 1\n");
+    publish(&root, "Inner", "1.0.0", "set INNER to 2\n");
+    let outer_manifest = root
+        .join("modules/Outer/1.0.0")
+        .join(manifest::MANIFEST_FILE);
+    std::fs::write(&outer_manifest, "name Outer\nversion 1.0.0\n")
+        .expect("the module manifest should be written");
+
+    manifest::resolve_in(&root).expect("the first resolve locks the code and the manifest");
+    let locked = std::fs::read_to_string(root.join(manifest::LOCKFILE))
+        .expect("the first resolve writes a lockfile");
+
+    std::fs::write(
+        &outer_manifest,
+        "name Outer\nversion 1.0.0\ndependency Inner =1.0.0\n",
+    )
+    .expect("the module manifest should be writable");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("a module manifest changed under the lock is not re-blessed");
+
+    assert!(
+        refused.message().contains("Outer"),
+        "the refusal names the module whose manifest moved, got: {}",
+        refused.message()
+    );
+    assert!(
+        refused.message().contains("integrity"),
+        "the refusal is an integrity failure, got: {}",
+        refused.message()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(manifest::LOCKFILE)).ok(),
+        Some(locked),
+        "a refused resolve writes nothing: the lock it could not honour is still there"
+    );
+}
+
+/// Deleting an entire `module ...` line is refused like deleting its digest.
+///
+/// The check used to walk only the lines the lockfile held, so a module whose
+/// line was removed looked like a newly added dependency and the rewrite that
+/// followed re-blessed it. A lock is the whole graph, and a resolved module the
+/// lock does not name is a disagreement.
+#[test]
+fn edge_a_deleted_lockfile_line_is_refused_for_a_resolved_module() {
+    let root = scratch("manifest_lockfile_deleted_line");
+    manifest_file(
+        &root,
+        "name report\nversion 0.1.0\ndependency Fixture =1.0.0\ndependency SuiteKit =1.0.0\n",
+    );
+    publish(&root, "Fixture", "1.0.0", "set VALUE to 1\n");
+    publish(&root, "SuiteKit", "1.0.0", "set SUITE to 1\n");
+    manifest::resolve_in(&root).expect("the first resolve locks both modules");
+    let locked = std::fs::read_to_string(root.join(manifest::LOCKFILE))
+        .expect("the first resolve writes a lockfile");
+    assert!(
+        locked.contains("module SuiteKit "),
+        "the fixture locks SuiteKit"
+    );
+
+    let without_suite = format!(
+        "{}\n",
+        locked
+            .lines()
+            .filter(|line| !line.starts_with("module SuiteKit "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    std::fs::write(root.join(manifest::LOCKFILE), &without_suite)
+        .expect("the lockfile should be writable");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("removing a module line is not a licence to re-bless the module");
+
+    assert!(
+        refused.message().contains("SuiteKit"),
+        "the refusal names the module the lock no longer records, got: {}",
+        refused.message()
+    );
+    assert!(
+        refused.message().contains(manifest::LOCKFILE),
+        "and names the lockfile to delete to re-resolve, got: {}",
+        refused.message()
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(manifest::LOCKFILE)).ok(),
+        Some(without_suite),
+        "a refused resolve writes nothing: the shortened lock is still there"
+    );
 }

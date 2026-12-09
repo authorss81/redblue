@@ -59,9 +59,11 @@
 //! rather than in a [`Span`], because a span is rendered as a caret against the
 //! program being run and a manifest is a second file. See [`Manifest::parse`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result, Span};
 
@@ -70,6 +72,42 @@ pub const MANIFEST_FILE: &str = "redblue.manifest";
 
 /// The file a resolution writes.
 pub const LOCKFILE: &str = "redblue.lock";
+
+/// The content address of `bytes`: the lockfile's integrity pin.
+///
+/// SHA-256 in the `sha256:<lowercase-hex>` form the rest of the toolchain
+/// already uses for downloaded artifacts. The digest is what makes a lock a
+/// statement about *contents* rather than about a name and a version: the same
+/// path re-read after its bytes changed no longer matches the address that was
+/// locked, so a tampered module is refused instead of run.
+pub fn content_digest(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+/// The content address of a module: its code and, when it publishes one, the
+/// manifest that chooses the dependencies it brings.
+///
+/// A module's `redblue.manifest` is not a comment on its code. It selects the
+/// dependency graph the module pulls in, so a lock that pinned only the `.rb`
+/// file could be made to run a different set of modules by editing that
+/// manifest while the code digest still verified. With a manifest present the
+/// digest covers both files, each length-prefixed below a domain tag so neither
+/// can be shifted into the other. Without a manifest the digest is the plain
+/// address of the code, so a module that publishes no manifest keeps the address
+/// its `.rb` bytes already had.
+fn module_digest(contents: &[u8], manifest: Option<&str>) -> String {
+    let Some(manifest) = manifest else {
+        return content_digest(contents);
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"redblue module\0");
+    hasher.update((contents.len() as u64).to_le_bytes());
+    hasher.update(contents);
+    hasher.update(b"\0manifest\0");
+    hasher.update((manifest.len() as u64).to_le_bytes());
+    hasher.update(manifest.as_bytes());
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
 
 /// How many dependencies one resolution will look at, counting a dependency
 /// that has already been resolved.
@@ -595,6 +633,20 @@ pub trait Registry {
     /// one.
     fn module_manifest(&self, name: &str, version: &Version) -> Option<String>;
 
+    /// The bytes of the module file `name` at `version`, if this registry can
+    /// read them.
+    ///
+    /// The default is `None`: an in-memory registry that only answers which
+    /// version is where has no bytes to address, so its resolutions carry no
+    /// digest. [`DirRegistry`] reads the file it names, which is what makes a
+    /// lockfile written from disk content-addressed and a later resolve able to
+    /// refuse a module whose contents moved. The address also covers the
+    /// module's manifest when it publishes one, because that file chooses the
+    /// dependencies the module brings.
+    fn module_contents(&self, _name: &str, _version: &Version) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Directory entries under `name` that are shaped like a version but are
     /// not one, so a resolve can name what it could not read instead of
     /// silently treating the module as unpublished.
@@ -617,6 +669,12 @@ pub struct ResolvedModule {
     pub version: Version,
     /// The file that version is at, relative to the registry root.
     pub path: String,
+    /// The content address of the module, when the registry could read its
+    /// bytes: `sha256:<hex>`. It covers the module file and, when the module
+    /// publishes one, its `redblue.manifest`, because that manifest chooses the
+    /// dependency graph the module brings. What the lockfile pins and what a
+    /// later resolve checks the module against.
+    pub digest: Option<String>,
     /// What asked for it, for the message when two things asked for different
     /// versions of it.
     pub required_by: String,
@@ -660,9 +718,14 @@ impl Resolution {
         );
         for module in self.modules.values() {
             text.push_str(&format!(
-                "module {} {} {}\n",
+                "module {} {} {}",
                 module.name, module.version, module.path
             ));
+            if let Some(digest) = &module.digest {
+                text.push(' ');
+                text.push_str(digest);
+            }
+            text.push('\n');
         }
         text
     }
@@ -678,6 +741,15 @@ pub struct LockedModule {
     pub version: Version,
     /// The file that version is at, relative to the root.
     pub path: String,
+    /// The content address the lock recorded, when the line carries one.
+    ///
+    /// A lockfile written before digests existed has four fields and no
+    /// address; it still parses so an old file can be read and diagnosed rather
+    /// than rejected as malformed. A resolve that can compute the module's own
+    /// address refuses a line that omits it, because accepting the line would
+    /// let deleting the digest disable the integrity check. A line with a
+    /// digest is checked against the module's current bytes and its manifest.
+    pub digest: Option<String>,
 }
 
 /// The lockfile `text` holds.
@@ -712,11 +784,11 @@ pub fn parse_lockfile(text: &str) -> Result<Vec<LockedModule>> {
                 Span::unknown(),
             ));
         }
-        if fields.len() != 4 {
+        if fields.len() != 4 && fields.len() != 5 {
             return Err(Error::Runtime(
                 format!(
                     "{LOCKFILE} line {number}: '{line}' is not a complete module line: it takes \
-                     a name, a version and a path, and it carries {}",
+                     a name, a version, a path and optionally a content digest, and it carries {}",
                     fields.len().saturating_sub(1)
                 ),
                 Span::unknown(),
@@ -729,13 +801,77 @@ pub fn parse_lockfile(text: &str) -> Result<Vec<LockedModule>> {
                 Span::unknown(),
             )
         })?;
+        check_locked_path(fields[3], fields[1], number)?;
+        let digest = match fields.get(4) {
+            Some(digest) => Some(check_locked_digest(digest, fields[1], number)?),
+            None => None,
+        };
         locked.push(LockedModule {
             name: fields[1].to_string(),
             version,
             path: fields[3].to_string(),
+            digest,
         });
     }
     Ok(locked)
+}
+
+/// Refuses a lockfile path that leaves the root it is relative to.
+///
+/// The path is text a lockfile can carry from anywhere, so it is not trusted as
+/// a filesystem path: a resolve reads a module by the path its registry
+/// resolved, and a lockfile that records `../../etc/passwd` is a lockfile that
+/// disagrees with the resolution. Rejecting it as a malformed line — before it
+/// is ever joined to a root — keeps a tampered lock from reaching outside the
+/// project.
+fn check_locked_path(path: &str, name: &str, number: usize) -> Result<()> {
+    if path.is_empty() {
+        return Err(Error::Runtime(
+            format!(
+                "{LOCKFILE} line {number}: module '{name}' names no path; a lockfile line has to \
+                 name the file the module is at"
+            ),
+            Span::unknown(),
+        ));
+    }
+    let escapes = Path::new(path).components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+        )
+    });
+    if Path::new(path).is_absolute() || escapes {
+        return Err(Error::Runtime(
+            format!(
+                "{LOCKFILE} line {number}: module '{name}' has path '{path}', which escapes the \
+                 registry root; a lockfile path is relative and stays inside it"
+            ),
+            Span::unknown(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a content digest that is not a `sha256:<64 hex>` address.
+///
+/// The digest is compared against [`content_digest`]'s output, so a line that
+/// does not even have that shape is a malformed lockfile rather than an
+/// integrity mismatch to be diagnosed later.
+fn check_locked_digest(digest: &str, name: &str, number: usize) -> Result<String> {
+    let hex_part = digest.strip_prefix("sha256:").unwrap_or("");
+    let lowercase_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+    if hex_part.len() != 64 || !hex_part.bytes().all(lowercase_hex) {
+        return Err(Error::Runtime(
+            format!(
+                "{LOCKFILE} line {number}: module '{name}' has content digest '{digest}', which is \
+                 not a sha256:<64 hexadecimal characters> address"
+            ),
+            Span::unknown(),
+        ));
+    }
+    Ok(digest.to_string())
 }
 
 /// Settles every pin in `manifest`, and the pins of the modules it pulls in.
@@ -885,10 +1021,20 @@ fn resolve_with_language_checks(
             ));
         };
 
+        // A module's own manifest chooses the dependency graph it brings, so
+        // it is part of the module's content address: a lock that pinned only
+        // the `.rb` file would let an edited manifest inject or re-point
+        // dependencies while the code digest still verified. Read it once and
+        // use the same text for the address and for the resolution.
+        let module_manifest_text = registry.module_manifest(&dependency.name, &chosen);
         let mut resolved = ResolvedModule {
             name: dependency.name.clone(),
             version: chosen,
             path,
+            digest: registry
+                .module_contents(&dependency.name, &chosen)
+                .as_deref()
+                .map(|contents| module_digest(contents, module_manifest_text.as_deref())),
             required_by: format!(
                 "{} (required by {})",
                 dependency.requirement.describe(),
@@ -900,7 +1046,7 @@ fn resolve_with_language_checks(
         // A module brings its own dependencies in with it, and they are
         // resolved by the same loop, so they are checked against everything
         // already settled rather than only against each other.
-        if let Some(text) = registry.module_manifest(&dependency.name, &chosen) {
+        if let Some(text) = module_manifest_text {
             let label = format!("{} {}", dependency.name, chosen);
             let module_manifest = Manifest::parse(&text, &label)?;
             if check_module_language {
@@ -1169,6 +1315,10 @@ impl Registry for DirRegistry {
         fs::read_to_string(self.module_dir(name, version).join(MANIFEST_FILE)).ok()
     }
 
+    fn module_contents(&self, name: &str, version: &Version) -> Option<Vec<u8>> {
+        fs::read(self.module_dir(name, version).join(format!("{name}.rb"))).ok()
+    }
+
     fn malformed_versions(&self, name: &str) -> Vec<String> {
         let Ok(entries) = fs::read_dir(self.root.join("modules").join(name)) else {
             return Vec::new();
@@ -1351,27 +1501,120 @@ fn check_lockfile(root: &Path, resolution: &Resolution) -> Result<()> {
         }
     };
 
-    for locked in parse_lockfile(&text)? {
-        let disagreement = match resolution.module(&locked.name) {
-            Some(module) if module.version == locked.version => continue,
-            Some(module) => format!(
-                "it is locked at {} and this manifest resolves it to {}",
-                locked.version, module.version
-            ),
-            None => format!(
-                "it is locked at {} and this manifest does not resolve it at all",
-                locked.version
-            ),
+    let locked_modules = parse_lockfile(&text)?;
+    for locked in &locked_modules {
+        let Some(module) = resolution.module(&locked.name) else {
+            return Err(Error::Runtime(
+                format!(
+                    "Cannot honour '{LOCKFILE}': module '{}' disagrees with the resolution — \
+                     it is locked at {} and this manifest does not resolve it at all. The world \
+                     moved under the lock; delete '{LOCKFILE}' to resolve again against what is \
+                     published now",
+                    locked.name, locked.version
+                ),
+                Span::unknown(),
+            ));
         };
-        return Err(Error::Runtime(
-            format!(
-                "Cannot honour '{LOCKFILE}': module '{}' disagrees with the resolution — \
-                 {disagreement}. The world moved under the lock; delete '{LOCKFILE}' to resolve \
-                 again against what is published now",
-                locked.name
-            ),
-            Span::unknown(),
-        ));
+        if module.version != locked.version {
+            return Err(Error::Runtime(
+                format!(
+                    "Cannot honour '{LOCKFILE}': module '{}' disagrees with the resolution — \
+                     it is locked at {} and this manifest resolves it to {}. The world moved \
+                     under the lock; delete '{LOCKFILE}' to resolve again against what is \
+                     published now",
+                    locked.name, locked.version, module.version
+                ),
+                Span::unknown(),
+            ));
+        }
+        if module.path != locked.path {
+            return Err(Error::Runtime(
+                format!(
+                    "Cannot honour '{LOCKFILE}': module '{}' disagrees with the resolution — \
+                     it is locked at path '{}' and this manifest resolves it to '{}'. A lock \
+                     path cannot point somewhere the manifest does not; delete '{LOCKFILE}' to \
+                     resolve again",
+                    locked.name, locked.path, module.path
+                ),
+                Span::unknown(),
+            ));
+        }
+        // A lock that carries an address must match the module's current bytes:
+        // the version is the same and the path is the same, but the code is not.
+        // A lock line that omits an address the resolve can compute is refused
+        // rather than re-blessed, because otherwise deleting the digest would
+        // disarm the very check this lock exists for. Only when neither side has
+        // an address is there nothing to verify, which is a registry that cannot
+        // read module bytes at all.
+        match (&locked.digest, &module.digest) {
+            (Some(locked_digest), Some(actual_digest)) => {
+                if locked_digest != actual_digest {
+                    return Err(Error::Runtime(
+                        format!(
+                            "Cannot honour '{LOCKFILE}': module '{}' failed its integrity check — \
+                             the lock records {locked_digest}, but the module's contents now hash \
+                             to {actual_digest}. The package was modified after it was locked; \
+                             delete '{LOCKFILE}' to resolve again only after confirming the change",
+                            locked.name
+                        ),
+                        Span::unknown(),
+                    ));
+                }
+            }
+            (Some(locked_digest), None) => {
+                return Err(Error::Runtime(
+                    format!(
+                        "Cannot honour '{LOCKFILE}': cannot verify contents of module '{}' — the \
+                         lock records {locked_digest}, but the module's contents could not be read \
+                         to check it. Refusing to run unverified code; delete '{LOCKFILE}' to \
+                         resolve again against what is readable now",
+                        locked.name
+                    ),
+                    Span::unknown(),
+                ));
+            }
+            (None, Some(actual_digest)) => {
+                return Err(Error::Runtime(
+                    format!(
+                        "Cannot honour '{LOCKFILE}': module '{}' has no content digest in the lock, \
+                         so its contents cannot be verified against the address this resolve \
+                         computed ({actual_digest}). A lock line stripped of its digest is not a \
+                         licence to run changed bytes; delete '{LOCKFILE}' to lock the current \
+                         contents",
+                        locked.name
+                    ),
+                    Span::unknown(),
+                ));
+            }
+            (None, None) => {}
+        }
+    }
+
+    // A lock is the whole graph, not a subset of it. Deleting a `module ...`
+    // line makes its module look newly added, and the rewrite that follows this
+    // check would re-bless the changed bytes, so an absent line is the same
+    // disagreement as an absent digest field. A lockfile with no module lines
+    // at all is treated as the documented escape: deleting the lock (or leaving
+    // only its header) means re-resolve against what is published now.
+    if !locked_modules.is_empty() {
+        let locked_names: BTreeSet<&str> = locked_modules
+            .iter()
+            .map(|locked| locked.name.as_str())
+            .collect();
+        for module in resolution.modules() {
+            if !locked_names.contains(module.name.as_str()) {
+                return Err(Error::Runtime(
+                    format!(
+                        "Cannot honour '{LOCKFILE}': module '{}' disagrees with the resolution — \
+                         this manifest resolves it at {} but the lock does not record it. A lock \
+                         line cannot be removed to re-bless the graph it no longer names; delete \
+                         '{LOCKFILE}' to resolve again",
+                        module.name, module.version
+                    ),
+                    Span::unknown(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1678,4 +1921,84 @@ pub fn pinned_module_path(name: &str) -> Result<Option<String>> {
 /// be in.
 pub fn pinned_module_path_in(root: &Path, name: &str) -> Result<Option<String>> {
     Pins::for_running(root).module(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A registry that knows where a module lives but cannot hand back its
+    /// bytes: the fail-closed case for a lock that records a digest.
+    struct NoBytes;
+
+    impl Registry for NoBytes {
+        fn versions(&self, _name: &str) -> Vec<Version> {
+            vec![Version::parse("1.0.0").expect("a fixture version")]
+        }
+
+        fn module_path(&self, name: &str, version: &Version) -> Option<String> {
+            Some(format!("modules/{name}/{version}/{name}.rb"))
+        }
+
+        fn module_manifest(&self, _name: &str, _version: &Version) -> Option<String> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_lock_digest_that_cannot_be_verified_is_refused() {
+        let manifest = parse_manifest("name report\nversion 0.1.0\ndependency Fixture =1.0.0\n")
+            .expect("the fixture manifest parses");
+        let resolution = resolve(&manifest, &NoBytes).expect("the fixture resolves");
+        assert!(
+            resolution
+                .module("Fixture")
+                .expect("Fixture should resolve")
+                .digest
+                .is_none(),
+            "this registry has no bytes to address"
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("rb-manifest-unverifiable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("the scratch directory is creatable");
+        let recorded = format!("sha256:{}", "0".repeat(64));
+        fs::write(
+            dir.join(LOCKFILE),
+            format!("module Fixture 1.0.0 modules/Fixture/1.0.0/Fixture.rb {recorded}\n"),
+        )
+        .expect("the lockfile is writable");
+
+        let error = check_lockfile(&dir, &resolution)
+            .expect_err("a lock digest with no readable bytes is not honoured");
+        assert!(
+            error.message().contains("could not be read"),
+            "the refusal says the contents could not be read, got: {}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("Fixture"),
+            "the refusal names the module, got: {}",
+            error.message()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_lockfile_path_is_refused_as_missing_not_escaping() {
+        let message = check_locked_path("", "Fixture", 1)
+            .expect_err("an empty path names no file")
+            .message()
+            .to_string();
+        assert!(
+            message.contains("names no path"),
+            "the empty path has its own diagnosis, got: {message}"
+        );
+        assert!(
+            !message.contains("escapes the registry root"),
+            "an empty path is not reported as escaping, got: {message}"
+        );
+    }
 }
