@@ -597,6 +597,11 @@ pub struct Vm {
     /// life of the VM and never restored by `try`, so a caught error cannot buy
     /// a program more budget.
     steps: usize,
+    /// A countdown to the next mid-run cycle-collection check. A long-running
+    /// loop that builds and drops a cycle each turn must not pin every dropped
+    /// cycle until the run returns; see
+    /// [`crate::value::CYCLE_COLLECTION_INTERVAL`].
+    cycle_countdown: usize,
     max_steps: usize,
     /// The per-loop iteration cap, applied afresh to every loop so nesting does
     /// not multiply it.
@@ -908,6 +913,7 @@ impl Vm {
             frame_writes: Vec::new(),
             max_call_depth: resolve_max_call_depth(),
             steps: 0,
+            cycle_countdown: crate::value::CYCLE_COLLECTION_INTERVAL,
             max_steps: resolve_max_steps(),
             max_iterations: resolve_max_iterations(),
             loop_depth: 0,
@@ -988,6 +994,9 @@ impl Vm {
     /// none — a watcher is not itself watched), its question flag, and its
     /// budgets.
     pub fn observe_bindings(&mut self, scopes: &[CapturedScope], globals: &HashMap<String, Value>) {
+        // The stack is replaced wholesale, so whatever it held is released here
+        // exactly as a frame return would release it.
+        self.truncate_locals(0);
         self.locals = scopes.to_vec();
         self.globals = globals.clone();
         self.statement_depth = 0;
@@ -1260,7 +1269,7 @@ impl Vm {
         // turn failed part way through: a scope left behind keeps the loop's
         // variable alive for the rest of the program, and it is a different
         // variable for every one of those turns.
-        self.locals.truncate(scope_base);
+        self.truncate_locals(scope_base);
         let signal = outcome?;
         // The signal was this turn's loop to act on and it has been handed over,
         // so nothing outside this turn may find it still pending.
@@ -1909,12 +1918,12 @@ impl Vm {
         self.run_statements(program)
     }
 
-    /// The statements, without the printing [`Vm::run`] does afterwards.
+    /// The statements, without the printing or the collection [`Vm::run`] does.
     ///
     /// Split out so the two entry points cannot disagree about what a program
     /// *does* — a failure returns here in both, before any output is emitted,
     /// exactly as it did when [`Vm::run`] returned straight from the loop.
-    fn run_statements(&mut self, program: &Program) -> Result<Value> {
+    fn run_statements_uncollected(&mut self, program: &Program) -> Result<Value> {
         // The program's own manifest is checked before it runs, whatever its
         // statements are. An import in a branch that is never taken, or a
         // statement that fails first, must not let an out-of-range program
@@ -1957,8 +1966,29 @@ impl Vm {
         self.locals.push(CapturedScope::new());
     }
 
+    /// Drops the innermost local scope, noting each value it held.
+    ///
+    /// A function frame or a loop turn can be the only thing keeping a cycle
+    /// alive. Dropping its scope is the moment that cycle becomes garbage, so
+    /// the values are offered to [`crate::value::note_released_value`] before
+    /// they are dropped; otherwise the end-of-run pass would see no candidate
+    /// and skip exactly the graph this scope just made unreachable.
     fn pop_scope(&mut self) {
-        self.locals.pop();
+        if let Some(scope) = self.locals.pop() {
+            for value in scope.values() {
+                crate::value::note_released_value(value);
+            }
+        }
+    }
+
+    /// Drops local scopes down to `base`, noting what each one released.
+    ///
+    /// Truncation is how every frame and loop leaves its scopes, including on a
+    /// failing path, so it goes through the same release note as a single pop.
+    fn truncate_locals(&mut self, base: usize) {
+        while self.locals.len() > base {
+            self.pop_scope();
+        }
     }
 
     /// Builds the function value for a declaration, closing over every local
@@ -1979,6 +2009,15 @@ impl Vm {
         )))
     }
 
+    /// Runs `program` and collects unreachable cycle-capable values afterwards.
+    ///
+    /// Collection runs on both `Ok` and `Err`: a run that fails after creating
+    /// an unreachable cycle must not leave it for a later host call. Wrapping
+    /// the whole result keeps an `Ok` value alive across the walk as a root.
+    fn run_statements(&mut self, program: &Program) -> Result<Value> {
+        crate::value::collect_then(self.run_statements_uncollected(program))
+    }
+
     fn get_var(&self, name: &str) -> Option<Value> {
         self.get_var_ref(name).cloned()
     }
@@ -1991,10 +2030,10 @@ impl Vm {
     pub(crate) fn set_global_binding(&mut self, name: &str, value: Option<Value>) {
         match value {
             Some(value) => {
-                self.globals.insert(name.to_string(), value);
+                crate::value::note_released_optional(self.globals.insert(name.to_string(), value));
             }
             None => {
-                self.globals.remove(name);
+                crate::value::note_released_optional(self.globals.remove(name));
             }
         }
     }
@@ -2138,7 +2177,7 @@ impl Vm {
 
     fn set_global(&mut self, name: String, value: Value) {
         self.record_global(&name);
-        self.globals.insert(name, value);
+        crate::value::note_released_optional(self.globals.insert(name, value));
     }
 
     fn record_module(&mut self, name: &str) {
@@ -2290,7 +2329,10 @@ impl Vm {
     fn set_var(&mut self, name: &str, value: Value) -> Result<()> {
         for scope in self.locals.iter_mut().rev() {
             if scope.contains_key(name) {
-                scope.insert(name.to_string(), value);
+                // A local rebind can release the last handle to a cycle just as
+                // a global rebind can, so the displaced value is noted before
+                // it drops.
+                crate::value::note_released_optional(scope.insert(name.to_string(), value));
                 return Ok(());
             }
         }
@@ -2300,7 +2342,7 @@ impl Vm {
             // exists to draw. A name already held by an enclosing scope is
             // still that scope's, which the loop above has already answered.
             if let Some(scope) = self.locals.last_mut() {
-                scope.insert(name.to_string(), value);
+                crate::value::note_released_optional(scope.insert(name.to_string(), value));
             }
             return Ok(());
         }
@@ -2319,7 +2361,10 @@ impl Vm {
 
     fn declare(&mut self, name: &str) {
         if let Some(scope) = self.locals.last_mut() {
-            scope.insert(name.to_string(), Value::Nothing());
+            // A declaration that names something already bound in the scope
+            // replaces that binding with `nothing`; note what it displaced so a
+            // cycle reachable only through it still marks a candidate.
+            crate::value::note_released_optional(scope.insert(name.to_string(), Value::Nothing()));
         }
     }
 
@@ -2340,6 +2385,15 @@ impl Vm {
         // raised would make every later statement look nested inside it.
         self.statement_depth -= 1;
         self.current_span = previous_span;
+        // A loop can build and drop a cycle on every turn, so waiting for the
+        // run to return would keep each dropped cycle alive for the whole run.
+        // Check on a cadence instead; `collect_then` consumes the candidate
+        // flag and does nothing when the work since the last check made none.
+        self.cycle_countdown -= 1;
+        if self.cycle_countdown == 0 {
+            self.cycle_countdown = crate::value::CYCLE_COLLECTION_INTERVAL;
+            crate::value::collect_then(());
+        }
         result
     }
 
@@ -3006,7 +3060,7 @@ impl Vm {
             None => Ok(()),
         }
         .and_then(|()| self.run_block(catch_body));
-        self.locals.truncate(scope_base);
+        self.truncate_locals(scope_base);
         outcome?;
         Ok(())
     }
@@ -3774,7 +3828,7 @@ impl Vm {
             self.loop_depth = caller_loop_depth;
             self.loop_control = caller_loop_control;
             self.return_value = caller_return;
-            self.locals.truncate(caller_depth);
+            self.truncate_locals(caller_depth);
             self.frame_scope_base = caller_scope_base;
             self.frame_writes.pop();
             self.call_stack.pop();
@@ -3794,7 +3848,7 @@ impl Vm {
         self.return_value = caller_return;
         // Truncated rather than popped one at a time, so the stack is balanced
         // even when the body failed part way through and left a scope behind.
-        self.locals.truncate(caller_depth);
+        self.truncate_locals(caller_depth);
         self.frame_scope_base = caller_scope_base;
         self.frame_writes.pop();
         self.call_stack.pop();
@@ -4019,5 +4073,114 @@ classify({})
             error.message().contains("Division by zero"),
             "the loop return's failure should name the division, not be swallowed: {error:?}"
         );
+    }
+
+    /// Builds a record whose `self` field holds a closure that captures the
+    /// record again, and returns a weak handle to the record's field storage so
+    /// a test can tell whether the cycle was actually freed.
+    fn self_cycle_record() -> (Value, std::sync::Weak<Fields>) {
+        let record = Value::record(Fields::new());
+        let watch = Arc::downgrade(match record.kind() {
+            ValueKind::Record(fields) => fields,
+            other => panic!("expected a record, got {other:?}"),
+        });
+        let mut captured = Fields::new();
+        captured.insert("record".to_string(), record.clone());
+        let closure = Value::Function(Box::new(FunctionValue::new(
+            "self_cycle".to_string(),
+            Vec::new(),
+            FunctionBody::Statements(Arc::new(Vec::<Stmt>::new())),
+            Arc::new(vec![captured]),
+        )));
+        let fields = Arc::as_ptr(match record.kind() {
+            ValueKind::Record(fields) => fields,
+            other => panic!("expected a record, got {other:?}"),
+        }) as *mut Fields;
+        // SAFETY: the test is single-threaded and the map is not borrowed across
+        // the call. Writing through the owned map closes the cycle on the node
+        // the closure captured; `set_field` would copy the map and leave the
+        // closure pointing at the pre-copy node.
+        unsafe {
+            (*fields).insert("self".to_string(), closure);
+        }
+        (record, watch)
+    }
+
+    #[test]
+    fn edge_a_cycle_released_only_by_a_loop_scope_is_collected_at_run_end() {
+        let (record, watch) = self_cycle_record();
+        let mut vm = Vm::new();
+
+        // The loop turn binds the only outside handle in its own scope and ends
+        // without touching a global, so truncating that scope is the sole
+        // release the end-of-run pass has to notice.
+        vm.run_iteration(Some("item"), Some(record), &[])
+            .expect("the loop turn should run");
+        vm.run(&Program {
+            statements: Vec::new(),
+        })
+        .expect("the empty program should run");
+
+        assert!(
+            watch.upgrade().is_none(),
+            "the end-of-run pass must reclaim a cycle whose last handle was a loop scope slot"
+        );
+    }
+
+    #[test]
+    fn edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence() {
+        let (record, watch) = self_cycle_record();
+        let mut vm = Vm::new();
+        vm.set_global_binding("box", Some(record));
+
+        // The first statement drops the cycle's only outside binding; the rest
+        // are trivial statements that carry the run past the mid-run cadence.
+        // Executing them one at a time mirrors the loop `run` drives, so a
+        // collection observed here happens *during* the run, not in the
+        // end-of-run pass that wraps it.
+        let mut source = String::from("set box to nothing\nset n to 0\n");
+        for _ in 0..crate::value::CYCLE_COLLECTION_INTERVAL {
+            source.push_str("set n to n + 1\n");
+        }
+        let tokens = crate::lexer::Lexer::tokenize(&source).expect("source lexes");
+        let program = crate::parser::parse(tokens).expect("source parses");
+
+        let mut collected_mid_run = false;
+        for statement in &program.statements {
+            vm.execute_statement(statement)
+                .expect("the statement should run");
+            if watch.upgrade().is_none() {
+                collected_mid_run = true;
+                break;
+            }
+        }
+
+        assert!(
+            collected_mid_run,
+            "a cycle dropped inside a run must be reclaimed by the mid-run cadence, not only at return"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "cycle storage is gone")]
+    fn edge_a_mid_run_collected_cycle_cannot_be_revived() {
+        let (record, watch) = self_cycle_record();
+        let mut vm = Vm::new();
+        vm.set_global_binding("box", Some(record));
+
+        // Run the whole statement list by hand so only the mid-run cadence can
+        // have collected the dropped cycle; there is no end-of-run pass here.
+        let mut source = String::from("set box to nothing\nset n to 0\n");
+        for _ in 0..crate::value::CYCLE_COLLECTION_INTERVAL {
+            source.push_str("set n to n + 1\n");
+        }
+        let tokens = crate::lexer::Lexer::tokenize(&source).expect("source lexes");
+        let program = crate::parser::parse(tokens).expect("source parses");
+        for statement in &program.statements {
+            vm.execute_statement(statement)
+                .expect("the statement should run");
+        }
+
+        let _revived = watch.upgrade().expect("cycle storage is gone");
     }
 }
