@@ -75,9 +75,14 @@ pub use value::{
 /// consulting the program's own manifest and the rest consulting the working
 /// directory's.
 pub fn run_file(path: &str) -> Result<(), Error> {
+    run_file_with_profile(path, stdlib::StdlibProfile::Full)
+}
+
+/// [`run_file`] binding `profile`'s standard library.
+pub fn run_file_with_profile(path: &str, profile: stdlib::StdlibProfile) -> Result<(), Error> {
     let source = fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))?;
 
-    run_source_in(&source, root_of(path))
+    run_source_in_with_profile(&source, root_of(path), profile)
 }
 
 /// The directory a program at `path` resolves its dependencies from: the one
@@ -96,12 +101,20 @@ fn root_of(path: &str) -> &Path {
 /// Runs `path` and, when it fails, renders the source line and caret for the
 /// failure next to the message.
 fn run_file_with_diagnostic(path: &str) -> std::result::Result<(), String> {
+    run_file_with_diagnostic_and_profile(path, stdlib::StdlibProfile::Full)
+}
+
+fn run_file_with_diagnostic_and_profile(
+    path: &str,
+    profile: stdlib::StdlibProfile,
+) -> std::result::Result<(), String> {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(e) => return Err(Error::Io(e.to_string()).to_string()),
     };
 
-    run_source_in(&source, root_of(path)).map_err(|e| e.render(&source, Some(path)))
+    run_source_in_with_profile(&source, root_of(path), profile)
+        .map_err(|e| e.render(&source, Some(path)))
 }
 
 fn report(rendered: &str) -> ! {
@@ -120,12 +133,27 @@ pub fn run_source(source: &str) -> Result<(), Error> {
 /// a test, a host embedding the interpreter — can still be resolved against the
 /// manifest that belongs to it rather than against wherever the process is.
 pub fn run_source_in(source: &str, root: &Path) -> Result<(), Error> {
+    run_source_in_with_profile(source, root, stdlib::StdlibProfile::Full)
+}
+
+/// [`run_source_in`] binding `profile`'s standard library.
+///
+/// The analyzer still knows every name the language publishes, so a call into a
+/// module the profile omits reaches the VM and is refused there by the module's
+/// name. That is the clearer failure: `Unknown variable 'csv'` would blame the
+/// program for a name the language has, and leave the profile selection that
+/// took it away unmentioned.
+pub fn run_source_in_with_profile(
+    source: &str,
+    root: &Path,
+    profile: stdlib::StdlibProfile,
+) -> Result<(), Error> {
     logging::reset();
     let tokens = Lexer::tokenize(source)?;
     let ast = parser::parse(tokens)?;
     analyzer::analyze_in(&ast, root)?;
 
-    let (_vm, result) = interpreter::run_isolated_in(&ast, root);
+    let (_vm, result) = interpreter::run_isolated_in_with_profile(&ast, root, profile);
     result.map(|_| ())
 }
 
@@ -142,6 +170,19 @@ pub fn run_source_value(source: &str) -> Result<Value, Error> {
 
 /// [`run_source_value`] against `root` — see [`run_source_in`].
 pub fn run_source_value_in(source: &str, root: &Path) -> Result<Value, Error> {
+    run_source_value_in_with_profile(source, root, stdlib::StdlibProfile::Full)
+}
+
+/// [`run_source_value_in`] binding `profile`'s standard library.
+///
+/// The value-returning counterpart of [`run_source_in_with_profile`]: it runs
+/// through the analyzer, so a call into a module the profile omits is refused,
+/// and returns what the program evaluated to rather than only whether it ran.
+pub fn run_source_value_in_with_profile(
+    source: &str,
+    root: &Path,
+    profile: stdlib::StdlibProfile,
+) -> Result<Value, Error> {
     // A program starts from the documented defaults. The configuration is
     // thread-local: this reset reaches the inline wasm path, and the interpreter
     // resets again on the thread it actually runs the program on, so a native
@@ -152,7 +193,7 @@ pub fn run_source_value_in(source: &str, root: &Path) -> Result<Value, Error> {
     let ast = parser::parse(tokens)?;
     analyzer::analyze_in(&ast, root)?;
 
-    let (_vm, result) = interpreter::run_isolated_in(&ast, root);
+    let (_vm, result) = interpreter::run_isolated_in_with_profile(&ast, root, profile);
     result
 }
 
@@ -570,6 +611,44 @@ pub fn run_cli() {
             if let Err(message) = bootstrap_args(&args[2..]) {
                 eprintln!("Error: {}", message);
                 process::exit(1);
+            }
+        }
+        // `rb run --profile <core|full> <file> [args...]` — select the standard
+        // library profile before running. Kept ahead of the general `run` arm,
+        // which would otherwise read `--profile` as the file to run. An unknown
+        // profile is refused here rather than falling through to the default,
+        // because a typo must not silently bind modules the caller meant to omit.
+        n if n >= 4 && args[1] == "run" && args[2] == "--profile" => {
+            if n < 5 {
+                eprintln!("Error: `rb run --profile` needs a profile and a file");
+                process::exit(1);
+            }
+            match stdlib::StdlibProfile::parse(&args[3]) {
+                Ok(profile) => {
+                    runtime::set_program_args(args[5..].to_vec());
+                    if let Err(rendered) = run_file_with_diagnostic_and_profile(&args[4], profile) {
+                        report(&rendered);
+                    }
+                }
+                Err(message) => {
+                    eprintln!("Error: {}", message);
+                    process::exit(1);
+                }
+            }
+        }
+        n if n >= 4 && args[1] == "run" && args[2].starts_with("--profile=") => {
+            let flag = &args[2]["--profile=".len()..];
+            match stdlib::StdlibProfile::parse(flag) {
+                Ok(profile) => {
+                    runtime::set_program_args(args[4..].to_vec());
+                    if let Err(rendered) = run_file_with_diagnostic_and_profile(&args[3], profile) {
+                        report(&rendered);
+                    }
+                }
+                Err(message) => {
+                    eprintln!("Error: {}", message);
+                    process::exit(1);
+                }
             }
         }
         // `rb run <file> [args...]` — whatever follows the path belongs to the
