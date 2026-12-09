@@ -53,6 +53,60 @@ pub const MODULES: &[&str] = &[
 /// what [`modules_without_functions`] checks.
 pub const ALIAS_MODULES: &[&str] = &["math", "text"];
 
+/// The standard-library profile a VM registers.
+///
+/// `Full` is the default every existing caller gets: every module in
+/// [`MODULES`] is bound. `Core` keeps only the modules a program needs to do
+/// ordinary work — [`CORE_MODULES`] — and refuses a call into an optional
+/// module with a message naming the module and the profile rather than letting
+/// it fail later as a missing function.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdlibProfile {
+    /// The four modules every program may rely on: files, text, math and json.
+    Core,
+    /// Every module the language ships. This is the default.
+    Full,
+}
+
+/// The modules the [`StdlibProfile::Core`] profile binds.
+pub const CORE_MODULES: &[&str] = &["files", "text", "math", "json"];
+
+impl StdlibProfile {
+    /// Reads a `--profile` flag value.
+    ///
+    /// `core` and `full` are the only names, case-insensitively. An unknown
+    /// name is refused with the names that are accepted, because a typo in a
+    /// profile flag should not silently select the default and run a program
+    /// with modules the caller meant to leave out.
+    pub fn parse(flag: &str) -> Result<Self, String> {
+        if flag.eq_ignore_ascii_case("core") {
+            Ok(StdlibProfile::Core)
+        } else if flag.eq_ignore_ascii_case("full") {
+            Ok(StdlibProfile::Full)
+        } else {
+            Err(format!(
+                "Unknown standard library profile '{flag}'; expected 'core' or 'full'"
+            ))
+        }
+    }
+
+    /// The name this profile is selected by.
+    pub fn name(self) -> &'static str {
+        match self {
+            StdlibProfile::Core => "core",
+            StdlibProfile::Full => "full",
+        }
+    }
+
+    /// Whether `module` is bound by this profile.
+    pub fn includes(self, module: &str) -> bool {
+        match self {
+            StdlibProfile::Full => MODULES.contains(&module),
+            StdlibProfile::Core => CORE_MODULES.contains(&module),
+        }
+    }
+}
+
 /// Every function each module exposes, as the caller spells it.
 ///
 /// This is what makes [`members_without_functions`] a per-member check rather
@@ -535,7 +589,50 @@ pub fn modules_without_functions() -> Vec<&'static str> {
         .collect()
 }
 
+/// The builtins every existing caller gets: the [`StdlibProfile::Full`] table.
 pub fn builtins() -> HashMap<String, Value> {
+    builtins_for(StdlibProfile::Full)
+}
+
+/// The builtins a profile binds.
+///
+/// The full table is built once and then filtered by the module each name
+/// belongs to, so a module added to [`MODULES`] is in `Full` and excluded from
+/// `Core` without a second list to keep in step.
+pub fn builtins_for(profile: StdlibProfile) -> HashMap<String, Value> {
+    let mut globals = builtins_full();
+    if profile == StdlibProfile::Full {
+        return globals;
+    }
+    globals.retain(|name, _| match builtin_module(name) {
+        Some(module) => profile.includes(module),
+        None => true,
+    });
+    globals
+}
+
+/// The module whose member `name` is, if it is a module member at all.
+///
+/// `name` is accepted in either spelling — `files.read` or `files_read` — and
+/// the answer is the module in [`MODULES`], not the member. A flat builtin that
+/// no module owns (`push`, `PI`) answers `None`.
+pub fn builtin_module(name: &str) -> Option<&'static str> {
+    let name = resolve(name);
+    for module in MODULES {
+        let Some(member) = name
+            .strip_prefix(module)
+            .and_then(|rest| rest.strip_prefix('_'))
+        else {
+            continue;
+        };
+        if module_has_member(module, member) {
+            return Some(module);
+        }
+    }
+    None
+}
+
+fn builtins_full() -> HashMap<String, Value> {
     let mut globals = HashMap::new();
 
     // Math constants
@@ -1242,6 +1339,25 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
     }
 }
 
+/// The message a call into `module` earns when `profile` does not bind it.
+///
+/// Shared by the call resolver and the dotted-call path in both engines, so a
+/// program reaches the same words whether it writes `regex_match(..)` or
+/// `regex.is_match(..)`.
+pub fn profile_module_error(profile: StdlibProfile, module: &str) -> Option<String> {
+    // A receiver that is not a module is not this rule's to refuse; the caller
+    // has its own message for it (`random.seed` is a builtin name, not a
+    // namespace).
+    if !is_module(module) || profile.includes(module) {
+        return None;
+    }
+    Some(format!(
+        "The '{module}' module is not part of the '{}' standard library profile; \
+         run with --profile full to enable it",
+        profile.name()
+    ))
+}
+
 /// The single place a builtin name is resolved.
 ///
 /// `runtime::builtin` answers the builtins that can fail and need a span; this
@@ -1262,6 +1378,25 @@ pub fn builtin(
     name: &str,
     args: &[Value],
 ) -> crate::error::Result<Option<Value>> {
+    builtin_for(StdlibProfile::Full, span, name, args)
+}
+
+/// The single place a builtin name is resolved under `profile`.
+///
+/// The profile is checked before the name is dispatched: a call into a module
+/// the profile does not bind is refused by the module's name, rather than
+/// falling through to `Unknown function` for a name the language does publish.
+pub fn builtin_for(
+    profile: StdlibProfile,
+    span: crate::error::Span,
+    name: &str,
+    args: &[Value],
+) -> crate::error::Result<Option<Value>> {
+    if let Some(module) = builtin_module(name) {
+        if let Some(message) = profile_module_error(profile, module) {
+            return Err(crate::error::Error::Runtime(message, span));
+        }
+    }
     // A module member is answered under its bare builtin name, so `text.uppercase`
     // and `uppercase` are one function rather than two.
     let name = resolve(name);
