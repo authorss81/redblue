@@ -618,7 +618,7 @@ pub fn run_cli() {
         // which would otherwise read `--profile` as the file to run. An unknown
         // profile is refused here rather than falling through to the default,
         // because a typo must not silently bind modules the caller meant to omit.
-        n if n >= 4 && args[1] == "run" && args[2] == "--profile" => {
+        n if n >= 3 && args[1] == "run" && args[2] == "--profile" => {
             if n < 5 {
                 eprintln!("Error: `rb run --profile` needs a profile and a file");
                 process::exit(1);
@@ -636,7 +636,11 @@ pub fn run_cli() {
                 }
             }
         }
-        n if n >= 4 && args[1] == "run" && args[2].starts_with("--profile=") => {
+        n if n >= 3 && args[1] == "run" && args[2].starts_with("--profile=") => {
+            if n < 4 {
+                eprintln!("Error: `rb run --profile` needs a profile and a file");
+                process::exit(1);
+            }
             let flag = &args[2]["--profile=".len()..];
             match stdlib::StdlibProfile::parse(flag) {
                 Ok(profile) => {
@@ -663,6 +667,24 @@ pub fn run_cli() {
         // arm existed `rb vm a.rbc b c d` matched nothing, fell through to
         // `_ => print_help()` and exited 0 having run nothing at all.
         n if n >= 3 && (args[1] == "run" || args[1] == "vm") => {
+            // `--profile` only means something ahead of the file; the arms
+            // above claim it there. After the file every argument is the
+            // program's, so a `--profile` written there used to be swallowed as
+            // a program argument and the run silently used `full` — precisely
+            // the "bind modules the caller meant to omit" outcome the profile
+            // exists to prevent. Refuse it rather than guess which module set
+            // the caller wanted.
+            if args[1] == "run"
+                && args[3..]
+                    .iter()
+                    .any(|arg| arg == "--profile" || arg.starts_with("--profile="))
+            {
+                eprintln!(
+                    "Error: `--profile` must come before the file: \
+                     rb run --profile <core|full> <file> [args...]"
+                );
+                process::exit(1);
+            }
             let path = args[2].clone();
             runtime::set_program_args(args[3..].to_vec());
             let outcome = if args[1] == "run" {
@@ -1031,6 +1053,9 @@ fn print_help() {
     println!("  rb              Start interactive REPL");
     println!("  rb <file>      Run a Redblue file");
     println!("  rb run <file>  Run a Redblue file");
+    println!(
+        "  rb run --profile <core|full> <file> [args...]  Run with a standard library profile"
+    );
     println!("  rb new <name>  Create a project with src/, tests/ and a manifest");
     println!("  rb test        Run the current project's tests");
     println!("  rb test <file> Run specific test file");

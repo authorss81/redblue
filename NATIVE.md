@@ -40,13 +40,13 @@ components it would consume, with the reason each is or is not reusable.
 | Chunk, block, instruction and constant types | `src/bytecode/format.rs:244` (`Chunk`), `src/bytecode/format.rs:222` (`Block`), `src/bytecode/format.rs:158` (`Instruction`), `src/bytecode/format.rs:111` (`Constant`) | **Yes.** This is the in-memory IR a backend would translate. |
 | Encoder and decoder | `src/bytecode/format.rs:290` (`encode`), `src/bytecode/format.rs:308` (`decode`), version at `src/bytecode/format.rs:81` | **Yes, but should be left alone for the first backend.** The decoder is strict about the version and refuses anything it does not know. |
 | Disassembler | `src/bytecode/disasm.rs:102` (`render`), `src/bytecode/disasm.rs:35` (`render_compact`) | **Yes.** It is a pure function of a chunk and is useful for differential testing the backend's input. |
-| Bytecode VM | `src/bytecode/vm.rs:845` (`BytecodeVm`), `src/bytecode/vm.rs:1322` (`run`), `src/bytecode/vm.rs:4305` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
-| Tree-walking VM | `src/interpreter.rs:460` (`Vm`), `src/interpreter.rs:1925` (`run`), `src/interpreter.rs:2016` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
+| Bytecode VM | `src/bytecode/vm.rs:853` (`BytecodeVm`), `src/bytecode/vm.rs:1330` (`run`), `src/bytecode/vm.rs:4319` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
+| Tree-walking VM | `src/interpreter.rs:460` (`Vm`), `src/interpreter.rs:1922` (`run`), `src/interpreter.rs:2013` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
 | Runtime operations | `src/runtime.rs:371` (`binary_op`), `src/runtime.rs:317` (`index`), `src/runtime.rs:256` (`property`), `src/runtime.rs:3434` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
 | Value model | `src/value.rs:420` (`Value`), `src/value.rs:22` (`Fields`), `src/value.rs:38` (`Captured`), `src/value.rs:49` (`FunctionBody`), `src/value.rs:86` (`FunctionValue`), `src/value.rs:576` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
 | Standard library | `src/stdlib.rs:593` (`builtins`) | **Yes through the same runtime boundary.** Reimplementing it in native code would duplicate behaviour and drift. |
 | Self-hosted compiler and fixed point | `docs/BOOTSTRAP.md:16` (S3), `docs/BOOTSTRAP.md:17` (S4) | **Yes as the acceptance corpus.** A native backend that runs `stage1.rbc` must still produce the same `stage2.rbc` bytes. |
-| CLI commands | `src/lib.rs:505` (`compile`), `src/lib.rs:511` (`dis`), `src/lib.rs:517` (`vm`), `src/lib.rs:932` (`compile_command`), `src/lib.rs:946` (`dis_command`), `src/lib.rs:965` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+| CLI commands | `src/lib.rs:505` (`compile`), `src/lib.rs:511` (`dis`), `src/lib.rs:517` (`vm`), `src/lib.rs:954` (`compile_command`), `src/lib.rs:968` (`dis_command`), `src/lib.rs:987` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
 
 The important consequence: the backend does **not** need a new parser, a new
 bytecode format, or a new standard library. It needs a lowerer from the existing
@@ -67,7 +67,7 @@ A realistic first backend has this pipeline:
    and edges.
 3. **Lower the operand stack to SSA or virtual registers.** Every opcode has a
    documented stack effect; the existing VM interprets it with an operand stack
-   (`src/bytecode/vm.rs:1322`). A backend needs stack-to-SSA conversion and
+   (`src/bytecode/vm.rs:1330`). A backend needs stack-to-SSA conversion and
    liveness.
 4. **Resolve names, or accept hash lookups.** The compiler emits names on
    purpose (`src/bytecode/codegen.rs:7`). The VM resolves them against captured
@@ -81,7 +81,7 @@ A realistic first backend has this pipeline:
    same line number, same step-budget point, same catchability, same record order,
    same Unicode handling.
 7. **Add an execution command and a differential test.** The cheapest proof is
-   that the native path and `src/bytecode/vm.rs:1322` produce identical output
+   that the native path and `src/bytecode/vm.rs:1330` produce identical output
    and identical failures over `corpus/` (370 programs as of this study),
    `examples/` (7 programs), `modules/`, and `bootstrap/compiler.rb`.
 
@@ -122,7 +122,7 @@ language documents.
 ### 3. The IR is stack bytecode, not SSA, and jumps are block-local
 
 The VM is a stack machine with explicit frames, operand stacks, loop sites and
-handler stacks (`src/bytecode/vm.rs:845`, `src/bytecode/vm.rs:1322`). Bytecode instructions carry
+handler stacks (`src/bytecode/vm.rs:853`, `src/bytecode/vm.rs:1330`). Bytecode instructions carry
 jump targets that are valid only inside their own block.
 
 **Cost:** the backend needs a real CFG builder, stack-height analysis, SSA
@@ -150,7 +150,7 @@ builtins. That is where the design effort goes, not into instruction selection.
 Redblue promises exact error kinds and messages, catchable runtime failures,
 `finally` ordering, `might fail`, record insertion order, deterministic
 disassembly, and resource limits. The bytecode VM already charges one step per
-statement (`src/bytecode/vm.rs:1555`) so both engines stop at the same point.
+statement (`src/bytecode/vm.rs:1563`) so both engines stop at the same point.
 The self-hosted fixed point is byte-for-byte (`docs/BOOTSTRAP.md:16`).
 
 **Cost:** the native backend must instrument statement boundaries or prove it
