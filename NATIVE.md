@@ -34,7 +34,7 @@ components it would consume, with the reason each is or is not reusable.
 
 | Component | Where | Reusable for a native backend? |
 |---|---|---|
-| Lexer, parser, analyzer | `src/lib.rs:122` (`run_source_in`), `src/bytecode/format.rs:275` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
+| Lexer, parser, analyzer | `src/lib.rs:124` (`run_source_in`), `src/bytecode/format.rs:275` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
 | AST-to-bytecode lowering | `src/bytecode/codegen.rs:32` (`compile`) | **Yes as the first IR**, with a caveat: it deliberately emits names, not slots (`src/bytecode/codegen.rs:7`). A backend needs a later name-resolution pass. |
 | Opcode set | `src/bytecode/opcode.rs:60` (`Opcode`), `src/bytecode/opcode.rs:294` (`from_byte`), `src/bytecode/opcode.rs:305` (`name`) | **Yes.** The opcode bytes are stable and documented; a backend can translate the same instruction stream. |
 | Chunk, block, instruction and constant types | `src/bytecode/format.rs:244` (`Chunk`), `src/bytecode/format.rs:222` (`Block`), `src/bytecode/format.rs:158` (`Instruction`), `src/bytecode/format.rs:111` (`Constant`) | **Yes.** This is the in-memory IR a backend would translate. |
@@ -42,11 +42,11 @@ components it would consume, with the reason each is or is not reusable.
 | Disassembler | `src/bytecode/disasm.rs:102` (`render`), `src/bytecode/disasm.rs:35` (`render_compact`) | **Yes.** It is a pure function of a chunk and is useful for differential testing the backend's input. |
 | Bytecode VM | `src/bytecode/vm.rs:845` (`BytecodeVm`), `src/bytecode/vm.rs:1313` (`run`), `src/bytecode/vm.rs:4333` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
 | Tree-walking VM | `src/interpreter.rs:432` (`Vm`), `src/interpreter.rs:1891` (`run`), `src/interpreter.rs:2003` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
-| Runtime operations | `src/runtime.rs:371` (`binary_op`), `src/runtime.rs:317` (`index`), `src/runtime.rs:256` (`property`), `src/runtime.rs:3442` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
-| Value model | `src/value.rs:421` (`Value`), `src/value.rs:23` (`Fields`), `src/value.rs:39` (`Captured`), `src/value.rs:50` (`FunctionBody`), `src/value.rs:87` (`FunctionValue`), `src/value.rs:577` (`Shared<T> = Arc<T>`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
+| Runtime operations | `src/runtime.rs:370` (`binary_op`), `src/runtime.rs:316` (`index`), `src/runtime.rs:255` (`property`), `src/runtime.rs:3441` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
+| Value model | `src/value.rs:422` (`Value`), `src/value.rs:24` (`Fields`), `src/value.rs:40` (`Captured`), `src/value.rs:51` (`FunctionBody`), `src/value.rs:88` (`FunctionValue`), `src/value.rs:583` (`Shared`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
 | Standard library | `src/stdlib.rs:538` (`builtins`) | **Yes through the same runtime boundary.** Reimplementing it in native code would duplicate behaviour and drift. |
 | Self-hosted compiler and fixed point | `docs/BOOTSTRAP.md:16` (S3), `docs/BOOTSTRAP.md:17` (S4) | **Yes as the acceptance corpus.** A native backend that runs `stage1.rbc` must still produce the same `stage2.rbc` bytes. |
-| CLI commands | `src/lib.rs:464` (`compile`), `src/lib.rs:470` (`dis`), `src/lib.rs:476` (`vm`), `src/lib.rs:853` (`compile_command`), `src/lib.rs:867` (`dis_command`), `src/lib.rs:886` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
+| CLI commands | `src/lib.rs:466` (`compile`), `src/lib.rs:472` (`dis`), `src/lib.rs:478` (`vm`), `src/lib.rs:855` (`compile_command`), `src/lib.rs:869` (`dis_command`), `src/lib.rs:888` (`vm_command`) | **Yes as the dispatch points** for a new backend command. They do not need to change for a prototype. |
 
 The important consequence: the backend does **not** need a new parser, a new
 bytecode format, or a new standard library. It needs a lowerer from the existing
@@ -92,9 +92,9 @@ ignored.
 
 ### 1. The value model is dynamic and boxed
 
-`ValueKind` is a Rust enum with twelve variants (`src/value.rs:421`), numbers are
+`ValueKind` is a Rust enum with twelve variants (`src/value.rs:422`), numbers are
 `f64`, text is `String`, and lists/records are `Arc`-shared
-(`src/value.rs:577`). There is no static type for a local and no unboxed integer
+(`src/value.rs:583`). There is no static type for a local and no unboxed integer
 type. Machine code that performs `2 + 3` must still decide at run time whether
 the operands are numbers, text, lists, `nothing`, an object, or a builtin.
 
@@ -108,7 +108,7 @@ bounds the gain.
 
 The bytecode deliberately carries names (`src/bytecode/codegen.rs:7`). A
 function value captures a `Vec<IndexMap<String, Value>>` of whole lexical scopes
-(`src/value.rs:39`, `src/value.rs:87`), and the tree-walker clones the live locals when it
+(`src/value.rs:40`, `src/value.rs:88`), and the tree-walker clones the live locals when it
 declares a function (`src/interpreter.rs:2001`). The VM resolves a `LOAD` by
 name against those maps.
 
@@ -134,7 +134,7 @@ control-flow bugs will live.
 ### 4. The runtime is Rust and the boundary is undefined
 
 Arithmetic, indexing, property access and builtins live in Rust
-(`src/runtime.rs:371`, `src/runtime.rs:317`, `src/runtime.rs:256`, `src/runtime.rs:3442`), and the standard library is a
+(`src/runtime.rs:370`, `src/runtime.rs:316`, `src/runtime.rs:255`, `src/runtime.rs:3441`), and the standard library is a
 large `HashMap` of builtins (`src/stdlib.rs:538`). A native program cannot call
 those functions directly without an ABI: argument passing, ownership, error
 representation, panic boundaries, and the thread or stack on which the runtime
@@ -276,7 +276,7 @@ Reasoning that bounds the range:
   up names, check tags, call builtins and preserve failures. The dispatch saving
   alone is a constant factor, not an order of magnitude.
 - **Dynamic values dominate until specialized.** `ValueKind` is an enum of twelve
-  variants and numbers are `f64` (`src/value.rs:421`). Without type feedback,
+  variants and numbers are `f64` (`src/value.rs:422`). Without type feedback,
   unboxing or shape checks, native code still performs dynamic tests. The
   performance history already separates these: the roadmap's target of at least
   15x at phase 178 (`docs/PERFORMANCE_HISTORY.md:32`) is for the full
@@ -289,7 +289,7 @@ Reasoning that bounds the range:
   multiple, not a 15x to 30x multiplier, until the unboxing and inline-cache
   work lands.
 - **Allocation-heavy code regresses easily.** Lists and records are `Arc`-shared
-  (`src/value.rs:577`). Native code that calls into Rust for every allocation and
+  (`src/value.rs:583`). Native code that calls into Rust for every allocation and
   every property access can be slower than the VM's tight, cache-friendly loop.
   A backend without an allocation strategy can lose on `concat`-style workloads
   even while winning on `fibonacci` and `primes`.

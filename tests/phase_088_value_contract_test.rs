@@ -36,7 +36,7 @@
 
 use redblue::lexer::Lexer;
 use redblue::run_isolated;
-use redblue::{analyzer, parser, Error, Value};
+use redblue::{analyzer, parser, Error, Shared, Value};
 
 /// Runs `source` once and returns the lines it printed and the value it ended on.
 ///
@@ -67,11 +67,11 @@ fn lines_of(source: &str) -> Vec<String> {
 
 /// A list of `items`, built the way the language builds one.
 ///
-/// `Value::List` holds a `Shared<Vec<Value>>`, and `Shared` is
-/// `std::sync::Arc` — the list a builtin answers is the same list a program
-/// would build, not a copy of it.
+/// `Value::List` holds a `Shared<Vec<Value>>`, the runtime's intrusive
+/// reference-counted storage — the list a builtin answers is the same list a
+/// program would build, not a copy of it.
 fn list(items: Vec<Value>) -> Value {
-    Value::List(std::sync::Arc::new(items))
+    Value::List(Shared::new(items))
 }
 
 /// A builtin answers a **value**, not only a rendering.

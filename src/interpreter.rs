@@ -4078,9 +4078,9 @@ classify({})
     /// Builds a record whose `self` field holds a closure that captures the
     /// record again, and returns a weak handle to the record's field storage so
     /// a test can tell whether the cycle was actually freed.
-    fn self_cycle_record() -> (Value, std::sync::Weak<Fields>) {
+    fn self_cycle_record() -> (Value, crate::intrusive::SharedWeak<Fields>) {
         let record = Value::record(Fields::new());
-        let watch = Arc::downgrade(match record.kind() {
+        let watch = crate::value::Shared::downgrade(match record.kind() {
             ValueKind::Record(fields) => fields,
             other => panic!("expected a record, got {other:?}"),
         });
@@ -4092,7 +4092,7 @@ classify({})
             FunctionBody::Statements(Arc::new(Vec::<Stmt>::new())),
             Arc::new(vec![captured]),
         )));
-        let fields = Arc::as_ptr(match record.kind() {
+        let fields = crate::value::Shared::as_ptr(match record.kind() {
             ValueKind::Record(fields) => fields,
             other => panic!("expected a record, got {other:?}"),
         }) as *mut Fields;

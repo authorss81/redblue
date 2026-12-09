@@ -5,14 +5,15 @@
 //! graph with a cycle is built deliberately; the collector must reclaim it
 //! without a tracing GC and without recursing down a deep chain.
 //!
-//! Everything is observed through `Weak<Fields>`, so a test can tell that the
+//! Everything is observed through `SharedWeak<Fields>`, so a test can tell that the
 //! storage was actually freed instead of merely becoming unreachable. No test
 //! reads a wall clock, the network or the filesystem.
 
-use std::sync::{Arc, Barrier, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 
+use redblue::intrusive::SharedWeak;
 use redblue::parser::Stmt;
-use redblue::{collect_cycles, Fields, FunctionBody, FunctionValue, Value, ValueKind};
+use redblue::{collect_cycles, Fields, FunctionBody, FunctionValue, Shared, Value, ValueKind};
 
 /// Serialises the tests in this file.
 ///
@@ -30,7 +31,7 @@ fn test_lock() -> MutexGuard<'static, ()> {
 }
 
 /// The fields storage behind a record value.
-fn fields_of(value: &Value) -> &Arc<Fields> {
+fn fields_of(value: &Value) -> &Shared<Fields> {
     match value.kind() {
         ValueKind::Record(fields) => fields,
         other => panic!("expected a record, got {other:?}"),
@@ -57,9 +58,9 @@ fn closure_capturing(name: &str, captured: Fields) -> Value {
 /// field map and leave the closure pointing at the pre-copy node instead of at
 /// the record that holds it. Inserting through the node's owned map closes the
 /// cycle on the same node the closure captured.
-fn self_cycle() -> (Value, Weak<Fields>) {
+fn self_cycle() -> (Value, SharedWeak<Fields>) {
     let record = Value::record(Fields::new());
-    let watch = Arc::downgrade(fields_of(&record));
+    let watch = Shared::downgrade(fields_of(&record));
 
     let mut captured = Fields::new();
     captured.insert("record".to_string(), record.clone());
@@ -87,7 +88,7 @@ fn add_self_capture(record: &mut Value, name: &str) {
 /// a captured scope, but the whole test is single-threaded and no map is
 /// borrowed across the call.
 fn force_insert(value: &Value, name: &str, item: Value) {
-    let fields = Arc::as_ptr(fields_of(value)) as *mut Fields;
+    let fields = Shared::as_ptr(fields_of(value)) as *mut Fields;
     // SAFETY: this test is the only thread touching the record, and the map is
     // not borrowed across the call. Writing through the owned map instead of
     // copying is what lets the inserted edge land on the node a captured clone
@@ -98,7 +99,7 @@ fn force_insert(value: &Value, name: &str, item: Value) {
 }
 
 /// The fields storage behind an object value.
-fn object_fields_of(value: &Value) -> &Arc<Fields> {
+fn object_fields_of(value: &Value) -> &Shared<Fields> {
     match value.kind() {
         ValueKind::Object(object) => &object.fields,
         other => panic!("expected an object, got {other:?}"),
@@ -108,7 +109,7 @@ fn object_fields_of(value: &Value) -> &Arc<Fields> {
 /// Writes an object field through the map the object already owns, the object
 /// counterpart of [`force_insert`].
 fn force_insert_object(value: &Value, name: &str, item: Value) {
-    let fields = Arc::as_ptr(object_fields_of(value)) as *mut Fields;
+    let fields = Shared::as_ptr(object_fields_of(value)) as *mut Fields;
     // SAFETY: the same single-threaded, unborrowed-map argument as
     // [`force_insert`]; objects are built the same way and need the same escape
     // hatch to form a cycle the language surface copies away.
@@ -140,11 +141,11 @@ fn function_of(value: &Value) -> &FunctionValue {
 }
 
 /// Two records whose field maps point at each other.
-fn two_record_cycle() -> (Value, Value, Weak<Fields>, Weak<Fields>) {
+fn two_record_cycle() -> (Value, Value, SharedWeak<Fields>, SharedWeak<Fields>) {
     let a = Value::record(Fields::new());
     let b = Value::record(Fields::new());
-    let watch_a = Arc::downgrade(fields_of(&a));
-    let watch_b = Arc::downgrade(fields_of(&b));
+    let watch_a = Shared::downgrade(fields_of(&a));
+    let watch_b = Shared::downgrade(fields_of(&b));
 
     force_insert(&a, "peer", b.clone());
     force_insert(&b, "peer", a.clone());
@@ -159,9 +160,9 @@ fn two_record_cycle() -> (Value, Value, Weak<Fields>, Weak<Fields>) {
 /// give `bottom` a fresh empty map instead of an edge to `root` and leave the
 /// chain acyclic. The closing edge therefore goes through [`force_insert`],
 /// which writes the map the bottom record already owns.
-fn deep_cycle(depth: usize) -> (Value, Weak<Fields>) {
+fn deep_cycle(depth: usize) -> (Value, SharedWeak<Fields>) {
     let mut root = Value::record(Fields::new());
-    let bottom_watch = Arc::downgrade(fields_of(&root));
+    let bottom_watch = Shared::downgrade(fields_of(&root));
     let bottom = root.clone();
 
     for _ in 0..depth {
@@ -181,7 +182,7 @@ fn dismantle(mut value: Value) {
     loop {
         let next = match &mut *value.kind_mut() {
             ValueKind::Record(fields) => {
-                Arc::get_mut(fields).and_then(|fields| fields.shift_remove("next"))
+                Shared::get_mut(fields).and_then(|fields| fields.shift_remove("next"))
             }
             _ => None,
         };
@@ -215,7 +216,7 @@ fn edge_cycle_created_on_a_finished_thread_is_collected() {
     let record = std::thread::spawn(|| self_cycle().0)
         .join()
         .expect("the creating thread should finish");
-    let watch = Arc::downgrade(fields_of(&record));
+    let watch = Shared::downgrade(fields_of(&record));
     drop(record);
 
     collect_cycles();
@@ -260,7 +261,7 @@ fn edge_collected_cycle_from_a_finished_thread_cannot_be_upgraded() {
     let record = std::thread::spawn(|| self_cycle().0)
         .join()
         .expect("the creating thread should finish");
-    let watch = Arc::downgrade(fields_of(&record));
+    let watch = Shared::downgrade(fields_of(&record));
     drop(record);
 
     collect_cycles();
@@ -295,15 +296,15 @@ fn edge_two_record_cycle_is_reclaimed() {
 /// `c` below the counts measured at snapshot time. The re-check before clearing
 /// must treat that lower count as still garbage, not as a sign of a new outside
 /// handle.
-fn garbage_behind_an_earlier_cleared_node() -> [Weak<Fields>; 4] {
+fn garbage_behind_an_earlier_cleared_node() -> [SharedWeak<Fields>; 4] {
     let a = Value::record(Fields::new());
     let d = Value::record(Fields::new());
     let b = Value::record(Fields::new());
     let c = Value::record(Fields::new());
-    let watch_a = Arc::downgrade(fields_of(&a));
-    let watch_d = Arc::downgrade(fields_of(&d));
-    let watch_b = Arc::downgrade(fields_of(&b));
-    let watch_c = Arc::downgrade(fields_of(&c));
+    let watch_a = Shared::downgrade(fields_of(&a));
+    let watch_d = Shared::downgrade(fields_of(&d));
+    let watch_b = Shared::downgrade(fields_of(&b));
+    let watch_c = Shared::downgrade(fields_of(&c));
 
     force_insert(&a, "next", b.clone());
     force_insert(&d, "next", c.clone());
@@ -511,7 +512,7 @@ fn edge_deeply_nested_acyclic_chain_is_walked_without_recursion() {
     let _serial = test_lock();
     let depth = 20_000;
     let mut root = Value::record(Fields::new());
-    let watch = Arc::downgrade(fields_of(&root));
+    let watch = Shared::downgrade(fields_of(&root));
     for _ in 0..depth {
         let mut parent = Value::record(Fields::new());
         assert!(parent.set_field("next", root));
@@ -561,11 +562,11 @@ fn shared_field_map_is_counted_once_and_keeps_a_held_cycle() {
     let _serial = test_lock();
     let (cycle, cycle_watch) = self_cycle();
 
-    let mut shared = Arc::new(Fields::new());
-    Arc::get_mut(&mut shared)
+    let mut shared = Shared::new(Fields::new());
+    Shared::get_mut(&mut shared)
         .expect("the shared field map is unique before the records are built")
         .insert("cycle".to_string(), cycle.clone());
-    let shared_watch = Arc::downgrade(&shared);
+    let shared_watch = Shared::downgrade(&shared);
 
     // Two distinct record nodes over one field map, exactly the duplicate the
     // collector must count only once.
@@ -619,8 +620,8 @@ fn shared_heap_list_is_counted_once_and_keeps_a_held_cycle() {
     let _serial = test_lock();
     let (cycle, cycle_watch) = self_cycle();
 
-    let items = Arc::new(vec![cycle.clone(), Value::Number(1.0), Value::Number(2.0)]);
-    let list_watch = Arc::downgrade(&items);
+    let items = Shared::new(vec![cycle.clone(), Value::Number(1.0), Value::Number(2.0)]);
+    let list_watch = Shared::downgrade(&items);
 
     let first = Value::List(items.clone());
     let second = Value::List(items.clone());
@@ -680,7 +681,7 @@ fn shared_heap_list_is_counted_once_and_keeps_a_held_cycle() {
 fn edge_empty_graph_collection_is_a_noop() {
     let _serial = test_lock();
     let value = Value::record(Fields::new());
-    let watch = Arc::downgrade(fields_of(&value));
+    let watch = Shared::downgrade(fields_of(&value));
 
     // The record is the entire graph: it has no edges, so collection has
     // nothing to break. Holding the only outside handle across the call makes
@@ -720,7 +721,7 @@ fn edge_collected_cycle_cannot_be_upgraded() {
 fn edge_direct_self_field_cycle_is_reclaimed() {
     let _serial = test_lock();
     let record = Value::record(Fields::new());
-    let watch = Arc::downgrade(fields_of(&record));
+    let watch = Shared::downgrade(fields_of(&record));
     force_insert(&record, "self", record.clone());
 
     drop(record);
@@ -792,9 +793,9 @@ fn edge_three_record_ring_is_reclaimed() {
     let a = Value::record(Fields::new());
     let b = Value::record(Fields::new());
     let c = Value::record(Fields::new());
-    let watch_a = Arc::downgrade(fields_of(&a));
-    let watch_b = Arc::downgrade(fields_of(&b));
-    let watch_c = Arc::downgrade(fields_of(&c));
+    let watch_a = Shared::downgrade(fields_of(&a));
+    let watch_b = Shared::downgrade(fields_of(&b));
+    let watch_c = Shared::downgrade(fields_of(&c));
 
     force_insert(&a, "next", b.clone());
     force_insert(&b, "next", c.clone());
@@ -817,7 +818,7 @@ fn edge_three_record_ring_is_reclaimed() {
 fn edge_cycle_through_a_list_field_is_reclaimed() {
     let _serial = test_lock();
     let record = Value::record(Fields::new());
-    let watch = Arc::downgrade(fields_of(&record));
+    let watch = Shared::downgrade(fields_of(&record));
 
     force_insert(&record, "items", Value::list(vec![record.clone()]));
 
@@ -846,7 +847,7 @@ fn edge_collected_two_record_cycle_cannot_be_upgraded() {
 fn edge_object_self_cycle_is_reclaimed() {
     let _serial = test_lock();
     let object = Value::object("Node".to_string(), Fields::new());
-    let watch = Arc::downgrade(object_fields_of(&object));
+    let watch = Shared::downgrade(object_fields_of(&object));
     force_insert_object(&object, "self", object.clone());
 
     drop(object);
@@ -863,8 +864,8 @@ fn edge_two_object_cycle_is_reclaimed() {
     let _serial = test_lock();
     let a = Value::object("Node".to_string(), Fields::new());
     let b = Value::object("Node".to_string(), Fields::new());
-    let watch_a = Arc::downgrade(object_fields_of(&a));
-    let watch_b = Arc::downgrade(object_fields_of(&b));
+    let watch_a = Shared::downgrade(object_fields_of(&a));
+    let watch_b = Shared::downgrade(object_fields_of(&b));
 
     force_insert_object(&a, "peer", b.clone());
     force_insert_object(&b, "peer", a.clone());
@@ -891,12 +892,12 @@ fn edge_function_cache_answer_cycle_is_reclaimed() {
     // The memoised answer is a heap list that points back at the function, so
     // the only cycle edge out of the function runs through its cache. Ignoring
     // the cache would leave the function externally "rooted" by its own answer.
-    let items = Arc::new(vec![
+    let items = Shared::new(vec![
         function.clone(),
         Value::Number(1.0),
         Value::Number(2.0),
     ]);
-    let list_watch = Arc::downgrade(&items);
+    let list_watch = Shared::downgrade(&items);
     let answer = Value::List(items.clone());
     function_of(&function).remember(&[], answer.clone());
 
@@ -915,11 +916,11 @@ fn edge_function_cache_answer_cycle_is_reclaimed() {
 #[test]
 fn clearing_a_garbage_shared_map_does_not_reach_a_live_node() {
     let _serial = test_lock();
-    let mut shared = Arc::new(Fields::new());
-    Arc::get_mut(&mut shared)
+    let mut shared = Shared::new(Fields::new());
+    Shared::get_mut(&mut shared)
         .expect("the shared field map is unique before the nodes are built")
         .insert("keep".to_string(), Value::Number(42.0));
-    let shared_watch = Arc::downgrade(&shared);
+    let shared_watch = Shared::downgrade(&shared);
 
     // `live` and `garbage` are two nodes over one field map. `garbage` is held
     // only from a garbage self-cycle, so trial deletion clears it, but the map
@@ -929,7 +930,7 @@ fn clearing_a_garbage_shared_map_does_not_reach_a_live_node() {
     drop(shared);
 
     let mut holder = Value::record(Fields::new());
-    let holder_watch = Arc::downgrade(fields_of(&holder));
+    let holder_watch = Shared::downgrade(fields_of(&holder));
     force_insert(&holder, "garbage", garbage.clone());
     add_self_capture(&mut holder, "holder");
     drop(garbage);
@@ -960,10 +961,10 @@ fn externally_held_container_keeps_its_cycle_value_alive() {
     // even after every record that used the map is gone.
     let mut value = Value::record(Fields::new());
     assert!(value.set_field("keep", Value::Number(42.0)));
-    let value_watch = Arc::downgrade(fields_of(&value));
+    let value_watch = Shared::downgrade(fields_of(&value));
 
-    let mut shared = Arc::new(Fields::new());
-    Arc::get_mut(&mut shared)
+    let mut shared = Shared::new(Fields::new());
+    Shared::get_mut(&mut shared)
         .expect("the shared field map is unique before the records are built")
         .insert("value".to_string(), value.clone());
     let host = shared.clone();
@@ -975,7 +976,7 @@ fn externally_held_container_keeps_its_cycle_value_alive() {
     // through a node it is about to clear. Counting that node's edge as
     // internal must not let it clear the value the host still reaches.
     let mut holder = Value::record(Fields::new());
-    let holder_watch = Arc::downgrade(fields_of(&holder));
+    let holder_watch = Shared::downgrade(fields_of(&holder));
     force_insert(&holder, "garbage", garbage.clone());
     add_self_capture(&mut holder, "holder");
     drop(garbage);

@@ -12,6 +12,7 @@ pub mod failure;
 mod formats;
 pub mod formatter;
 mod interpreter;
+pub mod intrusive;
 pub mod lexer;
 pub mod linter;
 pub mod logging;
@@ -61,7 +62,8 @@ pub use interpreter::{
     NETWORK_TIMEOUT_SECS,
 };
 pub use value::{
-    expect_repeat_count, Fields, FunctionBody, FunctionValue, Value, ValueKind, ValueKindOption,
+    expect_repeat_count, Fields, FunctionBody, FunctionValue, Shared, Value, ValueKind,
+    ValueKindOption,
 };
 
 /// Runs the program at `path`.
