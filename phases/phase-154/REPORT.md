@@ -8,6 +8,7 @@
 | tests/time_builtin_test.rs | +57 −30 | pre-epoch fraction tests updated to floor semantics; added floor, round-trip and format tests |
 | SPEC.md | +6 −5 | `time.from_unix` / `time.format` documented as flooring, with `-0.5` → `1969-12-31 23:59:59` and `-1.9` → `1969-12-31 23:59:58` |
 | tests/doc_blocks_runs.txt | +5 −5 | refreshed SPEC.md run-block line anchors shifted by the SPEC edit so the doc-block registry stays in sync |
+| tests/unreviewed_work_ack_test.rs | +7 −0 | acknowledged the merged ops commit `59ab86e` whose prose subject contains “checkpoint”, which the audit's substring selector selects as unreviewed work |
 
 ## Reproduced wrong output
 ```
@@ -45,7 +46,8 @@ After the change both print `1969-12-31 23:59:59` (format renders the floored in
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 817 passed, 0 failed |
+| cargo test | 3773 passed, 0 failed |
+| cargo test --test unreviewed_work_ack_test | 32 passed, 0 failed |
 | cargo test --test time_builtin_test | 64 passed, 0 failed |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=origin/main ../rbops/verify.sh phase-154 | PREFLIGHT CLEAN (diff-based checks; no build) |
