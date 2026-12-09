@@ -619,6 +619,77 @@ print(chosen)
 PY
 }
 
+CHECKPOINT_SECS="${RBOPS_CHECKPOINT_SECS:-30}"
+WIP_PID=""
+WIP_PHASE=""
+LAST_WIP_TREE=""
+
+push_wip_checkpoint() {
+    local phase_id="$1"
+    [ -d "$TARGET_REPO/.git" ] || return 0
+    local ops_url dirty tmp_idx tree commit
+    ops_url="$(git -C "$OPS_ROOT" remote get-url origin 2>/dev/null || true)"
+    [ -n "$ops_url" ] || return 0
+    dirty="$(git -C "$TARGET_REPO" status --porcelain 2>/dev/null || true)"
+    [ -n "$dirty" ] || return 0
+    tmp_idx="$(mktemp)"
+    rm -f "$tmp_idx"
+    if ! GIT_INDEX_FILE="$tmp_idx" git -C "$TARGET_REPO" read-tree HEAD >/dev/null 2>&1; then
+        rm -f "$tmp_idx"
+        return 0
+    fi
+    GIT_INDEX_FILE="$tmp_idx" git -C "$TARGET_REPO" add -A >/dev/null 2>&1 || { rm -f "$tmp_idx"; return 0; }
+    tree="$(GIT_INDEX_FILE="$tmp_idx" git -C "$TARGET_REPO" write-tree 2>/dev/null || true)"
+    rm -f "$tmp_idx"
+    [ -n "$tree" ] || return 0
+    [ "$tree" != "${LAST_WIP_TREE:-}" ] || return 0
+    commit="$(git -C "$TARGET_REPO" commit-tree "$tree" -m "wip: $phase_id $(date -u +%s)" 2>/dev/null || true)"
+    [ -n "$commit" ] || return 0
+    if git -C "$TARGET_REPO" push -f "$ops_url" "$commit:refs/heads/wip/$phase_id" >/dev/null 2>&1; then
+        LAST_WIP_TREE="$tree"
+    fi
+}
+
+start_checkpoint_loop() {
+    local phase_id="$1"
+    WIP_PHASE="$phase_id"
+    (
+        while sleep "$CHECKPOINT_SECS"; do
+            push_wip_checkpoint "$phase_id" || true
+        done
+    ) >/dev/null 2>&1 &
+    WIP_PID="$!"
+}
+
+stop_checkpoint_loop() {
+    local final_push="${1:-1}"
+    if [ -n "${WIP_PID:-}" ]; then
+        kill "$WIP_PID" 2>/dev/null || true
+        wait "$WIP_PID" 2>/dev/null || true
+        WIP_PID=""
+    fi
+    if [ "$final_push" = "1" ] && [ -n "${WIP_PHASE:-}" ]; then
+        push_wip_checkpoint "$WIP_PHASE" || true
+    fi
+}
+
+resume_wip_checkpoint() {
+    local phase_id="$1"
+    [ -d "$TARGET_REPO/.git" ] || return 1
+    local ops_url
+    ops_url="$(git -C "$OPS_ROOT" remote get-url origin 2>/dev/null || true)"
+    [ -n "$ops_url" ] || return 1
+    if git -C "$OPS_ROOT" ls-remote --exit-code --heads origin "wip/$phase_id" >/dev/null 2>&1; then
+        if git -C "$TARGET_REPO" fetch "$ops_url" "refs/heads/wip/$phase_id" >/dev/null 2>&1; then
+            if git -C "$TARGET_REPO" checkout FETCH_HEAD -- . >/dev/null 2>&1; then
+                log "RESUMED: Restored interrupted WIP checkpoint from origin/wip/$phase_id"
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
 mark_phase_status() {
     local phase_id="$1"
     local new_status="$2"
@@ -912,8 +983,21 @@ run_phase() {
         }
     fi
 
+    local resumed_wip="0"
+    if resume_wip_checkpoint "$phase_id"; then
+        resumed_wip="1"
+    fi
+
     local prompt_msg
     prompt_msg="$(build_prompt "$phase_id")"
+    if [ "$resumed_wip" = "1" ]; then
+        prompt_msg="RESUMED WORK from wip/${phase_id}: Existing files from an interrupted attempt are already in the workspace. Inspect them, preserve valid passing code/tests, and finish any remaining requirements and review fixes.
+
+${prompt_msg}"
+    fi
+
+    trap 'stop_checkpoint_loop 1' EXIT INT TERM
+    start_checkpoint_loop "$phase_id"
 
     if toolchain_ok; then
         RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$prompt_msg" --dir "$TARGET_REPO" || {
@@ -932,6 +1016,8 @@ run_phase() {
             rm -rf "$TARGET_REPO/packages/$target_name" 2>/dev/null || true
             log "SIMILAR_EXISTS_SKIP: '$target_name' duplicates '$sim_skip' — closing cleanly without duplicate."
             RBOPS_DUPLICATE_OF="$sim_skip" mark_phase_status "$phase_id" "skipped_duplicate"
+            stop_checkpoint_loop 0
+            trap - EXIT INT TERM
             return 0
         elif [ -n "$sim_harden" ] && [ "$sim_harden" != "$target_name" ] && [ -d "$TARGET_REPO/packages/$sim_harden/src" ]; then
             local target_in_prog="0"
@@ -962,6 +1048,8 @@ PY
                 git -C "$TARGET_REPO" clean -fd "packages/$sim_harden" 2>/dev/null || true
                 log "SIMILAR_EXISTS_SKIP: '$target_name' duplicates '$sim_harden' (currently in_progress by another worker) — refusing conflicting hardening; closing so worker picks next pkg."
                 RBOPS_DUPLICATE_OF="$sim_harden" mark_phase_status "$phase_id" "skipped_duplicate"
+                stop_checkpoint_loop 0
+                trap - EXIT INT TERM
                 return 0
             fi
             log "SIMILAR_EXISTS_HARDENED: '$target_name' duplicates '$sim_harden' — gating & hardening existing '$sim_harden'."
@@ -1017,6 +1105,8 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
     if [ "$review_clean" -ne 1 ] && grep -qE '\\[(BLOCKER|CRITICAL)\\]' "${last_rlog:-/dev/null}" 2>/dev/null; then
         log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL] review findings; refusing to ship."
         mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        stop_checkpoint_loop 1
+        trap - EXIT INT TERM
         return 1
     fi
 
@@ -1029,6 +1119,8 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
             log "Reviewer requested follow-up slice for $target_name: $next_slice_goal"
         fi
         RBOPS_ADD_SLICE="$add_slice_flag" RBOPS_NEXT_SLICE_GOAL="$next_slice_goal" RBOPS_DUPLICATE_OF="$dup_of" RBOPS_HARDENED_EXISTING="$hardened_existing" mark_phase_status "$phase_id" "completed"
+        stop_checkpoint_loop 0
+        trap - EXIT INT TERM
         return 0
     elif detect_core_blocker "$target_name" "$phase_log"; then
         local reopened_now issue_info issue_num issue_url
@@ -1036,6 +1128,8 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         if [ "$reopened_now" -ge 2 ]; then
             log "BLOCKED_PERMANENT: Phase $phase_id ($target_name) still blocked after $reopened_now upstream resolutions."
             mark_phase_status "$phase_id" "blocked_permanent"
+            stop_checkpoint_loop 0
+            trap - EXIT INT TERM
             return 0
         fi
         issue_info="$(file_upstream_blocker_issue "$phase_id" "$target_name" "$phase_title" "$phase_log" || true)"
@@ -1044,10 +1138,14 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         [ "$issue_url" != "$issue_info" ] || issue_url=""
         log "DEFERRED_UPSTREAM: Phase $phase_id skipped pending upstream fix ($issue_num). Other packages will continue."
         mark_phase_status "$phase_id" "deferred_upstream" "$issue_num" "$issue_url"
+        stop_checkpoint_loop 0
+        trap - EXIT INT TERM
         return 0
     else
         log "FAILURE: Phase $phase_id ($target_name) failed verification gate; recording attempt."
         mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        stop_checkpoint_loop 1
+        trap - EXIT INT TERM
         return 1
     fi
 }
@@ -1839,6 +1937,9 @@ __WORKER_ROUNDS__
             T_NAME=$(jq -r '.target_name // ""' "$OUTCOME_FILE" 2>/dev/null || true)
             C_ID=$(jq -r '.concept_id // ""' "$OUTCOME_FILE" 2>/dev/null || true)
             T_TITLE=$(jq -r '.title // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" = "true" ]; then
+              git push origin ":refs/heads/wip/${{CLAIMED_PHASE}}" >/dev/null 2>&1 || true
+            fi
             if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" = "true" ] && [ "__TRACK__" = "pkg" ] && [ -n "$T_NAME" ] && [ -d "rb-pkg/scripts" ]; then
               SRC_HASH=$(find "target-repo/packages/${{T_NAME}}/src" -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 || echo "none")
               chmod +x rb-pkg/scripts/*.sh || true
