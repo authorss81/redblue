@@ -7,7 +7,7 @@
 | src/stdlib.rs | +135 | `StdlibProfile` (`Core`/`Full`), `CORE_MODULES`, `builtins_for`, `builtin_module`, `profile_module_error`, `builtin_for`; `builtins()` remains the `Full` default |
 | src/interpreter.rs | +75 −13 | `profile` on `Vm`, `new_in_with_profile`, `run_isolated_in_with_profile`, profile-aware resolution and dotted-call refusal |
 | src/bytecode/vm.rs | +26 −4 | `profile` on `BytecodeVm`, `new_in_with_profile`, profile-aware resolution and dotted-call refusal |
-| src/lib.rs | +72 −9 | `run_file_with_profile`, `run_source_in_with_profile`, `rb run --profile <core\|full>` and `--profile=<...>` parsing |
+| src/lib.rs | +90 −9 | `run_file_with_profile`, `run_source_in_with_profile`, `run_source_value_in_with_profile`, `rb run --profile <core\|full>` and `--profile=<...>` parsing |
 | tests/stdlib_profile_test.rs | +113 | six profile tests, three named `edge_*`, including a failure assertion |
 | src/bytecode/format.rs | +14 −14 | NATIVE.md line-reference table moved with the source |
 | NATIVE.md | +13 −13 | cited `src/lib.rs` / `src/interpreter.rs` / `src/stdlib.rs` / `src/bytecode/vm.rs` line numbers moved |
@@ -24,7 +24,7 @@ selecting `full`.
 |---|---|
 | core_profile_binds_core_modules_and_omits_optional_ones | boundary (core/full module surface) |
 | full_profile_is_the_default_and_keeps_every_module | backward compatibility |
-| core_profile_runs_its_core_surface_cleanly | success path for the core surface |
+| core_profile_runs_its_core_surface_cleanly | success path for the core surface; asserts each computed value, not merely that it ran |
 | edge_core_profile_reports_a_disabled_optional_module_by_name | asserts a failure is produced; malformed/disabled capability |
 | edge_unknown_profile_flag_is_refused_with_the_valid_names | empty, unknown and malformed profile flags |
 | edge_profile_names_parse_case_insensitively | singleton/boundary spelling of the two valid names |
@@ -49,15 +49,18 @@ selecting `full`.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
+| cargo test --all-targets | 2657 passed, 0 failed |
 | cargo test --lib | 817 passed, 0 failed |
 | cargo test --test stdlib_profile_test | 6 passed, 0 failed |
-| cargo test --test stdlib_module_names_test | 22 passed, 0 failed |
-| cargo test --test stdlib_modules_test | 86 passed, 0 failed |
-| cargo test --test bytecode_vm_test | 136 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-160 | PREFLIGHT CLEAN |
+| cargo test --test phase_088_scanner_test | 9 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=ae47341 ../rbops/verify.sh phase-160 | PREFLIGHT CLEAN (diff-based) |
 
-The full `cargo test --all-targets` / `verify.sh` suite is left to the dispatch
-gate, per the phase instructions (no local all-targets run).
+The `cargo test --all-targets` count is the one the gate reported for this tree;
+the local runs during iteration were the targeted suites plus `cargo test --lib`.
+The preflight run needs the phase baseline (`ae47341`) because this resumed tree
+already commits the earlier attempt's tests; the dispatcher supplies that base.
+Its only warning was report honesty reading the pipeline's stale copy of this
+file, which the dispatcher refreshes before the gate runs.
 
 ## Invariants touched
 

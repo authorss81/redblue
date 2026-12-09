@@ -57,17 +57,19 @@ fn full_profile_is_the_default_and_keeps_every_module() {
 
 #[test]
 fn core_profile_runs_its_core_surface_cleanly() {
-    for source in [
-        "say uppercase(\"hello\")",
-        "say sqrt(9)",
-        "say json.stringify(1)",
-        "say files.exists(\"definitely-not-here\")",
+    for (source, expected) in [
+        ("uppercase(\"hello\")", "HELLO"),
+        ("sqrt(9)", "3"),
+        ("json.stringify(1)", "1"),
+        ("files.exists(\"definitely-not-here\")", "no"),
     ] {
-        let result =
-            redblue::run_source_in_with_profile(source, Path::new("."), StdlibProfile::Core);
-        assert!(
-            result.is_ok(),
-            "core profile failed on {source}: {result:?}"
+        let value =
+            redblue::run_source_value_in_with_profile(source, Path::new("."), StdlibProfile::Core)
+                .unwrap_or_else(|error| panic!("core profile failed on {source}: {error:?}"));
+        assert_eq!(
+            value.to_string(),
+            expected,
+            "core profile computed the wrong value for {source}"
         );
     }
 }

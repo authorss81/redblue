@@ -170,6 +170,19 @@ pub fn run_source_value(source: &str) -> Result<Value, Error> {
 
 /// [`run_source_value`] against `root` — see [`run_source_in`].
 pub fn run_source_value_in(source: &str, root: &Path) -> Result<Value, Error> {
+    run_source_value_in_with_profile(source, root, stdlib::StdlibProfile::Full)
+}
+
+/// [`run_source_value_in`] binding `profile`'s standard library.
+///
+/// The value-returning counterpart of [`run_source_in_with_profile`]: it runs
+/// through the analyzer, so a call into a module the profile omits is refused,
+/// and returns what the program evaluated to rather than only whether it ran.
+pub fn run_source_value_in_with_profile(
+    source: &str,
+    root: &Path,
+    profile: stdlib::StdlibProfile,
+) -> Result<Value, Error> {
     // A program starts from the documented defaults. The configuration is
     // thread-local: this reset reaches the inline wasm path, and the interpreter
     // resets again on the thread it actually runs the program on, so a native
@@ -180,7 +193,7 @@ pub fn run_source_value_in(source: &str, root: &Path) -> Result<Value, Error> {
     let ast = parser::parse(tokens)?;
     analyzer::analyze_in(&ast, root)?;
 
-    let (_vm, result) = interpreter::run_isolated_in(&ast, root);
+    let (_vm, result) = interpreter::run_isolated_in_with_profile(&ast, root, profile);
     result
 }
 
