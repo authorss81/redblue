@@ -624,7 +624,7 @@ mark_phase_status() {
     local new_status="$2"
     local outcome_file="$LOG_DIR/${WORKER_ID}.outcome.json"
     python3 - "$OPS_ROOT/phases.json" "$phase_id" "$new_status" "$outcome_file" "${3:-}" "${4:-}" "${5:-}" <<'PY'
-import json, sys
+import json, os, sys
 from pathlib import Path
 
 path, pid, status, out_path, issue_num, issue_url, inc_attempt = sys.argv[1:8]
