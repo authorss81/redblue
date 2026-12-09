@@ -116,6 +116,10 @@ Then `rb`, `rb help` and so on work from any directory.
 # Run a file (canonical .rbl; .redblue and legacy .rb also supported)
 rb run hello.rbl
 
+# Run with a specific standard library profile (core or the default full)
+rb run --profile core hello.rbl
+rb run --profile=core hello.rbl
+
 # Start REPL
 rb
 

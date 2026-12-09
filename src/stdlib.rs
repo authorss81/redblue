@@ -1392,8 +1392,30 @@ pub fn builtin_for(
     name: &str,
     args: &[Value],
 ) -> crate::error::Result<Option<Value>> {
+    builtin_for_with_user_binding(profile, span, name, args, false)
+}
+
+/// [`builtin_for`] where a name the program binds itself may shadow a module
+/// the profile omits.
+///
+/// The profile decides which *standard-library* modules are bound, not which
+/// names a program may declare. An identifier that collides with an omitted
+/// module's member (`csv_parse`, `time_now`) is an ordinary name: when
+/// `user_binds_name` is true the profile refusal is skipped and `Ok(None)` is
+/// returned so the caller resolves the program's own function or binding. A
+/// name with nothing behind it is still refused by module and profile.
+pub fn builtin_for_with_user_binding(
+    profile: StdlibProfile,
+    span: crate::error::Span,
+    name: &str,
+    args: &[Value],
+    user_binds_name: bool,
+) -> crate::error::Result<Option<Value>> {
     if let Some(module) = builtin_module(name) {
         if let Some(message) = profile_module_error(profile, module) {
+            if user_binds_name {
+                return Ok(None);
+            }
             return Err(crate::error::Error::Runtime(message, span));
         }
     }

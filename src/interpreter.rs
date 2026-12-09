@@ -935,10 +935,7 @@ impl Vm {
             import_undo_log: Vec::new(),
             import_marks: Vec::new(),
             module_depth: 0,
-            builtin_names: stdlib::builtins_for(stdlib::StdlibProfile::Full)
-                .keys()
-                .cloned()
-                .collect(),
+            builtin_names: stdlib::builtins_for(profile).keys().cloned().collect(),
             asking_a_question: false,
             expectation_failure: None,
             assertions_failed: 0,
@@ -3335,9 +3332,13 @@ impl Vm {
             };
         }
 
-        if let Some(value) =
-            stdlib::builtin_for(self.profile, self.span(), stdlib::resolve(name), args)?
-        {
+        if let Some(value) = stdlib::builtin_for_with_user_binding(
+            self.profile,
+            self.span(),
+            stdlib::resolve(name),
+            args,
+            self.get_var(name).is_some(),
+        )? {
             return Ok(value);
         }
         match (self.get_var(name)).kind() {
