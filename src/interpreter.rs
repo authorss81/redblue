@@ -1929,16 +1929,20 @@ impl Vm {
     }
 
     pub fn run(&mut self, program: &Program) -> Result<Value> {
-        let result = self.run_statements(program)?;
+        let result = self.run_statements(program);
 
         // Print collected output. Through the one boundary a program writes
         // through, so the WebAssembly playground can collect what the native
-        // binary would have printed.
-        for line in &self.output {
-            crate::wasm::emit(&format!("{}\n", line));
+        // binary would have printed. A `sys.exit` fails the run after the
+        // program's earlier lines were said, so those lines are flushed too: a
+        // deliberate exit is a stop, not a lost program.
+        if result.is_ok() || crate::runtime::exit_requested() {
+            for line in &self.output {
+                crate::wasm::emit(&format!("{}\n", line));
+            }
         }
 
-        Ok(result)
+        result
     }
 
     /// Runs `program` and answers with what it returned, printing nothing.

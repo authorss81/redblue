@@ -217,6 +217,9 @@ files.lines(path)    // Read as list of lines
 files.delete(path)
 files.copy(from, to)     // Copy a file
 files.rename(from, to)   // Rename it, or move it
+files.create_exclusive(path)         // Create only if absent: yes, or no if it exists
+files.create_exclusive(path, content) // The same, writing the content atomically
+files.try_lock(path)     // Take an atomic lock file: yes if this call owns it
 
 path.join("data", "records.rb")   // join with the platform's separator
 path.parent("data/records.rb")    // "data", or nothing for a root
@@ -227,6 +230,10 @@ path.is_absolute("data")          // no
 path.resolve("data")              // an absolute path with . and .. removed
 path.normalize("data/./records.rb") // clean it, but keep it relative
 path.list("data")                 // sorted entry names; [] for an empty directory
+path.realpath("data/link.rb")     // absolute path with every symlink followed
+path.readlink("data/link.rb")     // the target a symbolic link names
+path.same_file("data/a.rb", "data/b.rb") // yes when both name one file
+path.lstat("data/link.rb")        // {kind, size, is_symlink}, without following the link
 ```
 
 The files functions and `bytes.write` accept either a text path or a path value, so
@@ -319,6 +326,7 @@ time.add_seconds(date, seconds)
 sys.argv()             // Arguments after the program path (empty outside `rb run`)
 sys.parse(declaration) // Parse those arguments into a record of typed flags
 sys.parse(declaration, arguments)
+sys.exit(code)         // Stop the program with a process status
 ```
 
 ### Network
