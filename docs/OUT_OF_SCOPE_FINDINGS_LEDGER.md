@@ -83,6 +83,9 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | **F-063-02** | `phase-063/FINDINGS.md` §2 | `src/vfs.rs` | Windows backslash `\` vs POSIX slash `/` path normalization mismatch in VFS mount points. | **Phase 171** | `[OPEN]` |
 | **F-064-04** | `phase-064/FINDINGS.md` §4 | `src/stdlib.rs` (`files`) | `files.read` loads entire multi-gigabyte files into memory without streaming chunk iterators. | **Phase 175** | `[OPEN]` |
 | **F-068-01** | `phase-068/FINDINGS.md` §1 | `src/stdlib.rs` (`network`) | Socket connection timeouts leak file descriptors under heavy concurrent load. | **Phase 171** | `[OPEN]` |
+| **SYS-005** | `authorss81/rbops#5` (`rb-apps-ops:app-060`) | `src/stdlib.rs` (`files` / concurrency) | `[BLOCKED_BY_CORE]` No file-locking (`files.try_lock`), atomic exclusive-create (`lockfile.create_exclusive`), thread/async `spawn`, or timer (`after`) API exposed for `sysmon` Slice 3. | **Immediate Core Remediation** | `[OPEN]` |
+| **SYS-006** | `authorss81/rbops#5` (`rb-apps-ops:app-060`) | `src/stdlib.rs` / runtime (`exit`) | `[BLOCKED_BY_CORE]` No `exit(code)` / `process.exit(code)` API exposed; CLI errors always exit `0`. | **Immediate Core Remediation** | `[OPEN]` |
+| **SYS-007** | `authorss81/rbops#5` (`rb-apps-ops:app-060`) | `src/stdlib.rs` (`path` / `files`) | `[BLOCKED_BY_CORE]` No `path.realpath`, `lstat`, `readlink`, or `path.same_file(a, b)` API exposed to detect symlink/hardlink aliasing between lock and checkpoint paths. | **Immediate Core Remediation** | `[OPEN]` |
 
 ### F. Build, Test Harness & Lint Gates (Repaired for Phase 075; verify in owner phase)
 
