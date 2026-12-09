@@ -7,14 +7,15 @@
 | src/runtime.rs | +25 −0 | new unit test `edge_seconds_for_instant_refuses_non_finite_instants` |
 | tests/time_builtin_test.rs | +57 −30 | pre-epoch fraction tests updated to floor semantics; added floor, round-trip and format tests |
 | SPEC.md | +6 −5 | `time.from_unix` / `time.format` documented as flooring, with `-0.5` → `1969-12-31 23:59:59` and `-1.9` → `1969-12-31 23:59:58` |
+| tests/doc_blocks_runs.txt | +5 −5 | refreshed SPEC.md run-block line anchors shifted by the SPEC edit so the doc-block registry stays in sync |
 
 ## Reproduced wrong output
 ```
-$ cargo run --quiet --bin rb -- run target/tmp/repro.rbl   # before the change
+$ cargo run --quiet --bin rb -- run ./target/tmp/repro154.rbl   # before the change
 1970-01-01 00:00:00      # time.from_unix(-0.5)
-1970-01-01 00:00:00      # time.format(-0.5, ...)
+YYYY-MM-DD HH:mm:ss      # time.format(-0.5, ...)
 ```
-After the change both print `1969-12-31 23:59:59`.
+After the change both print `1969-12-31 23:59:59` (format renders the floored instant).
 
 ## Tests added
 | Test | Edge class covered |
@@ -46,7 +47,8 @@ After the change both print `1969-12-31 23:59:59`.
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 817 passed, 0 failed |
 | cargo test --test time_builtin_test | 64 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-154 | PREFLIGHT CLEAN |
+| cargo test --test doc_blocks_test | 30 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 RBOPS_BASE_REF=origin/main ../rbops/verify.sh phase-154 | PREFLIGHT CLEAN (diff-based checks; no build) |
 
 ## Invariants touched
 - `time.from_unix` and `time.format` now floor fractional seconds instead of truncating toward zero: `-0.5` names `1969-12-31 23:59:59`. `time.unix` still answers a fractional number for a date value that holds one.
