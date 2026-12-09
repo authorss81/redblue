@@ -11,8 +11,8 @@ phase-105; rank 1 gained `filter` and `reduce` and rank 4 gained `sort` and
 `reverse` in phase-077. The entries are kept so the ranking and its history stay
 readable.
 
-- **Builtins in the registry**: 173 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2421`,
-  which closes with `"input"` at `src/stdlib.rs:2594`. The ten module-only
+- **Builtins in the registry**: 173 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2434`,
+  which closes with `"input"` at `src/stdlib.rs:2614`. The ten module-only
   `text.wrap`, `text.diff`, `text.dedent`, `text.template`, `text.pad`,
   `text.align`, `text.slice`, `text.index_of`, `text.last_index_of` and
   `text.count` utilities are deliberately not in this table, and neither is
@@ -24,7 +24,7 @@ readable.
 
 The two tables are not a summary of what Redblue *could* do; they are the whole
 of what a dotted call is allowed to reach, because a name not in them is refused
-before a call happens (`src/stdlib.rs:365`, `module_has_member`). So the ceiling
+before a call happens (`src/stdlib.rs:378`, `module_has_member`). So the ceiling
 of the language is knowable by reading one file, and that is what this survey
 reads.
 
@@ -104,29 +104,29 @@ survey measures against, and it is short.
 | `console` | `log`, `error`, `clear` | `src/stdlib.rs:106` |
 | `logging` | `debug`, `info`, `warn`, `error`, `set_level`, `level`, `set_timestamps`, `set_destination`, `reset` | `src/stdlib.rs:107` |
 | `csv` | `parse`, `stringify` | `src/stdlib.rs:121` |
-| `decimal` | `from_text`, `from_number`, `to_text`, `to_number`, `sum` | `src/stdlib.rs:185` |
-| `files` | `read`, `write`, `append`, `exists`, `lines`, `delete`, `copy`, `rename` | `src/stdlib.rs:122` |
+| `decimal` | `from_text`, `from_number`, `to_text`, `to_number`, `sum` | `src/stdlib.rs:194` |
+| `files` | `read`, `write`, `append`, `exists`, `lines`, `delete`, `copy`, `rename`, `create_exclusive`, `try_lock` | `src/stdlib.rs:122` |
 | `hash` | `sha256`, `sha512` | `src/stdlib.rs:128` |
 | `hex` | `encode`, `decode` | `src/stdlib.rs:129` |
 | `json` | `parse`, `stringify`, `parse_lines`, `stringify_lines` | `src/stdlib.rs:130` |
 | `list` | `map`, `length`, `filter`, `reduce`, `sort`, `reverse`, `zip`, `enumerate` | `src/stdlib.rs:149` |
 | `math` | `abs`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `log`, `exp`, `mean`, `median`, `mode`, `variance`, `standard_deviation`, `percentile`, `correlation` | `src/stdlib.rs:162` |
-| `matrix` | `zeros`, `ones`, `identity`, `from_lists`, `to_lists`, `shape`, `add`, `subtract`, `multiply`, `divide`, `scale`, `matmul`, `transpose`, `sum`, `mean`, `min`, `max`, `at`, `row`, `column` | `src/stdlib.rs:189` |
-| `network` | `get`, `post` | `src/stdlib.rs:214` |
-| `path` | `join`, `parent`, `filename`, `stem`, `extension`, `is_absolute`, `resolve`, `normalize`, `list` | `src/stdlib.rs:215` |
-| `regex` | `match`, `is_match`, `capture`, `replace`, `split` | `src/stdlib.rs:229` |
-| `sys` | `argv`, `parse` | `src/stdlib.rs:232` |
-| `tar` | `read`, `write` | `src/stdlib.rs:268` |
-| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count` | `src/stdlib.rs:234` |
-| `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds` | `src/stdlib.rs:270` |
-| `toml` | `parse` | `src/stdlib.rs:265` |
-| `tui` | `frame`, `hsplit`, `vsplit`, `gauge`, `list`, `select`, `poll_key` | `src/stdlib.rs:268` |
-| `uuid` | `generate`, `parse` | `src/stdlib.rs:266` |
-| `zip` | `read`, `write` | `src/stdlib.rs:267` |
+| `matrix` | `zeros`, `ones`, `identity`, `from_lists`, `to_lists`, `shape`, `add`, `subtract`, `multiply`, `divide`, `scale`, `matmul`, `transpose`, `sum`, `mean`, `min`, `max`, `at`, `row`, `column` | `src/stdlib.rs:198` |
+| `network` | `get`, `post` | `src/stdlib.rs:223` |
+| `path` | `join`, `parent`, `filename`, `stem`, `extension`, `is_absolute`, `resolve`, `normalize`, `list`, `realpath`, `readlink`, `same_file`, `lstat` | `src/stdlib.rs:224` |
+| `regex` | `match`, `is_match`, `capture`, `replace`, `split` | `src/stdlib.rs:238` |
+| `sys` | `argv`, `parse`, `exit` | `src/stdlib.rs:241` |
+| `tar` | `read`, `write` | `src/stdlib.rs:277` |
+| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count` | `src/stdlib.rs:243` |
+| `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds` | `src/stdlib.rs:279` |
+| `toml` | `parse` | `src/stdlib.rs:274` |
+| `tui` | `frame`, `hsplit`, `vsplit`, `gauge`, `list`, `select`, `poll_key` | `src/stdlib.rs:277` |
+| `uuid` | `generate`, `parse` | `src/stdlib.rs:275` |
+| `zip` | `read`, `write` | `src/stdlib.rs:276` |
 Two observations from that table that the rest of this document depends on:
 
 - **`text` cannot take every piece of a text.** `split` and `join` can get
-  there with loss (`src/stdlib.rs:930` — the separator is a literal, so
+  there with loss (`src/stdlib.rs:943` — the separator is a literal, so
   `split("a1b22c", "2")` loses the separators), and phase-134 added `slice` and
   `index_of`; `slice` already takes a start index and a length, so the remaining
   gap is an offset-with-end-index `substring`, plus `repeat` and `chars`.
@@ -177,7 +177,7 @@ Answers `[2, 3]` since phase-077.
 - **Blocked programs**: 4 — 1, 6, 7, 21 (at survey time; 0 since phase-095)
 - **Implementable**: binding-required
 - **Rust crate**: `regex`
-- **Evidence**: `src/stdlib.rs:2264` — `regex_builtin` binds the crate the ranking
+- **Evidence**: `src/stdlib.rs:2277` — `regex_builtin` binds the crate the ranking
   named. The crate is **already a dependency**, `Cargo.toml:31` (`regex = "1.10"`,
   and again at `Cargo.toml:38` as a dev-dependency), and it had been reachable
   **only** from the test harness: `src/testing/assertions.rs:130` builds a
@@ -209,7 +209,7 @@ Before phase-095 the same program was refused as
 - **Implementable**: implementable-in-Redblue
 - **What phase-135 changed**: `keys(record)` and `values(record)` answer a list
   of the field names or values in insertion order. They are registered flat
-  builtins and implemented once in `src/runtime.rs:3450`, so both engines answer
+  builtins and implemented once in `src/runtime.rs:3451`, so both engines answer
   the same way. An empty record answers `[]`, `length(keys(r))` counts the
   fields, and a non-record is a catchable `RuntimeError` naming the function and
   the type it was handed.
@@ -256,13 +256,13 @@ Answers `[1, 2, 3]` since phase-077.
 
 - **Blocked programs**: 4 — 21, 23, 24, 25 (at survey time; 0 since phase-134)
 - **Implementable**: implementable-in-Redblue
-- **Evidence**: `src/stdlib.rs:234` — the `text` row now carries the ten original
+- **Evidence**: `src/stdlib.rs:243` — the `text` row now carries the ten original
   names plus `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`,
   `index_of`, `last_index_of` and `count`. The last four take an index or
   produce a substring in the same character unit `length` uses. `split` is
-  documented at `src/stdlib.rs:930` as taking a literal separator, and
-  `src/stdlib.rs:930` is the comment explaining why there is no pattern to give
-  it. `length` counts **characters**, not bytes (`src/runtime.rs:1522`), which
+  documented at `src/stdlib.rs:943` as taking a literal separator, and
+  `src/stdlib.rs:943` is the comment explaining why there is no pattern to give
+  it. `length` counts **characters**, not bytes (`src/runtime.rs:1523`), which
   is the unit `slice` and the searches count in.
 - **What phase-101 changed**: `text.wrap` wraps to a width, `text.dedent` removes
   common indentation, `text.template` substitutes `<<name>>` placeholders,
@@ -291,11 +291,11 @@ Answers `"1b"` since phase-134.
 - **Blocked programs**: 4 — 2, 9, 10, 11 (at survey time; 0 since phase-097)
 - **Implementable**: binding-required
 - **Rust crate**: `chrono`
-- **Evidence**: `src/stdlib.rs:245` — the `time` row carries the date and
+- **Evidence**: `src/stdlib.rs:254` — the `time` row carries the date and
 duration surface added by phase-096 (`date`, `datetime`, `duration`, and the six
-`add_*` movers), plus `time.parse` added by phase-097. `src/runtime.rs:720`
+`add_*` movers), plus `time.parse` added by phase-097. `src/runtime.rs:721`
 parses the ISO-8601 forms, including an offset and a fraction, into the date
-value; `src/runtime.rs:1708` formats a date or a numeric timestamp. `time.unix`
+value; `src/runtime.rs:1709` formats a date or a numeric timestamp. `time.unix`
 now reads the same parser and also accepts a date value, so a birthdate read
 from text can enter the arithmetic. `time.from_unix` remains the numeric inverse.
 - **What phase-097 changed**: text parsing and caller-chosen formatting are now
@@ -303,7 +303,7 @@ one date model. `time.parse` accepts a date-only or date-and-time ISO-8601 text,
 optionally with `.fraction`, `Z` or `±HH:MM`; a zone-free text is read as UTC.
 Malformed text is a catchable `Runtime` error naming the byte position.
 - **Note**: `chrono` is already a dependency (`Cargo.toml:32`) and already used
-  at `src/runtime.rs:720`. The gap was the surface, not the crate.
+  at `src/runtime.rs:721`. The gap was the surface, not the crate.
 - **Why**: age in years, "3 days ago", a month-end report and a file renamed by
   its date all need arithmetic. A language that can read the clock but cannot move
   it is a language that can log and not schedule.
@@ -341,7 +341,7 @@ Refused as `RuntimeError: Module 'files' has no function 'glob'`.
 - **Implementable**: binding-required
 - **Rust crate**: `base64`, `hex`, `percent-encoding`, `sha2`, `uuid`
 - **Evidence**: `src/stdlib.rs:85`, `src/stdlib.rs:127`, `src/stdlib.rs:128`
-  and `src/stdlib.rs:241` — the `base64`, `hash`, `hex` and `uuid` rows now
+  and `src/stdlib.rs:250` — the `base64`, `hash`, `hex` and `uuid` rows now
   bind the `base64`, `sha2`, `hex` and `uuid` crates. The dependency block in
   `Cargo.toml` holds all four.
 - **Why**: base64 auth headers, percent-encoded URLs and content hashes are
@@ -364,11 +364,11 @@ Refused as `AnalyzerError: Unknown variable 'percent'`.
 
 - **Blocked programs**: 2 — 10, 22
 - **Implementable**: implementable-in-Redblue
-- **Evidence**: `src/stdlib.rs:551` and `src/stdlib.rs:553` — `to_text` and
+- **Evidence**: `src/stdlib.rs:564` and `src/stdlib.rs:566` — `to_text` and
   `to_number` are the only two conversions between a number and anything else,
   and neither takes a second argument. There is no precision, no base, no
   thousands separator and no padding. The nearest thing to formatting is
-  `src/stdlib.rs:2400`, `to_text(any) -> text`, which is the default rendering.
+  `src/stdlib.rs:2413`, `to_text(any) -> text`, which is the default rendering.
 - **Why**: "print $1,234.50" is the last line of a money program, and
   "parse the integer after the marker" is a step of program 10. Both need the
   same thing — a format the caller states.
@@ -385,8 +385,8 @@ Refused as `RuntimeError: Unknown function 'to_fixed'`.
 - **Implementable**: implementable-in-Redblue
 - **Evidence**: `src/stdlib.rs:120` now exposes `csv.parse` and
   `csv.stringify`; `src/stdlib.rs:130` exposes both JSON directions and both
-  line-delimited directions; `src/stdlib.rs:240` reads the documented TOML
-  subset; `src/stdlib.rs:242` and `src/stdlib.rs:243` read and write zip and tar
+  line-delimited directions; `src/stdlib.rs:249` reads the documented TOML
+  subset; `src/stdlib.rs:251` and `src/stdlib.rs:252` read and write zip and tar
   archives.
 - **Why it was ranked**: reading data was solved and writing it back was not.
   A program that normalised, filtered or summarised a CSV had nowhere to put its
@@ -406,12 +406,12 @@ entries first.
 
 | Gap | Evidence | Blocks |
 |---|---|---|
-| No `sys` surface beyond `argv` and CLI flags: no environment variables, exit code, cwd, platform | `src/stdlib.rs:211` | 31, 32 |
+| No `sys` surface beyond `argv`, `parse`, `exit` and CLI flags: no environment variables, cwd, platform | `src/stdlib.rs:220` | 31, 32 |
 | No set algebra: `unique`, `flatten`, `reverse`, intersection | `src/stdlib.rs:151` | 3 |
 | No integer maths or `min`/`max` over a list: `gcd`, `log2` and inverse trig are still absent, and the descriptive statistics (`mean`, `median`, `mode`, `variance`, `standard_deviation`, `percentile`, `correlation`) are now in `math` | `src/stdlib.rs:162` | 8 |
-| No token generation beyond `uuid.generate`; `random_choice`/`random_shuffle` exist but no token-shaped call | `src/stdlib.rs:746` | 28 |
-| No concurrency, no timeout or retry control on `network.get` | `src/stdlib.rs:192` | 29 |
-| No `inspect`-style pretty printer; no assertion library beyond `expect`/`assert` | `src/stdlib.rs:718` | — |
+| No token generation beyond `uuid.generate`; `random_choice`/`random_shuffle` exist but no token-shaped call | `src/stdlib.rs:759` | 28 |
+| No concurrency, no timeout or retry control on `network.get` | `src/stdlib.rs:201` | 29 |
+| No `inspect`-style pretty printer; no assertion library beyond `expect`/`assert` | `src/stdlib.rs:731` | — |
 | No YAML/XML reader or writer | `src/stdlib.rs:19` | — |
 
 Four limits of this survey, stated so they are not mistaken for more:
