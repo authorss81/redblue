@@ -1011,16 +1011,12 @@ fn seconds_for_instant(timestamp: f64, builtin: &str, span: Span) -> Result<i64>
             span,
         ));
     }
-    // A timestamp with a fractional part keeps the behaviour it always had:
-    // `as` truncates toward zero, so `time.format(1.5)` is one second after
-    // the epoch and `time.format(-0.5)` is the epoch itself. Flooring a
-    // negative fraction instead moved every pre-epoch fraction one second
-    // earlier than `time.format` and `time.from_unix` answered before
-    // phase-097, which is a compatibility regression rather than a fix: the
-    // phase's contract is that the inputs these builtins already handled keep
-    // their answers. `time.unix` still answers a fractional number for a date
-    // that holds a fraction, so the pre-epoch instant is not lost; only the
-    // legacy whole-second conversion of a negative number stays truncated.
+    // A timestamp with a fractional part is floored, matching POSIX
+    // `timespec` division: the whole second it names is the one that contains
+    // it. `time.format(1.5)` is one second after the epoch and
+    // `time.format(-0.5)` is `1969-12-31T23:59:59Z`, one second before it.
+    // Truncating toward zero instead put every pre-epoch fraction in the epoch
+    // second, which named an instant a full second later than the input.
     // `i64::MAX` seconds is far past the last instant a `SystemTime` can hold,
     // and `chrono` cannot format one either, so the range is bounded here
     // rather than by whichever of the two overflows first. A timestamp before
@@ -1034,7 +1030,7 @@ fn seconds_for_instant(timestamp: f64, builtin: &str, span: Span) -> Result<i64>
             span,
         ));
     }
-    Ok(timestamp as i64)
+    Ok(timestamp.floor() as i64)
 }
 
 /// A refusal from the one text-to-date parser, naming where it stopped.
@@ -6046,5 +6042,34 @@ mod expect_builtin_tests {
             message.contains("invalid byte '*'") && message.contains("position 3"),
             "the invalid symbol must be named, got `{message}`"
         );
+    }
+
+    /// The shared instant conversion must refuse every value that is not a
+    /// finite number, including the `NaN` and infinities a host program can
+    /// build through the public `Value` even though the language's source
+    /// cannot spell them. Flooring must not turn a non-finite value into a
+    /// number by accident.
+    #[test]
+    fn edge_seconds_for_instant_refuses_non_finite_instants() {
+        for (value, what) in [
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "infinity"),
+            (f64::NEG_INFINITY, "negative infinity"),
+        ] {
+            let error = seconds_for_instant(value, "time.from_unix", Span::new(1, 1))
+                .expect_err("a non-finite instant must be refused");
+            match error {
+                Error::Runtime(message, span) => {
+                    assert!(
+                        message.contains("finite") && message.contains("time.from_unix"),
+                        "{} must be refused by name and finiteness, got `{}`",
+                        what,
+                        message
+                    );
+                    assert_eq!(span, Span::new(1, 1));
+                }
+                other => panic!("{} should be a Runtime error, got {:?}", what, other),
+            }
+        }
     }
 }

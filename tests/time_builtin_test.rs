@@ -729,23 +729,22 @@ fn edge_time_from_unix_agrees_with_time_unix_on_literal_instants() {
 }
 
 #[test]
-fn edge_time_from_unix_truncates_a_fractional_second_like_time_format() {
-    // Both builtins read a number of seconds the way they always have: `as i64`
-    // truncates toward zero, so the part before the decimal point is the
-    // instant for a positive number and a negative fraction stays in the epoch
-    // second. Phase-097 adds fractional date values, but it may not change the
-    // answer these two builtins already gave before it existed.
+fn edge_time_from_unix_floors_a_fractional_second_like_time_format() {
+    // Both builtins floor a fractional number of seconds, matching POSIX
+    // `timespec`: the whole second is the one that contains the instant, so a
+    // negative fraction moves one second earlier than the epoch rather than
+    // staying in the epoch second.
     assert_eq!(
         eval_text("to_text(time.from_unix(1.9))"),
         "1970-01-01 00:00:01"
     );
     assert_eq!(
         eval_text("to_text(time.from_unix(-1.9))"),
-        "1969-12-31 23:59:59"
+        "1969-12-31 23:59:58"
     );
     assert_eq!(
         eval_text("to_text(time.from_unix(-0.5))"),
-        "1970-01-01 00:00:00"
+        "1969-12-31 23:59:59"
     );
     assert_eq!(
         eval_text("to_text(time.from_unix(0))"),
@@ -753,17 +752,16 @@ fn edge_time_from_unix_truncates_a_fractional_second_like_time_format() {
     );
     assert_eq!(
         eval_text("time.format(-0.5, \"%Y-%m-%d %H:%M:%S\")"),
-        "1970-01-01 00:00:00",
+        "1969-12-31 23:59:59",
         "the formatter must name the same second as from_unix"
     );
 }
 
 #[test]
-fn edge_time_format_of_a_fractional_number_still_truncates_toward_zero() {
-    // The compatibility rule is per input, not just the one the old test named:
-    // every fractional number keeps the whole second that `as i64` chose. A
-    // positive fraction truncates down to the second it starts in and a
-    // negative fraction truncates up to the epoch-facing second.
+fn edge_time_format_of_a_fractional_number_floors_like_posix() {
+    // The rule is per input: every fractional number names the whole second
+    // that contains it. A positive fraction floors down to the second it starts
+    // in and a negative fraction floors down into the second before the epoch.
     for (timestamp, expected, what) in [
         (
             "0.5",
@@ -773,12 +771,12 @@ fn edge_time_format_of_a_fractional_number_still_truncates_toward_zero() {
         ("1.9", "1970-01-01 00:00:01", "a positive fraction over one"),
         (
             "-0.5",
-            "1970-01-01 00:00:00",
+            "1969-12-31 23:59:59",
             "a negative fraction under one",
         ),
         (
             "-1.9",
-            "1969-12-31 23:59:59",
+            "1969-12-31 23:59:58",
             "a negative fraction over one",
         ),
         ("-0.0", "1970-01-01 00:00:00", "negative zero at the epoch"),
@@ -786,7 +784,7 @@ fn edge_time_format_of_a_fractional_number_still_truncates_toward_zero() {
         assert_eq!(
             eval_text(&format!("time.format({timestamp}, \"%Y-%m-%d %H:%M:%S\")")),
             expected,
-            "time.format({timestamp}) must keep the legacy answer: {}",
+            "time.format({timestamp}) must floor the instant: {}",
             what
         );
         assert_eq!(
@@ -799,10 +797,10 @@ fn edge_time_format_of_a_fractional_number_still_truncates_toward_zero() {
 }
 
 #[test]
-fn edge_time_unix_keeps_a_pre_epoch_fraction_even_though_from_unix_truncates() {
-    // Truncating the legacy number-to-date direction must not make the
-    // date-to-number direction lie: a date that holds a pre-epoch fraction is
-    // still answered as that fraction, with its sign.
+fn edge_time_unix_keeps_a_pre_epoch_fraction_even_though_from_unix_floors() {
+    // Flooring the number-to-date direction must not make the date-to-number
+    // direction lie: a date that holds a pre-epoch fraction is still answered as
+    // that fraction, with its sign.
     assert!(yes(
         "time.unix(time.parse(\"1969-12-31T23:59:59.5Z\")) is -0.5 and \
          time.unix(time.parse(\"1969-12-31T23:59:59Z\")) is -1 and \
@@ -1499,4 +1497,38 @@ fn edge_time_parse_layout_agrees_across_engines() {
         bytecode_runtime_error(bad),
         "the two engines disagree about a layout parse refusal"
     );
+}
+
+/// POSIX `timespec` floors a fractional number of seconds: `-0.5` names the
+/// instant one whole second before the epoch, `1969-12-31T23:59:59Z`, not the
+/// epoch. `time.from_unix` must use floor division rather than truncating
+/// toward zero, so every pre-epoch fraction lands in the second that contains
+/// it.
+#[test]
+fn edge_time_from_unix_floors_a_pre_epoch_fraction() {
+    for (timestamp, expected) in [
+        ("-0.5", "1969-12-31 23:59:59"),
+        ("-0.001", "1969-12-31 23:59:59"),
+        ("-1.0", "1969-12-31 23:59:59"),
+        ("-1.9", "1969-12-31 23:59:58"),
+        ("-0.0", "1970-01-01 00:00:00"),
+    ] {
+        assert_eq!(
+            eval_text(&format!("to_text(time.from_unix({timestamp}))")),
+            expected,
+            "time.from_unix({timestamp}) must name the second that contains it"
+        );
+    }
+}
+
+/// A whole second survives `time.from_unix` then `time.unix` unchanged on both
+/// sides of the epoch, including the seconds immediately around it. The
+/// round trip must not drift by one now that the forward direction floors.
+#[test]
+fn edge_time_from_unix_round_trips_a_whole_second_across_the_epoch() {
+    for seconds in ["-86400", "-1", "0", "1", "1709164800", "253402300799"] {
+        assert!(yes(&format!(
+            "time.unix(time.from_unix({seconds})) is {seconds}"
+        )));
+    }
 }
