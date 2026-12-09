@@ -1732,7 +1732,7 @@ jobs:
                   json.dump(data, fh, indent=2)
                   fh.write("\\n")
 
-          locked = bool(data.get("locked", False)) or pathlib.Path("phases/.stop").exists()
+          locked = bool(data.get("locked", False)) or os.path.exists("phases/.stop")
           completed = {p["id"] for p in phases if p.get("status") == "completed"}
           eligible = [
               p["id"] for p in phases
