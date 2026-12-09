@@ -557,14 +557,16 @@ infra_failure() {
     local logfile="$1"
     local pre="${2:-0}"
     tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | grep -qiE \
-        '(ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|429 Too Many Requests|rate limit|quota exceeded|service unavailable|bad gateway|502|503|504|Model not found|ProviderModelNotFoundError|stream stalled)'
+        '(ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|429 Too Many Requests|rate limit|quota exceeded|service unavailable|bad gateway|502|503|504|HTTP[/ ]5[0-9]{2}|Model not found|ProviderModelNotFoundError|unknown model|invalid model|no such model|free usage limit|FreeTierError|insufficient quota|overloaded|unexpected server error|Upstream request failed|UnknownError|stream stalled)'
 }
 
 tree_fingerprint() {
     [ -d "$TARGET_REPO/.git" ] || { printf 'none'; return 0; }
     {
+        git -C "$TARGET_REPO" rev-parse HEAD 2>/dev/null || true
         git -C "$TARGET_REPO" status --porcelain 2>/dev/null || true
-        git -C "$TARGET_REPO" diff --stat 2>/dev/null || true
+        git -C "$TARGET_REPO" diff HEAD 2>/dev/null || true
+        git -C "$TARGET_REPO" ls-files --others --exclude-standard -z 2>/dev/null | xargs -0 sha256sum 2>/dev/null || true
     } | sha256sum | cut -d' ' -f1
 }
 
@@ -605,7 +607,7 @@ run_agent() {
     local min_output="${RBOPS_MIN_OUTPUT:-500}"
     local extra_args=()
 
-    if [ "$role" = "review" ] || [ "$role" = "audit" ]; then
+    if [ "$role" = "review" ]; then
         local review_cap="${RBOPS_REVIEW_TIMEOUT:-1800}"
         idle_cap="${RBOPS_REVIEW_IDLE_TIMEOUT:-720}"
         [ "$call_timeout" -gt "$review_cap" ] && call_timeout="$review_cap"
@@ -617,8 +619,11 @@ run_agent() {
     fi
 
     local call_msg="$msg"
-    if [ "${#call_msg}" -gt 95000 ]; then
-        local pfile="$LOG_DIR/prompt.${WORKER_ID}.$$.txt"
+    local pfile=""
+    local msg_bytes
+    msg_bytes=$(printf '%s' "$call_msg" | wc -c)
+    if [ "$msg_bytes" -gt 95000 ]; then
+        pfile="$TARGET_REPO/.rbops_prompt.${WORKER_ID}.$$.txt"
         printf '%s' "$call_msg" > "$pfile"
         call_msg="Read and execute the full task instructions stored in ${pfile}."
     fi
@@ -646,6 +651,7 @@ run_agent() {
         while kill -0 "$ag_pid" 2>/dev/null; do
             sleep 15
             kill -0 "$ag_pid" 2>/dev/null || break
+            [ "$idle_cap" -gt 0 ] || continue
             now_ts=$(date +%s)
             cur_bytes=$(wc -c < "$logfile" 2>/dev/null || echo 0)
             cur_tree="$(tree_fingerprint)"
@@ -656,7 +662,7 @@ run_agent() {
             else
                 idle_for=$((now_ts - last_act_ts))
                 eff_idle="$idle_cap"
-                if [ "$((cur_bytes - pre))" -le 128 ]; then
+                if [ "$((cur_bytes - pre))" -le 128 ] && [ "$first_byte_idle" -lt "$eff_idle" ]; then
                     eff_idle="$first_byte_idle"
                 fi
                 if [ "$idle_for" -ge "$eff_idle" ]; then
@@ -676,6 +682,7 @@ run_agent() {
         growth=$((post - pre))
 
         if [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && { [ "$growth" -ge "$min_output" ] || [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" = "1" ]; }; then
+            [ -z "$pfile" ] || rm -f "$pfile"
             log "model $m completed turn cleanly (+$growth bytes)."
             return 0
         else
@@ -687,6 +694,7 @@ run_agent() {
         fi
     done
 
+    [ -z "$pfile" ] || rm -f "$pfile"
     log "ERROR: all models in chain exhausted."
     return 1
 }
@@ -747,9 +755,7 @@ LAST_WIP_TREE=""
 push_wip_checkpoint() {
     local phase_id="$1"
     [ -d "$TARGET_REPO/.git" ] || return 0
-    local ops_url dirty tmp_idx tree commit
-    ops_url="$(git -C "$OPS_ROOT" remote get-url origin 2>/dev/null || true)"
-    [ -n "$ops_url" ] || return 0
+    local dirty tmp_idx tree commit
     dirty="$(git -C "$TARGET_REPO" status --porcelain 2>/dev/null || true)"
     [ -n "$dirty" ] || return 0
     tmp_idx="$(mktemp)"
@@ -763,9 +769,9 @@ push_wip_checkpoint() {
     rm -f "$tmp_idx"
     [ -n "$tree" ] || return 0
     [ "$tree" != "${LAST_WIP_TREE:-}" ] || return 0
-    commit="$(git -C "$TARGET_REPO" commit-tree "$tree" -m "wip: $phase_id $(date -u +%s)" 2>/dev/null || true)"
+    commit="$(git -C "$TARGET_REPO" commit-tree "$tree" -p HEAD -m "wip: $phase_id $(date -u +%s)" 2>/dev/null || true)"
     [ -n "$commit" ] || return 0
-    if git -C "$TARGET_REPO" push -f "$ops_url" "$commit:refs/heads/wip/$phase_id" >/dev/null 2>&1; then
+    if git -C "$OPS_ROOT" fetch "$TARGET_REPO" "$commit" >/dev/null 2>&1 && git -C "$OPS_ROOT" push -f origin "FETCH_HEAD:refs/heads/wip/$phase_id" >/dev/null 2>&1; then
         LAST_WIP_TREE="$tree"
     fi
 }
@@ -796,12 +802,10 @@ stop_checkpoint_loop() {
 resume_wip_checkpoint() {
     local phase_id="$1"
     [ -d "$TARGET_REPO/.git" ] || return 1
-    local ops_url
-    ops_url="$(git -C "$OPS_ROOT" remote get-url origin 2>/dev/null || true)"
-    [ -n "$ops_url" ] || return 1
     if git -C "$OPS_ROOT" ls-remote --exit-code --heads origin "wip/$phase_id" >/dev/null 2>&1; then
-        if git -C "$TARGET_REPO" fetch "$ops_url" "refs/heads/wip/$phase_id" >/dev/null 2>&1; then
-            if git -C "$TARGET_REPO" checkout FETCH_HEAD -- . >/dev/null 2>&1; then
+        if git -C "$OPS_ROOT" fetch origin "refs/heads/wip/$phase_id" >/dev/null 2>&1 && git -C "$TARGET_REPO" fetch "$OPS_ROOT" FETCH_HEAD >/dev/null 2>&1; then
+            if git -C "$TARGET_REPO" merge --squash --no-edit -X theirs FETCH_HEAD >/dev/null 2>&1; then
+                git -C "$TARGET_REPO" reset >/dev/null 2>&1 || true
                 log "RESUMED: Restored interrupted WIP checkpoint from origin/wip/$phase_id"
                 return 0
             fi
@@ -860,6 +864,7 @@ outcome = {
     "phase_id": pid,
     "status": status,
     "attempts": attempts,
+    "deferred_attempts": int(next((x.get("deferred_attempts") or 0 for x in data.get("phases", []) if x.get("id") == pid), 0)),
     "reopened_count": reopened,
     "target_name": target_name,
     "concept_id": concept_id,
@@ -1110,9 +1115,11 @@ run_phase() {
 
     local resumed_wip="0"
     local skip_build="0"
+    local is_harden
+    is_harden=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print('1' if p.get('is_hardening') else '0')" "$OPS_ROOT/phases.json" "$phase_id" 2>/dev/null || echo 0)
     if resume_wip_checkpoint "$phase_id"; then
         resumed_wip="1"
-        if "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" >/dev/null 2>&1; then
+        if [ "$is_harden" != "1" ] && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" >/dev/null 2>&1; then
             skip_build="1"
             log "RESUMED: WIP checkpoint already passes verify.sh — skipping build turn and entering review/fix!"
         fi
@@ -1133,7 +1140,7 @@ ${prompt_msg}"
     local start_fp
     start_fp="$(tree_fingerprint)"
     if [ "$skip_build" = "1" ]; then
-        export RBOPS_ALLOW_CLEAN_RESUME=1
+        log "RESUMED: entering adversarial review/fix directly."
     elif toolchain_ok; then
         RBOPS_AGENT_ROLE=build run_agent "$IMPL_MODELS" "$phase_log" "$prompt_msg" --dir "$TARGET_REPO" || {
             build_rc=$?
@@ -1675,7 +1682,7 @@ jobs:
                   json.dump(data, fh, indent=2)
                   fh.write("\\n")
 
-          locked = bool(data.get("locked", False))
+          locked = bool(data.get("locked", False)) or pathlib.Path("phases/.stop").exists()
           completed = {p["id"] for p in phases if p.get("status") == "completed"}
           eligible = [
               p["id"] for p in phases
@@ -2040,8 +2047,15 @@ __WORKER_ROUNDS__
             git -C target-repo add -A
             if ! git -C target-repo diff --cached --quiet; then
               git -C target-repo commit -m "feat(__ORG_NAME__): worker-${{MATRIX_WORKER_ID}} delivery [skip ci]"
-              git -C target-repo pull --rebase origin main || true
-              git -C target-repo push origin main || PUSHED_TARGET=false
+              PUSHED_TARGET=false
+              for ptry in 1 2 3 4 5; do
+                git -C target-repo pull --rebase origin main >/dev/null 2>&1 || true
+                if git -C target-repo push origin main >/dev/null 2>&1; then
+                  PUSHED_TARGET=true
+                  break
+                fi
+                sleep 3
+              done
             fi
             rm -f "$HOME/.ssh/target_key" 2>/dev/null || true
           else
@@ -2090,7 +2104,7 @@ __WORKER_ROUNDS__
             T_NAME=$(jq -r '.target_name // ""' "$OUTCOME_FILE" 2>/dev/null || true)
             C_ID=$(jq -r '.concept_id // ""' "$OUTCOME_FILE" 2>/dev/null || true)
             T_TITLE=$(jq -r '.title // ""' "$OUTCOME_FILE" 2>/dev/null || true)
-            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" = "true" ]; then
+            if [ "$OUT_ST" = "completed" -a "$PUSHED_TARGET" = "true" ] || [ "$OUT_ST" = "skipped_duplicate" ] || [ "$OUT_ST" = "deferred_upstream" ] || [ "$OUT_ST" = "blocked_permanent" ]; then
               git push origin ":refs/heads/wip/${{CLAIMED_PHASE}}" >/dev/null 2>&1 || true
             fi
             if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" = "true" ] && [ "__TRACK__" = "pkg" ] && [ -n "$T_NAME" ] && [ -d "rb-pkg/scripts" ]; then
@@ -2136,6 +2150,8 @@ __WORKER_ROUNDS__
                   p.pop("claimed_at", None)
                   if "attempts" in out:
                       p["attempts"] = out["attempts"]
+                  if "deferred_attempts" in out:
+                      p["deferred_attempts"] = out["deferred_attempts"]
                   if "reopened_count" in out:
                       p["reopened_count"] = out["reopened_count"]
                   if out.get("upstream_issue_number"):
