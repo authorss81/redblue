@@ -42,3 +42,7 @@ BENCH_TIMINGS.md
 .cargo/
 keys.txt
 api_keys.txt
+
+# Python bytecode from the local progress scripts
+__pycache__/
+*.pyc
