@@ -2769,34 +2769,23 @@ mod cycle_registry_tests {
         // Use a fresh thread so no earlier test on this thread has already
         // promoted the registry. Constructing a record, list or object cannot
         // close a cycle, so it must not touch the collector's thread-local
-        // path. The first mutation stages a node in the allocation-free single
-        // slot; a second mutation promotes the full registry so both can be
-        // collected.
-        let (after_scalars, after_construction, after_first_write, after_second_write) =
-            std::thread::spawn(|| {
-                let _number = Value::Number(1.0);
-                let _text = Value::Text("scalar");
-                let after_scalars = test_registry_created();
-                let mut first = Value::list(vec![Value::Number(2.0)]);
-                let record = Value::record(Fields::new());
-                let after_construction = test_registry_created();
-                assert!(first.append(Value::Number(3.0)));
-                let after_first_write = test_registry_created();
-                let mut second = Value::list(vec![Value::Number(4.0)]);
-                assert!(second.append(Value::Number(5.0)));
-                let after_second_write = test_registry_created();
-                drop(record);
-                drop(first);
-                drop(second);
-                (
-                    after_scalars,
-                    after_construction,
-                    after_first_write,
-                    after_second_write,
-                )
-            })
-            .join()
-            .expect("the probe thread should finish");
+        // path. A write registers its node and arms the pass, so the full
+        // registry exists once the first write returns.
+        let (after_scalars, after_construction, after_write) = std::thread::spawn(|| {
+            let _number = Value::Number(1.0);
+            let _text = Value::Text("scalar");
+            let after_scalars = test_registry_created();
+            let mut first = Value::list(vec![Value::Number(2.0)]);
+            let record = Value::record(Fields::new());
+            let after_construction = test_registry_created();
+            assert!(first.append(Value::Number(3.0)));
+            let after_write = test_registry_created();
+            drop(record);
+            drop(first);
+            (after_scalars, after_construction, after_write)
+        })
+        .join()
+        .expect("the probe thread should finish");
 
         assert!(
             !after_scalars,
@@ -2807,12 +2796,8 @@ mod cycle_registry_tests {
             "constructing a list or record must not create the cycle registry"
         );
         assert!(
-            !after_first_write,
-            "the first write must stage its node without allocating the full registry"
-        );
-        assert!(
-            after_second_write,
-            "a second write must promote the staged node into the full registry"
+            after_write,
+            "a write must register its node before the write returns"
         );
     }
 
@@ -3064,6 +3049,9 @@ mod cycle_registry_tests {
         // removes its incoming edge to N before N's re-check runs. That is the
         // shape where a stale snapshot count would hide a late handle.
         let m = Value::record(Fields::new());
+        // Construction no longer registers, so register M explicitly. The order
+        // matters: the collector must visit M before N.
+        register_cycle_node(&m.0);
 
         // N is built raw (no automatic registration) so it can be registered
         // after M. It carries a self-cycle so it stays garbage but alive
