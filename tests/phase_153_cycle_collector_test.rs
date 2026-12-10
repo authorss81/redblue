@@ -95,6 +95,10 @@ fn force_insert(value: &Value, name: &str, item: Value) {
     unsafe {
         (*fields).insert(name.to_string(), item);
     }
+    // The runtime's own writes register through `kind_mut`; this escape hatch
+    // steps past the guard to keep the shared node's identity, so it must
+    // register the node it wrote through.
+    value.register_cycle_candidate();
 }
 
 /// The fields storage behind an object value.
@@ -115,6 +119,7 @@ fn force_insert_object(value: &Value, name: &str, item: Value) {
     unsafe {
         (*fields).insert(name.to_string(), item);
     }
+    value.register_cycle_candidate();
 }
 
 /// A function value carrying an `lru_cache` memory of `capacity` entries.

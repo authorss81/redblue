@@ -1312,9 +1312,23 @@ impl Value {
     }
 
     /// Wraps a variant behind the one-word handle.
+    ///
+    /// Construction of a record, list or object does not register a cycle
+    /// node. Such a value that is only built and read cannot close a cycle:
+    /// every cycle needs an edge written after both endpoints exist, and the
+    /// only writer is [`Value::kind_mut`], which registers on drop. Keeping
+    /// those kinds off the registry path is what makes building one as cheap as
+    /// building a scalar, which the bootstrap compiler depends on.
+    ///
+    /// A function is the exception. Filling its `lru_cache` is a second write
+    /// path that closes a cycle without `kind_mut`, so a function registers
+    /// when it is constructed. Functions are rare next to records and lists, so
+    /// the hot path stays clean.
     pub fn from_kind(kind: ValueKind) -> Value {
         let value = Value(Arc::new(CycleCell::new(kind)));
-        register_cycle_node(&value.0);
+        if matches!(value.kind(), ValueKind::Function(_)) {
+            register_cycle_node(&value.0);
+        }
         value
     }
 
@@ -1328,6 +1342,18 @@ impl Value {
             Ok(kind) => kind.into_inner(),
             Err(shared) => unsafe { (*shared.get()).clone() },
         }
+    }
+
+    /// Registers this value as a cycle node.
+    ///
+    /// Runtime writes register automatically when the `KindMut` guard is
+    /// dropped. This hook is for a host that reaches a container's storage
+    /// without [`Value::kind_mut`], such as an embedding that must close a
+    /// cycle on a node other bindings already share. The host must call it
+    /// after the write; otherwise the collector cannot see that node.
+    #[doc(hidden)]
+    pub fn register_cycle_candidate(&self) {
+        register_cycle_node(&self.0);
     }
 
     /// The `nothing` value.
@@ -1561,11 +1587,15 @@ const CYCLE_INLINE_NODES: usize = 1024;
 
 /// The cycle registry for one thread.
 ///
-/// The first [`CYCLE_INLINE_NODES`] entries live in the fixed array, so creating
-/// a record, list or closure does not allocate just to remember that it can take
-/// part in a cycle. A thread that creates more cycle-capable values than that
-/// spills into a `Vec`; this only changes allocation behaviour at that point, not
-/// which values the collector can see.
+/// Only a mutation registers a value (see [`KindMut::drop`]); a function also
+/// registers when it is constructed because its `lru_cache` is a second write
+/// path. Plain construction of a record, list or object does not register
+/// anything. The registry is therefore small in a program that builds but never
+/// writes containers, and the first entry still lives in the fixed slot so a
+/// program whose first write closes a cycle does not allocate just to remember
+/// it. A thread that mutates more cycle-capable values than
+/// [`CYCLE_INLINE_NODES`] spills into a `Vec`; this only changes allocation
+/// behaviour at that point, not which values the collector can see.
 struct CycleNodes {
     slots: [Option<Weak<CycleCell<ValueKind>>>; CYCLE_INLINE_NODES],
     len: usize,
@@ -1880,9 +1910,10 @@ fn is_cycle_node(kind: &ValueKind) -> bool {
 /// Remembers `node` so [`collect_cycles`] can find a cycle that keeps itself
 /// alive after its last program binding is gone.
 ///
-/// The first node on a thread is staged without allocating; a second node
-/// promotes it into the full registry. A write that can close a cycle arms the
-/// next end-of-run pass (and promotes the staged node) through
+/// Registration happens when a write publishes a node, not when it is
+/// constructed. The first node on a thread is staged without allocating; a
+/// second one promotes it into the full registry. A write that can close a
+/// cycle arms the next end-of-run pass (and promotes the staged node) through
 /// [`mark_cycle_candidate`]; see [`KindMut::drop`]. That is what keeps a cycle
 /// closed by a write visible even when no `note_released_value` call follows.
 fn register_cycle_node(node: &Arc<CycleCell<ValueKind>>) {
@@ -2332,6 +2363,30 @@ fn collect_cycles_locked() {
         }
     }
 
+    // A value that is only constructed is never registered (see `from_kind`).
+    // It can still sit inside a cycle: another member's field write can point
+    // at it after it already held a handle back. Every cycle contains the write
+    // that closed it, and that write registered its target, so walking the
+    // outgoing edges of the registered set reaches every member. Without this
+    // expansion the unregistered member's handle would look like an outside
+    // reference and leak the whole cycle.
+    let mut reachable = nodes.clone();
+    let mut walked_containers = HashSet::new();
+    while let Some(node) = reachable.pop() {
+        let kind = unsafe { &*node.get() };
+        visit_cycle_edges(kind, &mut walked_containers, |value| {
+            if !is_cycle_node(value.kind()) {
+                return;
+            }
+            let address = cycle_node_address(value);
+            if seen.insert(address) {
+                let child = value.0.clone();
+                reachable.push(child.clone());
+                nodes.push(child);
+            }
+        });
+    }
+
     if nodes.is_empty() {
         return;
     }
@@ -2709,39 +2764,94 @@ mod cycle_registry_tests {
     }
 
     #[test]
-    fn edge_scalar_construction_does_not_initialize_the_cycle_registry() {
+    fn edge_construction_alone_does_not_initialize_the_cycle_registry() {
         let _serial = test_lock();
         // Use a fresh thread so no earlier test on this thread has already
-        // promoted the registry. Scalars cannot hold an edge, so constructing
-        // one must not touch the collector's thread-local path. The first
-        // cycle-capable value is staged in the allocation-free single slot; a
-        // second one promotes the full registry so both can be collected.
-        let (after_scalars, after_first_list, after_second_list) = std::thread::spawn(|| {
-            let _number = Value::Number(1.0);
-            let _text = Value::Text("scalar");
-            let after_scalars = test_registry_created();
-            let first = Value::list(vec![Value::Number(2.0)]);
-            let after_first_list = test_registry_created();
-            let second = Value::list(vec![Value::Number(3.0)]);
-            let after_second_list = test_registry_created();
-            drop(first);
-            drop(second);
-            (after_scalars, after_first_list, after_second_list)
-        })
-        .join()
-        .expect("the probe thread should finish");
+        // promoted the registry. Constructing a record, list or object cannot
+        // close a cycle, so it must not touch the collector's thread-local
+        // path. The first mutation stages a node in the allocation-free single
+        // slot; a second mutation promotes the full registry so both can be
+        // collected.
+        let (after_scalars, after_construction, after_first_write, after_second_write) =
+            std::thread::spawn(|| {
+                let _number = Value::Number(1.0);
+                let _text = Value::Text("scalar");
+                let after_scalars = test_registry_created();
+                let mut first = Value::list(vec![Value::Number(2.0)]);
+                let record = Value::record(Fields::new());
+                let after_construction = test_registry_created();
+                assert!(first.append(Value::Number(3.0)));
+                let after_first_write = test_registry_created();
+                let mut second = Value::list(vec![Value::Number(4.0)]);
+                assert!(second.append(Value::Number(5.0)));
+                let after_second_write = test_registry_created();
+                drop(record);
+                drop(first);
+                drop(second);
+                (
+                    after_scalars,
+                    after_construction,
+                    after_first_write,
+                    after_second_write,
+                )
+            })
+            .join()
+            .expect("the probe thread should finish");
 
         assert!(
             !after_scalars,
             "constructing scalars must not create the cycle registry"
         );
         assert!(
-            !after_first_list,
-            "the first cycle-capable value must be staged without allocating the full registry"
+            !after_construction,
+            "constructing a list or record must not create the cycle registry"
         );
         assert!(
-            after_second_list,
-            "a second cycle-capable value must promote the staged node into the full registry"
+            !after_first_write,
+            "the first write must stage its node without allocating the full registry"
+        );
+        assert!(
+            after_second_write,
+            "a second write must promote the staged node into the full registry"
+        );
+    }
+
+    #[test]
+    fn edge_cycle_with_a_constructed_member_is_reclaimed() {
+        let _serial = test_lock();
+        let _collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+
+        // The record is only constructed; the list is the only node that is
+        // written. The cycle is list -> record (the write) and record -> list
+        // (built at construction), so the record is a member the registry never
+        // saw. Collection must reach it from the registered list instead of
+        // treating the record's handle back as an outside reference.
+        let list = Value::list(Vec::new());
+        let record = Value::record({
+            let mut fields = Fields::new();
+            fields.insert("items".to_string(), list.clone());
+            fields
+        });
+        let watch = Arc::downgrade(match record.kind() {
+            ValueKind::Record(fields) => fields,
+            other => panic!("expected a record, got {other:?}"),
+        });
+
+        let mut list = list;
+        assert!(list.append(record.clone()));
+        assert!(
+            has_cycle_candidates(),
+            "the write must arm the end-of-run pass"
+        );
+
+        drop(record);
+        drop(list);
+        collect_cycles_locked();
+
+        assert!(
+            watch.upgrade().is_none(),
+            "a cycle whose other member was only constructed must still be reclaimed"
         );
     }
 
