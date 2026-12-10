@@ -1386,7 +1386,7 @@ impl BytecodeVm {
         // `Exit` is not read here: a `break` in the program's outermost block is
         // refused, so no loop is left for this body to have been written inside.
         let result = self.drive(0).map(|_| ());
-        if result.is_ok() && self.echo {
+        if (result.is_ok() || crate::runtime::exit_requested()) && self.echo {
             for line in &self.output {
                 crate::wasm::emit(&format!("{}\n", line));
             }
