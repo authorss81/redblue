@@ -33,6 +33,7 @@ SPEC.md:1084	excerpt - `process` is bound nowhere in the block, and `files.open`
 SPEC.md:1174	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
 SPEC.md:1518	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
 SPEC.md:1772	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
+SPEC.md:2331	excerpt - `lock_path`, `records_path`, `link_path` and `status` are introduced by the prose about lock files and bound nowhere in the block. The behaviour is executed by tests/phase_203_sysmon_core_test.rs
 PHILOSOPHY.md:9	excerpt - illustrative pseudo-English, not Redblue: `allow user to vote` and `user age` are not forms the parser accepts, and `user` is bound nowhere
 PHILOSOPHY.md:16	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: braces, `;` and `vote()` from another language
 PHILOSOPHY.md:142	excerpt - `temperature` is introduced by the prose about `else if` and bound nowhere in the block

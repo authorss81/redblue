@@ -49,6 +49,32 @@ mod native {
         std::path::Path::new(path).is_file()
     }
 
+    /// Creates `path` only if nothing is there yet, and writes `content`.
+    ///
+    /// `create_new(true)` is the one filesystem operation that is atomic about
+    /// this: two processes racing to take the same lock file cannot both be
+    /// told they created it, because the kernel decides the winner of the
+    /// `O_EXCL` open. An existing path is `Ok(false)` rather than an error so a
+    /// caller can answer "somebody else owns the lock" without catching one.
+    pub fn create_exclusive(path: &str, content: &[u8]) -> io::Result<bool> {
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(content) {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    return Err(error);
+                }
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// `files.append`'s builder — `create(true).append(true)` — against the
     /// real filesystem.
     pub fn append(path: &str, content: &str) -> io::Result<()> {
@@ -87,7 +113,7 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{append, exists, is_file, read_bytes, read_dir, write_bytes};
+pub use native::{append, create_exclusive, exists, is_file, read_bytes, read_dir, write_bytes};
 
 /// The path `relative` names inside `root`, as the one string a read takes.
 ///
@@ -183,6 +209,22 @@ pub mod memory {
         let key = file_key(path)?;
         lock().insert(key, content.to_vec());
         Ok(())
+    }
+
+    /// The in-memory `O_EXCL` open: insert only when no key holds the path and
+    /// no key names a file underneath it, which is what the native
+    /// `create_new(true)` refuses. The one process holding the map is the whole
+    /// playground, so the check and the insert happen under the same lock.
+    pub fn create_exclusive(path: &str, content: &[u8]) -> io::Result<bool> {
+        let key = file_key(path)?;
+        let mut files = lock();
+        let prefix = directory_prefix(&key);
+        let has_children = files.keys().any(|stored| stored.starts_with(&prefix));
+        if files.contains_key(&key) || has_children {
+            return Ok(false);
+        }
+        files.insert(key, content.to_vec());
+        Ok(true)
     }
 
     /// Unlike a disk, `append` does not create: `std::fs::OpenOptions` with
@@ -498,6 +540,6 @@ pub mod memory {
 
 #[cfg(target_arch = "wasm32")]
 pub use memory::{
-    append, copy, exists, is_file, read_bytes, read_dir, read_to_string, remove_file, rename,
-    write, write_bytes,
+    append, copy, create_exclusive, exists, is_file, read_bytes, read_dir, read_to_string,
+    remove_file, rename, write, write_bytes,
 };

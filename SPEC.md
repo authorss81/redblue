@@ -2326,6 +2326,19 @@ the first queued key text, or `nothing` when empty. Negative or fractional dimen
 gauge ratio outside 0..1, an empty option list, an out-of-range index, a split past the
 output ceiling and a non-text event are catchable `RuntimeError`s naming the function.
 
+### files path sys
+
+```redblue
+set took_it to files.create_exclusive(lock_path)        // yes, or no if it exists
+files.create_exclusive(lock_path, "pid 45")             // atomic create with content
+set locked to files.try_lock(lock_path)                 // the lock-file spelling
+set real to path.realpath(records_path)                 // absolute, symlinks followed
+set target to path.readlink(link_path)                  // what the symbolic link names
+set aliased to path.same_file(records_path, link_path)  // yes when both name one file
+set info to path.lstat(link_path)                       // {kind, size, is_symlink}
+sys.exit(status)                                        // stop with a process status
+```
+
 ## Iteration and memoisation
 
 ### Iteration helpers
