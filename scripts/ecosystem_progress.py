@@ -898,7 +898,7 @@ def main() -> int:
     if delta_info.get("rbos_files_delta", 0) < 0:
         regressions_detected.append(f"rbos file count dropped by {delta_info['rbos_files_delta']}")
     rb_ci_latest = next((r for r in runs_map["redblue"]["grouped"].get("CI", []) if r.get("status") == "completed"), None)
-    if rb_ci_latest and rb_ci_latest.get("conclusion") != "success":
+    if rb_ci_latest and rb_ci_latest.get("conclusion") not in ("success", "cancelled"):
         regressions_detected.append(f"redblue latest completed CI failed (run {rb_ci_latest.get('id')})")
     failed_nightlies = []
     for k in ("rb_packages_ops", "rb_apps_ops", "rbos_ops", "rean_ops"):
