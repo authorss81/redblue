@@ -19,7 +19,6 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
@@ -32,7 +31,7 @@ use sha2::{Digest, Sha256, Sha512};
 use crate::error::{Error, Result, Span};
 use crate::lexer::Lexer;
 use crate::parser::{BinaryOp, Expr, Program, Statement, UnaryOp};
-use crate::value::{Fields, Value, ValueKind, ValueKindOption};
+use crate::value::{Fields, Shared, Value, ValueKind, ValueKindOption};
 
 /// Parses a module file into the program its top level declares.
 ///
@@ -2887,7 +2886,7 @@ fn validate_stack_tree(span: Span, tree: &Value) -> Result<()> {
         let ValueKind::Record(fields) = (tree).kind() else {
             return Err(deque_error(span));
         };
-        if !seen.insert(Arc::as_ptr(fields) as usize) {
+        if !seen.insert(Shared::as_ptr(fields) as usize) {
             continue;
         }
         if fields.get("value").is_none() {
@@ -5663,6 +5662,7 @@ pub(crate) fn json_stringify(value: &Value) -> std::result::Result<String, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// JSON has no literal for a number that is not finite. A host program
     /// embedding Redblue can still build one through the public `Value`, so the
@@ -5728,7 +5728,6 @@ mod tests {
     #[test]
     fn edge_lru_cache_keys_function_arguments_by_identity() {
         use crate::value::{FunctionBody, FunctionValue};
-        use std::sync::Arc;
 
         let function = |name: &str| {
             Value::Function(Box::new(FunctionValue::new(

@@ -15,9 +15,9 @@ Redblue is implemented in Rust and guarantees **100% host-level memory safety** 
 - **No Raw Pointers**: The language syntax provides no pointer, reference, or address-of operators, making accidental aliasing or pointer corruption structurally impossible.
 
 ### 2.2 Copy-on-Write Storage (`Arc<T>`)
-Composite structures (`List`, `Record`, `Object`) store their heap data in atomic reference-counted pointers (`Shared<T> = std::sync::Arc<T>`):
+Composite structures (`List`, `Record`, `Object`) store their heap data behind the runtime's intrusive reference-counted `Shared<T>` handle, whose header is embedded immediately before the payload (`src/intrusive.rs`):
 - **Reads / Passing Arguments**: $O(1)$ shallow pointer clone.
-- **Mutations (`append`, field write)**: Handled via `Arc::make_mut`.
+- **Mutations (`append`, field write)**: Handled via `Shared::make_mut`.
   - **Unique handle ($refcount = 1$)**: Mutates in-place with **zero heap allocations**.
   - **Shared handle ($refcount > 1$)**: Clones the inner storage on demand, preserving caller immutability.
 
