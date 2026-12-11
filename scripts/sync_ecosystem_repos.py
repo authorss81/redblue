@@ -1596,6 +1596,391 @@ echo "[PASS] IDE component '$TARGET' layout check passed."
 """
 
 
+# The worker executes one time-budgeted drain loop instead of a fixed number of
+# unrolled rounds. Eight rounds let a fast worker go idle while slower peers were
+# still running; a dead runner also lost every round it had not reached yet.
+WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
+        id: drain
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+          K1: ${{ secrets.OPENCODE_KEY_1 }}
+          K2: ${{ secrets.OPENCODE_KEY_2 }}
+          K3: ${{ secrets.OPENCODE_KEY_3 }}
+          K4: ${{ secrets.OPENCODE_KEY_4 }}
+          K5: ${{ secrets.OPENCODE_KEY_5 }}
+          K6: ${{ secrets.OPENCODE_KEY_6 }}
+          K7: ${{ secrets.OPENCODE_KEY_7 }}
+          K8: ${{ secrets.OPENCODE_KEY_8 }}
+          K9: ${{ secrets.OPENCODE_KEY_9 }}
+          K10: ${{ secrets.OPENCODE_KEY_10 }}
+          K11: ${{ secrets.OPENCODE_KEY_11 }}
+          K12: ${{ secrets.OPENCODE_KEY_12 }}
+          K13: ${{ secrets.OPENCODE_KEY_13 }}
+          K14: ${{ secrets.OPENCODE_KEY_14 }}
+          K15: ${{ secrets.OPENCODE_KEY_15 }}
+          K16: ${{ secrets.OPENCODE_KEY_16 }}
+          K17: ${{ secrets.OPENCODE_KEY_17 }}
+          K18: ${{ secrets.OPENCODE_KEY_18 }}
+          K19: ${{ secrets.OPENCODE_KEY_19 }}
+          K20: ${{ secrets.OPENCODE_KEY_20 }}
+          MATRIX_WORKER_ID: ${{ matrix.worker_id }}
+          JOB_START_EPOCH: ${{ steps.job_timer.outputs.start_epoch }}
+          FORCED_PHASE: ${{ github.event.inputs.phase_id }}
+          OPS_REPO_SLUG: ${{ github.repository }}
+          UPSTREAM_ISSUE_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+          CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
+          DEPLOY_KEY: ${{ secrets.TARGET_DEPLOY_KEY || secrets.REDBLUE_DEPLOY_KEY }}
+          CAN_PUSH: ${{ steps.target_git.outputs.can_push }}
+        run: |
+          set +e
+          VAR="K${MATRIX_WORKER_ID}"
+          export OPENCODE_API_KEY="$(printf '%s' "${!VAR:-}" | tr -dc '\041-\176')"
+          [ -n "$OPENCODE_API_KEY" ] || { echo "No API key bound for slot ${MATRIX_WORKER_ID}"; exit 1; }
+          export WORKER_ID="worker-${MATRIX_WORKER_ID}"
+          export WORKER_INDEX=$(( MATRIX_WORKER_ID - 1 ))
+          export ORG_NAME="__ORG_NAME__"
+          export TARGET_REPO="$PWD/target-repo"
+          export RB_PKG_DIR="$PWD/rb-pkg"
+          chmod +x ops-core/dispatch.sh ops-core/verify.sh 2>/dev/null || true
+          [ -d target-repo/.git ] || { echo "target-repo missing; cannot drain"; exit 1; }
+          git config user.name "rbops-bot"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          START_EPOCH="${JOB_START_EPOCH:-$(date -u +%s)}"
+          JOB_LIMIT="${RBOPS_JOB_LIMIT:-21000}"
+          DRAIN_LIMIT="${RBOPS_DRAIN_LIMIT:-18000}"
+          ITER=0
+          ATTEMPTED=""
+
+          land_phase() {
+          CLAIMED_PHASE="$1"
+          PUSHED_TARGET=true
+          if [ "$CAN_PUSH" = "true" ]; then
+            if [ -n "${DEPLOY_KEY:-}" ]; then
+              mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+              SSHKEY="$HOME/.ssh/target_key"
+              if printf '%s' "$DEPLOY_KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
+                printf '%s' "$DEPLOY_KEY" > "$SSHKEY"
+              else
+                printf '%s' "$DEPLOY_KEY" | base64 -d > "$SSHKEY"
+              fi
+              chmod 600 "$SSHKEY"
+              printf '%s\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$HOME/.ssh/known_hosts_rb"
+              export GIT_SSH_COMMAND="ssh -i $SSHKEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_rb -o StrictHostKeyChecking=yes"
+              git -C target-repo remote set-url origin "git@github.com:__TARGET_REPO__.git"
+            elif [ -n "${CROSS_TOKEN:-}" ]; then
+              git -C target-repo remote set-url origin "https://x-access-token:${CROSS_TOKEN}@github.com/__TARGET_REPO__.git"
+            fi
+            # Hygiene guard: delete untracked stray root files & control-char/non-ASCII/invalid filenames before staging
+            python3 - <<'PY'
+          import os, pathlib, subprocess
+          root = pathlib.Path("target-repo")
+          allowed_roots = {
+              ".gitignore", ".gitattributes", ".coderabbit.yaml", ".github", "README.md", "AGENTS.md",
+              "LICENSE", "opencode.json", "Makefile", "Cargo.toml", "Cargo.lock", "run_tests.rb",
+              "lakefile.lean", "lean-toolchain", "rb.toml", "redblue.manifest", "apps", "packages",
+              "docs", "tests", "src", "sim", "kernel", "fs", "userland", "desktop", "modules",
+              "tools", "lean", "theorems", "rb-lsp", "rb-lsp-diag", "textmate", "tree-sitter-redblue", "vscode-client"
+          }
+          out = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
+          for raw in out.split(b"\x00"):
+              if not raw:
+                  continue
+              rel = raw.decode("utf-8", errors="surrogateescape")
+              top = rel.split("/")[0]
+              is_stray_root = ("/" not in rel) and (top not in allowed_roots)
+              has_bad_char = any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 or c in '<>:"|?*' for c in rel)
+              if is_stray_root or has_bad_char:
+                  p = root / rel
+                  try:
+                      if p.is_symlink() or p.is_file():
+                          p.unlink()
+                          print(f"::warning::Removed stray/invalid untracked file before commit: {rel!r}")
+                  except OSError:
+                      pass
+          PY
+            # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
+            find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {} + 2>/dev/null || true
+            git -C target-repo add -A
+            if ! git -C target-repo diff --cached --quiet; then
+              git -C target-repo commit -m "feat(__ORG_NAME__): worker-${MATRIX_WORKER_ID} delivery [skip ci]"
+              PUSHED_TARGET=false
+              for ptry in 1 2 3 4 5; do
+                git -C target-repo pull --rebase origin main >/dev/null 2>&1 || true
+                if git -C target-repo push origin main >/dev/null 2>&1; then
+                  PUSHED_TARGET=true
+                  break
+                fi
+                sleep 3
+              done
+            fi
+            rm -f "$HOME/.ssh/target_key" 2>/dev/null || true
+          else
+            # Hygiene guard: delete untracked stray root files & control-char/non-ASCII/invalid filenames before staging
+            python3 - <<'PY'
+          import os, pathlib, subprocess
+          root = pathlib.Path("target-repo")
+          allowed_roots = {
+              ".gitignore", ".gitattributes", ".coderabbit.yaml", ".github", "README.md", "AGENTS.md",
+              "LICENSE", "opencode.json", "Makefile", "Cargo.toml", "Cargo.lock", "run_tests.rb",
+              "lakefile.lean", "lean-toolchain", "rb.toml", "redblue.manifest", "apps", "packages",
+              "docs", "tests", "src", "sim", "kernel", "fs", "userland", "desktop", "modules",
+              "tools", "lean", "theorems", "rb-lsp", "rb-lsp-diag", "textmate", "tree-sitter-redblue", "vscode-client"
+          }
+          out = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
+          for raw in out.split(b"\x00"):
+              if not raw:
+                  continue
+              rel = raw.decode("utf-8", errors="surrogateescape")
+              top = rel.split("/")[0]
+              is_stray_root = ("/" not in rel) and (top not in allowed_roots)
+              has_bad_char = any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 or c in '<>:"|?*' for c in rel)
+              if is_stray_root or has_bad_char:
+                  p = root / rel
+                  try:
+                      if p.is_symlink() or p.is_file():
+                          p.unlink()
+                          print(f"::warning::Removed stray/invalid untracked file before commit: {rel!r}")
+                  except OSError:
+                      pass
+          PY
+            # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
+            find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {} + 2>/dev/null || true
+            git -C target-repo add -A
+            if ! git -C target-repo diff --cached --quiet; then
+              git -C target-repo diff --cached > "work-worker-${MATRIX_WORKER_ID}.patch" || true
+              PUSHED_TARGET=false
+              echo "::warning::Target changes captured in work-worker-${MATRIX_WORKER_ID}.patch because GH_PAT / TARGET_DEPLOY_KEY is missing; phase will remain pending."
+            fi
+          fi
+
+          OUTCOME_FILE="logs/worker-${MATRIX_WORKER_ID}.outcome.json"
+          OUT_ST="pending"
+          if [ -f "$OUTCOME_FILE" ]; then
+            OUT_ST=$(jq -r '.status // "pending"' "$OUTCOME_FILE" 2>/dev/null || echo "pending")
+            OUT_ST=$(printf '%s' "$OUT_ST" | tr -d '\r\n')
+            T_NAME=$(jq -r '.target_name // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            C_ID=$(jq -r '.concept_id // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            T_TITLE=$(jq -r '.title // ""' "$OUTCOME_FILE" 2>/dev/null || true)
+            if [ "$OUT_ST" = "completed" -a "$PUSHED_TARGET" = "true" ] || [ "$OUT_ST" = "skipped_duplicate" ] || [ "$OUT_ST" = "deferred_upstream" ] || [ "$OUT_ST" = "blocked_permanent" ]; then
+              git push origin ":refs/heads/wip/${CLAIMED_PHASE}" >/dev/null 2>&1 || true
+            fi
+            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" = "true" ] && [ "__TRACK__" = "pkg" ] && [ -n "$T_NAME" ] && [ -d "rb-pkg/scripts" ]; then
+              SRC_HASH=$(find "target-repo/packages/${T_NAME}/src" -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 || echo "none")
+              chmod +x rb-pkg/scripts/*.sh || true
+              for rtry in 1 2 3 4 5; do
+                git -C rb-pkg fetch origin main >/dev/null 2>&1 || true
+                git -C rb-pkg reset --hard origin/main >/dev/null 2>&1 || true
+                if [ -n "$C_ID" ]; then
+                  rb-pkg/scripts/register_capability.sh "$C_ID" "__ORG_NAME__" "$T_NAME" "$T_TITLE" || true
+                  git -C rb-pkg add capabilities/ || true
+                fi
+                rb-pkg/scripts/register_package.sh "$T_NAME" "__ORG_NAME__" "0.1.0" "$SRC_HASH" && break || true
+                sleep 2
+              done
+            fi
+            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" != "true" ]; then
+              echo "::warning::Releasing $CLAIMED_PHASE back to pending because target push did not land."
+              OUT_ST="pending"
+            fi
+          else
+            echo "::warning::Outcome file missing for $CLAIMED_PHASE; releasing back to pending."
+          fi
+
+          git config user.name "rbops-bot"
+          git config user.email "rbops-bot@users.noreply.github.com"
+          for attempt in 1 2 3 4 5 6 7 8; do
+            git rebase --abort >/dev/null 2>&1 || true
+            git fetch origin main >/dev/null 2>&1 || true
+            git reset --hard origin/main >/dev/null 2>&1 || true
+            python3 - "$OUTCOME_FILE" "$CLAIMED_PHASE" "$OUT_ST" <<'PY'
+          import json, sys
+          from pathlib import Path
+          out_path, claimed_id, forced_st = sys.argv[1:4]
+          out = json.loads(Path(out_path).read_text(encoding="utf-8")) if Path(out_path).exists() else {}
+          pfile = Path("phases.json")
+          data = json.loads(pfile.read_text(encoding="utf-8"))
+          pid = out.get("phase_id") or claimed_id
+          for p in data.get("phases", []):
+              if p.get("id") == pid:
+                  p["status"] = forced_st
+                  p.pop("claimed_by", None)
+                  p.pop("claimed_at", None)
+                  if "attempts" in out:
+                      p["attempts"] = out["attempts"]
+                  if "deferred_attempts" in out:
+                      p["deferred_attempts"] = out["deferred_attempts"]
+                  if "reopened_count" in out:
+                      p["reopened_count"] = out["reopened_count"]
+                  if out.get("upstream_issue_number"):
+                      p["upstream_issue_number"] = out["upstream_issue_number"]
+                  if out.get("upstream_issue_url"):
+                      p["upstream_issue_url"] = out["upstream_issue_url"]
+                  if out.get("duplicate_of"):
+                      p["duplicate_of"] = out["duplicate_of"]
+                  # Continuous slicing: immediately queue slice+1 if slice < 3 or reviewer requested more slices (4+)
+                  if forced_st == "completed" and "__TRACK__" in ("pkg", "app") and not out.get("duplicate_of"):
+                      tkey = "package" if "__TRACK__" == "pkg" else "app"
+                      tgt = p.get(tkey)
+                      cur_sl = int(p.get("slice") or 1)
+                      want_next = (cur_sl < 3) or bool(out.get("add_slice"))
+                      if tgt and want_next:
+                          next_sl = cur_sl + 1
+                          already = any(
+                              x.get(tkey) == tgt and int(x.get("slice") or 1) == next_sl and x.get("status") in ("pending", "in_progress", "completed")
+                              for x in data.get("phases", [])
+                          )
+                          if not already:
+                              n_idx = len(data.get("phases", [])) + 1
+                              custom_goal = (out.get("next_slice_goal") or "").strip()
+                              if "__TRACK__" == "pkg":
+                                  cid = p.get("concept_id") or f"pkg_{tgt}"
+                                  dom_tag = cid.split("_")[0] if "_" in cid else "pkg"
+                                  data["phases"].append({
+                                      "id": f"pkg-{dom_tag}-{n_idx:03d}",
+                                      "package": tgt,
+                                      "concept_id": cid,
+                                      "is_hardening": True,
+                                      "priority": "continuous",
+                                      "slice": next_sl,
+                                      "title": f"{tgt} Slice {next_sl} Hardening: " + (custom_goal[:80] if custom_goal else "Edge cases, malformed inputs, spec compliance & stress tests"),
+                                      "goal": custom_goal or f"Read existing packages/{tgt}/src/ and tests/, preserve all working APIs/tests (never delete), and add comprehensive edge-case handling, error paths, and tests.",
+                                      "accept": [f"ops-core/verify.sh {tgt} exits 0"],
+                                      "status": "pending",
+                                      "timeout_min": 90,
+                                  })
+                              else:
+                                  data["phases"].append({
+                                      "id": f"app-{n_idx:03d}",
+                                      "app": tgt,
+                                      "is_hardening": True,
+                                      "priority": "continuous",
+                                      "slice": next_sl,
+                                      "title": f"{tgt} Slice {next_sl} Hardening: " + (custom_goal[:80] if custom_goal else "Persistence, concurrency, error recovery, CLI completeness & edge-case tests"),
+                                      "goal": custom_goal or f"Read existing apps/{tgt}/src/ and tests/, preserve all working features/tests (never delete), and add production-grade edge-case handling, real-world features, and tests.",
+                                      "accept": [f"ops-core/verify.sh {tgt} exits 0"],
+                                      "status": "pending",
+                                      "timeout_min": 120,
+                                  })
+          data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in data.get("phases", []) if p.get("status") == "completed")
+          pfile.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          PY
+            git add phases.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(phases): record worker-${MATRIX_WORKER_ID} $CLAIMED_PHASE ($OUT_ST) [skip ci]" || true
+              if git push origin main; then
+                break
+              fi
+              sleep $(( (RANDOM % 3) + 1 ))
+            else
+              break
+            fi
+          done
+          rm -f "$OUTCOME_FILE"
+          }
+
+          while :; do
+            NOW_EPOCH=$(date -u +%s)
+            ELAPSED=$(( NOW_EPOCH - START_EPOCH ))
+            if [ "$ELAPSED" -ge "$DRAIN_LIMIT" ]; then
+              echo "Time budget reached (${ELAPSED}s >= ${DRAIN_LIMIT}s); stopping drain."
+              break
+            fi
+            ITER=$(( ITER + 1 ))
+            echo "::group::Drain iteration $ITER (elapsed ${ELAPSED}s)"
+            git -C target-repo fetch origin main >/dev/null 2>&1 || true
+            git -C target-repo reset --hard origin/main >/dev/null 2>&1 || true
+            git -C target-repo clean -fd >/dev/null 2>&1 || true
+            rm -f "logs/worker-${MATRIX_WORKER_ID}.outcome.json" "work-worker-${MATRIX_WORKER_ID}.patch"
+            CLAIMED=""
+            PENDING_LEFT=0
+            FORCED=""
+            [ "$ITER" -eq 1 ] && FORCED="${FORCED_PHASE:-}"
+            sleep $(( (MATRIX_WORKER_ID + ITER) % 5 ))
+          for attempt in 1 2 3 4 5 6 7 8; do
+            git rebase --abort >/dev/null 2>&1 || true
+            git fetch origin main >/dev/null 2>&1 || true
+            git reset --hard origin/main >/dev/null 2>&1 || true
+            CLAIMED=$(python3 - "$MATRIX_WORKER_ID" "$FORCED" "$ELAPSED" "$JOB_LIMIT" "$ATTEMPTED" <<'PY'
+          import json, sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+          wid, forced, elapsed, job_limit, attempted_raw = sys.argv[1], (sys.argv[2] or "").strip(), int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+          attempted = set((attempted_raw or "").split())
+          pfile = Path("phases.json")
+          data = json.loads(pfile.read_text(encoding="utf-8"))
+          if data.get("locked", False):
+              print("")
+              sys.exit(0)
+          phases = data.get("phases", [])
+          completed = {p["id"] for p in phases if p.get("status") == "completed"}
+          pick = None
+          if forced and wid == "1":
+              for p in phases:
+                  if p.get("id") == forced and p.get("status") == "pending":
+                      pick = p
+                      break
+          if pick is None:
+              elig = [
+                  p for p in phases
+                  if p.get("status") == "pending"
+                  and p.get("id") not in attempted
+                  and all(d in completed for d in (p.get("depends_on") or []))
+                  and elapsed + int(p.get("timeout_min") or 90) * 60 + 600 <= job_limit
+              ]
+              if elig:
+                  cont_elig = [p for p in elig if p.get("priority") == "continuous"]
+                  pool = cont_elig if cont_elig else elig
+                  pick = pool[(int(wid) - 1) % len(pool)]
+          if pick is None:
+              print("")
+              sys.exit(0)
+          pick["status"] = "in_progress"
+          pick["claimed_by"] = f"worker-{wid}"
+          pick["claimed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
+          pfile.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+          print(pick["id"])
+          PY
+            )
+            if [ -z "$CLAIMED" ]; then
+              break
+            fi
+            git add phases.json
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(claim): worker-${MATRIX_WORKER_ID} claimed $CLAIMED (drain $ITER) [skip ci]" || true
+              if git push origin main; then
+                break
+              fi
+              CLAIMED=""
+              sleep $(( (RANDOM % 3) + 1 ))
+            else
+              break
+            fi
+          done
+
+            PENDING_LEFT=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
+            PENDING_LEFT=$(printf '%s' "$PENDING_LEFT" | tr -cd '0-9')
+            if [ "$PENDING_LEFT" -le __MAX_WORKERS__ ] && [ -z "$CLAIMED" ]; then
+              gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+            fi
+            if [ -z "$CLAIMED" ]; then
+              echo "No claimable phase remains; stopping drain."
+              echo "::endgroup::"
+              break
+            fi
+            echo "Claimed $CLAIMED for worker ${MATRIX_WORKER_ID} (iteration $ITER)."
+            ops-core/dispatch.sh run "$CLAIMED" || echo "::warning::Dispatch for $CLAIMED exited non-zero; landing its state."
+            ( land_phase "$CLAIMED" ) || echo "::warning::Landing for $CLAIMED failed; its phase remains in_progress for the next run."
+            ATTEMPTED="$ATTEMPTED $CLAIMED"
+            rm -f "logs/worker-${MATRIX_WORKER_ID}.outcome.json"
+            echo "::endgroup::"
+          done
+"""
+
+
 def worker_yml(ops_repo: str, target_repo: str, track: str, org_name: str, cron_expr: str, max_workers: int = 18) -> str:
     install_lean4 = ""
     if track == "rean":
@@ -1755,7 +2140,7 @@ jobs:
 
           print(f"should_run={'true' if should_run else 'false'}")
           print(f"worker_matrix={json.dumps(active_slots)}")
-          print(f"worker_count={len(active_slots)}")
+          print(f"worker_count={len(active_slots) if should_run else 0}")
           print(f"push_ready={'true' if push_ready else 'false'}")
           PY
           if ! git diff --quiet phases.json; then
@@ -1899,397 +2284,28 @@ __WORKER_ROUNDS__
         run: |
           [ ! -f phases/.stop ] || { echo "phases/.stop present; skipping retrigger."; exit 0; }
           PENDING=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
+          IN_PROGRESS=$(jq '[.phases[] | select(.status == "in_progress")] | length' phases.json 2>/dev/null || echo 0)
+          REMAINING=$((PENDING + IN_PROGRESS))
           LOW_WATERMARK=__MAX_WORKERS__
           [ "$LOW_WATERMARK" -lt 2 ] && LOW_WATERMARK=2
-          echo "Pending phases remaining: $PENDING (low_watermark=$LOW_WATERMARK, execute=${{ needs.execute.result }})"
+          echo "Pending phases remaining: $PENDING, in_progress: $IN_PROGRESS (low_watermark=$LOW_WATERMARK, execute=${{ needs.execute.result }})"
           if [ "$PENDING" -le "$LOW_WATERMARK" ]; then
             echo "Queue at/below watermark ($PENDING <= $LOW_WATERMARK); triggering auditor.yml to prefetch next batch."
             gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auditor dispatch failed."
           fi
-          if [ "$PENDING" -gt 0 ] && [ "${{ needs.prepare.outputs.worker_count }}" != "0" ]; then
+          if [ "$REMAINING" -gt 0 ] && [ "${{ needs.prepare.outputs.worker_count }}" != "0" ]; then
             ACTIVE_RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/worker.yml/runs?per_page=10" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued")] | length' 2>/dev/null || echo 0)
             if [ "${ACTIVE_RUNS:-0}" -gt 1 ]; then
               echo "Another worker.yml run is already queued/in_progress ($ACTIVE_RUNS); skipping duplicate retrigger."
               exit 0
             fi
-            if [ "${{ needs.execute.result }}" != "success" ]; then
-              sleep 300
-            else
-              sleep 5
-            fi
+            sleep 5
             gh workflow run worker.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auto-retrigger dispatch failed (check GH_PAT)."
           fi
 """
-    rounds_list: list[str] = []
-    for rnd in range(1, 9):
-        forced_env = "          FORCED_PHASE: ${{ github.event.inputs.phase_id }}\n" if rnd == 1 else "          FORCED_PHASE: \"\"\n"
-        rounds_list.append(f"""      - name: Claim Next Phase & Reset Workspace (Round {rnd})
-        id: claim_{rnd}
-        if: always() && !cancelled()
-        env:
-          GH_TOKEN: ${{{{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}}}
-          MATRIX_WORKER_ID: ${{{{ matrix.worker_id }}}}
-          JOB_START_EPOCH: ${{{{ steps.job_timer.outputs.start_epoch }}}}
-{forced_env}        run: |
-          NOW_EPOCH=$(date -u +%s)
-          ELAPSED=$(( NOW_EPOCH - ${{JOB_START_EPOCH:-$NOW_EPOCH}} ))
-          if [ "$ELAPSED" -ge 18000 ]; then
-            echo "Time budget reached (${{ELAPSED}}s >= 18000s); skipping Round {rnd}."
-            echo "claimed_phase=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git -C target-repo fetch origin main >/dev/null 2>&1 || true
-          git -C target-repo reset --hard origin/main >/dev/null 2>&1 || true
-          git -C target-repo clean -fd >/dev/null 2>&1 || true
-          rm -f "logs/worker-${{MATRIX_WORKER_ID}}.outcome.json" "work-worker-${{MATRIX_WORKER_ID}}.patch"
-          git config user.name "rbops-bot"
-          git config user.email "rbops-bot@users.noreply.github.com"
-          CLAIMED=""
-          PENDING_LEFT=0
-          if [ "{rnd}" -eq 1 ]; then
-            sleep $(( (MATRIX_WORKER_ID - 1) % 5 ))
-          fi
-          for attempt in 1 2 3 4 5 6 7 8; do
-            git rebase --abort >/dev/null 2>&1 || true
-            git fetch origin main >/dev/null 2>&1 || true
-            git reset --hard origin/main >/dev/null 2>&1 || true
-            CLAIMED=$(python3 - "$MATRIX_WORKER_ID" "$FORCED_PHASE" <<'PY'
-          import json, sys
-          from datetime import datetime, timezone
-          from pathlib import Path
-          wid, forced = sys.argv[1], (sys.argv[2] or "").strip()
-          pfile = Path("phases.json")
-          data = json.loads(pfile.read_text(encoding="utf-8"))
-          if data.get("locked", False):
-              print("")
-              sys.exit(0)
-          phases = data.get("phases", [])
-          completed = {{p["id"] for p in phases if p.get("status") == "completed"}}
-          pick = None
-          if forced and wid == "1":
-              for p in phases:
-                  if p.get("id") == forced and p.get("status") == "pending":
-                      pick = p
-                      break
-          if pick is None:
-              elig = [
-                  p for p in phases
-                  if p.get("status") == "pending"
-                  and all(d in completed for d in (p.get("depends_on") or []))
-              ]
-              if elig:
-                  cont_elig = [p for p in elig if p.get("priority") == "continuous"]
-                  pool = cont_elig if cont_elig else elig
-                  pick = pool[(int(wid) - 1) % len(pool)]
-          if pick is None:
-              print("")
-              sys.exit(0)
-          pick["status"] = "in_progress"
-          pick["claimed_by"] = f"worker-{{wid}}"
-          pick["claimed_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
-          data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
-          pfile.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
-          print(pick["id"])
-          PY
-            )
-            if [ -z "$CLAIMED" ]; then
-              break
-            fi
-            git add phases.json
-            if ! git diff --cached --quiet; then
-              git commit -m "chore(claim): worker-${{MATRIX_WORKER_ID}} claimed $CLAIMED (r{rnd}) [skip ci]" || true
-              if git push origin main; then
-                break
-              fi
-              CLAIMED=""
-              sleep $(( (RANDOM % 3) + 1 ))
-            else
-              break
-            fi
-          done
-          PENDING_LEFT=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
-          if [ "$PENDING_LEFT" -le __MAX_WORKERS__ ] && [ -z "$CLAIMED" -o {rnd} -gt 1 ]; then
-            gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" 2>/dev/null || true
-          fi
-          echo "claimed_phase=$CLAIMED" >> "$GITHUB_OUTPUT"
-
-      - name: Bind Dedicated OpenCode Key & Run Dispatch (Round {rnd})
-        if: always() && !cancelled() && steps.claim_{rnd}.outputs.claimed_phase != ''
-        continue-on-error: true
-        env:
-          K1: ${{{{ secrets.OPENCODE_KEY_1 }}}}
-          K2: ${{{{ secrets.OPENCODE_KEY_2 }}}}
-          K3: ${{{{ secrets.OPENCODE_KEY_3 }}}}
-          K4: ${{{{ secrets.OPENCODE_KEY_4 }}}}
-          K5: ${{{{ secrets.OPENCODE_KEY_5 }}}}
-          K6: ${{{{ secrets.OPENCODE_KEY_6 }}}}
-          K7: ${{{{ secrets.OPENCODE_KEY_7 }}}}
-          K8: ${{{{ secrets.OPENCODE_KEY_8 }}}}
-          K9: ${{{{ secrets.OPENCODE_KEY_9 }}}}
-          K10: ${{{{ secrets.OPENCODE_KEY_10 }}}}
-          K11: ${{{{ secrets.OPENCODE_KEY_11 }}}}
-          K12: ${{{{ secrets.OPENCODE_KEY_12 }}}}
-          K13: ${{{{ secrets.OPENCODE_KEY_13 }}}}
-          K14: ${{{{ secrets.OPENCODE_KEY_14 }}}}
-          K15: ${{{{ secrets.OPENCODE_KEY_15 }}}}
-          K16: ${{{{ secrets.OPENCODE_KEY_16 }}}}
-          K17: ${{{{ secrets.OPENCODE_KEY_17 }}}}
-          K18: ${{{{ secrets.OPENCODE_KEY_18 }}}}
-          K19: ${{{{ secrets.OPENCODE_KEY_19 }}}}
-          K20: ${{{{ secrets.OPENCODE_KEY_20 }}}}
-          MATRIX_WORKER_ID: ${{{{ matrix.worker_id }}}}
-          CLAIMED_PHASE: ${{{{ steps.claim_{rnd}.outputs.claimed_phase }}}}
-          OPS_REPO_SLUG: ${{{{ github.repository }}}}
-          UPSTREAM_ISSUE_TOKEN: ${{{{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}}}
-        run: |
-          VAR="K${{MATRIX_WORKER_ID}}"
-          export OPENCODE_API_KEY="$(printf '%s' "${{!VAR:-}}" | tr -dc '\\041-\\176')"
-          [ -n "$OPENCODE_API_KEY" ] || {{ echo "No API key bound for slot ${{MATRIX_WORKER_ID}}"; exit 1; }}
-          export WORKER_ID="worker-${{MATRIX_WORKER_ID}}"
-          export WORKER_INDEX=$(( MATRIX_WORKER_ID - 1 ))
-          export ORG_NAME="__ORG_NAME__"
-          export TARGET_REPO="$PWD/target-repo"
-          export RB_PKG_DIR="$PWD/rb-pkg"
-          chmod +x ops-core/dispatch.sh ops-core/verify.sh
-          ops-core/dispatch.sh run "$CLAIMED_PHASE"
-
-      - name: Land Target & Ops State Changes (Round {rnd})
-        if: always() && !cancelled() && steps.claim_{rnd}.outputs.claimed_phase != ''
-        env:
-          CROSS_TOKEN: ${{{{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}}}
-          DEPLOY_KEY: ${{{{ secrets.TARGET_DEPLOY_KEY || secrets.REDBLUE_DEPLOY_KEY }}}}
-          MATRIX_WORKER_ID: ${{{{ matrix.worker_id }}}}
-          CAN_PUSH: ${{{{ steps.target_git.outputs.can_push }}}}
-          CLAIMED_PHASE: ${{{{ steps.claim_{rnd}.outputs.claimed_phase }}}}
-        run: |
-          PUSHED_TARGET=true
-          if [ "$CAN_PUSH" = "true" ]; then
-            if [ -n "${{DEPLOY_KEY:-}}" ]; then
-              mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
-              SSHKEY="$HOME/.ssh/target_key"
-              if printf '%s' "$DEPLOY_KEY" | grep -q 'BEGIN OPENSSH PRIVATE KEY'; then
-                printf '%s' "$DEPLOY_KEY" > "$SSHKEY"
-              else
-                printf '%s' "$DEPLOY_KEY" | base64 -d > "$SSHKEY"
-              fi
-              chmod 600 "$SSHKEY"
-              printf '%s\\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$HOME/.ssh/known_hosts_rb"
-              export GIT_SSH_COMMAND="ssh -i $SSHKEY -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_rb -o StrictHostKeyChecking=yes"
-              git -C target-repo remote set-url origin "git@github.com:__TARGET_REPO__.git"
-            elif [ -n "${{CROSS_TOKEN:-}}" ]; then
-              git -C target-repo remote set-url origin "https://x-access-token:${{CROSS_TOKEN}}@github.com/__TARGET_REPO__.git"
-            fi
-            # Hygiene guard: delete untracked stray root files & control-char/non-ASCII/invalid filenames before staging
-            python3 - <<'PY'
-          import os, pathlib, subprocess
-          root = pathlib.Path("target-repo")
-          allowed_roots = {{
-              ".gitignore", ".gitattributes", ".coderabbit.yaml", ".github", "README.md", "AGENTS.md",
-              "LICENSE", "opencode.json", "Makefile", "Cargo.toml", "Cargo.lock", "run_tests.rb",
-              "lakefile.lean", "lean-toolchain", "rb.toml", "redblue.manifest", "apps", "packages",
-              "docs", "tests", "src", "sim", "kernel", "fs", "userland", "desktop", "modules",
-              "tools", "lean", "theorems", "rb-lsp", "rb-lsp-diag", "textmate", "tree-sitter-redblue", "vscode-client"
-          }}
-          out = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
-          for raw in out.split(b"\\x00"):
-              if not raw:
-                  continue
-              rel = raw.decode("utf-8", errors="surrogateescape")
-              top = rel.split("/")[0]
-              is_stray_root = ("/" not in rel) and (top not in allowed_roots)
-              has_bad_char = any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 or c in '<>:"|?*' for c in rel)
-              if is_stray_root or has_bad_char:
-                  p = root / rel
-                  try:
-                      if p.is_symlink() or p.is_file():
-                          p.unlink()
-                          print(f"::warning::Removed stray/invalid untracked file before commit: {{rel!r}}")
-                  except OSError:
-                      pass
-          PY
-            # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
-            find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {{}} + 2>/dev/null || true
-            git -C target-repo add -A
-            if ! git -C target-repo diff --cached --quiet; then
-              git -C target-repo commit -m "feat(__ORG_NAME__): worker-${{MATRIX_WORKER_ID}} delivery [skip ci]"
-              PUSHED_TARGET=false
-              for ptry in 1 2 3 4 5; do
-                git -C target-repo pull --rebase origin main >/dev/null 2>&1 || true
-                if git -C target-repo push origin main >/dev/null 2>&1; then
-                  PUSHED_TARGET=true
-                  break
-                fi
-                sleep 3
-              done
-            fi
-            rm -f "$HOME/.ssh/target_key" 2>/dev/null || true
-          else
-            # Hygiene guard: delete untracked stray root files & control-char/non-ASCII/invalid filenames before staging
-            python3 - <<'PY'
-          import os, pathlib, subprocess
-          root = pathlib.Path("target-repo")
-          allowed_roots = {{
-              ".gitignore", ".gitattributes", ".coderabbit.yaml", ".github", "README.md", "AGENTS.md",
-              "LICENSE", "opencode.json", "Makefile", "Cargo.toml", "Cargo.lock", "run_tests.rb",
-              "lakefile.lean", "lean-toolchain", "rb.toml", "redblue.manifest", "apps", "packages",
-              "docs", "tests", "src", "sim", "kernel", "fs", "userland", "desktop", "modules",
-              "tools", "lean", "theorems", "rb-lsp", "rb-lsp-diag", "textmate", "tree-sitter-redblue", "vscode-client"
-          }}
-          out = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
-          for raw in out.split(b"\\x00"):
-              if not raw:
-                  continue
-              rel = raw.decode("utf-8", errors="surrogateescape")
-              top = rel.split("/")[0]
-              is_stray_root = ("/" not in rel) and (top not in allowed_roots)
-              has_bad_char = any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 or c in '<>:"|?*' for c in rel)
-              if is_stray_root or has_bad_char:
-                  p = root / rel
-                  try:
-                      if p.is_symlink() or p.is_file():
-                          p.unlink()
-                          print(f"::warning::Removed stray/invalid untracked file before commit: {{rel!r}}")
-                  except OSError:
-                      pass
-          PY
-            # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
-            find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {{}} + 2>/dev/null || true
-            git -C target-repo add -A
-            if ! git -C target-repo diff --cached --quiet; then
-              git -C target-repo diff --cached > "work-worker-${{MATRIX_WORKER_ID}}.patch" || true
-              PUSHED_TARGET=false
-              echo "::warning::Target changes captured in work-worker-${{MATRIX_WORKER_ID}}.patch because GH_PAT / TARGET_DEPLOY_KEY is missing; phase will remain pending."
-            fi
-          fi
-
-          OUTCOME_FILE="logs/worker-${{MATRIX_WORKER_ID}}.outcome.json"
-          OUT_ST="pending"
-          if [ -f "$OUTCOME_FILE" ]; then
-            OUT_ST=$(jq -r '.status // "pending"' "$OUTCOME_FILE" 2>/dev/null || echo "pending")
-            T_NAME=$(jq -r '.target_name // ""' "$OUTCOME_FILE" 2>/dev/null || true)
-            C_ID=$(jq -r '.concept_id // ""' "$OUTCOME_FILE" 2>/dev/null || true)
-            T_TITLE=$(jq -r '.title // ""' "$OUTCOME_FILE" 2>/dev/null || true)
-            if [ "$OUT_ST" = "completed" -a "$PUSHED_TARGET" = "true" ] || [ "$OUT_ST" = "skipped_duplicate" ] || [ "$OUT_ST" = "deferred_upstream" ] || [ "$OUT_ST" = "blocked_permanent" ]; then
-              git push origin ":refs/heads/wip/${{CLAIMED_PHASE}}" >/dev/null 2>&1 || true
-            fi
-            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" = "true" ] && [ "__TRACK__" = "pkg" ] && [ -n "$T_NAME" ] && [ -d "rb-pkg/scripts" ]; then
-              SRC_HASH=$(find "target-repo/packages/${{T_NAME}}/src" -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null | sha256sum | cut -d' ' -f1 || echo "none")
-              chmod +x rb-pkg/scripts/*.sh || true
-              for rtry in 1 2 3 4 5; do
-                git -C rb-pkg fetch origin main >/dev/null 2>&1 || true
-                git -C rb-pkg reset --hard origin/main >/dev/null 2>&1 || true
-                if [ -n "$C_ID" ]; then
-                  rb-pkg/scripts/register_capability.sh "$C_ID" "__ORG_NAME__" "$T_NAME" "$T_TITLE" || true
-                  git -C rb-pkg add capabilities/ || true
-                fi
-                rb-pkg/scripts/register_package.sh "$T_NAME" "__ORG_NAME__" "0.1.0" "$SRC_HASH" && break || true
-                sleep 2
-              done
-            fi
-            if [ "$OUT_ST" = "completed" ] && [ "$PUSHED_TARGET" != "true" ]; then
-              echo "::warning::Releasing $CLAIMED_PHASE back to pending because target push did not land."
-              OUT_ST="pending"
-            fi
-          else
-            echo "::warning::Outcome file missing for $CLAIMED_PHASE; releasing back to pending."
-          fi
-
-          git config user.name "rbops-bot"
-          git config user.email "rbops-bot@users.noreply.github.com"
-          for attempt in 1 2 3 4 5 6 7 8; do
-            git rebase --abort >/dev/null 2>&1 || true
-            git fetch origin main >/dev/null 2>&1 || true
-            git reset --hard origin/main >/dev/null 2>&1 || true
-            python3 - "$OUTCOME_FILE" "$CLAIMED_PHASE" "$OUT_ST" <<'PY'
-          import json, sys
-          from pathlib import Path
-          out_path, claimed_id, forced_st = sys.argv[1:4]
-          out = json.loads(Path(out_path).read_text(encoding="utf-8")) if Path(out_path).exists() else {{}}
-          pfile = Path("phases.json")
-          data = json.loads(pfile.read_text(encoding="utf-8"))
-          pid = out.get("phase_id") or claimed_id
-          for p in data.get("phases", []):
-              if p.get("id") == pid:
-                  p["status"] = forced_st
-                  p.pop("claimed_by", None)
-                  p.pop("claimed_at", None)
-                  if "attempts" in out:
-                      p["attempts"] = out["attempts"]
-                  if "deferred_attempts" in out:
-                      p["deferred_attempts"] = out["deferred_attempts"]
-                  if "reopened_count" in out:
-                      p["reopened_count"] = out["reopened_count"]
-                  if out.get("upstream_issue_number"):
-                      p["upstream_issue_number"] = out["upstream_issue_number"]
-                  if out.get("upstream_issue_url"):
-                      p["upstream_issue_url"] = out["upstream_issue_url"]
-                  if out.get("duplicate_of"):
-                      p["duplicate_of"] = out["duplicate_of"]
-                  # Continuous slicing: immediately queue slice+1 if slice < 3 or reviewer requested more slices (4+)
-                  if forced_st == "completed" and "__TRACK__" in ("pkg", "app") and not out.get("duplicate_of"):
-                      tkey = "package" if "__TRACK__" == "pkg" else "app"
-                      tgt = p.get(tkey)
-                      cur_sl = int(p.get("slice") or 1)
-                      want_next = (cur_sl < 3) or bool(out.get("add_slice"))
-                      if tgt and want_next:
-                          next_sl = cur_sl + 1
-                          already = any(
-                              x.get(tkey) == tgt and int(x.get("slice") or 1) == next_sl and x.get("status") in ("pending", "in_progress", "completed")
-                              for x in data.get("phases", [])
-                          )
-                          if not already:
-                              n_idx = len(data.get("phases", [])) + 1
-                              custom_goal = (out.get("next_slice_goal") or "").strip()
-                              if "__TRACK__" == "pkg":
-                                  cid = p.get("concept_id") or f"pkg_{{tgt}}"
-                                  dom_tag = cid.split("_")[0] if "_" in cid else "pkg"
-                                  data["phases"].append({{
-                                      "id": f"pkg-{{dom_tag}}-{{n_idx:03d}}",
-                                      "package": tgt,
-                                      "concept_id": cid,
-                                      "is_hardening": True,
-                                      "priority": "continuous",
-                                      "slice": next_sl,
-                                      "title": f"{{tgt}} Slice {{next_sl}} Hardening: " + (custom_goal[:80] if custom_goal else "Edge cases, malformed inputs, spec compliance & stress tests"),
-                                      "goal": custom_goal or f"Read existing packages/{{tgt}}/src/ and tests/, preserve all working APIs/tests (never delete), and add comprehensive edge-case handling, error paths, and tests.",
-                                      "accept": [f"ops-core/verify.sh {{tgt}} exits 0"],
-                                      "status": "pending",
-                                      "timeout_min": 90,
-                                  }})
-                              else:
-                                  data["phases"].append({{
-                                      "id": f"app-{{n_idx:03d}}",
-                                      "app": tgt,
-                                      "is_hardening": True,
-                                      "priority": "continuous",
-                                      "slice": next_sl,
-                                      "title": f"{{tgt}} Slice {{next_sl}} Hardening: " + (custom_goal[:80] if custom_goal else "Persistence, concurrency, error recovery, CLI completeness & edge-case tests"),
-                                      "goal": custom_goal or f"Read existing apps/{{tgt}}/src/ and tests/, preserve all working features/tests (never delete), and add production-grade edge-case handling, real-world features, and tests.",
-                                      "accept": [f"ops-core/verify.sh {{tgt}} exits 0"],
-                                      "status": "pending",
-                                      "timeout_min": 120,
-                                  }})
-          data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
-          data["completed"] = sum(1 for p in data.get("phases", []) if p.get("status") == "completed")
-          pfile.write_text(json.dumps(data, indent=2) + "\\n", encoding="utf-8")
-          PY
-            git add phases.json
-            if ! git diff --cached --quiet; then
-              git commit -m "chore(phases): record worker-${{MATRIX_WORKER_ID}} $CLAIMED_PHASE ($OUT_ST) [skip ci]" || true
-              if git push origin main; then
-                break
-              fi
-              sleep $(( (RANDOM % 3) + 1 ))
-            else
-              break
-            fi
-          done
-          rm -f "$OUTCOME_FILE"
-""")
     safe_group = ops_repo.replace("/", "-")
     return (
-        tmpl.replace("__WORKER_ROUNDS__", "\n".join(rounds_list))
+        tmpl.replace("__WORKER_ROUNDS__", WORKER_DRAIN)
         .replace("__CRON__", cron_expr)
         .replace("__SAFE_GROUP__", safe_group)
         .replace("__TRACK__", track)
