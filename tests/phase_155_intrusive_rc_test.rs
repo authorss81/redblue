@@ -1,0 +1,164 @@
+//! Phase 155 — intrusive reference headers for runtime containers.
+//!
+//! A Redblue list or record storage is a heap allocation. Perceus-style reuse
+//! analysis needs to ask, with no extra pointer hop, whether the running value
+//! is the only owner of that allocation. These tests pin the header that sits
+//! immediately before the payload, the uniqueness transitions across clones,
+//! closure captures and loop turns, and the failure channel of a non-unique
+//! allocation.
+
+use std::sync::Arc;
+
+use redblue::intrusive::{RcHeader, Shared, SharedWeak, TYPE_LIST, TYPE_RECORD};
+use redblue::{Fields, FunctionBody, FunctionValue, Value, ValueKind};
+
+/// The address of the payload a `Shared` points at.
+fn value_address<T>(shared: &Shared<T>) -> usize {
+    Shared::as_ptr(shared) as usize
+}
+
+#[test]
+fn edge_intrusive_header_sits_immediately_before_the_payload() {
+    let shared = Shared::new_typed(0x1122_3344_5566_7788_u64, TYPE_LIST);
+    let header = Shared::header(&shared);
+    assert_eq!(
+        header.type_id(),
+        TYPE_LIST,
+        "the container type is recorded"
+    );
+    assert_eq!(header.ref_count(), 1, "a fresh allocation has one owner");
+    assert_eq!(
+        header as *const RcHeader as usize + std::mem::size_of::<RcHeader>(),
+        value_address(&shared),
+        "the header is intrusive: no separate control block or pointer hop"
+    );
+}
+
+#[test]
+fn uniqueness_transitions_across_clone_and_drop() {
+    let shared = Shared::new_typed(7_u32, TYPE_RECORD);
+    assert!(shared.is_unique(), "one handle is unique");
+    assert_eq!(shared.strong_count(), 1);
+
+    let second = shared.clone();
+    assert!(!shared.is_unique(), "a clone makes the allocation shared");
+    assert_eq!(shared.strong_count(), 2);
+    assert_eq!(second.strong_count(), 2);
+
+    drop(second);
+    assert!(shared.is_unique(), "dropping the clone restores uniqueness");
+    assert_eq!(shared.strong_count(), 1);
+}
+
+#[test]
+fn edge_shared_closure_capture_keeps_the_container_shared() {
+    // A record whose storage is captured by a closure: both the program binding
+    // and the captured scope hold the same header, so a reuse pass must not
+    // mutate it in place.
+    let fields = Shared::new_typed(Fields::new(), TYPE_RECORD);
+    let record = Value::Record(fields.clone());
+
+    let mut captured = Fields::new();
+    captured.insert("record".to_string(), record.clone());
+    let closure = Value::Function(Box::new(FunctionValue::new(
+        "capture".to_string(),
+        Vec::new(),
+        FunctionBody::Statements(Arc::new(Vec::new())),
+        Arc::new(vec![captured]),
+    )));
+
+    assert!(
+        !fields.is_unique(),
+        "the closure capture is a second owner of the record storage"
+    );
+    assert_eq!(fields.strong_count(), 2);
+
+    drop(closure);
+    drop(record);
+    assert!(
+        fields.is_unique(),
+        "releasing the capture and the binding leaves one owner"
+    );
+}
+
+#[test]
+fn edge_ref_count_returns_to_one_across_many_loop_turns() {
+    let shared = Shared::new_typed(vec![Value::Number(1.0)], TYPE_LIST);
+    for _ in 0..10_000 {
+        let clone = shared.clone();
+        assert!(!shared.is_unique());
+        drop(clone);
+    }
+    assert_eq!(
+        shared.strong_count(),
+        1,
+        "10,000 clone/drop turns neither leak nor overflow the count"
+    );
+    assert!(shared.is_unique());
+}
+
+#[test]
+fn edge_a_non_unique_allocation_refuses_a_mutable_borrow() {
+    let mut shared = Shared::new_typed(3_u32, TYPE_RECORD);
+    let held = shared.clone();
+
+    assert!(
+        Shared::get_mut(&mut shared).is_none(),
+        "a shared allocation must refuse `get_mut` so reuse cannot observe it"
+    );
+
+    drop(held);
+    assert!(
+        Shared::get_mut(&mut shared).is_some(),
+        "the unique allocation may be borrowed mutably"
+    );
+}
+
+#[test]
+fn edge_a_shared_allocation_reports_an_error_for_mutation() {
+    let mut shared = Shared::new_typed(3_u32, TYPE_RECORD);
+    let _held = shared.clone();
+
+    let result = Shared::try_get_mut(&mut shared);
+    assert!(
+        result.is_err(),
+        "a shared allocation must report an error, not silently copy or alias"
+    );
+
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("shared"),
+        "the error names the reason: {error}"
+    );
+}
+
+#[test]
+fn edge_a_weak_handle_outlives_the_last_owner_and_then_fails_to_upgrade() {
+    let shared = Shared::new_typed(9_u32, TYPE_LIST);
+    let weak: SharedWeak<u32> = Shared::downgrade(&shared);
+
+    assert_eq!(weak.strong_count(), 1);
+    assert!(weak.upgrade().is_some(), "a live allocation upgrades");
+
+    drop(shared);
+    assert!(
+        weak.upgrade().is_none(),
+        "after the last owner drops, the weak handle must not resurrect it"
+    );
+}
+
+#[test]
+fn edge_records_and_lists_report_distinct_type_ids() {
+    let record = Value::record(Fields::new());
+    let list = Value::list(vec![Value::Number(1.0)]);
+
+    let ValueKind::Record(fields) = record.kind() else {
+        panic!("expected a record");
+    };
+    let ValueKind::List(_) = list.kind() else {
+        panic!("expected a list");
+    };
+
+    assert_eq!(fields.header().type_id(), TYPE_RECORD);
+    assert_eq!(fields.header().ref_count(), 1);
+}

@@ -58,8 +58,8 @@ use crate::runtime;
 use crate::stdlib;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
-    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, SmallList, Value,
-    ValueKind, ValueKindOption,
+    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Shared, SmallList,
+    Value, ValueKind, ValueKindOption,
 };
 
 /// The block at `path` of `chunk`, or `None` when a name a file wrote points past
@@ -3603,14 +3603,14 @@ impl BytecodeVm {
     /// non-object` failure and the date/duration property set unchanged.
     fn cached_property(&mut self, site: (usize, u32), object: Value, field: &str) -> Result<Value> {
         let (fields, shape) = match object.kind() {
-            ValueKind::Record(fields) => (fields, Arc::as_ptr(fields) as usize),
+            ValueKind::Record(fields) => (fields, Shared::as_ptr(fields) as usize),
             ValueKind::Object(object_value) => {
                 if crate::path::object_text(&object_value.name, &object_value.fields).is_none() {
                     return runtime::property(self.span(), object, field);
                 }
                 (
                     &object_value.fields,
-                    Arc::as_ptr(&object_value.fields) as usize,
+                    Shared::as_ptr(&object_value.fields) as usize,
                 )
             }
             _ => return runtime::property(self.span(), object, field),
@@ -5669,13 +5669,12 @@ mod globals_only_loop_tests {
 #[cfg(test)]
 mod cycle_collector_tests {
     use super::*;
-    use std::sync::Weak;
 
     /// A record whose `self` field holds a closure that captures the record
     /// again: the same leak the tree-walker test builds, in bytecode's terms.
-    fn self_cycle_record() -> (Value, Weak<Fields>) {
+    fn self_cycle_record() -> (Value, crate::intrusive::SharedWeak<Fields>) {
         let record = Value::record(Fields::new());
-        let watch = Arc::downgrade(match record.kind() {
+        let watch = Shared::downgrade(match record.kind() {
             ValueKind::Record(fields) => fields,
             other => panic!("expected a record, got {other:?}"),
         });
@@ -5690,7 +5689,7 @@ mod cycle_collector_tests {
             Arc::new(vec![captured]),
         )));
         let fields = match record.kind() {
-            ValueKind::Record(fields) => Arc::as_ptr(fields) as *mut Fields,
+            ValueKind::Record(fields) => Shared::as_ptr(fields) as *mut Fields,
             other => panic!("expected a record, got {other:?}"),
         };
         // SAFETY: the test is single-threaded and the map is not borrowed across
