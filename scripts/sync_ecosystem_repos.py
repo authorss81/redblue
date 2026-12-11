@@ -1915,10 +1915,17 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
               sys.exit(0)
           phases = data.get("phases", [])
           completed = {p["id"] for p in phases if p.get("status") == "completed"}
+
+          def target_of(p):
+              # One phase per package/app is enough: slice 2 and slice 3 of the
+              # same target edit the same files and collide on push.
+              return p.get("package") or p.get("app") or p.get("component") or p.get("id")
+
+          busy = {target_of(p) for p in phases if p.get("status") == "in_progress"}
           pick = None
           if forced and wid == "1":
               for p in phases:
-                  if p.get("id") == forced and p.get("status") == "pending":
+                  if p.get("id") == forced and p.get("status") == "pending" and target_of(p) not in busy:
                       pick = p
                       break
           if pick is None:
@@ -1926,13 +1933,24 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
                   p for p in phases
                   if p.get("status") == "pending"
                   and p.get("id") not in attempted
+                  and target_of(p) not in busy
                   and all(d in completed for d in (p.get("depends_on") or []))
                   and elapsed + int(p.get("timeout_min") or 90) * 60 + 600 <= job_limit
               ]
               if elig:
                   cont_elig = [p for p in elig if p.get("priority") == "continuous"]
                   pool = cont_elig if cont_elig else elig
-                  pick = pool[(int(wid) - 1) % len(pool)]
+                  # Deduplicate by target so two workers never claim two slices
+                  # of the same package in the same tick.
+                  seen = set()
+                  unique = []
+                  for p in pool:
+                      t = target_of(p)
+                      if t in seen:
+                          continue
+                      seen.add(t)
+                      unique.append(p)
+                  pick = unique[(int(wid) - 1) % len(unique)]
           if pick is None:
               print("")
               sys.exit(0)
