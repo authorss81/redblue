@@ -414,6 +414,27 @@ def _worker_phase_timings(repo: str, grouped: dict[str, list[dict[str, Any]]]) -
     }
 
 
+def _windows_invalid_path(path: str) -> bool:
+    """True when a tracked path cannot be checked out on Windows/NTFS.
+
+    These break `git clone`/`git archive` on the local development platform
+    even though Linux CI is fine, so they must be caught before they land.
+    """
+    reserved = {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {
+        f"lpt{i}" for i in range(1, 10)
+    }
+    for segment in path.split("/"):
+        if not segment:
+            continue
+        if any(c in segment for c in '?*:"<>|'):
+            return True
+        if segment.endswith((".", " ")):
+            return True
+        if segment.split(".")[0].strip().lower() in reserved:
+            return True
+    return False
+
+
 def _model_incident_scan(repo: str, hours: int = 24, max_runs: int = 4) -> dict[str, Any]:
     """Count zero-work / stalled / no-claimable model incidents in recent worker runs.
 
@@ -745,7 +766,11 @@ def main() -> int:
         bad = []
         for p in plist:
             top = p.split("/")[0]
-            if ("/" not in p and top not in allowed_roots) or any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 for c in p):
+            if (
+                ("/" not in p and top not in allowed_roots)
+                or any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 for c in p)
+                or _windows_invalid_path(p)
+            ):
                 bad.append(repr(p) if any(ord(c) < 32 or ord(c) > 126 for c in p) else p)
         if bad:
             stray_weird_files[rname] = bad[:20]
