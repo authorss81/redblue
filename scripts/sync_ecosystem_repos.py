@@ -2404,18 +2404,18 @@ __WORKER_ROUNDS__
           PENDING=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
           IN_PROGRESS=$(jq '[.phases[] | select(.status == "in_progress")] | length' phases.json 2>/dev/null || echo 0)
           CLAIMABLE=$(python3 - <<'PY'
-import json
-data = json.load(open("phases.json", encoding="utf-8"))
-ph = data.get("phases", [])
-comp = {p["id"] for p in ph if p.get("status") == "completed"}
-def tgt(p):
-    return p.get("package") or p.get("app") or p.get("component") or p.get("id")
-busy = {tgt(p) for p in ph if p.get("status") == "in_progress"}
-print(sum(1 for p in ph if p.get("status") == "pending"
-          and tgt(p) not in busy
-          and all(d in comp for d in (p.get("depends_on") or []))))
-PY
-)
+          import json
+          data = json.load(open("phases.json", encoding="utf-8"))
+          ph = data.get("phases", [])
+          comp = {p["id"] for p in ph if p.get("status") == "completed"}
+          def tgt(p):
+              return p.get("package") or p.get("app") or p.get("component") or p.get("id")
+          busy = {tgt(p) for p in ph if p.get("status") == "in_progress"}
+          print(sum(1 for p in ph if p.get("status") == "pending"
+                    and tgt(p) not in busy
+                    and all(d in comp for d in (p.get("depends_on") or []))))
+          PY
+          )
           REMAINING=$((PENDING + IN_PROGRESS))
           LOW_WATERMARK=__MAX_WORKERS__
           [ "$LOW_WATERMARK" -lt 2 ] && LOW_WATERMARK=2
@@ -4024,7 +4024,44 @@ def populate_ops_common(
     write_lf(wf_dir / "triage_evaluator.yml", triage_evaluator_yml(target_slug))
     write_lf(wf_dir / "cleanup.yml", cleanup_yml())
 
+    for wf in sorted(wf_dir.glob("*.yml")):
+        _validate_workflow_yaml(wf)
+
     return [dsh, vsh]
+
+
+def _validate_workflow_yaml(path: Path) -> None:
+    """Fail loudly when a generated workflow is not valid YAML.
+
+    A de-indented heredoc body inside a `run: |` block silently ends the block
+    scalar, which makes GitHub reject the whole workflow file and every worker
+    dispatch fail. Catching it at generation time is far cheaper than finding
+    it from a red Actions tab.
+    """
+    text = path.read_text(encoding="utf-8")
+    try:
+        import yaml  # type: ignore
+    except ModuleNotFoundError:
+        yaml = None  # type: ignore
+    if yaml is not None:
+        try:
+            yaml.safe_load(text)
+        except Exception as exc:  # noqa: BLE001 - surface the parser message
+            raise SystemExit(f"invalid YAML in {path}: {exc}") from exc
+        return
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        match = re.match(r"^(\s*)[\w.-]+:\s*[|>][-+]?\s*$", lines[i])
+        if not match:
+            i += 1
+            continue
+        base = len(match.group(1))
+        i += 1
+        while i < len(lines) and (not lines[i].strip() or (len(lines[i]) - len(lines[i].lstrip())) > base):
+            i += 1
+        if i < len(lines) and lines[i].strip():
+            raise SystemExit(f"invalid block scalar in {path}:{i + 1}: {lines[i][:80]!r}")
 
 
 def main() -> int:
