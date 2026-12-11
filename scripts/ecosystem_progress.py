@@ -230,6 +230,40 @@ def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
                 "elapsed": _fmt_secs(elapsed_s) if elapsed_s else "-",
             })
 
+    def _target_of(x: dict) -> str:
+        return str(x.get("package") or x.get("app") or x.get("component") or x.get("id") or "")
+
+    inflight_targets: dict[str, list[dict]] = {}
+    for x in ph:
+        if x.get("status") == "in_progress":
+            inflight_targets.setdefault(_target_of(x), []).append(x)
+    duplicate_target_concurrency = [
+        {
+            "target": t,
+            "count": len(v),
+            "claimed_by": sorted({str(p.get("claimed_by") or "?") for p in v}),
+            "phases": sorted(str(p.get("id")) for p in v),
+        }
+        for t, v in sorted(inflight_targets.items())
+        if len(v) > 1
+    ]
+
+    pending_targets: dict[str, list[dict]] = {}
+    for x in ph:
+        if x.get("status") == "pending":
+            pending_targets.setdefault(_target_of(x), []).append(x)
+    duplicate_pending_targets = [
+        {"target": t, "count": len(v), "phases": sorted(str(p.get("id")) for p in v)}
+        for t, v in sorted(pending_targets.items())
+        if len(v) > 1
+    ]
+
+    delivered_targets = {_target_of(x) for x in ph if x.get("status") == "completed"}
+    pending_phases = [x for x in ph if x.get("status") == "pending"]
+    pending_new = [x for x in pending_phases if not x.get("is_hardening")]
+    pending_hardening = [x for x in pending_phases if x.get("is_hardening")]
+    pending_rework = [x for x in pending_phases if _target_of(x) in delivered_targets]
+
     hardening_done = sum(1 for x in ph if x.get("status") == "completed" and x.get("is_hardening"))
     new_done = sum(1 for x in ph if x.get("status") == "completed" and not x.get("is_hardening"))
 
@@ -243,6 +277,11 @@ def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
         "harden_cursor": data.get("harden_cursor"),
         "active_work": active_work,
         "other": other,
+        "pending_new": len(pending_new),
+        "pending_hardening": len(pending_hardening),
+        "pending_rework": len(pending_rework),
+        "duplicate_target_concurrency": duplicate_target_concurrency,
+        "duplicate_pending_targets": duplicate_pending_targets,
     }
     if item_key:
         slices = Counter(x.get(item_key) for x in ph if x.get(item_key) and x.get("status") == "completed")
@@ -716,6 +755,22 @@ def main() -> int:
         regressions_detected.append(f"empty .rb files in rb-packages: {empty_pkg_rb[:10]}")
     if stray_weird_files:
         regressions_detected.append(f"stray/weird filenames detected: {stray_weird_files}")
+    for label, detail in (("rb-packages", pkgs_ph), ("rb-apps", apps_ph), ("rbos", rbos_ph), ("rean", rean_ph)):
+        if detail.get("duplicate_target_concurrency"):
+            regressions_detected.append(
+                f"two workers on one target in {label}: {detail['duplicate_target_concurrency']}"
+            )
+        if detail.get("duplicate_pending_targets"):
+            regressions_detected.append(
+                f"duplicate pending phases per target in {label}: {detail['duplicate_pending_targets']}"
+            )
+    for label, detail in (("rb-packages", pkgs_ph), ("rb-apps", apps_ph)):
+        pending_total = (detail.get("counts") or {}).get("pending", 0)
+        if pending_total and detail.get("pending_new", 0) == 0:
+            regressions_detected.append(
+                f"{label} queue has 0 new-target phases: {pending_total} pending, "
+                f"{detail.get('pending_hardening', 0)} hardening, {detail.get('pending_rework', 0)} rework"
+            )
     if delta_info.get("removed_packages"):
         regressions_detected.append(f"packages removed since last check: {delta_info['removed_packages']}")
     if delta_info.get("rbos_files_delta", 0) < 0:

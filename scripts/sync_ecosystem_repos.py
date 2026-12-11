@@ -459,6 +459,7 @@ You synthesize pure Redblue (`.rbl` canonical; `.rb` for existing legacy files) 
 3. Never edit files outside the assigned package/component scope unless repairing a broken import path directly required by the component.
 4. If a missing language feature, stdlib builtin, or runtime bug blocks completion, record `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` instead of inventing workarounds or compiler hacks.
 5. Ensure every test runs and passes cleanly via `rb test` / `rb run`.
+6. **Write files, do not narrate.** Use the `edit`/`write` tools. A turn that only explains, plans, or prints code in the reply is a failed turn; never paste a patch instead of applying it.
 """
 
 REVIEWER_AGENT_MD = """# Redblue Ecosystem Adversarial Reviewer Contract
@@ -603,6 +604,17 @@ for k in ("edit", "write", "bash", "task", "webfetch", "websearch", "external_di
 PY
 }
 
+rotate_key() {
+    local pool="${RBOPS_KEY_POOL:-}"
+    [ -n "$pool" ] || return 1
+    local pick
+    pick=$(printf '%s\n' $pool | grep -vxF "${OPENCODE_API_KEY:-}" | shuf -n 1 2>/dev/null || true)
+    [ -n "$pick" ] || return 1
+    export OPENCODE_API_KEY="$pick"
+    log "rotated OPENCODE_API_KEY after quota/rate failure"
+    return 0
+}
+
 run_agent() {
     local models="$1"
     local logfile="$2"
@@ -643,6 +655,14 @@ run_agent() {
     for m in $(echo "$models" | tr ',' ' '); do
         m="$(echo "$m" | tr -d ' \\r')"
         [ -n "$m" ] || continue
+        if [ "$role" = "build" ]; then
+            nw_hits=$(grep -cxF "$m" "$LOG_DIR/zero_work_models" 2>/dev/null || true)
+            [ -n "$nw_hits" ] || nw_hits=0
+            if [ "$nw_hits" -ge 2 ]; then
+                log "skipping model $m: $nw_hits zero-edit turns earlier in this job"
+                continue
+            fi
+        fi
         log "invoking model -> $m (role: $role)"
 
         local eff_msg="$call_msg"
@@ -708,6 +728,8 @@ ${eff_msg}"
         if [ "$role" = "build" ] && [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && [ "$tree_after" = "$tree_before" ] && [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" != "1" ]; then
             nowork_count=$((nowork_count + 1))
             log "model $m exited 0 (+$growth bytes) but made zero workspace edits (no_work=$nowork_count)"
+            mkdir -p "$LOG_DIR" 2>/dev/null || true
+            printf '%s\n' "$m" >> "$LOG_DIR/zero_work_models" 2>/dev/null || true
             nowork_note="NOTE: Prior model '$m' exited without editing any files. You MUST inspect the workspace and write/edit the required source and test files."
             if [ "$nowork_count" -ge 2 ]; then
                 [ -z "$pfile" ] || rm -f "$pfile"
@@ -724,6 +746,7 @@ ${eff_msg}"
         else
             if infra_failure "$logfile" "$pre"; then
                 log "model $m hit transient infra/rate error (exit=$code, growth=$growth bytes). Trying next fallback..."
+                rotate_key || true
             else
                 log "model $m exited $code (growth: $growth bytes). Trying next fallback..."
             fi
@@ -1625,6 +1648,7 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
           K19: ${{ secrets.OPENCODE_KEY_19 }}
           K20: ${{ secrets.OPENCODE_KEY_20 }}
           MATRIX_WORKER_ID: ${{ matrix.worker_id }}
+          WORKER_MATRIX: ${{ needs.prepare.outputs.worker_matrix }}
           JOB_START_EPOCH: ${{ steps.job_timer.outputs.start_epoch }}
           FORCED_PHASE: ${{ github.event.inputs.phase_id }}
           OPS_REPO_SLUG: ${{ github.repository }}
@@ -1637,6 +1661,17 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
           VAR="K${MATRIX_WORKER_ID}"
           export OPENCODE_API_KEY="$(printf '%s' "${!VAR:-}" | tr -dc '\041-\176')"
           [ -n "$OPENCODE_API_KEY" ] || { echo "No API key bound for slot ${MATRIX_WORKER_ID}"; exit 1; }
+          # Mid-run failover may only use keys whose slot is NOT in this run's
+          # matrix. Two live workers must never share an OPENCODE key.
+          export RBOPS_KEY_POOL=""
+          MATRIX_CSV="$(printf '%s' "${WORKER_MATRIX:-}" | tr -d '[] ')"
+          for _k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            case ",$MATRIX_CSV," in *",$_k,"*) continue;; esac
+            _v="K${_k}"
+            [ -n "${!_v:-}" ] && RBOPS_KEY_POOL="${RBOPS_KEY_POOL}${!_v},"
+          done
+          mkdir -p logs
+          rm -f logs/zero_work_models 2>/dev/null || true
           export WORKER_ID="worker-${MATRIX_WORKER_ID}"
           export WORKER_INDEX=$(( MATRIX_WORKER_ID - 1 ))
           export ORG_NAME="__ORG_NAME__"
@@ -1818,12 +1853,15 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
                       p["upstream_issue_url"] = out["upstream_issue_url"]
                   if out.get("duplicate_of"):
                       p["duplicate_of"] = out["duplicate_of"]
-                  # Continuous slicing: immediately queue slice+1 if slice < 3 or reviewer requested more slices (4+)
+                  # Hardening is scheduled by the auditor's O(1) harden_cursor at a
+                  # capped rate, never automatically after every delivery. Queueing
+                  # slice 2 and 3 for every package filled the queue with rework and
+                  # starved new-package synthesis (4 new packages in 20 hours).
                   if forced_st == "completed" and "__TRACK__" in ("pkg", "app") and not out.get("duplicate_of"):
                       tkey = "package" if "__TRACK__" == "pkg" else "app"
                       tgt = p.get(tkey)
                       cur_sl = int(p.get("slice") or 1)
-                      want_next = (cur_sl < 3) or bool(out.get("add_slice"))
+                      want_next = bool(out.get("add_slice")) and cur_sl < 6
                       if tgt and want_next:
                           next_sl = cur_sl + 1
                           already = any(
@@ -2415,20 +2453,15 @@ jobs:
 
           phases = data.get("phases", [])
           added = []
-          remediated_human = 0
           for p in phases:
               if p.get("status") == "needs_human":
-                  nh_requeued = int(p.get("needs_human_requeued") or 0)
-                  if nh_requeued < 2:
-                      p["status"] = "pending"
-                      p["attempts"] = 0
-                      p["needs_human_requeued"] = nh_requeued + 1
-                      goal_now = str(p.get("goal") or p.get("title") or "")
-                      hint = "[AUTO-REMEDIATED from needs_human: verify existing code with ops-core/verify.sh and fix only remaining blockers/edge-case tests without deleting working code.]"
-                      if hint not in goal_now:
-                          p["goal"] = (goal_now + " " + hint).strip()
-                      remediated_human += 1
-                      added.append(str(p.get("package") or p.get("app") or p.get("component") or p.get("id")))
+                  # A needs_human phase already exhausted its attempts. Requeueing it
+                  # with a "verify existing code" goal produced turns that changed
+                  # nothing (or only added test files), so retire it. The nightly
+                  # sweep and triage evaluator open a fresh targeted phase when a
+                  # concrete gap still exists.
+                  p["status"] = "blocked_permanent"
+                  p["retired_reason"] = "needs_human attempts exhausted; awaiting targeted audit phase"
               if p.get("status") != "deferred_upstream":
                   continue
               inum = p.get("upstream_issue_number")
@@ -2446,10 +2479,14 @@ jobs:
                       p["reopened_count"] = reopened + 1
 
           pending = [p for p in phases if p.get("status") == "pending"]
+          pending_new = [p for p in pending if not p.get("is_hardening")]
           force = os.environ.get("FORCE_AUDIT", "false").lower() == "true"
 
-          if len(pending) > __LOW_WATERMARK__ and not force and remediated_human == 0:
-              print(f"Queue healthy with {len(pending)} pending phases (> __LOW_WATERMARK__); no audit synthesis needed.", file=__import__("sys").stderr)
+          # A hardening backlog must never suppress new-target synthesis. The old
+          # check counted every pending phase, so a self-refilling hardening queue
+          # kept the auditor asleep while the registry stopped growing.
+          if len(pending_new) > __LOW_WATERMARK__ and not force:
+              print(f"Queue healthy with {len(pending_new)} pending new-target phases (> __LOW_WATERMARK__); no audit synthesis needed.", file=__import__("sys").stderr)
               print("0")
               raise SystemExit(0)
 
@@ -2460,7 +2497,7 @@ jobs:
               for p in phases
           }
 
-          batch_size = max(6, __LOW_WATERMARK__ * 2)
+          batch_size = max(30, __LOW_WATERMARK__ * 2) if track in ("pkg", "app") else max(6, __LOW_WATERMARK__ * 2)
           if track == "pkg":
               pkg_dir = Path("target-repo/packages")
               existing_dirs = {p.name for p in pkg_dir.iterdir() if p.is_dir()} if pkg_dir.exists() else set()
@@ -2583,8 +2620,13 @@ jobs:
               max_slices = 10
               slice_counts = Counter(p.get(tkey) for p in phases if p.get(tkey))
               completed_base = [p for p in phases if p.get("status") == "completed" and not p.get("is_hardening") and p.get(tkey)]
-              has_under_min = any(slice_counts[p[tkey]] < min_slices for p in completed_base)
-              harden_quota = min(max(1, batch_size - 2), max(3, batch_size // 2)) if has_under_min else max(2, batch_size // 4)
+              # Never queue hardening for a target that already has pending or
+              # in-progress work: two phases of one package collide on push and one
+              # worker's work is silently lost.
+              busy_targets = {p.get(tkey) for p in phases if p.get(tkey) and p.get("status") in ("pending", "in_progress")}
+              # Keep hardening alive at a small, auditable rate. The registry grows
+              # only when new-target synthesis gets the bulk of every batch.
+              harden_quota = min(6, max(2, batch_size // 8))
               harden_picks = []
               if completed_base:
                   cur = int(data.get("harden_cursor", 0)) % len(completed_base)
@@ -2597,7 +2639,7 @@ jobs:
                           cand = completed_base[(cur + checked) % len(completed_base)]
                           cname = cand[tkey]
                           sc = slice_counts[cname]
-                          if min_existing <= sc < target_cap and cname not in {h[0] for h in harden_picks}:
+                          if min_existing <= sc < target_cap and cname not in {h[0] for h in harden_picks} and cname not in busy_targets:
                               harden_picks.append((cname, cand.get("concept_id", f"{track}_{cname}"), sc + 1))
                           checked += 1
                   data["harden_cursor"] = (cur + max(1, len(harden_picks))) % len(completed_base)
@@ -2635,7 +2677,9 @@ jobs:
                   idx += 1
 
           # Dynamic LLM concept synthesis: keep new pkg/app synthesis alive alongside hardening (never freeze to 0)
-          need_new = min(8, max(0, batch_size - len(added)))
+          # Fill the rest of the batch with new packages/apps (20-39 target range),
+          # not more rework of already-delivered targets.
+          need_new = min(30, max(0, batch_size - len(added)))
           if need_new > 0 and track in ("pkg", "app", "rbos", "rean") and os.environ.get("OPENCODE_API_KEY"):
               import re, shutil, time
               if not shutil.which("opencode"):
@@ -2692,7 +2736,7 @@ jobs:
                       env_k = dict(os.environ, OPENCODE_API_KEY=k)
                       for mdl in models:
                           try:
-                              res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=120, env=env_k)
+                              res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=int(os.environ.get("AUDITOR_LLM_TIMEOUT", "600")), env=env_k)
                               out_txt = res.stdout or ""
                               parsed = []
                               for pos in [i for i, ch in enumerate(out_txt) if ch == "["]:

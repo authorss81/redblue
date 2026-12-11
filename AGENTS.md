@@ -209,6 +209,26 @@ Whenever a phase implements a compiler optimization, VM enhancement, or executio
 2. **Bytecode / Mathematical Fixed Point**: Verify that compiler optimizations produce byte-identical bytecode (`cmp stage1.rbc stage2.rbc == identical`) and runtime optimizations preserve exact mathematical answers.
 3. **Mandatory Documentation**: Append the verified numbers, hardware profile, and speedup multiplier to [`docs/PERFORMANCE_HISTORY.md`](docs/PERFORMANCE_HISTORY.md).
 
+## Local Execution Speed Discipline
+
+This workspace runs on constrained hardware. Full builds, the bootstrap corpus,
+and `cargo test --all-targets` belong to CI, not to the local loop.
+
+1. **Check, don't build.** `cargo check --lib` is the default compile check after a batch of edits. Do not run `cargo build` or a release build unless the phase explicitly requires the binary.
+2. **Target the test.** Use `cargo test --lib <module>` or `cargo test --test <file> <name>` for the changed area. A full local suite run duplicates CI and can take longer than the phase itself.
+3. **No local corpus runs.** `bootstrap_selfhost_test`, `bootstrap_ship_test`, and differential corpus suites are CI-only unless the phase is about those tests.
+4. **Never repeat an unchanged command.** Same tree plus same flags gives the same result. Read the previous output instead of paying the compile cost twice.
+5. **CI is the authority.** Local checks shorten the feedback loop; the gate on the pushed commit is what proves the work.
+
+### Fleet-wide workflow changes
+
+`scripts/sync_ecosystem_repos.py` is the only source for `worker.yml` and
+`ops-core/*`. When a workflow or ops-core fix lands, regenerate and push it to
+every ops repo in the roster: all nine `rb-pkg-*` orgs, `rb-apps-org/ops`,
+`rb-lean/rean-ops`, `authorss81/rb-ide-ops`, `authorss81/rbos-ops`, and the
+`authorss81` fallback ops repos. Include suspended orgs so the fix is already
+there when access returns, and read the file back from each repo to confirm.
+
 ## Out-of-Scope Findings & Defect Protocol
 
 Whenever an agent identifies an engine bug or spec-drift defect outside its assigned phase scope:
