@@ -460,6 +460,7 @@ You synthesize pure Redblue (`.rbl` canonical; `.rb` for existing legacy files) 
 4. If a missing language feature, stdlib builtin, or runtime bug blocks completion, record `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` instead of inventing workarounds or compiler hacks.
 5. Ensure every test runs and passes cleanly via `rb test` / `rb run`.
 6. **Write files, do not narrate.** Use the `edit`/`write` tools. A turn that only explains, plans, or prints code in the reply is a failed turn; never paste a patch instead of applying it.
+7. **Speed budget.** Inspect each file at most once, then write the implementation and tests. Do not re-read the whole tree, do not restate the prompt, and do not narrate progress. Finish inside your phase budget and write files early so partial work is never lost.
 """
 
 REVIEWER_AGENT_MD = """# Redblue Ecosystem Adversarial Reviewer Contract
@@ -468,9 +469,10 @@ You are an adversarial senior security & quality reviewer. You are READ-ONLY: re
 Your job is to find what is WRONG, subtly broken, or exploitable—not to praise what is right. Assume the implementation has subtle bugs or missing edge cases until proven otherwise.
 
 ## Tool Budget & Efficiency (PREVENT TIMEOUTS)
-1. **Max 10 Tool Calls**: Read at most `200` lines per Read call. Inspect only the target's `src/` and `tests/` files.
-2. **Round 2+**: Re-check only the files touched by the prior fix round and the prior findings.
-3. **Never report a finding without checking**: Trace the exact `file:line` before claiming a defect.
+1. **Be fast.** You have a hard wall-clock budget. Inspect only what you need, decide quickly, and emit findings. Never narrate, never re-read a file you already read, never wait.
+2. **Max 10 Tool Calls**: Read at most `200` lines per Read call. Inspect only the target's `src/` and `tests/` files.
+3. **Round 2+**: Re-check only the files touched by the prior fix round and the prior findings.
+4. **Never report a finding without checking**: Trace the exact `file:line` before claiming a defect.
 
 ## Adversarial & Hacker Hunt List (Priority Order)
 1. **FAKE COMPLETION / WEAK TESTS**: `expect true to be true`, swallowed errors, unreachable code, or tests that cannot fail.
@@ -490,6 +492,8 @@ VERIFIER_AGENT_MD = """# Redblue Ecosystem Verifier Agent
 
 Final automated gate verifier before a phase commit lands on `main`.
 
+**Be fast.** Run the gate commands directly; do not read the whole tree and do not narrate.
+
 ## Checklist
 1. `ops-core/verify.sh <target> <repo_path>` exits with code `0`.
 2. Zero UTF-8 BOMs in `.json`, `.rbl`, `.rb`, `.sh`, or `.yml` files.
@@ -500,6 +504,8 @@ Final automated gate verifier before a phase commit lands on `main`.
 AUDITOR_AGENT_MD = """# Redblue Ecosystem Gap Auditor Agent
 
 You maintain the queue for this track so `phases.json` never sits empty while legitimate gaps exist.
+
+**Be fast.** Emit the JSON batch immediately; do not explain or enumerate candidates in prose.
 
 ## Rules
 1. Respect track boundaries strictly (`rb-pkg/domain_taxonomy.json` for packages; roadmap catalogs for `apps`, `rbos`, `rean`).
@@ -580,6 +586,39 @@ tree_fingerprint() {
     } | sha256sum | cut -d' ' -f1
 }
 
+# Cumulative CPU ticks for a process and all of its descendants.
+# A model that is thinking/streaming keeps consuming CPU even when its stdout
+# is block-buffered and no bytes reach the log yet, so CPU activity is a far
+# better liveness signal than "did the log file grow".
+proc_tree_cpu_ticks() {
+    python3 - "$1" <<'PY' 2>/dev/null || echo 0
+import os, sys
+root = int(sys.argv[1])
+parents, cpu = {}, {}
+for d in os.listdir('/proc'):
+    if not d.isdigit():
+        continue
+    try:
+        with open(f'/proc/{d}/stat', 'r') as fh:
+            raw = fh.read()
+        close = raw.rfind(')')
+        fields = raw[close + 2:].split()
+        pid = int(d)
+        parents[pid] = int(fields[1])
+        cpu[pid] = int(fields[11]) + int(fields[12])
+    except Exception:
+        continue
+members, stack = {root}, [root]
+while stack:
+    cur = stack.pop()
+    for pid, ppid in parents.items():
+        if ppid == cur and pid not in members:
+            members.add(pid)
+            stack.append(pid)
+print(sum(cpu.get(p, 0) for p in members))
+PY
+}
+
 assert_reviewer_read_only() {
     local cfg=""
     if [ -f "$TARGET_REPO/opencode.json" ]; then
@@ -622,15 +661,14 @@ run_agent() {
     shift 3
 
     local role="${RBOPS_AGENT_ROLE:-build}"
-    local call_timeout="${MODEL_TIMEOUT:-1800}"
-    local idle_cap="${RBOPS_IDLE_TIMEOUT:-1200}"
-    local first_byte_idle="${RBOPS_FIRST_BYTE_IDLE:-600}"
+    local call_timeout="${MODEL_TIMEOUT:-3600}"
+    local idle_cap="${RBOPS_IDLE_TIMEOUT:-3600}"
     local min_output="${RBOPS_MIN_OUTPUT:-500}"
     local extra_args=()
 
     if [ "$role" = "review" ]; then
         local review_cap="${RBOPS_REVIEW_TIMEOUT:-1800}"
-        idle_cap="${RBOPS_REVIEW_IDLE_TIMEOUT:-720}"
+        idle_cap="${RBOPS_REVIEW_IDLE_TIMEOUT:-1800}"
         [ "$call_timeout" -gt "$review_cap" ] && call_timeout="$review_cap"
         if assert_reviewer_read_only; then
             extra_args+=(--agent reviewer)
@@ -651,7 +689,7 @@ run_agent() {
     fi
 
     local nowork_count=0 nowork_note=""
-    local m code pre post growth cur_bytes last_bytes last_act_ts now_ts idle_for eff_idle stalled tree_before tree_after cur_tree ag_pid
+    local m code pre post growth cur_bytes last_bytes last_act_ts now_ts idle_for eff_idle stalled tree_before tree_after cur_tree cur_cpu last_cpu ag_pid
     for m in $(echo "$models" | tr ',' ' '); do
         m="$(echo "$m" | tr -d ' \\r')"
         [ -n "$m" ] || continue
@@ -672,9 +710,11 @@ ${eff_msg}"
         fi
 
         pre=$(wc -c < "$logfile" 2>/dev/null || echo 0)
-        tree_before="$(tree_fingerprint)"
+        tree_start="$(tree_fingerprint)"
+        tree_before="$tree_start"
         last_bytes="$pre"
         last_act_ts=$(date +%s)
+        last_cpu=""
         stalled=0
         code=0
 
@@ -698,19 +738,18 @@ ${eff_msg}"
             now_ts=$(date +%s)
             cur_bytes=$(wc -c < "$logfile" 2>/dev/null || echo 0)
             cur_tree="$(tree_fingerprint)"
-            if [ "$cur_bytes" -gt "$last_bytes" ] || [ "$cur_tree" != "$tree_before" ]; then
+            cur_cpu="$(proc_tree_cpu_ticks "$ag_pid")"
+            if [ "$cur_bytes" -gt "$last_bytes" ] || [ "$cur_tree" != "$tree_before" ] || { [ -n "$cur_cpu" ] && [ "$cur_cpu" != "$last_cpu" ]; }; then
                 last_bytes="$cur_bytes"
                 tree_before="$cur_tree"
+                last_cpu="$cur_cpu"
                 last_act_ts="$now_ts"
             else
                 idle_for=$((now_ts - last_act_ts))
                 eff_idle="$idle_cap"
-                if [ "$((cur_bytes - pre))" -le 128 ] && [ "$first_byte_idle" -lt "$eff_idle" ]; then
-                    eff_idle="$first_byte_idle"
-                fi
                 if [ "$idle_for" -ge "$eff_idle" ]; then
                     stalled=1
-                    log "model $m stalled (no log/tree growth for ${idle_for}s >= ${eff_idle}s) — terminating early"
+                    log "model $m stalled (no log/tree/CPU activity for ${idle_for}s >= ${eff_idle}s) — terminating early"
                     kill -TERM "$ag_pid" 2>/dev/null || true
                     sleep 2
                     kill -KILL "$ag_pid" 2>/dev/null || true
@@ -725,7 +764,7 @@ ${eff_msg}"
         growth=$((post - pre))
         tree_after="$(tree_fingerprint)"
 
-        if [ "$role" = "build" ] && [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && [ "$tree_after" = "$tree_before" ] && [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" != "1" ]; then
+        if [ "$role" = "build" ] && [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && [ "$tree_after" = "$tree_start" ] && [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" != "1" ]; then
             nowork_count=$((nowork_count + 1))
             log "model $m exited 0 (+$growth bytes) but made zero workspace edits (no_work=$nowork_count)"
             mkdir -p "$LOG_DIR" 2>/dev/null || true
@@ -1185,7 +1224,9 @@ run_phase() {
     fi
 
     local prompt_msg
-    prompt_msg="$(build_prompt "$phase_id")"
+    prompt_msg="Be fast: inspect each file at most once, then write the implementation and tests with the edit/write tools. Do not narrate, do not restate this prompt, and finish well inside the phase budget.
+
+$(build_prompt "$phase_id")"
     if [ "$resumed_wip" = "1" ]; then
         prompt_msg="RESUMED WORK from wip/${phase_id}: Existing files from an interrupted attempt are already in the workspace. Inspect them, preserve valid passing code/tests, and finish any remaining requirements and review fixes.
 
@@ -1277,7 +1318,7 @@ PY
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
         last_rlog="$rlog"
         : > "$rlog"
-        local review_req="Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
+        local review_req="Be fast: inspect only the target's src/ and tests/, make at most 10 tool calls, and reply with findings immediately (no narration). Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): act as an adversarial senior reviewer (think like a hacker trying to break it). Check path traversal, injection, DoS/unbounded loops, integer/overflow, malformed/empty/nil/unicode inputs, constant-time/crypto safety where applicable, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
         if toolchain_ok; then
             if ! RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO"; then
                 log "REVIEW_FAILED: Review round $round failed across all models."
@@ -1305,7 +1346,7 @@ PY
         before_fp="$(tree_fingerprint)"
         local gate_out
         gate_out=$("$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" 2>&1 | tail -n 40 || true)
-        local fix_msg="Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
+        local fix_msg="Be fast: apply every fix and write files immediately; do not narrate or re-read unchanged files. Fix all review findings and add missing edge-case tests/hardening for '$target_name' ($phase_id) without deleting existing working functionality:
 $gate_out
 $(tail -n 40 "$rlog" 2>/dev/null || true)
 Ensure ops-core/verify.sh $target_name exits 0 cleanly."
@@ -1960,6 +2001,18 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
               return p.get("package") or p.get("app") or p.get("component") or p.get("id")
 
           busy = {target_of(p) for p in phases if p.get("status") == "in_progress"}
+          MIN_TAIL_MIN = 20
+
+          def _fits(p):
+              t = int(p.get("timeout_min") or 90)
+              return elapsed + t * 60 + 600 <= job_limit
+
+          def _tail_possible(p):
+              # Near the end of the job budget a 90/120-minute phase no longer
+              # fits, which used to leave the worker idle for the last hour.
+              # Allow a shortened claim when at least MIN_TAIL_MIN remains.
+              return elapsed + MIN_TAIL_MIN * 60 + 600 <= job_limit
+
           pick = None
           if forced and wid == "1":
               for p in phases:
@@ -1973,7 +2026,7 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
                   and p.get("id") not in attempted
                   and target_of(p) not in busy
                   and all(d in completed for d in (p.get("depends_on") or []))
-                  and elapsed + int(p.get("timeout_min") or 90) * 60 + 600 <= job_limit
+                  and (_fits(p) or _tail_possible(p))
               ]
               if elig:
                   cont_elig = [p for p in elig if p.get("priority") == "continuous"]
@@ -1989,6 +2042,10 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
                       seen.add(t)
                       unique.append(p)
                   pick = unique[(int(wid) - 1) % len(unique)]
+          if pick is not None and not _fits(pick):
+              _eff = max(MIN_TAIL_MIN, (job_limit - elapsed - 600) // 60)
+              print(f"clamping {pick.get('id')} timeout {pick.get('timeout_min')} -> {_eff} min to use the remaining job budget", file=__import__("sys").stderr)
+              pick["timeout_min"] = _eff
           if pick is None:
               print("")
               sys.exit(0)
@@ -2019,8 +2076,13 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
 
             PENDING_LEFT=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
             PENDING_LEFT=$(printf '%s' "$PENDING_LEFT" | tr -cd '0-9')
-            if [ "$PENDING_LEFT" -le __MAX_WORKERS__ ] && [ -z "$CLAIMED" ]; then
-              gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+            if [ -z "$CLAIMED" ] && [ "$MATRIX_WORKER_ID" = "1" ]; then
+              if [ "$PENDING_LEFT" -gt 0 ]; then
+                echo "No claimable phase while $PENDING_LEFT pending (deps/busy/time budget); forcing auditor synthesis."
+                gh workflow run auditor.yml -f force=true -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+              elif [ "$PENDING_LEFT" -le __MAX_WORKERS__ ]; then
+                gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+              fi
             fi
             if [ -z "$CLAIMED" ]; then
               echo "No claimable phase remains; stopping drain."
@@ -2341,12 +2403,25 @@ __WORKER_ROUNDS__
           [ ! -f phases/.stop ] || { echo "phases/.stop present; skipping retrigger."; exit 0; }
           PENDING=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
           IN_PROGRESS=$(jq '[.phases[] | select(.status == "in_progress")] | length' phases.json 2>/dev/null || echo 0)
+          CLAIMABLE=$(python3 - <<'PY'
+import json
+data = json.load(open("phases.json", encoding="utf-8"))
+ph = data.get("phases", [])
+comp = {p["id"] for p in ph if p.get("status") == "completed"}
+def tgt(p):
+    return p.get("package") or p.get("app") or p.get("component") or p.get("id")
+busy = {tgt(p) for p in ph if p.get("status") == "in_progress"}
+print(sum(1 for p in ph if p.get("status") == "pending"
+          and tgt(p) not in busy
+          and all(d in comp for d in (p.get("depends_on") or []))))
+PY
+)
           REMAINING=$((PENDING + IN_PROGRESS))
           LOW_WATERMARK=__MAX_WORKERS__
           [ "$LOW_WATERMARK" -lt 2 ] && LOW_WATERMARK=2
-          echo "Pending phases remaining: $PENDING, in_progress: $IN_PROGRESS (low_watermark=$LOW_WATERMARK, execute=${{ needs.execute.result }})"
-          if [ "$PENDING" -le "$LOW_WATERMARK" ]; then
-            echo "Queue at/below watermark ($PENDING <= $LOW_WATERMARK); triggering auditor.yml to prefetch next batch."
+          echo "Pending phases: $PENDING (claimable: $CLAIMABLE), in_progress: $IN_PROGRESS (low_watermark=$LOW_WATERMARK, execute=${{ needs.execute.result }})"
+          if [ "$CLAIMABLE" -le "$LOW_WATERMARK" ]; then
+            echo "Claimable queue at/below watermark ($CLAIMABLE <= $LOW_WATERMARK); triggering auditor.yml to prefetch next batch."
             gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auditor dispatch failed."
           fi
           if [ "$REMAINING" -gt 0 ] && [ "${{ needs.prepare.outputs.worker_count }}" != "0" ]; then
@@ -2402,7 +2477,7 @@ jobs:
   audit:
     name: Gap Audit & Phase Synthesis (__OPS_REPO__)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
 
     steps:
       - name: Checkout Ops Repository
@@ -2482,11 +2557,23 @@ jobs:
           pending_new = [p for p in pending if not p.get("is_hardening")]
           force = os.environ.get("FORCE_AUDIT", "false").lower() == "true"
 
-          # A hardening backlog must never suppress new-target synthesis. The old
-          # check counted every pending phase, so a self-refilling hardening queue
-          # kept the auditor asleep while the registry stopped growing.
-          if len(pending_new) > __LOW_WATERMARK__ and not force:
-              print(f"Queue healthy with {len(pending_new)} pending new-target phases (> __LOW_WATERMARK__); no audit synthesis needed.", file=__import__("sys").stderr)
+          # A pending phase that no worker can claim (unmet deps, target busy, or
+          # a timeout that no longer fits) must not keep the auditor asleep. Count
+          # claimable new-target phases, not raw pending rows.
+          completed_ids = {p["id"] for p in phases if p.get("status") == "completed"}
+          busy_targets = {
+              p.get("package") or p.get("app") or p.get("component") or p.get("id")
+              for p in phases if p.get("status") == "in_progress"
+          }
+
+          def _claimable(p):
+              t = p.get("package") or p.get("app") or p.get("component") or p.get("id")
+              return t not in busy_targets and all(d in completed_ids for d in (p.get("depends_on") or []))
+
+          claimable_new = [p for p in pending_new if _claimable(p)]
+
+          if len(claimable_new) > __LOW_WATERMARK__ and not force:
+              print(f"Queue healthy with {len(claimable_new)} claimable new-target phases ({len(pending_new)} pending, {len(pending)} total) (> __LOW_WATERMARK__); no audit synthesis needed.", file=__import__("sys").stderr)
               print("0")
               raise SystemExit(0)
 
@@ -2689,74 +2776,104 @@ jobs:
                   )
               oc_bin = shutil.which("opencode") or os.path.expanduser("~/.opencode/bin/opencode")
               if os.path.exists(oc_bin):
-                  if track == "pkg":
-                      doms = ["sys", "web", "net", "data", "math", "ai", "crypto", "media", "cli"]
-                      dom_pick = doms[(len(phases) + int(time.time() // 60)) % len(doms)] if domain == "all" else domain
-                      excl = [x for x in sorted(existing_targets) if x.startswith(dom_pick + "_")][-25:]
-                      prompt = (
-                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {need_new} new pure-Redblue packages "
-                          f"for domain '{dom_pick}'. Strictly prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages from Rust (crates.io), Python (PyPI), Go, Node (npm), or C. "
-                          f"Exclude: {json.dumps(excl)}. "
-                          "Each item must be an object with keys: package (lowercase snake_case starting with '{dom_pick}_'), domain ('{dom_pick}'), "
-                          "title (short), port_from (e.g. 'crates.io/semver' or 'PyPI/chardet'), goal (detailed 2-3 sentence spec naming invariants, error handling, and boundary/security edge cases), "
-                          "required_functions (array of 4-6 snake_case functions), accept (array of 3-4 concrete test/edge-case acceptance criteria)."
-                      )
-                  elif track == "app":
-                      excl = sorted(existing_targets)[-25:]
-                      existing_titles = {str(p.get("title") or "").strip() for p in phases}
-                      prompt = (
-                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {need_new} new real-world Redblue CLI/TUI/server applications "
-                          f"porting proven MIT/Apache/BSD tools. Exclude: {json.dumps(excl)} and titles: {json.dumps(sorted(existing_titles)[-25:])}. "
-                          "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise distinct specification), "
-                          "goal (detailed 2-3 sentence architecture/edge-case spec), accept (array of 3-4 concrete acceptance criteria)."
-                      )
-                  elif track == "rean":
-                      excl = sorted(existing_targets)[-25:]
-                      prompt = (
-                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {min(5, batch_size)} next formal Lean 4 + Redblue "
-                          f"mathematical theorems for Rean (e.g. Euler totient, AM-GM, Bezout identity, Wilson theorem, Fundamental Theorem of Arithmetic). "
-                          f"Exclude: {json.dumps(excl)}. "
-                          "Each item must be an object with keys: component (lowercase snake_case), title (concise theorem name), "
-                          "goal (statement + proof strategy for lean/<component>.lean and modules/ translator), accept (array of 2-3 concrete criteria)."
-                      )
-                  else:
-                      excl = sorted(existing_targets)[-25:]
-                      prompt = (
-                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {min(5, batch_size)} next bottom-up OS kernel/driver/VFS/userland/QEMU "
+                  def _synth_prompt(want, avoid, rnd):
+                      if track == "pkg":
+                          doms = ["sys", "web", "net", "data", "math", "ai", "crypto", "media", "cli"]
+                          dom_pick = doms[(len(phases) + rnd) % len(doms)] if domain == "all" else domain
+                          excl = [x for x in sorted(existing_targets) if x.startswith(dom_pick + "_")][-25:] + avoid
+                          return (
+                              f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {want} new pure-Redblue packages "
+                              f"for domain '{dom_pick}'. Strictly prefer porting battle-proven MIT/Apache-2.0/BSD/ISC packages from Rust (crates.io), Python (PyPI), Go, Node (npm), or C. "
+                              f"Exclude: {json.dumps(excl)}. "
+                              "Each item must be an object with keys: package (lowercase snake_case starting with '{dom_pick}_'), domain ('{dom_pick}'), "
+                              "title (short), port_from (e.g. 'crates.io/semver' or 'PyPI/chardet'), goal (detailed 2-3 sentence spec naming invariants, error handling, and boundary/security edge cases), "
+                              "required_functions (array of 4-6 snake_case functions), accept (array of 3-4 concrete test/edge-case acceptance criteria)."
+                          )
+                      if track == "app":
+                          excl = sorted(existing_targets)[-25:] + avoid
+                          existing_titles = {str(p.get("title") or "").strip() for p in phases}
+                          return (
+                              f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {want} new real-world Redblue CLI/TUI/server applications "
+                              f"porting proven MIT/Apache/BSD tools. Exclude: {json.dumps(excl)} and titles: {json.dumps(sorted(existing_titles)[-25:])}. "
+                              "Each item must be an object with keys: app (lowercase snake_case or kebab-case), port_from (upstream open-source tool), title (concise distinct specification), "
+                              "goal (detailed 2-3 sentence architecture/edge-case spec), accept (array of 3-4 concrete acceptance criteria)."
+                          )
+                      if track == "rean":
+                          excl = sorted(existing_targets)[-25:] + avoid
+                          return (
+                              f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {want} next formal Lean 4 + Redblue "
+                              f"mathematical theorems for Rean (e.g. Euler totient, AM-GM, Bezout identity, Wilson theorem, Fundamental Theorem of Arithmetic). "
+                              f"Exclude: {json.dumps(excl)}. "
+                              "Each item must be an object with keys: component (lowercase snake_case), title (concise theorem name), "
+                              "goal (statement + proof strategy for lean/<component>.lean and modules/ translator), accept (array of 2-3 concrete criteria)."
+                          )
+                      excl = sorted(existing_targets)[-25:] + avoid
+                      return (
+                          f"Be fast and output ONLY a valid JSON array (no markdown, no explanation) of {want} next bottom-up OS kernel/driver/VFS/userland/QEMU "
                           f"phases for Redblue OS (rbos). Exclude: {json.dumps(excl)}. "
                           "Each item must be an object with keys: component (lowercase kebab-case), tier (1 or 2), layer (1..6), title (concise spec), "
                           "goal (detailed technical spec), accept (array of 2-3 concrete acceptance criteria)."
                       )
+
                   raw_out = ""
                   key_pool = [k for k in os.environ.get("AUDITOR_KEYS_CSV", "").split(",") if k] or [os.environ.get("OPENCODE_API_KEY", "")]
                   models = ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "opencode/glm-5.3-flash-free", "opencode/beam-free"]
                   dec = json.JSONDecoder()
                   items = []
-                  for ki, k in enumerate(key_pool):
-                      env_k = dict(os.environ, OPENCODE_API_KEY=k)
-                      for mdl in models:
-                          try:
-                              res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=int(os.environ.get("AUDITOR_LLM_TIMEOUT", "600")), env=env_k)
-                              out_txt = res.stdout or ""
-                              parsed = []
-                              for pos in [i for i, ch in enumerate(out_txt) if ch == "["]:
-                                  try:
-                                      val, _ = dec.raw_decode(out_txt[pos:])
-                                      if isinstance(val, list) and val and isinstance(val[0], dict):
-                                          parsed = val
-                                          break
-                                  except Exception:
-                                      continue
-                              if parsed:
-                                  items = parsed
-                                  raw_out = out_txt
-                                  break
-                              print(f"[auditor] key#{ki+1} {mdl} rc={res.returncode} len={len(out_txt)}", file=__import__("sys").stderr)
-                          except Exception as ex:
-                              print(f"[auditor] key#{ki+1} {mdl} err={ex}", file=__import__("sys").stderr)
-                              continue
-                      if items:
+                  seen_items = set()
+                  # Ask in small batches. One 30-item JSON array is frequently
+                  # truncated by free models, and a single bad decode used to drop
+                  # the whole batch. Four rounds of up to 10 keep synthesis robust
+                  # inside the 25-minute auditor budget.
+                  deadline = time.time() + int(os.environ.get("AUDITOR_BUDGET_SEC", "1200")) - 120
+                  for _round in range(4):
+                      want = min(10, need_new - len(items))
+                      if want <= 0 or time.time() > deadline:
                           break
+                      avoid = [str(it.get("package") or it.get("app") or it.get("component") or "") for it in items]
+                      avoid = [a for a in avoid if a][-40:]
+                      prompt = _synth_prompt(want, avoid, _round)
+                      got = []
+                      attempts = 0
+                      for mdl in models:
+                          for ki, k in enumerate(key_pool):
+                              if attempts >= 8 or time.time() > deadline:
+                                  break
+                              attempts += 1
+                              env_k = dict(os.environ, OPENCODE_API_KEY=k)
+                              try:
+                                  call_budget = max(60, min(int(os.environ.get("AUDITOR_LLM_TIMEOUT", "300")), int(deadline - time.time())))
+                                  res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=call_budget, env=env_k)
+                                  out_txt = res.stdout or ""
+                                  parsed = []
+                                  for pos in [i for i, ch in enumerate(out_txt) if ch == "["]:
+                                      try:
+                                          val, _ = dec.raw_decode(out_txt[pos:])
+                                          if isinstance(val, list) and val and isinstance(val[0], dict):
+                                              parsed = val
+                                              break
+                                      except Exception:
+                                          continue
+                                  if parsed:
+                                      got = parsed
+                                      raw_out = out_txt
+                                      break
+                                  print(f"[auditor] key#{ki+1} {mdl} rc={res.returncode} len={len(out_txt)}", file=__import__("sys").stderr)
+                              except Exception as ex:
+                                  print(f"[auditor] key#{ki+1} {mdl} err={ex}", file=__import__("sys").stderr)
+                                  continue
+                          if got or attempts >= 8 or time.time() > deadline:
+                              break
+                      if not got:
+                          break
+                      for it in got:
+                          if not isinstance(it, dict):
+                              continue
+                          sig = json.dumps(it, sort_keys=True)
+                          if sig in seen_items:
+                              continue
+                          seen_items.add(sig)
+                          items.append(it)
                   if items:
                       idx = len(phases) + 1
                       pkg_dir = Path("target-repo/packages")

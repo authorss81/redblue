@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import random
 import subprocess
 import tempfile
+import zipfile
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -412,6 +414,87 @@ def _worker_phase_timings(repo: str, grouped: dict[str, list[dict[str, Any]]]) -
     }
 
 
+def _model_incident_scan(repo: str, hours: int = 24, max_runs: int = 4) -> dict[str, Any]:
+    """Count zero-work / stalled / no-claimable model incidents in recent worker runs.
+
+    Downloads the log archive of the most recent worker.yml runs within the
+    window and greps for the exact messages the dispatch engine emits.
+    """
+    patterns = {
+        "zero_edit_turns": ["made zero workspace edits"],
+        "consecutive_zero_edit": ["consecutive build models made zero workspace edits"],
+        "stalled_terminated": ["stalled (no log/tree"],
+        "no_claimable_stop": ["No claimable phase remains"],
+        "review_failed": ["REVIEW_FAILED"],
+        "models_exhausted": ["all models in chain exhausted"],
+        "quota_errors": ["free usage limit", "FreeTierError", "quota exceeded", "insufficient quota"],
+    }
+    since = datetime.now(timezone.utc) - timedelta(hours=hours)
+    p = subprocess.run(
+        ["gh", "run", "list", "-R", repo, "--limit", "60", "--json",
+         "databaseId,workflowName,createdAt"],
+        capture_output=True, text=True,
+    )
+    out: dict[str, Any] = {"repo": repo, "hours": hours, "runs_scanned": 0, "incidents": {}, "affected_runs": []}
+    if p.returncode != 0 or not p.stdout.strip():
+        return out
+    try:
+        runs = json.loads(p.stdout)
+    except Exception:
+        return out
+    picked = []
+    for r in runs:
+        if "Worker" not in (r.get("workflowName") or ""):
+            continue
+        ts = _parse_iso(r.get("createdAt"))
+        if ts and ts >= since:
+            picked.append(r)
+    picked = picked[:max_runs]
+    incidents: Counter[str] = Counter()
+    affected: list[dict[str, Any]] = []
+    for r in picked:
+        rid = r.get("databaseId")
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(suffix=".zip")
+            os.close(fd)
+            with open(tmp, "wb") as fh:
+                q = subprocess.run(
+                    ["gh", "api", f"repos/{repo}/actions/runs/{rid}/logs"],
+                    stdout=fh, stderr=subprocess.DEVNULL, timeout=120,
+                )
+            if q.returncode != 0:
+                continue
+            text = ""
+            with zipfile.ZipFile(tmp) as z:
+                for n in z.namelist():
+                    if n.endswith((".txt", ".log")):
+                        try:
+                            text += z.read(n).decode("utf-8", "ignore")
+                        except Exception:
+                            pass
+            hits: dict[str, int] = {}
+            for key, pats in patterns.items():
+                c = sum(text.count(pat) for pat in pats)
+                if c:
+                    hits[key] = c
+                    incidents[key] += c
+            if hits:
+                affected.append({"run_id": rid, "created": r.get("createdAt"), "hits": hits})
+        except Exception:
+            continue
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+    out["runs_scanned"] = len(picked)
+    out["incidents"] = dict(incidents)
+    out["affected_runs"] = affected
+    return out
+
+
 def _domain_breakdown(names: list[str]) -> dict[str, int]:
     prefixes = Counter()
     for n in names:
@@ -557,6 +640,8 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Redblue ecosystem progress auditor")
     parser.add_argument("--no-save", action="store_true", help="Do not update the local delta snapshot")
+    parser.add_argument("--incident-hours", type=int, default=24, help="Window (hours) for worker zero-work/stall incident scan")
+    parser.add_argument("--incident-runs", type=int, default=4, help="Max recent worker runs per repo to scan for incidents")
     args = parser.parse_args()
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -615,6 +700,26 @@ def main() -> int:
             "rb-apps-org/apps",
         ]
         f_extra_waste = {s: ex.submit(_workflow_runs_summary, s, 50) for s in extra_waste_slugs}
+
+        incident_repos = [
+            "authorss81/rb-packages-ops",
+            "authorss81/rb-apps-ops",
+            "authorss81/rbos-ops",
+            "rb-apps-org/ops",
+            "rb-pkg-sys/ops",
+            "rb-pkg-web/ops",
+            "rb-pkg-net/ops",
+            "rb-pkg-data/ops",
+            "rb-pkg-math/ops",
+            "rb-pkg-ai/ops",
+            "rb-pkg-crypto/ops",
+            "rb-pkg-media/ops",
+            "rb-pkg-cli/ops",
+        ]
+        f_incidents = {
+            s: ex.submit(_model_incident_scan, s, args.incident_hours, args.incident_runs)
+            for s in incident_repos
+        }
 
     pkg_blobs = f_pkgs_t.result()
     pkg_paths = [x["path"] for x in pkg_blobs]
@@ -748,6 +853,14 @@ def main() -> int:
 
     delta_info = _compute_delta(cur_snap, save=not args.no_save)
     rbos_mk = f_rbos_mk.result()
+    model_incidents: dict[str, Any] = {}
+    for _slug, _fut in f_incidents.items():
+        try:
+            _r = _fut.result()
+        except Exception:
+            continue
+        if _r.get("incidents"):
+            model_incidents[_slug] = _r
     regressions_detected: list[str] = []
     if not rbos_mk.get("ok"):
         regressions_detected.append(f"rbos Makefile regression: lines={rbos_mk.get('lines')}, has_iso={rbos_mk.get('has_iso')}, has_sim_test={rbos_mk.get('has_sim_test')}")
@@ -755,6 +868,15 @@ def main() -> int:
         regressions_detected.append(f"empty .rb files in rb-packages: {empty_pkg_rb[:10]}")
     if stray_weird_files:
         regressions_detected.append(f"stray/weird filenames detected: {stray_weird_files}")
+    for _slug, _r in model_incidents.items():
+        _bad = {
+            k: v for k, v in _r.get("incidents", {}).items()
+            if k in ("consecutive_zero_edit", "stalled_terminated", "no_claimable_stop", "models_exhausted")
+        }
+        if _bad:
+            regressions_detected.append(
+                f"worker incidents in {_slug} (last {_r.get('hours')}h, {_r.get('runs_scanned')} runs): {_bad}"
+            )
     for label, detail in (("rb-packages", pkgs_ph), ("rb-apps", apps_ph), ("rbos", rbos_ph), ("rean", rean_ph)):
         if detail.get("duplicate_target_concurrency"):
             regressions_detected.append(
@@ -853,6 +975,7 @@ def main() -> int:
             "rbos": rbos_ph.get("active_work", []),
         },
         "failure_details": failure_details,
+        "model_incidents": model_incidents,
         "open_prs_and_issues": open_prs_issues,
         "ecosystem_time_wasted": {
             "total_wasted_time": _fmt_secs(total_wasted_secs),
