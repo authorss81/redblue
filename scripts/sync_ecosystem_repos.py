@@ -2228,6 +2228,44 @@ jobs:
                       p["reopened_count"] = reopened + 1
                   changed = True
 
+          # A retired phase can never satisfy a dependency, so every dependent waits
+          # forever. One dead PS/2 keyboard phase was blocking the whole 28-phase
+          # rbos chain. Splice retired phases out by making dependents inherit the
+          # retired phase's own dependencies, so the pipeline moves on without
+          # pretending the retired work landed.
+          retired_ids = {p["id"] for p in phases if p.get("status") == "blocked_permanent"}
+          if retired_ids:
+              deps_map = {p["id"]: list(p.get("depends_on") or []) for p in phases}
+
+              def _live_deps(pid, seen=None):
+                  seen = set() if seen is None else seen
+                  if pid in seen:
+                      return []
+                  if pid not in retired_ids:
+                      return [pid]
+                  seen.add(pid)
+                  out = []
+                  for dep in deps_map.get(pid, []):
+                      for live in _live_deps(dep, seen):
+                          if live not in out:
+                              out.append(live)
+                  return out
+
+              for p in phases:
+                  if p.get("status") != "pending":
+                      continue
+                  deps = list(p.get("depends_on") or [])
+                  if not any(d in retired_ids for d in deps):
+                      continue
+                  merged = []
+                  for dep in deps:
+                      for live in _live_deps(dep):
+                          if live not in merged:
+                              merged.append(live)
+                  if merged != deps:
+                      p["depends_on"] = merged
+                      changed = True
+
           if changed:
               data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
               data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
@@ -2552,6 +2590,41 @@ jobs:
                   if p["status"] == "pending":
                       p["attempts"] = 0
                       p["reopened_count"] = reopened + 1
+
+          # Same splice as the worker preflight: retired phases never complete, so
+          # dependents inherit the retired phase's own dependencies instead of
+          # waiting on it forever.
+          retired_ids = {p["id"] for p in phases if p.get("status") == "blocked_permanent"}
+          if retired_ids:
+              deps_map = {p["id"]: list(p.get("depends_on") or []) for p in phases}
+
+              def _live_deps(pid, seen=None):
+                  seen = set() if seen is None else seen
+                  if pid in seen:
+                      return []
+                  if pid not in retired_ids:
+                      return [pid]
+                  seen.add(pid)
+                  out = []
+                  for dep in deps_map.get(pid, []):
+                      for live in _live_deps(dep, seen):
+                          if live not in out:
+                              out.append(live)
+                  return out
+
+              for p in phases:
+                  if p.get("status") != "pending":
+                      continue
+                  deps = list(p.get("depends_on") or [])
+                  if not any(d in retired_ids for d in deps):
+                      continue
+                  merged = []
+                  for dep in deps:
+                      for live in _live_deps(dep):
+                          if live not in merged:
+                              merged.append(live)
+                  if merged != deps:
+                      p["depends_on"] = merged
 
           pending = [p for p in phases if p.get("status") == "pending"]
           pending_new = [p for p in pending if not p.get("is_hardening")]
