@@ -36,6 +36,9 @@ After the change the same test target passes.
 | tests/phase_155_intrusive_rc_test.rs | +164 −0 | Eight tests for header adjacency, uniqueness transitions, closure captures, loop turns, weak liveness, `try_get_mut` failure, and record/list type ids. |
 | tests/phase_153_cycle_collector_test.rs, tests/collections_test.rs, tests/memory_model_test.rs, tests/phase_088_value_contract_test.rs | +95 −95 | Mechanical migration from `Arc<Fields>` / `Arc<Vec<Value>>` to the intrusive `Shared` handle. No assertion was weakened or removed. |
 | MEMORY.md, docs/MEMORY_AND_PERFORMANCE.md | +15 −8 | Replace the stale `Shared<T> = Arc<T>` statements with the intrusive-header description. |
+| tests/checkpoint_ancestry_ack.txt | +1 −0 | The resume merge landed on a `main` that already carried the `rbops: phase-203` checkpoint (`d6068a3`); acknowledge it so the checkpoint-ancestry audit stops refusing the tree. |
+| tests/unreviewed_work_ack_test.rs | +1 −0 | The same SHA added to `ACKNOWLEDGED`; the two audit lists must never disagree about what is on `main`. |
+| tests/phase_155_resume_ack_test.rs | +90 −0 | Regression for the resume: the phase-203 checkpoint must stay in both lists, a checkpoint missing from one list is reported, and an empty checkpoint set is vacuously complete. |
 
 The header is 16 bytes because it holds a separate weak count; the strong
 counter, `type_id`, `flags` and `mark` are the Perceus-relevant bytes. The
@@ -57,6 +60,9 @@ liveness without keeping a payload alive.
 | edge_weak_handle_does_not_keep_the_payload_alive | resource / weak liveness (unit test) |
 | edge_make_mut_copies_when_an_external_weak_handle_exists | boundary / aliasing safety (weak forces copy) |
 | make_mut_copies_when_shared_and_writes_in_place_when_unique | uniqueness transition (unit test) |
+| phase_203_checkpoint_is_acknowledged_by_both_lists | resume merge — the two audit lists agree on `main`'s checkpoints |
+| edge_a_checkpoint_missing_from_one_list_is_reported | failure assertion (`expect_err`) — a dropped entry is reported by name |
+| edge_an_empty_checkpoint_set_is_complete_but_an_unlisted_one_is_not | empty / boundary — empty set is complete, a non-empty unlisted set fails |
 
 ## Edge-case matrix
 | Row | Covered / N/A |
@@ -78,13 +84,17 @@ liveness without keeping a payload alive.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 840 passed, 0 failed |
+| cargo test --lib | 840 passed, 0 failed (observed on the resumed tree) |
 | cargo test --test phase_155_intrusive_rc_test | 8 passed, 0 failed |
 | cargo test --test phase_153_cycle_collector_test | 31 passed, 0 failed |
 | cargo test --test collections_test | 49 passed, 0 failed |
 | cargo test --test memory_model_test | 6 passed, 0 failed |
 | cargo test --test index_bounds_test | 8 passed, 0 failed |
 | cargo test --test phase_088_value_contract_test | 6 passed, 0 failed |
+| cargo test --test checkpoint_ancestry_test | 26 passed, 0 failed |
+| cargo test --test unreviewed_work_ack_test | 32 passed, 0 failed |
+| cargo test --test phase_155_resume_ack_test | 3 passed, 0 failed |
+| cargo test --all-targets | not run locally; AGENTS.md §9 leaves the full suite to the dispatcher's gate |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-155" | PREFLIGHT CLEAN |
 
 ## Invariants touched
