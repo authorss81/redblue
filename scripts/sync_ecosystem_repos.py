@@ -3618,21 +3618,35 @@ jobs:
           data = json.load(open("phases.json", encoding="utf-8"))
           phases = data.get("phases", [])
 
-          live = [
-              p for p in phases
-              if (p.get(tkey) or p.get("id")) == target
-              and p.get("status") in ("pending", "in_progress")
-          ]
-          if live:
-              print(f"{target} already has open work ({[p['id'] for p in live]}); not queueing a duplicate fix.")
-              raise SystemExit(0)
-
           lines = [ln.strip() for ln in (os.environ.get("ERR") or "").replace("|", chr(10)).replace(chr(13), chr(10)).split(chr(10)) if ln.strip()]
           keep = [
               ln for ln in lines
               if re.search(r"FAILED|Error|Expected|Actual|panic|error:", ln)
           ][:18] or lines[:18]
           detail = chr(10).join(f"  - {ln[:300]}" for ln in keep) or "  - (no output captured; reproduce with ops-core/verify.sh)"
+
+          live = [
+              p for p in phases
+              if (p.get(tkey) or p.get("id")) == target
+              and p.get("status") in ("pending", "in_progress")
+          ]
+          if live:
+              # A pending phase for this target already exists (usually a requeued
+              # hardening slice). Do not add a duplicate; attach the sweep's exact
+              # failing assertions to it so the worker fixes the real breakage.
+              pending_live = [p for p in live if p.get("status") == "pending"]
+              if pending_live:
+                  p = pending_live[0]
+                  note = "Known failing sweep assertions (fix these first):" + chr(10) + detail
+                  if "Known failing sweep assertions" not in str(p.get("goal") or ""):
+                      p["goal"] = (note + chr(10) + "Original goal: " + str(p.get("goal") or ""))[:3000]
+                      with open("phases.json", "w", encoding="utf-8", newline=chr(10)) as fh:
+                          json.dump(data, fh, indent=2)
+                          fh.write(chr(10))
+                      print(f"attached the sweep failure to existing phase {p['id']} for {target}")
+                  raise SystemExit(0)
+              print(f"{target} already has open work ({[p['id'] for p in live]}); not queueing a duplicate fix.")
+              raise SystemExit(0)
 
           idx = len(phases) + 1
           phase_id = f"{prefix}-fix-{idx:03d}"
