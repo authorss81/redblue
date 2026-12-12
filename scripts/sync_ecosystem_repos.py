@@ -2803,6 +2803,21 @@ jobs:
                               harden_picks.append((cname, cand.get("concept_id", f"{track}_{cname}"), sc + 1))
                           checked += 1
                   data["harden_cursor"] = (cur + max(1, len(harden_picks))) % len(completed_base)
+              def _harden_goal(cname, next_slice):
+                  # A boilerplate goal ("edge cases, error handling") produced
+                  # read-only turns: the worker could not tell what was missing,
+                  # changed nothing, and three such turns retired the phase. Name
+                  # the files that exist so the gap is concrete and checkable.
+                  base = Path("target-repo/packages" if track == "pkg" else "target-repo/apps") / cname
+                  mods = sorted(f.name for f in (base / "src").glob("*.rbl")) if (base / "src").is_dir() else []
+                  tests = sorted(f.name for f in (base / "tests").glob("*.rbl")) if (base / "tests").is_dir() else []
+                  return (
+                      f"Add slice {next_slice} coverage for '{cname}'. Existing modules: {mods[:14]}. "
+                      f"Existing tests: {tests[:14]}. Read those files, then add at least one new "
+                      f"edge-case/failure test per public module that is not already covered, plus the "
+                      f"implementation fixes those tests demand. Never delete a working function or test."
+                  )
+
               idx = len(phases) + 1
               for cname, cid, next_slice in harden_picks:
                   if track == "pkg":
@@ -2815,7 +2830,7 @@ jobs:
                           "priority": "continuous",
                           "slice": next_slice,
                           "title": f"{cname} Slice {next_slice} Hardening: Edge cases, malformed inputs, spec compliance & stress tests",
-                          "goal": f"Read existing packages/{cname}/src/ and tests/, preserve all working APIs/tests (never delete), and add comprehensive edge-case handling, error paths, and tests.",
+                          "goal": _harden_goal(cname, next_slice),
                           "accept": [f"ops-core/verify.sh {cname} exits 0"],
                           "status": "pending",
                           "timeout_min": 90,
@@ -2828,7 +2843,7 @@ jobs:
                           "priority": "continuous",
                           "slice": next_slice,
                           "title": f"{cname} Slice {next_slice} Hardening: Persistence, concurrency, error recovery, CLI completeness & edge-case tests",
-                          "goal": f"Read existing apps/{cname}/src/ and tests/, preserve all working features/tests (never delete), and add production-grade edge-case handling, real-world features, and tests.",
+                          "goal": _harden_goal(cname, next_slice),
                           "accept": [f"ops-core/verify.sh {cname} exits 0"],
                           "status": "pending",
                           "timeout_min": 120,

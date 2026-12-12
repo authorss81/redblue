@@ -435,6 +435,36 @@ def _windows_invalid_path(path: str) -> bool:
     return False
 
 
+def _duplicate_live_targets(repo: str) -> dict[str, list[str]]:
+    """Targets claimed by more than one live worker at the same time.
+
+    Two phases of one package/app edit the same files, so the second push wins
+    and the first worker's work is silently lost. Reporting it here turns that
+    silent loss into a visible regression.
+    """
+    raw = _gh_json(f"repos/{repo}/contents/phases.json")
+    if not raw or "content" not in raw:
+        return {}
+    try:
+        data = json.loads(base64.b64decode("".join(raw["content"].split())).decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+    live: dict[str, list[str]] = {}
+    for phase in data.get("phases", []):
+        if phase.get("status") != "in_progress":
+            continue
+        target = (
+            phase.get("package")
+            or phase.get("app")
+            or phase.get("component")
+            or phase.get("id")
+        )
+        if not target:
+            continue
+        live.setdefault(target, []).append(str(phase.get("claimed_by") or phase.get("id")))
+    return {t: ws for t, ws in live.items() if len(ws) > 1}
+
+
 def _model_incident_scan(repo: str, hours: int = 24, max_runs: int = 4) -> dict[str, Any]:
     """Count zero-work / stalled / no-claimable model incidents in recent worker runs.
 
@@ -774,6 +804,20 @@ def main() -> int:
                 bad.append(repr(p) if any(ord(c) < 32 or ord(c) > 126 for c in p) else p)
         if bad:
             stray_weird_files[rname] = bad[:20]
+    dup_live_targets: dict[str, dict[str, list[str]]] = {}
+    for rname, rslug in (
+        ("rb-packages", "authorss81/rb-packages-ops"),
+        ("rb-apps", "authorss81/rb-apps-ops"),
+        ("rbos", "authorss81/rbos-ops"),
+    ):
+        found = _duplicate_live_targets(rslug)
+        if found:
+            dup_live_targets[rname] = found
+    if dup_live_targets:
+        regressions_detected.append(
+            f"two live workers claimed the same target (the second push silently wins): {dup_live_targets}"
+        )
+
     rbops_p = f_rbops_t.result()
     rbops_done = sorted([p for p in rbops_p if p.startswith("phases/phase-") and p.endswith("/.done")])
     rbops_blk = sorted([p for p in rbops_p if p.startswith("phases/phase-") and p.endswith("/.blocked")])
@@ -984,6 +1028,7 @@ def main() -> int:
     report = {
         "generated_at": now_iso,
         "delta_since_last_run": delta_info,
+        "same_package_concurrent_workers": dup_live_targets,
         "regression_checks": {
             "regression_status": "REGRESSION_DETECTED" if regressions_detected else "OK",
             "regressions_detected": regressions_detected,
