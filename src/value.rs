@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use chrono::{NaiveDateTime, TimeDelta};
 
 use crate::decimal::Decimal;
+use crate::intrusive::{TYPE_LIST, TYPE_RECORD};
 use indexmap::IndexMap;
 
 use crate::bytecode::Chunk;
@@ -571,10 +572,15 @@ impl PartialEq for Value {
 /// through when the value holds the last handle.
 ///
 /// The rule that keeps the meaning of a program unchanged is therefore: **read
-/// by cloning the handle, write through [`Arc::make_mut`] and never through
+/// by cloning the handle, write through [`Shared::make_mut`] and never through
 /// `&mut`**. A `&mut Vec` reaching an element of a shared list is the one way
 /// to make a change a program cannot see through the name it made it with.
-pub type Shared<T> = std::sync::Arc<T>;
+///
+/// [`Shared`] is the runtime's intrusive reference-counted handle (see
+/// [`crate::intrusive`]): its control block is a header embedded immediately
+/// before the payload, so [`Shared::is_unique`] is one atomic load beside the
+/// data rather than a second pointer hop.
+pub use crate::intrusive::Shared;
 
 /// How many bytes a [`SmallString`] can hold without allocating.
 pub const SMALL_STRING_CAPACITY: usize = 24;
@@ -955,7 +961,7 @@ impl SmallList {
         if items.len() <= SMALL_LIST_CAPACITY {
             Self::from_values(items)
         } else {
-            Self::from_arc(Shared::new(items))
+            Self::from_arc(Shared::new_typed(items, TYPE_LIST))
         }
     }
 
@@ -974,7 +980,7 @@ impl SmallList {
         // four-item `split`, say) goes straight to the shared `Vec` instead of
         // reading three values only to discard the inline work.
         if values.size_hint().0 > SMALL_LIST_CAPACITY {
-            return Self::from_arc(Shared::new(values.collect()));
+            return Self::from_arc(Shared::new_typed(values.collect(), TYPE_LIST));
         }
         let first = values.next();
         let second = values.next();
@@ -989,7 +995,7 @@ impl SmallList {
                 items.push(second);
                 items.push(third);
                 items.extend(values);
-                Self::from_arc(Shared::new(items))
+                Self::from_arc(Shared::new_typed(items, TYPE_LIST))
             }
         }
     }
@@ -1089,7 +1095,7 @@ impl SmallList {
     pub fn identity(&self, owner: &ValueKind) -> usize {
         if self.is_heap() {
             let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
-            Arc::as_ptr(items) as *const () as usize
+            Shared::as_ptr(items) as *const () as usize
         } else {
             owner as *const ValueKind as usize
         }
@@ -1102,7 +1108,7 @@ impl SmallList {
     fn heap_strong_count(&self) -> Option<usize> {
         if self.is_heap() {
             let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
-            Some(Arc::strong_count(items))
+            Some(Shared::strong_count(items))
         } else {
             None
         }
@@ -1179,7 +1185,7 @@ impl SmallList {
             unsafe { std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(pointer, used)) };
             grown
         };
-        self.repr = Self::heap_repr(Shared::new(grown));
+        self.repr = Self::heap_repr(Shared::new_typed(grown, TYPE_LIST));
     }
 }
 
@@ -1187,7 +1193,7 @@ impl Clone for SmallList {
     fn clone(&self) -> Self {
         if self.is_heap() {
             let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
-            Self::from_arc(Arc::clone(items))
+            Self::from_arc(items.clone())
         } else {
             let inline = unsafe { &self.repr.inline };
             let len = inline.len;
@@ -1426,14 +1432,14 @@ impl Value {
 
     /// A record holding `fields`.
     pub fn record(fields: Fields) -> Value {
-        Value::Record(Shared::new(fields))
+        Value::Record(Shared::new_typed(fields, TYPE_RECORD))
     }
 
     /// An object of type `name` holding `fields`.
     pub fn object(name: String, fields: Fields) -> Value {
         Value::Object(Box::new(ObjectValue {
             name,
-            fields: Shared::new(fields),
+            fields: Shared::new_typed(fields, TYPE_RECORD),
         }))
     }
 
@@ -2038,7 +2044,7 @@ fn visit_cycle_edges(
 ) {
     match kind {
         ValueKind::Record(fields) => {
-            let address = Arc::as_ptr(fields) as *const () as usize;
+            let address = Shared::as_ptr(fields) as *const () as usize;
             if counted.insert(address) {
                 for value in fields.values() {
                     visit(value);
@@ -2046,7 +2052,7 @@ fn visit_cycle_edges(
             }
         }
         ValueKind::Object(object) => {
-            let address = Arc::as_ptr(&object.fields) as *const () as usize;
+            let address = Shared::as_ptr(&object.fields) as *const () as usize;
             if counted.insert(address) {
                 for value in object.fields.values() {
                     visit(value);
@@ -2100,8 +2106,9 @@ fn visit_cycle_edges(
 /// snapshot takes on it, and how many strong handles exist in the process.
 ///
 /// A container with more strong handles than snapshot handles is held outside
-/// the graph — by a host that kept an `Arc<Fields>`, a heap list's `Arc<Vec>`,
-/// or a captured scope — even when the node that exposed it is garbage.
+/// the graph — by a host that kept a `Shared<Fields>`, a heap list's
+/// `Shared<Vec>`, or a captured scope — even when the node that exposed it is
+/// garbage.
 fn count_cycle_containers(
     kind: &ValueKind,
     handles: &mut HashMap<usize, usize>,
@@ -2109,19 +2116,19 @@ fn count_cycle_containers(
 ) {
     match kind {
         ValueKind::Record(fields) => {
-            let address = Arc::as_ptr(fields) as *const () as usize;
+            let address = Shared::as_ptr(fields) as *const () as usize;
             *handles.entry(address).or_insert(0) += 1;
             strong
                 .entry(address)
-                .or_insert_with(|| Arc::strong_count(fields));
+                .or_insert_with(|| Shared::strong_count(fields));
         }
         ValueKind::Object(object) => {
             let fields = &object.fields;
-            let address = Arc::as_ptr(fields) as *const () as usize;
+            let address = Shared::as_ptr(fields) as *const () as usize;
             *handles.entry(address).or_insert(0) += 1;
             strong
                 .entry(address)
-                .or_insert_with(|| Arc::strong_count(fields));
+                .or_insert_with(|| Shared::strong_count(fields));
         }
         ValueKind::List(items) => {
             let Some(count) = items.heap_strong_count() else {
@@ -2164,7 +2171,7 @@ fn visit_external_container_edges(
 ) {
     match kind {
         ValueKind::Record(fields) => {
-            let address = Arc::as_ptr(fields) as *const () as usize;
+            let address = Shared::as_ptr(fields) as *const () as usize;
             if external.contains(&address) && walked.insert(address) {
                 for value in fields.values() {
                     visit(value);
@@ -2173,7 +2180,7 @@ fn visit_external_container_edges(
         }
         ValueKind::Object(object) => {
             let fields = &object.fields;
-            let address = Arc::as_ptr(fields) as *const () as usize;
+            let address = Shared::as_ptr(fields) as *const () as usize;
             if external.contains(&address) && walked.insert(address) {
                 for value in fields.values() {
                     visit(value);
@@ -2252,7 +2259,7 @@ fn count_removed_edge(value: &Value, index: &HashMap<usize, usize>, remaining: &
 fn clear_cycle_edges(kind: &mut ValueKind, index: &HashMap<usize, usize>, remaining: &mut [usize]) {
     match kind {
         ValueKind::Record(fields) => {
-            if Arc::strong_count(fields) == 1 {
+            if Shared::strong_count(fields) == 1 {
                 for value in fields.values() {
                     count_removed_edge(value, index, remaining);
                 }
@@ -2260,7 +2267,7 @@ fn clear_cycle_edges(kind: &mut ValueKind, index: &HashMap<usize, usize>, remain
             Shared::make_mut(fields).clear();
         }
         ValueKind::Object(object) => {
-            if Arc::strong_count(&object.fields) == 1 {
+            if Shared::strong_count(&object.fields) == 1 {
                 for value in object.fields.values() {
                     count_removed_edge(value, index, remaining);
                 }
@@ -2818,7 +2825,7 @@ mod cycle_registry_tests {
             fields.insert("items".to_string(), list.clone());
             fields
         });
-        let watch = Arc::downgrade(match record.kind() {
+        let watch = Shared::downgrade(match record.kind() {
             ValueKind::Record(fields) => fields,
             other => panic!("expected a record, got {other:?}"),
         });
@@ -2938,9 +2945,9 @@ mod cycle_registry_tests {
     /// Builds a closure whose `lru_cache` answer is a record that points back at
     /// the closure. Returns the function and a weak handle to the answer's field
     /// storage, so a test can observe whether the cycle was freed.
-    fn cache_answer_cycle() -> (Value, Weak<Fields>) {
+    fn cache_answer_cycle() -> (Value, crate::intrusive::SharedWeak<Fields>) {
         let mut answer = Value::record(Fields::new());
-        let watch = Arc::downgrade(match answer.kind() {
+        let watch = Shared::downgrade(match answer.kind() {
             ValueKind::Record(fields) => fields,
             other => panic!("expected a record, got {other:?}"),
         });
@@ -3028,7 +3035,7 @@ mod cycle_registry_tests {
     /// across the call.
     fn force_insert_record(value: &Value, name: &str, item: Value) {
         let fields = match value.kind() {
-            ValueKind::Record(fields) => Arc::as_ptr(fields) as *mut Fields,
+            ValueKind::Record(fields) => Shared::as_ptr(fields) as *mut Fields,
             other => panic!("expected a record, got {other:?}"),
         };
         // SAFETY: the test is the only thread touching the record and the map is
@@ -3056,11 +3063,11 @@ mod cycle_registry_tests {
         // N is built raw (no automatic registration) so it can be registered
         // after M. It carries a self-cycle so it stays garbage but alive
         // through the pass that skips it.
-        let n = Value(Arc::new(CycleCell::new(ValueKind::Record(Shared::new(
-            Fields::new(),
-        )))));
+        let n = Value(Arc::new(CycleCell::new(ValueKind::Record(
+            Shared::new_typed(Fields::new(), TYPE_RECORD),
+        ))));
         let n_watch = match n.kind() {
-            ValueKind::Record(fields) => Arc::downgrade(fields),
+            ValueKind::Record(fields) => Shared::downgrade(fields),
             other => panic!("expected a record, got {other:?}"),
         };
         register_cycle_node(&n.0);
