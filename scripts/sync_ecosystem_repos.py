@@ -1361,7 +1361,17 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
 
     if [ "$review_clean" -ne 1 ] && { [ "$review_failed" -eq 1 ] || grep -qE '\\[(BLOCKER|CRITICAL|MAJOR)\\]' "${last_rlog:-/dev/null}" 2>/dev/null; }; then
         log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL]/[MAJOR] or failed review; refusing to ship."
-        mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        local end_fp
+        end_fp="$(tree_fingerprint)"
+        if [ "$review_failed" -eq 1 ] || [ "$end_fp" = "${start_fp:-}" ]; then
+            # A reviewer that failed to run (or a turn that wrote nothing) is an
+            # infrastructure signal, not a defect in the target. Counting it as an
+            # attempt retired whole packages after three model hiccups.
+            log "DEFERRED_INFRA: review did not run cleanly or the turn wrote nothing; recording infra deferral instead of a failed attempt."
+            mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
+        else
+            mark_phase_status "$phase_id" "pending" "" "" "inc_attempt"
+        fi
         stop_checkpoint_loop 1
         trap - EXIT INT TERM
         return 1
@@ -2085,10 +2095,20 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
               fi
             fi
             if [ -z "$CLAIMED" ]; then
+              IDLE_TRIES=$(( ${IDLE_TRIES:-0} + 1 ))
+              BUSY_LEFT=$(jq '[.phases[] | select(.status == "in_progress")] | length' phases.json 2>/dev/null || echo 0)
+              BUSY_LEFT=$(printf '%s' "$BUSY_LEFT" | tr -cd '0-9')
+              if [ "$IDLE_TRIES" -le 10 ] && { [ "$PENDING_LEFT" -gt 0 ] || [ "$BUSY_LEFT" -gt 0 ]; }; then
+                echo "No claimable phase yet ($PENDING_LEFT pending, $BUSY_LEFT in progress); waiting for the queue or a landing to free work (idle try $IDLE_TRIES/10)."
+                echo "::endgroup::"
+                sleep 60
+                continue
+              fi
               echo "No claimable phase remains; stopping drain."
               echo "::endgroup::"
               break
             fi
+            IDLE_TRIES=0
             echo "Claimed $CLAIMED for worker ${MATRIX_WORKER_ID} (iteration $ITER)."
             ops-core/dispatch.sh run "$CLAIMED" || echo "::warning::Dispatch for $CLAIMED exited non-zero; landing its state."
             ( land_phase "$CLAIMED" ) || echo "::warning::Landing for $CLAIMED failed; its phase remains in_progress for the next run."
@@ -2568,13 +2588,31 @@ jobs:
           added = []
           for p in phases:
               if p.get("status") == "needs_human":
-                  # A needs_human phase already exhausted its attempts. Requeueing it
-                  # with a "verify existing code" goal produced turns that changed
-                  # nothing (or only added test files), so retire it. The nightly
-                  # sweep and triage evaluator open a fresh targeted phase when a
-                  # concrete gap still exists.
-                  p["status"] = "blocked_permanent"
-                  p["retired_reason"] = "needs_human attempts exhausted; awaiting targeted audit phase"
+                  # Do NOT retire it. Retiring turned every exhausted phase into a
+                  # dead row (165 packages, 35 apps) while the real cause was a
+                  # boilerplate goal plus zero-edit model turns, not a defect in the
+                  # target. Re-arm it instead: attempts reset, and the goal starts
+                  # with a concrete instruction so the next turn has something to do.
+                  if p.get("duplicate_of") or p.get("upstream_issue_number"):
+                      p["status"] = "blocked_permanent"
+                      p["retired_reason"] = "duplicate or upstream-blocked; see duplicate_of/upstream_issue"
+                      continue
+                  target = p.get("package") or p.get("app") or p.get("component") or ""
+                  if target:
+                      area = "packages" if p.get("package") else ("apps" if p.get("app") else "src")
+                      p["goal"] = (
+                          f"Requeued after retirement. Work only inside {area}/{target}/: read src/ and tests/, "
+                          f"then WRITE code. Add at least one new edge-case/failure test per public function that "
+                          f"tests/ does not already cover, and fix src/ so all tests (old and new) pass. "
+                          f"Original goal: " + str(p.get("goal") or p.get("title") or "")
+                      )[:1800]
+                  p["status"] = "pending"
+                  p["attempts"] = 0
+                  p["deferred_attempts"] = 0
+                  p.pop("retired_reason", None)
+                  p["requeued_at"] = __import__("datetime").datetime.now(
+                      __import__("datetime").timezone.utc
+                  ).strftime("%Y-%m-%dT%H:%M:%SZ")
               if p.get("status") != "deferred_upstream":
                   continue
               inum = p.get("upstream_issue_number")
