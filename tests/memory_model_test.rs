@@ -10,16 +10,18 @@
 //!
 //! The `Node` cycle scaffolding below is `Rc`, not `Arc`: `RefCell` is not
 //! `Send`, so an `Arc<Node>` is an `Arc` over a non-`Send` type and clippy is
-//! right to reject it. The `Arc` assertions about Redblue's own `Value` are
+//! right to reject it. The assertions about Redblue's own `Value` are
 //! unaffected — those are exactly the claims about the shipped representation,
-//! and they stay `Arc`, because that is what `src/value.rs` uses and the test is
-//! pinning that. The hand-built node cycle below is `Rc`, because it is never
+//! and they now use the intrusive `Shared` handle (`src/intrusive.rs`) that the
+//! test is pinning. The hand-built node cycle below is `Rc`, because it is never
 //! sent anywhere.
 
 use redblue::{Value, ValueKind};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+
+use redblue::Shared;
 
 /// A node that can point at another node — the shape a Redblue list-of-lists
 /// would take if the language had reference types.
@@ -103,14 +105,14 @@ fn a_weak_handle_can_break_the_scaffolding_cycle() {
 }
 
 #[test]
-fn values_are_arc_shared_and_reading_copies_rather_than_aliases() {
-    let shared: Arc<Vec<Value>> = Arc::new(vec![Value::Number(1.0)]);
-    let read = Arc::clone(&shared);
-    assert_eq!(Arc::strong_count(&shared), 2);
+fn values_are_shared_and_reading_copies_rather_than_aliases() {
+    let shared: Shared<Vec<Value>> = Shared::new(vec![Value::Number(1.0)]);
+    let read = shared.clone();
+    assert_eq!(Shared::strong_count(&shared), 2);
 
     // Reading a variable produces a copy, so there is no language-level way to
     // make two bindings refer to the same list.
-    let value = Value::List(Arc::clone(&read));
+    let value = Value::List(read.clone());
     assert!(matches!((value).kind(), ValueKind::List(_)));
     assert!(
         !format!("{value:?}").contains("Weak"),
@@ -119,7 +121,7 @@ fn values_are_arc_shared_and_reading_copies_rather_than_aliases() {
 
     drop(value);
     drop(read);
-    assert_eq!(Arc::strong_count(&shared), 1, "only the owner remains");
+    assert_eq!(Shared::strong_count(&shared), 1, "only the owner remains");
 }
 
 #[test]

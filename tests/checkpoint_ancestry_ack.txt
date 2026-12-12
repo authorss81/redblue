@@ -33,6 +33,7 @@
 286fccd537d963cb9ad1bcbb051bce45d537a683|phase-016 checkpoint, tolerated: published via a resume merge that the reviewer never saw. No language semantics or public type changed. Recorded rather than rewritten.
 32d52ad3d50859c97db57dd10542c653f9962ea4|phase-004 checkpoint, tolerated: the oldest checkpoint on main, below the boundary the original finding's `git log` could reach, so the finding undercounted it. Recorded rather than rewritten.
 97b4043cd92e7b2b8a7511a6600b8e73ba9d2596|phase-004 checkpoint, tolerated: the earlier of the two phase-004 checkpoints, superseded by 32d52ad. Recorded rather than rewritten.
+d6068a3f8df6938c7a7838be1f20201b5b7482bd|phase-203 checkpoint, tolerated: published via the resume path after phase-203's sysmon/path work; introduced src/path.rs, VFS/SYS-005..007 changes and tests/phase_203_sysmon_core_test.rs. Recorded rather than rewritten.
 
 # --- The recurrence path, measured separately ------------------------------
 #
