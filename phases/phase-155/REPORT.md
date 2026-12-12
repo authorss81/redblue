@@ -37,8 +37,9 @@ After the change the same test target passes.
 | tests/phase_153_cycle_collector_test.rs, tests/collections_test.rs, tests/memory_model_test.rs, tests/phase_088_value_contract_test.rs | +95 −95 | Mechanical migration from `Arc<Fields>` / `Arc<Vec<Value>>` to the intrusive `Shared` handle. No assertion was weakened or removed. |
 | MEMORY.md, docs/MEMORY_AND_PERFORMANCE.md | +15 −8 | Replace the stale `Shared<T> = Arc<T>` statements with the intrusive-header description. |
 | tests/checkpoint_ancestry_ack.txt | +1 −0 | The resume merge landed on a `main` that already carried the `rbops: phase-203` checkpoint (`d6068a3`); acknowledge it so the checkpoint-ancestry audit stops refusing the tree. |
-| tests/unreviewed_work_ack_test.rs | +1 −0 | The same SHA added to `ACKNOWLEDGED`; the two audit lists must never disagree about what is on `main`. |
+| tests/unreviewed_work_ack_test.rs | +0 −1 | The phase-203 checkpoint (`d6068a3`) is acknowledged exactly once. The resume merge had listed the same SHA twice (the old entry plus main's detailed entry), which `validate_acknowledgements` rejects as "listed twice"; the duplicate was removed and the surviving entry keeps the full reason. |
 | tests/phase_155_resume_ack_test.rs | +90 −0 | Regression for the resume: the phase-203 checkpoint must stay in both lists, a checkpoint missing from one list is reported, and an empty checkpoint set is vacuously complete. |
+| tests/phase_155_intrusive_rc_resume_test.rs | +139 −0 | Six resumed-tree tests for copy-on-write under a closure-style owner, the weak-handle refusal channel, metadata isolation, weak liveness/type identity, empty storage, and distinct headers. |
 
 The header is 16 bytes because it holds a separate weak count; the strong
 counter, `type_id`, `flags` and `mark` are the Perceus-relevant bytes. The
@@ -63,6 +64,12 @@ liveness without keeping a payload alive.
 | phase_203_checkpoint_is_acknowledged_by_both_lists | resume merge — the two audit lists agree on `main`'s checkpoints |
 | edge_a_checkpoint_missing_from_one_list_is_reported | failure assertion (`expect_err`) — a dropped entry is reported by name |
 | edge_an_empty_checkpoint_set_is_complete_but_an_unlisted_one_is_not | empty / boundary — empty set is complete, a non-empty unlisted set fails |
+| edge_make_mut_copies_when_a_closure_style_owner_captured_the_list | nesting / shared closure capture — COW, captured copy unchanged |
+| edge_try_get_mut_refuses_while_a_weak_handle_is_live | failure assertion (`is_err`) — an upgradeable weak refuses the borrow |
+| edge_flags_and_mark_round_trip_without_changing_uniqueness | boundary — metadata shares the header but not the ref count |
+| edge_a_weak_handle_reports_the_container_type_after_the_owner_drops | resource / weak liveness and type identity |
+| edge_an_empty_shared_list_is_unique_and_mutable | empty / singleton — empty payload is unique and writable |
+| edge_records_and_lists_do_not_share_a_header | type identity — distinct live headers stay distinct |
 
 ## Edge-case matrix
 | Row | Covered / N/A |
@@ -86,6 +93,7 @@ liveness without keeping a payload alive.
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 840 passed, 0 failed (observed on the resumed tree) |
 | cargo test --test phase_155_intrusive_rc_test | 8 passed, 0 failed |
+| cargo test --test phase_155_intrusive_rc_resume_test | 6 passed, 0 failed |
 | cargo test --test phase_153_cycle_collector_test | 31 passed, 0 failed |
 | cargo test --test collections_test | 49 passed, 0 failed |
 | cargo test --test memory_model_test | 6 passed, 0 failed |

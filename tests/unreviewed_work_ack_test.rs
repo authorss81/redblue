@@ -223,7 +223,6 @@ const ACKNOWLEDGED: &[(&str, &str)] = &[
     // Already audited, with reasons, by tests/checkpoint_ancestry_test.rs against
     // tests/checkpoint_ancestry_ack.txt. Re-listed here because this selector is a
     // superset of that one; the two lists must not disagree about what is on HEAD.
-    ("d6068a3f8df6938c7a7838be1f20201b5b7482bd", "rbops: phase-203 checkpoint. Carries unreviewed code (+764/-56, 16 files, +294/-42 under src/ - src/path.rs is new, and the sysmon/VFS work touches src/runtime.rs, src/vfs.rs, src/stdlib.rs, src/interpreter.rs, src/lib.rs and src/bytecode/vm.rs, plus tests/phase_203_sysmon_core_test.rs). Already acknowledged with the same reason in tests/checkpoint_ancestry_ack.txt. Deliberately not rewritten."),
     ("7fdea15f13a0cc2021c5cc69a65a126879e2d554", "rbops: phase-019 checkpoint. Carries unreviewed code, published via a resume merge the reviewer never saw. Already acknowledged with the same reason in tests/checkpoint_ancestry_ack.txt. Deliberately not rewritten."),
     ("074c95e24fbf8b1101219bc1f10c520d8b7acd24", "rbops: phase-019 checkpoint, the earlier of the two. Carries unreviewed code. Already acknowledged in tests/checkpoint_ancestry_ack.txt. Deliberately not rewritten."),
     ("563a3513c7fba2d2a39e759632415fef4bb60eb5", "rbops: phase-018 checkpoint. Carries unreviewed code, published via a resume merge the reviewer never saw. Already acknowledged in tests/checkpoint_ancestry_ack.txt. Deliberately not rewritten."),
