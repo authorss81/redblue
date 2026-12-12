@@ -3186,9 +3186,13 @@ def nightly_sweep_yml(ops_repo: str, target_repo: str, track: str) -> str:
 
             if [ -n "$(find "$TDIR/tests" -maxdepth 1 \( -name '*.rbl' -o -name '*.redblue' -o -name '*.rb' \) 2>/dev/null)" ]; then
               echo "--- Verifying $NAME ---"
-              if ! ops-core/verify.sh "$NAME" target-repo; then
+              if ! ops-core/verify.sh "$NAME" target-repo > /tmp/verify_$$.log 2>&1; then
+                cat /tmp/verify_$$.log
                 FAILED+=("$NAME")
-                gh workflow run triage_evaluator.yml -f failed_target="$NAME" || true
+                ERRLOG=$(grep -E "FAILED|Error|Expected|Actual|panic|error:" /tmp/verify_$$.log | tail -n 20 | head -c 2500 || true)
+                gh workflow run triage_evaluator.yml -f failed_target="$NAME" -f error_log="$ERRLOG" || true
+              else
+                tail -n 3 /tmp/verify_$$.log
               fi
             else
               echo "--- Skipping unimplemented scaffold: $NAME ---"
@@ -3460,8 +3464,12 @@ jobs:
 """.replace("__OPS_REPO__", ops_repo)
 
 
-def triage_evaluator_yml(target_repo: str) -> str:
-    return """name: Automated Fault Attribution & Triage
+def triage_evaluator_yml(target_repo: str, track: str) -> str:
+    prefix = {"app": "app", "pkg": "pkg", "rbos": "rbos", "rean": "rean", "ide": "ide"}.get(track, track)
+    tkey = {"app": "app", "pkg": "package", "rbos": "component", "rean": "component", "ide": "component"}.get(
+        track, "component"
+    )
+    body = """name: Automated Fault Attribution & Triage
 
 on:
   workflow_dispatch:
@@ -3470,31 +3478,32 @@ on:
         description: "Name of the failing package/app/component"
         required: true
       error_log:
-        description: "Error log snippet"
+        description: "Failure output captured by the nightly sweep"
         required: false
         default: ""
+
+concurrency:
+  group: triage-${{ github.event.inputs.failed_target }}
+  cancel-in-progress: false
 
 jobs:
   triage:
     name: Evaluate Upstream vs Downstream Fault (__TARGET_REPO__)
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: write
+      actions: write
     steps:
       - name: Checkout Ops Repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Checkout Target Repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: __TARGET_REPO__
-          path: target-repo
+          fetch-depth: 0
 
-      - name: Classify Compiler Regression vs Hardening Obsolescence
+      - name: Classify Fault
         env:
           TARGET: ${{ github.event.inputs.failed_target }}
           ERR: ${{ github.event.inputs.error_log }}
         run: |
-          echo "=== Triaging failure in '$TARGET' ==="
           SAFETY_KEYWORDS=("bounds check failed" "immutable binding" "deprecated syntax" "type mismatch")
           MATCHED=""
           for KW in "${SAFETY_KEYWORDS[@]}"; do
@@ -3504,11 +3513,94 @@ jobs:
             fi
           done
           if [ -n "$MATCHED" ]; then
-            echo "[PACKAGE_OBSOLESCENCE] Matched hardening signature: '$MATCHED'"
+            echo "[PACKAGE_OBSOLESCENCE] Matched hardening signature: '$MATCHED' -> queue a targeted fix phase."
           else
-            echo "[COMPILER_REGRESSION] Upstream compiler triage required for '$TARGET'."
+            echo "[UNATTRIBUTED] '$TARGET' fails its own suite; queue a targeted fix phase carrying the failure text."
+          fi
+
+      - name: Queue Targeted Fix Phase
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
+          TARGET: ${{ github.event.inputs.failed_target }}
+          ERR: ${{ github.event.inputs.error_log }}
+          TRACK: __TRACK__
+          TKEY: __TKEY__
+          PREFIX: __PREFIX__
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+
+          target = (os.environ.get("TARGET") or "").strip()
+          if not target:
+              raise SystemExit(0)
+          tkey = os.environ.get("TKEY") or "component"
+          prefix = os.environ.get("PREFIX") or "fix"
+
+          data = json.load(open("phases.json", encoding="utf-8"))
+          phases = data.get("phases", [])
+
+          live = [
+              p for p in phases
+              if (p.get(tkey) or p.get("id")) == target
+              and p.get("status") in ("pending", "in_progress")
+          ]
+          if live:
+              print(f"{target} already has open work ({[p['id'] for p in live]}); not queueing a duplicate fix.")
+              raise SystemExit(0)
+
+          lines = [ln.strip() for ln in (os.environ.get("ERR") or "").replace("|", chr(10)).replace(chr(13), chr(10)).split(chr(10)) if ln.strip()]
+          keep = [
+              ln for ln in lines
+              if re.search(r"FAILED|Error|Expected|Actual|panic|error:", ln)
+          ][:18] or lines[:18]
+          detail = chr(10).join(f"  - {ln[:300]}" for ln in keep) or "  - (no output captured; reproduce with ops-core/verify.sh)"
+
+          idx = len(phases) + 1
+          phase_id = f"{prefix}-fix-{idx:03d}"
+          while any(p.get("id") == phase_id for p in phases):
+              idx += 1
+              phase_id = f"{prefix}-fix-{idx:03d}"
+
+          phase = {
+              "id": phase_id,
+              tkey: target,
+              "is_fix": True,
+              "priority": "fix",
+              "title": f"Fix failing suite: {target}",
+              "goal": (
+                  "Make `ops-core/verify.sh " + target + "` exit 0. The nightly sweep failed with:"
+                  + chr(10) + detail + chr(10)
+                  + "Read the failing tests and the implementation, then fix the implementation (src/, modules/) "
+                  + "so those exact assertions pass. Never delete, skip, or weaken a test to get green; keep every "
+                  + "currently working API and behaviour."
+              ),
+              "accept": [
+                  f"ops-core/verify.sh {target} exits 0",
+                  "Every existing tests/ file for the target passes unchanged",
+              ],
+              "status": "pending",
+              "timeout_min": 120,
+          }
+          phases.append(phase)
+
+          data["phases"] = phases
+          data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
+          data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
+          with open("phases.json", "w", encoding="utf-8", newline="\\n") as fh:
+              json.dump(data, fh, indent=2)
+              fh.write("\\n")
+          print(f"queued {phase_id} for {target}")
+          PY
+          if ! git diff --quiet phases.json; then
+            git config user.name "rbops-bot"
+            git config user.email "rbops-bot@users.noreply.github.com"
+            git add phases.json
+            git commit -m "chore(triage): queue targeted fix phase for $TARGET [skip ci]"
+            git push origin main
+            gh workflow run worker.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Worker dispatch failed."
           fi
 """.replace("__TARGET_REPO__", target_repo)
+    return body.replace("__TRACK__", track).replace("__TKEY__", tkey).replace("__PREFIX__", prefix)
 
 
 def build_pkg_agents_md(d: dict[str, Any]) -> str:
@@ -4094,7 +4186,7 @@ def populate_ops_common(
     write_lf(wf_dir / "nightly_sweep.yml", nightly_sweep_yml(ops_slug, target_slug, track))
     write_lf(wf_dir / "smoke_test.yml", smoke_test_yml(ops_slug, target_slug))
     write_lf(wf_dir / "smoke_parallel.yml", smoke_parallel_yml(ops_slug))
-    write_lf(wf_dir / "triage_evaluator.yml", triage_evaluator_yml(target_slug))
+    write_lf(wf_dir / "triage_evaluator.yml", triage_evaluator_yml(target_slug, track))
     write_lf(wf_dir / "cleanup.yml", cleanup_yml())
 
     for wf in sorted(wf_dir.glob("*.yml")):

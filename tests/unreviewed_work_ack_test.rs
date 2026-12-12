@@ -234,6 +234,13 @@ const ACKNOWLEDGED: &[(&str, &str)] = &[
     // carries no unreviewed code - it only *says* `checkpoint` - and it is listed
     // anyway rather than special-cased, so the rule stays one rule.
     ("3fbf7396de1d2355267ddcfda9a40a00277a4687", "rbops: phase-078 audit the checkpoint ancestry of main instead of commenting on it. Carries no unreviewed code: +654/-0 across 2 files, both under tests/ (the phase-078 audit and its acknowledgement data). Acknowledged because the selector is a case-insensitive substring test on `checkpoint`; deliberately not rewritten."),
+    // --- the phase-203 delivery, adopted by hand onto main --------------------
+    // The wip branch had diverged from main, so the checkpoint commit was
+    // cherry-picked instead of being re-created by the pipeline. Its subject is
+    // the checkpoint shape, not a `resume phase-203:` delivery subject, so the
+    // subject rule cannot cover it. Pinned here rather than rewriting published
+    // history; the next round's delivery commit is on the rule as usual.
+    ("d6068a3f8df6938c7a7838be1f20201b5b7482bd", "rbops: phase-203 checkpoint. Carries unreviewed code (+764/-56, 16 files, +496 lines under src/ - `sys.exit`, `files.create_exclusive`/`files.try_lock`, and `path.realpath`/`lstat`/`readlink`/`same_file` on both engines: src/path.rs, src/runtime.rs, src/vfs.rs, src/stdlib.rs, src/lib.rs, src/interpreter.rs and src/bytecode/vm.rs, plus tests/phase_203_sysmon_core_test.rs and this phase's REPORT.md and FINDINGS.md). Cherry-picked from `rbops-wip/phase-203` because that branch had diverged from main; deliberately not rewritten."),
 ];
 
 /// A delivery commit the pipeline re-created on a new parent, and the evidence
