@@ -13,11 +13,10 @@
 //! refuse on the other.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use redblue::bytecode::compile_source;
 use redblue::bytecode::vm::BytecodeVm;
-use redblue::{run_source_value, Span, Value, ValueKind};
+use redblue::{run_source_value, Shared, Span, Value, ValueKind};
 
 /// The tree-walking engine's value for `source`.
 #[track_caller]
@@ -636,7 +635,7 @@ fn stack_node_ids(stack: &Value) -> Vec<usize> {
         let ValueKind::Record(fields) = (node).kind() else {
             panic!("a stack tree node is a record, got {node:?}");
         };
-        ids.push(Arc::as_ptr(fields) as usize);
+        ids.push(Shared::as_ptr(fields) as usize);
         if let Some(left) = fields.get("left") {
             pending.push(left);
         }

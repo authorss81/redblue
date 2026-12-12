@@ -13,7 +13,7 @@
 use std::collections::HashSet;
 
 use crate::parser::{Expr, Statement, Stmt};
-use crate::value::{FunctionBody, Value, ValueKind};
+use crate::value::{FunctionBody, Shared, Value, ValueKind};
 
 /// How many bindings the largest-first listing names.
 ///
@@ -29,7 +29,7 @@ const MAX_LARGEST_BINDINGS: usize = 10;
 /// before it can print a single byte count.
 enum Pending<'a> {
     Value(&'a ValueKind),
-    Fields(&'a std::sync::Arc<crate::value::Fields>),
+    Fields(&'a Shared<crate::value::Fields>),
     Statement(&'a Stmt),
     Expression(&'a Expr),
 }
@@ -294,7 +294,7 @@ pub fn value_bytes(value: &Value) -> usize {
                 }
             }
             Pending::Fields(fields) => {
-                let address = std::sync::Arc::as_ptr(fields) as *const () as usize;
+                let address = Shared::as_ptr(fields) as *const () as usize;
                 if seen.insert(address) {
                     for (name, value) in fields.iter() {
                         bytes += name.len();
@@ -584,8 +584,8 @@ mod tests {
         assert_eq!(value_bytes(&Value::Nothing()), 0);
         assert_eq!(value_bytes(&text(10)), 10);
 
-        let shared = std::sync::Arc::new(vec![text(3), text(4)]);
-        let list = Value::List(std::sync::Arc::clone(&shared));
+        let shared = Shared::new(vec![text(3), text(4)]);
+        let list = Value::List(shared.clone());
         assert_eq!(value_bytes(&list), 7, "both elements are counted");
 
         let mut fields = crate::value::Fields::new();

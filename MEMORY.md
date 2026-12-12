@@ -10,7 +10,7 @@ pub enum Value {
     Number(f64),
     Text(String),
     YesNo(bool),
-    List(Shared<Vec<Value>>),      // Shared<T> = std::sync::Arc<T>
+    List(Shared<Vec<Value>>),      // Shared<T> = intrusive header + payload
     Record(Shared<Fields>),
     Object(String, Shared<Fields>),
     Function(FunctionValue),
@@ -20,13 +20,16 @@ pub enum Value {
 
 ## Reference counting is the collector; unreachable cycles get a trial-deletion pass
 
-`src/value.rs:577` defines the whole ownership strategy in one line:
+`src/value.rs:583` defines the whole ownership strategy with an intrusive header
+stored immediately before each payload:
 
 ```rust
-pub type Shared<T> = std::sync::Arc<T>;
+pub use crate::intrusive::Shared;
 ```
 
-An `Arc` is freed when its **last reference** goes away. There is no tracing
+A `Shared` allocation is freed when its **last reference** goes away. The header
+carries the reference count, so uniqueness is one atomic load beside the data
+rather than a second pointer hop to an out-of-line control block. There is no tracing
 collector, no mark-and-sweep pass, and nothing that runs in the background
 looking for values nothing points at. A cycle has no last reference, so the end
 of a run also performs one bounded trial-deletion pass over candidate values
