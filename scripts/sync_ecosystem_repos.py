@@ -3610,8 +3610,15 @@ jobs:
             git config user.name "rbops-bot"
             git config user.email "rbops-bot@users.noreply.github.com"
             git add phases.json
-            git commit -m "chore(triage): queue targeted fix phase for $TARGET [skip ci]"
-            git push origin main
+            git commit -m "chore(triage): queue targeted fix phase for $TARGET [skip ci]" || true
+            # Parallel triage runs for different targets race on main; rebase and
+            # retry instead of dropping the phase on a non-fast-forward push.
+            for round in 1 2 3 4 5; do
+              git fetch origin main >/dev/null 2>&1 || true
+              git pull --rebase origin main >/dev/null 2>&1 || true
+              if git push origin main; then break; fi
+              sleep 3
+            done
             gh workflow run worker.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Worker dispatch failed."
           fi
 """.replace("__TARGET_REPO__", target_repo)
