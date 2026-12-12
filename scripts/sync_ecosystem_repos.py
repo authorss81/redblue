@@ -920,22 +920,34 @@ push_wip_checkpoint() {
     rm -f "$tmp_idx"
     [ -n "$tree" ] || return 0
     [ "$tree" != "${LAST_WIP_TREE:-}" ] || return 0
-    commit="$(git -C "$TARGET_REPO" commit-tree "$tree" -p HEAD -m "wip: $phase_id $(date -u +%s)" 2>/dev/null || true)"
+    # The checkpoint is a SNAPSHOT with no parent, and that shape is forced by
+    # two facts of the job: the target clone is a depth-50 checkout of a
+    # DIFFERENT repository (no credential for the ops repo), and the ops clone
+    # is a shallow checkout, which git refuses to update with a commit from a
+    # foreign root ("shallow roots are not allowed to be updated"). A parented
+    # commit was therefore rejected on every tick, silently, which is why the
+    # wip/* branches never appeared even though the same code passed locally
+    # against non-shallow clones. A root commit is self-contained: the shallow
+    # ops clone accepts it, and the ops clone's own origin credential pushes it.
+    local cp_ref err base
+    base="$(git -C "$TARGET_REPO" rev-parse HEAD 2>/dev/null || echo unknown)"
+    commit="$(git -C "$TARGET_REPO" commit-tree "$tree" -m "wip: $phase_id base=$base $(date -u +%s)" 2>/dev/null || true)"
     [ -n "$commit" ] || return 0
-    # Push straight from the target clone to the ops remote, exactly like
-    # rbops pushes its checkpoints to its own origin. The previous version
-    # published a ref in the target clone, fetched that ref into the ops clone
-    # and pushed FETCH_HEAD; it failed on every single tick in CI (51 attempts,
-    # 0 branches) while the same commands worked on a clean local pair, so the
-    # extra hop was the problem. One push, and the real git error is logged.
-    local ops_url err
-    ops_url="$(git -C "$OPS_ROOT" remote get-url origin 2>/dev/null || true)"
-    if [ -z "$ops_url" ]; then
-        log "WIP checkpoint skipped for wip/$phase_id: ops origin URL unavailable"
+    git -C "$TARGET_REPO" update-ref "refs/redblue-wip/$phase_id" "$commit" 2>/dev/null || true
+    cp_ref="refs/redblue-wip-cp/$phase_id"
+    if ! err="$(git -C "$OPS_ROOT" fetch -f "$TARGET_REPO" "+refs/redblue-wip/$phase_id:$cp_ref" 2>&1)"; then
+        log "WIP checkpoint transfer failed for wip/$phase_id: $(printf '%s' "$err" | tail -n 2 | tr '\\012' ' ' | cut -c1-400)"
+        git -C "$TARGET_REPO" diff HEAD > "${LOG_DIR:-/tmp}/wip-${phase_id}.patch" 2>/dev/null || true
         return 0
     fi
-    git -C "$TARGET_REPO" update-ref "refs/redblue-wip/$phase_id" "$commit" 2>/dev/null || true
-    if err="$(git -C "$TARGET_REPO" push -f "$ops_url" "$commit:refs/heads/wip/$phase_id" 2>&1)"; then
+    # A fetch can exit 0 while writing nothing (that is what the shallow-root
+    # rejection looked like), so never trust the exit code alone.
+    if [ -z "$(git -C "$OPS_ROOT" rev-parse --verify --quiet "$cp_ref" 2>/dev/null || true)" ]; then
+        log "WIP checkpoint transfer produced no ref for wip/$phase_id; keeping a patch instead"
+        git -C "$TARGET_REPO" diff HEAD > "${LOG_DIR:-/tmp}/wip-${phase_id}.patch" 2>/dev/null || true
+        return 0
+    fi
+    if err="$(git -C "$OPS_ROOT" push -f origin "$cp_ref:refs/heads/wip/$phase_id" 2>&1)"; then
         LAST_WIP_TREE="$tree"
         log "WIP checkpoint saved to origin/wip/$phase_id"
     else
@@ -972,14 +984,22 @@ stop_checkpoint_loop() {
 resume_wip_checkpoint() {
     local phase_id="$1"
     [ -d "$TARGET_REPO/.git" ] || return 1
-    local ops_url
-    ops_url="$(git -C "$OPS_ROOT" remote get-url origin 2>/dev/null || true)"
-    [ -n "$ops_url" ] || return 1
-    if ! git -C "$TARGET_REPO" fetch -f "$ops_url" "refs/heads/wip/$phase_id" >/dev/null 2>&1; then
+    # The checkpoint branch lives on the ops origin, whose credential the ops
+    # clone holds, so fetch it there first and then read it by path.
+    local cp_ref cp_sha
+    cp_ref="refs/heads/wip-cp/$phase_id"
+    git -C "$OPS_ROOT" fetch -f origin "+refs/heads/wip/$phase_id:$cp_ref" >/dev/null 2>&1 || return 1
+    cp_sha="$(git -C "$OPS_ROOT" rev-parse --verify --quiet "$cp_ref" 2>/dev/null || true)"
+    [ -n "$cp_sha" ] || return 1
+    if ! git -C "$TARGET_REPO" fetch -f --update-shallow "$OPS_ROOT" "$cp_ref" >/dev/null 2>&1; then
         return 1
     fi
-    if git -C "$TARGET_REPO" merge --squash --no-edit -X theirs FETCH_HEAD >/dev/null 2>&1; then
-        git -C "$TARGET_REPO" reset >/dev/null 2>&1 || true
+    # --reset -u makes index and working tree match the snapshot exactly,
+    # including files the interrupted work had deleted; the mixed reset after it
+    # turns the result back into ordinary uncommitted changes on the current
+    # HEAD, which is the state the agent expects to resume from.
+    if git -C "$TARGET_REPO" read-tree --reset -u FETCH_HEAD >/dev/null 2>&1; then
+        git -C "$TARGET_REPO" reset -q >/dev/null 2>&1 || true
         log "RESUMED: Restored interrupted WIP checkpoint from origin/wip/$phase_id"
         return 0
     fi
