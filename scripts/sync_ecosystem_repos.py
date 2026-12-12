@@ -1741,7 +1741,19 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
           land_phase() {
           CLAIMED_PHASE="$1"
           PUSHED_TARGET=true
-          if [ "$CAN_PUSH" = "true" ]; then
+          # Read the phase outcome BEFORE touching the target repo. A phase that
+          # failed its gate must not land on main: that is how half-finished code
+          # (app-lsp's 300-key cap against a 256 spec, app-miniserve's compare bug)
+          # reached main and kept the nightly sweep red forever. Its work stays in
+          # refs/heads/wip/<phase> and in the artifact patch, and the next attempt
+          # resumes from there.
+          OUTCOME_FILE="logs/worker-${MATRIX_WORKER_ID}.outcome.json"
+          OUT_ST="pending"
+          if [ -f "$OUTCOME_FILE" ]; then
+            OUT_ST=$(jq -r '.status // "pending"' "$OUTCOME_FILE" 2>/dev/null || echo "pending")
+            OUT_ST=$(printf '%s' "$OUT_ST" | tr -d '\r\n')
+          fi
+          if [ "$CAN_PUSH" = "true" ] && [ "$OUT_ST" = "completed" ]; then
             if [ -n "${DEPLOY_KEY:-}" ]; then
               mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
               SSHKEY="$HOME/.ssh/target_key"
