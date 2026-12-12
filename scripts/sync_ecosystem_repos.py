@@ -2126,8 +2126,11 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
                   and (_fits(p) or _tail_possible(p))
               ]
               if elig:
+                  # A phase queued from a real nightly-sweep failure is the only
+                  # work that unblocks the release gate, so it goes first.
+                  fix_elig = [p for p in elig if p.get("priority") == "fix"]
                   cont_elig = [p for p in elig if p.get("priority") == "continuous"]
-                  pool = cont_elig if cont_elig else elig
+                  pool = fix_elig or (cont_elig if cont_elig else elig)
                   # Deduplicate by target so two workers never claim two slices
                   # of the same package in the same tick.
                   seen = set()
