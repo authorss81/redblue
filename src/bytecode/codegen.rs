@@ -157,6 +157,7 @@ impl Compiler {
             reads_value,
             body_kind,
         )?;
+        self.insert_drops(&mut code, decl.kind, decl.params, decl.name);
 
         Ok(Block {
             name: decl.name.to_string(),
@@ -166,6 +167,173 @@ impl Compiler {
             code,
             blocks,
         })
+    }
+
+    /// Inserts a `DROP` for every local binding after its last use.
+    ///
+    /// The locals a block owns and the code that can hold one are the two things
+    /// this needs. A function or method owns its parameters, a `catch` body owns
+    /// its caught name, and every loop owns its per-turn variable — the `STORE`
+    /// a backward jump lands on. A name bound with `set` is not in that list: in
+    /// this language such a write resolves to an outer scope or the globals, so
+    /// `DROP` (which only removes a *local* binding) would be a no-op there.
+    ///
+    /// A drop goes after the binding's last reference, moved later if a
+    /// construct that can capture the enclosing scope — a nested declaration,
+    /// `test`, `module` or `try` — comes after it. Dropping inside a loop is
+    /// only allowed for that loop's own variable: its `STORE` at the loop top
+    /// binds it again on the next turn, so the earlier turn can release it
+    /// safely; a parameter is not rebound, so a drop inside a loop would make
+    /// the next turn read a stale outer binding.
+    ///
+    /// Jump targets are rewritten around the inserted instructions so a branch
+    /// still lands where it did, and a drop that would split a run of
+    /// consecutive `STORE`s is moved to the end of that run: those stores are
+    /// one multiple assignment and the VM rolls them back as a unit.
+    fn insert_drops(
+        &mut self,
+        code: &mut Vec<Instruction>,
+        kind: BlockKind,
+        params: &[String],
+        name: &str,
+    ) {
+        // A module's names are its exports and an object body's are collected by
+        // the declaration, so neither owns bindings this pass may release.
+        if matches!(kind, BlockKind::Module | BlockKind::Object) {
+            return;
+        }
+
+        let mut candidates: Vec<u32> = Vec::new();
+        if matches!(kind, BlockKind::Function | BlockKind::Method) {
+            for param in params {
+                if let Some(index) = self.names.get(param) {
+                    candidates.push(*index);
+                }
+            }
+        }
+        if kind == BlockKind::CatchBody && !name.is_empty() {
+            if let Some(index) = self.names.get(name) {
+                candidates.push(*index);
+            }
+        }
+
+        // A backward jump marks a loop, and the `STORE` it lands on (for the
+        // sequence loops) is that loop's variable.
+        let mut loops: Vec<(usize, usize, u32)> = Vec::new();
+        for (index, instruction) in code.iter().enumerate() {
+            if matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIfFalse)
+                && (instruction.arg as usize) < index
+            {
+                let top = instruction.arg as usize;
+                let variable = code
+                    .get(top)
+                    .filter(|header| header.opcode == Opcode::Store)
+                    .map_or(NO_CONST, |header| header.arg);
+                loops.push((top, index, variable));
+                if variable != NO_CONST {
+                    candidates.push(variable);
+                }
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        if candidates.is_empty() {
+            return;
+        }
+
+        // A `try` can be observed by its `catch`/`finally` bodies, which are
+        // separate blocks: a drop may not move before the region closes, so the
+        // boundary is raised to the end of every protected region in the block.
+        let mut barrier = 0usize;
+        for (index, instruction) in code.iter().enumerate() {
+            if matches!(
+                instruction.opcode,
+                Opcode::DefFunction
+                    | Opcode::DefMethod
+                    | Opcode::DefObject
+                    | Opcode::Test
+                    | Opcode::Module
+            ) || (instruction.opcode == Opcode::Nop && instruction.arg == END_TRY_MARKER)
+            {
+                barrier = barrier.max(index + 1);
+            }
+        }
+
+        let mut drops: Vec<Vec<u32>> = vec![Vec::new(); code.len() + 1];
+        for key in candidates {
+            let last = code
+                .iter()
+                .enumerate()
+                .filter(|(_, instruction)| {
+                    matches!(
+                        instruction.opcode,
+                        Opcode::Load | Opcode::Store | Opcode::DeclareConst
+                    ) && instruction.arg == key
+                })
+                .map(|(index, _)| index + 1)
+                .max();
+            let Some(last) = last else {
+                continue;
+            };
+            let mut boundary = last.max(barrier);
+            if boundary > code.len() {
+                continue;
+            }
+            if let Some(&(_, _, variable)) = loops
+                .iter()
+                .filter(|(top, back, _)| *top <= boundary && boundary <= *back)
+                .max_by_key(|(top, _, _)| *top)
+            {
+                if variable != key {
+                    continue;
+                }
+            }
+            // Do not break a multiple-assignment run: the VM treats consecutive
+            // stores as one unit and rolls them back together.
+            while boundary < code.len() && code[boundary].opcode == Opcode::Store {
+                boundary += 1;
+            }
+            drops[boundary].push(key);
+        }
+
+        if drops.iter().all(Vec::is_empty) {
+            return;
+        }
+
+        let length = code.len();
+        let mut positions = vec![0u32; length + 1];
+        let mut rewritten = Vec::with_capacity(length + drops.iter().map(Vec::len).sum::<usize>());
+        for index in 0..=length {
+            positions[index] = rewritten.len() as u32;
+            for key in &drops[index] {
+                let line = if index == 0 {
+                    0
+                } else {
+                    code[index - 1].line
+                };
+                rewritten.push(Instruction {
+                    opcode: Opcode::Drop,
+                    arg: *key,
+                    aux: 0,
+                    line,
+                });
+            }
+            if index < length {
+                rewritten.push(code[index]);
+            }
+        }
+        for instruction in &mut rewritten {
+            if matches!(
+                instruction.opcode,
+                Opcode::Jump | Opcode::JumpIfFalse | Opcode::MightFail
+            ) {
+                let target = instruction.arg as usize;
+                if target <= length {
+                    instruction.arg = positions[target];
+                }
+            }
+        }
+        *code = rewritten;
     }
 
     /// Compiles a nested declaration, adds it to `blocks` and returns its
