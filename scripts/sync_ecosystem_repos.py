@@ -2323,6 +2323,20 @@ jobs:
           if "__TRACK__" in ("rbos",) and len(active_slots) > 1:
               active_slots = active_slots[:1]
 
+          if not active_slots:
+              # A run with no key used to finish "successfully" in two minutes and
+              # look like a healthy worker. Say it out loud instead.
+              print(
+                  "::warning::No OPENCODE_KEY_1..20 secret is set for this repository; "
+                  "the worker has no model to spend and stays idle.",
+                  file=__import__("sys").stderr,
+              )
+          if not bool(os.environ.get("CROSS_TOKEN", "").strip() or os.environ.get("DEPLOY_KEY", "").strip()):
+              print(
+                  "::warning::Neither CROSS_TOKEN nor DEPLOY_KEY is set; a completed phase cannot land in the target repo.",
+                  file=__import__("sys").stderr,
+              )
+
           should_run = (not locked) and len(eligible) > 0 and len(active_slots) > 0
           push_ready = bool(os.environ.get("CROSS_TOKEN", "").strip() or os.environ.get("DEPLOY_KEY", "").strip())
 
