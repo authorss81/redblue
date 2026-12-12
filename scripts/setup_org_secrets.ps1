@@ -38,13 +38,15 @@ param (
     [string[]]$Repos = @(
         "authorss81/rbos-ops",
         "authorss81/rb-apps-ops",
-        "authorss81/rb-packages-ops"
+        "authorss81/rb-packages-ops",
+        "authorss81/rb-ide-ops"
     ),
     [int]$MaxSlotsPerTarget = 18,
     [hashtable]$TargetCaps = @{
-        "authorss81/rb-packages-ops" = 12
-        "authorss81/rb-apps-ops"     = 4
-        "authorss81/rbos-ops"        = 1
+        "authorss81/rb-packages-ops" = 23
+        "authorss81/rb-apps-ops"     = 10
+        "authorss81/rbos-ops"        = 5
+        "authorss81/rb-ide-ops"      = 2
     },
     [switch]$ActiveOnly,
     [switch]$SkipExisting
@@ -125,7 +127,8 @@ if ($ActiveOnly) {
     $Repos = @(
         "authorss81/rb-packages-ops",
         "authorss81/rb-apps-ops",
-        "authorss81/rbos-ops"
+        "authorss81/rbos-ops",
+        "authorss81/rb-ide-ops"
     )
 }
 

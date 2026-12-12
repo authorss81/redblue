@@ -900,8 +900,18 @@ push_wip_checkpoint() {
     [ "$tree" != "${LAST_WIP_TREE:-}" ] || return 0
     commit="$(git -C "$TARGET_REPO" commit-tree "$tree" -p HEAD -m "wip: $phase_id $(date -u +%s)" 2>/dev/null || true)"
     [ -n "$commit" ] || return 0
-    if git -C "$OPS_ROOT" fetch "$TARGET_REPO" "$commit" >/dev/null 2>&1 && git -C "$OPS_ROOT" push -f origin "FETCH_HEAD:refs/heads/wip/$phase_id" >/dev/null 2>&1; then
+    # `fetch <path> <sha>` fails for a dangling commit-tree object unless the
+    # source repo allows arbitrary SHA wants, so publish a real ref in the
+    # target clone first and fetch that ref by name. Without this the loop ran
+    # every 30s and never produced a single wip/<phase> branch.
+    local ref="refs/redblue-wip/$phase_id"
+    if git -C "$TARGET_REPO" update-ref "$ref" "$commit" 2>/dev/null \
+        && git -C "$OPS_ROOT" fetch -f "$TARGET_REPO" "$ref" >/dev/null 2>&1 \
+        && git -C "$OPS_ROOT" push -f origin "FETCH_HEAD:refs/heads/wip/$phase_id" >/dev/null 2>&1; then
         LAST_WIP_TREE="$tree"
+        log "WIP checkpoint saved to origin/wip/$phase_id"
+    else
+        log "WIP checkpoint push failed for wip/$phase_id; work remains in the runner workspace"
     fi
 }
 
@@ -912,7 +922,7 @@ start_checkpoint_loop() {
         while sleep "$CHECKPOINT_SECS"; do
             push_wip_checkpoint "$phase_id" || true
         done
-    ) >/dev/null 2>&1 &
+    ) >>"${LOG_DIR:-/tmp}/wip_checkpoint.log" 2>&1 &
     WIP_PID="$!"
 }
 
@@ -1856,15 +1866,25 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
               "tools", "lean", "theorems", "rb-lsp", "rb-lsp-diag", "textmate", "tree-sitter-redblue", "vscode-client"
           }
           out = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
+          import re
+          scratch_re = re.compile(r"^(_?dbg|_?tmp|tmp_|scratch|probe|xx_)", re.I)
           for raw in out.split(b"\x00"):
               if not raw:
                   continue
               rel = raw.decode("utf-8", errors="surrogateescape")
               top = rel.split("/")[0]
+              base = os.path.basename(rel)
               is_stray_root = ("/" not in rel) and (top not in allowed_roots)
               has_bad_char = any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 or c in '<>:"|?*' for c in rel)
-              if is_stray_root or has_bad_char:
-                  p = root / rel
+              # Debug/scratch leftovers are never deliverables, wherever they sit.
+              # The old guard only looked at the repository root, so worker probes
+              # such as apps/<app>/_dbg*.rbl and tests/_tmp_*.rbl landed on main.
+              is_scratch = bool(scratch_re.match(base)) or base.endswith(("~", ".orig", ".rej", ".bak"))
+              p = root / rel
+              is_empty_test = (
+                  base.endswith((".rbl", ".rb")) and p.is_file() and p.stat().st_size == 0
+              )
+              if is_stray_root or has_bad_char or is_scratch or is_empty_test:
                   try:
                       if p.is_symlink() or p.is_file():
                           p.unlink()
@@ -1901,15 +1921,25 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
               "tools", "lean", "theorems", "rb-lsp", "rb-lsp-diag", "textmate", "tree-sitter-redblue", "vscode-client"
           }
           out = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "-z"])
+          import re
+          scratch_re = re.compile(r"^(_?dbg|_?tmp|tmp_|scratch|probe|xx_)", re.I)
           for raw in out.split(b"\x00"):
               if not raw:
                   continue
               rel = raw.decode("utf-8", errors="surrogateescape")
               top = rel.split("/")[0]
+              base = os.path.basename(rel)
               is_stray_root = ("/" not in rel) and (top not in allowed_roots)
               has_bad_char = any(ord(c) < 32 or ord(c) == 127 or ord(c) > 126 or c in '<>:"|?*' for c in rel)
-              if is_stray_root or has_bad_char:
-                  p = root / rel
+              # Debug/scratch leftovers are never deliverables, wherever they sit.
+              # The old guard only looked at the repository root, so worker probes
+              # such as apps/<app>/_dbg*.rbl and tests/_tmp_*.rbl landed on main.
+              is_scratch = bool(scratch_re.match(base)) or base.endswith(("~", ".orig", ".rej", ".bak"))
+              p = root / rel
+              is_empty_test = (
+                  base.endswith((".rbl", ".rb")) and p.is_file() and p.stat().st_size == 0
+              )
+              if is_stray_root or has_bad_char or is_scratch or is_empty_test:
                   try:
                       if p.is_symlink() or p.is_file():
                           p.unlink()
