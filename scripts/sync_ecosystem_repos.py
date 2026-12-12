@@ -647,7 +647,11 @@ rotate_key() {
     local pool="${RBOPS_KEY_POOL:-}"
     [ -n "$pool" ] || return 1
     local pick
-    pick=$(printf '%s\n' $pool | grep -vxF "${OPENCODE_API_KEY:-}" | shuf -n 1 2>/dev/null || true)
+    # RBOPS_KEY_POOL is comma-joined, so it must be split into lines before the
+    # pick. The old `printf '%s\\n' $pool` word-split on whitespace only and
+    # handed the whole "k1,k2,k3," string to the CLI as one invalid key.
+    pick=$(printf '%s' "$pool" | tr ',' '\\n' | sed '/^[[:space:]]*$/d' \
+        | grep -vxF "${OPENCODE_API_KEY:-}" | shuf -n 1 2>/dev/null || true)
     [ -n "$pick" ] || return 1
     export OPENCODE_API_KEY="$pick"
     log "rotated OPENCODE_API_KEY after quota/rate failure"

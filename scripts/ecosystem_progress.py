@@ -250,13 +250,26 @@ def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
         if len(v) > 1
     ]
 
-    pending_targets: dict[str, list[dict]] = {}
+    # Only true duplicates count: the same target AND the same slice. A target
+    # legitimately holds slice N and slice N+1 pending at once (that is the
+    # hardening pipeline working as designed), and flagging that hid the real
+    # defect - two identical phases for one app that made two workers edit the
+    # same tree and collide on push.
+    pending_targets: dict[tuple[str, Any, bool], list[dict]] = {}
     for x in ph:
         if x.get("status") == "pending":
-            pending_targets.setdefault(_target_of(x), []).append(x)
+            pending_targets.setdefault(
+                (_target_of(x), x.get("slice"), bool(x.get("is_hardening"))), []
+            ).append(x)
     duplicate_pending_targets = [
-        {"target": t, "count": len(v), "phases": sorted(str(p.get("id")) for p in v)}
-        for t, v in sorted(pending_targets.items())
+        {
+            "target": t,
+            "slice": s,
+            "hardening": h,
+            "count": len(v),
+            "phases": sorted(str(p.get("id")) for p in v),
+        }
+        for (t, s, h), v in sorted(pending_targets.items(), key=lambda kv: str(kv[0]))
         if len(v) > 1
     ]
 
