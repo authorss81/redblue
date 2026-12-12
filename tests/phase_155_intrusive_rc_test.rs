@@ -162,3 +162,121 @@ fn edge_records_and_lists_report_distinct_type_ids() {
     assert_eq!(fields.header().type_id(), TYPE_RECORD);
     assert_eq!(fields.header().ref_count(), 1);
 }
+
+#[test]
+fn edge_clone_and_drop_cycles_keep_the_count_exact() {
+    // A closure-style owner may clone the binding on every turn and release it
+    // when the turn ends. The header must return to exactly one owner each time,
+    // never drifting upward (leak) or reaching zero early (use-after-free).
+    let shared = Shared::new_typed(vec![Value::Number(2.0)], TYPE_LIST);
+    for turn in 0..1_000_u32 {
+        let captured = shared.clone();
+        assert_eq!(
+            shared.strong_count(),
+            2,
+            "turn {turn}: exactly one clone is outstanding"
+        );
+        assert!(
+            !shared.is_unique(),
+            "turn {turn}: two owners are not unique"
+        );
+        drop(captured);
+        assert_eq!(
+            shared.strong_count(),
+            1,
+            "turn {turn}: releasing the clone restores one owner"
+        );
+        assert!(shared.is_unique(), "turn {turn}: one owner is unique");
+    }
+    assert_eq!(shared.header().type_id(), TYPE_LIST);
+}
+
+#[test]
+fn edge_try_get_mut_rejects_two_owners_of_a_record() {
+    let mut fields = Shared::new_typed(Fields::new(), TYPE_RECORD);
+    let captured = fields.clone();
+
+    let refused = Shared::try_get_mut(&mut fields);
+    assert!(
+        refused.is_err(),
+        "a record captured by a second owner must refuse an in-place borrow"
+    );
+
+    drop(captured);
+    assert!(
+        Shared::try_get_mut(&mut fields).is_ok(),
+        "once the capture is released the unique record may be borrowed"
+    );
+}
+
+#[test]
+fn edge_make_mut_preserves_the_container_type_after_a_copy() {
+    let mut shared = Shared::new_typed(vec![Value::Number(1.0)], TYPE_LIST);
+    let held = shared.clone();
+
+    let before = Shared::as_ptr(&shared);
+    Shared::make_mut(&mut shared).push(Value::Number(2.0));
+
+    assert_ne!(
+        Shared::as_ptr(&shared),
+        before,
+        "a shared list is copied before mutation"
+    );
+    assert_eq!(
+        shared.header().type_id(),
+        TYPE_LIST,
+        "the copy keeps the container's type identity"
+    );
+    assert_eq!(
+        held.header().type_id(),
+        TYPE_LIST,
+        "the original owner keeps its own header"
+    );
+    assert_eq!(*held, vec![Value::Number(1.0)]);
+}
+
+#[test]
+fn edge_nested_containers_track_independent_headers() {
+    let inner = Shared::new_typed(vec![Value::Number(7.0)], TYPE_LIST);
+    let outer_items = vec![Value::list(vec![Value::Number(8.0)])];
+    let outer = Shared::new_typed(outer_items, TYPE_LIST);
+
+    assert!(!Shared::ptr_eq(&outer, &inner));
+    assert_eq!(
+        Shared::as_ptr(&inner) as usize % std::mem::align_of::<RcHeader>(),
+        0
+    );
+    assert!(inner.is_unique());
+    assert!(outer.is_unique());
+
+    let outer_clone = outer.clone();
+    assert!(
+        !outer.is_unique(),
+        "cloning the outer storage shares only it"
+    );
+    assert!(
+        inner.is_unique(),
+        "the nested inner storage keeps its own sole owner"
+    );
+    drop(outer_clone);
+    assert!(outer.is_unique());
+}
+
+#[test]
+fn edge_weak_upgrade_stays_none_after_the_last_owner_drops() {
+    let shared = Shared::new_typed(vec![Value::Number(3.0)], TYPE_LIST);
+    let weak = Shared::downgrade(&shared);
+    assert!(weak.upgrade().is_some(), "the live list upgrades");
+
+    drop(shared);
+    assert!(
+        weak.upgrade().is_none(),
+        "a weak handle must not resurrect a dropped list"
+    );
+    assert_eq!(weak.strong_count(), 0, "no owner remains after the drop");
+    assert_eq!(
+        weak.type_id(),
+        TYPE_LIST,
+        "the header keeps the type identity for the collector"
+    );
+}

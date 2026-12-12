@@ -211,6 +211,7 @@ const ACKNOWLEDGED: &[(&str, &str)] = &[
     // because the selector cannot tell the word from the shape, and published
     // history is never rewritten to make an audit green.
     ("59ab86ee4fd0add5d7adb5a3b55668f9f95d3925", "feat(ops): add 30s WIP branch checkpoint push and auto-resume across all ops repos. Carries unreviewed tooling code: +101/-0 across 1 file (scripts/sync_ecosystem_repos.py, outside src/). Acknowledged because the selector is a case-insensitive substring test on `checkpoint` and the subject merely *describes* a branch checkpoint rather than being a pipeline checkpoint commit; Deliberately not rewritten, since published history is immutable under AGENTS.md 1.6."),
+    ("d5ca47872b76b54f762a0fb41b413e7848ac3fcd", "fix(workers): actually create wip checkpoints, purge scratch anywhere, provision 40 keys. Carries unreviewed tooling code: +44/-11 across 2 files (scripts/setup_org_secrets.ps1 and scripts/sync_ecosystem_repos.py, both outside src/). Acknowledged because the selector is a case-insensitive substring test on `checkpoint` and the subject merely *describes* creating WIP checkpoints rather than being a pipeline checkpoint commit; deliberately not rewritten, since published history is immutable under AGENTS.md 1.6."),
     // --- the delivery commit of the phase under review -------------------------
     // The phase under review is on the subject rule below, not pinned here by
     // SHA. The pipeline re-creates that delivery commit on every round, so any

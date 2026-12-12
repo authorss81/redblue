@@ -28,16 +28,16 @@ After the change the same test target passes.
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/intrusive.rs | +496 −0 | New `RcHeader` (`repr(C, align(16))`: strong/weak atomics, `type_id: u16`, `flags: AtomicU8`, `mark: AtomicU8`) and the owning `Shared<T>` / non-owning `SharedWeak<T>` handles. Header is allocated immediately before the payload, so `is_unique` is one atomic load beside the data. `get_mut` / `try_get_mut` / `make_mut` / `downgrade` / `upgrade` / `ptr_eq` mirror `Arc` semantics; overflow aborts rather than wrapping. `make_mut` copies when an external `SharedWeak` exists, so no aliased `&mut` can escape while a weak handle can still upgrade. |
+| src/intrusive.rs | +523 −0 | New `RcHeader` (`repr(C, align(16))`: strong/weak atomics, `type_id: u16`, `flags: AtomicU8`, `mark: AtomicU8`) and the owning `Shared<T>` / non-owning `SharedWeak<T>` handles. Header is allocated immediately before the payload, so `is_unique` is one atomic load beside the data. `get_mut` / `try_get_mut` / `make_mut` / `downgrade` / `upgrade` / `ptr_eq` mirror `Arc` semantics; overflow aborts rather than wrapping. `make_mut` copies when an external `SharedWeak` exists, so no aliased `&mut` can escape while a weak handle can still upgrade. |
 | src/value.rs | +67 −49 | `Shared<T>` now re-exports the intrusive handle instead of the `Arc` alias. Record/object field maps and heap list `Vec`s are allocated with `TYPE_RECORD` / `TYPE_LIST`. All collector `Arc::as_ptr` / `Arc::strong_count` / `Arc::downgrade` calls on field maps became the matching `Shared` calls. `Value`'s own handle and `FunctionValue` captures/caches remain `Arc`, which is outside this phase's container scope. |
 | src/lib.rs | +3 −1 | Exposes `pub mod intrusive` and re-exports `Shared`. |
 | src/runtime.rs, src/interpreter.rs, src/bytecode/vm.rs, src/repl/weight.rs | +24 −14 | Use `Shared::as_ptr` / `Shared::downgrade` for field-map identity and cycle tests; no behavioural change. |
 | src/bytecode/format.rs, NATIVE.md | +34 −20 / +20 −20 | Re-pin the live source-line citations shifted by the new module and edited alias region. |
-| tests/phase_155_intrusive_rc_test.rs | +164 −0 | Eight tests for header adjacency, uniqueness transitions, closure captures, loop turns, weak liveness, `try_get_mut` failure, and record/list type ids. |
+| tests/phase_155_intrusive_rc_test.rs | +287 −0 | Thirteen tests for header adjacency, uniqueness transitions, closure captures, exact ref-count cycles, loop turns, weak liveness, `try_get_mut` failures, nested independent headers, copy-on-write type identity, and record/list type ids. |
 | tests/phase_153_cycle_collector_test.rs, tests/collections_test.rs, tests/memory_model_test.rs, tests/phase_088_value_contract_test.rs | +95 −95 | Mechanical migration from `Arc<Fields>` / `Arc<Vec<Value>>` to the intrusive `Shared` handle. No assertion was weakened or removed. |
 | MEMORY.md, docs/MEMORY_AND_PERFORMANCE.md | +15 −8 | Replace the stale `Shared<T> = Arc<T>` statements with the intrusive-header description. |
 | tests/checkpoint_ancestry_ack.txt | +1 −0 | The resume merge landed on a `main` that already carried the `rbops: phase-203` checkpoint (`d6068a3`); acknowledge it so the checkpoint-ancestry audit stops refusing the tree. |
-| tests/unreviewed_work_ack_test.rs | +0 −1 | The phase-203 checkpoint (`d6068a3`) is acknowledged exactly once. The resume merge had listed the same SHA twice (the old entry plus main's detailed entry), which `validate_acknowledgements` rejects as "listed twice"; the duplicate was removed and the surviving entry keeps the full reason. |
+| tests/unreviewed_work_ack_test.rs | +1 −1 | The phase-203 checkpoint (`d6068a3`) is acknowledged exactly once: the resume merge had listed it twice, which `validate_acknowledgements` rejects as "listed twice", so the duplicate was removed. The continuation also adds the missing acknowledgement for `fix(workers): actually create wip checkpoints…` (`d5ca478`), whose subject trips the case-insensitive `checkpoint` selector; it carries only tooling under `scripts/`, outside `src/`. |
 | tests/phase_155_resume_ack_test.rs | +90 −0 | Regression for the resume: the phase-203 checkpoint must stay in both lists, a checkpoint missing from one list is reported, and an empty checkpoint set is vacuously complete. |
 | tests/phase_155_intrusive_rc_resume_test.rs | +139 −0 | Six resumed-tree tests for copy-on-write under a closure-style owner, the weak-handle refusal channel, metadata isolation, weak liveness/type identity, empty storage, and distinct headers. |
 
@@ -70,18 +70,23 @@ liveness without keeping a payload alive.
 | edge_a_weak_handle_reports_the_container_type_after_the_owner_drops | resource / weak liveness and type identity |
 | edge_an_empty_shared_list_is_unique_and_mutable | empty / singleton — empty payload is unique and writable |
 | edge_records_and_lists_do_not_share_a_header | type identity — distinct live headers stay distinct |
+| edge_clone_and_drop_cycles_keep_the_count_exact | numeric boundary / loop resource — 1,000 turns, count is exactly 2 then exactly 1 |
+| edge_try_get_mut_rejects_two_owners_of_a_record | failure assertion (`is_err`) — a second owner refuses the borrow; unique succeeds |
+| edge_make_mut_preserves_the_container_type_after_a_copy | boundary / type identity — the copy keeps `TYPE_LIST`, the original keeps its header |
+| edge_nested_containers_track_independent_headers | nesting — cloning the outer list does not share the inner list |
+| edge_weak_upgrade_stays_none_after_the_last_owner_drops | failure assertion (`is_none`) / resource — no resurrection, strong count 0, type retained |
 
 ## Edge-case matrix
 | Row | Covered / N/A |
 |---|---|
 | empty | covered — `edge_empty_payload_still_has_a_header` (empty list storage) and `edge_records_and_lists_report_distinct_type_ids` (empty record) |
 | singleton | covered — `uniqueness_transitions_across_clone_and_drop` |
-| boundary | covered — header-adjacency assertion, 10,000 clone/drop turns |
+| boundary | covered — header-adjacency assertion, the exact 2-then-1 count over 1,000 turns, and 10,000 clone/drop turns |
 | out_of_bounds | N/A for reference counting; the unchanged index suite (`tests/index_bounds_test.rs`, 8 tests) was re-run and passes |
 | type_mismatch | N/A — the change records `type_id` but does not add or alter rejection semantics |
 | numeric_boundary | covered — clone count returns to one over 10,000 turns; the counter aborts before `u32` overflow |
 | unicode | N/A — no text parsing or rendering path changed |
-| nesting_recursion | covered by the existing 5,000-link cycle/reclamation tests in `tests/phase_153_cycle_collector_test.rs`, which pass unchanged |
+| nesting_recursion | covered — `edge_nested_containers_track_independent_headers` (nested list headers stay independent) plus the existing 5,000-link cycle/reclamation tests in `tests/phase_153_cycle_collector_test.rs`, which pass unchanged |
 | duplicate_missing_keys | N/A — field-map contents and lookup are untouched |
 | malformed_input | N/A — no source parsing path changed |
 | resource_limit | covered — weak handles do not keep payloads alive and refuse to upgrade after the last owner drops |
@@ -92,7 +97,7 @@ liveness without keeping a payload alive.
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 840 passed, 0 failed (observed on the resumed tree) |
-| cargo test --test phase_155_intrusive_rc_test | 8 passed, 0 failed |
+| cargo test --test phase_155_intrusive_rc_test | 13 passed, 0 failed |
 | cargo test --test phase_155_intrusive_rc_resume_test | 6 passed, 0 failed |
 | cargo test --test phase_153_cycle_collector_test | 31 passed, 0 failed |
 | cargo test --test collections_test | 49 passed, 0 failed |
