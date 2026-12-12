@@ -40,7 +40,7 @@ param (
         "authorss81/rb-apps-ops",
         "authorss81/rb-packages-ops"
     ),
-    [int]$MaxSlotsPerTarget = 18,
+    [int]$MaxSlotsPerTarget = 23,
     [hashtable]$TargetCaps = @{
         "authorss81/rb-packages-ops" = 23
         "authorss81/rb-apps-ops"     = 10

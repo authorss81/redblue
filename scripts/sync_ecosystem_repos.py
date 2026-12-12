@@ -759,6 +759,19 @@ ${eff_msg}"
         while kill -0 "$ag_pid" 2>/dev/null; do
             sleep 15
             kill -0 "$ag_pid" 2>/dev/null || break
+            # A free-tier key that reports "Free usage limit reached" keeps the
+            # CLI retrying internally for the whole idle cap (~30 min), so the
+            # key rotation below never got a chance in time. Detect the limit
+            # inside the first tick and abort the call so the next attempt runs
+            # on a fresh key.
+            if tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | grep -qiE \
+                '(Free usage limit reached|free usage limit|balance is empty|insufficient quota|quota exceeded|429 Too Many Requests|rate limit exceeded)'; then
+                log "model $m reported an exhausted key (quota/rate limit); aborting the call to rotate"
+                kill -TERM "$ag_pid" 2>/dev/null || true
+                sleep 2
+                kill -KILL "$ag_pid" 2>/dev/null || true
+                break
+            fi
             [ "$idle_cap" -gt 0 ] || continue
             now_ts=$(date +%s)
             cur_bytes=$(wc -c < "$logfile" 2>/dev/null || echo 0)
@@ -900,18 +913,27 @@ push_wip_checkpoint() {
     [ "$tree" != "${LAST_WIP_TREE:-}" ] || return 0
     commit="$(git -C "$TARGET_REPO" commit-tree "$tree" -p HEAD -m "wip: $phase_id $(date -u +%s)" 2>/dev/null || true)"
     [ -n "$commit" ] || return 0
-    # `fetch <path> <sha>` fails for a dangling commit-tree object unless the
-    # source repo allows arbitrary SHA wants, so publish a real ref in the
-    # target clone first and fetch that ref by name. Without this the loop ran
-    # every 30s and never produced a single wip/<phase> branch.
-    local ref="refs/redblue-wip/$phase_id"
-    if git -C "$TARGET_REPO" update-ref "$ref" "$commit" 2>/dev/null \
-        && git -C "$OPS_ROOT" fetch -f "$TARGET_REPO" "$ref" >/dev/null 2>&1 \
-        && git -C "$OPS_ROOT" push -f origin "FETCH_HEAD:refs/heads/wip/$phase_id" >/dev/null 2>&1; then
+    # Push straight from the target clone to the ops remote, exactly like
+    # rbops pushes its checkpoints to its own origin. The previous version
+    # published a ref in the target clone, fetched that ref into the ops clone
+    # and pushed FETCH_HEAD; it failed on every single tick in CI (51 attempts,
+    # 0 branches) while the same commands worked on a clean local pair, so the
+    # extra hop was the problem. One push, and the real git error is logged.
+    local ops_url err
+    ops_url="$(git -C "$OPS_ROOT" remote get-url origin 2>/dev/null || true)"
+    if [ -z "$ops_url" ]; then
+        log "WIP checkpoint skipped for wip/$phase_id: ops origin URL unavailable"
+        return 0
+    fi
+    git -C "$TARGET_REPO" update-ref "refs/redblue-wip/$phase_id" "$commit" 2>/dev/null || true
+    if err="$(git -C "$TARGET_REPO" push -f "$ops_url" "$commit:refs/heads/wip/$phase_id" 2>&1)"; then
         LAST_WIP_TREE="$tree"
         log "WIP checkpoint saved to origin/wip/$phase_id"
     else
-        log "WIP checkpoint push failed for wip/$phase_id; work remains in the runner workspace"
+        log "WIP checkpoint push failed for wip/$phase_id: $(printf '%s' "$err" | tail -n 2 | tr '\\012' ' ' | cut -c1-400)"
+        # Never lose the work even when the branch push is refused: keep a patch
+        # inside logs/ so the run artifact always carries the interrupted state.
+        git -C "$TARGET_REPO" diff HEAD > "${LOG_DIR:-/tmp}/wip-${phase_id}.patch" 2>/dev/null || true
     fi
 }
 
@@ -941,14 +963,16 @@ stop_checkpoint_loop() {
 resume_wip_checkpoint() {
     local phase_id="$1"
     [ -d "$TARGET_REPO/.git" ] || return 1
-    if git -C "$OPS_ROOT" ls-remote --exit-code --heads origin "wip/$phase_id" >/dev/null 2>&1; then
-        if git -C "$OPS_ROOT" fetch origin "refs/heads/wip/$phase_id" >/dev/null 2>&1 && git -C "$TARGET_REPO" fetch "$OPS_ROOT" FETCH_HEAD >/dev/null 2>&1; then
-            if git -C "$TARGET_REPO" merge --squash --no-edit -X theirs FETCH_HEAD >/dev/null 2>&1; then
-                git -C "$TARGET_REPO" reset >/dev/null 2>&1 || true
-                log "RESUMED: Restored interrupted WIP checkpoint from origin/wip/$phase_id"
-                return 0
-            fi
-        fi
+    local ops_url
+    ops_url="$(git -C "$OPS_ROOT" remote get-url origin 2>/dev/null || true)"
+    [ -n "$ops_url" ] || return 1
+    if ! git -C "$TARGET_REPO" fetch -f "$ops_url" "refs/heads/wip/$phase_id" >/dev/null 2>&1; then
+        return 1
+    fi
+    if git -C "$TARGET_REPO" merge --squash --no-edit -X theirs FETCH_HEAD >/dev/null 2>&1; then
+        git -C "$TARGET_REPO" reset >/dev/null 2>&1 || true
+        log "RESUMED: Restored interrupted WIP checkpoint from origin/wip/$phase_id"
+        return 0
     fi
     return 1
 }
