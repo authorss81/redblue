@@ -231,6 +231,16 @@ pub enum Opcode {
     /// and reached only by jumping to it. `arg` is the offset of that recovery
     /// code, so it is patched once the rest of the expression is compiled.
     MightFail,
+    /// Releases the local binding named `constants[arg]`.
+    ///
+    /// A binding that is a local — a function parameter, a loop's per-turn
+    /// variable, or a catch variable — keeps its value alive until its scope is
+    /// torn down. The compiler places this instruction after the binding's last
+    /// use, so the value is released at that point instead of whenever the
+    /// enclosing frame or loop turn ends. A name no local scope holds (a global)
+    /// is left alone: dropping a global would be a language change, not a
+    /// reclamation.
+    Drop,
 }
 
 impl Opcode {
@@ -288,6 +298,7 @@ impl Opcode {
         Opcode::Module,
         Opcode::Export,
         Opcode::MightFail,
+        Opcode::Drop,
     ];
 
     /// The opcode a byte stands for, or `None` when the byte is not assigned.
@@ -354,6 +365,7 @@ impl Opcode {
             Opcode::Module => "MODULE",
             Opcode::Export => "EXPORT",
             Opcode::MightFail => "MIGHT_FAIL",
+            Opcode::Drop => "DROP",
         }
     }
 
@@ -434,6 +446,7 @@ impl Opcode {
                 | Opcode::DefField
                 | Opcode::Import
                 | Opcode::DeclareConst
+                | Opcode::Drop
         )
     }
 
