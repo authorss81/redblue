@@ -1341,6 +1341,32 @@ PY
         fi
     fi
 
+    sweep_scratch() {
+        local base removed=0 f
+        case "$TRACK" in
+            pkg) base="$TARGET_REPO/packages/$target_name" ;;
+            *)   base="$TARGET_REPO/apps/$target_name" ;;
+        esac
+        [ -d "$base" ] || return 0
+        while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            rm -f "$f" && removed=$((removed + 1))
+        done < <(find "$base" -type f \( -name '_dbg*' -o -name '_tmp*' -o -name 'scratch*' \
+            -o -name 'tmp_*' -o -name 'probe*' -o -name '*.orig' -o -name '*.rej' \
+            -o -name '*~' -o -name '.DS_Store' \) 2>/dev/null)
+        while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            if [ ! -s "$f" ]; then
+                rm -f "$f" && removed=$((removed + 1))
+            fi
+        done < <(find "$base/src" "$base/tests" -type f \( -name '*.rbl' -o -name '*.rb' \) 2>/dev/null)
+        if [ "$removed" -gt 0 ]; then
+            log "HYGIENE: removed $removed scratch/empty file(s) under $(basename "$base") before the gate."
+        fi
+        return 0
+    }
+
+    sweep_scratch
     log "[GATE 1] Running delta verification gate for $target_name..."
     local gate_ok=0
     "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" && gate_ok=1 || gate_ok=0
