@@ -242,6 +242,11 @@ const ACKNOWLEDGED: &[(&str, &str)] = &[
     // subject rule cannot cover it. Pinned here rather than rewriting published
     // history; the next round's delivery commit is on the rule as usual.
     ("d6068a3f8df6938c7a7838be1f20201b5b7482bd", "rbops: phase-203 checkpoint. Carries unreviewed code (+764/-56, 16 files, +496 lines under src/ - `sys.exit`, `files.create_exclusive`/`files.try_lock`, and `path.realpath`/`lstat`/`readlink`/`same_file` on both engines: src/path.rs, src/runtime.rs, src/vfs.rs, src/stdlib.rs, src/lib.rs, src/interpreter.rs and src/bytecode/vm.rs, plus tests/phase_203_sysmon_core_test.rs and this phase's REPORT.md and FINDINGS.md). Cherry-picked from `rbops-wip/phase-203` because that branch had diverged from main; deliberately not rewritten."),
+    // --- the fleet-halt fixes, written while no workflow could review them ---
+    // The fleet was stopped on purpose, so these commits were never seen by a
+    // reviewer run. They are ordinary `fix(...)` subjects, not delivery shapes,
+    // so neither the subject rule nor a rebuild covers them.
+    ("3c8ae1175f360649c76aef314e61b793494e0c6d", "fleet halt: WIP snapshots must be parentless to survive the shallow ops clone. Carries unreviewed code (+39/-19, 1 file, scripts/sync_ecosystem_repos.py - the `git commit-tree` snapshot, the ref read-back check and the `read-tree` resume path that give a killed worker's work back). Deliberately not rewritten: it is the fix that stops a timed-out phase losing its work, and the ops repos were re-synced from it."),
 ];
 
 /// A delivery commit the pipeline re-created on a new parent, and the evidence
