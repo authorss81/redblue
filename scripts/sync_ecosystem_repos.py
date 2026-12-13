@@ -2216,7 +2216,6 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
               break
             fi
           done
-          rm -f "$OUTCOME_FILE"
           }
 
           while :; do
@@ -2374,8 +2373,9 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
             else
               DEFER_STREAK=0
             fi
-            if [ "$DEFER_STREAK" -ge 3 ]; then
-              echo "::warning::3 consecutive infra-only turns (rate/quota/provider); stopping this worker instead of spending the whole job budget on retries."
+            if [ "$DEFER_STREAK" -ge 2 ]; then
+              echo "::warning::2 consecutive infra-only turns (rate/quota/provider); stopping this worker instead of spending the whole job budget on retries."
+              rm -f "logs/worker-${MATRIX_WORKER_ID}.outcome.json"
               echo "::endgroup::"
               break
             fi
@@ -4871,8 +4871,8 @@ Canonical practical CLI/TUI & core application incubator built natively in **Red
         p_apps_ops = prepare_repo_checkout("authorss81/rb-apps-ops", None, temp_root)
         shs = populate_ops_common(
             p_apps_ops, "authorss81/rb-apps-ops", "authorss81/rb-apps", "app", "apps", "15 */3 * * *",
-            "authorss81", "Redblue Practical Apps (Personal Quota Safe <=4 Workers)", apps_phases_personal(),
-            overwrite_phases=True, max_workers=4,
+            "authorss81", "Redblue Practical Apps (Personal Quota Safe <=2 Workers)", apps_phases_personal(),
+            overwrite_phases=True, max_workers=2,
         )
         if commit_and_push_if_changed(p_apps_ops, "feat(ops): deploy authorss81/rb-apps-ops workflows & app-001..014 phases [skip ci]", args.dry_run, shs):
             updated.append("authorss81/rb-apps-ops")
@@ -4902,8 +4902,8 @@ Pure-Redblue multi-domain packages synchronized via atomic CAS leases and capabi
         p_pkgs_ops = prepare_repo_checkout("authorss81/rb-packages-ops", None, temp_root)
         shs = populate_ops_common(
             p_pkgs_ops, "authorss81/rb-packages-ops", "authorss81/rb-packages", "pkg", "all", "25 */3 * * *",
-            "authorss81", "Redblue Consolidated Packages (<=8 Workers, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
-            overwrite_phases=True, max_workers=8,
+            "authorss81", "Redblue Consolidated Packages (<=4 Workers, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
+            overwrite_phases=True, max_workers=4,
         )
         if commit_and_push_if_changed(p_pkgs_ops, "feat(ops): deploy authorss81/rb-packages-ops workflows & 18 multi-domain phases [skip ci]", args.dry_run, shs):
             updated.append("authorss81/rb-packages-ops")
