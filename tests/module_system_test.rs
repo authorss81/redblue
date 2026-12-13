@@ -178,7 +178,8 @@ fn edge_a_package_src_module_is_importable_from_the_package_root() {
 
     let source = "import tool as t\nt.double(21)";
     assert_eq!(
-        redblue::run_source_value_in(source, &dir).expect("the tree-walking VM should find src/tool.rbl"),
+        redblue::run_source_value_in(source, &dir)
+            .expect("the tree-walking VM should find src/tool.rbl"),
         number("42"),
         "an import should resolve the package's own src/ module"
     );
@@ -190,7 +191,8 @@ fn edge_a_package_src_module_is_importable_from_the_package_root() {
     let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(&dir);
     vm.set_echo(false);
     assert_eq!(
-        vm.run(&chunk).expect("the bytecode VM should find src/tool.rbl"),
+        vm.run(&chunk)
+            .expect("the bytecode VM should find src/tool.rbl"),
         number("42"),
         "the bytecode VM should resolve the same src/ module"
     );
@@ -214,11 +216,13 @@ fn edge_a_published_modules_file_outranks_the_src_copy() {
             "module tool\n    to which()\n        give back \"{answer}\"\n    end\n    export all\nend\n"
         )
     };
-    fs::write(dir.join("modules/tool.rbl"), body("modules")).expect("modules file should be writable");
+    fs::write(dir.join("modules/tool.rbl"), body("modules"))
+        .expect("modules file should be writable");
     fs::write(dir.join("src/tool.rbl"), body("src")).expect("src file should be writable");
 
     assert_eq!(
-        redblue::run_source_value_in("import tool as t\nt.which()", &dir).expect("the import should resolve"),
+        redblue::run_source_value_in("import tool as t\nt.which()", &dir)
+            .expect("the import should resolve"),
         Value::Text("modules".to_string()),
         "a published modules/ copy must stay ahead of the src/ fallback"
     );
@@ -272,7 +276,8 @@ fn edge_a_module_function_outranks_a_builtin_of_the_same_name() {
     let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(&dir);
     vm.set_echo(false);
     assert_eq!(
-        vm.run(&chunk).expect("the bytecode VM should call the module's own function"),
+        vm.run(&chunk)
+            .expect("the bytecode VM should call the module's own function"),
         Value::Text("module-function".to_string()),
         "the bytecode VM must agree with the tree-walking VM about the name"
     );
