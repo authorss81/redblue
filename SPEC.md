@@ -897,6 +897,32 @@ import MathUtils as M
 set area to M.circle_area(5)
 ```
 
+### Name resolution inside a module
+
+A bare name in a module body means what the module declared, even when the
+standard library publishes a function of the same spelling.
+
+```redblue
+module mm
+    to matrix_multiply(left, right)
+        give back "the module's own function"
+    end
+
+    to multiply(left, right)
+        give back matrix_multiply(left, right)
+    end
+
+    export all
+end
+```
+
+`matrix_multiply` is also a builtin - the member behind `matrix.multiply`. Inside
+`mm`, the declaration is what the name holds, so `mm.multiply` answers
+`"the module's own function"`. A module is therefore free to name its functions
+after standard-library functions, which is what a package porting a library with
+its own vocabulary does; the builtins answer only names the module left
+undeclared.
+
 ### Constants
 
 `constant NAME to <expr>` binds a name to a value that no later assignment may
