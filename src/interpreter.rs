@@ -749,12 +749,20 @@ pub(crate) struct ObjectType {
 
 /// The paths `import <name>` looks for under `root`, in order: `pinned` — the
 /// version the manifest there pins the module to — then the `modules/`
-/// directory, the same directory written with a leading `./`, and the name as a
-/// path of its own.
+/// directory, the package's own `src/` directory, the same `modules/` directory
+/// written with a leading `./`, and the name as a path of its own.
 ///
-/// The pin comes first because it is the only one of the four that says which
+/// The pin comes first because it is the only one of them that says which
 /// version the program asked for; the rest are what an import did before there
 /// was a manifest, and a program with no manifest still resolves through them.
+///
+/// `src/` is where a package's own module lives — its `rb.toml` names it as
+/// `main` — and a package's tests are written to import it by name. `rb test`
+/// on a package runs with that package as the root, so without this candidate a
+/// package that kept its module only in `src/` answered every one of its tests
+/// with `Cannot find module '<name>'` while the file sat right there. The
+/// `modules/` copies stay ahead of it, so a package that publishes a module
+/// directory resolves exactly as it did.
 ///
 /// `pinned` is a parameter rather than a lookup because a program is answered
 /// from one manifest, and whoever runs it resolves that manifest once and holds
@@ -772,6 +780,9 @@ fn module_search_paths(pinned: Option<String>, name: &str) -> Vec<String> {
         format!("modules/{name}.rbl"),
         format!("modules/{name}.redblue"),
         format!("modules/{name}.rb"),
+        format!("src/{name}.rbl"),
+        format!("src/{name}.redblue"),
+        format!("src/{name}.rb"),
         format!("./modules/{name}"),
         name.to_string(),
     ]);
@@ -2082,6 +2093,27 @@ impl Vm {
         }
     }
 
+    /// The function a live scope binds `name` to, if it binds one.
+    ///
+    /// Scopes only, never `globals`: every builtin is a global, and the
+    /// question here is whether the program itself declared the name. A read of
+    /// `name` already resolves that way — see [`Vm::get_var_ref`] — and a call
+    /// has to agree, or a module function named after a builtin would run the
+    /// standard library's function on the module's own arguments. The registry's
+    /// `math_matrix` is the case that found this: it declares `matrix_multiply`
+    /// and its `multiply` alias calls it, and the builtin `matrix_multiply`
+    /// answered `Expected a matrix, got list` for a list of rows.
+    fn local_function(&self, name: &str) -> Option<FunctionValue> {
+        for scope in self.locals.iter().rev() {
+            if let Some(value) = scope.get(name) {
+                if let ValueKind::Function(function) = value.kind() {
+                    return Some((**function).clone());
+                }
+            }
+        }
+        None
+    }
+
     /// The binding a read of `name` resolves to, mutably.
     ///
     /// This is the one door a value is changed *through* rather than copied
@@ -3332,6 +3364,13 @@ impl Vm {
     }
 
     fn call(&mut self, name: &str, args: &[Value], from_module: bool) -> Result<Value> {
+        // A function the program declared in a live scope is the meaning of
+        // this name, exactly as it is for a read of it. Asking the builtins
+        // first would let a standard-library function answer a call the
+        // program wrote — see [`Vm::local_function`].
+        if let Some(function) = self.local_function(name) {
+            return self.call_user_function(name, &function, args);
+        }
         if !from_module && stdlib::is_module_only_builtin(name) {
             // The internal module-only name is not part of the flat surface, but
             // a program may still declare a function or binding of that exact

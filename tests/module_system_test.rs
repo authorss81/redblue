@@ -152,6 +152,132 @@ fn edge_a_declared_module_owns_its_name_over_a_same_named_file() {
     );
 }
 
+/// A package's own `src/` is a module root.
+///
+/// `rb test tests/foo_test.rbl` runs with the package directory as the root,
+/// and a package's module lives at `src/<name>.rbl` — the `main` its `rb.toml`
+/// names. The registry's tests import that module by name, so a package that
+/// kept its only copy in `src/` answered every test with
+/// `Cannot find module '<name>'` even though the file was right there. Two
+/// delivered packages did exactly that.
+#[test]
+fn edge_a_package_src_module_is_importable_from_the_package_root() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp/module-system-test")
+        .join("src-module-root");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).expect("src dir should be creatable");
+    fs::write(
+        dir.join("src/tool.rbl"),
+        "module tool\n    to double(n)\n        give back n * 2\n    end\n    export all\nend\n",
+    )
+    .expect("module file should be writable");
+
+    let source = "import tool as t\nt.double(21)";
+    assert_eq!(
+        redblue::run_source_value_in(source, &dir).expect("the tree-walking VM should find src/tool.rbl"),
+        number("42"),
+        "an import should resolve the package's own src/ module"
+    );
+
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    redblue::analyzer::analyze_in(&ast, &dir).expect("the analyzer should see the src/ module");
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(&dir);
+    vm.set_echo(false);
+    assert_eq!(
+        vm.run(&chunk).expect("the bytecode VM should find src/tool.rbl"),
+        number("42"),
+        "the bytecode VM should resolve the same src/ module"
+    );
+}
+
+/// `modules/` still wins over `src/`, so a package that publishes a module
+/// directory resolves exactly as it did before `src/` was a candidate.
+#[test]
+fn edge_a_published_modules_file_outranks_the_src_copy() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp/module-system-test")
+        .join("modules-outranks-src");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("modules")).expect("modules dir should be creatable");
+    fs::create_dir_all(dir.join("src")).expect("src dir should be creatable");
+    let body = |answer: &str| {
+        format!(
+            "module tool\n    to which()\n        give back \"{answer}\"\n    end\n    export all\nend\n"
+        )
+    };
+    fs::write(dir.join("modules/tool.rbl"), body("modules")).expect("modules file should be writable");
+    fs::write(dir.join("src/tool.rbl"), body("src")).expect("src file should be writable");
+
+    assert_eq!(
+        redblue::run_source_value_in("import tool as t\nt.which()", &dir).expect("the import should resolve"),
+        Value::Text("modules".to_string()),
+        "a published modules/ copy must stay ahead of the src/ fallback"
+    );
+}
+
+/// A module function keeps its name when the standard library publishes a
+/// function of the same spelling.
+///
+/// The registry's `math_matrix` declares `matrix_multiply` inside its module
+/// and its `multiply` alias calls it. `matrix_multiply` is also a builtin (the
+/// member behind `matrix.multiply`), and the builtin was asked first, so the
+/// alias handed a list of rows to the object-based matrix function and failed
+/// with `Expected a matrix, got list`. A read of the name already resolved to
+/// the module's function; a call has to agree.
+#[test]
+fn edge_a_module_function_outranks_a_builtin_of_the_same_name() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp/module-system-test")
+        .join("module-name-beats-builtin");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("modules")).expect("modules dir should be creatable");
+    fs::write(
+        dir.join("modules/mm.rbl"),
+        "module mm\n\
+         \x20   to matrix_multiply(left, right)\n\
+         \x20       give back \"module-function\"\n\
+         \x20   end\n\
+         \x20   to multiply(left, right)\n\
+         \x20       give back matrix_multiply(left, right)\n\
+         \x20   end\n\
+         \x20   export all\n\
+         end\n",
+    )
+    .expect("module file should be writable");
+
+    let source = "import mm as M\nM.multiply([1], [2])";
+    assert_eq!(
+        redblue::run_source_value_in(source, &dir)
+            .expect("the tree-walking VM should call the module's own function"),
+        Value::Text("module-function".to_string()),
+        "a module function must outrank a same-named builtin"
+    );
+
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    redblue::analyzer::analyze_in(&ast, &dir).expect("the analyzer should accept the call");
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(&dir);
+    vm.set_echo(false);
+    assert_eq!(
+        vm.run(&chunk).expect("the bytecode VM should call the module's own function"),
+        Value::Text("module-function".to_string()),
+        "the bytecode VM must agree with the tree-walking VM about the name"
+    );
+}
+
 /// A declared module owns its name, so an import of it must not bind the
 /// `set`/`constant` names of a same-named file. The file may be present beside a
 /// bundle, but neither VM loads it once the declaration has run, and the

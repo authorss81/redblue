@@ -732,8 +732,10 @@ fn unary_operator(opcode: Opcode) -> &'static UnaryOp {
 }
 
 /// The paths an `import` of `name` is looked for under `root`, in order — the
-/// version the manifest there pins it to first, then the same three, in the same
-/// order, as the tree-walking VM uses.
+/// version the manifest there pins it to first, then the same candidates, in the
+/// same order, as the tree-walking VM uses. That includes the package's own
+/// `src/` directory: it is where a package's `main` module lives, and a test
+/// run from the package root imports it by name.
 ///
 /// `pinned` is handed in rather than looked up. A program is answered from one
 /// manifest, so this VM resolves it once — [`BytecodeVm::pins`] — and every
@@ -755,6 +757,9 @@ fn module_paths(root: &std::path::Path, pinned: Option<&str>, name: &str) -> Vec
         format!("modules/{name}.rbl"),
         format!("modules/{name}.redblue"),
         format!("modules/{name}.rb"),
+        format!("src/{name}.rbl"),
+        format!("src/{name}.redblue"),
+        format!("src/{name}.rb"),
         format!("./modules/{name}"),
         name.to_string(),
     ]);
@@ -1896,6 +1901,43 @@ impl BytecodeVm {
             }
         }
         self.globals.get(name).cloned()
+    }
+
+    /// The function a live scope binds `name` to, if it binds one.
+    ///
+    /// Scopes only, never `globals`: a builtin lives in `globals`, and the
+    /// question is whether the program itself declared the name. Reads resolve
+    /// that way already — see [`BytecodeVm::get_var`] — and a call must agree,
+    /// or a module function named after a builtin would run the standard
+    /// library's function on the module's own arguments. `math_matrix` declares
+    /// `matrix_multiply` and calls it from its `multiply` alias; the builtin of
+    /// that name answered `Expected a matrix, got list` for a list of rows.
+    fn local_function(&self, name: &str) -> Option<FunctionValue> {
+        for scope in self.locals.iter().rev() {
+            if let Some(value) = scope.get(name) {
+                if let ValueKind::Function(function) = value.kind() {
+                    return Some((**function).clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// A function the program declared in `globals`, if `name` holds one.
+    ///
+    /// Builtins live in `globals` too, but as [`ValueKind::Builtin`]
+    /// placeholders, so a [`ValueKind::Function`] under a builtin's spelling is
+    /// a declaration that replaced it. A file module's functions are stored
+    /// this way: its body runs in a `globals_only` frame, which binds functions
+    /// to `globals` rather than to a scope `local_function` can see — see the
+    /// `lru_cache` branch below.
+    fn global_function(&self, name: &str) -> Option<FunctionValue> {
+        if let Some(value) = self.globals.get(name) {
+            if let ValueKind::Function(function) = value.kind() {
+                return Some((**function).clone());
+            }
+        }
+        None
     }
 
     /// The binding a read of `name` resolves to, mutably.
@@ -3801,6 +3843,17 @@ impl BytecodeVm {
         frame: usize,
         from_module: bool,
     ) -> Result<()> {
+        // A function the program declared in a live scope is the meaning of
+        // this name, as it is for a read of it — see
+        // [`BytecodeVm::local_function`].
+        if let Some(function) = self
+            .local_function(name)
+            .or_else(|| self.global_function(name))
+        {
+            self.call_function(name, &function, args, None)?;
+            self.advance(frame);
+            return Ok(());
+        }
         if !from_module && crate::stdlib::is_module_only_builtin(name) {
             // The internal module-only name is not part of the flat surface, but
             // a program may still declare a function or binding of that exact
@@ -5435,6 +5488,11 @@ impl BytecodeVm {
             self.set_global(qualified.clone(), value.clone());
             members.push((member.clone(), qualified, value));
         }
+        let published: Vec<(String, String)> = members
+            .iter()
+            .map(|(member, qualified, _)| (member.clone(), qualified.clone()))
+            .collect();
+        self.share_module_siblings(&published);
         self.record_declared_module(&name);
         self.declared_modules
             .insert(name.clone(), DeclaredModule { members });
@@ -5473,6 +5531,7 @@ impl BytecodeVm {
     /// module ran, taken by the caller because this is the point where what the
     /// module bound is still readable.
     fn publish_module_functions(&mut self, name: &str, saved: Vec<(String, Option<Value>)>) {
+        let mut published = Vec::new();
         for (member, previous) in saved {
             self.record_global(&member);
             let Some(value) = self.globals.remove(&member) else {
@@ -5480,10 +5539,50 @@ impl BytecodeVm {
             };
             let qualified = qualified_member(name, &member);
             self.publish_name(qualified.clone());
-            self.set_global(qualified, value);
+            self.set_global(qualified.clone(), value);
             if let Some(previous) = previous {
-                self.set_global(member, previous);
+                self.set_global(member.clone(), previous);
             }
+            published.push((member, qualified));
+        }
+        self.share_module_siblings(&published);
+    }
+
+    /// Lets every function a module published call the module's other
+    /// functions by their bare names.
+    ///
+    /// A module body runs in a `globals_only` frame, so its `to` declarations
+    /// bind `globals` and are moved onto qualified names when the module
+    /// finishes. A body calling a sibling by bare name would then find nothing
+    /// and fall through to the builtin of that spelling if one exists: the
+    /// registry's `math_matrix` declares `matrix_multiply` and its `multiply`
+    /// alias calls it, and the builtin of that name answered `Expected a
+    /// matrix, got list` for a list of rows. The tree-walking VM keeps a
+    /// module's declarations in one scope that all of its functions captured,
+    /// so the same call finds the sibling there; this gives the bytecode side
+    /// the same binding, and keeps every function's identity so an `lru_cache`
+    /// declaration still answers from one memory.
+    fn share_module_siblings(&mut self, published: &[(String, String)]) {
+        let mut siblings = CapturedScope::new();
+        for (member, qualified) in published {
+            if let Some(value) = self.globals.get(qualified) {
+                if matches!(value.kind(), ValueKind::Function(_)) {
+                    siblings.insert(member.clone(), value.clone());
+                }
+            }
+        }
+        if siblings.is_empty() {
+            return;
+        }
+        for (_, qualified) in published {
+            let Some(value) = self.globals.get(qualified).cloned() else {
+                continue;
+            };
+            let ValueKind::Function(function) = value.kind() else {
+                continue;
+            };
+            let rebuilt = (**function).clone().with_captured_scope(siblings.clone());
+            self.set_global(qualified.clone(), Value::Function(Box::new(rebuilt)));
         }
     }
 

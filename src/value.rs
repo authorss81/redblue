@@ -146,6 +146,26 @@ impl FunctionValue {
     }
 
     /// Gives this function a memory of `capacity` entries, if it has none yet.
+    /// The same function, able to read one more scope.
+    ///
+    /// The identity and the cache are kept, so a closure that is given a scope
+    /// afterwards is still the one declaration's closure and still answers from
+    /// the memory an `lru_cache` gave it. Used for a module's own functions:
+    /// they are moved onto qualified names when the module finishes, so without
+    /// this a body calling a sibling by its bare name would find nothing and
+    /// fall through to the builtin of that spelling - see
+    /// [`crate::bytecode::vm::BytecodeVm`] and the tree-walking
+    /// [`crate::interpreter::Vm`], which keep the module's declarations in one
+    /// scope all of its functions captured.
+    pub fn with_captured_scope(self, scope: CapturedScope) -> Self {
+        let mut captured: Captured = (*self.captured).clone();
+        captured.push(scope);
+        Self {
+            captured: Arc::new(captured),
+            ..self
+        }
+    }
+
     pub fn attach_cache(&self, capacity: usize) {
         if self.cache.get().is_none() {
             self.cache
