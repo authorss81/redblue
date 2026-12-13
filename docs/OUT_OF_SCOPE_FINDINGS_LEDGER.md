@@ -155,3 +155,16 @@ flowchart TD
 1. **Whenever a phase finishes**: If its `FINDINGS.md` reports any defect not resolved in that phase, it must be appended to this ledger with an `F-XXX-NN` identifier.
 2. **Whenever a remediation phase lands**: The corresponding rows in this ledger must be updated from `[OPEN]` to `[RESOLVED by phase-NNN]`, citing the landing commit hash.
 3. **Bootstrapping Gate Requirement**: Phase 201 (S4 Bootstrapping) verification will parse this ledger and fail the build if any row remains `[OPEN]`.
+
+---
+
+## Appendix A. Fleet-Halt Findings (2026-12-13)
+
+Recorded during a deliberate fleet halt, so each row carries the reproduction
+rather than a link to a worker log that no longer exists.
+
+| Finding ID | Defect Location | Description & Symptoms | Status |
+| :--- | :--- | :--- | :--- |
+| **F-HALT-01** | `src/interpreter.rs::call`, `src/bytecode/vm.rs::call_named` | A module function whose bare name matches a stdlib builtin was shadowed by the builtin *inside the module body*. Repro: a module declaring `to matrix_multiply(a, b)` plus `to multiply(a, b)` that calls it, then `import mm` and `mm.multiply([1],[2])` → `RuntimeError: Expected a matrix, got list`. Root cause of `math_matrix` failing 1 of 29 tests, and of any module function named after a stdlib function silently running the wrong body. Both VMs now resolve a declared function before the builtins. | `[RESOLVED]` by `275715e` |
+| **F-HALT-02** | `modules/<name>.rbl` in package deliveries | A delivery may write a one-line shim holding the literal path `../src/<name>.rb` instead of the module itself. Every test that imports it dies with `ParserError: Unexpected token Dot` at 1:1 — all 13 files of `sys_semver_parse` failed this way. Package data repaired; `src/<name>.rbl` is now also an `import` candidate after `modules/` (`275715e`), so the shim is no longer load-bearing. | `[RESOLVED]` in package data |
+| **F-HALT-03** | `packages/<pkg>/` layout | Some packages ship no `modules/` copy although their tests `import <name>` (`ai_beam_search`, `ai_metaphone`), and `ai_metaphone` carried a nested duplicate tree `packages/ai_metaphone/packages/ai_metaphone/`. Package data repaired; the `src/` import candidate keeps a package whose only copy is `src/` from failing the gate. | `[RESOLVED]` |
