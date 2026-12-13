@@ -983,10 +983,11 @@ stop_checkpoint_loop() {
 
 resume_wip_checkpoint() {
     local phase_id="$1"
+    local target_name="${2:-}"
     [ -d "$TARGET_REPO/.git" ] || return 1
     # The checkpoint branch lives on the ops origin, whose credential the ops
     # clone holds, so fetch it there first and then read it by path.
-    local cp_ref cp_sha
+    local cp_ref cp_sha base scoped_dir
     cp_ref="refs/heads/wip-cp/$phase_id"
     git -C "$OPS_ROOT" fetch -f origin "+refs/heads/wip/$phase_id:$cp_ref" >/dev/null 2>&1 || return 1
     cp_sha="$(git -C "$OPS_ROOT" rev-parse --verify --quiet "$cp_ref" 2>/dev/null || true)"
@@ -994,11 +995,32 @@ resume_wip_checkpoint() {
     if ! git -C "$TARGET_REPO" fetch -f --update-shallow "$OPS_ROOT" "$cp_ref" >/dev/null 2>&1; then
         return 1
     fi
-    # --reset -u makes index and working tree match the snapshot exactly,
-    # including files the interrupted work had deleted; the mixed reset after it
-    # turns the result back into ordinary uncommitted changes on the current
-    # HEAD, which is the state the agent expects to resume from.
-    if git -C "$TARGET_REPO" read-tree --reset -u FETCH_HEAD >/dev/null 2>&1; then
+    # Apply only the interrupted worker's delta onto current HEAD so we never
+    # clobber commits landed by other parallel workers since `base`.
+    base="$(git -C "$TARGET_REPO" log -1 --format=%s FETCH_HEAD 2>/dev/null | sed -n 's/.*base=\\([0-9a-f]\\{7,\\}\\).*/\\1/p' | head -n 1 || true)"
+    if [ -n "$base" ] && git -C "$TARGET_REPO" cat-file -e "${base}^{commit}" >/dev/null 2>&1; then
+        if git -C "$TARGET_REPO" diff --binary "$base" FETCH_HEAD | git -C "$TARGET_REPO" apply --3way --whitespace=nowarn >/dev/null 2>&1; then
+            git -C "$TARGET_REPO" reset -q >/dev/null 2>&1 || true
+            log "RESUMED: Applied WIP delta (base=$base) from origin/wip/$phase_id"
+            return 0
+        fi
+    fi
+    # Fallback when base is outside shallow depth or 3way apply conflicts:
+    # scope checkout strictly to the phase's own package/app directory.
+    scoped_dir=""
+    if [ "$TRACK" = "pkg" ] && [ -n "$target_name" ]; then
+        scoped_dir="packages/$target_name"
+    elif [ "$TRACK" = "app" ] && [ -n "$target_name" ]; then
+        scoped_dir="apps/$target_name"
+    fi
+    if [ -n "$scoped_dir" ] && git -C "$TARGET_REPO" cat-file -e "FETCH_HEAD:$scoped_dir" >/dev/null 2>&1; then
+        if git -C "$TARGET_REPO" checkout FETCH_HEAD -- "$scoped_dir" >/dev/null 2>&1; then
+            git -C "$TARGET_REPO" reset -q >/dev/null 2>&1 || true
+            log "RESUMED: Restored scoped WIP directory ($scoped_dir) from origin/wip/$phase_id"
+            return 0
+        fi
+    fi
+    if [ "$TRACK" != "pkg" ] && [ "$TRACK" != "app" ] && git -C "$TARGET_REPO" read-tree --reset -u FETCH_HEAD >/dev/null 2>&1; then
         git -C "$TARGET_REPO" reset -q >/dev/null 2>&1 || true
         log "RESUMED: Restored interrupted WIP checkpoint from origin/wip/$phase_id"
         return 0
@@ -1317,7 +1339,7 @@ run_phase() {
     local skip_build="0"
     local is_harden
     is_harden=$(python3 -c "import json,sys; d=json.load(open(sys.argv[1])); p=next(x for x in d['phases'] if x['id']==sys.argv[2]); print('1' if p.get('is_hardening') else '0')" "$OPS_ROOT/phases.json" "$phase_id" 2>/dev/null || echo 0)
-    if resume_wip_checkpoint "$phase_id"; then
+    if resume_wip_checkpoint "$phase_id" "$target_name"; then
         resumed_wip="1"
         if [ "$is_harden" != "1" ] && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" >/dev/null 2>&1; then
             skip_build="1"
