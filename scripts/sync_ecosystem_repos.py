@@ -2620,10 +2620,10 @@ jobs:
         id: job_timer
         run: echo "start_epoch=$(date -u +%s)" >> "$GITHUB_OUTPUT"
 
-      - name: Install System Utilities & OpenCode CLI (>= 1.18.0)
+      - name: Install System Utilities & OpenCode CLI (latest)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq jq ripgrep curl
-          curl -fsSL https://opencode.ai/install | bash -s -- --version 1.18.34
+          curl -fsSL https://opencode.ai/install | bash
           "$HOME/.opencode/bin/opencode" --version
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 __INSTALL_LEAN4__
@@ -3169,7 +3169,7 @@ jobs:
               import re, shutil, time
               if not shutil.which("opencode"):
                   subprocess.run(
-                      ["bash", "-c", "curl -fsSL https://opencode.ai/install | bash -s -- --version 1.18.34"],
+                      ["bash", "-c", "curl -fsSL https://opencode.ai/install | bash"],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
                   )
               oc_bin = shutil.which("opencode") or os.path.expanduser("~/.opencode/bin/opencode")
@@ -4873,8 +4873,8 @@ Pure-Redblue multi-domain packages synchronized via atomic CAS leases and capabi
         p_pkgs_ops = prepare_repo_checkout("authorss81/rb-packages-ops", None, temp_root)
         shs = populate_ops_common(
             p_pkgs_ops, "authorss81/rb-packages-ops", "authorss81/rb-packages", "pkg", "all", "25 */3 * * *",
-            "authorss81", "Redblue Consolidated Packages (<=12 Workers, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
-            overwrite_phases=True, max_workers=12,
+            "authorss81", "Redblue Consolidated Packages (<=8 Workers, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
+            overwrite_phases=True, max_workers=8,
         )
         if commit_and_push_if_changed(p_pkgs_ops, "feat(ops): deploy authorss81/rb-packages-ops workflows & 18 multi-domain phases [skip ci]", args.dry_run, shs):
             updated.append("authorss81/rb-packages-ops")
