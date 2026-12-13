@@ -1944,6 +1944,35 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
                           print(f"::warning::Removed stray/invalid untracked file before commit: {rel!r}")
                   except OSError:
                       pass
+          # A `modules/<name>` file must hold the module, never a path to it.
+          # Several deliveries wrote the literal relative path instead, and the
+          # importer read that text as source, so every test importing the module
+          # failed with `ParserError: Unexpected token Dot` at 1:1 - all 13 files
+          # of sys_semver_parse. Repair the stub from `src/` here, before staging,
+          # so the shape cannot be committed again.
+          for modules_dir in root.glob("**/modules"):
+              if not modules_dir.is_dir():
+                  continue
+              for entry in modules_dir.iterdir():
+                  if not entry.is_file() or entry.suffix not in (".rb", ".rbl", ".redblue"):
+                      continue
+                  text = entry.read_text(encoding="utf-8", errors="replace").strip()
+                  if "\n" in text or not text.endswith((".rb", ".rbl", ".redblue")):
+                      continue
+                  if not text.startswith(("./", "../")):
+                      continue
+                  src = modules_dir.parent / "src"
+                  source = next(
+                      (src / (entry.stem + s) for s in (".rbl", ".redblue", ".rb")
+                       if (src / (entry.stem + s)).is_file()),
+                      None,
+                  )
+                  if source is None:
+                      entry.unlink()
+                      print(f"::warning::Removed a modules/ path stub with no source: {entry}")
+                      continue
+                  entry.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+                  print(f"::warning::Repaired modules/ path stub from {source}: {entry}")
           PY
             # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
             find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {} + 2>/dev/null || true
@@ -1999,6 +2028,35 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
                           print(f"::warning::Removed stray/invalid untracked file before commit: {rel!r}")
                   except OSError:
                       pass
+          # A `modules/<name>` file must hold the module, never a path to it.
+          # Several deliveries wrote the literal relative path instead, and the
+          # importer read that text as source, so every test importing the module
+          # failed with `ParserError: Unexpected token Dot` at 1:1 - all 13 files
+          # of sys_semver_parse. Repair the stub from `src/` here, before staging,
+          # so the shape cannot be committed again.
+          for modules_dir in root.glob("**/modules"):
+              if not modules_dir.is_dir():
+                  continue
+              for entry in modules_dir.iterdir():
+                  if not entry.is_file() or entry.suffix not in (".rb", ".rbl", ".redblue"):
+                      continue
+                  text = entry.read_text(encoding="utf-8", errors="replace").strip()
+                  if "\n" in text or not text.endswith((".rb", ".rbl", ".redblue")):
+                      continue
+                  if not text.startswith(("./", "../")):
+                      continue
+                  src = modules_dir.parent / "src"
+                  source = next(
+                      (src / (entry.stem + s) for s in (".rbl", ".redblue", ".rb")
+                       if (src / (entry.stem + s)).is_file()),
+                      None,
+                  )
+                  if source is None:
+                      entry.unlink()
+                      print(f"::warning::Removed a modules/ path stub with no source: {entry}")
+                      continue
+                  entry.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+                  print(f"::warning::Repaired modules/ path stub from {source}: {entry}")
           PY
             # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
             find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {} + 2>/dev/null || true
