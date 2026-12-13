@@ -4452,8 +4452,8 @@ def commit_and_push_if_changed(repo_dir: Path, message: str, dry_run: bool, sh_p
     if dry_run:
         print(f"  [DRY-RUN] {repo_dir.name} changed:\n{status}")
         return True
-    run_cmd(["git", "-C", str(repo_dir), "config", "user.name", "rbops-bot"])
-    run_cmd(["git", "-C", str(repo_dir), "config", "user.email", "rbops-bot@users.noreply.github.com"])
+    run_cmd(["git", "-C", str(repo_dir), "config", "user.name", "authorss81"])
+    run_cmd(["git", "-C", str(repo_dir), "config", "user.email", "authorss81@gmail.com"])
     run_cmd(["git", "-C", str(repo_dir), "add", "-A"])
     for p in sh_paths or []:
         if p.exists():
@@ -4462,8 +4462,15 @@ def commit_and_push_if_changed(repo_dir: Path, message: str, dry_run: bool, sh_p
     if cached_check.returncode == 0:
         return False
     run_cmd(["git", "-C", str(repo_dir), "commit", "-m", message])
-    run_cmd(["git", "-C", str(repo_dir), "push", "origin", "main"])
-    return True
+    for attempt in range(1, 4):
+        res = run_cmd(["git", "-C", str(repo_dir), "push", "origin", "main"], check=False)
+        if res.returncode == 0:
+            return True
+        if attempt < 3:
+            import time
+            time.sleep(2 * attempt)
+    print(f"  [WARN] push failed after 3 attempts for {repo_dir.name}: {res.stderr.strip()}")
+    return False
 
 
 def populate_ops_common(
