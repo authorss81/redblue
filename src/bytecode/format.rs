@@ -78,7 +78,13 @@ pub const MAGIC: [u8; 4] = *b"RED\x1a";
 /// carrying one is refused by the decoder as an unknown instruction — but the
 /// version word is bumped as well, so the refusal names the version rather than
 /// the instruction.
-pub const FORMAT_VERSION: u16 = 6;
+///
+/// Version 7 added `DROP`, at byte 50, for the compiler's deterministic
+/// reclamation of a local binding after its last use. Like `MIGHT_FAIL` it takes
+/// a byte no earlier version assigned, so older files keep their meaning; the
+/// version word is bumped so a version-6 file is refused by version rather than
+/// by an unknown instruction.
+pub const FORMAT_VERSION: u16 = 7;
 
 /// The operand that says "there is no block here".
 ///
