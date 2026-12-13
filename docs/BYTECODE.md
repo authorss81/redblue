@@ -1,6 +1,6 @@
 # The Redblue bytecode format (`.rbc`)
 
-**Format version: 6.** This document is the normative description of the file
+**Format version: 7.** This document is the normative description of the file
 `rb compile` writes and `rb dis` reads. The encoder and decoder that implement
 it are `src/bytecode/format.rs`; the instruction set is
 `src/bytecode/opcode.rs`.
@@ -53,8 +53,8 @@ A file that does not begin with the magic is refused with
 
 ### Format version
 
-A `u16`. This build reads and writes `6`. Any other value is refused with
-`unknown bytecode format version <n>: this build reads version 6`.
+A `u16`. This build reads and writes `7`. Any other value is refused with
+`unknown bytecode format version <n>: this build reads version 7`.
 
 #### What each version changed
 
@@ -73,6 +73,7 @@ use for.
 | 4 | `IMPORT`'s secondary operand became the name it binds — the alias the source wrote, or the module's own name when it wrote none — where version 3 wrote the filler `0`. Read as version 4, a version-3 file's `IMPORT` would bind `constants[0]`, which is whichever name happened to be first in the pool rather than the one the source named. Added `MODULE` and `EXPORT`, which a `module NAME … end` declaration compiles to; version 3 compiled such a declaration's body inline and the declaration itself to nothing, so a file written then says nothing about where the module begins or what it publishes. A version-3 file is refused rather than half-read. |
 | 5 | Every statement a program *runs* begins with a `NOP` whose operand is `STATEMENT_MARKER`, and that marker is where the step budget is charged. A version-4 file has no marker, so a VM read it would charge that program nothing at all and the budget would silently not apply to it. A version-4 file is refused rather than run unbounded. |
 | 6 | Added `MIGHT_FAIL` at byte 49, which is what `might fail <call>` compiles to, and gave the `NOP` a third marker operand, `MIGHT_FAIL_END_MARKER`, which is where that guard is taken away again on the path where nothing failed. |
+| 7 | Added `DROP` at byte 50, which releases a local binding after its last use instead of waiting for its scope to be torn down. A version-6 file carrying one is refused by the decoder as an unknown instruction, and the version word is bumped so the refusal names the version rather than the instruction. |
 
 An earlier file is refused rather than half-read: the same bytes would mean
 two different things, and rule 2 above is what makes that a new version rather
@@ -236,6 +237,7 @@ always `0`.
 | 47 | `MODULE` | module body block index | — | starts a module declaration; the block holds what it publishes and its body, and its name is the module's |
 | 48 | `EXPORT` | published name index | `NO_CONST` when the declaration does not define that name | nothing: data the `MODULE` that entered the block has already read |
 | 49 | `MIGHT_FAIL` | recovery target | — | guards the instructions that follow against failure: a failure before the `NOP` carrying `MIGHT_FAIL_END_MARKER` is discarded and execution continues at the target, which pushes the `nothing` the expression yields |
+| 50 | `DROP` | name index | — | releases the named local binding: the last use is over, so its value may be reclaimed now; a global of the same name is left alone |
 
 A recovery target names an instruction, so an offset of `len` or more — the block's
 own length, one past its last instruction — is a malformed file and is reported
