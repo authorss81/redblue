@@ -220,9 +220,10 @@ fn edge_a_published_modules_file_outranks_the_src_copy() {
         .expect("modules file should be writable");
     fs::write(dir.join("src/tool.rbl"), body("src")).expect("src file should be writable");
 
+    let actual = redblue::run_source_value_in("import tool as t\nt.which()", &dir)
+        .expect("the import should resolve");
     assert_eq!(
-        redblue::run_source_value_in("import tool as t\nt.which()", &dir)
-            .expect("the import should resolve"),
+        actual,
         Value::Text("modules".to_string()),
         "a published modules/ copy must stay ahead of the src/ fallback"
     );
