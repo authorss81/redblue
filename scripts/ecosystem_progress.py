@@ -651,6 +651,9 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
     if app_tr_str:
         tr_parts.append(f"app slices [{app_tr_str}]")
     tr_suffix = ("; " + "; ".join(tr_parts)) if tr_parts else ""
+    pkg_hardened_delta = cur_snap.get("pkg_hardening_completed", 0) - prev.get("pkg_hardening_completed", 0)
+    app_hardened_delta = cur_snap.get("app_hardening_completed", 0) - prev.get("app_hardening_completed", 0)
+    total_hardened_delta = pkg_hardened_delta + app_hardened_delta
 
     return {
         "prev_timestamp": prev_ts,
@@ -658,7 +661,16 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
         "time_window": f"{prev_ts} -> {cur_ts} ({elapsed_str})",
         "elapsed": elapsed_str,
         "elapsed_secs": elapsed,
-        "window_summary": f"In {elapsed_str} ({prev_ts} -> {cur_ts}): +{pkg_new_cnt} packages, +{app_new_cnt} apps, +{lean_new_cnt} lean proofs, +{pkg_delta} pkg phases{tr_suffix}",
+        "window_summary": (
+            f"In {elapsed_str} ({prev_ts} -> {cur_ts}): "
+            f"+{total_hardened_delta} slices hardened (pkg +{pkg_hardened_delta}, app +{app_hardened_delta}), "
+            f"+{pkg_new_cnt} packages, +{app_new_cnt} apps, +{lean_new_cnt} lean proofs, +{pkg_delta} pkg phases{tr_suffix}"
+        ),
+        "slices_hardened_this_window": {
+            "total": total_hardened_delta,
+            "pkg": pkg_hardened_delta,
+            "app": app_hardened_delta,
+        },
         "packages_before": len(prev_pkgs),
         "packages_now": len(cur_pkgs),
         "new_packages": new_pkgs,
