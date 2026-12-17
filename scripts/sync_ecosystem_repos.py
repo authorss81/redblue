@@ -948,12 +948,21 @@ push_wip_checkpoint() {
         return 0
     fi
     if err="$(git -C "$OPS_ROOT" push -f origin "$cp_ref:refs/heads/wip/$phase_id" 2>&1)"; then
-        LAST_WIP_TREE="$tree"
-        log "WIP checkpoint saved to origin/wip/$phase_id"
+        local remote_sha
+        remote_sha="$(git -C "$OPS_ROOT" ls-remote --heads origin "refs/heads/wip/$phase_id" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
+        if [ "$remote_sha" = "$commit" ]; then
+            LAST_WIP_TREE="$tree"
+            log "WIP checkpoint saved & verified on origin/wip/$phase_id ($commit)"
+        else
+            log "WIP checkpoint verification failed for wip/$phase_id (remote='$remote_sha' expected='$commit'); saving patch fallback"
+            git -C "$TARGET_REPO" add -N . >/dev/null 2>&1 || true
+            git -C "$TARGET_REPO" diff HEAD > "${LOG_DIR:-/tmp}/wip-${phase_id}.patch" 2>/dev/null || true
+        fi
     else
         log "WIP checkpoint push failed for wip/$phase_id: $(printf '%s' "$err" | tail -n 2 | tr '\\012' ' ' | cut -c1-400)"
         # Never lose the work even when the branch push is refused: keep a patch
         # inside logs/ so the run artifact always carries the interrupted state.
+        git -C "$TARGET_REPO" add -N . >/dev/null 2>&1 || true
         git -C "$TARGET_REPO" diff HEAD > "${LOG_DIR:-/tmp}/wip-${phase_id}.patch" 2>/dev/null || true
     fi
 }
@@ -1853,8 +1862,8 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
           K18: ${{ secrets.OPENCODE_KEY_18 }}
           K19: ${{ secrets.OPENCODE_KEY_19 }}
           K20: ${{ secrets.OPENCODE_KEY_20 }}
-          MATRIX_WORKER_ID: ${{ matrix.worker_id }}
-          WORKER_MATRIX: ${{ needs.prepare.outputs.worker_matrix }}
+          MATRIX_WORKER_ID: ${{ needs.prepare.outputs.worker_id }}
+          KEY_SLOT: ${{ needs.prepare.outputs.key_slot }}
           JOB_START_EPOCH: ${{ steps.job_timer.outputs.start_epoch }}
           FORCED_PHASE: ${{ github.event.inputs.phase_id }}
           OPS_REPO_SLUG: ${{ github.repository }}
@@ -1864,18 +1873,14 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
           CAN_PUSH: ${{ steps.target_git.outputs.can_push }}
         run: |
           set +e
-          VAR="K${MATRIX_WORKER_ID}"
+          SLOT="${KEY_SLOT:-${MATRIX_WORKER_ID:-1}}"
+          VAR="K${SLOT}"
           export OPENCODE_API_KEY="$(printf '%s' "${!VAR:-}" | tr -dc '\041-\176')"
-          [ -n "$OPENCODE_API_KEY" ] || { echo "No API key bound for slot ${MATRIX_WORKER_ID}"; exit 1; }
-          # Mid-run failover may only use keys whose slot is NOT in this run's
-          # matrix. Two live workers must never share an OPENCODE key.
+          [ -n "$OPENCODE_API_KEY" ] || { echo "No API key bound for slot ${SLOT}"; exit 1; }
+          # Single key per workflow VM: when quota/device is exhausted, terminate
+          # and respawn on a fresh GitHub Actions VM with a rotated key slot.
           export RBOPS_KEY_POOL=""
-          MATRIX_CSV="$(printf '%s' "${WORKER_MATRIX:-}" | tr -d '[] ')"
-          for _k in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-            case ",$MATRIX_CSV," in *",$_k,"*) continue;; esac
-            _v="K${_k}"
-            [ -n "${!_v:-}" ] && RBOPS_KEY_POOL="${RBOPS_KEY_POOL}${!_v},"
-          done
+          echo "quota_hit=false" >> "$GITHUB_OUTPUT"
           mkdir -p logs
           rm -f logs/zero_work_models 2>/dev/null || true
           export WORKER_ID="worker-${MATRIX_WORKER_ID}"
@@ -2369,12 +2374,8 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
             ATTEMPTED="$ATTEMPTED $CLAIMED"
             INC_KIND=$(jq -r '.inc // ""' "logs/worker-${MATRIX_WORKER_ID}.outcome.json" 2>/dev/null || echo "")
             if [ "$INC_KIND" = "inc_defer" ]; then
-              DEFER_STREAK=$((DEFER_STREAK + 1))
-            else
-              DEFER_STREAK=0
-            fi
-            if [ "$DEFER_STREAK" -ge 2 ]; then
-              echo "::warning::2 consecutive infra-only turns (rate/quota/provider); stopping this worker instead of spending the whole job budget on retries."
+              echo "::warning::Quota/infra limit reached on worker ${MATRIX_WORKER_ID} (key slot ${SLOT}); verified WIP checkpoint/patch and terminating to respawn on a fresh VM."
+              echo "quota_hit=true" >> "$GITHUB_OUTPUT"
               rm -f "logs/worker-${MATRIX_WORKER_ID}.outcome.json"
               echo "::endgroup::"
               break
@@ -2423,36 +2424,47 @@ def worker_yml(ops_repo: str, target_repo: str, track: str, org_name: str, cron_
 on:
   workflow_dispatch:
     inputs:
-      phase_id:
-        description: "Optional specific phase id to execute on worker 1"
+      worker_id:
+        description: "Worker slot (1..12)"
+        required: false
+        default: "1"
+      key_slot:
+        description: "OPENCODE_KEY slot (1..20)"
         required: false
         default: ""
-  repository_dispatch:
-    types: [worker_tick]
-  schedule:
-    - cron: '__CRON__'
+      phase_id:
+        description: "Optional specific phase id to execute"
+        required: false
+        default: ""
+      quota_streak:
+        description: "Consecutive quota-exhausted restarts"
+        required: false
+        default: "0"
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
-  group: __SAFE_GROUP__-workers
+  group: __SAFE_GROUP__-worker-${{ inputs.worker_id || '1' }}
   cancel-in-progress: false
 
 jobs:
   prepare:
-    name: Prepare Key Ring & Queue Preflight
+    name: Prepare Single Worker & Queue Preflight
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       should_run: ${{ steps.preflight.outputs.should_run }}
-      worker_matrix: ${{ steps.preflight.outputs.worker_matrix }}
-      worker_count: ${{ steps.preflight.outputs.worker_count }}
+      worker_id: ${{ steps.preflight.outputs.worker_id }}
+      key_slot: ${{ steps.preflight.outputs.key_slot }}
+      max_keys: ${{ steps.preflight.outputs.max_keys }}
+      quota_streak: ${{ steps.preflight.outputs.quota_streak }}
       push_ready: ${{ steps.preflight.outputs.push_ready }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Unblock Resolved [BLOCKED_BY_CORE] Phases & Inspect Queue
+      - name: Unblock Resolved [BLOCKED_BY_CORE] Phases & Resolve Key Slot
         id: preflight
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -2476,6 +2488,9 @@ jobs:
           K18: ${{ secrets.OPENCODE_KEY_18 }}
           K19: ${{ secrets.OPENCODE_KEY_19 }}
           K20: ${{ secrets.OPENCODE_KEY_20 }}
+          IN_WORKER_ID: ${{ inputs.worker_id || '1' }}
+          IN_KEY_SLOT: ${{ inputs.key_slot }}
+          IN_QUOTA_STREAK: ${{ inputs.quota_streak || '0' }}
           CROSS_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN }}
           DEPLOY_KEY: ${{ secrets.REDBLUE_DEPLOY_KEY || secrets.TARGET_DEPLOY_KEY }}
         run: |
@@ -2488,13 +2503,6 @@ jobs:
           phases = data.get("phases", [])
           changed = False
           for p in phases:
-              # Concurrency guarantees no prior worker.yml run is active during prepare,
-              # so any phase left in_progress is an orphan from a crashed/cancelled run.
-              if p.get("status") == "in_progress":
-                  p["status"] = "pending"
-                  p.pop("claimed_by", None)
-                  p.pop("claimed_at", None)
-                  changed = True
               if p.get("status") != "deferred_upstream":
                   continue
               inum = p.get("upstream_issue_number")
@@ -2514,44 +2522,6 @@ jobs:
                       p["reopened_count"] = reopened + 1
                   changed = True
 
-          # A retired phase can never satisfy a dependency, so every dependent waits
-          # forever. One dead PS/2 keyboard phase was blocking the whole 28-phase
-          # rbos chain. Splice retired phases out by making dependents inherit the
-          # retired phase's own dependencies, so the pipeline moves on without
-          # pretending the retired work landed.
-          retired_ids = {p["id"] for p in phases if p.get("status") == "blocked_permanent"}
-          if retired_ids:
-              deps_map = {p["id"]: list(p.get("depends_on") or []) for p in phases}
-
-              def _live_deps(pid, seen=None):
-                  seen = set() if seen is None else seen
-                  if pid in seen:
-                      return []
-                  if pid not in retired_ids:
-                      return [pid]
-                  seen.add(pid)
-                  out = []
-                  for dep in deps_map.get(pid, []):
-                      for live in _live_deps(dep, seen):
-                          if live not in out:
-                              out.append(live)
-                  return out
-
-              for p in phases:
-                  if p.get("status") != "pending":
-                      continue
-                  deps = list(p.get("depends_on") or [])
-                  if not any(d in retired_ids for d in deps):
-                      continue
-                  merged = []
-                  for dep in deps:
-                      for live in _live_deps(dep):
-                          if live not in merged:
-                              merged.append(live)
-                  if merged != deps:
-                      p["depends_on"] = merged
-                      changed = True
-
           if changed:
               data["pending"] = sum(1 for p in phases if p.get("status") == "pending")
               data["completed"] = sum(1 for p in phases if p.get("status") == "completed")
@@ -2567,50 +2537,23 @@ jobs:
               and all(d in completed for d in (p.get("depends_on") or []))
           ]
 
-          active_slots = []
-          for idx in range(1, 21):
-              if os.environ.get(f"K{idx}", "").strip():
-                  active_slots.append(idx)
-              if len(active_slots) >= __MAX_WORKERS__:
-                  break
+          active_slots = [idx for idx in range(1, 21) if os.environ.get(f"K{idx}", "").strip()]
+          max_keys = len(active_slots)
+          wid = max(1, int(os.environ.get("IN_WORKER_ID") or "1"))
+          raw_k = (os.environ.get("IN_KEY_SLOT") or "").strip()
+          kslot = int(raw_k) if raw_k.isdigit() else (active_slots[(wid - 1) % max_keys] if max_keys else 1)
+          if max_keys and kslot not in active_slots:
+              kslot = active_slots[(wid - 1) % max_keys]
+          qstreak = int(os.environ.get("IN_QUOTA_STREAK") or "0")
 
-          if "__TRACK__" in ("rbos",) and len(active_slots) > 1:
-              active_slots = active_slots[:1]
-
-          # Reserve keys for mid-run rotation. rotate_key() may only use slots
-          # that are not in this run's matrix, so a run that occupies every key
-          # has nowhere to fail over to - which is why ~80% of turns died on
-          # "free usage limit" with no recovery.
-          _reserve = 3 if len(active_slots) >= 8 else (1 if len(active_slots) >= 3 else 0)
-          if _reserve and len(active_slots) - _reserve >= 1:
-              _kept = active_slots[:len(active_slots) - _reserve]
-              print(
-                  f"reserving {len(active_slots) - len(_kept)} key slot(s) "
-                  f"({active_slots[len(_kept):]}) for mid-run key rotation",
-                  file=__import__("sys").stderr,
-              )
-              active_slots = _kept
-
-          if not active_slots:
-              # A run with no key used to finish "successfully" in two minutes and
-              # look like a healthy worker. Say it out loud instead.
-              print(
-                  "::warning::No OPENCODE_KEY_1..20 secret is set for this repository; "
-                  "the worker has no model to spend and stays idle.",
-                  file=__import__("sys").stderr,
-              )
-          if not bool(os.environ.get("CROSS_TOKEN", "").strip() or os.environ.get("DEPLOY_KEY", "").strip()):
-              print(
-                  "::warning::Neither CROSS_TOKEN nor DEPLOY_KEY is set; a completed phase cannot land in the target repo.",
-                  file=__import__("sys").stderr,
-              )
-
-          should_run = (not locked) and len(eligible) > 0 and len(active_slots) > 0
           push_ready = bool(os.environ.get("CROSS_TOKEN", "").strip() or os.environ.get("DEPLOY_KEY", "").strip())
+          should_run = (not locked) and len(eligible) > 0 and max_keys > 0
 
           print(f"should_run={'true' if should_run else 'false'}")
-          print(f"worker_matrix={json.dumps(active_slots)}")
-          print(f"worker_count={len(active_slots) if should_run else 0}")
+          print(f"worker_id={wid}")
+          print(f"key_slot={kslot}")
+          print(f"max_keys={max_keys}")
+          print(f"quota_streak={qstreak}")
           print(f"push_ready={'true' if push_ready else 'false'}")
           PY
           if ! git diff --quiet phases.json; then
@@ -2623,16 +2566,13 @@ jobs:
           cat /tmp/preflight_out.txt >> "$GITHUB_OUTPUT"
 
   execute:
-    name: Execute Worker ${{ matrix.worker_id }}
+    name: Execute Worker ${{ needs.prepare.outputs.worker_id }} (Key ${{ needs.prepare.outputs.key_slot }})
     needs: [prepare]
-    if: needs.prepare.outputs.should_run == 'true' && needs.prepare.outputs.worker_count != '0'
+    if: needs.prepare.outputs.should_run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 350
-    strategy:
-      max-parallel: __MAX_WORKERS__
-      fail-fast: false
-      matrix:
-        worker_id: ${{ fromJson(needs.prepare.outputs.worker_matrix) }}
+    outputs:
+      quota_hit: ${{ steps.drain.outputs.quota_hit }}
 
     steps:
       - name: Checkout Ops Repository
@@ -2725,17 +2665,18 @@ __WORKER_ROUNDS__
         if: always()
         shell: bash
         run: |
-          if [ -d target-repo/.git ] && [ ! -s "work-worker-${{ matrix.worker_id }}.patch" ]; then
+          WID="${{ needs.prepare.outputs.worker_id }}"
+          if [ -d target-repo/.git ] && [ ! -s "work-worker-${WID}.patch" ]; then
             git -C target-repo add -N . 2>/dev/null || true
-            git -C target-repo diff HEAD > "work-worker-${{ matrix.worker_id }}.patch" 2>/dev/null || true
-            [ -s "work-worker-${{ matrix.worker_id }}.patch" ] || rm -f "work-worker-${{ matrix.worker_id }}.patch"
+            git -C target-repo diff HEAD > "work-worker-${WID}.patch" 2>/dev/null || true
+            [ -s "work-worker-${WID}.patch" ] || rm -f "work-worker-${WID}.patch"
           fi
 
       - name: Upload Worker Logs & Patch Artifacts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: worker-${{ matrix.worker_id }}-artifacts
+          name: worker-${{ needs.prepare.outputs.worker_id }}-artifacts
           path: |
             logs/
             work-worker-*.patch
@@ -2748,7 +2689,7 @@ __WORKER_ROUNDS__
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Instant Auto-Retrigger When Pending Phases Remain
+      - name: Instant Auto-Retrigger (Fresh VM + Rotated Key on Quota)
         env:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
@@ -2771,19 +2712,30 @@ __WORKER_ROUNDS__
           REMAINING=$((PENDING + IN_PROGRESS))
           LOW_WATERMARK=__MAX_WORKERS__
           [ "$LOW_WATERMARK" -lt 2 ] && LOW_WATERMARK=2
-          echo "Pending phases: $PENDING (claimable: $CLAIMABLE), in_progress: $IN_PROGRESS (low_watermark=$LOW_WATERMARK, execute=${{ needs.execute.result }})"
-          if [ "$CLAIMABLE" -le "$LOW_WATERMARK" ]; then
-            echo "Claimable queue at/below watermark ($CLAIMABLE <= $LOW_WATERMARK); triggering auditor.yml to prefetch next batch."
+          WID="${{ needs.prepare.outputs.worker_id || '1' }}"
+          KSLOT="${{ needs.prepare.outputs.key_slot || '1' }}"
+          MKEYS="${{ needs.prepare.outputs.max_keys || '1' }}"
+          QSTREAK="${{ needs.prepare.outputs.quota_streak || '0' }}"
+          QHIT="${{ needs.execute.outputs.quota_hit || 'false' }}"
+          if [ "$CLAIMABLE" -le "$LOW_WATERMARK" ] && [ "$WID" = "1" ]; then
+            echo "Claimable queue at/below watermark ($CLAIMABLE <= $LOW_WATERMARK); triggering auditor.yml."
             gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auditor dispatch failed."
           fi
-          if [ "$REMAINING" -gt 0 ] && [ "${{ needs.prepare.outputs.worker_count }}" != "0" ]; then
-            ACTIVE_RUNS=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/worker.yml/runs?per_page=10" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued")] | length' 2>/dev/null || echo 0)
-            if [ "${ACTIVE_RUNS:-0}" -gt 1 ]; then
-              echo "Another worker.yml run is already queued/in_progress ($ACTIVE_RUNS); skipping duplicate retrigger."
-              exit 0
+          if [ "$REMAINING" -gt 0 ] && [ "${MKEYS:-0}" != "0" ]; then
+            if [ "$QHIT" = "true" ]; then
+              NEXT_KEY=$(( (KSLOT % MKEYS) + 1 ))
+              NEXT_STREAK=$(( QSTREAK + 1 ))
+              if [ "$NEXT_STREAK" -ge "$MKEYS" ]; then
+                echo "All $MKEYS keys hit quota in a row on worker $WID; sleeping 120s before fresh VM respawn."
+                sleep 120
+              else
+                sleep 5
+              fi
+              gh workflow run worker.yml -f worker_id="$WID" -f key_slot="$NEXT_KEY" -f quota_streak="$NEXT_STREAK" -R "$GITHUB_REPOSITORY" || echo "::warning::Quota-rotation dispatch failed."
+            else
+              sleep 5
+              gh workflow run worker.yml -f worker_id="$WID" -f key_slot="$KSLOT" -f quota_streak="0" -R "$GITHUB_REPOSITORY" || echo "::warning::Auto-retrigger dispatch failed."
             fi
-            sleep 5
-            gh workflow run worker.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auto-retrigger dispatch failed (check GH_PAT)."
           fi
 """
     safe_group = ops_repo.replace("/", "-")
@@ -2798,6 +2750,84 @@ __WORKER_ROUNDS__
         .replace("__ORG_NAME__", org_name)
         .replace("__MAX_WORKERS__", str(max_workers))
     )
+
+
+def worker_dispatcher_yml(ops_repo: str, track: str, cron_expr: str, max_workers: int = 12) -> str:
+    effective_max = 1 if track in ("rbos",) else max_workers
+    safe_group = ops_repo.replace("/", "-")
+    return f"""name: Autonomous Worker Pool Dispatcher
+
+on:
+  workflow_dispatch:
+    inputs:
+      phase_id:
+        description: "Optional specific phase id for worker 1"
+        required: false
+        default: ""
+  repository_dispatch:
+    types: [worker_tick]
+  schedule:
+    - cron: '{cron_expr}'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: {safe_group}-dispatcher
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Dispatch Independent Worker Workflows (<= {effective_max})
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{{{ secrets.GH_PAT || secrets.RB_ECOSYSTEM_TOKEN || secrets.REDBLUE_TOKEN || secrets.GITHUB_TOKEN }}}}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Clean Orphans (when 0 workers running) & Dispatch 1..{effective_max}
+        run: |
+          [ ! -f phases/.stop ] || {{ echo "phases/.stop present; skipping dispatch."; exit 0; }}
+          ACTIVE=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/worker.yml/runs?per_page=30" --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued")] | length' 2>/dev/null || echo 0)
+          if [ "${{ACTIVE:-0}}" -eq 0 ]; then
+            python3 - <<'PY'
+          import json
+          pfile = "phases.json"
+          data = json.load(open(pfile, encoding="utf-8"))
+          changed = False
+          for p in data.get("phases", []):
+              if p.get("status") == "in_progress":
+                  p["status"] = "pending"
+                  p.pop("claimed_by", None)
+                  p.pop("claimed_at", None)
+                  changed = True
+          if changed:
+              data["pending"] = sum(1 for p in data.get("phases", []) if p.get("status") == "pending")
+              open(pfile, "w", encoding="utf-8").write(json.dumps(data, indent=2) + "\\n")
+          PY
+            if ! git diff --quiet phases.json; then
+              git config user.name "rbops-bot"
+              git config user.email "rbops-bot@users.noreply.github.com"
+              git add phases.json
+              git commit -m "chore(recover): release orphaned in_progress phases [skip ci]" || true
+              git push origin main || true
+            fi
+          fi
+          PENDING=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
+          [ "${{PENDING:-0}}" -gt 0 ] || {{ echo "No pending phases."; exit 0; }}
+          NEEDED={effective_max}
+          [ "$PENDING" -lt "$NEEDED" ] && NEEDED="$PENDING"
+          for wid in $(seq 1 "$NEEDED"); do
+            if [ "$wid" = "1" ] && [ -n "${{{{ inputs.phase_id }}}}" ]; then
+              gh workflow run worker.yml -f worker_id="$wid" -f key_slot="$wid" -f phase_id="${{{{ inputs.phase_id }}}}" -R "$GITHUB_REPOSITORY" || true
+            else
+              gh workflow run worker.yml -f worker_id="$wid" -f key_slot="$wid" -R "$GITHUB_REPOSITORY" || true
+            fi
+            sleep 1
+          done
+"""
 
 
 def auditor_yml(ops_repo: str, target_repo: str, track: str, domain_key: str, max_workers: int = 18) -> str:
@@ -4557,6 +4587,7 @@ def populate_ops_common(
 
     wf_dir = repo / ".github/workflows"
     write_lf(wf_dir / "worker.yml", worker_yml(ops_slug, target_slug, track, org_name, cron_expr, max_workers=max_workers))
+    write_lf(wf_dir / "worker_dispatcher.yml", worker_dispatcher_yml(ops_slug, track, cron_expr, max_workers=max_workers))
     write_lf(wf_dir / "auditor.yml", auditor_yml(ops_slug, target_slug, track, domain_key, max_workers=max_workers))
     write_lf(wf_dir / "nightly_sweep.yml", nightly_sweep_yml(ops_slug, target_slug, track))
     write_lf(wf_dir / "smoke_test.yml", smoke_test_yml(ops_slug, target_slug))
@@ -4902,8 +4933,8 @@ Pure-Redblue multi-domain packages synchronized via atomic CAS leases and capabi
         p_pkgs_ops = prepare_repo_checkout("authorss81/rb-packages-ops", None, temp_root)
         shs = populate_ops_common(
             p_pkgs_ops, "authorss81/rb-packages-ops", "authorss81/rb-packages", "pkg", "all", "25 */3 * * *",
-            "authorss81", "Redblue Consolidated Packages (<=4 Workers, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
-            overwrite_phases=True, max_workers=4,
+            "authorss81", "Redblue Consolidated Packages (<=12 Independent Worker Workflows, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
+            overwrite_phases=True, max_workers=12,
         )
         if commit_and_push_if_changed(p_pkgs_ops, "feat(ops): deploy authorss81/rb-packages-ops workflows & 18 multi-domain phases [skip ci]", args.dry_run, shs):
             updated.append("authorss81/rb-packages-ops")
