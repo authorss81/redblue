@@ -339,6 +339,16 @@ def _check_rbos_makefile() -> dict[str, Any]:
     return {"ok": ok, "lines": lines, "has_iso": has_iso, "has_sim_test": has_sim}
 
 
+def _check_rbos_gitignore() -> dict[str, Any]:
+    obj = _gh_json("repos/authorss81/rbos/contents/.gitignore")
+    if not obj or "content" not in obj:
+        return {"ok": False, "missing": ["/.gitignore"]}
+    lines = {ln.strip() for ln in base64.b64decode(obj["content"]).decode("utf-8", errors="ignore").splitlines()}
+    req = ["/build/", "*.o", "*.d", "*.elf", "*.so", "*.img"]
+    missing = [r for r in req if r not in lines]
+    return {"ok": not missing, "missing": missing}
+
+
 def _open_prs_count(repo: str) -> int:
     prs = _gh_json(f"repos/{repo}/pulls?state=open&per_page=100")
     return len(prs) if isinstance(prs, list) else 0
@@ -874,6 +884,7 @@ def main() -> int:
         f_rbops_t = ex.submit(_tree_paths, "authorss81/rbops")
         f_rbops_r = ex.submit(_workflow_runs_summary, "authorss81/rbops", 100)
         f_rbos_mk = ex.submit(_check_rbos_makefile)
+        f_rbos_gi = ex.submit(_check_rbos_gitignore)
         f_rb_r = ex.submit(_workflow_runs_summary, "authorss81/redblue", 100)
         f_rb_prs = ex.submit(_open_prs_count, "authorss81/redblue")
         f_org = ex.submit(_check_org_restored)
@@ -1113,6 +1124,7 @@ def main() -> int:
         if delta_info.get("window_summary"):
             delta_info["window_summary"] += f", wasted {_fmt_secs(win_wasted_secs)} ({win_waste_pct}% waste)"
     rbos_mk = f_rbos_mk.result()
+    rbos_gi = f_rbos_gi.result()
     model_incidents: dict[str, Any] = {}
     for _slug, _fut in f_incidents.items():
         try:
@@ -1132,6 +1144,8 @@ def main() -> int:
         )
     if not rbos_mk.get("ok"):
         regressions_detected.append(f"rbos Makefile regression: lines={rbos_mk.get('lines')}, has_iso={rbos_mk.get('has_iso')}, has_sim_test={rbos_mk.get('has_sim_test')}")
+    if not rbos_gi.get("ok"):
+        regressions_detected.append(f"rbos .gitignore missing build-hygiene rules: {rbos_gi.get('missing')}")
     if empty_pkg_rb:
         regressions_detected.append(f"empty .rb files in rb-packages: {empty_pkg_rb[:10]}")
     if stray_weird_files:
@@ -1232,6 +1246,7 @@ def main() -> int:
             "regression_status": "REGRESSION_DETECTED" if regressions_detected else "OK",
             "regressions_detected": regressions_detected,
             "rbos_makefile": rbos_mk,
+            "rbos_gitignore": rbos_gi,
             "empty_pkg_rb_files": empty_pkg_rb,
             "stray_or_weird_files": stray_weird_files,
             "redblue_latest_ci": rb_ci_latest,

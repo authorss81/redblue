@@ -2296,8 +2296,19 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
                   # A phase queued from a real nightly-sweep failure is the only
                   # work that unblocks the release gate, so it goes first.
                   fix_elig = [p for p in elig if p.get("priority") == "fix"]
-                  cont_elig = [p for p in elig if p.get("priority") == "continuous"]
-                  pool = fix_elig or (cont_elig if cont_elig else elig)
+                  if fix_elig:
+                      pool = fix_elig
+                  else:
+                      # Balance new targets and slice hardening 1:1 across workers/iterations
+                      harden_elig = [p for p in elig if p.get("is_hardening")]
+                      new_elig = [p for p in elig if not p.get("is_hardening")]
+                      prefer_new = ((int(wid) + len(attempted)) % 2) == 1
+                      if prefer_new and new_elig:
+                          pool = new_elig
+                      elif not prefer_new and harden_elig:
+                          pool = harden_elig
+                      else:
+                          pool = new_elig or harden_elig or elig
                   # Deduplicate by target so two workers never claim two slices
                   # of the same package in the same tick.
                   seen = set()
@@ -2345,15 +2356,15 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
 
             PENDING_LEFT=$(jq '[.phases[] | select(.status == "pending")] | length' phases.json 2>/dev/null || echo 0)
             PENDING_LEFT=$(printf '%s' "$PENDING_LEFT" | tr -cd '0-9')
-            if [ -z "$CLAIMED" ] && [ "$MATRIX_WORKER_ID" = "1" ]; then
-              if [ "$PENDING_LEFT" -gt 0 ]; then
-                echo "No claimable phase while $PENDING_LEFT pending (deps/busy/time budget); forcing auditor synthesis."
-                gh workflow run auditor.yml -f force=true -R "$GITHUB_REPOSITORY" 2>/dev/null || true
-              elif [ "$PENDING_LEFT" -le __MAX_WORKERS__ ]; then
-                gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" 2>/dev/null || true
-              fi
-            fi
             if [ -z "$CLAIMED" ]; then
+              if [ "${IDLE_TRIES:-0}" = "0" ]; then
+                if [ "$PENDING_LEFT" -gt 0 ]; then
+                  echo "No claimable phase while $PENDING_LEFT pending (deps/busy/time budget); triggering auditor synthesis."
+                  gh workflow run auditor.yml -f force=true -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+                elif [ "$PENDING_LEFT" -le __MAX_WORKERS__ ]; then
+                  gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" 2>/dev/null || true
+                fi
+              fi
               IDLE_TRIES=$(( ${IDLE_TRIES:-0} + 1 ))
               BUSY_LEFT=$(jq '[.phases[] | select(.status == "in_progress")] | length' phases.json 2>/dev/null || echo 0)
               BUSY_LEFT=$(printf '%s' "$BUSY_LEFT" | tr -cd '0-9')
@@ -3154,9 +3165,8 @@ jobs:
               # in-progress work: two phases of one package collide on push and one
               # worker's work is silently lost.
               busy_targets = {p.get(tkey) for p in phases if p.get(tkey) and p.get("status") in ("pending", "in_progress")}
-              # Keep hardening alive at a small, auditable rate. The registry grows
-              # only when new-target synthesis gets the bulk of every batch.
-              harden_quota = min(6, max(2, batch_size // 8))
+              # Keep a 1:1 ratio between slice hardening and new package/app synthesis.
+              harden_quota = max(2, batch_size // 2)
               harden_picks = []
               if completed_base:
                   cur = int(data.get("harden_cursor", 0)) % len(completed_base)
@@ -4758,7 +4768,13 @@ Practical desktop, TUI, CLI, and production backend applications built natively 
         # 4. authorss81/rbos & authorss81/rbos-ops
         rbos = prepare_repo_checkout("authorss81/rbos", None, temp_root)
         write_lf(rbos / ".coderabbit.yaml", CODERABBIT_YAML)
-        write_lf(rbos / ".gitignore", "target/\n*.bin\n*.iso\n*.lock\n*.log\n*.rbc\n")
+        write_lf(rbos / ".gitignore", (
+            "target/\n\n"
+            "# Generated build outputs. The build/ tree is recreated by `make`; it must\n"
+            "# never be tracked, or a stale object from one toolchain becomes part of the\n"
+            "# tree that the next build trusts. See tools/build_hygiene_test.sh.\n"
+            "/build/\n*.o\n*.d\n*.elf\n*.so\n*.img\n*.bin\n*.iso\n*.lock\n*.log\n*.rbc\n"
+        ))
         write_lf(rbos / "README.md", """# Redblue Sovereign OS (`rbos`)
 
 The sovereign operating system simulator, kernel, and desktop workspace for the **Redblue** programming language.
