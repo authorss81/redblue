@@ -8,6 +8,7 @@ import base64
 import json
 import os
 import random
+import re
 import subprocess
 import tempfile
 import zipfile
@@ -83,6 +84,7 @@ def _workflow_runs_summary(repo: str, limit: int = 100) -> dict[str, Any]:
     success_secs = 0
     success_runs = 0
     active_runs = 0
+    finished_runs: list[dict[str, Any]] = []
 
     for r in runs:
         wf = r.get("workflowName") or "unknown"
@@ -94,9 +96,11 @@ def _workflow_runs_summary(repo: str, limit: int = 100) -> dict[str, Any]:
         elif concl == "success":
             success_runs += 1
             success_secs += secs
+            finished_runs.append({"at": r.get("updatedAt") or r.get("createdAt"), "secs": secs, "conclusion": concl})
         elif concl in ("failure", "cancelled", "timed_out", "startup_failure", "action_required"):
             count_by_concl[concl] += 1
             waste_by_concl[concl] += secs
+            finished_runs.append({"at": r.get("updatedAt") or r.get("createdAt"), "secs": secs, "conclusion": concl})
 
         lst = grouped.setdefault(wf, [])
         if len(lst) < 3:
@@ -129,7 +133,7 @@ def _workflow_runs_summary(repo: str, limit: int = 100) -> dict[str, Any]:
         "success_secs": success_secs,
         "waste_pct": round((wasted_secs * 100.0) / total_finished_secs, 1) if total_finished_secs else 0.0,
     }
-    return {"grouped": grouped, "waste": waste}
+    return {"grouped": grouped, "waste": waste, "finished_runs": finished_runs}
 
 
 def _failure_diagnostics(repo: str, grouped: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -559,6 +563,123 @@ def _model_incident_scan(repo: str, hours: int = 24, max_runs: int = 4) -> dict[
     return out
 
 
+def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: int = 5) -> dict[str, Any]:
+    """Verify 1-worker workflow termination on quota, API key rotation, and whether rotated keys load quota."""
+    p = subprocess.run(
+        ["gh", "run", "list", "-R", repo, "-w", "worker.yml", "--status", "completed",
+         "--limit", str(max_runs), "--json", "databaseId,status,conclusion,createdAt,updatedAt"],
+        capture_output=True, text=True,
+    )
+    out: dict[str, Any] = {
+        "repo": repo,
+        "runs_scanned": 0,
+        "workflow_terminate_ok": False,
+        "api_key_rotation_ok": False,
+        "new_quota_loaded": False,
+        "status": "NO_RUNS",
+        "key_slots_seen": [],
+        "terminate_on_quota_runs": 0,
+        "quota_exhausted_runs": 0,
+        "quota_loaded_runs": 0,
+        "all_keys_exhausted_hits": 0,
+    }
+    if p.returncode != 0 or not p.stdout.strip():
+        return out
+    try:
+        runs = json.loads(p.stdout)[:max_runs]
+    except Exception:
+        return out
+    if not runs:
+        return out
+
+    def _inspect_run(r: dict[str, Any]) -> dict[str, Any]:
+        rid = r.get("databaseId")
+        concl = r.get("conclusion") or ""
+        res = {"concl": concl, "slots": set(), "term_ok": False, "exhausted": False, "loaded": False, "all_exhausted": False}
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(suffix=".zip")
+            os.close(fd)
+            ok = False
+            for _ in range(2):
+                with open(tmp, "wb") as fh:
+                    q = subprocess.run(
+                        ["gh", "api", f"repos/{repo}/actions/runs/{rid}/logs"],
+                        stdout=fh, stderr=subprocess.DEVNULL, timeout=120,
+                    )
+                if q.returncode == 0 and os.path.getsize(tmp) > 0:
+                    ok = True
+                    break
+            if not ok:
+                return res
+            text = ""
+            with zipfile.ZipFile(tmp) as z:
+                for n in z.namelist():
+                    if n.endswith((".txt", ".log")):
+                        try:
+                            text += z.read(n).decode("utf-8", "ignore")
+                        except Exception:
+                            pass
+            for m in re.finditer(r"(?:key slot |Execute Worker \d+ \(Key )(\d+)", text):
+                res["slots"].add(int(m.group(1)))
+            if "Quota/infra limit reached on worker" in text and concl == "success":
+                res["term_ok"] = True
+            if "reported an exhausted key (quota/rate limit)" in text or "all models in chain exhausted" in text:
+                res["exhausted"] = True
+            if "completed turn cleanly" in text:
+                res["loaded"] = True
+            if re.search(r"All \d+ keys hit quota in a row", text):
+                res["all_exhausted"] = True
+        except Exception:
+            pass
+        finally:
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+        return res
+
+    with ThreadPoolExecutor(max_workers=2) as rex:
+        results = list(rex.map(_inspect_run, runs))
+
+    slots: set[int] = set()
+    term_ok = 0
+    exhausted = 0
+    loaded = 0
+    all_ex = 0
+    for r in results:
+        slots.update(r["slots"])
+        term_ok += int(r["term_ok"])
+        exhausted += int(r["exhausted"])
+        loaded += int(r["loaded"])
+        all_ex += int(r["all_exhausted"])
+
+    wf_term = term_ok > 0
+    rot_ok = len(slots) >= 2
+    quota_ok = loaded > 0
+    if wf_term and rot_ok and quota_ok:
+        status = "OK"
+    elif wf_term and rot_ok and not quota_ok:
+        status = "QUOTA_EXHAUSTED"
+    else:
+        status = "ROTATION_ERROR"
+
+    out.update({
+        "runs_scanned": len(results),
+        "workflow_terminate_ok": wf_term,
+        "api_key_rotation_ok": rot_ok,
+        "new_quota_loaded": quota_ok,
+        "status": status,
+        "key_slots_seen": sorted(slots),
+        "terminate_on_quota_runs": term_ok,
+        "quota_exhausted_runs": exhausted,
+        "quota_loaded_runs": loaded,
+        "all_keys_exhausted_hits": all_ex,
+    })
+    return out
+
+
 def _domain_breakdown(names: list[str]) -> dict[str, int]:
     prefixes = Counter()
     for n in names:
@@ -890,12 +1011,18 @@ def main() -> int:
         out: dict[str, dict] = {}
         def _fetch_one(repo: str) -> tuple[str, dict]:
             prs, issues = [], []
-            r1 = subprocess.run(["gh", "pr", "list", "-R", repo, "--state", "open", "--json", "number,title,author,createdAt,url"], capture_output=True, text=True, timeout=15)
-            if r1.returncode == 0 and r1.stdout.strip():
-                prs = json.loads(r1.stdout)
-            r2 = subprocess.run(["gh", "issue", "list", "-R", repo, "--state", "open", "--json", "number,title,author,createdAt,labels,url"], capture_output=True, text=True, timeout=15)
-            if r2.returncode == 0 and r2.stdout.strip():
-                issues = json.loads(r2.stdout)
+            try:
+                r1 = subprocess.run(["gh", "pr", "list", "-R", repo, "--state", "open", "--json", "number,title,author,createdAt,url"], capture_output=True, text=True, timeout=30)
+                if r1.returncode == 0 and r1.stdout.strip():
+                    prs = json.loads(r1.stdout)
+            except Exception:
+                pass
+            try:
+                r2 = subprocess.run(["gh", "issue", "list", "-R", repo, "--state", "open", "--json", "number,title,author,createdAt,labels,url"], capture_output=True, text=True, timeout=30)
+                if r2.returncode == 0 and r2.stdout.strip():
+                    issues = json.loads(r2.stdout)
+            except Exception:
+                pass
             return repo, {"open_prs": prs, "open_issues": issues}
         with ThreadPoolExecutor(max_workers=13) as pex:
             for repo, res in pex.map(_fetch_one, repos):
@@ -908,8 +1035,10 @@ def main() -> int:
         f_pkg_timings = fex.submit(_worker_phase_timings, "authorss81/rb-packages-ops", runs_map["rb_packages_ops"]["grouped"])
         f_app_timings = fex.submit(_worker_phase_timings, "authorss81/rb-apps-ops", runs_map["rb_apps_ops"]["grouped"])
         f_prs_issues = fex.submit(_open_prs_and_issues)
+        f_rot_quota = fex.submit(_rotation_quota_check, "authorss81/rb-packages-ops", 5)
     failure_details = {k: fut.result() for k, fut in diag_futs.items() if fut.result()}
     open_prs_issues = f_prs_issues.result()
+    rot_quota_check = f_rot_quota.result()
 
     total_wasted_secs = sum(v["waste"].get("wasted_secs", 0) for v in runs_map.values() if v.get("waste"))
     total_success_secs = sum(v["waste"].get("success_secs", 0) for v in runs_map.values() if v.get("waste"))
@@ -946,6 +1075,43 @@ def main() -> int:
     rean_ph.pop("_slice_map", None)
 
     delta_info = _compute_delta(cur_snap, save=not args.no_save)
+    if not delta_info.get("first_run"):
+        prev_dt = _parse_iso(delta_info.get("prev_timestamp"))
+        cur_dt = _parse_iso(delta_info.get("cur_timestamp"))
+        win_wasted_secs = 0
+        win_success_secs = 0
+        win_failed = 0
+        win_cancelled = 0
+        win_timed_out = 0
+        if prev_dt and cur_dt:
+            for v in runs_map.values():
+                for fr in v.get("finished_runs", []):
+                    dt = _parse_iso(fr.get("at"))
+                    if dt and prev_dt <= dt <= cur_dt:
+                        c = fr.get("conclusion")
+                        s = int(fr.get("secs") or 0)
+                        if c == "success":
+                            win_success_secs += s
+                        else:
+                            win_wasted_secs += s
+                            if c == "failure":
+                                win_failed += 1
+                            elif c == "cancelled":
+                                win_cancelled += 1
+                            elif c == "timed_out":
+                                win_timed_out += 1
+        win_total = win_wasted_secs + win_success_secs
+        win_waste_pct = round((win_wasted_secs * 100.0) / win_total, 1) if win_total else 0.0
+        delta_info["wasted_secs_this_window"] = win_wasted_secs
+        delta_info["wasted_time_this_window"] = _fmt_secs(win_wasted_secs)
+        delta_info["success_secs_this_window"] = win_success_secs
+        delta_info["success_time_this_window"] = _fmt_secs(win_success_secs)
+        delta_info["waste_pct_this_window"] = win_waste_pct
+        delta_info["failed_runs_this_window"] = win_failed
+        delta_info["cancelled_runs_this_window"] = win_cancelled
+        delta_info["timed_out_runs_this_window"] = win_timed_out
+        if delta_info.get("window_summary"):
+            delta_info["window_summary"] += f", wasted {_fmt_secs(win_wasted_secs)} ({win_waste_pct}% waste)"
     rbos_mk = f_rbos_mk.result()
     model_incidents: dict[str, Any] = {}
     for _slug, _fut in f_incidents.items():
@@ -956,6 +1122,14 @@ def main() -> int:
         if _r.get("incidents"):
             model_incidents[_slug] = _r
     regressions_detected: list[str] = []
+    if rot_quota_check.get("status") not in ("OK", "NO_RUNS"):
+        regressions_detected.append(
+            f"workflow rotation/quota check ({rot_quota_check.get('repo')}): {rot_quota_check.get('status')} "
+            f"(term_ok={rot_quota_check.get('workflow_terminate_ok')}, "
+            f"rot_ok={rot_quota_check.get('api_key_rotation_ok')}, "
+            f"quota_loaded={rot_quota_check.get('new_quota_loaded')}, "
+            f"slots={rot_quota_check.get('key_slots_seen')})"
+        )
     if not rbos_mk.get("ok"):
         regressions_detected.append(f"rbos Makefile regression: lines={rbos_mk.get('lines')}, has_iso={rbos_mk.get('has_iso')}, has_sim_test={rbos_mk.get('has_sim_test')}")
     if empty_pkg_rb:
@@ -1070,6 +1244,7 @@ def main() -> int:
             "rbos": rbos_ph.get("active_work", []),
         },
         "failure_details": failure_details,
+        "workflow_rotation_quota_check": rot_quota_check,
         "model_incidents": model_incidents,
         "open_prs_and_issues": open_prs_issues,
         "ecosystem_time_wasted": {
