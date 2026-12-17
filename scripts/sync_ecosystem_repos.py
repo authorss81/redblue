@@ -2422,6 +2422,8 @@ def worker_yml(ops_repo: str, target_repo: str, track: str, org_name: str, cron_
     tmpl = """name: Autonomous Pipeline Worker
 
 on:
+  schedule:
+    - cron: "0 */2 * * *"
   workflow_dispatch:
     inputs:
       worker_id:
@@ -2495,7 +2497,7 @@ jobs:
           DEPLOY_KEY: ${{ secrets.REDBLUE_DEPLOY_KEY || secrets.TARGET_DEPLOY_KEY }}
         run: |
           python3 - <<'PY' > /tmp/preflight_out.txt
-          import json, os, subprocess
+          import json, os, subprocess, time
 
           with open("phases.json", "r", encoding="utf-8") as fh:
               data = json.load(fh)
@@ -2541,7 +2543,7 @@ jobs:
           max_keys = len(active_slots)
           wid = max(1, int(os.environ.get("IN_WORKER_ID") or "1"))
           raw_k = (os.environ.get("IN_KEY_SLOT") or "").strip()
-          kslot = int(raw_k) if raw_k.isdigit() else (active_slots[(wid - 1) % max_keys] if max_keys else 1)
+          kslot = int(raw_k) if raw_k.isdigit() else (active_slots[(int(time.time() // 7200) + wid - 1) % max_keys] if max_keys else 1)
           if max_keys and kslot not in active_slots:
               kslot = active_slots[(wid - 1) % max_keys]
           qstreak = int(os.environ.get("IN_QUOTA_STREAK") or "0")
@@ -2725,16 +2727,22 @@ __WORKER_ROUNDS__
             if [ "$QHIT" = "true" ]; then
               NEXT_KEY=$(( (KSLOT % MKEYS) + 1 ))
               NEXT_STREAK=$(( QSTREAK + 1 ))
-              if [ "$NEXT_STREAK" -ge "$MKEYS" ]; then
-                echo "All $MKEYS keys hit quota in a row on worker $WID; sleeping 120s before fresh VM respawn."
-                sleep 120
-              else
-                sleep 5
+              if [ "$NEXT_STREAK" -ge 3 ]; then
+                echo "Quota exhausted $NEXT_STREAK consecutive times on worker $WID (last key slot $KSLOT); pausing until next 2-hour schedule check (no tight loop)."
+                exit 0
               fi
+              sleep 5
               gh workflow run worker.yml -f worker_id="$WID" -f key_slot="$NEXT_KEY" -f quota_streak="$NEXT_STREAK" -R "$GITHUB_REPOSITORY" || echo "::warning::Quota-rotation dispatch failed."
             else
               sleep 5
               gh workflow run worker.yml -f worker_id="$WID" -f key_slot="$KSLOT" -f quota_streak="0" -R "$GITHUB_REPOSITORY" || echo "::warning::Auto-retrigger dispatch failed."
+              if [ "$WID" = "1" ] && [ "__MAX_WORKERS__" -gt 1 ] && { [ "${{ github.event_name }}" = "schedule" ] || [ "$QSTREAK" -gt 0 ]; }; then
+                echo "Quota healthy on worker 1; waking workers 2..__MAX_WORKERS__."
+                for W in $(seq 2 __MAX_WORKERS__); do
+                  WK=$(( ((W - 1) % MKEYS) + 1 ))
+                  gh workflow run worker.yml -f worker_id="$W" -f key_slot="$WK" -f quota_streak="0" -R "$GITHUB_REPOSITORY" || true
+                done
+              fi
             fi
           fi
 """
