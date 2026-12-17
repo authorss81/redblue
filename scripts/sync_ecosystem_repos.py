@@ -4498,7 +4498,7 @@ def prepare_repo_checkout(slug: str, local_dir: Path | None, temp_root: Path, dr
     dest = temp_root / slug.replace("/", "__")
     if dest.exists():
         shutil.rmtree(dest)
-    run_cmd(["git", "clone", f"https://github.com/{slug}.git", str(dest)])
+    run_cmd(["git", "clone", "--depth", "1", "--single-branch", f"https://github.com/{slug}.git", str(dest)])
     return dest
 
 
