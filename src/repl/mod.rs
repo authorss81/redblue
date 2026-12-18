@@ -12942,12 +12942,10 @@ mod tests {
 
             let tmp = dir.join("fake-editor.sh.tmp");
             let path = dir.join("fake-editor.sh");
-            fs::write(&tmp, format!("#!/bin/sh\n{body}\n"))
-                .expect("the editor script is writable");
+            fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).expect("the editor script is writable");
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
                 .expect("the editor script is made executable");
-            fs::rename(&tmp, &path)
-                .expect("the editor script is atomically moved into place");
+            fs::rename(&tmp, &path).expect("the editor script is atomically moved into place");
             path.to_string_lossy().to_string()
         }
 
