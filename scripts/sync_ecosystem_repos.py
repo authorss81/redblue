@@ -2735,10 +2735,11 @@ __WORKER_ROUNDS__
               NEXT_KEY=$(( (KSLOT % MKEYS) + 1 ))
               NEXT_STREAK=$(( QSTREAK + 1 ))
               if [ "$NEXT_STREAK" -ge 3 ]; then
-                echo "Quota exhausted $NEXT_STREAK consecutive times on worker $WID (last key slot $KSLOT); pausing until next 2-hour schedule check (no tight loop)."
-                exit 0
+                echo "Quota exhausted $NEXT_STREAK consecutive times on worker $WID; sleeping 120s (max 2m) before fresh VM respawn."
+                sleep 120
+              else
+                sleep 5
               fi
-              sleep 5
               gh workflow run worker.yml -f worker_id="$WID" -f key_slot="$NEXT_KEY" -f quota_streak="$NEXT_STREAK" -R "$GITHUB_REPOSITORY" || echo "::warning::Quota-rotation dispatch failed."
             else
               sleep 5

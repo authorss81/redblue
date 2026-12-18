@@ -583,6 +583,8 @@ def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: in
     out: dict[str, Any] = {
         "repo": repo,
         "runs_scanned": 0,
+        "no_key_mode": False,
+        "max_retry_wait_secs": 120,
         "workflow_terminate_ok": False,
         "api_key_rotation_ok": False,
         "new_quota_loaded": False,
@@ -605,7 +607,7 @@ def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: in
     def _inspect_run(r: dict[str, Any]) -> dict[str, Any]:
         rid = r.get("databaseId")
         concl = r.get("conclusion") or ""
-        res = {"concl": concl, "slots": set(), "term_ok": False, "exhausted": False, "loaded": False, "all_exhausted": False}
+        res = {"concl": concl, "slots": set(), "no_key": False, "term_ok": False, "exhausted": False, "loaded": False, "all_exhausted": False}
         tmp = None
         try:
             fd, tmp = tempfile.mkstemp(suffix=".zip")
@@ -632,6 +634,8 @@ def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: in
                             pass
             for m in re.finditer(r"(?:key slot |Execute Worker \d+ \(Key )(\d+)", text):
                 res["slots"].add(int(m.group(1)))
+            if "OPENCODE_NO_KEY" in text or "unset OPENCODE_API_KEY" in text:
+                res["no_key"] = True
             if "Quota/infra limit reached on worker" in text and concl == "success":
                 res["term_ok"] = True
             if "reported an exhausted key (quota/rate limit)" in text or "all models in chain exhausted" in text:
@@ -654,21 +658,29 @@ def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: in
         results = list(rex.map(_inspect_run, runs))
 
     slots: set[int] = set()
+    no_key_runs = 0
     term_ok = 0
     exhausted = 0
     loaded = 0
     all_ex = 0
     for r in results:
         slots.update(r["slots"])
+        no_key_runs += int(r["no_key"])
         term_ok += int(r["term_ok"])
         exhausted += int(r["exhausted"])
         loaded += int(r["loaded"])
         all_ex += int(r["all_exhausted"])
 
-    wf_term = term_ok > 0
-    rot_ok = len(slots) >= 2
+    no_key_mode = no_key_runs > 0
+    wf_term = (term_ok > 0) or (no_key_mode and exhausted == 0)
+    rot_ok = True if no_key_mode else (len(slots) >= 2)
     quota_ok = loaded > 0
-    if wf_term and rot_ok and quota_ok:
+    if no_key_mode:
+        if quota_ok or exhausted == 0:
+            status = "OK"
+        else:
+            status = "NO_KEY_QUOTA_EXHAUSTED"
+    elif wf_term and rot_ok and quota_ok:
         status = "OK"
     elif wf_term and rot_ok and not quota_ok:
         status = "QUOTA_EXHAUSTED"
@@ -677,6 +689,7 @@ def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: in
 
     out.update({
         "runs_scanned": len(results),
+        "no_key_mode": no_key_mode,
         "workflow_terminate_ok": wf_term,
         "api_key_rotation_ok": rot_ok,
         "new_quota_loaded": quota_ok,
