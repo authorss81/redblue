@@ -565,7 +565,6 @@ log() {
 
 toolchain_ok() {
     command -v opencode >/dev/null 2>&1 || { log "opencode CLI not on PATH"; return 3; }
-    [ -n "${OPENCODE_API_KEY:-}" ] || [ -n "${OPENCODE_KEY_1:-}" ] || { log "OPENCODE_API_KEY is not set"; return 3; }
     return 0
 }
 
@@ -1873,12 +1872,8 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
           CAN_PUSH: ${{ steps.target_git.outputs.can_push }}
         run: |
           set +e
-          SLOT="${KEY_SLOT:-${MATRIX_WORKER_ID:-1}}"
-          VAR="K${SLOT}"
-          export OPENCODE_API_KEY="$(printf '%s' "${!VAR:-}" | tr -dc '\041-\176')"
-          [ -n "$OPENCODE_API_KEY" ] || { echo "No API key bound for slot ${SLOT}"; exit 1; }
-          # Single key per workflow VM: when quota/device is exhausted, terminate
-          # and respawn on a fresh GitHub Actions VM with a rotated key slot.
+          unset OPENCODE_API_KEY OPENCODE_KEYS_CSV || true
+          export OPENCODE_NO_KEY="1"
           export RBOPS_KEY_POOL=""
           echo "quota_hit=false" >> "$GITHUB_OUTPUT"
           mkdir -p logs
@@ -2560,7 +2555,7 @@ jobs:
           qstreak = int(os.environ.get("IN_QUOTA_STREAK") or "0")
 
           push_ready = bool(os.environ.get("CROSS_TOKEN", "").strip() or os.environ.get("DEPLOY_KEY", "").strip())
-          should_run = (not locked) and len(eligible) > 0 and max_keys > 0
+          should_run = (not locked) and len(eligible) > 0
 
           print(f"should_run={'true' if should_run else 'false'}")
           print(f"worker_id={wid}")
@@ -2728,13 +2723,14 @@ __WORKER_ROUNDS__
           WID="${{ needs.prepare.outputs.worker_id || '1' }}"
           KSLOT="${{ needs.prepare.outputs.key_slot || '1' }}"
           MKEYS="${{ needs.prepare.outputs.max_keys || '1' }}"
+          [ "${MKEYS:-0}" -ge 1 ] 2>/dev/null || MKEYS=1
           QSTREAK="${{ needs.prepare.outputs.quota_streak || '0' }}"
           QHIT="${{ needs.execute.outputs.quota_hit || 'false' }}"
           if [ "$CLAIMABLE" -le "$LOW_WATERMARK" ] && [ "$WID" = "1" ]; then
             echo "Claimable queue at/below watermark ($CLAIMABLE <= $LOW_WATERMARK); triggering auditor.yml."
             gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auditor dispatch failed."
           fi
-          if [ "$REMAINING" -gt 0 ] && [ "${MKEYS:-0}" != "0" ]; then
+          if [ "$REMAINING" -gt 0 ]; then
             if [ "$QHIT" = "true" ]; then
               NEXT_KEY=$(( (KSLOT % MKEYS) + 1 ))
               NEXT_STREAK=$(( QSTREAK + 1 ))
@@ -2907,8 +2903,7 @@ jobs:
           RAW_KEY_4: ${{ secrets.OPENCODE_KEY_4 }}
           FORCE_AUDIT: ${{ github.event.inputs.force || 'false' }}
         run: |
-          export OPENCODE_API_KEY="$(printf '%s' "${RAW_KEY_1:-}" | tr -dc '\041-\176')"
-          export AUDITOR_KEYS_CSV="$(printf '%s,%s,%s,%s' "${RAW_KEY_1:-}" "${RAW_KEY_2:-}" "${RAW_KEY_3:-}" "${RAW_KEY_4:-}" | tr -dc '\041-\176,')"
+          unset OPENCODE_API_KEY AUDITOR_KEYS_CSV || true
           git config user.name "rbops-auditor"
           git config user.email "rbops-bot@users.noreply.github.com"
           ADDED_COUNT=0
@@ -3235,7 +3230,7 @@ jobs:
           # Fill the rest of the batch with new packages/apps (20-39 target range),
           # not more rework of already-delivered targets.
           need_new = min(30, max(0, batch_size - len(added)))
-          if need_new > 0 and track in ("pkg", "app", "rbos", "rean") and os.environ.get("OPENCODE_API_KEY"):
+          if need_new > 0 and track in ("pkg", "app", "rbos", "rean"):
               import re, shutil, time
               if not shutil.which("opencode"):
                   subprocess.run(
@@ -3284,7 +3279,7 @@ jobs:
                       )
 
                   raw_out = ""
-                  key_pool = [k for k in os.environ.get("AUDITOR_KEYS_CSV", "").split(",") if k] or [os.environ.get("OPENCODE_API_KEY", "")]
+                  key_pool = [""]
                   models = ["opencode/deepseek-v4.1-flash-free", "opencode/big-pickle", "opencode/glm-5.3-flash-free", "opencode/beam-free"]
                   dec = json.JSONDecoder()
                   items = []
@@ -3308,7 +3303,8 @@ jobs:
                               if attempts >= 8 or time.time() > deadline:
                                   break
                               attempts += 1
-                              env_k = dict(os.environ, OPENCODE_API_KEY=k)
+                              env_k = dict(os.environ)
+                              env_k.pop("OPENCODE_API_KEY", None)
                               try:
                                   call_budget = max(60, min(int(os.environ.get("AUDITOR_LLM_TIMEOUT", "300")), int(deadline - time.time())))
                                   res = subprocess.run([oc_bin, "run", "--model", mdl, prompt], capture_output=True, text=True, timeout=call_budget, env=env_k)
@@ -3691,7 +3687,7 @@ __SWEEP_BODY__
           git config user.email "rbops-bot@users.noreply.github.com"
           git add "$STATUS_FILE"
           git commit -m "chore(sweep): complete nightly verification sweep [skip ci]" || true
-          git push origin main || true
+          for _ptry in 1 2 3; do git pull --rebase -X ours origin main >/dev/null 2>&1 || true; git push origin main && break || sleep 2; done
           [ "${#FAILED[@]}" -eq 0 ] || { echo "Failures: ${FAILED[*]}"; exit 1; }
 """
     install_lean4 = ""
