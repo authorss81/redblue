@@ -750,7 +750,7 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
         except Exception:
             prev = None
 
-    if save:
+    if save and (cur_snap.get("packages") or cur_snap.get("rbops_done")):
         try:
             SNAPSHOT_PATH.write_text(json.dumps(cur_snap, indent=2), encoding="utf-8")
         except Exception:
@@ -804,6 +804,8 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
     pkg_hardened_delta = cur_snap.get("pkg_hardening_completed", 0) - prev.get("pkg_hardening_completed", 0)
     app_hardened_delta = cur_snap.get("app_hardening_completed", 0) - prev.get("app_hardening_completed", 0)
     total_hardened_delta = pkg_hardened_delta + app_hardened_delta
+    new_pkgs_per_hr = round(pkg_new_cnt / hrs, 2) if hrs > 0 else 0.0
+    slices_hardened_per_hr = round(total_hardened_delta / hrs, 2) if hrs > 0 else 0.0
 
     return {
         "prev_timestamp": prev_ts,
@@ -813,8 +815,9 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
         "elapsed_secs": elapsed,
         "window_summary": (
             f"In {elapsed_str} ({prev_ts} -> {cur_ts}): "
-            f"+{total_hardened_delta} slices hardened (pkg +{pkg_hardened_delta}, app +{app_hardened_delta}), "
-            f"+{pkg_new_cnt} packages, +{app_new_cnt} apps, +{lean_new_cnt} lean proofs, +{pkg_delta} pkg phases{tr_suffix}"
+            f"+{pkg_new_cnt} packages ({new_pkgs_per_hr}/hr), "
+            f"+{total_hardened_delta} slices hardened (pkg +{pkg_hardened_delta}, app +{app_hardened_delta}; {slices_hardened_per_hr}/hr), "
+            f"+{app_new_cnt} apps, +{lean_new_cnt} lean proofs, +{pkg_delta} pkg phases{tr_suffix}"
         ),
         "slices_hardened_this_window": {
             "total": total_hardened_delta,
@@ -858,7 +861,8 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
         "app_slice_transitions": app_tr_counts,
         "app_transition_details": app_tr_details,
         "app_slices_3plus_delta": cur_snap.get("app_slices_3plus", 0) - prev.get("app_slices_3plus", 0),
-        "new_packages_per_hour": round(len(new_pkgs) / hrs, 2) if hrs > 0 else 0.0,
+        "new_packages_per_hour": new_pkgs_per_hr,
+        "slices_hardened_per_hour": slices_hardened_per_hr,
         "pkg_phases_per_hour": round(pkg_delta / hrs, 2) if hrs > 0 else 0.0,
     }
 
