@@ -719,15 +719,18 @@ def _domain_breakdown(names: list[str]) -> dict[str, int]:
 
 def _stem_of(n: str) -> str:
     tok_map = {"sim": "similarity", "qs": "querystring", "tmpl": "template", "cfg": "config", "enc": "encode", "dec": "decode", "fmt": "format", "util": "utils"}
-    drop_sufs = {"parse", "parser", "validate", "validator", "match", "matcher", "checksum", "similarity", "sieve", "codec", "encode", "decode", "format", "formatter", "builder", "utils", "helper", "helpers"}
+    drop_sufs = {"parse", "parser", "validate", "validator", "match", "matcher", "checksum", "similarity", "sieve", "codec", "encode", "decode", "format", "formatter", "builder", "utils", "util", "helper", "helpers", "hash", "addr", "style", "header", "compare"}
+    domains = {"ai", "cli", "crypto", "data", "math", "media", "net", "stats", "sys", "web"}
     raw = n.lower().replace("-", "_").replace("query_string", "querystring")
     toks = [tok_map.get(t, t) for t in raw.split("_") if t]
+    if len(toks) > 1 and toks[0] in domains:
+        toks = toks[1:]
     if len(toks) > 1:
         core = [t[:-1] if len(t) > 3 and t.endswith("s") and not t.endswith("ss") else t for t in toks if t not in drop_sufs]
         if not core:
             core = toks
         return "".join(sorted(core))
-    return raw
+    return "".join(toks) if toks else raw
 
 
 def _detect_similar_names(names: list[str]) -> list[dict[str, Any]]:
