@@ -763,9 +763,9 @@ ${eff_msg}"
         code=0
 
         if [ -n "$eff_msg" ]; then
-            (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "${fwd_args[@]}" "$eff_msg") >>"$logfile" 2>&1 &
+            (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level warn --model "$m" "${extra_args[@]}" "${fwd_args[@]}" "$eff_msg") >>"$logfile" 2>&1 &
         else
-            (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "${fwd_args[@]}") >>"$logfile" 2>&1 &
+            (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level warn --model "$m" "${extra_args[@]}" "${fwd_args[@]}") >>"$logfile" 2>&1 &
         fi
         ag_pid=$!
 

@@ -197,9 +197,15 @@ def _failure_diagnostics(repo: str, grouped: dict[str, list[dict[str, Any]]]) ->
 
 def _phases_detail(repo: str, item_key: str | None) -> dict[str, Any] | None:
     obj = _gh_json(f"repos/{repo}/contents/phases.json")
-    if not obj or "content" not in obj:
+    if not obj:
         return None
-    data = json.loads(base64.b64decode(obj["content"]).decode("utf-8"))
+    raw_b64 = obj.get("content") or ""
+    if not raw_b64.strip() and obj.get("sha"):
+        blob = _gh_json(f"repos/{repo}/git/blobs/{obj['sha']}")
+        raw_b64 = (blob or {}).get("content") or ""
+    if not raw_b64.strip():
+        return None
+    data = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
     ph = data.get("phases", [])
     counts = dict(Counter(x.get("status") for x in ph))
     other = [
