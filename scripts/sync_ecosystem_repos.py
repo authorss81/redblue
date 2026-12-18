@@ -677,6 +677,17 @@ run_agent() {
     local idle_cap="${RBOPS_IDLE_TIMEOUT:-3600}"
     local min_output="${RBOPS_MIN_OUTPUT:-500}"
     local extra_args=()
+    local run_dir="."
+    local fwd_args=()
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = "--dir" ] && [ "$#" -ge 2 ]; then
+            run_dir="$2"
+            shift 2
+        else
+            fwd_args+=("$1")
+            shift
+        fi
+    done
 
     if [ "$role" = "review" ]; then
         local review_cap="${RBOPS_REVIEW_TIMEOUT:-1800}"
@@ -752,9 +763,9 @@ ${eff_msg}"
         code=0
 
         if [ -n "$eff_msg" ]; then
-            timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "$@" "$eff_msg" >>"$logfile" 2>&1 &
+            (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "${fwd_args[@]}" "$eff_msg") >>"$logfile" 2>&1 &
         else
-            timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "$@" >>"$logfile" 2>&1 &
+            (cd "$run_dir" && exec timeout "$call_timeout" opencode run --print-logs --log-level WARN --model "$m" "${extra_args[@]}" "${fwd_args[@]}") >>"$logfile" 2>&1 &
         fi
         ag_pid=$!
 
