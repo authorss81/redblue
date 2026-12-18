@@ -760,6 +760,7 @@ ${eff_msg}"
         last_act_ts=$(date +%s)
         last_cpu=""
         stalled=0
+        quota_aborted=0
         code=0
 
         if [ -n "$eff_msg" ]; then
@@ -785,7 +786,8 @@ ${eff_msg}"
             # on a fresh key.
             if tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | grep -qiE \
                 '(Free usage limit reached|free usage limit|balance is empty|insufficient quota|quota exceeded|429 Too Many Requests|rate limit exceeded)'; then
-                log "model $m reported an exhausted key (quota/rate limit); aborting the call to rotate"
+                quota_aborted=1
+                log "model $m hit quota/rate limit; aborting turn immediately to respawn on a fresh VM"
                 kill -TERM "$ag_pid" 2>/dev/null || true
                 sleep 2
                 kill -KILL "$ag_pid" 2>/dev/null || true
@@ -835,23 +837,19 @@ ${eff_msg}"
             continue
         fi
 
+        if [ "$quota_aborted" -eq 1 ] || tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | grep -qiE \
+            '(Free usage limit reached|free usage limit|balance is empty|insufficient quota|quota exceeded|429 Too Many Requests|rate limit exceeded)'; then
+            [ -z "$pfile" ] || rm -f "$pfile"
+            log "quota/rate limit hit on $m; terminating turn immediately to checkpoint WIP and respawn on a fresh VM (skipping key/model fallback)."
+            return 1
+        fi
+
         if [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && { [ "$growth" -ge "$min_output" ] || [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" = "1" ]; }; then
             [ -z "$pfile" ] || rm -f "$pfile"
             log "model $m completed turn cleanly (+$growth bytes)."
             return 0
         else
-            if infra_failure "$logfile" "$pre"; then
-                log "model $m hit transient infra/rate error (exit=$code, growth=$growth bytes)."
-                if [ "$rotations" -lt 3 ] && rotate_key; then
-                    rotations=$((rotations + 1))
-                    model_queue="$m $model_queue"
-                    log "rotated OPENCODE_API_KEY and retrying $m with the fresh key (rotation $rotations/3)."
-                else
-                    log "no spare key to rotate to; trying the next fallback model."
-                fi
-            else
-                log "model $m exited $code (growth: $growth bytes). Trying next fallback..."
-            fi
+            log "model $m exited $code (growth: $growth bytes). Trying next fallback..."
         fi
     done
 
