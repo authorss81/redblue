@@ -55,7 +55,7 @@ returned to version 6 to match.
 ## Gates
 | Gate | Result |
 |---|---|
-| cargo test --all-targets | 3761 passed, 0 failed |
+| cargo test --all-targets | 3913 passed, 0 failed |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 840 passed, 0 failed |
