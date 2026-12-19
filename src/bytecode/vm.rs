@@ -2000,6 +2000,21 @@ impl BytecodeVm {
         }
     }
 
+    /// Releases the innermost local binding named `name`.
+    ///
+    /// A `DROP` is emitted only for a binding the compiler knows is local and
+    /// has reached its last use, so a name no local scope holds — a global — is
+    /// left where it is. Removing the binding notes the released value for the
+    /// cycle collector exactly as popping a whole scope does.
+    fn drop_binding(&mut self, name: &str) {
+        for scope in self.locals.iter_mut().rev() {
+            if let Some(value) = scope.shift_remove(name) {
+                crate::value::note_released_value(&value);
+                return;
+            }
+        }
+    }
+
     fn set_var(&mut self, name: &str, value: Value) {
         for scope in self.locals.iter_mut().rev() {
             if scope.contains_key(name) {
@@ -2437,7 +2452,7 @@ impl BytecodeVm {
         // flag and does nothing when the work since the last check made none.
         self.cycle_countdown -= 1;
         if self.cycle_countdown == 0 {
-            self.cycle_countdown = crate::value::CYCLE_COLLECTION_INTERVAL;
+            self.cycle_countdown = crate::value::cycle_collection_interval();
             crate::value::collect_then(());
         }
         outcome
@@ -2531,6 +2546,12 @@ impl BytecodeVm {
                 Ok(())
             }
             Opcode::Store => self.store(instruction, frame),
+            Opcode::Drop => {
+                let name = self.constant_text(instruction.arg)?;
+                self.drop_binding(&name);
+                self.advance(frame);
+                Ok(())
+            }
             Opcode::DeclareConst => {
                 let name = self.constant_text(instruction.arg)?;
                 let value = self.pop()?;

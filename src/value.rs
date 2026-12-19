@@ -1845,6 +1845,48 @@ static CYCLE_CANDIDATES: AtomicBool = AtomicBool::new(false);
 /// never arms a candidate pays only the countdown.
 pub(crate) const CYCLE_COLLECTION_INTERVAL: usize = 1024;
 
+/// How many bytecode instructions or statements of program work a collection
+/// pass is allowed to amortise one live node over.
+///
+/// A collection walks every live cycle-capable node, so retrying the pass on a
+/// fixed 1,024-step cadence while the live graph is large makes a program pay
+/// O(live) work every few steps. Scaling the next interval by the snapshot's
+/// node count keeps collection overhead proportional to execution: a small
+/// graph still collects on the original cadence, while a large graph delays
+/// the next pass for as many steps as that pass actually cost.
+const CYCLE_COLLECTION_WORK_FACTOR: usize = 64;
+
+thread_local! {
+    /// The cadence for the next automatic collection pass on this thread.
+    ///
+    /// Per-thread rather than process-global: each engine scales its own rules
+    /// from the last live graph it collected, so a large collection on one
+    /// thread cannot inflate the interval a small graph on another thread uses.
+    static CYCLE_COLLECTION_STRIDE: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(CYCLE_COLLECTION_INTERVAL) };
+}
+
+/// How many steps the next automatic collection pass should wait after a pass
+/// over `live_nodes`, never shorter than the base cadence.
+fn collection_stride(live_nodes: usize) -> usize {
+    live_nodes
+        .saturating_mul(CYCLE_COLLECTION_WORK_FACTOR)
+        .max(CYCLE_COLLECTION_INTERVAL)
+}
+
+fn update_collection_stride(live_nodes: usize) {
+    let stride = collection_stride(live_nodes);
+    let _ = CYCLE_COLLECTION_STRIDE.try_with(|current| current.set(stride));
+}
+
+/// The step cadence between automatic collection checks for this thread's
+/// engines, scaled by the size of the last collected live graph.
+pub(crate) fn cycle_collection_interval() -> usize {
+    CYCLE_COLLECTION_STRIDE
+        .try_with(|current| current.get())
+        .unwrap_or(CYCLE_COLLECTION_INTERVAL)
+}
+
 /// Serialises collectors so two threads never walk the same node at once.
 ///
 /// A registry is snapshotted by cloning its weak handles, not by emptying it,
@@ -2414,6 +2456,7 @@ fn collect_cycles_locked() {
         });
     }
 
+    update_collection_stride(nodes.len());
     if nodes.is_empty() {
         return;
     }
@@ -2864,6 +2907,59 @@ mod cycle_registry_tests {
         assert!(
             watch.upgrade().is_none(),
             "a cycle whose other member was only constructed must still be reclaimed"
+        );
+    }
+
+    #[test]
+    fn edge_collection_cadence_scales_with_the_live_graph() {
+        let _serial = test_lock();
+        let _collection = lock_cycle_collection();
+        update_collection_stride(0);
+        assert_eq!(
+            cycle_collection_interval(),
+            CYCLE_COLLECTION_INTERVAL,
+            "an empty graph keeps the base cadence"
+        );
+        update_collection_stride(10_000);
+        assert_eq!(
+            cycle_collection_interval(),
+            10_000 * CYCLE_COLLECTION_WORK_FACTOR,
+            "a large live graph stretches the next collection interval"
+        );
+        assert_eq!(
+            collection_stride(usize::MAX),
+            usize::MAX,
+            "an enormous live graph saturates instead of wrapping the interval"
+        );
+        update_collection_stride(0);
+    }
+
+    #[test]
+    fn edge_collection_stride_is_per_thread() {
+        let _serial = test_lock();
+        let (first_set_tx, first_set_rx) = std::sync::mpsc::channel();
+        let (second_set_tx, second_set_rx) = std::sync::mpsc::channel();
+
+        let first = std::thread::spawn(move || {
+            update_collection_stride(0);
+            first_set_tx.send(()).expect("the first thread signals");
+            second_set_rx.recv().expect("the second thread updates");
+            cycle_collection_interval()
+        });
+
+        first_set_rx
+            .recv()
+            .expect("the first thread set its cadence");
+        let second = std::thread::spawn(move || {
+            update_collection_stride(10_000);
+            second_set_tx.send(()).expect("the second thread signals");
+        });
+        second.join().expect("the second thread finishes");
+
+        assert_eq!(
+            first.join().expect("the first thread finishes"),
+            CYCLE_COLLECTION_INTERVAL,
+            "another thread's large live graph must not stretch this thread's cadence"
         );
     }
 
