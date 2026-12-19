@@ -2826,7 +2826,6 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "bytes_from_text",
     "bytes_write",
     "bytes_text",
-    "bytes_text",
     "base64_encode",
     "base64_decode",
     "hex_encode",

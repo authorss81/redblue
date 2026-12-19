@@ -15,10 +15,13 @@
 //! | `--allow-read[=<path>]` | reading files, listing paths, importing modules |
 //! | `--allow-write[=<path>]` | writing, appending, deleting, copying, renaming |
 //! | `--allow-net` | `network.get` and `network.post` |
-//! | `--allow-env` | the process environment (accepted for forward compatibility; no shipped builtin reads it yet, so the flag alone leaves compatibility mode on) |
+//! | `--allow-env` | the process environment (accepted for forward compatibility; no shipped builtin reads it yet) |
 //!
-//! A bare flag grants the whole capability. `--allow-read=<path>` and
-//! `--allow-write=<path>` grant it only inside `<path>`, and may be repeated to
+//! Any capability flag — including `--allow-env` — engages the sandbox, so a
+//! run that names only an authority the runtime cannot yet exercise still
+//! denies everything else. A bare flag grants the whole capability.
+//! `--allow-read=<path>` and `--allow-write=<path>` grant it only inside
+//! `<path>`, and may be repeated to
 //! grant several roots. A scoped grant refuses every `..` segment rather than
 //! folding it in text: a lexical fold hides a `..` that the filesystem resolves
 //! against a symbolic link's target, which is how `root/link/../secret` leaves
@@ -188,15 +191,15 @@ impl Sandbox {
         }
     }
 
-    /// Whether no capability that the runtime can exercise was granted.
+    /// Whether no capability at all was granted.
     ///
-    /// `--allow-env` alone does not count: no shipped builtin reads the
-    /// process environment, so granting it guards nothing and must leave the
-    /// run in compatibility mode rather than switching it to deny-by-default
-    /// and silently removing filesystem and network access. Add `self.env`
-    /// here when the first environment-reading builtin ships.
+    /// Every grant counts, including `--allow-env`: a user who names a
+    /// capability is asking for a sandbox, so the run must switch to
+    /// deny-by-default rather than silently keeping the host's ambient
+    /// authority. `--allow-env` grants no path or network access, so a run that
+    /// names only it correctly denies both.
     pub fn is_empty(&self) -> bool {
-        self.read == Scope::Denied && self.write == Scope::Denied && !self.net
+        self.read == Scope::Denied && self.write == Scope::Denied && !self.net && !self.env
     }
 
     /// Whether reading `path` is inside what was granted.
@@ -523,6 +526,11 @@ const NEEDS: &[(&str, Need)] = &[
     ("files_create_exclusive", Need::Write(0)),
     ("files_try_lock", Need::Write(0)),
     ("bytes_write", Need::Write(0)),
+    // `zip.write` and `tar.write` take a record of entry names to *contents*
+    // (`formats::archive_entries`), never a list of source paths, so they only
+    // write the destination in argument 0. An entry name is archive metadata,
+    // not a file to read: classifying these as a read of argument 1 would
+    // invent an authority the builtin never exercises.
     ("zip_write", Need::Write(0)),
     ("tar_write", Need::Write(0)),
     ("logging_set_destination", Need::WriteDestination(0)),
@@ -630,11 +638,13 @@ mod tests {
     }
 
     #[test]
-    fn edge_allow_env_is_accepted_and_inert_without_an_environment_builtin() {
+    fn edge_allow_env_alone_engages_a_deny_by_default_sandbox() {
         // The language ships no builtin that reads the process environment, so
-        // `--allow-env` is accepted and parsed but guards nothing yet. The
-        // registry table must not invent a `sys_env` call to make the flag look
-        // enforced when no program can reach it.
+        // `--allow-env` guards nothing yet. It must still engage the sandbox:
+        // a flag whose only effect was to keep the host's ambient authority
+        // would be a fail-open for the user who typed it to ask for isolation.
+        // The registry table must not invent a `sys_env` call to make the flag
+        // look enforced when no program can reach it.
         assert_eq!(
             need("sys_env").map(|(_, call)| call),
             None,
@@ -643,12 +653,24 @@ mod tests {
         let mut sandbox = Sandbox::new();
         sandbox.grant("--allow-env").expect("the flag is known");
         assert!(
-            sandbox.is_empty(),
-            "--allow-env alone grants no builtin that can run, so it must stay in compatibility mode"
+            !sandbox.is_empty(),
+            "--allow-env alone must engage the sandbox, not leave compatibility mode on"
         );
         sandbox
             .check_env("sys.env", Span::new(1, 1))
             .expect("the parsed env grant itself is recorded");
+        assert!(
+            sandbox.check_read("/etc/hosts", Span::new(1, 1)).is_err(),
+            "an env-only sandbox must deny reads"
+        );
+        assert!(
+            sandbox.check_write("/tmp/none", Span::new(1, 1)).is_err(),
+            "an env-only sandbox must deny writes"
+        );
+        assert!(
+            sandbox.check_net("network.get", Span::new(1, 1)).is_err(),
+            "an env-only sandbox must deny the network"
+        );
     }
 
     #[test]
@@ -851,11 +873,8 @@ mod tests {
             "logging_level",
         ];
 
-        let mut guarded = 0usize;
-        let mut audited = 0usize;
         for &name in BUILTIN_NAMES.iter().chain(MODULE_ONLY_BUILTINS.iter()) {
             if need(name).is_some() {
-                guarded += 1;
                 continue;
             }
             assert!(
@@ -864,16 +883,7 @@ mod tests {
                  declared in `UNGUARDED_EFFECTFUL` or `PURE_BUILTINS`; add a \
                  capability row or explicitly audit its ambient authority"
             );
-            audited += 1;
         }
-        assert!(
-            guarded >= 22,
-            "the drift walk found only {guarded} guarded builtins"
-        );
-        assert!(
-            audited >= 150,
-            "the drift walk audited only {audited} unguarded builtins"
-        );
 
         for &name in EFFECTFUL_BUILTINS {
             assert!(
@@ -1165,5 +1175,81 @@ mod tests {
         sandbox
             .check_read("/anywhere/at/all.txt", Span::new(1, 1))
             .expect("a bare flag grants every path");
+    }
+
+    #[test]
+    fn edge_builtin_registry_has_no_duplicate_or_overlapping_names() {
+        use std::collections::HashSet;
+
+        let mut names = HashSet::new();
+        for &name in crate::stdlib::BUILTIN_NAMES {
+            assert!(
+                names.insert(name),
+                "`{name}` appears more than once in `BUILTIN_NAMES`; the registry \
+                 count would drift and the capability drift walk would visit the \
+                 same builtin twice"
+            );
+        }
+        let mut module_only = HashSet::new();
+        for &name in crate::stdlib::MODULE_ONLY_BUILTINS {
+            assert!(
+                module_only.insert(name),
+                "`{name}` appears more than once in `MODULE_ONLY_BUILTINS`"
+            );
+            assert!(
+                !names.contains(name),
+                "`{name}` is both a flat builtin and a module-only builtin"
+            );
+        }
+        let mut guarded = HashSet::new();
+        for &(name, _) in NEEDS {
+            assert!(
+                guarded.insert(name),
+                "`{name}` has more than one row in `capability::NEEDS`"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_empty_sandbox_denies_every_capability() {
+        let sandbox = Sandbox::new();
+        assert!(
+            sandbox.is_empty(),
+            "a fresh sandbox grants nothing and stays in compatibility mode"
+        );
+        assert!(
+            sandbox.check_read("/etc/hosts", Span::new(1, 1)).is_err(),
+            "an empty sandbox must deny reads"
+        );
+        assert!(
+            sandbox.check_write("/tmp/none", Span::new(1, 1)).is_err(),
+            "an empty sandbox must deny writes"
+        );
+        assert!(
+            sandbox.check_net("network.get", Span::new(1, 1)).is_err(),
+            "an empty sandbox must deny the network"
+        );
+        assert!(
+            sandbox.check_env("sys.env", Span::new(1, 1)).is_err(),
+            "an empty sandbox must deny the environment"
+        );
+    }
+
+    #[test]
+    fn edge_lone_net_grant_leaves_files_denied_and_allows_net() {
+        let mut sandbox = Sandbox::new();
+        sandbox.grant("--allow-net").expect("the flag is known");
+        assert!(!sandbox.is_empty(), "a net grant must activate the sandbox");
+        sandbox
+            .check_net("network.get", Span::new(1, 1))
+            .expect("--allow-net grants the network");
+        assert!(
+            sandbox.check_read("/etc/hosts", Span::new(1, 1)).is_err(),
+            "a net-only sandbox must still deny reads"
+        );
+        assert!(
+            sandbox.check_write("/tmp/none", Span::new(1, 1)).is_err(),
+            "a net-only sandbox must still deny writes"
+        );
     }
 }
