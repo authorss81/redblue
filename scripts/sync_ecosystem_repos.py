@@ -1469,6 +1469,13 @@ PY
     }
 
     sweep_scratch
+    if [ "${build_rc:-0}" -ne 0 ] && grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
+        log "DEFERRED_QUOTA: build hit quota/rate limit; skipping gate/review on exhausted VM to checkpoint WIP and respawn immediately."
+        mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
+        stop_checkpoint_loop 1
+        trap - EXIT INT TERM
+        return 1
+    fi
     log "[GATE 1] Running delta verification gate for $target_name..."
     local gate_ok=0
     "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO" && gate_ok=1 || gate_ok=0
@@ -3587,7 +3594,7 @@ def nightly_sweep_yml(ops_repo: str, target_repo: str, track: str) -> str:
 
             if [ -n "$(find "$TDIR/tests" -maxdepth 1 \( -name '*.rbl' -o -name '*.redblue' -o -name '*.rb' \) 2>/dev/null)" ]; then
               echo "--- Verifying $NAME ---"
-              if ! ops-core/verify.sh "$NAME" target-repo > /tmp/verify_$$.log 2>&1; then
+              if ! timeout 180 ops-core/verify.sh "$NAME" target-repo > /tmp/verify_$$.log 2>&1; then
                 cat /tmp/verify_$$.log
                 FAILED+=("$NAME")
                 ERRLOG=$(grep -E "FAILED|Error|Expected|Actual|panic|error:" /tmp/verify_$$.log | tail -n 20 | head -c 2500 || true)
