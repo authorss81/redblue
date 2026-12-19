@@ -38,7 +38,7 @@ components it would consume, with the reason each is or is not reusable.
 | AST-to-bytecode lowering | `src/bytecode/codegen.rs:32` (`compile`) | **Yes as the first IR**, with a caveat: it deliberately emits names, not slots (`src/bytecode/codegen.rs:7`). A backend needs a later name-resolution pass. |
 | Opcode set | `src/bytecode/opcode.rs:60` (`Opcode`), `src/bytecode/opcode.rs:294` (`from_byte`), `src/bytecode/opcode.rs:305` (`name`) | **Yes.** The opcode bytes are stable and documented; a backend can translate the same instruction stream. |
 | Chunk, block, instruction and constant types | `src/bytecode/format.rs:244` (`Chunk`), `src/bytecode/format.rs:222` (`Block`), `src/bytecode/format.rs:158` (`Instruction`), `src/bytecode/format.rs:111` (`Constant`) | **Yes.** This is the in-memory IR a backend would translate. |
-| Encoder and decoder | `src/bytecode/format.rs:290` (`encode`), `src/bytecode/format.rs:308` (`decode`), version at `src/bytecode/format.rs:81` | **Yes, but should be left alone for the first backend.** The decoder is strict about the version and refuses anything it does not know. |
+| Encoder and decoder | `src/bytecode/format.rs:296` (`encode`), `src/bytecode/format.rs:314` (`decode`), version at `src/bytecode/format.rs:87` | **Yes, but should be left alone for the first backend.** The decoder is strict about the version and refuses anything it does not know. |
 | Disassembler | `src/bytecode/disasm.rs:102` (`render`), `src/bytecode/disasm.rs:35` (`render_compact`) | **Yes.** It is a pure function of a chunk and is useful for differential testing the backend's input. |
 | Bytecode VM | `src/bytecode/vm.rs:853` (`BytecodeVm`), `src/bytecode/vm.rs:1336` (`run`), `src/bytecode/vm.rs:4371` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
 | Tree-walking VM | `src/interpreter.rs:460` (`Vm`), `src/interpreter.rs:1931` (`run`), `src/interpreter.rs:2043` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
@@ -58,7 +58,7 @@ lookups.
 
 A realistic first backend has this pipeline:
 
-1. **Read the existing IR.** Decode `.rbc` version 6 (`src/bytecode/format.rs:81`)
+1. **Read the existing IR.** Decode `.rbc` version 6 (`src/bytecode/format.rs:87`)
    or take a `Chunk` in memory.
 2. **Build a control-flow graph.** Bytecode jumps are block-local
    (`docs/BYTECODE.md` block section), but a function is still a block tree and a
@@ -177,15 +177,15 @@ be written down and tested, not assumed.
 
 ### 7. The `.rbc` format is a compatibility contract
 
-`FORMAT_VERSION` is 6 (`src/bytecode/format.rs:81`). The decoder refuses any
-other version (`src/bytecode/format.rs:308`), and the format rules say a byte
+`FORMAT_VERSION` is 6 (`src/bytecode/format.rs:87`). The decoder refuses any
+other version (`src/bytecode/format.rs:314`), and the format rules say a byte
 value already written never changes while any semantic change bumps the version
 (`docs/BYTECODE.md:22`). `rb dis` prints the version in its banner
 (`src/bytecode/disasm.rs:107`).
 
 **Cost:** a first backend should consume version 6 unchanged. If it needs slot
-annotations, type feedback, a different closure layout, or new opcodes, that is a
-new format version, a decoder change, a `docs/BYTECODE.md` change, a
+annotations, type feedback, a different closure layout, or opcodes that change
+what an existing byte means, that is a new format version, a decoder change, a `docs/BYTECODE.md` change, a
 disassembler change, and new tests that old files are still refused or still
 read as the rules say. Keeping native-only metadata in a side table avoids that
 cost but adds a second source of truth.
@@ -246,7 +246,7 @@ A first backend should **read version 6 unchanged**. That has three consequences
 1. **No format bump is required for execution.** The backend consumes the same
    `Chunk`, `Block`, `Instruction` and `Constant` values the VM consumes
    (`src/bytecode/format.rs:244`, `src/bytecode/format.rs:222`, `src/bytecode/format.rs:158`, `src/bytecode/format.rs:111`). `FORMAT_VERSION`
-   stays 6 (`src/bytecode/format.rs:81`).
+   stays 6 (`src/bytecode/format.rs:87`).
 2. **`rb dis` is unaffected.** It is a pure function of a chunk and its banner
    prints the format version (`src/bytecode/disasm.rs:102`, `src/bytecode/disasm.rs:107`). If the
    backend adds no opcodes and no operand meanings, the disassembly of an
@@ -388,5 +388,5 @@ study. The deferral is wrong if any of them becomes true.
 - **Not part of this phase:** any code generator, any new dependency, any
   format change, any OS or GPU work.
 - **Review note:** the opening line of `docs/BYTECODE.md` now states "Format
-  version: 6", matching `src/bytecode/format.rs:81` and `docs/BYTECODE.md:56`.
+  version: 6", matching `src/bytecode/format.rs:87` and `docs/BYTECODE.md:56`.
   Phase 130 corrected the former version-4 sentence and added a guard test.

@@ -69,6 +69,15 @@ set G_BYTES to []
 // emptied by the function that fills it and read there.
 set G_TOKENS to []
 set G_PATCHED to []
+// The drop pass's scratch lists: candidates, loops, the plan, the rewoven code
+// and its offset map. They belong to the whole compilation only because a
+// function's binding is program-wide; each is emptied where it is filled.
+set G_DROPS_CANDIDATES to []
+set G_DROPS_LOOPS to []
+set G_DROPS_PLAN to []
+set G_DROPS_OUT to []
+set G_DROPS_POSITIONS to []
+set G_DROPS_FINAL to []
 // The number of binary nodes `fold_num` actually folded this compilation. An
 // optional third argument writes it to a file so the self-host test can pin
 // that folding a left-deep chain is linear rather than quadratic; the
@@ -2603,7 +2612,197 @@ to compile_block(body, kind, name, arity, params, depth, code_start, jumps_start
     set G_CODE to compile_block_code[1]
     set G_JUMPS to compile_block_jumps[1]
     set G_BLOCKS to outer_blocks
-    give back {k: kind, n: name, a: arity, ps: params, code: apply_patches(compile_block_code[0], compile_block_jumps[0], code_start), b: compile_block_own_blocks}
+    set compile_block_patched to apply_patches(compile_block_code[0], compile_block_jumps[0], code_start)
+    set compile_block_final to insert_drops(compile_block_patched, kind, params, name)
+    give back {k: kind, n: name, a: arity, ps: params, code: compile_block_final, b: compile_block_own_blocks}
+end
+
+// Phase 156. A `DROP` (opcode 50) releases a local binding at its last use
+// rather than leaving it for frame teardown. The rules are the ones in
+// `src/bytecode/codegen.rs`'s `insert_drops`: only a parameter, a catch name or
+// a loop's own variable is a candidate, a drop moves past anything that can
+// capture the enclosing scope or observe it from a handler block, and only a
+// loop's own variable may drop inside that loop because its header `STORE`
+// binds it again on the next turn.
+to insert_drops(code, kind, params, name)
+    if kind is 3 then
+        give back code
+    end
+    if kind is 7 then
+        give back code
+    end
+    set G_DROPS_CANDIDATES to []
+    if kind is 1 then
+        insert_drop_params(params)
+    end
+    if kind is 2 then
+        insert_drop_params(params)
+    end
+    if kind is 5 then
+        if length(name) > 0 then
+            set insert_drops_catch_key to intern_lookup(name)
+            if insert_drops_catch_key >= 0 then
+                append("G_DROPS_CANDIDATES", insert_drops_catch_key)
+            end
+        end
+    end
+    insert_drop_loop_headers(code)
+    set insert_drops_sorted to sort(G_DROPS_CANDIDATES)
+    set insert_drops_keys to []
+    set insert_drops_previous to -1
+    for each each_key in insert_drops_sorted
+        if each_key is not insert_drops_previous then
+            append("insert_drops_keys", each_key)
+            set insert_drops_previous to each_key
+        end
+    end
+    if length(insert_drops_keys) is 0 then
+        give back code
+    end
+    set insert_drops_barrier to 0
+    set insert_drops_i to 0
+    while insert_drops_i < length(code)
+        set insert_drops_opcode to code[insert_drops_i].o
+        if insert_drops_opcode is 38 then
+            set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+        end
+        if insert_drops_opcode is 39 then
+            set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+        end
+        if insert_drops_opcode is 40 then
+            set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+        end
+        if insert_drops_opcode is 44 then
+            set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+        end
+        if insert_drops_opcode is 47 then
+            set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+        end
+        if insert_drops_opcode is 0 then
+            if code[insert_drops_i].a is END_TRY_MARKER then
+                set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+            end
+        end
+        set insert_drops_i to insert_drops_i + 1
+    end
+    set G_DROPS_PLAN to []
+    for each each_key in insert_drops_keys
+        set insert_drops_last_ref to -1
+        set insert_drops_i to 0
+        while insert_drops_i < length(code)
+            set insert_drops_instr to code[insert_drops_i]
+            if (insert_drops_instr.o is 3) or (insert_drops_instr.o is 4) or (insert_drops_instr.o is 46) then
+                if insert_drops_instr.a is each_key then
+                    set insert_drops_last_ref to insert_drops_i
+                end
+            end
+            set insert_drops_i to insert_drops_i + 1
+        end
+        if insert_drops_last_ref >= 0 then
+            set insert_drops_boundary to insert_drops_last_ref + 1
+            if insert_drops_barrier > insert_drops_boundary then
+                set insert_drops_boundary to insert_drops_barrier
+            end
+            set insert_drops_innermost_top to -1
+            set insert_drops_innermost_var to -1
+            for each each_loop in G_DROPS_LOOPS
+                if each_loop.t <= insert_drops_boundary then
+                    if insert_drops_boundary <= each_loop.b then
+                        if each_loop.t > insert_drops_innermost_top then
+                            set insert_drops_innermost_top to each_loop.t
+                            set insert_drops_innermost_var to each_loop.v
+                        end
+                    end
+                end
+            end
+            set insert_drops_keep to yes
+            if insert_drops_innermost_top >= 0 then
+                if insert_drops_innermost_var is not each_key then
+                    set insert_drops_keep to no
+                end
+            end
+            if insert_drops_keep then
+                set insert_drops_more to yes
+                while insert_drops_more and (insert_drops_boundary < length(code))
+                    if code[insert_drops_boundary].o is 4 then
+                        set insert_drops_boundary to insert_drops_boundary + 1
+                    else
+                        set insert_drops_more to no
+                    end
+                end
+                append("G_DROPS_PLAN", {at: insert_drops_boundary, key: each_key})
+            end
+        end
+    end
+    if length(G_DROPS_PLAN) is 0 then
+        give back code
+    end
+    set G_DROPS_OUT to []
+    set G_DROPS_POSITIONS to []
+    set insert_drops_i to 0
+    while insert_drops_i <= length(code)
+        append("G_DROPS_POSITIONS", length(G_DROPS_OUT))
+        for each each_drop in G_DROPS_PLAN
+            if each_drop.at is insert_drops_i then
+                set insert_drops_line to 0
+                if insert_drops_i > 0 then
+                    set insert_drops_line to code[insert_drops_i - 1].l
+                end
+                append("G_DROPS_OUT", {o: 50, a: each_drop.key, x: 0, l: insert_drops_line})
+            end
+        end
+        if insert_drops_i < length(code) then
+            append("G_DROPS_OUT", code[insert_drops_i])
+        end
+        set insert_drops_i to insert_drops_i + 1
+    end
+    set G_DROPS_FINAL to []
+    for each each_instr in G_DROPS_OUT
+        set insert_drops_target to each_instr.a
+        if (each_instr.o is 34) or (each_instr.o is 35) or (each_instr.o is 49) then
+            set insert_drops_target to G_DROPS_POSITIONS[each_instr.a]
+        end
+        append("G_DROPS_FINAL", {o: each_instr.o, a: insert_drops_target, x: each_instr.x, l: each_instr.l})
+    end
+    give back G_DROPS_FINAL
+end
+
+to insert_drop_params(params)
+    for each each_param in params
+        set insert_drop_params_key to intern_lookup(each_param)
+        if insert_drop_params_key >= 0 then
+            append("G_DROPS_CANDIDATES", insert_drop_params_key)
+        end
+    end
+end
+
+to insert_drop_loop_headers(code)
+    set G_DROPS_LOOPS to []
+    set insert_drop_loop_headers_i to 0
+    while insert_drop_loop_headers_i < length(code)
+        set insert_drop_loop_headers_instr to code[insert_drop_loop_headers_i]
+        if (insert_drop_loop_headers_instr.o is 34) or (insert_drop_loop_headers_instr.o is 35) then
+            if insert_drop_loop_headers_instr.a < insert_drop_loop_headers_i then
+                set insert_drop_loop_headers_top to insert_drop_loop_headers_instr.a
+                set insert_drop_loop_headers_var to -1
+                if code[insert_drop_loop_headers_top].o is 4 then
+                    set insert_drop_loop_headers_var to code[insert_drop_loop_headers_top].a
+                end
+                append("G_DROPS_LOOPS", {t: insert_drop_loop_headers_top, b: insert_drop_loop_headers_i, v: insert_drop_loop_headers_var})
+                if insert_drop_loop_headers_var >= 0 then
+                    append("G_DROPS_CANDIDATES", insert_drop_loop_headers_var)
+                end
+            end
+        end
+        set insert_drop_loop_headers_i to insert_drop_loop_headers_i + 1
+    end
+end
+
+to insert_drops_later(current, candidate)
+    if candidate > current then
+        give back candidate
+    end
+    give back current
 end
 
 // `xs` from `start` on, and `xs` without them: what a block being compiled in
@@ -2698,6 +2897,24 @@ to apply_patches(code, patches, start)
         set apply_patches_i to apply_patches_i + 1
     end
     give back G_PATCHED
+end
+
+// The pool index `raw` already has, or `-1` when it has none. The drop pass asks
+// this rather than `intern`: a name it has not seen is one it cannot drop, and
+// interning it would add a constant the reference bytes do not have.
+to intern_lookup(raw)
+    intern_init()
+    set intern_lookup_bucket to intern_hash(raw) mod INTERN_BUCKETS
+    set intern_lookup_chain to G_INTERN_BUCKETS[intern_lookup_bucket]
+    set intern_lookup_found to -1
+    set intern_lookup_i to 0
+    while intern_lookup_i < length(intern_lookup_chain)
+        if G_INTERN[intern_lookup_chain[intern_lookup_i]].k is raw then
+            set intern_lookup_found to G_INTERN[intern_lookup_chain[intern_lookup_i]].n
+        end
+        set intern_lookup_i to intern_lookup_i + 1
+    end
+    give back intern_lookup_found
 end
 
 // The intern table. A name used a hundred times is one entry, so the pool is
