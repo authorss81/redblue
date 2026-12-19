@@ -1190,6 +1190,10 @@ def main() -> int:
                 f"worker incidents in {_slug} (last {_r.get('hours')}h, {_r.get('runs_scanned')} runs): {_bad}"
             )
     for label, detail in (("rb-packages", pkgs_ph), ("rb-apps", apps_ph), ("rbos", rbos_ph), ("rean", rean_ph)):
+        _counts = detail.get("counts") or {}
+        for _st in ("needs_human", "blocked_infra", "blocked_permanent"):
+            if _counts.get(_st, 0) > 0:
+                regressions_detected.append(f"{label} has {_counts[_st]} {_st} phase(s)")
         if detail.get("duplicate_target_concurrency"):
             regressions_detected.append(
                 f"two workers on one target in {label}: {detail['duplicate_target_concurrency']}"

@@ -1071,7 +1071,7 @@ for p in data.get("phases", []):
         phase_title = p.get("title") or ""
         if inc_attempt == "inc_attempt":
             attempts += 1
-            if attempts >= 3 and status == "pending":
+            if attempts >= 9 and status == "pending":
                 status = "needs_human"
         elif inc_attempt == "inc_defer":
             # An infra deferral is a model/provider problem, not a defect in the
@@ -1583,7 +1583,7 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
     else
         local end_fp
         end_fp="$(tree_fingerprint)"
-        if [ "${build_rc:-0}" -ne 0 ] && [ "$gate_ok" -eq 0 ] && [ "$end_fp" = "${start_fp:-}" ]; then
+        if { [ "${build_rc:-0}" -ne 0 ] && [ "$gate_ok" -eq 0 ] && [ "$end_fp" = "${start_fp:-}" ]; } || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
             log "DEFERRED_INFRA: All models exhausted with no workspace changes; recording infra deferral."
             mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
         else
