@@ -45,7 +45,11 @@ use crate::value::{Fields, Shared, Value, ValueKind, ValueKindOption};
 /// is a file in the same in-memory filesystem `files.write` writes to, so a
 /// program that writes a module and then imports it works. A `std::fs` read
 /// would compile, pass every native test, and fail there.
-pub fn module_program(path: &str) -> Result<Program> {
+pub fn module_program(path: &str, span: Span) -> Result<Program> {
+    // An `import` reads a file on the program's behalf, so it needs the read
+    // capability exactly as `files.read` does, and a refusal is reported at
+    // the `import` that reached the file.
+    crate::capability::check_read(path, span)?;
     let source = crate::vfs::read_to_string(path)
         .map_err(|e| Error::Io(format!("Cannot load module '{}': {}", path, e)))?;
 
@@ -3436,6 +3440,10 @@ fn decimal_argument(span: Span, name: &str, args: &[Value]) -> Result<crate::dec
 /// that a bytecode `CALL` and a tree-walked call cannot drift apart: there is
 /// one implementation and both answer from it.
 pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    // The capability sandbox is enforced here, at the one dispatch point both
+    // engines call, so a builtin that reads, writes or reaches the network is
+    // covered without a second table the VM could disagree with.
+    crate::capability::guard(name, args, span)?;
     if let Some(value) = crate::statistics::builtin(span, name, args)? {
         return Ok(Some(value));
     }

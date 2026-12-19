@@ -1,0 +1,1169 @@
+//! Capability-based sandboxing for `rb run`.
+//!
+//! A Redblue program has always had the host's ambient authority: `files.write`
+//! writes anywhere the process can, `network.get` reaches anywhere the network
+//! reaches, and an `import` reads whatever module file the search finds. That is
+//! the right default for a program its author runs, and it is the wrong default
+//! for code the author did not write — a third-party package, a downloaded
+//! script, a tool run from a pipeline.
+//!
+//! `rb run` therefore accepts four capability flags, one per authority the
+//! runtime can exercise on a program's behalf:
+//!
+//! | Flag | Authority |
+//! |---|---|
+//! | `--allow-read[=<path>]` | reading files, listing paths, importing modules |
+//! | `--allow-write[=<path>]` | writing, appending, deleting, copying, renaming |
+//! | `--allow-net` | `network.get` and `network.post` |
+//! | `--allow-env` | the process environment (accepted for forward compatibility; no shipped builtin reads it yet, so the flag alone leaves compatibility mode on) |
+//!
+//! A bare flag grants the whole capability. `--allow-read=<path>` and
+//! `--allow-write=<path>` grant it only inside `<path>`, and may be repeated to
+//! grant several roots. A scoped grant refuses every `..` segment rather than
+//! folding it in text: a lexical fold hides a `..` that the filesystem resolves
+//! against a symbolic link's target, which is how `root/link/../secret` leaves
+//! the root. Scoped paths are canonicalized so a symbolic link inside a granted
+//! root cannot reach outside it either: a scope that could be escaped by
+//! spelling or by a link is not a scope.
+//!
+//! **Default compatibility mode.** With no capability flag at all the sandbox is
+//! inactive and every call behaves exactly as it did before this module existed.
+//! A sandbox is only installed when the caller asks for one, so an existing
+//! program, example, test or module keeps its ambient authority and nothing in
+//! the corpus changes behaviour.
+//!
+//! A denied call fails with a catchable `Runtime` error whose message begins
+//! `PermissionError:` and names the capability it wanted and the flag that would
+//! grant it, so a program that catches errors can report the denial itself.
+
+use std::path::{Component, Path};
+use std::sync::Mutex;
+
+use crate::error::{Error, Result, Span};
+use crate::value::Value;
+
+/// One authority the runtime can exercise for a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capability {
+    /// Reading a file, listing a directory, or loading an imported module.
+    Read,
+    /// Writing, appending, deleting, copying or renaming a file.
+    Write,
+    /// Reaching the network.
+    Net,
+    /// Reading the process environment.
+    Env,
+}
+
+impl Capability {
+    /// The name the denial message and the flag are built from.
+    pub fn name(self) -> &'static str {
+        match self {
+            Capability::Read => "read",
+            Capability::Write => "write",
+            Capability::Net => "net",
+            Capability::Env => "env",
+        }
+    }
+
+    /// The flag that grants this capability.
+    pub fn flag(self) -> &'static str {
+        match self {
+            Capability::Read => "--allow-read",
+            Capability::Write => "--allow-write",
+            Capability::Net => "--allow-net",
+            Capability::Env => "--allow-env",
+        }
+    }
+}
+
+/// What one capability was granted.
+///
+/// `Denied` is the state every capability starts in once a sandbox exists;
+/// `All` is a bare `--allow-<capability>`; `Paths` is the set of roots one or
+/// more `--allow-<capability>=<path>` flags named.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    Denied,
+    All,
+    Paths(Vec<String>),
+}
+
+impl Scope {
+    /// Adds one grant. `path` is the text after `=` and is absent for a bare
+    /// flag.
+    fn grant(&mut self, flag: &str, path: Option<&str>) -> std::result::Result<(), String> {
+        match path {
+            None => {
+                *self = Scope::All;
+                Ok(())
+            }
+            Some("") => Err(format!(
+                "`{flag}=` needs a path after `=`, as in `{flag}=data`"
+            )),
+            Some(path) => {
+                // A bare grant already allows every path, so a later scoped
+                // grant changes nothing — including when its path cannot be
+                // resolved. Check that before resolving, or
+                // `--allow-read --allow-read=<unresolvable>` would fail a run
+                // over a grant that is a no-op.
+                if *self == Scope::All {
+                    return Ok(());
+                }
+                // `path.resolve` is lexical: it makes the grant absolute and
+                // folds `.` without consulting the filesystem, so a grant for a
+                // directory that does not exist yet still scopes the writes that
+                // create it. The resolved root is then canonicalized where it
+                // exists so every later comparison is against the real path.
+                let resolved = crate::path::resolve(path)
+                    .map_err(|error| format!("`{flag}={path}` cannot be resolved: {error}"))?;
+                let resolved = canonicalize_for_scope(&resolved)
+                    .map_err(|error| format!("`{flag}={path}` cannot be resolved: {error}"))?;
+                match self {
+                    Scope::Paths(roots) => {
+                        if !roots.contains(&resolved) {
+                            roots.push(resolved);
+                        }
+                        Ok(())
+                    }
+                    _ => {
+                        *self = Scope::Paths(vec![resolved]);
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The set of capabilities one `rb run` was granted.
+///
+/// A `Sandbox` is inert data: it answers whether a capability is held, and the
+/// free functions in this module consult the installed one. That split is what
+/// lets a test check the rules without touching process-global state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sandbox {
+    read: Scope,
+    write: Scope,
+    net: bool,
+    env: bool,
+}
+
+impl Sandbox {
+    /// An empty sandbox: no capability is granted.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Grants what one `--allow-*` flag names.
+    ///
+    /// `--allow-read` and `--allow-write` take an optional `=<path>`; the other
+    /// two take no path, because "the network" and "the environment" are not
+    /// hierarchies a prefix can scope.
+    pub fn grant(&mut self, flag: &str) -> std::result::Result<(), String> {
+        let (name, path) = match flag.split_once('=') {
+            Some((name, path)) => (name, Some(path)),
+            None => (flag, None),
+        };
+        match name {
+            "--allow-read" => self.read.grant(name, path),
+            "--allow-write" => self.write.grant(name, path),
+            "--allow-net" => self.flag_without_path(name, path).map(|()| self.net = true),
+            "--allow-env" => self.flag_without_path(name, path).map(|()| self.env = true),
+            _ => Err(format!(
+                "`{flag}` is not a capability flag; `rb run` accepts --allow-read, \
+                 --allow-write, --allow-net, --allow-env and --profile"
+            )),
+        }
+    }
+
+    fn flag_without_path(&self, flag: &str, path: Option<&str>) -> std::result::Result<(), String> {
+        match path {
+            None => Ok(()),
+            Some(_) => Err(format!(
+                "`{flag}` grants the whole capability and takes no path; \
+                 use `{flag}` on its own"
+            )),
+        }
+    }
+
+    /// Whether no capability that the runtime can exercise was granted.
+    ///
+    /// `--allow-env` alone does not count: no shipped builtin reads the
+    /// process environment, so granting it guards nothing and must leave the
+    /// run in compatibility mode rather than switching it to deny-by-default
+    /// and silently removing filesystem and network access. Add `self.env`
+    /// here when the first environment-reading builtin ships.
+    pub fn is_empty(&self) -> bool {
+        self.read == Scope::Denied && self.write == Scope::Denied && !self.net
+    }
+
+    /// Whether reading `path` is inside what was granted.
+    pub fn check_read(&self, path: &str, span: Span) -> Result<()> {
+        self.require_path(Capability::Read, &self.read, "files.read", path, span)
+    }
+
+    /// Whether reading `path` on behalf of `call` is inside what was granted.
+    pub fn check_read_call(&self, call: &str, path: &str, span: Span) -> Result<()> {
+        self.require_path(Capability::Read, &self.read, call, path, span)
+    }
+
+    /// Whether writing `path` is inside what was granted.
+    pub fn check_write(&self, path: &str, span: Span) -> Result<()> {
+        self.require_path(Capability::Write, &self.write, "files.write", path, span)
+    }
+
+    /// Whether writing `path` on behalf of `call` is inside what was granted.
+    pub fn check_write_call(&self, call: &str, path: &str, span: Span) -> Result<()> {
+        self.require_path(Capability::Write, &self.write, call, path, span)
+    }
+
+    /// Whether the network may be reached.
+    pub fn check_net(&self, call: &str, span: Span) -> Result<()> {
+        if self.net {
+            Ok(())
+        } else {
+            Err(denied(call, Capability::Net, span))
+        }
+    }
+
+    /// Whether the process environment may be read.
+    pub fn check_env(&self, call: &str, span: Span) -> Result<()> {
+        if self.env {
+            Ok(())
+        } else {
+            Err(denied(call, Capability::Env, span))
+        }
+    }
+
+    fn require_path(
+        &self,
+        capability: Capability,
+        scope: &Scope,
+        call: &str,
+        path: &str,
+        span: Span,
+    ) -> Result<()> {
+        match scope {
+            Scope::All => Ok(()),
+            Scope::Denied => Err(denied(call, capability, span)),
+            Scope::Paths(roots) => {
+                let resolved = match lexical_absolute(path) {
+                    Ok(resolved) => resolved,
+                    Err(PathFailure::ParentDir) => {
+                        return Err(Error::Runtime(
+                            format!(
+                                "PermissionError: {call} cannot access '{path}': a scoped \
+                                 grant never accepts a '..' segment, because a '..' can \
+                                 leave the granted directory through a symbolic link; name \
+                                 the file inside the granted directory instead"
+                            ),
+                            span,
+                        ));
+                    }
+                    Err(PathFailure::Unresolvable(message)) => {
+                        return Err(Error::Runtime(
+                            format!("PermissionError: {call} cannot access '{path}': {message}"),
+                            span,
+                        ));
+                    }
+                };
+                let real = canonicalize_for_scope(&resolved).map_err(|error| {
+                    Error::Runtime(
+                        format!(
+                            "PermissionError: {call} cannot access '{path}': its real path \
+                             cannot be resolved: {error}"
+                        ),
+                        span,
+                    )
+                })?;
+                if roots.iter().any(|root| Path::new(&real).starts_with(root)) {
+                    Ok(())
+                } else {
+                    Err(Error::Runtime(
+                        format!(
+                            "PermissionError: {call} cannot access '{path}': it is outside the \
+                             paths granted by {}=<path>; run with {}=<the directory it is in>",
+                            capability.flag(),
+                            capability.flag()
+                        ),
+                        span,
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// The message a denied capability produces.
+fn denied(call: &str, capability: Capability, span: Span) -> Error {
+    Error::Runtime(
+        format!(
+            "PermissionError: {call} requires the \"{}\" capability; run with {}",
+            capability.name(),
+            capability.flag()
+        ),
+        span,
+    )
+}
+
+/// Why a requested path could not be made absolute for a scoped check.
+enum PathFailure {
+    /// The path climbs with a `..` component.
+    ParentDir,
+    /// The path resolver refused the spelling and gave its own message.
+    Unresolvable(String),
+}
+
+/// `path` made absolute with `.` removed.
+///
+/// A scoped grant is a root, so a requested path that climbs with `..` is
+/// refused before it is folded. Folding `..` in text is unsafe even when the
+/// fold stays inside the root: `root/link/../secret` folds to `root/secret`,
+/// but the filesystem resolves the `..` against the target of `link`, which
+/// may be outside the root. The rule is therefore "no `..` segment inside a
+/// scoped grant", and the refusal says exactly that rather than claiming this
+/// particular path escaped. A resolver refusal is kept separate so its own
+/// message is surfaced rather than being reported as a `..` segment the path
+/// lacks.
+fn lexical_absolute(path: &str) -> std::result::Result<String, PathFailure> {
+    if Path::new(path)
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(PathFailure::ParentDir);
+    }
+    crate::path::resolve(path)
+        .map_err(|error| PathFailure::Unresolvable(format!("it cannot be resolved: {error}")))
+}
+
+/// The real absolute path `path` names, following symbolic links in every
+/// component that exists, with any nonexistent tail kept as given.
+///
+/// A scoped capability must compare real paths rather than lexical spellings:
+/// a link inside a granted root that points outside it would otherwise pass the
+/// prefix compare and let the filesystem follow the link out. The longest
+/// existing prefix is canonicalized and a nonexistent tail is appended, so a
+/// path that is about to be created is still scoped.
+#[cfg(not(target_arch = "wasm32"))]
+fn canonicalize_for_scope(path: &str) -> std::io::Result<String> {
+    fn canonicalize(path: &Path, depth: usize) -> std::io::Result<std::path::PathBuf> {
+        if depth > 40 {
+            return Err(std::io::Error::other("too many levels of symbolic links"));
+        }
+        match std::fs::canonicalize(path) {
+            Ok(canonical) => Ok(canonical),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(path) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        let target = std::fs::read_link(path)?;
+                        let joined = if target.is_absolute() {
+                            target
+                        } else {
+                            path.parent().unwrap_or_else(|| Path::new("")).join(target)
+                        };
+                        let normalized = crate::path::normalize(&joined.to_string_lossy());
+                        canonicalize(Path::new(&normalized), depth + 1)
+                    }
+                    Ok(_) => {
+                        let Some(parent) = path.parent() else {
+                            return Err(error);
+                        };
+                        let Some(name) = path.file_name() else {
+                            return Err(error);
+                        };
+                        canonicalize(parent, depth + 1).map(|parent| parent.join(name))
+                    }
+                    Err(meta_error) if meta_error.kind() == std::io::ErrorKind::NotFound => {
+                        let Some(parent) = path.parent() else {
+                            return Err(error);
+                        };
+                        let Some(name) = path.file_name() else {
+                            return Err(error);
+                        };
+                        canonicalize(parent, depth + 1).map(|parent| parent.join(name))
+                    }
+                    Err(meta_error) => Err(meta_error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+    canonicalize(Path::new(path), 0).map(|path| path.to_string_lossy().into_owned())
+}
+
+/// On WebAssembly there is no host filesystem or symlink to resolve.
+#[cfg(target_arch = "wasm32")]
+fn canonicalize_for_scope(path: &str) -> std::io::Result<String> {
+    Ok(path.to_string())
+}
+
+/// Where the installed sandbox lives.
+///
+/// One process runs one program, and the CLI installs the sandbox the flags
+/// describe before the program starts. `None` is compatibility mode: no sandbox
+/// was asked for, so every call is allowed. It is a mutex rather than a
+/// thread-local because a program executes on the isolated thread the VM sizes
+/// for its call-depth limit, not on the thread that parsed the flags.
+static SANDBOX: Mutex<Option<Sandbox>> = Mutex::new(None);
+
+/// Installs `sandbox` as the one this process enforces.
+pub fn install(sandbox: Sandbox) {
+    *SANDBOX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sandbox);
+}
+
+/// Removes and answers the installed sandbox, if any.
+///
+/// A caller that installs a sandbox of its own — a test, or a future embedding
+/// that runs one program inside another — reads the previous one here and hands
+/// it back to [`restore`], so the process ends in the state it started in.
+pub fn take() -> Option<Sandbox> {
+    SANDBOX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
+/// Puts back what [`take`] answered.
+pub fn restore(previous: Option<Sandbox>) {
+    *SANDBOX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = previous;
+}
+
+/// The installed sandbox, if one is installed.
+fn installed() -> Option<Sandbox> {
+    SANDBOX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Whether a sandbox is in force.
+pub fn is_active() -> bool {
+    installed().is_some()
+}
+
+/// Refuses reading `path` when the installed sandbox does not grant it.
+///
+/// Used at the import boundary, where the call a reader sees is the `import`
+/// itself rather than a `files.*` builtin.
+pub fn check_read(path: &str, span: Span) -> Result<()> {
+    match installed() {
+        Some(sandbox) => sandbox.check_read_call("import", path, span),
+        None => Ok(()),
+    }
+}
+
+/// Refuses writing `path` when the installed sandbox does not grant it.
+pub fn check_write(path: &str, span: Span) -> Result<()> {
+    match installed() {
+        Some(sandbox) => sandbox.check_write(path, span),
+        None => Ok(()),
+    }
+}
+
+/// Refuses `call` when the installed sandbox does not grant the network.
+pub fn check_net(call: &str, span: Span) -> Result<()> {
+    match installed() {
+        Some(sandbox) => sandbox.check_net(call, span),
+        None => Ok(()),
+    }
+}
+
+/// Refuses `call` when the installed sandbox does not grant the environment.
+pub fn check_env(call: &str, span: Span) -> Result<()> {
+    match installed() {
+        Some(sandbox) => sandbox.check_env(call, span),
+        None => Ok(()),
+    }
+}
+
+/// The capability a builtin in the runtime registry needs, if it needs one.
+///
+/// This is the one table the sandbox reads. It is keyed by the registry name
+/// (`files_write`), not the spelling a program writes, because
+/// `runtime::builtin` dispatches on that name — so a builtin added
+/// without a row here is a builtin with ambient authority, and the test that
+/// walks [`crate::stdlib::BUILTIN_NAMES`] and
+/// [`crate::stdlib::MODULE_ONLY_BUILTINS`] is what keeps that from happening
+/// silently.
+#[derive(Clone, Copy)]
+enum Need {
+    /// The whole network authority.
+    Net,
+    /// Reading the path in argument `index`.
+    Read(usize),
+    /// Writing the path in argument `index`.
+    Write(usize),
+    /// Writing the path in argument `index`, except a console destination
+    /// (`stdout` or `stderr`) which names no file.
+    WriteDestination(usize),
+    /// Reading both paths named by the two arguments.
+    ReadBoth(usize, usize),
+    /// Writing both paths named by the two arguments.
+    WriteBoth(usize, usize),
+    /// Reading one path and writing another.
+    ReadWrite(usize, usize),
+}
+
+/// Every builtin the sandbox guards, with the authority it needs.
+const NEEDS: &[(&str, Need)] = &[
+    ("files_read", Need::Read(0)),
+    ("files_lines", Need::Read(0)),
+    ("files_exists", Need::Read(0)),
+    ("zip_read", Need::Read(0)),
+    ("tar_read", Need::Read(0)),
+    ("files_write", Need::Write(0)),
+    ("files_append", Need::Write(0)),
+    ("files_delete", Need::Write(0)),
+    ("files_create_exclusive", Need::Write(0)),
+    ("files_try_lock", Need::Write(0)),
+    ("bytes_write", Need::Write(0)),
+    ("zip_write", Need::Write(0)),
+    ("tar_write", Need::Write(0)),
+    ("logging_set_destination", Need::WriteDestination(0)),
+    ("files_rename", Need::WriteBoth(0, 1)),
+    ("files_copy", Need::ReadWrite(0, 1)),
+    ("path_list", Need::Read(0)),
+    ("path_realpath", Need::Read(0)),
+    ("path_readlink", Need::Read(0)),
+    ("path_same_file", Need::ReadBoth(0, 1)),
+    ("path_lstat", Need::Read(0)),
+    ("network_get", Need::Net),
+    ("network_post", Need::Net),
+];
+
+/// The capability a registry builtin needs, or `None` when it needs none.
+fn need(name: &str) -> Option<(Need, String)> {
+    let &(_, need) = NEEDS.iter().find(|(candidate, _)| *candidate == name)?;
+    // The dotted spelling a program writes, so the denial names the call the
+    // reader can find rather than the registry's underscore form.
+    let call = match name.split_once('_') {
+        Some((module, _member)) => format!("{}.{}", module, &name[module.len() + 1..]),
+        None => name.to_string(),
+    };
+    Some((need, call))
+}
+
+/// Enforces the sandbox for one builtin call.
+///
+/// Called once at the top of `runtime::builtin`, so both engines — the
+/// tree-walking interpreter and the bytecode VM — pass through it: neither has a
+/// second dispatch table a capability could be missing from.
+///
+/// A call whose path argument is not text is left to the builtin: it will refuse
+/// the argument by type, which is the better error, and a permission check is
+/// not a type check.
+pub fn guard(name: &str, args: &[Value], span: Span) -> Result<()> {
+    match installed() {
+        Some(sandbox) => guard_with(&sandbox, name, args, span),
+        None => Ok(()),
+    }
+}
+
+/// [`guard`] against an explicit sandbox, so the rules are testable without
+/// installing process-global state.
+fn guard_with(sandbox: &Sandbox, name: &str, args: &[Value], span: Span) -> Result<()> {
+    let Some((need, call)) = need(name) else {
+        return Ok(());
+    };
+    let path = |index: usize| args.get(index).and_then(crate::path::text_of);
+    match need {
+        Need::Net => sandbox.check_net(&call, span),
+        Need::Read(index) => match path(index) {
+            Some(path) => sandbox.check_read_call(&call, path, span),
+            None => Ok(()),
+        },
+        Need::Write(index) => match path(index) {
+            Some(path) => sandbox.check_write_call(&call, path, span),
+            None => Ok(()),
+        },
+        Need::ReadBoth(first, second) => {
+            if let Some(path) = path(first) {
+                sandbox.check_read_call(&call, path, span)?;
+            }
+            match path(second) {
+                Some(path) => sandbox.check_read_call(&call, path, span),
+                None => Ok(()),
+            }
+        }
+        Need::WriteDestination(index) => match path(index) {
+            Some(destination) if destination == "stdout" || destination == "stderr" => Ok(()),
+            Some(path) => sandbox.check_write_call(&call, path, span),
+            None => Ok(()),
+        },
+        Need::WriteBoth(first, second) => {
+            if let Some(path) = path(first) {
+                sandbox.check_write_call(&call, path, span)?;
+            }
+            match path(second) {
+                Some(path) => sandbox.check_write_call(&call, path, span),
+                None => Ok(()),
+            }
+        }
+        Need::ReadWrite(read, write) => {
+            if let Some(path) = path(read) {
+                sandbox.check_read_call(&call, path, span)?;
+            }
+            match path(write) {
+                Some(path) => sandbox.check_write_call(&call, path, span),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> String {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp/capability-unit")
+            .join(tag);
+        std::fs::create_dir_all(&dir).expect("scratch directory should be creatable");
+        dir.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn edge_allow_env_is_accepted_and_inert_without_an_environment_builtin() {
+        // The language ships no builtin that reads the process environment, so
+        // `--allow-env` is accepted and parsed but guards nothing yet. The
+        // registry table must not invent a `sys_env` call to make the flag look
+        // enforced when no program can reach it.
+        assert_eq!(
+            need("sys_env").map(|(_, call)| call),
+            None,
+            "`sys_env` is not a shipped builtin, so it must not have a guard row"
+        );
+        let mut sandbox = Sandbox::new();
+        sandbox.grant("--allow-env").expect("the flag is known");
+        assert!(
+            sandbox.is_empty(),
+            "--allow-env alone grants no builtin that can run, so it must stay in compatibility mode"
+        );
+        sandbox
+            .check_env("sys.env", Span::new(1, 1))
+            .expect("the parsed env grant itself is recorded");
+    }
+
+    #[test]
+    fn edge_every_effectful_builtin_is_guarded_or_allowlisted() {
+        use crate::stdlib::{
+            is_module_only_builtin, BUILTIN_NAMES, EFFECTFUL_BUILTINS, MODULE_ONLY_BUILTINS,
+        };
+
+        // Ambient effectful builtins that deliberately have no capability row:
+        // none of them reaches the host's filesystem, network or environment.
+        // Every one is named explicitly so a new effectful builtin fails this
+        // test until it is either guarded in `NEEDS` or consciously declared
+        // ambient here. `logging_set_destination` is deliberately absent: it
+        // can name a file the logger later appends to, so it is guarded as a
+        // write.
+        const UNGUARDED_EFFECTFUL: &[&str] = &[
+            "sys_exit",
+            "time_now",
+            "time_sleep",
+            "input",
+            "console_log",
+            "console_error",
+            "console_clear",
+            "logging_debug",
+            "logging_info",
+            "logging_warn",
+            "logging_error",
+            "logging_set_level",
+            "logging_set_timestamps",
+            "logging_reset",
+            "random",
+            "random_seed",
+            "random_number",
+            "random_choice",
+            "random_shuffle",
+        ];
+
+        // Builtins audited as pure with respect to the host's filesystem,
+        // network and environment. They are listed explicitly rather than
+        // inferred from `EFFECTFUL_BUILTINS`, so walking the registry fails on
+        // any new builtin that is neither guarded nor consciously audited.
+        const PURE_BUILTINS: &[&str] = &[
+            "abs",
+            "floor",
+            "ceil",
+            "round",
+            "sqrt",
+            "pow",
+            "sin",
+            "cos",
+            "tan",
+            "log",
+            "exp",
+            "mean",
+            "median",
+            "mode",
+            "variance",
+            "standard_deviation",
+            "percentile",
+            "correlation",
+            "uppercase",
+            "lowercase",
+            "trim",
+            "split",
+            "join",
+            "contains",
+            "starts_with",
+            "ends_with",
+            "replace",
+            "length",
+            "push",
+            "append",
+            "pop",
+            "shift",
+            "keys",
+            "values",
+            "map",
+            "filter",
+            "reduce",
+            "sort",
+            "reverse",
+            "chain",
+            "zip",
+            "enumerate",
+            "product",
+            "groupby",
+            "take",
+            "skip",
+            "list_map",
+            "collections_counter",
+            "collections_count",
+            "collections_most_common",
+            "collections_defaultdict",
+            "collections_get",
+            "collections_put",
+            "collections_deque",
+            "collections_push_left",
+            "collections_push_right",
+            "collections_pop_left",
+            "collections_pop_right",
+            "collections_namedtuple",
+            "collections_field",
+            "is_number",
+            "is_text",
+            "is_list",
+            "is_record",
+            "to_text",
+            "to_number",
+            "to_list",
+            "type_of",
+            "decimal_from_text",
+            "decimal_from_number",
+            "decimal_to_text",
+            "decimal_to_number",
+            "decimal_sum",
+            "path_join",
+            "path_parent",
+            "path_filename",
+            "path_stem",
+            "path_extension",
+            "path_is_absolute",
+            "path_resolve",
+            "path_normalize",
+            "time_format",
+            "time_parse",
+            "time_unix",
+            "time_from_unix",
+            "time_date",
+            "time_datetime",
+            "time_duration",
+            "time_add_years",
+            "time_add_months",
+            "time_add_days",
+            "time_add_hours",
+            "time_add_minutes",
+            "time_add_seconds",
+            "json_parse",
+            "json_stringify",
+            "csv_parse",
+            "csv_stringify",
+            "json_parse_lines",
+            "json_stringify_lines",
+            "toml_parse",
+            "tui_frame",
+            "tui_hsplit",
+            "tui_vsplit",
+            "tui_gauge",
+            "tui_list",
+            "tui_select",
+            "tui_poll_key",
+            "matrix_zeros",
+            "matrix_ones",
+            "matrix_identity",
+            "matrix_from_lists",
+            "matrix_to_lists",
+            "matrix_shape",
+            "matrix_add",
+            "matrix_subtract",
+            "matrix_multiply",
+            "matrix_divide",
+            "matrix_scale",
+            "matrix_matmul",
+            "matrix_transpose",
+            "matrix_sum",
+            "matrix_mean",
+            "matrix_min",
+            "matrix_max",
+            "matrix_at",
+            "matrix_row",
+            "matrix_column",
+            "regex_match",
+            "regex_is_match",
+            "regex_capture",
+            "regex_replace",
+            "regex_split",
+            "expect",
+            "assert",
+            "bytes_from_text",
+            "bytes_text",
+            "base64_encode",
+            "base64_decode",
+            "hex_encode",
+            "hex_decode",
+            "hash_sha256",
+            "hash_sha512",
+            "uuid_generate",
+            "uuid_parse",
+            "sys_argv",
+            "text_wrap",
+            "text_diff",
+            "text_dedent",
+            "text_template",
+            "text_pad",
+            "text_align",
+            "text_slice",
+            "text_index_of",
+            "text_last_index_of",
+            "text_count",
+            "sys_parse",
+            "logging_level",
+        ];
+
+        let mut guarded = 0usize;
+        let mut audited = 0usize;
+        for &name in BUILTIN_NAMES.iter().chain(MODULE_ONLY_BUILTINS.iter()) {
+            if need(name).is_some() {
+                guarded += 1;
+                continue;
+            }
+            assert!(
+                UNGUARDED_EFFECTFUL.contains(&name) || PURE_BUILTINS.contains(&name),
+                "builtin `{name}` has no row in `capability::NEEDS` and is not \
+                 declared in `UNGUARDED_EFFECTFUL` or `PURE_BUILTINS`; add a \
+                 capability row or explicitly audit its ambient authority"
+            );
+            audited += 1;
+        }
+        assert!(
+            guarded >= 22,
+            "the drift walk found only {guarded} guarded builtins"
+        );
+        assert!(
+            audited >= 150,
+            "the drift walk audited only {audited} unguarded builtins"
+        );
+
+        for &name in EFFECTFUL_BUILTINS {
+            assert!(
+                BUILTIN_NAMES.contains(&name) || is_module_only_builtin(name),
+                "effectful name `{name}` is not a registered builtin"
+            );
+            assert!(
+                need(name).is_some() || UNGUARDED_EFFECTFUL.contains(&name),
+                "effectful builtin `{name}` reaches the host but has no row in \
+                 `capability::NEEDS` and is not declared ambient in `UNGUARDED_EFFECTFUL`"
+            );
+        }
+        for &name in UNGUARDED_EFFECTFUL {
+            assert!(
+                BUILTIN_NAMES.contains(&name) || is_module_only_builtin(name),
+                "`UNGUARDED_EFFECTFUL` names `{name}`, which is not a registered builtin"
+            );
+            assert!(
+                EFFECTFUL_BUILTINS.contains(&name),
+                "`UNGUARDED_EFFECTFUL` names `{name}`, which is not an effectful builtin"
+            );
+            assert!(
+                need(name).is_none(),
+                "`UNGUARDED_EFFECTFUL` lists `{name}`, but `NEEDS` already guards it"
+            );
+        }
+        for &name in PURE_BUILTINS {
+            assert!(
+                BUILTIN_NAMES.contains(&name) || is_module_only_builtin(name),
+                "`PURE_BUILTINS` names `{name}`, which is not a registered builtin"
+            );
+            assert!(
+                !EFFECTFUL_BUILTINS.contains(&name),
+                "`PURE_BUILTINS` names `{name}`, which is declared effectful"
+            );
+            assert!(
+                need(name).is_none(),
+                "`PURE_BUILTINS` lists `{name}`, but `NEEDS` already guards it"
+            );
+        }
+        for &(name, _) in NEEDS {
+            assert!(
+                BUILTIN_NAMES.contains(&name) || is_module_only_builtin(name),
+                "capability row `{name}` names no registered builtin"
+            );
+            assert!(
+                !UNGUARDED_EFFECTFUL.contains(&name) && !PURE_BUILTINS.contains(&name),
+                "capability row `{name}` is also listed as ambient"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_path_same_file_checks_both_arguments_under_a_scoped_read() {
+        let root = scratch("same-file-both");
+        let inside = format!("{root}/a.txt");
+        let sibling = format!("{root}/b.txt");
+        let mut sandbox = Sandbox::new();
+        sandbox
+            .grant(&format!("--allow-read={root}"))
+            .expect("a scoped read grant is accepted");
+
+        guard_with(
+            &sandbox,
+            "path_same_file",
+            &[Value::Text(inside.clone()), Value::Text(sibling.clone())],
+            Span::new(1, 1),
+        )
+        .expect("two paths inside the granted root must be readable");
+
+        let refusal = guard_with(
+            &sandbox,
+            "path_same_file",
+            &[
+                Value::Text(inside.clone()),
+                Value::Text("/etc/passwd".to_string()),
+            ],
+            Span::new(1, 1),
+        )
+        .expect_err("the second path outside the granted root must be refused");
+        let message = refusal.to_string();
+        assert!(
+            message.contains("PermissionError:")
+                && message.contains("path.same_file")
+                && message.contains("--allow-read"),
+            "the refusal must name the capability and the call: {message}"
+        );
+
+        assert!(
+            guard_with(
+                &sandbox,
+                "path_same_file",
+                &[Value::Text("/etc/passwd".to_string()), Value::Text(inside),],
+                Span::new(1, 1),
+            )
+            .is_err(),
+            "the first path outside the granted root must be refused too"
+        );
+    }
+
+    #[test]
+    fn edge_unresolvable_real_path_denial_names_the_capability() {
+        let root = scratch("unresolvable-real-path");
+        let file = std::path::Path::new(&root).join("not-a-dir");
+        std::fs::write(&file, "x").expect("the blocker file should be writable");
+        let path = file.join("child.txt").to_string_lossy().into_owned();
+
+        let mut sandbox = Sandbox::new();
+        sandbox
+            .grant(&format!("--allow-read={root}"))
+            .expect("a scoped read grant is accepted");
+        let refusal = sandbox
+            .check_read(&path, Span::new(1, 1))
+            .expect_err("a path through a regular file cannot be canonicalized");
+        let message = refusal.to_string();
+        assert!(
+            message.contains("PermissionError:")
+                && message.contains("its real path cannot be resolved"),
+            "every denial must carry the documented prefix: {message}"
+        );
+    }
+
+    #[test]
+    fn edge_logging_destination_needs_write_under_a_read_only_sandbox() {
+        let root = scratch("logging-destination");
+        let mut read_only = Sandbox::new();
+        read_only
+            .grant(&format!("--allow-read={root}"))
+            .expect("a scoped read grant is accepted");
+        let log_file = format!("{root}/out.log");
+        let refusal = guard_with(
+            &read_only,
+            "logging_set_destination",
+            &[Value::Text(log_file.clone())],
+            Span::new(1, 1),
+        )
+        .expect_err("naming a log file must require the write capability");
+        let message = refusal.to_string();
+        assert!(
+            message.contains("PermissionError")
+                && message.contains("\"write\"")
+                && message.contains("--allow-write"),
+            "the refusal must name the write capability and its flag: {message}"
+        );
+        // `stdout` and `stderr` name no file, so they stay available under the
+        // same read-only sandbox.
+        for console in ["stdout", "stderr"] {
+            guard_with(
+                &read_only,
+                "logging_set_destination",
+                &[Value::Text(console.to_string())],
+                Span::new(1, 1),
+            )
+            .unwrap_or_else(|error| panic!("`{console}` must not need write: {error}"));
+        }
+        // With the root granted for writing, a log file inside it is allowed.
+        let mut writer = Sandbox::new();
+        writer
+            .grant(&format!("--allow-write={root}"))
+            .expect("a scoped write grant is accepted");
+        guard_with(
+            &writer,
+            "logging_set_destination",
+            &[Value::Text(log_file)],
+            Span::new(1, 1),
+        )
+        .expect("a log file inside the granted root must be writable");
+    }
+
+    #[test]
+    fn edge_scoped_read_rejects_a_parent_dir_escape() {
+        let root = scratch("escape");
+        let mut sandbox = Sandbox::new();
+        sandbox
+            .grant(&format!("--allow-read={root}"))
+            .expect("a scoped grant is accepted");
+
+        let inside = format!("{root}/notes.txt");
+        sandbox
+            .check_read(&inside, Span::new(1, 1))
+            .expect("a path inside the granted root must be allowed");
+
+        let escape = format!("{root}/../secrets.txt");
+        let refusal = sandbox
+            .check_read(&escape, Span::new(1, 1))
+            .expect_err("a path that climbs out of the root must be refused");
+        let message = refusal.to_string();
+        assert!(
+            message.contains("PermissionError") && message.contains(".."),
+            "the refusal must name the escape: {message}"
+        );
+
+        let outside = "/etc/hosts";
+        let refusal = sandbox
+            .check_read(outside, Span::new(1, 1))
+            .expect_err("a path outside the root must be refused");
+        assert!(
+            refusal.to_string().contains("outside the paths granted"),
+            "the refusal must say the path is out of scope: {refusal}"
+        );
+    }
+
+    #[test]
+    fn edge_an_unknown_capability_flag_is_refused() {
+        let mut sandbox = Sandbox::new();
+        let refusal = sandbox
+            .grant("--allow-everything")
+            .expect_err("an unknown capability flag must be refused");
+        assert!(
+            refusal.contains("--allow-read") && refusal.contains("--allow-net"),
+            "the refusal must list the flags that exist: {refusal}"
+        );
+
+        let refusal = sandbox
+            .grant("--allow-read=")
+            .expect_err("a scoped flag with no path must be refused");
+        assert!(
+            refusal.contains("needs a path"),
+            "the refusal must say what is missing: {refusal}"
+        );
+    }
+
+    #[test]
+    fn edge_a_granted_root_is_the_root_itself_and_its_children() {
+        let root = scratch("prefix");
+        let mut sandbox = Sandbox::new();
+        sandbox
+            .grant(&format!("--allow-write={root}"))
+            .expect("a scoped grant is accepted");
+
+        for allowed in [root.clone(), format!("{root}/a/b/c.txt")] {
+            sandbox
+                .check_write(&allowed, Span::new(1, 1))
+                .expect("a granted root and its children must be writable");
+        }
+        let sibling = format!("{root}-other/file.txt");
+        assert!(
+            sandbox.check_write(&sibling, Span::new(1, 1)).is_err(),
+            "a sibling whose name shares the prefix must not be writable"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_scoped_root_refuses_a_symlink_that_leaves_it() {
+        use std::os::unix::fs::symlink;
+
+        let root = scratch("symlink-root");
+        let outside_text = scratch("symlink-outside");
+        let outside = std::path::Path::new(&outside_text);
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "leaked").expect("outside secret should be writable");
+        let link = std::path::Path::new(&root).join("escape");
+        let _ = std::fs::remove_file(&link);
+        symlink(outside, &link).expect("directory symlink should be creatable");
+
+        let mut sandbox = Sandbox::new();
+        sandbox
+            .grant(&format!("--allow-read={root}"))
+            .expect("a scoped grant is accepted");
+        let refusal = sandbox
+            .check_read(&link.join("secret.txt").to_string_lossy(), Span::new(1, 1))
+            .expect_err("a symlink leaving the granted root must be refused");
+        assert!(
+            refusal.to_string().contains("outside the paths granted"),
+            "the refusal must say the link is out of scope: {refusal}"
+        );
+
+        let mut writer = Sandbox::new();
+        writer
+            .grant(&format!("--allow-write={root}"))
+            .expect("a scoped write grant is accepted");
+        let dangling = std::path::Path::new(&root).join("dangling.txt");
+        let _ = std::fs::remove_file(&dangling);
+        let target = outside.join("created.txt");
+        symlink(&target, &dangling).expect("dangling symlink should be creatable");
+        assert!(
+            writer
+                .check_write(&dangling.to_string_lossy(), Span::new(1, 1))
+                .is_err(),
+            "a dangling symlink to an outside target must be refused"
+        );
+    }
+
+    #[test]
+    fn edge_a_bare_flag_grants_every_path() {
+        let mut sandbox = Sandbox::new();
+        sandbox.grant("--allow-read").expect("the flag is known");
+        sandbox
+            .check_read("/anywhere/at/all.txt", Span::new(1, 1))
+            .expect("a bare flag grants every path");
+    }
+}
