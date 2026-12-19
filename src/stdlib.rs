@@ -2520,6 +2520,41 @@ pub fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.contains(&name)
 }
 
+/// Every builtin whose only spelling is as a member of a module.
+///
+/// The capability table and the module-documentation drift tests walk this
+/// beside [`BUILTIN_NAMES`], because a module-only builtin is not in the flat
+/// registry even though it is still a callable builtin.
+pub const MODULE_ONLY_BUILTINS: &[&str] = &[
+    "text_wrap",
+    "text_diff",
+    "text_dedent",
+    "text_template",
+    "text_pad",
+    "text_align",
+    "text_slice",
+    "text_index_of",
+    "text_last_index_of",
+    "text_count",
+    "files_create_exclusive",
+    "files_try_lock",
+    "path_realpath",
+    "path_readlink",
+    "path_same_file",
+    "path_lstat",
+    "sys_exit",
+    "sys_parse",
+    "logging_debug",
+    "logging_info",
+    "logging_warn",
+    "logging_error",
+    "logging_set_level",
+    "logging_level",
+    "logging_set_timestamps",
+    "logging_set_destination",
+    "logging_reset",
+];
+
 /// Whether `name` is an internal builtin whose only spelling is as a member of a
 /// module.
 ///
@@ -2536,36 +2571,7 @@ pub fn is_builtin(name: &str) -> bool {
 /// bare spelling unless the program has declared that name itself, so this
 /// cannot depend on which one ran the program.
 pub fn is_module_only_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "text_wrap"
-            | "text_diff"
-            | "text_dedent"
-            | "text_template"
-            | "text_pad"
-            | "text_align"
-            | "text_slice"
-            | "text_index_of"
-            | "text_last_index_of"
-            | "text_count"
-            | "files_create_exclusive"
-            | "files_try_lock"
-            | "path_realpath"
-            | "path_readlink"
-            | "path_same_file"
-            | "path_lstat"
-            | "sys_exit"
-            | "sys_parse"
-            | "logging_debug"
-            | "logging_info"
-            | "logging_warn"
-            | "logging_error"
-            | "logging_set_level"
-            | "logging_level"
-            | "logging_set_timestamps"
-            | "logging_set_destination"
-            | "logging_reset"
-    )
+    MODULE_ONLY_BUILTINS.contains(&name)
 }
 
 /// Resolves `module.member` to the builtin name behind it.
@@ -2819,6 +2825,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "random_shuffle",
     "bytes_from_text",
     "bytes_write",
+    "bytes_text",
     "bytes_text",
     "base64_encode",
     "base64_decode",
@@ -3632,6 +3639,7 @@ pub const EFFECTFUL_BUILTINS: &[&str] = &[
     "tar_write",
     "network_get",
     "network_post",
+    "bytes_write",
     "time_now",
     "time_sleep",
     "input",

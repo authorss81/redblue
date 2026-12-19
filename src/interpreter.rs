@@ -819,13 +819,36 @@ fn module_file_in(root: &Path, pinned: Option<&str>, name: &str) -> Option<Strin
 /// gives — a module is a file in the same filesystem a `files.write` writes to,
 /// and a `std::fs` read here would compile, pass every native test and fail on
 /// `wasm32-unknown-unknown`.
-fn module_source(root: &Path, pinned: Option<&str>, name: &str) -> Result<Option<String>> {
+fn module_source(
+    root: &Path,
+    pinned: Option<&str>,
+    name: &str,
+    span: crate::Span,
+) -> Result<Option<String>> {
     let Some(path) = module_file_in(root, pinned, name) else {
         return Ok(None);
     };
+    crate::capability::check_read(&path, span)?;
     let source = crate::vfs::read_to_string(&path)
         .map_err(|e| Error::Io(format!("Cannot load module '{path}': {e}")))?;
     Ok(Some(source))
+}
+
+/// The capability refusal an `import` of `name` under `root` would hit.
+///
+/// The analyzer resolves an import's names by reading the module file, and a
+/// module it cannot read binds nothing — which would turn a sandbox denial into
+/// `Unknown variable` for every name the module exports. Asking here first
+/// lets the analyzer report the `PermissionError` itself, named at the `import`
+/// that asked for the file.
+pub(crate) fn module_read_refusal(
+    root: &Path,
+    pinned: Option<&str>,
+    name: &str,
+    span: crate::Span,
+) -> Option<crate::Error> {
+    let path = module_file_in(root, pinned, name)?;
+    crate::capability::check_read(&path, span).err()
 }
 
 /// The names an `import` of `name` under `root` binds into the importing
@@ -839,8 +862,13 @@ fn module_source(root: &Path, pinned: Option<&str>, name: &str) -> Result<Option
 /// those names come from is the manifest's answer, passed in as `pinned` because
 /// the analyzer resolved it once for the whole program: a program importing the
 /// same module at two versions is told which of the two it is reading.
-pub(crate) fn module_bound_names(root: &Path, pinned: Option<&str>, name: &str) -> Vec<String> {
-    let Ok(Some(source)) = module_source(root, pinned, name) else {
+pub(crate) fn module_bound_names(
+    root: &Path,
+    pinned: Option<&str>,
+    name: &str,
+    span: crate::Span,
+) -> Vec<String> {
+    let Ok(Some(source)) = module_source(root, pinned, name, span) else {
         return Vec::new();
     };
     let Ok(tokens) = Lexer::tokenize(&source) else {
@@ -1702,7 +1730,7 @@ impl Vm {
     /// module is loaded both come out of that one `Program`. Reading it a second
     /// time could fail after some of the bindings were already installed, which
     /// would leave the program with half a module in it.
-    fn load_module(&mut self, path: &str, name: &str) -> Result<()> {
+    fn load_module(&mut self, path: &str, name: &str, span: crate::Span) -> Result<()> {
         if self.context.modules.contains_key(name) {
             return Ok(());
         }
@@ -1715,7 +1743,8 @@ impl Vm {
         self.begin_import();
 
         self.importing.push(name.to_string());
-        let program = match runtime::module_program(path) {
+        let loaded = runtime::module_program(path, span);
+        let program = match loaded {
             Ok(program) => program,
             Err(error) => {
                 self.importing.pop();
@@ -3046,7 +3075,8 @@ impl Vm {
                         // The path is there but may not be readable: that is an
                         // Io error, not a miss, so it is reported rather than
                         // folded into the "cannot find" below.
-                        self.load_module(&path, &item.name)?;
+                        let span = self.span();
+                        self.load_module(&path, &item.name, span)?;
                     } else if !stdlib::is_module(&item.name) {
                         return Err(Error::Runtime(
                             format!("Cannot find module '{}'", item.name),

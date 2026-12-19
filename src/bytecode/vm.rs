@@ -5252,7 +5252,7 @@ impl BytecodeVm {
             // module reaching *itself*, so the re-entrance the set used to
             // prevent is already a cycle by the time it could happen.
             if !self.modules.contains_key(&name) {
-                let (compiled, functions, program) = self.compile_module(&path)?;
+                let (compiled, functions, program) = self.compile_module(&path, self.span())?;
                 let chunk = Arc::new(compiled);
                 // Read before the module runs, because the module's own `STORE`
                 // is what overwrites them.
@@ -5608,7 +5608,14 @@ impl BytecodeVm {
     /// then imports it has to work here too. A `std::fs` read compiled, passed
     /// every native test, and failed on that target with an `Io` error naming a
     /// file the program could plainly see.
-    fn compile_module(&self, path: &str) -> Result<(Chunk, Vec<String>, Arc<Program>)> {
+    fn compile_module(
+        &self,
+        path: &str,
+        span: crate::Span,
+    ) -> Result<(Chunk, Vec<String>, Arc<Program>)> {
+        // An `import` reads a file on the program's behalf, so it needs the
+        // read capability here exactly as it does on the tree-walking VM.
+        crate::capability::check_read(path, span)?;
         let source = crate::vfs::read_to_string(path)
             .map_err(|e| Error::Io(format!("Cannot load module '{path}': {e}")))?;
         let tokens = Lexer::tokenize(&source)?;
