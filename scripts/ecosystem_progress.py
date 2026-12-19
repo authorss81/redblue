@@ -1008,6 +1008,15 @@ def main() -> int:
             f"two live workers claimed the same target (the second push silently wins): {dup_live_targets}"
         )
 
+    rbos_subsystems = {
+        "kernel": sum(1 for p in rbos_all if p.startswith("kernel/") and not p.endswith(".gitkeep")),
+        "fs": sum(1 for p in rbos_all if p.startswith("fs/") and not p.endswith(".gitkeep")),
+        "userland": sum(1 for p in rbos_all if p.startswith("userland/") and not p.endswith(".gitkeep")),
+        "desktop": sum(1 for p in rbos_all if p.startswith("desktop/") and not p.endswith(".gitkeep")),
+        "sim": sum(1 for p in rbos_all if p.startswith("sim/") and not p.endswith(".gitkeep")),
+        "tests": sum(1 for p in rbos_all if p.startswith("tests/") and not p.endswith(".gitkeep")),
+        "modules": sum(1 for p in rbos_all if p.startswith("modules/") and not p.endswith(".gitkeep")),
+    }
     rbops_p = f_rbops_t.result()
     rbops_done = sorted([p for p in rbops_p if p.startswith("phases/phase-") and p.endswith("/.done")])
     rbops_blk = sorted([p for p in rbops_p if p.startswith("phases/phase-") and p.endswith("/.blocked")])
@@ -1364,6 +1373,7 @@ def main() -> int:
         },
         "rbos": {
             "file_count": len(rbos_f),
+            "subsystems": rbos_subsystems,
             "commits_24h": f_rbos_c24.result(),
             "phases": rbos_ph,
             "workflows": runs_map["rbos_ops"]["grouped"],
