@@ -847,6 +847,14 @@ impl Parser {
     /// `let`. Only `let` followed on the same line by a target name is the
     /// alias, which is also the shape whose mixed spelling (`let x to 1`) has
     /// to be reported rather than silently split into two statements.
+    ///
+    /// The word `at` is the one target name that is also an operator, so it
+    /// needs the same disambiguation [`Parser::terse_ret_ahead`] gives it:
+    /// `let at 0` and `let at at` are the index expression on the variable
+    /// `let` (the exact mirror of `ret at 0`), while `let at = 5` — whose `at`
+    /// has no operand after it — is still the assignment to the variable `at`.
+    /// Reading `let at 0` as an assignment rejected previously-accepted input
+    /// with `Expected '=' after the name in a \`let\` assignment`.
     fn terse_let_ahead(&self) -> bool {
         if !self.is_word_ahead(0, "let") {
             return false;
@@ -854,21 +862,36 @@ impl Parser {
         let Some(first) = self.current() else {
             return false;
         };
-        matches!(
-            self.tokens.get(self.pos + 1),
-            Some(Token {
-                kind: TokenKind::Identifier(_)
-                    | TokenKind::This
-                    | TokenKind::Number(_)
-                    | TokenKind::Text(_)
-                    | TokenKind::YesNo(_)
-                    | TokenKind::Nothing
-                    | TokenKind::Comma
-                    | TokenKind::LeftBrace,
-                line,
-                ..
-            }) if *line == first.line
-        )
+        let Some(next) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        if next.line != first.line {
+            return false;
+        }
+        match &next.kind {
+            TokenKind::Identifier(word) if word == "at" => {
+                let after = self.tokens.get(self.pos + 2);
+                !after.is_some_and(|operand| {
+                    operand.line == next.line
+                        && Self::kind_starts_operand(&operand.kind)
+                        // `to` is in the operand table for function literals
+                        // and ranges, but after `let at` it can only be the
+                        // mixed spelling `let at to 1`, which must keep its
+                        // "cannot be mixed" diagnostic rather than be read as
+                        // an index operand.
+                        && operand.kind != TokenKind::To
+                })
+            }
+            TokenKind::Identifier(_)
+            | TokenKind::This
+            | TokenKind::Number(_)
+            | TokenKind::Text(_)
+            | TokenKind::YesNo(_)
+            | TokenKind::Nothing
+            | TokenKind::Comma
+            | TokenKind::LeftBrace => true,
+            _ => false,
+        }
     }
 
     /// Whether the statement at the cursor is the terse return `ret [expr]`.
@@ -926,8 +949,14 @@ impl Parser {
             TokenKind::Identifier(word) if word == "at" => {
                 // `ret at 0` is indexing the variable `ret`; without an
                 // operand on the same line, `ret at` returns the variable `at`.
+                // `to` is in the operand table for function literals and
+                // ranges, but after `ret at` it is not an index operand, the
+                // same exclusion the mirrored `let` guard makes for `let at
+                // to 1`.
                 !self.tokens.get(self.pos + 2).is_some_and(|operand| {
-                    operand.line == next.line && Self::kind_starts_operand(&operand.kind)
+                    operand.line == next.line
+                        && Self::kind_starts_operand(&operand.kind)
+                        && operand.kind != TokenKind::To
                 })
             }
             _ => true,
@@ -1163,9 +1192,25 @@ impl Parser {
 
     /// Parses `ret [expr]` into the same [`Statement::GiveBack`] that
     /// `give back [expr]` builds.
+    ///
+    /// The operand must start on the same line as `ret`, mirroring the
+    /// decision [`Parser::terse_ret_ahead`] already made: a `ret` whose next
+    /// token is on a later line is the bare return, so the next line stays its
+    /// own statement. The lexer's `Newline` tokens keep a real file's lines
+    /// apart on their own, but the lookahead's answer and this parser's must
+    /// not be two different rules: the terse formatter writes
+    /// `GiveBack(None)` as `ret` and `Set` as `let … = …`, and `let` is an
+    /// ordinary identifier that a return would otherwise take as its operand.
     fn parse_terse_ret(&mut self) -> Result<Option<Statement>> {
+        let ret_line = self.current().map(|token| token.line);
         self.advance(); // consume 'ret'
-        let expr = if self.is_expression_start() {
+        let starts_operand = match (ret_line, self.current()) {
+            (Some(line), Some(token)) => {
+                token.line == line && Self::kind_starts_expression(&token.kind)
+            }
+            _ => false,
+        };
+        let expr = if starts_operand {
             Some(self.parse_expression()?)
         } else {
             None
@@ -4701,6 +4746,57 @@ mod tests {
                 Statement::GiveBack(Some(_))
             ),
             "`back 5` is a valued return of its own"
+        );
+    }
+
+    /// The terse return reads its operand only from the line the `ret` is on.
+    ///
+    /// [`Parser::terse_ret_ahead`] makes that decision, and
+    /// [`Parser::parse_terse_ret`] has to reach the same one. The lexer puts a
+    /// `Newline` token between the lines, so a real file cannot show the
+    /// difference; a token stream with the newlines removed leaves only the
+    /// line numbers to say that `x` on the next line is a separate statement.
+    /// A `ret` that read across that boundary swallowed the statement, and
+    /// `ret` followed by `let x = 1` — the shape the terse formatter writes —
+    /// lost the assignment to a return of the variable `let`.
+    #[test]
+    fn edge_terse_ret_reads_an_operand_only_from_its_own_line() {
+        let stream = |tokens: Vec<Token>| {
+            let mut parser = Parser::new(tokens);
+            parser.parse().expect("the synthetic stream should parse")
+        };
+
+        let across_lines = stream(vec![
+            Token::new(TokenKind::Identifier("ret".to_string()), 1, 1),
+            Token::new(TokenKind::Identifier("x".to_string()), 2, 1),
+            Token::new(TokenKind::Eof, 3, 1),
+        ]);
+        assert_eq!(
+            across_lines.statements.len(),
+            2,
+            "a `ret` whose operand is on the next line is a bare return plus a \
+             separate statement"
+        );
+        assert!(
+            matches!(
+                &across_lines.statements[0].statement,
+                Statement::GiveBack(None)
+            ),
+            "`ret` on its own line returns nothing"
+        );
+
+        let same_line = stream(vec![
+            Token::new(TokenKind::Identifier("ret".to_string()), 1, 1),
+            Token::new(TokenKind::Number(5.0), 1, 5),
+            Token::new(TokenKind::Eof, 2, 1),
+        ]);
+        assert_eq!(same_line.statements.len(), 1, "`ret 5` is one statement");
+        assert!(
+            matches!(
+                &same_line.statements[0].statement,
+                Statement::GiveBack(Some(_))
+            ),
+            "an operand on the `ret` line is the returned expression"
         );
     }
 

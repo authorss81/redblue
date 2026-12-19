@@ -55,6 +55,47 @@ fn expression_precedence(expr: &Expr) -> u8 {
     }
 }
 
+/// Whether a returned expression needs its parentheses kept in the terse
+/// `ret <expr>` form.
+///
+/// `at` is not a reserved word: it is both the index operator and a perfectly
+/// good variable or function name. The parser's lookahead leaves
+/// `ret at <operand>` to the expression parser, so `ret at[0]`, `ret at(0)`
+/// and `ret at - 1` read back as an index on a variable called `ret` rather
+/// than as a return of `at[0]`, `at(0)` or `at - 1`. Those shapes are
+/// therefore written `ret (at[0])`, whose spaced `(` the lookahead reads as a
+/// return operand.
+///
+/// Only a token that starts an operand directly after the leading `at` is
+/// ambiguous; `at`, `at.x`, `at + 1` and `not at` already read back as the
+/// return they are.
+fn terse_return_needs_parentheses(expr: &Expr) -> bool {
+    match expr {
+        // `at(…)` is a call of the variable `at`, printed tight against it.
+        Expr::Call { name, .. } => name == "at",
+        // A postfix chain prints its base first, so the token following the
+        // leading `at` belongs to the node that wraps it: a bracket index
+        // starts an operand, a property or method access does not.
+        Expr::Index { object, .. } => {
+            matches!(object.as_ref(), Expr::Variable(name, _) if name == "at")
+                || terse_return_needs_parentheses(object)
+        }
+        Expr::Property { object, .. }
+        | Expr::MethodCall {
+            receiver: object, ..
+        } => terse_return_needs_parentheses(object),
+        Expr::Binary { op, left, .. } => match left.as_ref() {
+            // `at - 1` prints the sign straight after `at`, and a sign is how
+            // a negative operand begins (`ret at -1`), so the lookahead reads
+            // it as an index on `ret`. Every other operator word or symbol is
+            // not an operand start.
+            Expr::Variable(name, _) if name == "at" => matches!(op, BinaryOp::Sub),
+            _ => terse_return_needs_parentheses(left),
+        },
+        _ => false,
+    }
+}
+
 /// Reads every `//` comment out of `source`, with its 1-based line.
 ///
 /// A `//` inside a text literal is text, not a comment, so the scan tracks
@@ -468,12 +509,18 @@ impl Formatter {
                 "give back"
             }),
             Statement::GiveBack(Some(e)) => {
-                self.write(if self.style == FormatStyle::Terse {
-                    "ret "
-                } else {
-                    "give back "
-                });
+                let terse = self.style == FormatStyle::Terse;
+                self.write(if terse { "ret " } else { "give back " });
+                // `ret at[0]` would re-parse as an index on a variable called
+                // `ret`, so a return that begins with `at` keeps parentheses.
+                let parenthesise = terse && terse_return_needs_parentheses(e);
+                if parenthesise {
+                    self.write("(");
+                }
                 self.format_expression(e);
+                if parenthesise {
+                    self.write(")");
+                }
             }
             Statement::Function {
                 name,

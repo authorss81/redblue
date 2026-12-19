@@ -224,6 +224,60 @@ say negative()
 }
 
 #[test]
+fn edge_terse_bare_ret_keeps_the_next_line_a_separate_statement() {
+    // The reviewer's shape: a bare `give back` directly followed by a `set` in
+    // the same block. The terse formatter writes the return as `ret` and the
+    // assignment as `let … = …`, and `let` is deliberately an ordinary
+    // identifier — so a `ret` that read its operand across the line break took
+    // the `let` and then failed on the leftover name.
+    let english = "\
+to stop()
+    give back
+    set note to \"kept\"
+end
+say \"after\"
+";
+    let terse = formatter::format_with_style(english, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(
+        terse.contains("    ret\n    let note = \"kept\"\n"),
+        "the bare return and the assignment must stay separate lines, got:\n{}",
+        terse
+    );
+    assert_same_behavior(english, &terse, "bare return before an assignment");
+    assert_eq!(
+        run_output(&terse).expect("terse output should run"),
+        vec!["after".to_string()]
+    );
+
+    // The same shape written by hand, without the formatter in between.
+    let direct = "\
+to probe()
+    ret
+    let note = \"kept\"
+end
+say \"after\"
+";
+    assert_eq!(
+        run_output(direct).expect("a bare ret followed by let must run"),
+        vec!["after".to_string()],
+        "`ret` on its own line is a bare return, not a return of `let`"
+    );
+
+    // The operand must begin on the `ret` line: an operator that only appears
+    // on the next line is not a continuation, so it stays a separate statement
+    // and fails as one instead of silently becoming the return operand.
+    let cross_line_operand = "to probe()\n    ret\n    + 1\nend\n";
+    let error = run_output(cross_line_operand)
+        .expect_err("an operand on the line after `ret` must not be swallowed");
+    assert!(
+        matches!(error, Error::Parser(_, _)),
+        "expected a parser error, got {:?}",
+        error
+    );
+}
+
+#[test]
 fn edge_variables_named_let_and_ret_keep_working() {
     let source = "\
 set let to 4
@@ -316,6 +370,294 @@ say paren()
         vec!["3".to_string()],
         "a spaced `ret (expr)` returns the parenthesised expression"
     );
+}
+
+#[test]
+fn edge_terse_return_of_at_stays_a_return() {
+    // `at` is the index operator and also an ordinary name, so the terse
+    // lookahead reads `ret at <operand>` as an index on a variable called
+    // `ret`. A returned `at[…]` or `at(…)` therefore keeps its parentheses,
+    // which is what makes the terse output parse back to the same tree.
+    let unguarded = "to first()\n    let at = [5, 6]\n    ret at[0]\nend\nsay first()\n";
+    let error = run_output(unguarded).expect_err("`ret at[0]` must not be a return");
+    assert!(
+        error.message().contains("Unknown variable 'ret'"),
+        "the unguarded spelling indexes `ret`, got: {}",
+        error.message()
+    );
+
+    // `to` is excluded from the index-operand check just like the mirrored
+    // `let at` guard: `ret at to 5` is a parser error, not an index on `ret`.
+    let at_to = "to probe()\n    ret at to 5\nend\n";
+    let at_to_error = parser::parse(Lexer::tokenize(at_to).expect("`ret at to 5` must lex"))
+        .expect_err("`ret at to 5` must not parse as an index on `ret`");
+    assert!(
+        matches!(at_to_error, Error::Parser(_, _)),
+        "`ret at to 5` must fail in the parser, got {:?}",
+        at_to_error
+    );
+
+    let index_form = "\
+to first()
+    set at to [5, 6]
+    give back at[0]
+end
+say first()
+";
+    let terse = formatter::format_with_style(index_form, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(terse.contains("ret (at[0])"), "got:\n{}", terse);
+    assert_same_behavior(index_form, &terse, "return of an `at` index");
+
+    let call_form = "\
+to at(x)
+    give back x + 1
+end
+to call_at()
+    give back at(4)
+end
+say call_at()
+";
+    let terse_call = formatter::format_with_style(call_form, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(terse_call.contains("ret (at(4))"), "got:\n{}", terse_call);
+    assert_same_behavior(call_form, &terse_call, "return of an `at` call");
+
+    // A chain or a binary expression rooted at `at[…]` starts with the same
+    // ambiguous operand, so it is guarded too.
+    let chain_form = "\
+to chain()
+    set at to [[1, 2]]
+    give back at[0][1] + 1
+end
+say chain()
+";
+    let terse_chain = formatter::format_with_style(chain_form, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(
+        terse_chain.contains("ret (at[0][1] + 1)"),
+        "got:\n{}",
+        terse_chain
+    );
+    assert_same_behavior(chain_form, &terse_chain, "return of an `at` chain");
+
+    // Subtraction is guarded too: `at - 1` prints a sign straight after `at`,
+    // and a sign is how a negative operand begins (`ret at -1`).
+    let difference = "\
+to difference()
+    set at to 9
+    give back at - 1
+end
+say difference()
+";
+    let terse_difference = formatter::format_with_style(difference, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(
+        terse_difference.contains("ret (at - 1)"),
+        "got:\n{}",
+        terse_difference
+    );
+    assert_same_behavior(difference, &terse_difference, "return of `at - 1`");
+
+    // Shapes whose second token is not an operand keep the bare `ret` form.
+    let plain = "\
+to plain()
+    set at to {x: 7}
+    give back at
+end
+to property()
+    set at to {x: 8}
+    give back at.x
+end
+to arithmetic()
+    set at to 9
+    give back at + 1
+end
+say plain()
+say property()
+say arithmetic()
+";
+    let terse_plain = formatter::format_with_style(plain, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(
+        terse_plain.contains("\n    ret at\n"),
+        "got:\n{}",
+        terse_plain
+    );
+    assert!(terse_plain.contains("ret at.x"), "got:\n{}", terse_plain);
+    assert!(terse_plain.contains("ret at + 1"), "got:\n{}", terse_plain);
+    assert!(
+        !terse_plain.contains("ret (at"),
+        "safe shapes must not gain parentheses, got:\n{}",
+        terse_plain
+    );
+    assert_same_behavior(
+        plain,
+        &terse_plain,
+        "bare, property and arithmetic `at` returns",
+    );
+
+    // Both directions round-trip, and the guarded form is idempotent.
+    let english_again = formatter::format_with_style(&terse, FormatStyle::English)
+        .expect("English formatting should succeed");
+    assert_same_behavior(index_form, &english_again, "terse -> English");
+    assert_eq!(
+        formatter::format_with_style(&terse, FormatStyle::Terse).expect("terse twice"),
+        terse,
+        "the guarded form must be stable under terse formatting"
+    );
+    assert_eq!(
+        formatter::format_with_style(&english_again, FormatStyle::Terse).expect("English -> terse"),
+        terse,
+        "English -> terse must reproduce the guarded form"
+    );
+}
+
+#[test]
+fn edge_ret_tight_minus_stays_subtraction() {
+    // `ret-1` has no space between the name and the sign, so it is the
+    // subtraction expression it always was, not the unary negative return
+    // `ret -1`.
+    let source = "\
+to probe()
+    set ret to 10
+    ret-1
+    give back ret
+end
+say probe()
+";
+    assert_eq!(
+        run_output(source).expect("tight `ret-1` should still be a subtraction"),
+        vec!["10".to_string()],
+        "`ret-1` subtracts from the variable ret and does not return -1"
+    );
+
+    let terse = formatter::format_with_style(source, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(
+        terse.contains("ret - 1"),
+        "the subtraction must stay a spaced subtraction, got:\n{}",
+        terse
+    );
+    assert!(
+        !terse.contains("ret -1"),
+        "formatting must not turn `ret-1` into a negative return, got:\n{}",
+        terse
+    );
+    assert_same_behavior(source, &terse, "tight `ret-1` subtraction");
+}
+
+#[test]
+fn edge_let_at_forms_stay_ordinary_index_expressions() {
+    // `at` is not a reserved word and is also the index operator, so it needs
+    // the same guard on `let` that `ret at 0` already has: with an operand
+    // after it the statement is an index expression on the variable `let`,
+    // not an assignment to a variable named `at`.
+    let index_forms = "\
+to probe()
+    set let to [5, 6]
+    let at 0
+    set at to 1
+    let at at
+    give back let[1]
+end
+say probe()
+";
+    assert_eq!(
+        run_output(index_forms).expect("`let at ...` index statements should run"),
+        vec!["6".to_string()],
+        "`let at 0` and `let at at` index the variable `let`; they are not assignments"
+    );
+
+    let assigned = "\
+to assign()
+    let at = 5
+    give back at
+end
+say assign()
+";
+    assert_eq!(
+        run_output(assigned).expect("`let at = 5` should assign"),
+        vec!["5".to_string()],
+        "an `at` with no operand after it is still the target name"
+    );
+
+    let formatted = formatter::format_with_style(assigned, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(formatted.contains("let at = 5"), "got:\n{}", formatted);
+    assert_same_behavior(assigned, &formatted, "assignment to a variable named at");
+}
+
+#[test]
+fn edge_let_at_guard_keeps_mixed_and_bare_forms_as_clean_errors() {
+    // The `at` guard must not turn a real mistake into a silent split: a mixed
+    // delimiter after `at` is still the diagnostic it was.
+    let mixed = "let at to 5\n";
+    let error = parser::parse(Lexer::tokenize(mixed).expect("mixed form must lex"))
+        .expect_err("`let at to 5` must be a parse error, not a split statement");
+    assert!(
+        matches!(error, Error::Parser(_, _)),
+        "`let at to 5` must fail in the parser, got {:?}",
+        error
+    );
+    assert!(
+        error.message().contains("cannot be mixed"),
+        "got: {}",
+        error.message()
+    );
+    assert!(run_source(mixed).is_err(), "the mixed form must not run");
+    assert!(
+        formatter::format_with_style(mixed, FormatStyle::Terse).is_err(),
+        "the formatter must refuse the mixed form too"
+    );
+
+    // `let at` has neither an operand nor an `=`: a clean parser error, never a
+    // panic and never a silent two-statement split.
+    let bare = "let at\n";
+    let error = parser::parse(Lexer::tokenize(bare).expect("bare form must lex"))
+        .expect_err("bare `let at` must be a parse error");
+    assert!(
+        matches!(error, Error::Parser(_, _)),
+        "bare `let at` must fail in the parser, got {:?}",
+        error
+    );
+}
+
+#[test]
+fn edge_english_not_keeps_its_space_before_a_number() {
+    // `not1` would lex as a single identifier, so English `not` needs the space
+    // for every operand, numbers included; terse `!` binds tight.
+    let english = "\
+to negate()
+    give back not 1
+end
+say negate()
+";
+    let formatted_english = formatter::format(english).expect("English formatting should succeed");
+    assert_eq!(
+        formatted_english, english,
+        "English `not` must keep its space before a numeric operand"
+    );
+    assert!(
+        formatted_english.contains("give back not 1"),
+        "got:\n{}",
+        formatted_english
+    );
+
+    let terse = formatter::format_with_style(english, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(terse.contains("ret !1"), "got:\n{}", terse);
+    assert_eq!(
+        formatter::format_with_style(&terse, FormatStyle::English).expect("terse -> English"),
+        english,
+        "the `not` spacing must survive the round trip"
+    );
+    assert_eq!(
+        run_output(english).expect("`not 1` should run"),
+        vec!["no".to_string()],
+        "`not 1` is no"
+    );
+    assert_same_behavior(english, &terse, "unary not on a numeric literal");
 }
 
 #[test]
@@ -497,6 +839,45 @@ fn edge_mixed_assignment_delimiters_are_rejected_cleanly() {
             source
         );
     }
+
+    // `=` and `==` are the same token kind, so only the token width can name
+    // which spelling the writer used. The diagnostic must name that spelling:
+    // telling a `set x == 1` writer about `=` sends them looking for a
+    // character that is not on their line.
+    let message_of = |source: &str| {
+        parser::parse(Lexer::tokenize(source).expect("source must lex"))
+            .expect_err("mixed delimiter must be rejected")
+            .message()
+            .to_string()
+    };
+    let single_equal = message_of("set x = 1\n");
+    let double_equal = message_of("set x == 1\n");
+    assert!(
+        single_equal.contains("not '='"),
+        "`set x = 1` must name '=', got: {}",
+        single_equal
+    );
+    assert!(
+        double_equal.contains("not '=='"),
+        "`set x == 1` must name '==', got: {}",
+        double_equal
+    );
+    assert_ne!(
+        single_equal, double_equal,
+        "the '=' and '==' diagnostics must be distinguishable"
+    );
+    assert!(
+        message_of("set x != 1\n").contains("not '!='"),
+        "`set x != 1` must name '!='"
+    );
+    assert!(
+        message_of("set x is 1\n").contains("not 'is'"),
+        "`set x is 1` must name 'is'"
+    );
+    assert!(
+        message_of("let x == 1\n").contains("'=='"),
+        "`let x == 1` must name '=='"
+    );
 
     // The two unambiguous spellings remain accepted.
     assert!(run_source("set x to 1\n").is_ok());
