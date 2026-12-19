@@ -740,6 +740,10 @@ pub fn run_cli() {
             Ok(options) => {
                 runtime::set_program_args(options.arguments);
                 let previous = capability::take();
+                // Any capability flag — including `--allow-env`, which grants no
+                // path or network authority — engages the sandbox, so a run that
+                // names only it denies everything else instead of falling back to
+                // the host's ambient authority.
                 if !options.sandbox.is_empty() {
                     capability::install(options.sandbox);
                 }

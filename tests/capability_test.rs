@@ -16,9 +16,14 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long any one child `rb` run may take before the test fails loudly
+/// instead of hanging the suite.
+const RUN_LIMIT: Duration = Duration::from_secs(30);
 
 struct CliRun {
     success: bool,
@@ -27,14 +32,62 @@ struct CliRun {
 }
 
 fn run_rb(args: &[&str]) -> CliRun {
-    let out = Command::new(env!("CARGO_BIN_EXE_rb"))
+    run_rb_in(Path::new("."), args)
+}
+
+fn run_rb_in(dir: &Path, args: &[&str]) -> CliRun {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rb"))
         .args(args)
-        .output()
-        .expect("the rb binary should run");
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the rb binary should start");
+
+    let mut stdout_pipe = child.stdout.take().expect("stdout should be piped");
+    let stdout_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+    let mut stderr_pipe = child.stderr.take().expect("stderr should be piped");
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+
+    let deadline = Instant::now() + RUN_LIMIT;
+    let status = loop {
+        match child.try_wait().expect("child status should be readable") {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stdout = stdout_reader
+                    .join()
+                    .expect("the stdout reader should not panic");
+                let stderr = stderr_reader
+                    .join()
+                    .expect("the stderr reader should not panic");
+                panic!(
+                    "rb {:?} did not finish within {:?}; stderr: {stderr}; stdout: {stdout}",
+                    args, RUN_LIMIT
+                );
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    };
+    let stdout = stdout_reader
+        .join()
+        .expect("the stdout reader should not panic");
+    let stderr = stderr_reader
+        .join()
+        .expect("the stderr reader should not panic");
     CliRun {
-        success: out.status.success(),
-        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        success: status.success(),
+        stdout,
+        stderr,
     }
 }
 
@@ -241,11 +294,33 @@ fn edge_allow_net_absent_denies_network_get() {
 #[test]
 fn edge_allow_net_grants_network_get() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback listener should bind");
+    listener
+        .set_nonblocking(true)
+        .expect("the listener should accept without blocking");
     let address = listener
         .local_addr()
         .expect("listener should have an address");
     let server = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
+        // The accept loop is non-blocking with a deadline, so the server thread
+        // always ends even if the child never connects: a test must not hang
+        // waiting on a loopback socket a constrained runner may refuse.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let accepted = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break Some(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break None,
+            }
+        };
+        if let Some(mut stream) = accepted {
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let mut request = [0u8; 1024];
             let _ = stream.read(&mut request);
             let body = "{\"ok\": true}";
@@ -398,10 +473,10 @@ fn edge_profile_and_capability_flags_combine_in_either_order() {
 }
 
 #[test]
-fn edge_allow_env_flag_is_accepted_and_inert() {
+fn edge_allow_env_flag_is_accepted() {
     // The language ships no builtin that reads the process environment, so
-    // `--allow-env` is a recognised flag with nothing to guard yet. It must be
-    // accepted, take no path, and leave the program runnable.
+    // `--allow-env` guards nothing yet. It must still be accepted, take no
+    // path, and leave a program that touches no restricted authority runnable.
     let dir = scratch_dir("env");
     let file = program(&dir, "main.rb", "say \"ran\"\n");
     let run = run_rb(&["run", "--allow-env", &file]);
@@ -425,26 +500,37 @@ fn edge_allow_env_flag_is_accepted_and_inert() {
 }
 
 #[test]
-fn edge_allow_env_alone_does_not_deny_files() {
-    // No shipped builtin reads the process environment, so `--allow-env` alone
-    // must not switch the run into deny-by-default mode: a program granted
-    // only that inert flag keeps the ambient filesystem authority.
+fn edge_allow_env_alone_denies_files() {
+    // No shipped builtin reads the process environment, but `--allow-env` is
+    // still a request for a sandbox: it must switch the run into
+    // deny-by-default mode and refuse filesystem access, not silently keep the
+    // host's ambient authority. A flag whose only effect is to turn off the
+    // security is a fail-open.
     let dir = scratch_dir("env-alone");
     let out = dir.join("out.txt");
     let source = format!(
-        "files.write(\"{}\", \"still ambient\")\nsay files.read(\"{}\")\n",
+        "files.write(\"{}\", \"should not be written\")\nsay files.read(\"{}\")\n",
         path_text(&out),
         path_text(&out)
     );
     let file = program(&dir, "main.rb", &source);
     let run = run_rb(&["run", "--allow-env", &file]);
     assert!(
-        run.success,
-        "--allow-env alone must not deny filesystem access: {}",
+        !run.success,
+        "--allow-env alone must deny filesystem access: {}",
         run.stderr
     );
-    assert_eq!(run.stdout, "still ambient\n");
-    assert_eq!(fs::read_to_string(&out).unwrap(), "still ambient");
+    assert!(
+        run.stderr.contains("PermissionError")
+            && run.stderr.contains("\"write\"")
+            && run.stderr.contains("--allow-write"),
+        "the refusal must name the write capability and its flag: {}",
+        run.stderr
+    );
+    assert!(
+        !out.exists(),
+        "the denied write must not have created the file"
+    );
 }
 
 #[test]
@@ -549,6 +635,52 @@ fn edge_scoped_symlink_escape_is_refused_for_read_and_write() {
         !escaped_out.exists(),
         "the denied write must not create the linked target"
     );
+}
+
+#[test]
+fn edge_archive_write_under_a_write_only_grant_never_reads_a_source_path() {
+    // `zip.write` and `tar.write` take a record of entry names to *contents*,
+    // not a list of source paths. A run granted only `--allow-write=<dir>`
+    // must not be able to pack a host file into that directory by naming the
+    // file as an archive entry: the entry stores the literal value supplied,
+    // never the bytes of a file with the same name in the working directory.
+    let dir = scratch_dir("archive-write-only");
+    let allowed = dir.join("allowed");
+    fs::create_dir_all(&allowed).expect("allowed dir should be creatable");
+    let secret_text = "SECRET-HOST-VALUE";
+    // An identifier-compatible name, so the Redblue record literal can name it;
+    // the child runs with `dir` as its working directory, making `secret` a
+    // real host file outside the granted write root.
+    fs::write(dir.join("secret"), secret_text).expect("secret should be writable");
+    let scope = format!("--allow-write={}", path_text(&allowed));
+    for (module, extension) in [("zip", "zip"), ("tar", "tar")] {
+        let archive = allowed.join(format!("packed.{extension}"));
+        let source = format!(
+            "{module}.write(\"{}\", {{secret: \"packed-literal\"}})\nsay \"packed\"\n",
+            path_text(&archive)
+        );
+        let file = program(&dir, &format!("{module}-main.rb"), &source);
+        let run = run_rb_in(&dir, &["run", &scope, &file]);
+        assert!(
+            run.success,
+            "{module}.write under a write-only grant must succeed: {}",
+            run.stderr
+        );
+        assert_eq!(run.stdout, "packed\n");
+        let bytes = fs::read(&archive).expect("the archive should exist");
+        assert!(
+            bytes
+                .windows("packed-literal".len())
+                .any(|window| window == b"packed-literal"),
+            "{module}.write must store the entry contents the program supplied"
+        );
+        assert!(
+            !bytes
+                .windows(secret_text.len())
+                .any(|window| window == secret_text.as_bytes()),
+            "{module}.write must not read a path named by an entry: it captured the host secret"
+        );
+    }
 }
 
 #[test]
