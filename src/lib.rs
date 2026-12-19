@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod bootstrap;
 pub mod bundle;
 pub mod bytecode;
+pub mod capability;
 pub mod cli;
 pub mod debug_cli;
 pub mod debugger;
@@ -98,6 +99,112 @@ fn root_of(path: &str) -> &Path {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+/// What `rb run` was asked to do, parsed from the arguments after `run`.
+///
+/// Every flag has to come ahead of the file: once the path is reached the rest
+/// belongs to the program, and `sys.argv()` is how it reads it.
+struct RunOptions {
+    profile: stdlib::StdlibProfile,
+    sandbox: capability::Sandbox,
+    file: String,
+    arguments: Vec<String>,
+}
+
+/// Parses `rb run`'s arguments.
+///
+/// Recognises `--profile <core|full>`, `--profile=<core|full>` and the four
+/// capability flags (`--allow-read`, `--allow-write`, `--allow-net`,
+/// `--allow-env`, the first two optionally scoped with `=<path>`). Anything
+/// else ahead of the file is refused rather than read as a file path. A known
+/// capability spelling written after the file is refused unless the program
+/// arguments are introduced by `--`, so a typo cannot silently grant or drop a
+/// capability while a program that really takes such an argument can still
+/// receive it verbatim.
+fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
+    let mut profile = stdlib::StdlibProfile::Full;
+    let mut sandbox = capability::Sandbox::default();
+    let mut saw_profile = false;
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if token == "--" {
+            index += 1;
+            break;
+        }
+        if !token.starts_with("--") {
+            break;
+        }
+        if token == "--profile" {
+            saw_profile = true;
+            let Some(value) = tokens.get(index + 1) else {
+                return Err("`rb run --profile` needs a profile and a file".to_string());
+            };
+            profile = stdlib::StdlibProfile::parse(value)?;
+            index += 2;
+        } else if let Some(value) = token.strip_prefix("--profile=") {
+            saw_profile = true;
+            profile = stdlib::StdlibProfile::parse(value)?;
+            index += 1;
+        } else if token.starts_with("--allow-") {
+            sandbox.grant(token)?;
+            index += 1;
+        } else {
+            return Err(format!(
+                "`{token}` is not a flag `rb run` knows; it accepts --profile, \
+                 --allow-read, --allow-write, --allow-net and --allow-env"
+            ));
+        }
+    }
+    if index >= tokens.len() {
+        return Err(if saw_profile {
+            "`rb run --profile` needs a profile and a file".to_string()
+        } else {
+            "`rb run` needs a file to run".to_string()
+        });
+    }
+    let file = tokens[index].clone();
+    let mut arguments: Vec<String> = tokens[index + 1..].to_vec();
+    let separator = arguments.iter().position(|argument| argument == "--");
+    let checked = separator.unwrap_or(arguments.len());
+    for argument in &arguments[..checked] {
+        if argument == "--profile" || argument.starts_with("--profile=") {
+            return Err("`--profile` must come before the file: \
+                 rb run --profile <core|full> <file> [args...]"
+                .to_string());
+        }
+        if let Some(flag) = capability_spelling(argument) {
+            return Err(format!(
+                "`{flag}` must come before the file: rb run {flag} <file> [args...]"
+            ));
+        }
+    }
+    if let Some(position) = separator {
+        arguments.remove(position);
+    }
+    Ok(RunOptions {
+        profile,
+        sandbox,
+        file,
+        arguments,
+    })
+}
+
+/// The capability flag `argument` spells, if it is one `rb run` itself parses.
+///
+/// Only the exact capability names are reserved after the file: an ordinary
+/// program argument that merely begins `--allow-` (a user flag such as
+/// `--allow-colour`) is passed through to `sys.argv()` untouched.
+fn capability_spelling(argument: &str) -> Option<&str> {
+    let name = argument
+        .split_once('=')
+        .map_or(argument, |(name, _value)| name);
+    matches!(
+        name,
+        "--allow-read" | "--allow-write" | "--allow-net" | "--allow-env"
+    )
+    .then_some(name)
 }
 
 /// Runs `path` and, when it fails, renders the source line and caret for the
@@ -621,48 +728,32 @@ pub fn run_cli() {
                 process::exit(1);
             }
         }
-        // `rb run --profile <core|full> <file> [args...]` — select the standard
-        // library profile before running. Kept ahead of the general `run` arm,
-        // which would otherwise read `--profile` as the file to run. An unknown
-        // profile is refused here rather than falling through to the default,
-        // because a typo must not silently bind modules the caller meant to omit.
-        n if n >= 3 && args[1] == "run" && args[2] == "--profile" => {
-            if n < 5 {
-                eprintln!("Error: `rb run --profile` needs a profile and a file");
+        // `rb run [--profile <core|full>] [--allow-*...] <file> [--] [args...]`
+        // — one parser for every flag that must come ahead of the file. It
+        // replaces the three separate `run` arms so that `--profile` and the
+        // capability flags can be combined in any order, and so that a
+        // capability spelling written after the file is refused rather than
+        // silently handed to the program (use `--` to pass such an argument on
+        // purpose). `vm` keeps its own arm: it takes a compiled file, and the
+        // capability flags are `rb run`'s.
+        n if n >= 3 && args[1] == "run" => match run_options(&args[2..]) {
+            Ok(options) => {
+                runtime::set_program_args(options.arguments);
+                let previous = capability::take();
+                if !options.sandbox.is_empty() {
+                    capability::install(options.sandbox);
+                }
+                let outcome = run_file_with_diagnostic_and_profile(&options.file, options.profile);
+                capability::restore(previous);
+                if let Err(rendered) = outcome {
+                    report(&rendered);
+                }
+            }
+            Err(message) => {
+                eprintln!("Error: {}", message);
                 process::exit(1);
             }
-            match stdlib::StdlibProfile::parse(&args[3]) {
-                Ok(profile) => {
-                    runtime::set_program_args(args[5..].to_vec());
-                    if let Err(rendered) = run_file_with_diagnostic_and_profile(&args[4], profile) {
-                        report(&rendered);
-                    }
-                }
-                Err(message) => {
-                    eprintln!("Error: {}", message);
-                    process::exit(1);
-                }
-            }
-        }
-        n if n >= 3 && args[1] == "run" && args[2].starts_with("--profile=") => {
-            if n < 4 {
-                eprintln!("Error: `rb run --profile` needs a profile and a file");
-                process::exit(1);
-            }
-            let flag = &args[2]["--profile=".len()..];
-            match stdlib::StdlibProfile::parse(flag) {
-                Ok(profile) => {
-                    runtime::set_program_args(args[4..].to_vec());
-                    if let Err(rendered) = run_file_with_diagnostic_and_profile(&args[3], profile) {
-                        report(&rendered);
-                    }
-                }
-                Err(message) => {
-                    eprintln!("Error: {}", message);
-                    process::exit(1);
-                }
-            }
-        }
+        },
         // `rb run <file> [args...]` — whatever follows the path belongs to the
         // program, and `sys.argv()` is how the program reads it. Without this a
         // Redblue program had no way to be told what to do: `rb run` took a path
@@ -674,33 +765,10 @@ pub fn run_cli() {
         // `rb vm` that dropped the arguments could not reach it. Before this
         // arm existed `rb vm a.rbc b c d` matched nothing, fell through to
         // `_ => print_help()` and exited 0 having run nothing at all.
-        n if n >= 3 && (args[1] == "run" || args[1] == "vm") => {
-            // `--profile` only means something ahead of the file; the arms
-            // above claim it there. After the file every argument is the
-            // program's, so a `--profile` written there used to be swallowed as
-            // a program argument and the run silently used `full` — precisely
-            // the "bind modules the caller meant to omit" outcome the profile
-            // exists to prevent. Refuse it rather than guess which module set
-            // the caller wanted.
-            if args[1] == "run"
-                && args[3..]
-                    .iter()
-                    .any(|arg| arg == "--profile" || arg.starts_with("--profile="))
-            {
-                eprintln!(
-                    "Error: `--profile` must come before the file: \
-                     rb run --profile <core|full> <file> [args...]"
-                );
-                process::exit(1);
-            }
+        n if n >= 3 && args[1] == "vm" => {
             let path = args[2].clone();
             runtime::set_program_args(args[3..].to_vec());
-            let outcome = if args[1] == "run" {
-                run_file_with_diagnostic(&path)
-            } else {
-                vm_command(&path)
-            };
-            if let Err(rendered) = outcome {
+            if let Err(rendered) = vm_command(&path) {
                 report(&rendered);
             }
         }

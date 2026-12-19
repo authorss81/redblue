@@ -69,6 +69,14 @@ pub struct Analyzer {
     /// depth, not only at the top level: a body is walked by the same walk, and
     /// an `import` inside one is just as unanswerable as one outside it.
     manifest_failed: bool,
+    /// The `PermissionError` an `import` hit under the installed sandbox.
+    ///
+    /// A module that cannot be read binds nothing, so without this the denial
+    /// would surface as an unknown variable for every name the module exports.
+    /// The first refusal stops the walk and is answered instead of the errors
+    /// collected so far, because what the program needs to be told is the
+    /// capability it lacks rather than the consequences of its absence.
+    refusal: Option<Error>,
     /// How many function, method and object bodies the walk is inside.
     ///
     /// A body runs when it is called, not where it is written, so a read inside
@@ -133,6 +141,7 @@ impl Analyzer {
             pins,
             refuse_underscore_binding: false,
             manifest_failed: false,
+            refusal: None,
             deferred_depth: 0,
             conditional_depth: 0,
             declared_modules: HashSet::new(),
@@ -172,9 +181,13 @@ impl Analyzer {
 
         for statement in &program.statements {
             self.analyze_statement(statement);
-            if self.manifest_failed {
+            if self.manifest_failed || self.refusal.is_some() {
                 break;
             }
+        }
+
+        if let Some(refusal) = self.refusal.take() {
+            return Err(refusal);
         }
 
         if self.errors.is_empty() {
@@ -659,10 +672,20 @@ impl Analyzer {
                     // not names this program binds. Both VMs make the same
                     // choice when they run.
                     if !self.declared_modules.contains(&item.name) {
+                        if let Some(refusal) = crate::interpreter::module_read_refusal(
+                            &self.root,
+                            pinned.as_deref(),
+                            &item.name,
+                            span,
+                        ) {
+                            self.refusal = Some(refusal);
+                            return;
+                        }
                         for name in crate::interpreter::module_bound_names(
                             &self.root,
                             pinned.as_deref(),
                             &item.name,
+                            span,
                         ) {
                             self.declare(&name);
                         }
@@ -920,6 +943,7 @@ fn collect_later_names(
                         root,
                         pinned.as_deref(),
                         &item.name,
+                        stmt.span,
                     ));
                 }
             }
