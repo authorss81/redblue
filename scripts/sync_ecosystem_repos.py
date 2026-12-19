@@ -2779,7 +2779,7 @@ __WORKER_ROUNDS__
         .replace("__TARGET_REPO__", target_repo)
         .replace("__CLONE_RB_PKG__", clone_rb_pkg)
         .replace("__INSTALL_LEAN4__", install_lean4)
-        .replace("__INSTALL_OS_TOOLS__", " qemu-system-x86 grub-pc-bin grub-common xorriso mtools" if track == "os" else "")
+        .replace("__INSTALL_OS_TOOLS__", " qemu-system-x86 grub-pc-bin grub-common xorriso mtools" if track == "rbos" else "")
         .replace("__ORG_NAME__", org_name)
         .replace("__MAX_WORKERS__", str(max_workers))
     )
@@ -3729,7 +3729,7 @@ __SWEEP_BODY__
         .replace("__TARGET_REPO__", target_repo)
         .replace("__SWEEP_BODY__", sweep_body.strip("\n"))
         .replace("__INSTALL_LEAN4__", install_lean4)
-        .replace("__INSTALL_OS_TOOLS__", " qemu-system-x86 grub-pc-bin grub-common xorriso mtools" if track == "os" else "")
+        .replace("__INSTALL_OS_TOOLS__", " qemu-system-x86 grub-pc-bin grub-common xorriso mtools" if track == "rbos" else "")
     )
 
 
