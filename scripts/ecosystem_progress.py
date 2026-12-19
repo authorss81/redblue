@@ -557,9 +557,12 @@ def _model_incident_scan(repo: str, hours: int = 24, max_runs: int = 4) -> dict[
                             text += z.read(n).decode("utf-8", "ignore")
                         except Exception:
                             pass
+            runtime_text = "\n".join(
+                ln for ln in text.splitlines() if "\x1b[36;1m" not in ln
+            )
             hits: dict[str, int] = {}
             for key, pats in patterns.items():
-                c = sum(text.count(pat) for pat in pats)
+                c = sum(runtime_text.count(pat) for pat in pats)
                 if c:
                     hits[key] = c
                     incidents[key] += c
