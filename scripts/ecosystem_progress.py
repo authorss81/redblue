@@ -1091,6 +1091,11 @@ def main() -> int:
         f_rot_quota = fex.submit(_rotation_quota_check, "authorss81/rb-packages-ops", 5)
     failure_details = {k: fut.result() for k, fut in diag_futs.items() if fut.result()}
     open_prs_issues = f_prs_issues.result()
+    for _iss in (open_prs_issues.get("authorss81/rbops", {}) or {}).get("issues", []):
+        if "Nightly Corpus Regression:" in (_iss.get("title") or ""):
+            regressions_detected.append(
+                f"IMMEDIATE PRIORITY: {_iss.get('title')} (authorss81/rbops#{_iss.get('number')})"
+            )
     rot_quota_check = f_rot_quota.result()
 
     total_wasted_secs = sum(v["waste"].get("wasted_secs", 0) for v in runs_map.values() if v.get("waste"))
