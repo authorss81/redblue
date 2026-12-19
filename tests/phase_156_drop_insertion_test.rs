@@ -223,3 +223,127 @@ fn edge_catch_variable_drops_after_last_use_and_try_catch_matches_tree() {
         "catch should observe the error message"
     );
 }
+
+#[test]
+fn edge_a_drop_naming_a_non_text_constant_is_a_clean_error() {
+    let mut chunk = compile_source("say 1\n").expect("the program should compile");
+    let number = chunk
+        .constants
+        .iter()
+        .position(|constant| matches!(constant, redblue::bytecode::Constant::Number(_)))
+        .expect("the literal 1 is in the constant pool");
+    chunk.main.code.push(Instruction {
+        opcode: Opcode::Drop,
+        arg: number as u32,
+        aux: 0,
+        line: 0,
+    });
+
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    let error: Error = vm
+        .run(&chunk)
+        .expect_err("a DROP naming a number constant must fail, not panic");
+    assert!(
+        error.message().contains("name"),
+        "the error should say a name was expected, got: {error}"
+    );
+}
+
+#[test]
+fn edge_a_drop_never_lands_inside_a_protected_try_region() {
+    let source = concat!(
+        "to guard(limit)\n",
+        "    try\n",
+        "        say 1 / limit\n",
+        "    catch e\n",
+        "        say \"caught\"\n",
+        "    end\n",
+        "    give back 0\n",
+        "end\n",
+        "say guard(1)\n",
+    );
+    let chunk = compile_source(source).expect("the program should compile");
+    let functions = blocks_of_kind(&chunk.main, BlockKind::Function);
+    let function = functions.first().expect("the function block exists");
+    let code = &function.code;
+
+    let end_try = code
+        .iter()
+        .position(|instruction| {
+            instruction.opcode == Opcode::Nop
+                && instruction.arg == redblue::bytecode::END_TRY_MARKER
+        })
+        .unwrap_or_else(|| panic!("no END_TRY marker, got: {:?}", names(function)));
+    let drop = code
+        .iter()
+        .position(|instruction| instruction.opcode == Opcode::Drop)
+        .unwrap_or_else(|| {
+            panic!(
+                "a parameter last used inside try must still drop, got: {:?}",
+                names(function)
+            )
+        });
+    assert!(
+        drop > end_try,
+        "the drop must wait for the protected region to close: drop {drop} > end_try {end_try}"
+    );
+
+    let (byte_output, byte_result) = run_bytecode(&chunk);
+    let (tree_output, tree_result) = run_tree(source);
+    assert_eq!(tree_result, Ok(()));
+    assert_eq!(byte_result, Ok(()));
+    assert_eq!(tree_output, byte_output);
+    assert_eq!(tree_output, vec!["1", "0"]);
+}
+
+#[test]
+fn edge_nested_loops_drop_each_variable_before_its_own_back_edge() {
+    let source = concat!(
+        "for each x in [1, 2]\n",
+        "    for each y in [10, 20]\n",
+        "        say y\n",
+        "    end\n",
+        "    say x\n",
+        "end\n",
+    );
+    let chunk = compile_source(source).expect("the program should compile");
+    let code = &chunk.main.code;
+    let back_edges: Vec<usize> = code
+        .iter()
+        .enumerate()
+        .filter(|(_, instruction)| {
+            instruction.opcode == Opcode::Jump && (instruction.arg as usize) < code.len()
+        })
+        .map(|(index, _)| index)
+        .filter(|index| code[*index].arg as usize <= *index)
+        .collect();
+    assert_eq!(back_edges.len(), 2, "two nested loops, two back edges");
+    let drops: Vec<usize> = code
+        .iter()
+        .enumerate()
+        .filter(|(_, instruction)| instruction.opcode == Opcode::Drop)
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        drops.len(),
+        2,
+        "each loop variable drops once, got: {:?}",
+        names(&chunk.main)
+    );
+    assert!(
+        drops[0] < back_edges[0],
+        "the inner turn drops its variable before its own back edge"
+    );
+    assert!(
+        drops[1] < back_edges[1],
+        "the outer turn drops its variable before its own back edge"
+    );
+
+    let (byte_output, byte_result) = run_bytecode(&chunk);
+    let (tree_output, tree_result) = run_tree(source);
+    assert_eq!(tree_result, Ok(()));
+    assert_eq!(byte_result, Ok(()));
+    assert_eq!(tree_output, byte_output);
+    assert_eq!(tree_output, vec!["10", "20", "1", "10", "20", "2"]);
+}
