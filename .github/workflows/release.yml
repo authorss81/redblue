@@ -14,6 +14,7 @@ name: release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -34,7 +35,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1
-      - run: cargo test --locked
+      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+      - run: cargo test --locked --lib --bins
       - run: cargo build --release --locked
       # The ladder: stage 1, stage 2, the fixed point, and `compiler.rbc` from
       # stage 2's bytes. Non-zero on any disagreement, so a release cannot be

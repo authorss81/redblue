@@ -810,6 +810,8 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
     new_pkgs_per_hr = round(pkg_new_cnt / hrs, 2) if hrs > 0 else 0.0
     slices_hardened_per_hr = round(total_hardened_delta / hrs, 2) if hrs > 0 else 0.0
 
+    rbops_delta = len(cur_rbops) - len(prev_rbops)
+
     return {
         "prev_timestamp": prev_ts,
         "cur_timestamp": cur_ts,
@@ -820,6 +822,7 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
             f"In {elapsed_str} ({prev_ts} -> {cur_ts}): "
             f"+{pkg_new_cnt} packages ({new_pkgs_per_hr}/hr), "
             f"+{total_hardened_delta} slices hardened (pkg +{pkg_hardened_delta}, app +{app_hardened_delta}; {slices_hardened_per_hr}/hr), "
+            f"+{rbops_delta} rbops phases (total {len(cur_rbops)}), "
             f"+{app_new_cnt} apps, +{lean_new_cnt} lean proofs, +{pkg_delta} pkg phases{tr_suffix}"
         ),
         "slices_hardened_this_window": {
@@ -839,6 +842,7 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
         "new_lean_proofs": sorted(cur_lean - prev_lean),
         "rbops_done_before": len(prev_rbops),
         "rbops_done_now": len(cur_rbops),
+        "rbops_done_delta": rbops_delta,
         "new_rbops_done": sorted(cur_rbops - prev_rbops),
         "rbos_files_before": prev.get("rbos_file_count", 0),
         "rbos_files_now": cur_snap.get("rbos_file_count", 0),
@@ -1208,6 +1212,12 @@ def main() -> int:
     rb_ci_latest = next((r for r in runs_map["redblue"]["grouped"].get("CI", []) if r.get("status") == "completed"), None)
     if rb_ci_latest and rb_ci_latest.get("conclusion") not in ("success", "cancelled"):
         regressions_detected.append(f"redblue latest completed CI failed (run {rb_ci_latest.get('id')})")
+    rb_rel_latest = next((r for r in runs_map["redblue"]["grouped"].get("release", []) if r.get("status") == "completed"), None)
+    if rb_rel_latest and rb_rel_latest.get("conclusion") != "success":
+        regressions_detected.append(f"redblue latest release workflow failed/cancelled (run {rb_rel_latest.get('id')}: {rb_rel_latest.get('conclusion')})")
+    rbops_completed = [r for r in runs_map["rbops"]["grouped"].get("rbops", []) if r.get("status") == "completed"][:3]
+    if rbops_completed and all(r.get("conclusion") != "success" for r in rbops_completed):
+        regressions_detected.append(f"rbops pipeline stalled: latest {len(rbops_completed)} completed rbops runs did not succeed ({[r.get('conclusion') for r in rbops_completed]})")
     failed_nightlies = []
     for k in ("rb_packages_ops", "rb_apps_ops", "rbos_ops", "rean_ops"):
         nr = next((r for r in runs_map[k]["grouped"].get("Nightly Resumable Ecosystem Sweep", []) if r.get("status") == "completed"), None)
@@ -1261,6 +1271,11 @@ def main() -> int:
             }
             if not has_win and not ci_ok_after:
                 regressions_detected.append(f"windows release binary (rb.exe) missing in {rj.get('tagName')}")
+            cargo_toml = Path(__file__).resolve().parent.parent / "Cargo.toml"
+            if cargo_toml.exists():
+                m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', cargo_toml.read_text(encoding="utf-8", errors="ignore"))
+                if m_ver and rj.get("tagName") and f"v{m_ver.group(1)}" != rj.get("tagName"):
+                    regressions_detected.append(f"release behind Cargo.toml: Cargo.toml=v{m_ver.group(1)} vs latest_release={rj.get('tagName')}")
     except Exception:
         pass
 

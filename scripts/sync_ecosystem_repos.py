@@ -1530,7 +1530,7 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL]/[MAJOR] or failed review; refusing to ship."
         local end_fp
         end_fp="$(tree_fingerprint)"
-        if [ "$review_failed" -eq 1 ] || [ "$end_fp" = "${start_fp:-}" ]; then
+        if [ "$review_failed" -eq 1 ] || [ "$end_fp" = "${start_fp:-}" ] || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
             # A reviewer that failed to run (or a turn that wrote nothing) is an
             # infrastructure signal, not a defect in the target. Counting it as an
             # attempt retired whole packages after three model hiccups.
