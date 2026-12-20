@@ -1,5 +1,8 @@
+use crate::error::Span;
 use crate::lexer::{Lexer, TokenKind};
-use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
+use crate::parser::{
+    Annotation, AnnotationTarget, BinaryOp, Expr, Program, Statement, Stmt, TypeExpr, UnaryOp,
+};
 
 /// A `//` comment recovered from the source text, together with the line it was
 /// written on.
@@ -170,6 +173,10 @@ pub struct Formatter {
     closing_lines: Vec<Closing>,
     next_closing: usize,
     last_line: usize,
+    /// The program's gradual type annotations, so a formatted program keeps the
+    /// annotations it wrote — an annotation dropped by the formatter would
+    /// silently stop the analyzer from checking the program.
+    annotations: Vec<Annotation>,
 }
 
 impl Formatter {
@@ -182,6 +189,7 @@ impl Formatter {
             closing_lines: Vec::new(),
             next_closing: 0,
             last_line: 0,
+            annotations: Vec::new(),
         }
     }
 
@@ -198,6 +206,7 @@ impl Formatter {
         let mut parser = crate::parser::Parser::new(tokens);
         let program = parser.parse().map_err(|e| format!("Parser error: {}", e))?;
 
+        self.annotations = program.annotations.clone();
         self.indent = 0;
         self.output = String::new();
         self.comments = collect_comments(source);
@@ -251,6 +260,9 @@ impl Formatter {
             Statement::Set { name, value } => {
                 self.write("set ");
                 self.write(name);
+                self.write_annotation(AnnotationTarget::Binding {
+                    statement: stmt.span,
+                });
                 self.write(" to ");
                 self.format_expression(value);
             }
@@ -273,6 +285,9 @@ impl Formatter {
             Statement::Constant { name, value } => {
                 self.write("constant ");
                 self.write(name);
+                self.write_annotation(AnnotationTarget::Constant {
+                    statement: stmt.span,
+                });
                 self.write(" to ");
                 self.format_expression(value);
             }
@@ -397,7 +412,7 @@ impl Formatter {
                 if let Some(capacity) = cache {
                     self.write(&format!("lru_cache({capacity}) "));
                 }
-                self.write_signature("to ", name, params);
+                self.write_signature("to ", name, params, stmt.span);
                 self.open_line(stmt.span.line);
                 self.format_block(body);
                 self.write_keyword_line("end");
@@ -413,7 +428,7 @@ impl Formatter {
                     self.write(&format!("lru_cache({capacity}) "));
                 }
                 let keyword = if *has_can { "to can " } else { "to " };
-                self.write_signature(keyword, name, params);
+                self.write_signature(keyword, name, params, stmt.span);
                 self.open_line(stmt.span.line);
                 self.format_block(body);
                 self.write_keyword_line("end");
@@ -421,6 +436,9 @@ impl Formatter {
             Statement::Has { name, default } => {
                 self.write("has ");
                 self.write(name);
+                self.write_annotation(AnnotationTarget::Field {
+                    statement: stmt.span,
+                });
                 if let Some(expr) = default {
                     self.write(" default ");
                     self.format_expression(expr);
@@ -708,12 +726,37 @@ impl Formatter {
         Some(bound)
     }
 
-    fn write_signature(&mut self, keyword: &str, name: &str, params: &[String]) {
+    fn write_signature(&mut self, keyword: &str, name: &str, params: &[String], span: Span) {
         self.write(keyword);
         self.write(name);
         self.write("(");
-        self.write(&params.join(", "));
+        for (index, param) in params.iter().enumerate() {
+            if index > 0 {
+                self.write(", ");
+            }
+            self.write(param);
+            self.write_annotation(AnnotationTarget::Parameter {
+                statement: span,
+                index,
+            });
+        }
         self.write(")");
+        self.write_annotation(AnnotationTarget::Return { statement: span });
+    }
+
+    /// Writes ` : <type>` for the annotation written at `target`, or nothing
+    /// where the program wrote none.
+    fn write_annotation(&mut self, target: AnnotationTarget) {
+        let Some(annotation) = self
+            .annotations
+            .iter()
+            .find(|annotation| annotation.target == target)
+        else {
+            return;
+        };
+        let ty: TypeExpr = annotation.ty.clone();
+        self.write(" : ");
+        self.write(&ty.describe());
     }
 
     /// Writes `expr`, wrapping it in parentheses when it binds more loosely than

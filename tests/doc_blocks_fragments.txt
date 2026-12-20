@@ -7,7 +7,7 @@
 # FORMAT
 #   <doc>:<line><TAB><reason>
 SPEC.md:146	excerpt - a catalogue of five refusals, one per line, each of which is a separate program that fails on purpose; run as one program it is neither a program nor a promise about a single outcome
-SPEC.md:215	excerpt - a type-declaration catalogue: `list of number` and `record { x: number, y: number }` are not Redblue syntax, and SPEC.md's own keyword table lists no type keywords
+SPEC.md:215	excerpt - a declaration-refusal catalogue: `set numbers to list of number`, `record { x: number, y: number }` and `set Person to object` are declaration spellings the parser still refuses; `list of number` is a type only after an annotation's colon, never a declaration value, and each line fails on its own so the block is a catalogue rather than one program
 SPEC.md:246	excerpt - an "Explicit Types" illustration; `as number` is not a form the parser accepts, and the block above it says the same thing without it
 SPEC.md:257	excerpt - `value` is introduced by the prose about rebinding and bound nowhere in the block
 SPEC.md:265	excerpt - `new_value` is introduced by the prose and bound nowhere in the block
@@ -42,5 +42,5 @@ PHILOSOPHY.md:177	excerpt - illustrative pseudo-code: `to calculate total(items)
 PHILOSOPHY.md:198	excerpt - `has purchase history`, `to can email others(message)` and `this purchase count` are not Redblue spellings; `to can email others` also has a placeholder body (`// Implementation`)
 PHILOSOPHY.md:228	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: `async`, `wait`, `parallel` and `until done`
 PHILOSOPHY.md:246	excerpt - `process` and `close connections` are bound nowhere in the block
-docs/GRAMMAR.md:601	excerpt - the guarded read is bound to `report`, but the third line reads `body`, which is bound nowhere. The first two lines are the forms this block documents
-docs/GRAMMAR.md:681	excerpt - `age` is bound in the preceding block and not in this one, so the two are one fragment written as two
+docs/GRAMMAR.md:598	excerpt - the guarded read is bound to `report`, but the third line reads `body`, which is bound nowhere. The first two lines are the forms this block documents
+docs/GRAMMAR.md:678	excerpt - `age` is bound in the preceding block and not in this one, so the two are one fragment written as two

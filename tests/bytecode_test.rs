@@ -1626,6 +1626,7 @@ fn say(expr: Expr) -> Stmt {
 #[test]
 fn edge_an_interpolated_text_becomes_build_text_over_its_parts() {
     let program = Program {
+        annotations: Vec::new(),
         statements: vec![say(Expr::InterpolatedText(vec![
             Expr::Text("n is ".to_string()),
             Expr::Binary {
@@ -1671,8 +1672,11 @@ fn edge_a_program_nested_past_the_block_limit_is_refused() {
         }];
     }
 
-    let error = redblue::bytecode::compile_program(&Program { statements })
-        .expect_err("a program this deep must be refused, not recursed into");
+    let error = redblue::bytecode::compile_program(&Program {
+        statements,
+        annotations: Vec::new(),
+    })
+    .expect_err("a program this deep must be refused, not recursed into");
 
     assert!(
         error.message().contains("nests"),

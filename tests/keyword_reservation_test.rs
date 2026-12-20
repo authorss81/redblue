@@ -1181,31 +1181,42 @@ mod grammar_conformance {
         accepted: &["set x to 1\n"],
         refused: &[],
     },
-    // §2 Type System — Not implemented as a whole; each sample is refused.
+    // §2 Type System — the gradual annotation vocabulary parses; the richer
+    // type declarations below stay Not Implemented.
     Spec {
         name: "type_expression",
         rhs_contains: "",
-        kind: Kind::NotImplemented,
-        accepted: &[],
-        refused: &["set x : number to 1\n", "set x : nothing to 1\n"],
+        kind: Kind::Parses,
+        accepted: &["set x : number to 1\n", "set x : nothing to 1\n"],
+        refused: &[],
+    },
+    Spec {
+        name: "union_type",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &["set x : number or text to 1\n"],
+        refused: &[],
     },
     Spec {
         name: "primitive_type",
         rhs_contains: "",
-        kind: Kind::NotImplemented,
-        accepted: &[],
-        refused: &[
+        kind: Kind::Parses,
+        accepted: &[
             "set x : number to 1\n",
             "set x : text to 1\n",
             "set x : yes/no to 1\n",
+            "set x : nothing to 1\n",
+            "set x : anything to 1\n",
+            "set x : list of number to 1\n",
         ],
+        refused: &[],
     },
     Spec {
         name: "list_type",
         rhs_contains: "",
-        kind: Kind::NotImplemented,
-        accepted: &[],
-        refused: &["set x : list of number to 1\n"],
+        kind: Kind::Parses,
+        accepted: &["set x : list of number to 1\n"],
+        refused: &[],
     },
     Spec {
         name: "record_type",
@@ -1248,13 +1259,6 @@ mod grammar_conformance {
         accepted: &[],
         refused: &["set x : box of number and text to 1\n"],
     },
-    Spec {
-        name: "union_type",
-        rhs_contains: "",
-        kind: Kind::NotImplemented,
-        accepted: &[],
-        refused: &["set x : number or text to 1\n"],
-    },
     // §3.1 Module
     Spec {
         name: "module",
@@ -1293,8 +1297,8 @@ mod grammar_conformance {
         name: "declaration",
         rhs_contains: "'set' identifier [ ':'",
         kind: Kind::Parses,
-        accepted: &["set x to 1\n"],
-        refused: &["set x : number to 1\n"],
+        accepted: &["set x to 1\n", "set x : number to 1\n"],
+        refused: &[],
     },
     Spec {
         name: "declaration",
@@ -1307,8 +1311,8 @@ mod grammar_conformance {
         name: "declaration",
         rhs_contains: "'constant' identifier",
         kind: Kind::Parses,
-        accepted: &["constant C to 1\n"],
-        refused: &["constant C : number to 1\n"],
+        accepted: &["constant C to 1\n", "constant C : number to 1\n"],
+        refused: &[],
     },
     // §4.2 Assignment Statements — written with `set`; the bare form is refused.
     Spec {
@@ -1409,12 +1413,16 @@ mod grammar_conformance {
         ],
         refused: &[],
     },
-    // §4.5 Function Declaration — bare form parses; annotations do not.
+    // §4.5 Function Declaration — the colon return annotation parses; the
+    // `needs` and `gives` clauses do not.
     Spec {
         name: "function_decl",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["to f()\n    say \"a\"\nend\n"],
+        accepted: &[
+            "to f()\n    say \"a\"\nend\n",
+            "to f(a : number) : number\n    give back a\nend\n",
+        ],
         refused: &[
             "to f(a) needs number\n    give back a\nend\n",
             "to f(a) gives number\n    give back a\nend\n",
@@ -1424,11 +1432,11 @@ mod grammar_conformance {
         name: "parameter",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["to f(x)\n    give back x\nend\n"],
-        refused: &[
+        accepted: &[
+            "to f(x)\n    give back x\nend\n",
             "to f(x : number)\n    give back x\nend\n",
-            "to f(x of number)\n    give back x\nend\n",
         ],
+        refused: &["to f(x of number)\n    give back x\nend\n"],
     },
     // §4.6 Object Declaration
     Spec {
@@ -1448,8 +1456,9 @@ mod grammar_conformance {
         accepted: &[
             "object Counter\n    has count\nend\n",
             "object Counter\n    has count default 1\nend\n",
+            "object Counter\n    has count : number\nend\n",
         ],
-        refused: &["object Counter\n    has count : number\nend\n"],
+        refused: &[],
     },
     Spec {
         name: "method_decl",
@@ -2931,9 +2940,9 @@ mod grammar_conformance {
         }
 
         assert_eq!(
-            checked, 25,
-            "checked {} Not Implemented sample(s); the conformance table carries 25, so the \
-         report's evidence line must say 25",
+            checked, 18,
+            "checked {} Not Implemented sample(s); the conformance table carries 18, so the \
+         report's evidence line must say 18",
             checked
         );
     }
@@ -3662,8 +3671,8 @@ mod grammar_conformance {
     #[test]
     fn edge_a_partial_note_that_uses_different_wording_is_not_a_blanket_marker() {
         let doctored = GRAMMAR.replace(
-            "// NOT IMPLEMENTED (partial) in the annotated forms. Neither `to f(x : number)` nor `to f(x of",
-            "// NOT IMPLEMENTED (partial): the typed form is refused. Neither `to f(x : number)` nor `to f(x of",
+            "NOT IMPLEMENTED (partial) in the `of` form: `to f(x of number)` is",
+            "NOT IMPLEMENTED (partial): the typed form is refused. `to f(x of number)` is",
         );
         assert_ne!(
             doctored, GRAMMAR,
