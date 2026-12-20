@@ -124,7 +124,7 @@ mod_op       = 'mod' | '%'
 // Comparison
 eq_op        = 'is' | 'is equal to' | '==' | '='
 // NOT IMPLEMENTED (partial): the `isnt` spelling is not read; write `is not` or `!=`.
-neq_op       = 'is not' | 'isnt' | '!='
+neq_op       = 'is not' | '!='
 lt_op        = 'is less than' | '<'
 lte_op       = 'is less than or equal to' | '<='
 gt_op        = 'is greater than' | '>'
@@ -132,9 +132,9 @@ gte_op       = 'is greater than or equal to' | '>='
 
 // Logical
 // NOT IMPLEMENTED (partial): the `&&` spelling is not read; write `and`.
-and_op       = 'and' | '&&'
+and_op       = 'and'
 // NOT IMPLEMENTED (partial): the `||` spelling is not read; write `or`.
-or_op        = 'or' | '||'
+or_op        = 'or'
 not_op       = 'not' | '!'
 
 // Special operators

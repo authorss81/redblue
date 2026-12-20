@@ -109,10 +109,7 @@ set arr to [1, 2, 3]
 set words to ["hello", "world"]
 
 // Records
-set person to record {
-    name: "Alice",
-    age: 30
-}
+set person to { name: "Alice", age: 30 }
 ```
 
 #### Escapes in a text literal
@@ -1116,31 +1113,31 @@ end
 
 ```redblue
 try
-    set file to might fail files.open("data.rb")
+    set file to might fail files.read("data.rb")
     process file
 finally
-    if file is not nothing then
-        might fail files.close(file)
-    end
+    say "closing data.rb"
 end
 ```
 
 The `finally` needs no `catch` beside it, and it is owed however its region is
-left — including by a failure, which is the case the cleanup above exists for.
-The `finally` runs on the way out and the failure is reported after it, not
-instead of it, unless the cleanup itself ends the region — see below:
+left. In the block above, `might fail` catches the failure and leaves `nothing`
+in `file`; if the read had succeeded, the region would continue, and the
+`finally` is owed in both cases — after a caught failure and after an uncaught
+one, which the next example shows. Its cleanup names what it closes, so the
+side effect is visible even when the region's own work does not finish:
 
 ```redblue
 try
-    set file to might fail files.open("data.rb")
+    set size to 1 + "a"
 finally
-    say "closing what was opened"
+    print "closing what was opened\n"
 end
 ```
 
 ```
 closing what was opened
-RuntimeError: ...
+Error: RuntimeError: Cannot add non-numbers
 ```
 
 A `try` with no `catch` is not a handler and never was one: the failure belongs
