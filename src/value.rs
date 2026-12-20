@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 
 use crate::bytecode::Chunk;
 use crate::error::{Error, Result, Span};
-use crate::parser::Stmt;
+use crate::parser::{Expr, Stmt};
 use crate::runtime::LruCache;
 
 /// Field storage for records and objects.
@@ -118,6 +118,10 @@ pub struct FunctionValue {
     /// keep every turn's cache alive for the rest of the run even though no
     /// value could reach it.
     cache: Arc<OnceLock<Mutex<LruCache>>>,
+    /// The `needs` preconditions and `guarantees` postconditions the
+    /// declaration wrote, checked on every call.
+    needs: Arc<Vec<Expr>>,
+    guarantees: Arc<Vec<Expr>>,
 }
 
 /// The next identity [`FunctionValue::new`] hands out.
@@ -143,7 +147,28 @@ impl FunctionValue {
             body,
             captured,
             cache: Arc::new(OnceLock::new()),
+            needs: Arc::new(Vec::new()),
+            guarantees: Arc::new(Vec::new()),
         }
+    }
+
+    /// Attaches the declaration's contract clauses to this function value.
+    pub fn with_contracts(self, needs: Vec<Expr>, guarantees: Vec<Expr>) -> Self {
+        Self {
+            needs: Arc::new(needs),
+            guarantees: Arc::new(guarantees),
+            ..self
+        }
+    }
+
+    /// The `needs` preconditions, in the order they were written.
+    pub fn needs(&self) -> &[Expr] {
+        &self.needs
+    }
+
+    /// The `guarantees` postconditions, in the order they were written.
+    pub fn guarantees(&self) -> &[Expr] {
+        &self.guarantees
     }
 
     /// Gives this function a memory of `capacity` entries, if it has none yet.

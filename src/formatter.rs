@@ -436,13 +436,15 @@ impl Formatter {
                 params,
                 body,
                 cache,
+                needs,
+                guarantees,
             } => {
                 if let Some(capacity) = cache {
                     self.write(&format!("lru_cache({capacity}) "));
                 }
                 self.write_signature("to ", name, params, stmt.span);
                 self.open_line(stmt.span.line);
-                self.format_block(body);
+                self.format_contract_body(body, needs, guarantees);
                 self.write_keyword_line("end");
             }
             Statement::Method {
@@ -451,6 +453,8 @@ impl Formatter {
                 body,
                 cache,
                 has_can,
+                needs,
+                guarantees,
             } => {
                 if let Some(capacity) = cache {
                     self.write(&format!("lru_cache({capacity}) "));
@@ -458,7 +462,7 @@ impl Formatter {
                 let keyword = if *has_can { "to can " } else { "to " };
                 self.write_signature(keyword, name, params, stmt.span);
                 self.open_line(stmt.span.line);
-                self.format_block(body);
+                self.format_contract_body(body, needs, guarantees);
                 self.write_keyword_line("end");
             }
             Statement::Has { name, default } => {
@@ -695,6 +699,27 @@ impl Formatter {
         let keyword = self.emit_block_tail();
         self.dedent();
         keyword
+    }
+
+    /// Writes a callable's contract clauses around its body, indented one
+    /// level like the body itself.
+    fn format_contract_body(&mut self, body: &[Stmt], needs: &[Expr], guarantees: &[Expr]) {
+        self.indent();
+        for condition in needs {
+            self.write_indent();
+            self.write("needs ");
+            self.format_expression(condition);
+            self.newline();
+        }
+        self.format_statements(body);
+        for condition in guarantees {
+            self.write_indent();
+            self.write("guarantees ");
+            self.format_expression(condition);
+            self.newline();
+        }
+        let _ = self.emit_block_tail();
+        self.dedent();
     }
 
     /// Writes the comments between the block just formatted and the keyword that
