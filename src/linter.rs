@@ -245,6 +245,26 @@ impl Linter {
                 self.analyze_expr(condition);
                 self.analyze_body(body);
             }
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                self.analyze_expr(value);
+                for arm in arms {
+                    self.scopes.push(HashSet::new());
+                    for name in arm.pattern.binding_names() {
+                        self.declare(name, span);
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.analyze_expr(guard);
+                    }
+                    self.analyze_body_in_current_scope(&arm.body);
+                }
+                if let Some(body) = otherwise {
+                    self.analyze_body(body);
+                }
+            }
             Statement::ForEach {
                 variable,
                 iterable,

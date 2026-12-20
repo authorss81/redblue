@@ -1131,99 +1131,106 @@ fn spec_states_that_then_is_required_after_if_and_unless() {
     );
 }
 
-/// The `when` section is not a language feature: SPEC.md has to say so in the
-/// same `Not implemented` voice it uses for `async`, before showing the block.
+/// The `when` section documents the implemented pattern-matching statement.
 #[test]
-fn edge_spec_when_section_is_marked_not_implemented() {
+fn spec_when_section_documents_the_implemented_form() {
     let spec = read_doc(&root(), "SPEC.md").expect("SPEC.md is in the checkout");
     let start = spec
         .find("### When (Pattern Matching)")
         .expect("SPEC.md still has a When section");
     let rest = &spec[start..];
-    let fence = rest
-        .find("```redblue")
-        .expect("the When section still shows its form");
-    let intro = &rest[..fence];
+    let end = rest[3..]
+        .find("\n### ")
+        .map_or(rest.len(), |offset| offset + 3);
+    let section = &rest[..end];
 
     assert!(
-        intro.contains("Not implemented"),
-        "the When section must carry a `Not implemented` marker before its \
-         block, the same way the async section does"
+        !section.contains("Not implemented"),
+        "the implemented When section must not carry a `Not implemented` marker"
     );
     assert!(
-        intro.contains("`when` is an ordinary identifier"),
-        "the marker must say why: `when` is an ordinary identifier, not a keyword"
+        section.contains("matches") && section.contains("otherwise"),
+        "the When section must document `matches` arms and the `otherwise` fallback"
+    );
+    assert!(
+        section.contains("ordinary identifier"),
+        "the section must say `when` remains an ordinary identifier outside the statement"
     );
 }
 
-/// `when` is an ordinary identifier, not a keyword, and the pattern-matching
-/// form § When shows is not implemented.
+/// `when` is an ordinary identifier, not a keyword, and the old `case` form
+/// that the language never implemented is still a parser error.
 ///
-/// The section's prose makes both claims. This pins the behaviour behind them,
-/// so the marker cannot become a sentence the interpreter contradicts: `when`
-/// still binds and reads like any other name, while the form below is a clean
-/// parser error rather than something silently accepted.
+/// The implemented `when ... matches` form runs on the same pipeline, so the
+/// statement is recognised by position without taking the name `when` away
+/// from ordinary programs.
 #[test]
-fn edge_when_is_an_ordinary_identifier_and_its_form_does_not_parse() {
+fn edge_when_is_an_ordinary_identifier_and_the_old_form_does_not_parse() {
     redblue::run_source("set when to 41\nsay when + 1\n")
         .expect("`when` must remain usable as an ordinary identifier");
+
+    redblue::run_source(
+        "when 2 matches 1 then\n    say \"one\"\nmatches 2 then\n    say \"two\"\notherwise\n    say \"other\"\nend\n",
+    )
+    .expect("the implemented `when ... matches` form must run");
 
     let form = redblue::run_source(
         "when value\n    case 1 then say \"one\"\n    case 2 then say \"two\"\n    else say \"other\"\nend\n",
     );
-    let error =
-        form.expect_err("the unimplemented `when` form must be rejected, not silently accepted");
+    let error = form.expect_err("the never-implemented `case` form must still be rejected");
     assert!(
         matches!(error, redblue::Error::Parser(..)),
-        "the unimplemented `when` form must be a parser error, got: {error:?}"
+        "the old `case` form must be a parser error, got: {error:?}"
     );
 }
 
-/// The `when` block SPEC.md shows is a fragment, and its reason names the
-/// unimplemented construct.
-///
-/// The marker above the block and the bucket below it have to agree: a block
-/// that is not part of the language is a FRAGMENT, and the reason must say the
-/// form is not implemented and name `when` as the construct, not just repeat
-/// generic prose.
+/// The `when` block SPEC.md shows is a complete program and runs on both the
+/// tree-walking interpreter and the bytecode compiler.
 #[test]
-fn edge_spec_when_block_is_a_fragment_because_the_form_is_unimplemented() {
+fn spec_when_block_is_a_run_and_compiles() {
     let audit = Audit::load();
-    let (key, _) = audit
+    let (key, block) = audit
         .blocks
         .iter()
         .find(|(_, block)| {
-            block.doc == "SPEC.md" && block.body.trim_start().starts_with("when value")
+            block.doc == "SPEC.md"
+                && block
+                    .body
+                    .trim_start()
+                    .starts_with("set value to 2\nwhen value matches 1")
         })
-        .expect("SPEC.md still shows the unimplemented `when` form");
+        .expect("SPEC.md still shows the implemented `when` example");
 
-    let (bucket, row) = audit
+    let (bucket, _) = audit
         .bucket_of(key)
         .unwrap_or_else(|| panic!("{key} is in no bucket; classify it"));
     assert_eq!(
-        bucket, "FRAGMENT",
-        "{key} is not a program, so it must be a FRAGMENT with a reason, not {bucket}"
+        bucket, "RUNS",
+        "{key} is a complete program, so it must be RUNS, not {bucket}"
     );
 
-    let reason = row.expect("a FRAGMENT row").value.to_ascii_lowercase();
+    let outcome = run_block("spec-when", key, block);
     assert!(
-        reason.contains("not implemented"),
-        "{key} must say the form is not implemented, got: {reason}"
+        outcome.exit_ok,
+        "{key} is classified RUNS and did not run: {}",
+        outcome.first_error_line
     );
+    let compiled = compile_block("spec-when", key, block);
     assert!(
-        reason.contains("when"),
-        "{key} must name `when` as the construct that does not parse, got: {reason}"
+        compiled.compiled,
+        "{key} is classified RUNS and `rb compile` refused it: {}",
+        compiled.first_error_line
     );
 }
 
-/// The grammar document is the source of truth for `then`, and it still marks
-/// `when` unimplemented.
+/// The grammar document is the source of truth for `then`, and documents the
+/// implemented `when ... matches ... then ... otherwise ... end` production.
 ///
 /// The finding cites `docs/GRAMMAR.md` for both rules. Checking the productions
 /// rather than only the examples keeps the defining document from drifting away
 /// from the parser the examples are edited to match.
 #[test]
-fn edge_grammar_productions_require_then_and_mark_when_not_implemented() {
+fn edge_grammar_productions_require_then_and_document_when_matches() {
     let grammar = read_doc(&root(), "docs/GRAMMAR.md").expect("docs/GRAMMAR.md is in the checkout");
 
     let if_start = grammar
@@ -1253,12 +1260,25 @@ fn edge_grammar_productions_require_then_and_mark_when_not_implemented() {
     let when_start = grammar
         .find("when_statement    = 'when'")
         .expect("GRAMMAR still defines when_statement");
-    let marker = grammar[..when_start]
-        .rfind("NOT IMPLEMENTED")
-        .expect("the when production is marked NOT IMPLEMENTED");
+    let when_end = grammar[when_start..]
+        .find("\n\n")
+        .expect("the when production ends a paragraph")
+        + when_start;
+    let when_rhs = &grammar[when_start..when_end];
     assert!(
-        when_start - marker < 400,
-        "the NOT IMPLEMENTED note must sit immediately above the when_statement production"
+        when_rhs.contains("'matches'")
+            && when_rhs.contains("'then'")
+            && when_rhs.contains("'otherwise'"),
+        "the when_statement production must document matches, then and otherwise:\n{when_rhs}"
+    );
+    let context = grammar[..when_start]
+        .trim_end()
+        .rsplit("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !context.to_lowercase().contains("not implemented"),
+        "the when_statement production must no longer carry a NOT IMPLEMENTED note:\n{context}"
     );
 }
 

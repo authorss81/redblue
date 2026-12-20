@@ -384,6 +384,62 @@ impl Compiler {
                 self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
                 patch_here(code, to_end);
             }
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                // The subject is evaluated once and left on the operand stack
+                // for the arms to peek at. Keeping it there rather than in a
+                // hidden binding means a recursive call cannot overwrite the
+                // subject of an arm that is still running, a `break` drops it
+                // with the loop's own operand stack, and a frame that returns
+                // gives it back with the frame.
+                self.expr(value, code, blocks, depth, line)?;
+
+                let mut to_done = Vec::new();
+                for arm in arms {
+                    // `MATCH` peeks at the subject, opens a scope of its own,
+                    // binds the names the pattern matched there, and pushes
+                    // whether the pattern fit. Every path out of the arm closes
+                    // that scope with `END_MATCH`, so the scope stack is balanced
+                    // whether the arm is taken, its guard refuses, or its
+                    // pattern misses. The subject stays under it all, and is
+                    // popped only once the statement has chosen its path.
+                    let pattern = self.constant(Constant::Pattern(arm.pattern.clone()));
+                    emit(code, Opcode::Match, pattern, 0, line);
+                    let mut to_fail = vec![jump(code, Opcode::JumpIfFalse, line)];
+                    if let Some(guard) = &arm.guard {
+                        self.expr(guard, code, blocks, depth, line)?;
+                        to_fail.push(jump(code, Opcode::JumpIfFalse, line));
+                    }
+                    self.statements(&arm.body, code, blocks, depth, false, BodyKind::Statements)?;
+                    emit(code, Opcode::EndMatch, 0, 0, line);
+                    emit(code, Opcode::Pop, 0, 0, line);
+                    to_done.push(jump(code, Opcode::Jump, line));
+                    let fail = code.len() as u32;
+                    for jump_to_fail in to_fail {
+                        patch(code, jump_to_fail, fail);
+                    }
+                    emit(code, Opcode::EndMatch, 0, 0, line);
+                }
+
+                // No arm was taken; the subject is the only value left on this
+                // statement's stack and is dropped before its fallback.
+                emit(code, Opcode::Pop, 0, 0, line);
+                match otherwise {
+                    Some(body) => {
+                        self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
+                    }
+                    // No arm matched and there is no `otherwise`: the statement
+                    // fails rather than quietly producing `nothing`.
+                    None => emit(code, Opcode::MatchFail, 0, 0, line),
+                }
+
+                for jump_to_done in to_done {
+                    patch_here(code, jump_to_done);
+                }
+            }
             Statement::ForEach {
                 variable,
                 iterable,

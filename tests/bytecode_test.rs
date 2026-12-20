@@ -1103,8 +1103,23 @@ fn edge_the_module_instructions_take_bytes_no_earlier_version_used() {
         "MIGHT_FAIL took the byte after EXPORT, which was the end of the table"
     );
     assert_eq!(
+        Opcode::Match.to_byte(),
+        50,
+        "MATCH took the byte after MIGHT_FAIL, which was the end of the table"
+    );
+    assert_eq!(
+        Opcode::EndMatch.to_byte(),
+        51,
+        "END_MATCH took the byte after MATCH"
+    );
+    assert_eq!(
+        Opcode::MatchFail.to_byte(),
+        52,
+        "MATCH_FAIL took the byte after END_MATCH"
+    );
+    assert_eq!(
         Opcode::ALL.len(),
-        Opcode::MightFail.to_byte() as usize + 1,
+        Opcode::MatchFail.to_byte() as usize + 1,
         "the table is indexed by byte value, so it ends at the last instruction"
     );
     for opcode in Opcode::ALL {

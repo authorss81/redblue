@@ -138,6 +138,23 @@ pub fn value_bytes(value: &Value) -> usize {
                         pending.push(Pending::Expression(condition));
                         pending.extend(body.iter().map(Pending::Statement));
                     }
+                    Statement::When {
+                        value,
+                        arms,
+                        otherwise,
+                    } => {
+                        pending.push(Pending::Expression(value));
+                        for arm in arms {
+                            bytes += arm.pattern.to_string().len();
+                            if let Some(guard) = &arm.guard {
+                                pending.push(Pending::Expression(guard));
+                            }
+                            pending.extend(arm.body.iter().map(Pending::Statement));
+                        }
+                        if let Some(body) = otherwise {
+                            pending.extend(body.iter().map(Pending::Statement));
+                        }
+                    }
                     Statement::ForEach {
                         variable,
                         iterable,

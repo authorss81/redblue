@@ -785,15 +785,28 @@ fn heading_of(section: &str) -> &str {
 }
 
 #[test]
-fn a_freed_word_is_only_spelled_as_a_keyword_under_a_not_implemented_note() {
-    // A freed word may still appear in the grammar as the shape a future
-    // implementation has to match — `when_statement`, `async_call`,
-    // `parallel_block`, `object_literal` all do. What it may not do is sit in a
-    // section that reads as live grammar, because a reader writes the production
-    // down and the program then dies in the parser. Every section that spells one
-    // has to say out loud that nothing in it parses today.
+fn a_freed_word_is_spelled_only_when_implemented_or_noted() {
+    // A freed word may still appear in the grammar either as a contextual
+    // statement word that is implemented (`when`) or as the shape a future
+    // implementation has to match (`async_call`, `parallel_block`,
+    // `object_literal`). What it may not do is sit in a section that reads as
+    // live grammar while nothing in it parses today. Every other section that
+    // spells one has to say out loud that nothing in it parses.
+    let mut saw_when = false;
     for word in FREED {
         for section in sections_containing(GRAMMAR, &format!("'{}'", word)) {
+            if *word == "when" {
+                saw_when = true;
+                assert!(
+                    section.contains("when_statement")
+                        && section.contains("'matches'")
+                        && !section.to_lowercase().contains("not implemented"),
+                    "docs/GRAMMAR.md spells `'when'` as an implemented statement in `{}`, \
+                     which must document `matches` without a Not implemented marker",
+                    heading_of(&section)
+                );
+                continue;
+            }
             assert!(
                 section.to_lowercase().contains("not implemented"),
                 "docs/GRAMMAR.md spells `'{}'` as a keyword in `{}`, which does not say the \
@@ -804,6 +817,10 @@ fn a_freed_word_is_only_spelled_as_a_keyword_under_a_not_implemented_note() {
             );
         }
     }
+    assert!(
+        saw_when,
+        "docs/GRAMMAR.md must document the implemented `when` statement"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,9 +1356,15 @@ mod grammar_conformance {
     Spec {
         name: "when_statement",
         rhs_contains: "",
-        kind: Kind::NotImplemented,
-        accepted: &[],
-        refused: &["when 1\n    case 1 then 2\nelse 3\nend\n"],
+        kind: Kind::Parses,
+        accepted: &[
+            "when 1 matches 1 then\n    say \"one\"\notherwise\n    say \"other\"\nend\n",
+            "when [1, 2] matches [first, ...rest] if first is 1 then\n    say rest\nend\n",
+        ],
+        refused: &[
+            "when 1\n    case 1 then 2\nelse 3\nend\n",
+            "when 1 matches [x, x] then\n    say x\nend\n",
+        ],
     },
     Spec {
         name: "unless_statement",
@@ -2942,9 +2965,9 @@ mod grammar_conformance {
         }
 
         assert_eq!(
-            checked, 18,
-            "checked {} Not Implemented sample(s); the conformance table carries 18, so the \
-         report's evidence line must say 18",
+            checked, 17,
+            "checked {} Not Implemented sample(s); the conformance table carries 17, so the \
+         report's evidence line must say 17",
             checked
         );
     }

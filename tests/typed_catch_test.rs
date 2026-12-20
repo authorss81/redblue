@@ -918,12 +918,13 @@ fn edge_a_typed_catch_changes_no_operand_shape_in_the_bytecode() {
         "a typed handler must not change how TRY is written"
     );
 
-    // The format did not move, so a `.rbc` written today decodes and still names
-    // the kind the handler matches.
+    // Typed catch added no operand to `TRY`; version 7 added pattern-matching
+    // instructions above its bytes, so a `.rbc` written today still decodes and
+    // names the kind the handler matches.
     assert_eq!(
         redblue::bytecode::FORMAT_VERSION,
-        6,
-        "the format version is unchanged"
+        7,
+        "typed catch keeps its version-6 operand shape; version 7 is pattern matching"
     );
     let round_tripped =
         redblue::bytecode::Chunk::decode(&typed_chunk.encode()).expect("a .rbc decodes");

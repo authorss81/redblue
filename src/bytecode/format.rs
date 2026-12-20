@@ -78,7 +78,14 @@ pub const MAGIC: [u8; 4] = *b"RED\x1a";
 /// carrying one is refused by the decoder as an unknown instruction — but the
 /// version word is bumped as well, so the refusal names the version rather than
 /// the instruction.
-pub const FORMAT_VERSION: u16 = 6;
+///
+/// Version 7 added the three pattern-matching instructions — `MATCH`,
+/// `END_MATCH` and `MATCH_FAIL`, at bytes 50, 51 and 52 — and the fourth
+/// constant tag, `Constant::Pattern`. Like version 6, the earlier files read
+/// the same and the new bytes are simply unknown to them, but the version word
+/// is bumped so a version-6 reader refuses this file by its version rather than
+/// by the first instruction it does not recognise.
+pub const FORMAT_VERSION: u16 = 7;
 
 /// The operand that says "there is no block here".
 ///
@@ -117,6 +124,14 @@ pub enum Constant {
     YesNo(bool),
     /// The keyword `nothing`, and the value a `return` with no value returns.
     Nothing,
+    /// One `when ... matches` pattern, tested by `Opcode::Match`.
+    ///
+    /// A pattern is not a value a running program ever holds: the matcher reads
+    /// it out of the pool by index. It lives in the same pool as the values
+    /// because the pool is what an instruction already names by index, and
+    /// because a `.rbc` file has to carry the pattern somewhere to run a `when`
+    /// at all.
+    Pattern(crate::parser::Pattern),
 }
 
 /// Compares numbers by their bits rather than by `f64` equality.
@@ -133,6 +148,7 @@ impl PartialEq for Constant {
             (Constant::Text(a), Constant::Text(b)) => a == b,
             (Constant::YesNo(a), Constant::YesNo(b)) => a == b,
             (Constant::Nothing, Constant::Nothing) => true,
+            (Constant::Pattern(a), Constant::Pattern(b)) => a == b,
             _ => false,
         }
     }
@@ -145,6 +161,7 @@ impl fmt::Display for Constant {
             Constant::Text(text) => write!(f, "{}", text.escape_debug()),
             Constant::YesNo(b) => write!(f, "{}", if *b { "yes" } else { "no" }),
             Constant::Nothing => write!(f, "nothing"),
+            Constant::Pattern(pattern) => write!(f, "{pattern}"),
         }
     }
 }
@@ -433,6 +450,60 @@ fn write_constant(out: &mut Vec<u8>, constant: &Constant) {
             out.push(3);
             write_string(out, text);
         }
+        Constant::Pattern(pattern) => {
+            out.push(4);
+            write_pattern(out, pattern);
+        }
+    }
+}
+
+/// Writes one pattern, tag first, in the shape [`Reader::pattern`] reads.
+///
+/// The recursion is bounded by the pattern the parser accepted: it refuses to
+/// build one deeper than [`crate::parser::MAX_PATTERN_DEPTH`], so the tree this
+/// walks cannot be deeper than the tree that already fits on the stack.
+fn write_pattern(out: &mut Vec<u8>, pattern: &crate::parser::Pattern) {
+    use crate::parser::Pattern;
+    match pattern {
+        Pattern::Number(number) => {
+            out.push(0);
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        Pattern::Text(text) => {
+            out.push(1);
+            write_string(out, text);
+        }
+        Pattern::YesNo(flag) => {
+            out.push(2);
+            out.push(u8::from(*flag));
+        }
+        Pattern::Nothing => out.push(3),
+        Pattern::Bind(name) => {
+            out.push(4);
+            write_string(out, name);
+        }
+        Pattern::List { items, rest } => {
+            out.push(5);
+            write_u32(out, items.len() as u32);
+            for item in items {
+                write_pattern(out, item);
+            }
+            match rest {
+                Some(name) => {
+                    out.push(1);
+                    write_string(out, name);
+                }
+                None => out.push(0),
+            }
+        }
+        Pattern::Record { fields } => {
+            out.push(6);
+            write_u32(out, fields.len() as u32);
+            for (key, pattern) in fields {
+                write_string(out, key);
+                write_pattern(out, pattern);
+            }
+        }
     }
 }
 
@@ -570,8 +641,75 @@ impl<'a> Reader<'a> {
                 )),
             },
             3 => Ok(Constant::Text(self.string("text constant")?)),
+            4 => Ok(Constant::Pattern(self.pattern(0)?)),
             other => Err(Error::Parser(
                 format!("unknown constant tag {other}"),
+                Span::unknown(),
+            )),
+        }
+    }
+
+    /// Reads one pattern out of the pool, refusing one nested deeper than the
+    /// parser would ever have written.
+    ///
+    /// A pattern nests by its own shape rather than by a declared count, so the
+    /// depth is tracked here and checked before the recursion: a hostile file
+    /// of nothing but `[` tags is refused as a diagnostic rather than turned
+    /// into a stack overflow.
+    fn pattern(&mut self, depth: usize) -> Result<crate::parser::Pattern> {
+        use crate::parser::Pattern;
+        if depth > crate::parser::MAX_PATTERN_DEPTH {
+            return Err(Error::Parser(
+                format!(
+                    "bytecode pattern nests more than {} levels deep",
+                    crate::parser::MAX_PATTERN_DEPTH
+                ),
+                Span::unknown(),
+            ));
+        }
+        match self.u8()? {
+            0 => Ok(Pattern::Number(f64::from_le_bytes(self.array()?))),
+            1 => Ok(Pattern::Text(self.string("pattern text")?)),
+            2 => match self.u8()? {
+                0 => Ok(Pattern::YesNo(false)),
+                1 => Ok(Pattern::YesNo(true)),
+                other => Err(Error::Parser(
+                    format!("unknown yes/no byte {other} in a pattern"),
+                    Span::unknown(),
+                )),
+            },
+            3 => Ok(Pattern::Nothing),
+            4 => Ok(Pattern::Bind(self.string("pattern binding")?)),
+            5 => {
+                let count = self.u32()?;
+                let items = self.count(count, "pattern item", 1, |reader: &mut Reader| {
+                    reader.pattern(depth + 1)
+                })?;
+                let rest = match self.u8()? {
+                    0 => None,
+                    1 => Some(self.string("rest pattern binding")?),
+                    other => {
+                        return Err(Error::Parser(
+                            format!("unknown rest-pattern marker {other}"),
+                            Span::unknown(),
+                        ))
+                    }
+                };
+                Ok(Pattern::List { items, rest })
+            }
+            6 => {
+                let count = self.u32()?;
+                // A field is a length-prefixed key (at least four bytes for the
+                // length) plus a one-byte pattern tag.
+                let fields = self.count(count, "pattern field", 5, |reader: &mut Reader| {
+                    let key = reader.string("pattern field name")?;
+                    let pattern = reader.pattern(depth + 1)?;
+                    Ok((key, pattern))
+                })?;
+                Ok(Pattern::Record { fields })
+            }
+            other => Err(Error::Parser(
+                format!("unknown pattern tag {other}"),
                 Span::unknown(),
             )),
         }
@@ -648,7 +786,7 @@ mod native_study_tests {
     use std::fs;
     use std::path::Path;
 
-    use super::{compile_source, Chunk, FORMAT_VERSION, INSTRUCTION_SIZE, MAGIC};
+    use super::{compile_source, BlockKind, Chunk, FORMAT_VERSION, INSTRUCTION_SIZE, MAGIC};
 
     const RECOMMENDATION: &str = "## Recommendation
 
@@ -941,6 +1079,82 @@ The concrete trigger for reversing the deferral is in
                 .disassemble()
                 .contains(&format!("v{FORMAT_VERSION}")),
             "the empty chunk should still disassemble with the format version"
+        );
+    }
+
+    /// A minimal version-7 file whose one constant is a pattern with the given
+    /// bytes, followed by an empty `main` block.
+    fn raw_chunk_with_pattern(pattern_bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&MAGIC);
+        out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        super::write_u32(&mut out, 1); // one constant
+        out.push(4); // Constant::Pattern
+        out.extend_from_slice(pattern_bytes);
+        out.push(BlockKind::Main as u8);
+        super::write_u32(&mut out, 0); // arity
+        super::write_u32(&mut out, 0); // parameter count
+        super::write_string(&mut out, "main");
+        super::write_u32(&mut out, 0); // instruction count
+        super::write_u32(&mut out, 0); // child count
+        out
+    }
+
+    #[test]
+    fn edge_pattern_constant_nested_past_limit_is_refused() {
+        // The decoder is the only reader of a hostile `.rbc` file, so a pattern
+        // nested past the parser's limit has to be refused here rather than
+        // turned into a stack overflow. This builds the file by hand because the
+        // parser would never have written one.
+        let mut pattern = Vec::new();
+        for _ in 0..(crate::parser::MAX_PATTERN_DEPTH + 6) {
+            pattern.push(5); // a list pattern
+            pattern.extend_from_slice(&1u32.to_le_bytes()); // with one item
+        }
+        pattern.push(3); // the innermost pattern: `nothing`
+
+        let bytes = raw_chunk_with_pattern(&pattern);
+        let error = Chunk::decode(&bytes)
+            .expect_err("a pattern nested past the limit must be refused, not recursed into");
+        let message = error.to_string();
+        assert!(
+            message.contains("pattern")
+                && message.contains("nests")
+                && message.contains(&crate::parser::MAX_PATTERN_DEPTH.to_string()),
+            "the refusal should name the pattern depth and its limit, got: {message}"
+        );
+    }
+
+    #[test]
+    fn edge_pattern_constant_unknown_tags_are_refused() {
+        // Rest marker `2` is neither "no rest" (0) nor "rest follows" (1).
+        let mut rest_marker = vec![5]; // a list pattern
+        rest_marker.extend_from_slice(&0u32.to_le_bytes()); // no items
+        rest_marker.push(2); // an unknown rest marker
+        let error = Chunk::decode(&raw_chunk_with_pattern(&rest_marker))
+            .expect_err("an unknown rest marker must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("rest-pattern marker") && message.contains('2'),
+            "the refusal should name the rest marker, got: {message}"
+        );
+
+        // Yes/no tag `2` is neither `no` (0) nor `yes` (1).
+        let error = Chunk::decode(&raw_chunk_with_pattern(&[2, 2]))
+            .expect_err("an unknown yes/no pattern byte must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("yes/no") && message.contains('2'),
+            "the refusal should name the yes/no byte, got: {message}"
+        );
+
+        // Pattern tag `7` is not a form this build writes.
+        let error = Chunk::decode(&raw_chunk_with_pattern(&[7]))
+            .expect_err("an unknown pattern tag must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("pattern tag") && message.contains('7'),
+            "the refusal should name the pattern tag, got: {message}"
         );
     }
 }

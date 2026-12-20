@@ -2774,6 +2774,70 @@ impl Vm {
                 }
                 Ok(Value::Nothing())
             }
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                // The subject is read once, before the first arm, so no arm can
+                // see a value an earlier one would have computed.
+                let subject = self.evaluate(value)?;
+                for arm in arms {
+                    // Each arm gets a scope of its own for the names its pattern
+                    // binds. The scope is opened before the match and closed on
+                    // every path out — a match that failed, a guard that was
+                    // false, and an arm that ran — so a binding never escapes
+                    // the arm that made it and a failed guard cannot leave a
+                    // name behind for the next arm to read.
+                    let scope_base = self.locals.len();
+                    self.push_scope();
+                    let mut bindings = Vec::new();
+                    let matched =
+                        crate::pattern::match_pattern(&arm.pattern, &subject, &mut bindings);
+                    if matched {
+                        for (name, bound) in &bindings {
+                            self.declare(name);
+                            self.set_var(name, bound.clone())?;
+                        }
+                        let guard_result = match &arm.guard {
+                            Some(guard) => self.evaluate(guard).map(|value| value.is_truthy()),
+                            None => Ok(true),
+                        };
+                        match guard_result {
+                            Ok(true) => {
+                                let outcome = self.run_block(&arm.body);
+                                // The arm's scope is closed before a failure,
+                                // return, break or skip leaves the statement, so
+                                // an arm that failed half way through cannot
+                                // leave a binding of its pattern behind for the
+                                // rest of the program.
+                                self.truncate_locals(scope_base);
+                                outcome?;
+                                // A `break` or `skip` raised inside the arm is
+                                // left pending for the loop that owns it, exactly
+                                // as one raised in an `if` branch is; the
+                                // bytecode VM's arm body compiles inline, so it
+                                // lands on the same loop.
+                                return Ok(Value::Nothing());
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                self.truncate_locals(scope_base);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    self.truncate_locals(scope_base);
+                }
+                if let Some(body) = otherwise {
+                    self.run_block(body)?;
+                    return Ok(Value::Nothing());
+                }
+                Err(Error::Runtime(
+                    "when statement matched no pattern and has no otherwise".to_string(),
+                    self.span(),
+                ))
+            }
             Statement::ForEach {
                 variable,
                 iterable,

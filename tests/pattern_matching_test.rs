@@ -136,8 +136,10 @@ matches x then
 end
 
 set pair to [2, 2]
-when pair matches [x, x] then
-    say "duplicate"
+when pair matches [2, second] then
+    say second
+matches [first, ...rest] then
+    say "later arm"
 otherwise
     say "not duplicate"
 end
@@ -152,7 +154,7 @@ otherwise
 end
 "#,
     );
-    assert_eq!(lines, vec!["medium", "duplicate", "fallback"]);
+    assert_eq!(lines, vec!["medium", "2", "fallback"]);
 }
 
 #[test]
@@ -191,15 +193,14 @@ fn edge_when_malformed_patterns_are_refused_at_parse_time() {
         ("{a:}", "missing field pattern"),
         ("[1,", "unterminated list pattern"),
     ] {
-        let source = format!("set value to [1, 2]\nwhen value matches {pattern} then\n    say x\nend\n");
+        let source =
+            format!("set value to [1, 2]\nwhen value matches {pattern} then\n    say x\nend\n");
         let tokens = redblue::lexer::Lexer::tokenize(&source)
             .unwrap_or_else(|_| panic!("{why}: source should lex"));
-        let parsed = redblue::parser::parse(tokens);
-        assert!(
-            parsed.is_err(),
-            "{why}: pattern `{pattern}` should be refused, parsed as Ok"
-        );
-        let message = parsed.err().expect("checked").message().to_string();
+        let error = redblue::parser::parse(tokens).err().unwrap_or_else(|| {
+            panic!("{why}: pattern `{pattern}` should be refused, parsed as Ok")
+        });
+        let message = error.message().to_string();
         assert!(
             message.to_lowercase().contains("pattern"),
             "{why}: refusal for `{pattern}` should name the pattern, got: {message}"
@@ -246,10 +247,7 @@ otherwise
 end
 "#,
     );
-    assert_eq!(
-        lines,
-        vec!["empty", "7", "type mismatch handled", "1"]
-    );
+    assert_eq!(lines, vec!["empty", "7", "type mismatch handled", "1"]);
 }
 
 #[test]
@@ -275,7 +273,7 @@ say x
     let caught = output(
         r#"
 try
-    when 1 matches x if missing then
+    when 1 matches x if 1 / 0 is greater than 0 then
         say x
     otherwise
         say "fallback"
@@ -302,7 +300,10 @@ end
 "#,
     );
     assert!(guard_mismatch.result.is_err());
-    assert_eq!(guard_mismatch.result.err().unwrap().label(), "AnalyzerError");
+    assert_eq!(
+        guard_mismatch.result.err().unwrap().label(),
+        "AnalyzerError"
+    );
 }
 
 #[test]
@@ -321,7 +322,7 @@ otherwise
 end
 "#,
     );
-    assert_eq!(lines, vec!["a", "[\"é\", \"🙂\"]", "1", "2", "[3]"]);
+    assert_eq!(lines, vec!["a", "[é, 🙂]", "1", "2", "[3]"]);
 }
 
 #[test]

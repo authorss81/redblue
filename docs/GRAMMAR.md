@@ -64,13 +64,14 @@ word the parser cannot read is not a feature: it cannot be an identifier either,
 and the rejection names an internal token kind rather than the word the writer
 typed. Nine words — `are`, `ask`, `async`, `done`, `new`, `parallel`, `that`,
 `wait`, `when` — were listed and read by nothing; they are identifiers now, so
-they are not listed here. The productions that once read them are kept as the
-shape a future implementation has to match, each under a **Not implemented**
-note: §4.3's `when_statement`, §4.8's `async_function` / `async_call` /
-`parallel_block`, and §7's `object_literal`. `object_literal` is therefore not an
-alternative of `primary` in §5.1. The table is checked against
-`Lexer::keywords()` by `tests/keyword_reservation_test.rs`, so a word added here
-without a parser arm fails the suite rather than shipping.
+they are not listed here. `when` is also a contextual word in the implemented
+`when_statement` (§4.3), and still binds as an ordinary name elsewhere. The
+productions that once read the remaining words are kept as the shape a future
+implementation has to match, each under a **Not implemented** note: §4.8's
+`async_function` / `async_call` / `parallel_block` and §7's `object_literal`.
+`object_literal` is therefore not an alternative of `primary` in §5.1. The table
+is checked against `Lexer::keywords()` by `tests/keyword_reservation_test.rs`,
+so a word added here without a parser arm fails the suite rather than shipping.
 
 ### 1.4 Literals
 
@@ -274,12 +275,12 @@ if_statement     = 'if' expression
 // the chain and the chain shares one `end`. Written across a newline, the `if`
 // is a nested statement in the else body and needs its own `end`.
 
-// When statement (pattern matching) — NOT IMPLEMENTED, and `when` is not a
-// reserved word: it is an ordinary identifier. Left here so the form a future
-// `when` has to parse is written down rather than invented again.
+// When statement (pattern matching). `when` is contextual: it is an ordinary
+// identifier outside this statement.
 when_statement    = 'when' expression
-                    { 'case' pattern 'then' expression }
-                    [ 'else' expression ]
+                    { 'matches' pattern [ 'if' expression ] 'then'
+                      { statement } }
+                    [ 'otherwise' { statement } ]
                     'end'
 
 // Unless statement

@@ -442,6 +442,7 @@ fn statement_keyword(statement: &Statement) -> &'static str {
         Statement::SetProperty { .. } => "set",
         Statement::If { .. } => "if",
         Statement::Unless { .. } => "unless",
+        Statement::When { .. } => "when",
         Statement::ForEach { .. } | Statement::ForRange { .. } => "for each",
         Statement::Repeat { .. } | Statement::RepeatUntil { .. } => "repeat",
         Statement::While { .. } => "while",
@@ -694,6 +695,22 @@ fn push_body<'a>(body: &'a [Stmt], _calls: &mut Vec<Call>, pending: &mut Vec<Pen
             Statement::Unless { condition, body } => {
                 pending.push(Pending::Body(body));
                 pending.push(Pending::Expr(condition));
+            }
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                if let Some(body) = otherwise {
+                    pending.push(Pending::Body(body));
+                }
+                for arm in arms.iter().rev() {
+                    pending.push(Pending::Body(&arm.body));
+                    if let Some(guard) = &arm.guard {
+                        pending.push(Pending::Expr(guard));
+                    }
+                }
+                pending.push(Pending::Expr(value));
             }
             Statement::Function { body, .. }
             | Statement::Method { body, .. }

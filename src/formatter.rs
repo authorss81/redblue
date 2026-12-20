@@ -310,6 +310,34 @@ impl Formatter {
             } => {
                 self.format_if(stmt.span.line, condition, then_branch, else_branch);
             }
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                self.write("when ");
+                self.format_expression(value);
+                self.newline();
+                for arm in arms {
+                    self.write_indent();
+                    self.write("matches ");
+                    self.write(&arm.pattern.to_string());
+                    if let Some(guard) = &arm.guard {
+                        self.write(" if ");
+                        self.format_expression(guard);
+                    }
+                    self.write(" then");
+                    self.newline();
+                    self.format_block(&arm.body);
+                }
+                if let Some(body) = otherwise {
+                    self.write_indent();
+                    self.write("otherwise");
+                    self.newline();
+                    self.format_block(body);
+                }
+                self.write_keyword_line("end");
+            }
             Statement::Unless { condition, body } => {
                 self.write("unless ");
                 self.format_expression(condition);

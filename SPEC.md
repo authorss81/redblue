@@ -485,16 +485,20 @@ on the following line.
 
 ### When (Pattern Matching)
 
-Not implemented. `when` is an ordinary identifier, not a keyword, so the form
-below is not part of the language and does not parse. It is recorded here only
-so the intended shape is written down; docs/GRAMMAR.md § 4.3 carries the same
-note.
+`when` tests a value against patterns in order. Each arm starts with `matches`,
+an optional `if` guards it, and `otherwise` is the fallback; `when` stays an
+ordinary identifier. A pattern is a number, text, `yes`/`no`, `nothing`, a name
+to bind, a list `[a, ...rest]` with optional tail binding, or a record pattern.
+A value whose type or shape does not fit is a miss, and the arms continue.
 
 ```redblue
-when value
-    case 1 then say "one"
-    case 2 then say "two"
-    else say "other"
+set value to 2
+when value matches 1 then
+    say "one"
+matches 2 then
+    say "two"
+otherwise
+    say "other"
 end
 ```
 

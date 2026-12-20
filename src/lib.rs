@@ -24,6 +24,7 @@ pub mod manifest;
 mod matrix;
 pub mod parser;
 pub mod path;
+mod pattern;
 pub mod project;
 pub mod repl;
 mod runtime;

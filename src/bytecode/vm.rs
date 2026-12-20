@@ -118,6 +118,13 @@ struct Loop {
     /// turn captures *that* turn's value. The scope is cleared at the top of the
     /// next turn, and removed when the loop is left.
     iteration_scope: Option<usize>,
+    /// How many local scopes were open when the loop was entered.
+    ///
+    /// A `break` or `skip` out of a `when` arm written inside the loop leaves
+    /// the arm as well as the turn, so the arm's scope is truncated back to
+    /// this height (above any per-turn loop scope the loop itself owns). For a
+    /// loop with no per-turn scope, that is exactly this height.
+    locals_base: usize,
 }
 
 /// Whether a loop binds its variable in a fresh scope each turn.
@@ -338,6 +345,13 @@ struct Handler {
     /// is protected code the jump goes past, so its handler does not.
     frame: usize,
     start: u32,
+    /// How many local scopes were open when `TRY` ran.
+    ///
+    /// An arm's pattern scope belongs to the arm, not to a `catch` or `finally`
+    /// written outside it: truncating back to this height closes any scope the
+    /// protected code opened (a `when` arm in progress) while keeping one that
+    /// was already open when the `try` was entered.
+    locals_base: usize,
 }
 
 /// One `might fail` whose guarded code is still running.
@@ -2096,6 +2110,24 @@ impl BytecodeVm {
             // carries as `NaN` is refused when a program uses it rather than
             // making an otherwise sound file unreadable.
             Constant::Number(n) => Value::number(n, self.span()),
+            // A pattern is not a value: `MATCH` reads one by index and no other
+            // instruction may. A file that pushes one is refused where that
+            // instruction runs.
+            Constant::Pattern(pattern) => Err(Error::Runtime(
+                format!("constant {index} is the pattern {pattern}, which is not a value"),
+                self.span(),
+            )),
+        }
+    }
+
+    /// The pattern constant at `index`, for [`Opcode::Match`].
+    fn constant_pattern(&self, index: u32) -> Result<crate::parser::Pattern> {
+        match self.constant(index)? {
+            Constant::Pattern(pattern) => Ok(pattern.clone()),
+            other => Err(Error::Runtime(
+                format!("bytecode expects a pattern at constant {index}, found {other}"),
+                self.span(),
+            )),
         }
     }
 
@@ -2742,6 +2774,47 @@ impl BytecodeVm {
             }
             Opcode::Try => self.push_handler(instruction, frame),
             Opcode::MightFail => self.push_guard(instruction, frame),
+            // One arm of a `when ... matches`: test the subject at the top of
+            // the operand stack (leaving it there for the arms after this one),
+            // open a scope for the names the pattern binds, and push whether it
+            // fit. The scope is opened whatever the answer so the arm's
+            // `END_MATCH` on either path closes exactly one — a failure opens an
+            // empty one and binds nothing, so a missed arm leaves no name behind.
+            Opcode::Match => {
+                let pattern = self.constant_pattern(instruction.arg)?;
+                let subject = self.stack.last().cloned().ok_or_else(|| {
+                    Error::Runtime(
+                        "bytecode left the operand stack empty where a value was needed"
+                            .to_string(),
+                        self.span(),
+                    )
+                })?;
+                self.locals.push(CapturedScope::new());
+                let mut bindings = Vec::new();
+                let matched = crate::pattern::match_pattern(&pattern, &subject, &mut bindings);
+                if matched {
+                    if let Some(scope) = self.locals.last_mut() {
+                        for (name, value) in bindings {
+                            crate::value::note_released_optional(scope.insert(name, value));
+                        }
+                    }
+                }
+                self.push(Value::YesNo(matched));
+                self.advance(frame);
+                Ok(())
+            }
+            Opcode::EndMatch => {
+                self.pop_local_scope();
+                self.advance(frame);
+                Ok(())
+            }
+            // Reached only when every arm of a `when` missed and the statement
+            // has no `otherwise`. The words are the tree-walking VM's, so a
+            // program that fails here reports the same message on both engines.
+            Opcode::MatchFail => Err(Error::Runtime(
+                "when statement matched no pattern and has no otherwise".to_string(),
+                self.span(),
+            )),
             Opcode::Import => self.import(instruction, frame),
             Opcode::Module => self.module(instruction, frame),
             // The run of `EXPORT`s at the head of a module body is data the
@@ -2898,6 +2971,7 @@ impl BytecodeVm {
             stack_base,
             variable: None,
             iteration_scope: None,
+            locals_base: self.locals.len(),
         });
         self.advance(frame);
     }
@@ -3187,6 +3261,7 @@ impl BytecodeVm {
                 self.shadow_of(site, frame)
             },
             iteration_scope: None,
+            locals_base: self.locals.len(),
         });
         self.loops.len() - 1
     }
@@ -3241,6 +3316,11 @@ impl BytecodeVm {
             } else {
                 self.truncate_locals(scope);
             }
+        } else {
+            // A `while` or `repeat` has no per-turn scope of its own; any scope
+            // opened inside its body (a `when` arm's pattern scope) still ends
+            // when a `break` leaves the loop.
+            self.truncate_locals(loop_entry.locals_base);
         }
         if let Some(variable) = loop_entry.variable {
             self.put_back_binding(variable);
@@ -3392,10 +3472,22 @@ impl BytecodeVm {
         let Some(index) = self.loop_index(owner.frame, owner.site) else {
             return Ok(());
         };
-        let (top, base) = {
+        let (top, base, locals_base, iteration_scope) = {
             let entry = &self.loops[index];
-            (entry.top, entry.stack_base)
+            (
+                entry.top,
+                entry.stack_base,
+                entry.locals_base,
+                entry.iteration_scope,
+            )
         };
+        // A `skip` leaves the rest of the turn, including any `when` arm that
+        // was running, so its pattern scope goes before the next turn starts.
+        // The loop's own per-turn scope stays, because the next turn reuses it.
+        match iteration_scope {
+            Some(scope) => self.truncate_locals(scope + 1),
+            None => self.truncate_locals(locals_base),
+        }
         // The turn this is starting is charged by the instruction it lands on —
         // the `STORE` of a sequence loop, and a `while`'s condition — so a
         // `while` that skips every turn is charged exactly as one that runs every
@@ -3611,6 +3703,9 @@ impl BytecodeVm {
             // those: a `finally` in a frame further down the stack is a `try`
             // that encloses the crossed blocks, so its own turn comes later.
             self.unwind_frames_above(handler.frame)?;
+            // A pattern scope opened inside the region the exit leaves is closed
+            // before the `finally` outside its arm runs.
+            self.truncate_locals(handler.locals_base);
             self.run_finally(&handler)?;
         }
         Ok(())
@@ -3810,6 +3905,11 @@ impl BytecodeVm {
                 break;
             };
             self.unwind_loops(handler.loop_base);
+            // A `when` arm scope opened inside the protected region ends before
+            // the `finally` written outside that arm runs, matching the
+            // tree-walking VM, where the arm's body has returned before the
+            // enclosing `try` cleans up.
+            self.truncate_locals(handler.locals_base);
             self.stack.truncate(handler.stack_base);
             let outcome = self.run_finally(&handler)?;
             if outcome.is_left() {
@@ -4820,6 +4920,7 @@ impl BytecodeVm {
             loop_base: self.loops.len(),
             frame,
             start: self.frames[frame].ip as u32,
+            locals_base: self.locals.len(),
         });
         self.advance(frame);
         Ok(())
@@ -4902,6 +5003,10 @@ impl BytecodeVm {
             // drawn and cannot be resumed, but a loop the `try` is *inside* is still
             // the one that turns next.
             self.unwind_loops(handler.loop_base);
+            // Scopes the protected code opened — a `when` arm's pattern bindings
+            // above all — go with the failure; a scope already open when the
+            // `try` was entered is kept for the `catch`/`finally` to read.
+            self.truncate_locals(handler.locals_base);
             self.stack.truncate(handler.stack_base);
             // How many handlers enclose this one, counted once it has been popped.
             // A body that raises a failure of its own and has one of *those* take

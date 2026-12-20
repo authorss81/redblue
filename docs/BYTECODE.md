@@ -1,6 +1,6 @@
 # The Redblue bytecode format (`.rbc`)
 
-**Format version: 6.** This document is the normative description of the file
+**Format version: 7.** This document is the normative description of the file
 `rb compile` writes and `rb dis` reads. The encoder and decoder that implement
 it are `src/bytecode/format.rs`; the instruction set is
 `src/bytecode/opcode.rs`.
@@ -53,17 +53,17 @@ A file that does not begin with the magic is refused with
 
 ### Format version
 
-A `u16`. This build reads and writes `6`. Any other value is refused with
-`unknown bytecode format version <n>: this build reads version 6`.
+A `u16`. This build reads and writes `7`. Any other value is refused with
+`unknown bytecode format version <n>: this build reads version 7`.
 
 #### What each version changed
 
 Versions 1 and 2 changed no byte value and no record layout — only what an
-operand means, and one refusal. Versions 3, 4 and 6 each added instructions, at
-byte values no earlier version used, so the numbers written into a file still
-mean what they meant. Versions 5 and 6 apart, version 5 changed no byte value:
-it gave the `NOP` a second marker operand, which is an operand a `NOP` had no
-use for.
+operand means, and one refusal. Versions 3, 4, 6 and 7 each added instructions,
+constant tags or record fields at byte values no earlier version used, so the
+numbers written into a file still mean what they meant. Version 5 changed no
+byte value: it gave the `NOP` a second marker operand, which is an operand a
+`NOP` had no use for.
 
 | Version | Change |
 |---|---|
@@ -73,6 +73,7 @@ use for.
 | 4 | `IMPORT`'s secondary operand became the name it binds — the alias the source wrote, or the module's own name when it wrote none — where version 3 wrote the filler `0`. Read as version 4, a version-3 file's `IMPORT` would bind `constants[0]`, which is whichever name happened to be first in the pool rather than the one the source named. Added `MODULE` and `EXPORT`, which a `module NAME … end` declaration compiles to; version 3 compiled such a declaration's body inline and the declaration itself to nothing, so a file written then says nothing about where the module begins or what it publishes. A version-3 file is refused rather than half-read. |
 | 5 | Every statement a program *runs* begins with a `NOP` whose operand is `STATEMENT_MARKER`, and that marker is where the step budget is charged. A version-4 file has no marker, so a VM read it would charge that program nothing at all and the budget would silently not apply to it. A version-4 file is refused rather than run unbounded. |
 | 6 | Added `MIGHT_FAIL` at byte 49, which is what `might fail <call>` compiles to, and gave the `NOP` a third marker operand, `MIGHT_FAIL_END_MARKER`, which is where that guard is taken away again on the path where nothing failed. |
+| 7 | Added `MATCH`, `END_MATCH` and `MATCH_FAIL` at bytes 50–52, which `when … matches` compiles to, and added constant tag 4 `Pattern`, which `MATCH` reads. A version-6 file is refused rather than half-read as a program with pattern instructions it cannot run or pattern constants it cannot decode. |
 
 An earlier file is refused rather than half-read: the same bytes would mean
 two different things, and rule 2 above is what makes that a new version rather
@@ -91,6 +92,17 @@ Each entry starts with a one-byte tag:
 | 1 | number | 8 bytes, IEEE-754 `f64` |
 | 2 | `yes` / `no` | 1 byte: `0` is no, `1` is yes, anything else is refused |
 | 3 | text | `u32` byte length, then that many bytes of UTF-8 |
+| 4 | pattern | one-byte form tag and its payload, described below |
+
+A pattern entry begins with a one-byte form tag. Tag `0` is a number (8 bytes,
+IEEE-754 `f64`); `1` is text (length-prefixed UTF-8); `2` is `yes` or `no` (1
+byte, `0` or `1`, anything else refused); `3` is `nothing`; `4` is a binding
+name (length-prefixed UTF-8); `5` is a list — a `u32` item count, that many
+nested patterns, then a rest marker (`0` for none, `1` followed by a
+length-prefixed binding name); `6` is a record — a `u32` field count, then for
+each field a length-prefixed key and a nested pattern. A pattern nested more
+than `MAX_PATTERN_DEPTH` (64) levels below the root is refused while decoding,
+before recursing past it.
 
 Text that is not valid UTF-8 is refused. A length longer than the bytes left in
 the file is refused before anything is allocated.
@@ -236,6 +248,9 @@ always `0`.
 | 47 | `MODULE` | module body block index | — | starts a module declaration; the block holds what it publishes and its body, and its name is the module's |
 | 48 | `EXPORT` | published name index | `NO_CONST` when the declaration does not define that name | nothing: data the `MODULE` that entered the block has already read |
 | 49 | `MIGHT_FAIL` | recovery target | — | guards the instructions that follow against failure: a failure before the `NOP` carrying `MIGHT_FAIL_END_MARKER` is discarded and execution continues at the target, which pushes the `nothing` the expression yields |
+| 50 | `MATCH` | pattern constant index | — | peeks at the top (leaves the subject); opens a scope, binds the pattern's names there, pushes `yes`/`no` |
+| 51 | `END_MATCH` | — | — | closes the scope `MATCH` opened |
+| 52 | `MATCH_FAIL` | — | — | raises the runtime failure `when statement matched no pattern and has no otherwise` |
 
 A recovery target names an instruction, so an offset of `len` or more — the block's
 own length, one past its last instruction — is a malformed file and is reported
@@ -340,6 +355,11 @@ once:
   code faults, the failed value is the value those handlers are entered with.
   Stage S1b defines how a `catch` block reads it and how a `finally` block runs
   whether or not there was a fault.
+- A `when` holds its subject on the stack while the arms are tried. `MATCH`
+  peeks at it, and the compiler emits a `POP` once the statement has chosen a
+  path (the taken arm or the `otherwise`/failure path), so the statement leaves
+  nothing behind. `MATCH` opens a local scope for the pattern's bindings on
+  every arm and `END_MATCH` closes it on both the taken and missed paths.
 
 A jump target is an instruction offset in the block that holds it, or the
 block's instruction count — one past the last instruction — which means "leave
@@ -378,6 +398,15 @@ the name is read-only: a VM that runs this file refuses a second `DECLARE_CONST`
 of the name and a `STORE` that names it, which is what the tree-walking
 interpreter refuses. `if` compiles the condition, a `JUMP_IF_FALSE`, the
 then-branch, and — only when there is an `else` — a `JUMP` over it.
+
+`when value matches p` compiles `value` once and leaves it on the stack. Each
+arm emits `MATCH p`, `JUMP_IF_FALSE` to the arm's miss path, the optional guard
+followed by its own `JUMP_IF_FALSE`, the arm body, `END_MATCH`, `POP` and a
+`JUMP` past the rest of the statement. The miss path is an `END_MATCH` followed
+by the next arm; after the last arm a `POP` drops the subject and the
+`otherwise` body runs, or `MATCH_FAIL` raises the no-match failure when there is
+none. A `MATCH` on a value that fails the pattern type or shape is a miss, not
+an error.
 
 `for each x in e` compiles `e`, `GET_ITER`, then the loop: `STORE x`, the
 body, `JUMP` back to the `STORE`. `for each x from a to b` and
@@ -502,7 +531,7 @@ stack and an unknown variable are refused on the same terms.
 ## What `rb dis` prints
 
 ```
-; redblue bytecode v5
+; redblue bytecode v7
 ; constants: 2
 ;   [0] 1
 ;   [1] n

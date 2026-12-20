@@ -878,6 +878,39 @@ impl Analyzer {
                 self.analyze_conditional_body(body);
                 self.pop_scope();
             }
+            // A `when` reads its value in the enclosing scope and runs one arm
+            // in a scope of its own, where the names the pattern binds are
+            // declared. The guard is read in that same scope — it may test the
+            // names the pattern bound — and so is the arm body. Neither the
+            // guard nor the body can see another arm's bindings, and nothing a
+            // pattern binds outlives the statement.
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                self.analyze_expr(value, &span);
+                for arm in arms {
+                    self.push_scope();
+                    for name in arm.pattern.binding_names() {
+                        self.refuse_last_value_target(name, span);
+                        self.declare(name);
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.analyze_expr(guard, &span);
+                    }
+                    self.analyze_conditional_body(&arm.body);
+                    self.pop_scope();
+                    if self.stopped() {
+                        return;
+                    }
+                }
+                if let Some(body) = otherwise {
+                    self.push_scope();
+                    self.analyze_conditional_body(body);
+                    self.pop_scope();
+                }
+            }
             Statement::ForEach {
                 variable,
                 iterable,
@@ -1471,6 +1504,12 @@ pub(crate) fn program_has_import(statements: &[Stmt]) -> bool {
                 || program_has_import(catch_body)
                 || program_has_import(finally_body)
         }
+        Statement::When {
+            arms, otherwise, ..
+        } => {
+            arms.iter().any(|arm| program_has_import(&arm.body))
+                || otherwise.as_deref().is_some_and(program_has_import)
+        }
         Statement::Constant { .. }
         | Statement::Say(_)
         | Statement::Print(_)
@@ -1544,6 +1583,16 @@ fn collect_later_names(
                 collect_later_names(body, root, pins, out);
                 collect_later_names(catch_body, root, pins, out);
                 collect_later_names(finally_body, root, pins, out);
+            }
+            Statement::When {
+                arms, otherwise, ..
+            } => {
+                for arm in arms {
+                    collect_later_names(&arm.body, root, pins, out);
+                }
+                if let Some(body) = otherwise {
+                    collect_later_names(body, root, pins, out);
+                }
             }
             Statement::Say(_)
             | Statement::Print(_)

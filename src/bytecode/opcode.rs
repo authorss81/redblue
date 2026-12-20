@@ -231,6 +231,25 @@ pub enum Opcode {
     /// and reached only by jumping to it. `arg` is the offset of that recovery
     /// code, so it is patched once the rest of the expression is compiled.
     MightFail,
+    /// Tests the value on top of the stack against `constants[arg]`, which is a
+    /// [`Constant::Pattern`](super::Constant::Pattern).
+    ///
+    /// One `MATCH` both tests and binds: the instruction peeks at the value on
+    /// top of the stack, leaves it there for any arm after this one, opens a
+    /// scope of its own, binds the names the pattern matched into that scope,
+    /// and pushes `yes` or `no`. Every `MATCH` is paired with an
+    /// [`Opcode::EndMatch`] on both its paths, so the scope stack is balanced
+    /// whether the arm ran or not — which is what keeps a binding from leaking
+    /// into the arm after it, or into the statement after the `when`. The
+    /// compiler pops the subject once the statement chooses its path.
+    Match,
+    /// Closes the scope a [`Opcode::Match`] opened, on the path where that arm
+    /// is finished or has failed.
+    EndMatch,
+    /// Stops the program with a runtime failure: the `when` statement this
+    /// belongs to reached the end of its arms with none taken and has no
+    /// `otherwise` to fall back on.
+    MatchFail,
 }
 
 impl Opcode {
@@ -288,6 +307,9 @@ impl Opcode {
         Opcode::Module,
         Opcode::Export,
         Opcode::MightFail,
+        Opcode::Match,
+        Opcode::EndMatch,
+        Opcode::MatchFail,
     ];
 
     /// The opcode a byte stands for, or `None` when the byte is not assigned.
@@ -354,6 +376,9 @@ impl Opcode {
             Opcode::Module => "MODULE",
             Opcode::Export => "EXPORT",
             Opcode::MightFail => "MIGHT_FAIL",
+            Opcode::Match => "MATCH",
+            Opcode::EndMatch => "END_MATCH",
+            Opcode::MatchFail => "MATCH_FAIL",
         }
     }
 
@@ -391,6 +416,8 @@ impl Opcode {
                 | Opcode::Skip
                 | Opcode::GetIter
                 | Opcode::Expect
+                | Opcode::EndMatch
+                | Opcode::MatchFail
         )
     }
 }
@@ -434,6 +461,7 @@ impl Opcode {
                 | Opcode::DefField
                 | Opcode::Import
                 | Opcode::DeclareConst
+                | Opcode::Match
         )
     }
 

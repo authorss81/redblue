@@ -299,6 +299,148 @@ pub enum Statement {
         name: String,
         body: Vec<Stmt>,
     },
+
+    // when value matches pattern then ... otherwise ... end
+    //
+    // `when` is an ordinary identifier everywhere else: it is recognised as the
+    // head of this statement only where a statement may begin and only when an
+    // expression follows it, so a program may still bind a variable called
+    // `when`, `matches` or `otherwise`. See [`Parser::when_statement_ahead`].
+    When {
+        /// The one value every arm is tested against. It is evaluated once,
+        /// before the first arm, so an arm cannot see a value another arm's
+        /// match would have produced.
+        value: Expr,
+        arms: Vec<MatchArm>,
+        /// The `otherwise` body, or `None` when the statement has none. A
+        /// `when` that reaches the end with no arm taken and no `otherwise` is
+        /// a runtime failure rather than a silent `nothing`; see
+        /// [`crate::interpreter::Vm`].
+        otherwise: Option<Vec<Stmt>>,
+    },
+}
+
+/// One arm of a `when ... matches` statement: the pattern it tests, the guard
+/// it may also require, and the body it runs when both hold.
+///
+/// The arms are ordered and the first one whose pattern matches *and* whose
+/// guard is truthy is the one that runs, so two arms that both match are not an
+/// error — the earlier one simply wins.
+#[derive(Debug, Clone)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    /// The `if <expr>` a `when` arm may carry after its pattern. It is read
+    /// with the pattern's bindings already in scope, so `matches x if x > 0`
+    /// can test the value the pattern just bound.
+    pub guard: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+/// One pattern a `when ... matches` arm tests a value against.
+///
+/// A pattern is a *shape*, not an expression: it either matches the value and
+/// binds the names it contains, or it does not. It never evaluates anything
+/// except its guard, so a pattern written against a value of the wrong type is
+/// a miss rather than a failure — `when 1 matches [a, b]` takes the `otherwise`
+/// arm instead of raising "expected a list".
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    /// A number literal, matched by equality.
+    Number(f64),
+    /// A text literal, matched by equality.
+    Text(String),
+    /// `yes` or `no`, matched by equality.
+    YesNo(bool),
+    /// `nothing`, matched by identity.
+    Nothing,
+    /// A bare name, which matches anything and binds the value to that name.
+    Bind(String),
+    /// `[a, b]` — exactly two elements, in order — or `[a, ...rest]`, which
+    /// matches a list of at least one element and binds the tail.
+    List {
+        items: Vec<Pattern>,
+        /// The name after `...`, which binds the elements the fixed items did
+        /// not consume. A rest pattern is written only as the last element.
+        rest: Option<String>,
+    },
+    /// `{key: pattern, ...}` — a record that has at least those fields, each
+    /// matching its pattern. Fields the pattern does not name are ignored, so a
+    /// record pattern is a shape a record must contain rather than the whole of
+    /// it.
+    Record { fields: Vec<(String, Pattern)> },
+}
+
+impl Pattern {
+    /// Every name this pattern binds, in the order the pattern writes them.
+    ///
+    /// The parser uses it to refuse a pattern that binds one name twice, and
+    /// the engines use it to declare the arm's scope before matching.
+    pub fn binding_names(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        self.collect_bindings(&mut names);
+        names
+    }
+
+    fn collect_bindings<'a>(&'a self, names: &mut Vec<&'a str>) {
+        match self {
+            Pattern::Number(_) | Pattern::Text(_) | Pattern::YesNo(_) | Pattern::Nothing => {}
+            Pattern::Bind(name) => names.push(name),
+            Pattern::List { items, rest } => {
+                for item in items {
+                    item.collect_bindings(names);
+                }
+                if let Some(rest) = rest {
+                    names.push(rest);
+                }
+            }
+            Pattern::Record { fields } => {
+                for (_, pattern) in fields {
+                    pattern.collect_bindings(names);
+                }
+            }
+        }
+    }
+}
+
+/// The pattern as a reader would write it, which is how the disassembler shows
+/// one. [`Display`](std::fmt::Display) rather than a debug dump because the
+/// text is the same shape as the source it came from.
+impl std::fmt::Display for Pattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Pattern::Number(number) => write!(f, "{number}"),
+            Pattern::Text(text) => write!(f, "{:?}", text),
+            Pattern::YesNo(flag) => write!(f, "{}", if *flag { "yes" } else { "no" }),
+            Pattern::Nothing => write!(f, "nothing"),
+            Pattern::Bind(name) => write!(f, "{name}"),
+            Pattern::List { items, rest } => {
+                write!(f, "[")?;
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                if let Some(rest) = rest {
+                    if !items.is_empty() {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "...{rest}")?;
+                }
+                write!(f, "]")
+            }
+            Pattern::Record { fields } => {
+                write!(f, "{{")?;
+                for (index, (key, pattern)) in fields.iter().enumerate() {
+                    if index > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{key}: {pattern}")?;
+                }
+                write!(f, "}}")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -508,6 +650,16 @@ pub const MAX_NESTING_DEPTH: usize = 64;
 /// then walk the same tree. The same 64-level budget as
 /// [`MAX_NESTING_DEPTH`] is used, because the same 2 MiB stack has to hold it.
 pub const MAX_BLOCK_DEPTH: usize = 64;
+
+/// How deep a `when ... matches` pattern may nest before the parser gives up
+/// with a spanned [`Error::Parser`].
+///
+/// A nested list or record pattern is read by a recursive call back into
+/// `parse_pattern_at`, so each level is one frame of parser stack — and the
+/// same budget as [`MAX_NESTING_DEPTH`] keeps a hand-typed pattern from
+/// reaching the guard before the stack does. The bytecode decoder applies the
+/// same bound to a pattern it reads out of a file.
+pub const MAX_PATTERN_DEPTH: usize = 64;
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -768,6 +920,15 @@ impl Parser {
 
         if self.lru_cache_declaration_ahead() {
             return self.parse_cached_function();
+        }
+
+        // `when` is not a reserved word: it is read as the head of a `when`
+        // statement only where a statement may begin and only when an
+        // expression follows it. `when + 1` and `set when to 5` therefore keep
+        // reading `when` as the ordinary name it has always been.
+        if self.when_statement_ahead() {
+            let statement = self.parse_when()?;
+            return Ok(Some(Stmt { span, statement }));
         }
 
         let stmt: Option<Statement> = match &token.kind {
@@ -1288,6 +1449,341 @@ impl Parser {
         self.expect(&TokenKind::End)?;
 
         Ok(Some(Statement::Unless { condition, body }))
+    }
+
+    /// Whether the cursor is the `when` of a `when ... matches` statement.
+    ///
+    /// `when` is an ordinary identifier — a program may bind it, read it and
+    /// pass it — so the statement is recognised by position as well as by
+    /// word: a statement that begins with `when` and has an expression after
+    /// it. A `when` followed by a newline, a closing `end`, or an operator is
+    /// the name again and is left to the expression parser.
+    fn when_statement_ahead(&self) -> bool {
+        self.is_word_ahead(0, "when")
+            && matches!(
+                self.current_at(1),
+                Some(kind) if Self::kind_starts_expression(kind)
+            )
+    }
+
+    /// Parses `when <value> matches <pattern> [if <guard>] then ... end`.
+    ///
+    /// The value is read once, by the ordinary expression parser, so the
+    /// statement adds no expression grammar of its own. Every arm after the
+    /// first may start on a new line; the `matches` that opens one is what ends
+    /// the arm before it, exactly as `else` ends the branch of an `if`.
+    fn parse_when(&mut self) -> Result<Statement> {
+        self.advance(); // consume 'when'
+        let value = self.parse_expression()?;
+        self.skip_newlines();
+
+        let mut arms = Vec::new();
+        let mut otherwise = None;
+        loop {
+            if self.is_word_ahead(0, "matches") {
+                self.advance(); // consume 'matches'
+                let pattern = self.parse_pattern()?;
+                let guard =
+                    if matches!(self.current().map(|token| &token.kind), Some(TokenKind::If)) {
+                        self.advance();
+                        Some(self.parse_expression()?)
+                    } else {
+                        None
+                    };
+                self.skip_newlines();
+                self.expect(&TokenKind::Then)?;
+                self.skip_newlines();
+                let body = self.parse_when_arm_body()?;
+                arms.push(MatchArm {
+                    pattern,
+                    guard,
+                    body,
+                });
+                continue;
+            }
+            if self.is_word_ahead(0, "otherwise") {
+                self.advance(); // consume 'otherwise'
+                self.skip_newlines();
+                otherwise = Some(self.parse_when_arm_body()?);
+            }
+            break;
+        }
+
+        if arms.is_empty() {
+            return Err(Error::Parser(
+                "A 'when' statement needs at least one 'matches' arm before 'otherwise' or 'end'"
+                    .to_string(),
+                self.span(),
+            ));
+        }
+
+        self.expect(&TokenKind::End)?;
+
+        Ok(Statement::When {
+            value,
+            arms,
+            otherwise,
+        })
+    }
+
+    /// Parses the statements of one arm, up to the word that opens the next one.
+    ///
+    /// An arm body ends at `matches`, at `otherwise`, or at the `end` that
+    /// closes the statement. `matches` and `otherwise` are ordinary names
+    /// outside an arm, so only a statement that begins with one ends the arm —
+    /// `say matches` still reads the variable.
+    fn parse_when_arm_body(&mut self) -> Result<Vec<Stmt>> {
+        let mut body = Vec::new();
+        while !self.at_when_arm_end() {
+            if let Some(stmt) = self.parse_statement()? {
+                body.push(stmt);
+            }
+            self.skip_newlines();
+        }
+        Ok(body)
+    }
+
+    fn at_when_arm_end(&self) -> bool {
+        self.is_word_ahead(0, "matches")
+            || self.is_word_ahead(0, "otherwise")
+            || matches!(
+                self.current().map(|token| &token.kind),
+                Some(TokenKind::End) | Some(TokenKind::Eof) | None
+            )
+    }
+
+    /// Parses one pattern, refusing a pattern that binds the same name twice.
+    ///
+    /// Two bindings of one name would have to mean either "these two parts are
+    /// equal" or "the second wins", and neither is what the source says. The
+    /// refusal names the pattern, which is the only part of the statement the
+    /// reader has to change.
+    fn parse_pattern(&mut self) -> Result<Pattern> {
+        let pattern = self.parse_pattern_at(0)?;
+        let mut seen = std::collections::HashSet::new();
+        for name in pattern.binding_names() {
+            if !seen.insert(name) {
+                return Err(Error::Parser(
+                    format!("A pattern may not bind '{name}' twice; rename one of them"),
+                    self.span(),
+                ));
+            }
+        }
+        Ok(pattern)
+    }
+
+    fn parse_pattern_at(&mut self, depth: usize) -> Result<Pattern> {
+        if depth > MAX_PATTERN_DEPTH {
+            return Err(Error::Parser(
+                format!("pattern nests more than {MAX_PATTERN_DEPTH} levels deep"),
+                self.span(),
+            ));
+        }
+
+        let token = match self.current() {
+            Some(token) => token.clone(),
+            None => {
+                return Err(Error::Parser(
+                    "Expected a pattern but the program ended".to_string(),
+                    self.span(),
+                ))
+            }
+        };
+
+        match token.kind {
+            TokenKind::Number(number) => {
+                self.advance();
+                Ok(Pattern::Number(number))
+            }
+            TokenKind::Minus => {
+                self.advance();
+                match self.current().map(|token| token.kind.clone()) {
+                    Some(TokenKind::Number(number)) => {
+                        self.advance();
+                        Ok(Pattern::Number(-number))
+                    }
+                    _ => Err(Error::Parser(
+                        "Expected a number after '-' in a pattern".to_string(),
+                        self.span(),
+                    )),
+                }
+            }
+            TokenKind::Text(text) => {
+                self.advance();
+                Ok(Pattern::Text(text))
+            }
+            TokenKind::YesNo(flag) => {
+                self.advance();
+                Ok(Pattern::YesNo(flag))
+            }
+            TokenKind::Nothing => {
+                self.advance();
+                Ok(Pattern::Nothing)
+            }
+            TokenKind::Identifier(name) => {
+                self.advance();
+                Ok(Pattern::Bind(name))
+            }
+            TokenKind::LeftBracket => self.parse_list_pattern(depth),
+            TokenKind::LeftBrace => self.parse_record_pattern(depth),
+            other => Err(Error::Parser(
+                format!("Expected a pattern but got {}", expected_token(&other)),
+                self.span(),
+            )),
+        }
+    }
+
+    /// Parses `[a, b]`, `[]`, or `[a, ...rest]`.
+    fn parse_list_pattern(&mut self, depth: usize) -> Result<Pattern> {
+        self.advance(); // consume '['
+        let mut items = Vec::new();
+        let mut rest = None;
+
+        loop {
+            self.skip_newlines();
+            if matches!(
+                self.current().map(|token| &token.kind),
+                Some(TokenKind::RightBracket)
+            ) {
+                self.advance();
+                break;
+            }
+
+            if self.at_rest_marker() {
+                self.advance();
+                self.advance();
+                self.advance();
+                let name = match self.current().map(|token| token.kind.clone()) {
+                    Some(TokenKind::Identifier(name)) => name,
+                    _ => {
+                        return Err(Error::Parser(
+                            "Expected a name after '...' in a list pattern".to_string(),
+                            self.span(),
+                        ))
+                    }
+                };
+                self.advance();
+                rest = Some(name);
+                self.skip_newlines();
+                if matches!(
+                    self.current().map(|token| &token.kind),
+                    Some(TokenKind::Comma)
+                ) {
+                    self.advance();
+                    self.skip_newlines();
+                }
+                if !matches!(
+                    self.current().map(|token| &token.kind),
+                    Some(TokenKind::RightBracket)
+                ) {
+                    return Err(Error::Parser(
+                        "A rest pattern '...name' must be the last element of a list pattern"
+                            .to_string(),
+                        self.span(),
+                    ));
+                }
+                self.advance();
+                break;
+            }
+
+            let item = self.parse_pattern_at(depth + 1)?;
+            items.push(item);
+            self.skip_newlines();
+
+            if matches!(
+                self.current().map(|token| &token.kind),
+                Some(TokenKind::Comma)
+            ) {
+                self.advance();
+                continue;
+            }
+            if matches!(
+                self.current().map(|token| &token.kind),
+                Some(TokenKind::RightBracket)
+            ) {
+                self.advance();
+                break;
+            }
+            return Err(Error::Parser(
+                "Expected ',' or ']' after a list pattern element".to_string(),
+                self.span(),
+            ));
+        }
+
+        Ok(Pattern::List { items, rest })
+    }
+
+    /// Parses `{key: pattern, ...}`.
+    fn parse_record_pattern(&mut self, depth: usize) -> Result<Pattern> {
+        self.advance(); // consume '{'
+        let mut fields = Vec::new();
+
+        loop {
+            self.skip_newlines();
+            if matches!(
+                self.current().map(|token| &token.kind),
+                Some(TokenKind::RightBrace)
+            ) {
+                self.advance();
+                break;
+            }
+
+            let key = match self.current().map(|token| token.kind.clone()) {
+                Some(TokenKind::Identifier(name)) | Some(TokenKind::Text(name)) => name,
+                _ => {
+                    return Err(Error::Parser(
+                        "Expected a field name in a record pattern".to_string(),
+                        self.span(),
+                    ))
+                }
+            };
+            self.advance();
+            self.skip_newlines();
+            if !matches!(
+                self.current().map(|token| &token.kind),
+                Some(TokenKind::Colon)
+            ) {
+                return Err(Error::Parser(
+                    format!("Expected ':' after '{key}' in a record pattern"),
+                    self.span(),
+                ));
+            }
+            self.advance();
+            self.skip_newlines();
+
+            let pattern = self.parse_pattern_at(depth + 1)?;
+            fields.push((key, pattern));
+            self.skip_newlines();
+
+            if matches!(
+                self.current().map(|token| &token.kind),
+                Some(TokenKind::Comma)
+            ) {
+                self.advance();
+                continue;
+            }
+            if matches!(
+                self.current().map(|token| &token.kind),
+                Some(TokenKind::RightBrace)
+            ) {
+                self.advance();
+                break;
+            }
+            return Err(Error::Parser(
+                "Expected ',' or '}' after a record pattern field".to_string(),
+                self.span(),
+            ));
+        }
+
+        Ok(Pattern::Record { fields })
+    }
+
+    /// Whether the cursor is the `...` of a rest pattern. The lexer has no
+    /// three-dot token, so it is read as the three `Dot`s it is.
+    fn at_rest_marker(&self) -> bool {
+        matches!(self.current_at(0), Some(TokenKind::Dot))
+            && matches!(self.current_at(1), Some(TokenKind::Dot))
+            && matches!(self.current_at(2), Some(TokenKind::Dot))
     }
 
     fn parse_for(&mut self) -> Result<Option<Statement>> {
