@@ -1776,6 +1776,20 @@ thread_local! {
     #[cfg(test)]
     static COLLECTION_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 
+    /// Whether this thread has seen a release or write that can close a cycle
+    /// since its last collection.
+    ///
+    /// The process-wide flag below is enough to let any thread reclaim a cycle
+    /// released elsewhere, but it is a single atomic: whichever collector swaps
+    /// it first runs the pass, and the thread that armed it may then find it
+    /// already consumed. When that happens while the releasing thread still
+    /// holds the last handle, the foreign pass cannot reclaim the cycle and the
+    /// releasing thread's own end-of-run pass is skipped, so the garbage waits
+    /// for an unrelated collection. Keeping the mark per thread as well means a
+    /// thread always collects what it released itself, whatever other threads
+    /// do with the shared flag.
+    static THREAD_CYCLE_CANDIDATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
     /// Weak handles that the next collection on this thread upgrades *after*
     /// the root pass, modelling a handle that appears between the snapshot and
     /// the write. Test-only, so production collection never pays for it.
@@ -1964,19 +1978,32 @@ fn register_cycle_node(node: &Arc<CycleCell<ValueKind>>) {
 
 /// Notes that an operation which can close a cycle happened on some thread.
 ///
-/// The flag gates the automatic end-of-run pass. It is process-wide because the
-/// registry is: a cycle created on one thread can be released on another, and
-/// the collector that runs next may be on either. A cycle-closing write also
-/// promotes this thread's staged first node, so it becomes visible to a
-/// collector on any thread.
+/// The process-wide flag gates the automatic end-of-run pass. It is process-wide
+/// because the registry is: a cycle created on one thread can be released on
+/// another, and the collector that runs next may be on either. The per-thread
+/// flag records the same mark for the thread that made it, so another thread
+/// consuming the shared flag cannot swallow this thread's own arming. A
+/// cycle-closing write also promotes this thread's staged first node, so it
+/// becomes visible to a collector on any thread.
 fn mark_cycle_candidate() {
     CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
+    let _ = THREAD_CYCLE_CANDIDATE.try_with(|candidate| candidate.set(true));
     let _ = with_thread_registry(promote_thread_registry);
 }
 
-/// Takes the pending candidate flag, resetting it.
+/// Takes this thread's pending candidate mark, resetting it.
+fn take_thread_cycle_candidate() -> bool {
+    THREAD_CYCLE_CANDIDATE
+        .try_with(|candidate| candidate.replace(false))
+        .unwrap_or(false)
+}
+
+/// Takes the pending candidate flags, resetting both the process-wide mark and
+/// this thread's own.
 fn take_cycle_candidates() -> bool {
-    CYCLE_CANDIDATES.swap(false, Ordering::SeqCst)
+    let process = CYCLE_CANDIDATES.swap(false, Ordering::SeqCst);
+    let thread = take_thread_cycle_candidate();
+    process || thread
 }
 
 /// Notes that `value` is being released from a binding.
@@ -2023,6 +2050,14 @@ fn remember_cycle_answer(cache: &Mutex<LruCache>, args: &[Value], value: Value) 
 #[cfg(test)]
 fn has_cycle_candidates() -> bool {
     CYCLE_CANDIDATES.load(Ordering::SeqCst)
+}
+
+/// Whether this thread has a pending reason to run the cycle collector.
+#[cfg(test)]
+fn has_thread_cycle_candidate() -> bool {
+    THREAD_CYCLE_CANDIDATE
+        .try_with(|candidate| candidate.get())
+        .unwrap_or(false)
 }
 
 /// How many collection passes this thread has run, for the perf guard.
@@ -3151,6 +3186,84 @@ mod cycle_registry_tests {
             watch.upgrade().is_none(),
             "a cycle whose last handle dropped on another thread must be reclaimed by this thread's end-of-run pass"
         );
+    }
+
+    #[test]
+    fn edge_a_candidate_consumed_by_another_thread_still_arms_this_threads_pass() {
+        let _serial = test_lock();
+        let (function, watch) = cache_answer_cycle();
+        let _ = take_cycle_candidates();
+
+        // This thread releases a handle into the cycle, which arms the pass this
+        // thread will run at its own run end.
+        note_released_value(&function);
+
+        // A collector on another thread consumes the process-wide candidate
+        // flag and runs a full pass. This thread still holds the value, so that
+        // pass must leave the cycle live; the arming recorded here has to
+        // survive the consumption, or this thread's own run end never collects.
+        let held = function.clone();
+        std::thread::spawn(move || {
+            collect_then(());
+            drop(held);
+        })
+        .join()
+        .expect("the collecting thread should finish");
+
+        let before = collection_passes();
+        drop(function);
+        collect_then(());
+
+        assert_eq!(
+            collection_passes(),
+            before + 1,
+            "a release on this thread must arm this thread's own end-of-run pass, even after another thread consumed the shared candidate"
+        );
+        assert!(
+            watch.upgrade().is_none(),
+            "the cycle this thread released must be reclaimed by its own end-of-run pass"
+        );
+    }
+
+    #[test]
+    fn edge_a_thread_candidate_is_consumed_by_its_own_collection() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        let record = Value::record(Fields::new());
+        note_released_value(&record);
+        assert!(
+            has_thread_cycle_candidate(),
+            "releasing a cycle-capable value must arm this thread's pass"
+        );
+
+        collect_then(());
+        assert!(
+            !has_thread_cycle_candidate(),
+            "this thread's collection must clear the mark it consumed"
+        );
+        drop(record);
+    }
+
+    #[test]
+    fn edge_another_threads_collection_does_not_clear_this_threads_candidate() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        let record = Value::record(Fields::new());
+        note_released_value(&record);
+        assert!(has_thread_cycle_candidate());
+
+        std::thread::spawn(|| {
+            let _ = take_cycle_candidates();
+        })
+        .join()
+        .expect("the other thread should finish");
+
+        assert!(
+            has_thread_cycle_candidate(),
+            "another thread taking the shared flag must not clear this thread's own mark"
+        );
+        let _ = take_cycle_candidates();
+        drop(record);
     }
 
     #[test]

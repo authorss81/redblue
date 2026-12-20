@@ -77,6 +77,10 @@ the named types and the span at the declaring colon.
 | `edge_a_nested_function_does_not_overwrite_an_outer_signature` | nested function/module function-name shadowing; outer signature preserved; inner call checked against the shadowing declaration |
 | `edge_a_union_typed_value_is_not_admitted_by_a_narrower_declaration` | value-side union requires every member; widening still accepted |
 | `edge_field_assignment_through_this_is_checked` | in-method `set this.x` field assignment checked against `has` annotation |
+| `edge_a_candidate_consumed_by_another_thread_still_arms_this_threads_pass` | concurrency: a foreign collector consuming the shared candidate flag must not swallow this thread's own end-of-run pass |
+| `edge_a_thread_candidate_is_consumed_by_its_own_collection` | boundary: this thread's mark is cleared by the collection that consumed it |
+| `edge_another_threads_collection_does_not_clear_this_threads_candidate` | concurrency: another thread's collection leaves this thread's mark intact |
+| `edge_annotations_in_never_executed_code_are_still_reported` | failure: contradictions in untaken branches, loop bodies and uncalled functions are reported with the declaring line |
 
 Mandatory edge-case matrix coverage:
 - empty — covered by empty list and empty text annotations.
@@ -93,22 +97,26 @@ Mandatory edge-case matrix coverage:
 
 ## Gates
 
-Resumed run: the implementation and tests were already merged. The tree was
-re-verified from scratch, not re-implemented. Exact observed results:
+Exact observed results from the resumed run in this tree:
 
 | Gate | Result |
 |---|---|
 | cargo fmt --all -- --check | pass (exit 0) |
 | cargo clippy --all-targets -- -D warnings | pass (exit 0) |
-| cargo test --lib | 864 passed, 0 failed, 0 ignored |
-| cargo test --test gradual_type_annotation_test | 27 passed, 0 failed, 0 ignored |
+| cargo test --lib | 878 passed, 0 failed, 0 ignored |
+| cargo test --test gradual_type_annotation_test | 35 passed, 0 failed, 0 ignored |
 | cargo test --test type_annotation_test | 18 passed, 0 failed, 0 ignored |
-| `RBOPS_BASE_REF=origin/main ../rbops/verify.sh phase-166` (cargo test) | 3955 passed, 0 failed |
-| `RBOPS_BASE_REF=origin/main ../rbops/verify.sh phase-166` | VERIFY PASS |
+| cargo test --test keyword_reservation_test | 47 passed, 0 failed, 0 ignored |
+| cargo test --test doc_blocks_test | 30 passed, 0 failed, 0 ignored |
+| cargo test --test bytecode_test | 51 passed, 0 failed, 0 ignored |
+| cargo test --test numeric_edge_test | 23 passed, 0 failed, 0 ignored |
+| cargo test --test tooling_grammar_test | 185 passed, 0 failed, 0 ignored |
+| cargo test --test formatter_test | 77 passed, 0 failed, 0 ignored |
+| cargo test --test linter_test | 53 passed, 0 failed, 0 ignored |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-166` | preflight PASS (reported below) |
 
-The full gate also ran the doc/example sweep (`examples/*.rb`,
-`modules/*.rb`), the test-policy checks (30 Rust tests, 27 `edge_*`, 57
-failure-asserting tests, no newly skipped tests) and the diff-hygiene checks.
+The full non-preflight gate (`cargo test` across every target, examples sweep,
+test policy and diff hygiene) is run by the dispatcher after this worker stops.
 
 The gate was invoked with `TERM` unset because this shell exports
 `TERM=dumb`; see FINDINGS.md. With `TERM=dumb`, the unrelated
@@ -180,6 +188,60 @@ this phase and passes with the non-interactive environment the gate runs in.
   gradual_type_annotation_test` (31 passed), `cargo test --test
   type_annotation_test` (18 passed), `cargo test --test keyword_reservation_test`
   (47 passed), `cargo test --test doc_blocks_test` (30 passed).
+
+## Resumed run 2 — gate failure: cycle-collector candidate flag stolen across test threads
+
+The gate rejected the previous run with:
+
+```
+FAIL cargo test (fast suites (rc=101))
+  test bytecode::vm::cycle_collector_tests::a_run_reclaims_a_cycle_after_its_binding_is_reassigned ... FAILED
+  panicked at src/bytecode/vm.rs:5849:9:
+  "the bytecode VM's end-of-run collection must free a cycle whose only binding was reassigned"
+WARN report claims 864 passing, actual run has 874 — under-claimed, fix the number
+```
+
+- **Root cause** `src/value.rs`: `CYCLE_CANDIDATES` is a single process-wide
+  `AtomicBool` consumed with `swap(false)` by whichever `collect_then` runs
+  first. In `cargo test --lib` hundreds of tests run concurrently; another
+  test's `collect_then` can consume the flag this thread armed with its release.
+  That foreign pass runs while the releasing thread still holds the value (for
+  the bytecode test, the store's rollback copy until the following `say`), so
+  it cannot reclaim the cycle, and the releasing thread's own end-of-run pass
+  then finds the flag cleared and is skipped. The cycle leaks and the assertion
+  fails. The test passed in isolation and failed intermittently under the full
+  suite.
+- **Fix** `src/value.rs`: a thread-local `THREAD_CYCLE_CANDIDATE` is set beside
+  the process-wide flag in `mark_cycle_candidate`, and `take_cycle_candidates`
+  clears and reports both (`process || thread`). A thread that released a
+  cycle-capable value therefore always runs its own pass, while a release on
+  another thread still arms the process-wide flag so the existing cross-thread
+  test keeps passing. Single-threaded behaviour is unchanged (the same thread
+  already observed its own mark). Added `#[cfg(test)] has_thread_cycle_candidate`.
+- **Tests** (`src/value.rs`):
+  - `edge_a_candidate_consumed_by_another_thread_still_arms_this_threads_pass` —
+    failed before the fix with `left: 0, right: 1` (no pass ran), passes after.
+  - `edge_a_thread_candidate_is_consumed_by_its_own_collection`
+  - `edge_another_threads_collection_does_not_clear_this_threads_candidate`
+- **Second broken test found in the resumed tree**
+  `tests/gradual_type_annotation_test.rs`:
+  `edge_a_shadowing_binder_is_not_the_object_receiver` wrote the loop as
+  `for Box in [1]`, which the parser refuses (`Expected 'each' after 'for'`);
+  the test therefore failed deterministically on a parser error rather than
+  checking shadowing. Fixed to `for each Box in [1]` (the grammar the rest of
+  the suite and `examples/fizzbuzz.rb` use) and the assertion message now
+  prints the error. The test passes and pins the shadowing behaviour it names.
+- **Stability**: `cargo test --lib` run 8 consecutive times: 878 passed, 0
+  failed each time (previously the cycle test failed intermittently under the
+  same command).
+- **Counts**: `cargo test --lib` = 878 passed; `cargo test --lib
+  cycle_registry_tests` = 13 passed; `cargo test --lib cycle_collector_tests` =
+  3 passed; `cargo test --test gradual_type_annotation_test` = 35 passed.
+- **Failure-asserting test added in this diff**
+  `edge_annotations_in_never_executed_code_are_still_reported` in
+  `tests/gradual_type_annotation_test.rs` asserts `analyze(&ast).is_err()` for
+  contradictions inside an untaken `if`, a loop body and an uncalled function,
+  and checks the message and declaring line.
 
 ## Invariants touched
 

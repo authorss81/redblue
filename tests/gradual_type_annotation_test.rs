@@ -937,12 +937,14 @@ fn edge_a_shadowing_binder_is_not_the_object_receiver() {
             give back x\n    \
         end\n\
     end\n\
-    for Box in [1]\n    \
+    for each Box in [1]\n    \
         say Box.add(\"text\")\n\
     end\n";
+    let loop_error = front_end_error(loop_binder);
     assert!(
-        front_end_error(loop_binder).is_none(),
-        "a loop binder named like the object is not the object declaration"
+        loop_error.is_none(),
+        "a loop binder named like the object is not the object declaration, got: {:?}",
+        loop_error
     );
 
     // The object declaration itself is still checked.
@@ -1361,5 +1363,56 @@ fn edge_arithmetic_over_unknown_operands_is_the_gradual_unknown() {
     assert!(
         error.to_string().contains("number") && error.to_string().contains("text"),
         "subtracting two annotated numbers must be a number, got: {error}"
+    );
+}
+
+/// An annotation contradiction is reported even in code the program never
+/// executes: a branch that is not taken, a loop body and a function that is
+/// never called are all still checked before anything runs.
+#[test]
+fn edge_annotations_in_never_executed_code_are_still_reported() {
+    for (source, expected_line) in [
+        (
+            "if no then\n    set x : number to \"text\"\nend\nsay \"done\"\n",
+            2usize,
+        ),
+        (
+            "repeat 1 times\n    set x : number to \"text\"\nend\nsay \"done\"\n",
+            2,
+        ),
+        (
+            "to unused()\n    set x : number to \"text\"\nend\nsay \"done\"\n",
+            2,
+        ),
+    ] {
+        let tokens = Lexer::tokenize(source).expect("the source should lex");
+        let ast = parse(tokens).expect("the source should parse");
+        let analyzed = redblue::analyzer::analyze(&ast);
+        assert!(
+            analyzed.is_err(),
+            "an annotation contradiction inside never-executed code must still be reported:\n{source}"
+        );
+        let error = analyzed.expect_err("the failure was just asserted");
+        assert!(
+            matches!(error, Error::Analyzer(_, _)),
+            "the contradiction is the analyzer's to report, got: {error}"
+        );
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("'x'") && rendered.contains("number") && rendered.contains("text"),
+            "the message must name the binding, the declared type and the value's type, got: {rendered}"
+        );
+        assert_eq!(
+            error.span().map(|span| span.line),
+            Some(expected_line),
+            "the contradiction must point at the declaring colon, got: {rendered}"
+        );
+    }
+
+    // The same shapes without annotations still run, and an untaken branch is
+    // still not executed at runtime.
+    assert_eq!(
+        run("if no then\n    set x : number to 1\nend\nsay \"done\"\n"),
+        vec!["done"]
     );
 }
