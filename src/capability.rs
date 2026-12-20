@@ -429,6 +429,11 @@ fn canonicalize_for_scope(path: &str) -> std::io::Result<String> {
                         let Some(name) = path.file_name() else {
                             return Err(error);
                         };
+                        if let Ok(pm) = std::fs::metadata(parent) {
+                            if !pm.is_dir() {
+                                return Err(error);
+                            }
+                        }
                         canonicalize(parent, depth + 1).map(|parent| parent.join(name))
                     }
                     Err(meta_error) => Err(meta_error),
