@@ -235,3 +235,76 @@ caught"#,
     );
     assert_eq!(caught, text("caught"));
 }
+
+/// A lone combining mark and repeated marks stay attached without inventing
+/// an empty base cluster.
+#[test]
+fn edge_lone_and_stacked_combining_marks() {
+    // A single combining acute with no base is one cluster.
+    assert_eq!(both(r#"text.grapheme_count("\u0301")"#), Value::Number(1.0));
+    assert_eq!(both(r#"text.graphemes("\u0301")"#), texts(&["\u{0301}"]));
+
+    // Base + acute + cedilla is two scalar marks on one base but one cluster.
+    let stacked = "e\u{0301}\u{0327}";
+    assert_eq!(
+        both(&format!(r#"text.grapheme_count("{stacked}")"#)),
+        Value::Number(1.0)
+    );
+    assert_eq!(
+        both(&format!(r#"text.graphemes("{stacked}")"#)),
+        texts(&[stacked])
+    );
+}
+
+/// Emoji modifiers and variation selectors belong to their base glyph and do
+/// not split into extra clusters.
+#[test]
+fn edge_emoji_modifier_and_variation_selector_sequences() {
+    // Thumbs up + skin-tone modifier is one grapheme of two scalars.
+    let thumbs = "\u{1F44D}\u{1F3FB}";
+    assert_eq!(
+        both(&format!(r#"text.grapheme_count("{thumbs}")"#)),
+        Value::Number(1.0)
+    );
+    assert_eq!(
+        both(&format!(r#"text.graphemes("{thumbs}")"#)),
+        texts(&[thumbs])
+    );
+
+    // A variation selector keeps its base: U+2764 U+FE0F is one cluster.
+    let heart = "\u{2764}\u{FE0F}";
+    assert_eq!(
+        both(&format!(r#"text.grapheme_count("{heart}")"#)),
+        Value::Number(1.0)
+    );
+    assert_eq!(
+        both(&format!(r#"text.graphemes("{heart}")"#)),
+        texts(&[heart])
+    );
+}
+
+/// Non-text arguments are refused with an error result rather than answered
+/// or panicking, on both the tree-walking and bytecode engines.
+#[test]
+fn edge_grapheme_helpers_reject_non_text_with_error_result() {
+    for source in [
+        "text.graphemes(42)",
+        "text.graphemes([1, 2])",
+        "text.graphemes(nothing)",
+        "text.grapheme_count(42)",
+        "text.grapheme_count({a: 1})",
+        "text.grapheme_count(yes)",
+    ] {
+        assert!(
+            redblue::run_source_value(source).is_err(),
+            "tree-walker should refuse: {source}"
+        );
+        let chunk = compile_source(source)
+            .unwrap_or_else(|error| panic!("source should compile: {source}\n{error:?}"));
+        let mut vm = BytecodeVm::new();
+        assert!(
+            vm.run(&chunk).is_err(),
+            "bytecode VM should refuse: {source}"
+        );
+    }
+}
