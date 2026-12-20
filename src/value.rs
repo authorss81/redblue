@@ -2177,20 +2177,51 @@ fn run_interleaved_mutation_between_steps() {
 /// shared child edge that outlives it. That keeps the hot release path O(1) and
 /// avoids the old subtree walk that turned a loop rebuilding a large list into
 /// extra O(n) work per release.
-pub(crate) fn note_released_value(value: &Value) {
+pub(crate) fn note_released_value(value: Value) {
     if !is_cycle_node(value.kind()) {
         return;
     }
-    mark_cycle_candidate_at(Some(cycle_node_address(value)));
-    if Arc::strong_count(&value.0) > 1 {
-        buffer_purple_root(&value.0);
+    // Capture a weak handle and the address, then release this binding's own
+    // strong handle *before* noting the mutation or buffering the root. A
+    // step that interleaves while the releasing handle still exists sees the
+    // node as externally reachable, clears nothing, and consumes the only
+    // buffered root; the subsequent drop would then leave the component
+    // garbage with no candidate left for a bounded step. Dropping first makes
+    // the buffered root describe the graph as it is after the release. The
+    // candidate flag is armed after the root is buffered, so a complete
+    // collection that slipped in between the drop and the buffer still has a
+    // pending candidate to notice instead of finishing with the root stranded.
+    let weak = Arc::downgrade(&value.0);
+    let address = cycle_node_address(&value);
+    drop(value);
+    if let Some(node) = weak.upgrade() {
+        buffer_purple_root(&node);
     }
+    mark_cycle_candidate_at(Some(address));
 }
 
 /// Notes an optional value being released from a binding.
 pub(crate) fn note_released_optional(value: Option<Value>) {
     if let Some(value) = value {
-        note_released_value(&value);
+        note_released_value(value);
+        #[cfg(test)]
+        run_release_step_hook();
+    }
+}
+
+// Test-only: arms one collection step to run inside [`note_released_optional`]
+// right after the release note and before the releasing scope drops its copy.
+#[cfg(test)]
+thread_local! {
+    static RELEASE_STEP_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test-only: runs the armed collection step, modeling a collector thread that
+/// interleaved at the worst moment of a release.
+#[cfg(test)]
+fn run_release_step_hook() {
+    if RELEASE_STEP_HOOK.with(|armed| armed.replace(false)) {
+        let _ = collect_cycles_step();
     }
 }
 
@@ -2870,6 +2901,21 @@ impl Drop for InCollectorSweep {
 /// graph, so only the registry backstop can finish the job.
 fn cycle_backstop_pending() -> bool {
     PURPLE_OVERFLOWED.load(Ordering::SeqCst)
+}
+
+/// Serialises every test that touches the process-wide cycle collector.
+///
+/// The purple buffer, candidate flag, carried component sweep and mutation
+/// journal are process-wide, so a test running on another thread can consume a
+/// cadence tick, starve a bounded step with a parked large sweep, or observe a
+/// half-built graph. Every cycle-collector test in every module holds this lock
+/// for its whole body.
+#[cfg(test)]
+pub(crate) fn lock_cycle_tests() -> MutexGuard<'static, ()> {
+    static CYCLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    CYCLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Locks the purple buffer, recovering from a poisoned mutex.
@@ -3885,12 +3931,8 @@ mod cycle_registry_tests {
     /// "a pass did not run" assertion could see a pass (or the reverse). Every
     /// test that can touch the flag or run a collection holds this lock, and
     /// clears the flag while holding it.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     fn test_lock() -> MutexGuard<'static, ()> {
-        TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        super::lock_cycle_tests()
     }
 
     #[test]
@@ -4025,7 +4067,7 @@ mod cycle_registry_tests {
         let record = Value::record(Fields::new());
         let clone = record.clone();
 
-        note_released_value(&clone);
+        note_released_value(clone);
         assert!(
             has_cycle_candidates(),
             "releasing a still-shared cycle-capable value must enable the end-of-run pass"
@@ -4043,7 +4085,6 @@ mod cycle_registry_tests {
             "collection must clear the candidate flag"
         );
 
-        drop(clone);
         drop(record);
     }
 
@@ -4269,6 +4310,86 @@ mod cycle_registry_tests {
     }
 
     #[test]
+    fn edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles();
+
+        // A self-referencing record whose only outside handle is the one the
+        // release note consumes. The armed hook runs a bounded step after the
+        // release was noted but before the releasing scope drops its copy,
+        // modeling a collector thread that interleaves at the worst moment.
+        let record = Value::record(Fields::new());
+        let watch = Arc::downgrade(&record.0);
+        force_insert_record(&record, "self", record.clone());
+
+        RELEASE_STEP_HOOK.with(|armed| armed.set(true));
+        note_released_optional(Some(record));
+        assert!(
+            !RELEASE_STEP_HOOK.with(|armed| armed.get()),
+            "the armed release step must have run"
+        );
+
+        assert!(
+            watch.upgrade().is_none(),
+            "a bounded step interleaved with a release must not see the releasing handle as an outside root and strand the cycle"
+        );
+    }
+
+    #[test]
+    fn edge_releasing_the_only_handle_of_a_self_cycle_buffers_it() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles();
+        assert_eq!(purple_roots_buffered(), 0);
+
+        let record = Value::record(Fields::new());
+        let watch = Arc::downgrade(&record.0);
+        force_insert_record(&record, "self", record.clone());
+        assert_eq!(
+            Arc::strong_count(&record.0),
+            2,
+            "the record must hold only its own self-edge plus this handle"
+        );
+
+        note_released_value(record);
+
+        assert!(
+            has_cycle_candidates(),
+            "releasing the only outside handle must arm the candidate flag"
+        );
+        assert_eq!(
+            purple_roots_buffered(),
+            1,
+            "the release must buffer the shared node as a purple root"
+        );
+        let report = collect_cycles_step();
+        assert!(
+            report.examined >= 1,
+            "the bounded step must examine the buffered root"
+        );
+        assert!(
+            watch.upgrade().is_none(),
+            "one bounded step must reclaim the released self-cycle"
+        );
+    }
+
+    #[test]
+    fn edge_a_busy_collector_refuses_a_bounded_step_while_a_release_is_pending() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles();
+        let _collection = lock_cycle_collection();
+
+        let result = try_collect_cycles_step();
+        assert!(
+            result.is_err(),
+            "a bounded step must refuse instead of blocking while another collector holds the lock"
+        );
+        assert_eq!(result.err(), Some(CycleSweepError::Busy));
+    }
+
+    #[test]
     fn edge_cycle_released_on_another_thread_is_collected_by_this_threads_run_end() {
         let _serial = test_lock();
         let (function, watch) = cache_answer_cycle();
@@ -4277,8 +4398,7 @@ mod cycle_registry_tests {
         let _ = take_cycle_candidates();
 
         let releasing = std::thread::spawn(move || {
-            note_released_value(&function);
-            drop(function);
+            note_released_value(function);
         });
         releasing
             .join()
@@ -4559,7 +4679,7 @@ mod cycle_registry_tests {
             "the outer container must be unshared"
         );
         let before = full_registry_sweeps();
-        note_released_value(&outer);
+        note_released_value(outer);
         assert!(
             has_cycle_candidates(),
             "releasing the unshared container must arm the candidate flag"
@@ -4568,7 +4688,6 @@ mod cycle_registry_tests {
             !cycle_backstop_pending(),
             "an ordinary unshared release must not arm the full-registry backstop"
         );
-        drop(outer);
         assert!(
             watch.upgrade().is_some(),
             "plain drop leaves the cycle alive because it owns its own last handles"
@@ -4636,8 +4755,7 @@ mod cycle_registry_tests {
         // the cadence tick may consume the candidate, but it must stay bounded.
         for _ in 0..crate::value::CYCLE_COLLECTION_INTERVAL {
             let released = Value::record(Fields::new());
-            note_released_value(&released);
-            drop(released);
+            note_released_value(released);
             collect_then_step(());
             assert!(
                 !cycle_backstop_pending(),

@@ -2059,7 +2059,7 @@ impl Vm {
     /// and skip exactly the graph this scope just made unreachable.
     fn pop_scope(&mut self) {
         if let Some(scope) = self.locals.pop() {
-            for value in scope.values() {
+            for (_, value) in scope {
                 crate::value::note_released_value(value);
             }
         }
@@ -4238,6 +4238,7 @@ classify({})
 
     #[test]
     fn edge_a_cycle_released_only_by_a_loop_scope_is_collected_at_run_end() {
+        let _serial = crate::value::lock_cycle_tests();
         let (record, watch) = self_cycle_record();
         let mut vm = Vm::new();
 
@@ -4259,6 +4260,7 @@ classify({})
 
     #[test]
     fn edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence() {
+        let _serial = crate::value::lock_cycle_tests();
         let (record, watch) = self_cycle_record();
         let mut vm = Vm::new();
         vm.set_global_binding("box", Some(record));
@@ -4294,6 +4296,7 @@ classify({})
     #[test]
     #[should_panic(expected = "cycle storage is gone")]
     fn edge_a_mid_run_collected_cycle_cannot_be_revived() {
+        let _serial = crate::value::lock_cycle_tests();
         let (record, watch) = self_cycle_record();
         let mut vm = Vm::new();
         vm.set_global_binding("box", Some(record));

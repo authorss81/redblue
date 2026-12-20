@@ -25,7 +25,7 @@ error[E0432]: unresolved imports `redblue::collect_cycles_step`,
 ```
 
 After the change the integration target passes 5/5, and the library suite
-passes 894/894.
+passes 897/897.
 
 ## What changed
 | File | Lines | What |
@@ -61,6 +61,9 @@ passes 894/894.
 | edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect | src/value.rs | cross-thread isolation — a live purple root left buffered by another thread must not make this thread's acyclic `collect_then` run a collection |
 | edge_other_threads_complete_collection_discharges_deferred_purple_work | src/value.rs | obligation lifecycle — a bounded step records this thread's deferred-work epoch; a complete collection on another thread discharges it and reclaims the deferred cycles, so end of run does not collect twice |
 | edge_busy_step_preserves_deferred_obligation_until_end_of_run | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a refused step leaves the deferred obligation and its roots intact; end-of-run still drains them |
+| edge_a_step_interleaved_with_a_release_note_cannot_strand_the_cycle | src/value.rs | release/collector interleaving — a bounded step injected between the release note and the releasing scope's drop must not consume the buffered root while the releasing handle still makes the cycle look live |
+| edge_releasing_the_only_handle_of_a_self_cycle_buffers_it | src/value.rs | singleton / boundary — releasing the sole outside handle of a two-handle self-cycle arms the flag, buffers one root, and one bounded step reclaims it |
+| edge_a_busy_collector_refuses_a_bounded_step_while_a_release_is_pending | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a held collection lock makes `try_collect_cycles_step` refuse instead of blocking |
 
 ## Edge-case matrix
 | Row | Covered / N/A |
@@ -112,9 +115,40 @@ passes 894/894.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 894 passed, 0 failed |
+| cargo test --lib | 897 passed, 0 failed |
 | cargo test --test phase_158_purple_roots_test | 5 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158" | PREFLIGHT CLEAN |
+
+## Resumed-attempt fix (second resume)
+The gate failed `interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived`
+(flaky in the full lib suite; reproduced 1 in ~10 runs, and 30/30 clean after the
+fix). Root cause was a race in the phase's release-note ordering, not a test gap:
+
+- `note_released_value(&value)` buffered a purple root *before* the releasing
+  binding dropped its own strong handle. A bounded step interleaved in that
+  window found the node externally reachable (the releasing handle), cleared
+  nothing, and popped the only buffered root. The subsequent drop then left the
+  component garbage with no candidate, so no later bounded step or end-of-run
+  drain could see it, and the mid-run cadence test never observed reclamation.
+- `note_released_value` now takes the released `Value` by value: it captures a
+  weak handle and the address, **drops the caller's handle first**, buffers the
+  surviving node, and only then arms the candidate flag. Dropping before
+  buffering makes the root describe the post-release graph so any interleaved
+  step reclaims it; buffering before arming means a complete collection that
+  slipped between the drop and the buffer still leaves a pending candidate.
+  Every release site now passes the moved-out handle (`interpreter::pop_scope`,
+  bytecode `pop_local_scope`/`clear_local_scope`/`restore_shadowed`, and
+  `Value::set_field`/`note_released_optional`), and the existing unit tests were
+  updated to move the value they were already releasing.
+- A test-only `RELEASE_STEP_HOOK` in `note_released_optional` runs a bounded
+  step at that exact interleaving point, making the regression deterministic.
+- The process-wide collector state (purple buffer, candidate flag, parked sweep,
+  mutation journal) also let parallel lib tests consume each other's cadence
+  ticks or starve a tick with another test's parked large sweep. The existing
+  `test_lock` is now a crate-wide `lock_cycle_tests()` (test-only) taken by the
+  cycle tests in `interpreter.rs` and `bytecode/vm.rs` as well as
+  `value.rs`; no assertion was weakened, removed, or re-scoped. After the fix,
+  45 consecutive full `cargo test --lib` runs passed with 0 failures.
 
 ## Resumed-attempt fix
 The gate failed `value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection`

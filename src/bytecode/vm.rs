@@ -1973,7 +1973,7 @@ impl BytecodeVm {
     /// the end-of-run pass sees no candidate and skips that graph.
     fn pop_local_scope(&mut self) {
         if let Some(scope) = self.locals.pop() {
-            for value in scope.values() {
+            for (_, value) in scope {
                 crate::value::note_released_value(value);
             }
         }
@@ -1993,10 +1993,9 @@ impl BytecodeVm {
     /// through them must mark a candidate before the map is emptied.
     fn clear_local_scope(&mut self, index: usize) {
         if let Some(scope) = self.locals.get_mut(index) {
-            for value in scope.values() {
+            for (_, value) in scope.drain(..) {
                 crate::value::note_released_value(value);
             }
-            scope.clear();
         }
     }
 
@@ -3295,7 +3294,7 @@ impl BytecodeVm {
             Shadowed::Unbound => {
                 for scope in self.locals.iter_mut().rev() {
                     if let Some(value) = scope.shift_remove(&name) {
-                        crate::value::note_released_value(&value);
+                        crate::value::note_released_value(value);
                         return;
                     }
                 }
@@ -5812,6 +5811,7 @@ mod cycle_collector_tests {
 
     #[test]
     fn edge_a_cycle_released_by_a_frame_slot_is_collected_at_run_end() {
+        let _serial = crate::value::lock_cycle_tests();
         let (record, watch) = self_cycle_record();
         let mut vm = BytecodeVm::new();
 
@@ -5836,6 +5836,7 @@ mod cycle_collector_tests {
 
     #[test]
     fn a_run_reclaims_a_cycle_after_its_binding_is_reassigned() {
+        let _serial = crate::value::lock_cycle_tests();
         let (record, watch) = self_cycle_record();
         let mut vm = BytecodeVm::new();
         vm.seed_binding("leaked", record);
@@ -5854,6 +5855,7 @@ mod cycle_collector_tests {
 
     #[test]
     fn edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence() {
+        let _serial = crate::value::lock_cycle_tests();
         let (record, watch) = self_cycle_record();
         let mut vm = BytecodeVm::new();
         vm.seed_binding("box", record);
