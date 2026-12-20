@@ -5864,20 +5864,19 @@ fn parse_json_object(json: &str, span: Span, depth: usize) -> Result<Value> {
         return Ok(Value::record(map));
     }
     for pair in split_json_pairs(content) {
-        let parts: Vec<&str> = pair.splitn(2, ':').collect();
-        if parts.len() != 2 {
+        let Some((key_text, value_text)) = split_json_pair(pair) else {
             // A pair with no colon is malformed input, not a pair to skip: it
             // used to vanish and leave a record that was missing its field.
             if !pair.trim().is_empty() {
                 return Err(Error::Runtime(
-                    "Invalid JSON object: expected \'key: value\'".to_string(),
+                    "Invalid JSON object: expected 'key: value'".to_string(),
                     span,
                 ));
             }
             continue;
-        }
-        let key = parse_json_string(parts[0].trim(), span)?;
-        let value = parse_json_at(parts[1].trim(), span, depth + 1)?;
+        };
+        let key = parse_json_string(key_text.trim(), span)?;
+        let value = parse_json_at(value_text.trim(), span, depth + 1)?;
         map.insert(key, value);
     }
     Ok(Value::record(map))
@@ -6009,6 +6008,35 @@ fn split_json_pairs(content: &str) -> Vec<&str> {
         pairs.push(&content[start..]);
     }
     pairs
+}
+
+/// Splits a JSON object member at the first colon outside a quoted key.
+///
+/// `splitn(2, ':')` split inside a key like `"a:b"`, so a valid document whose
+/// key contains a colon was refused as an invalid JSON string. The key is a
+/// JSON string, so every `:` inside it is data; only the first colon after the
+/// closing quote separates the key from its value.
+fn split_json_pair(pair: &str) -> Option<(&str, &str)> {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (index, c) in pair.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => in_string = true,
+            ':' => return Some((&pair[..index], &pair[index + 1..])),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn split_json_elements(content: &str) -> Vec<&str> {
