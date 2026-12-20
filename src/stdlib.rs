@@ -211,6 +211,9 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
             "append",
             "exists",
             "lines",
+            "open_lines",
+            "next_line",
+            "close",
             "delete",
             "copy",
             "rename",
@@ -838,6 +841,19 @@ fn builtins_full() -> HashMap<String, Value> {
     globals.insert(
         "files_lines".to_string(),
         Value::Builtin("files_lines".to_string()),
+    );
+    // The streaming reader: a handle whose lines are read one at a time.
+    globals.insert(
+        "files_open_lines".to_string(),
+        Value::Builtin("files_open_lines".to_string()),
+    );
+    globals.insert(
+        "files_next_line".to_string(),
+        Value::Builtin("files_next_line".to_string()),
+    );
+    globals.insert(
+        "files_close".to_string(),
+        Value::Builtin("files_close".to_string()),
     );
     globals.insert(
         "files_delete".to_string(),
@@ -2820,6 +2836,9 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "files_append",
     "files_exists",
     "files_lines",
+    "files_open_lines",
+    "files_next_line",
+    "files_close",
     "files_delete",
     "files_copy",
     "files_rename",
@@ -3244,6 +3263,18 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     (
         "files_lines",
         "files_lines(text) -> a list of the file's lines",
+    ),
+    (
+        "files_open_lines",
+        "files_open_lines(text) -> a file reader handle; lines are read one at a time",
+    ),
+    (
+        "files_next_line",
+        "files_next_line(handle) -> the next line, or nothing at the end of the file",
+    ),
+    (
+        "files_close",
+        "files_close(handle) -> nothing; releases the reader and its file handle",
     ),
     (
         "files_delete",
@@ -3783,6 +3814,9 @@ pub const EFFECTFUL_BUILTINS: &[&str] = &[
     "files_append",
     "files_exists",
     "files_lines",
+    "files_open_lines",
+    "files_next_line",
+    "files_close",
     "files_delete",
     "files_copy",
     "files_rename",
