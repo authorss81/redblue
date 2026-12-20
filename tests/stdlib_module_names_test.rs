@@ -1099,6 +1099,24 @@ fn asked(exchange: &Exchange) -> Vec<String> {
 /// that is never made is a test that hangs, which is a worse failure than a test
 /// that fails.
 fn loopback_http(body: &str, requests: usize) -> (String, std::thread::JoinHandle<Vec<Exchange>>) {
+    loopback_http_with(body.as_bytes(), "text/plain", requests)
+}
+
+/// The same server, answering raw bytes under a `Content-Type` of its own.
+///
+/// [`loopback_http`] always says `text/plain` and always answers UTF-8 text, so
+/// it cannot see whether `network.get` and `network.post` honour the charset a
+/// server declares or stop reading at the body cap. Both of those live in the
+/// wiring between the response and `bounded_text`, which a unit test driving
+/// `bounded_text` directly cannot reach: a `network_get` that dropped the
+/// charset argument, read the headers after consuming the response, or bypassed
+/// `bounded_text` would leave every helper test green. This is the server those
+/// end-to-end tests need.
+fn loopback_http_with(
+    body: &[u8],
+    content_type: &str,
+    requests: usize,
+) -> (String, std::thread::JoinHandle<Vec<Exchange>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
     listener
         .set_nonblocking(true)
@@ -1107,7 +1125,8 @@ fn loopback_http(body: &str, requests: usize) -> (String, std::thread::JoinHandl
         "http://{}",
         listener.local_addr().expect("the loopback address")
     );
-    let body = body.to_string();
+    let body = body.to_vec();
+    let content_type = content_type.to_string();
 
     let handle = std::thread::spawn(move || {
         let mut seen: Vec<Exchange> = Vec::new();
@@ -1118,7 +1137,7 @@ fn loopback_http(body: &str, requests: usize) -> (String, std::thread::JoinHandl
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                         .expect("a read deadline");
-                    seen.push(answer_once(stream, &body));
+                    seen.push(answer_once(stream, &body, &content_type));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1132,13 +1151,13 @@ fn loopback_http(body: &str, requests: usize) -> (String, std::thread::JoinHandl
     (address, handle)
 }
 
-/// Reads one HTTP request off `stream`, answers it with `body`, and reports what
-/// arrived.
+/// Reads one HTTP request off `stream`, answers it with `body` under
+/// `content_type`, and reports what arrived.
 ///
 /// The head is read to the blank line and the body to `Content-Length`, because
 /// a client that keeps the connection open never sends an EOF — reading to the
 /// end of the stream would wait for a hang-up that only this side can cause.
-fn answer_once(mut stream: std::net::TcpStream, body: &str) -> Exchange {
+fn answer_once(mut stream: std::net::TcpStream, body: &[u8], content_type: &str) -> Exchange {
     use std::io::{Read, Write};
 
     let mut raw: Vec<u8> = Vec::new();
@@ -1183,7 +1202,7 @@ fn answer_once(mut stream: std::net::TcpStream, body: &str) -> Exchange {
 
     let response_head = format!(
         "HTTP/1.1 200 OK\r\n\
-         Content-Type: text/plain\r\n\
+         Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -1192,7 +1211,7 @@ fn answer_once(mut stream: std::net::TcpStream, body: &str) -> Exchange {
         .write_all(response_head.as_bytes())
         .expect("the response head can be written");
     stream
-        .write_all(body.as_bytes())
+        .write_all(body)
         .expect("the response body can be written");
     stream.flush().expect("the response can be flushed");
     let _ = stream.shutdown(std::net::Shutdown::Write);
@@ -1480,6 +1499,118 @@ say tar.read("{scratch}/names.tar")"#
     assert_eq!(
         exchanges[1].body, "ping",
         "network.post did not send the body it was given"
+    );
+}
+
+/// `runtime::NETWORK_MAX_BODY_BYTES`, named here because `runtime` is a private
+/// module of the crate and an integration test cannot import the constant.
+///
+/// The end-to-end cap test pins the same number the unit test does: a change to
+/// the cap is a change this test has to be told about rather than one it
+/// silently stops covering.
+const NETWORK_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// A server-declared charset is honoured by `network.get` **and**
+/// `network.post` over a real socket.
+///
+/// The helper tests in `src/runtime.rs` drive `bounded_text` and
+/// `response_charset` directly, so they cannot see the wiring between a
+/// `reqwest::blocking::Response` and those helpers. A `network_get` that read
+/// the headers after consuming the response, dropped the charset argument, or
+/// went back to `Response::text()` would leave every one of them green while the
+/// charset a server declared was ignored. Here the header and the bytes come off
+/// a loopback listener, which is the only way to pin that glue.
+#[test]
+fn edge_network_decodes_the_charset_the_server_declared() {
+    // `caf` in ASCII and `é` in ISO-8859-1. Decoded as UTF-8 the last byte is
+    // not text at all, so the answer tells the two decodings apart.
+    let latin1 = [b'c', b'a', b'f', 0xE9];
+    let (address, server) = loopback_http_with(&latin1, "text/plain; charset=iso-8859-1", 2);
+
+    let source = format!(
+        r#"say network.get("{address}/latin1")
+say network.post("{address}/latin1", "ping")"#
+    );
+    let (ok, stdout, stderr) = run_named("network_charset", &source);
+    assert!(
+        ok,
+        "network.get / network.post refused a declared charset:\n{source}\n\
+         --- stderr\n{stderr}"
+    );
+    assert_eq!(
+        stdout, "caf\u{e9}\ncaf\u{e9}\n",
+        "a declared ISO-8859-1 charset must decode 0xE9 as é on both calls; \
+         U+FFFD here means the charset was read after the body or not at all:\n\
+         --- stderr\n{stderr}"
+    );
+
+    let exchanges = server.join().expect("the loopback server thread");
+    assert_eq!(
+        exchanges.len(),
+        2,
+        "the program reached the loopback server {} times and not twice:\n{exchanges:?}",
+        exchanges.len()
+    );
+    assert_eq!(
+        asked(&exchanges[0]),
+        ["GET", "/latin1"],
+        "network.get did not issue a GET for the path it was given:\n{:?}",
+        exchanges[0]
+    );
+    assert_eq!(
+        asked(&exchanges[1]),
+        ["POST", "/latin1"],
+        "network.post did not issue a POST for the path it was given:\n{:?}",
+        exchanges[1]
+    );
+}
+
+/// A body past the cap is refused by `network.get` over a real socket.
+///
+/// `edge_a_body_past_the_network_cap_is_refused_with_a_runtime_error` proves
+/// `bounded_text` refuses such a body, but not that `network_get` calls it: a
+/// regression back to `Response::text()` would read the whole body, print it,
+/// and leave that unit test green. This serves the oversized body from the
+/// loopback listener and asserts the program sees a catchable refusal instead of
+/// eight mebibytes of text.
+#[test]
+fn edge_network_refuses_a_body_past_the_cap_end_to_end() {
+    let oversized = vec![b'a'; NETWORK_MAX_BODY_BYTES + 1];
+    let (address, server) = loopback_http_with(&oversized, "text/plain", 1);
+
+    let source = format!(
+        r#"set answer to "read"
+try
+    set answer to network.get("{address}/big")
+catch error problem
+    set answer to "refused"
+end
+say answer"#
+    );
+    let (ok, stdout, stderr) = run_named("network_oversized", &source);
+    assert!(
+        ok,
+        "the program did not catch the oversized-body refusal:\n{source}\n\
+         --- stderr\n{stderr}"
+    );
+    assert_eq!(
+        stdout, "refused\n",
+        "network.get answered a body past the {NETWORK_MAX_BODY_BYTES}-byte cap \
+         instead of refusing it:\n--- stderr\n{stderr}"
+    );
+
+    let exchanges = server.join().expect("the loopback server thread");
+    assert_eq!(
+        exchanges.len(),
+        1,
+        "the program reached the loopback server {} times and not once:\n{exchanges:?}",
+        exchanges.len()
+    );
+    assert_eq!(
+        asked(&exchanges[0]),
+        ["GET", "/big"],
+        "network.get did not issue a GET for the path it was given:\n{:?}",
+        exchanges[0]
     );
 }
 

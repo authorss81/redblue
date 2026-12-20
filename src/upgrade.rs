@@ -808,10 +808,28 @@ fn fetch_release_timed(tag: Option<&Version>, total_secs: u64) -> Result<Release
         .map_err(|error| format!("cannot reach GitHub Releases: {error}"))?
         .error_for_status()
         .map_err(|error| format!("GitHub Releases returned an error: {error}"))?;
-    let body = response
-        .text()
-        .map_err(|error| format!("cannot read the release response: {error}"))?;
+    let body = read_release_body(response)?;
     Release::parse(&body)
+}
+
+/// The largest GitHub Releases metadata response the updater will buffer.
+/// A real release JSON is a few kilobytes; this leaves generous headroom for
+/// release notes while refusing a hostile or broken endpoint that streams an
+/// unbounded body.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_RELEASE_BODY_BYTES: usize = 1024 * 1024;
+
+/// Reads a GitHub Releases response body, refusing one past the metadata cap.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_release_body<R: std::io::Read>(reader: R) -> Result<String, String> {
+    let body = crate::runtime::read_body_bounded(reader, MAX_RELEASE_BODY_BYTES)
+        .map_err(|error| format!("cannot read the release response: {error}"))?;
+    if body.len() > MAX_RELEASE_BODY_BYTES {
+        return Err(format!(
+            "the release response exceeds the {MAX_RELEASE_BODY_BYTES}-byte limit"
+        ));
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// A notice check is allowed to be best-effort: it must not hold an
@@ -1027,6 +1045,23 @@ mod tests {
         let at_limit = read_capped(std::io::Cursor::new(&body[..8]), Some(8), limit)
             .expect("a body exactly at the limit is allowed");
         assert_eq!(at_limit, b"01234567".to_vec());
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn edge_release_metadata_body_past_the_cap_is_refused() {
+        let oversized = vec![b' '; MAX_RELEASE_BODY_BYTES + 1];
+        let error = read_release_body(std::io::Cursor::new(oversized))
+            .expect_err("a release response past the cap must be refused");
+        assert!(
+            error.contains("limit"),
+            "the refusal must name the cap, got: {error}"
+        );
+
+        let at_limit = vec![b' '; MAX_RELEASE_BODY_BYTES];
+        let body = read_release_body(std::io::Cursor::new(at_limit))
+            .expect("a release response exactly at the cap is accepted");
+        assert_eq!(body.len(), MAX_RELEASE_BODY_BYTES);
     }
 
     #[test]

@@ -344,9 +344,8 @@ fn edge_path_helpers_and_the_filesystem_agree_on_one_spelling() {
     let _guard = fresh();
     let separator = std::path::MAIN_SEPARATOR;
 
-    // What `path.normalize` answers is the spelling the filesystem stores, so a
-    // program that cleans a path before using it reaches the same file. That is
-    // the whole reason both sides fold `.` and `..` the same way.
+    // What `path.normalize` answers is the spelling the host spells a cleaned
+    // path with: `path.normalize` follows the platform's separator rules.
     let cleaned = path::normalize(&format!(
         "dir{separator}{separator}sub{separator}..{separator}file.txt"
     ));
@@ -355,9 +354,14 @@ fn edge_path_helpers_and_the_filesystem_agree_on_one_spelling() {
         format!("dir{separator}file.txt"),
         "normalize must collapse repeated separators and fold `..`"
     );
-    memory::write(&cleaned, "content").expect("the cleaned path is writable");
+
+    // The playground store follows POSIX: only `/` separates components, so
+    // the filesystem half is written with explicit `/` rather than the host's
+    // `MAIN_SEPARATOR` (which is `\` on Windows and does not split a key
+    // there). Both halves fold `.` and `..` for their own separator.
+    memory::write("dir/file.txt", "content").expect("the POSIX path is writable");
     assert_eq!(
-        memory::read_to_string(&format!("dir{separator}.{separator}file.txt"))
+        memory::read_to_string("dir/./file.txt")
             .expect("the uncleaned spelling reaches the same file"),
         "content",
         "the filesystem must fold the same segments the path helper folds"

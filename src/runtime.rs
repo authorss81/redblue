@@ -5621,17 +5621,106 @@ pub fn read_body_bounded<R: std::io::Read>(reader: R, limit: usize) -> std::io::
     Ok(body)
 }
 
-/// The body of `response` as text, refused when it does not fit the cap.
+/// The `;`-separated parameters of a `Content-Type` header value.
+///
+/// A parameter value may be quoted, and a quoted value may contain the
+/// separator itself: `foo="a;charset=utf-16"` is one parameter whose value is
+/// `a;charset=utf-16`, not a `foo` parameter followed by a `charset` one. A
+/// plain `split(';')` reads the second way, and the charset it finds there is
+/// the one the *other* parameter happens to spell — an attacker-chosen header
+/// can use that to make the body decode with the wrong encoding. So the scan
+/// tracks double quotes (and a backslash escape inside them) and splits only on
+/// a `;` that is not inside one.
+#[cfg(not(target_arch = "wasm32"))]
+fn content_type_parameters(content_type: &str) -> Vec<&str> {
+    let mut parameters = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for (index, character) in content_type.char_indices() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match character {
+            '"' => in_quotes = true,
+            ';' => {
+                parameters.push(&content_type[start..index]);
+                start = index + character.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    parameters.push(&content_type[start..]);
+    parameters
+}
+
+/// Extracts the `charset` parameter from a `Content-Type` header value.
+#[cfg(not(target_arch = "wasm32"))]
+fn charset_from_content_type(content_type: &str) -> Option<String> {
+    for parameter in content_type_parameters(content_type).into_iter().skip(1) {
+        let (name, value) = match parameter.split_once('=') {
+            Some(pair) => pair,
+            None => continue,
+        };
+        if name.trim().eq_ignore_ascii_case("charset") {
+            let label = value.trim().trim_matches('"');
+            if !label.is_empty() {
+                return Some(label.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The charset a response declared in its `Content-Type` header, if any.
+#[cfg(not(target_arch = "wasm32"))]
+fn response_charset(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(charset_from_content_type)
+}
+
+/// Decodes an already-bounded body the way `Response::text` did: through the
+/// charset the server declared, defaulting to UTF-8 when there is none or the
+/// label is unknown. Invalid bytes become replacement characters rather than an
+/// error.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_body(body: &[u8], charset: Option<&str>) -> String {
+    let encoding = charset
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    let (text, _, _) = encoding.decode(body);
+    text.into_owned()
+}
+
+/// The body of `reader` as text, refused when it does not fit the cap.
 ///
 /// The cap is checked after the read rather than before it because a
 /// `Content-Length` header is the other end's claim: a body that omits it or
 /// lies about it would otherwise stream past any check made on the headers
 /// alone. [`read_body_bounded`] is what makes the read itself bounded, so the
 /// length test here is only the verdict on a body that has already been held
-/// to `NETWORK_MAX_BODY_BYTES + 1` bytes.
+/// to `NETWORK_MAX_BODY_BYTES + 1` bytes. Taking the reader rather than a
+/// `Response` keeps both the refusal and the charset decode testable with a
+/// `Cursor` and no network.
 #[cfg(not(target_arch = "wasm32"))]
-fn bounded_body(response: reqwest::blocking::Response, call: &str, span: Span) -> Result<String> {
-    let body = read_body_bounded(response, NETWORK_MAX_BODY_BYTES)
+fn bounded_text<R: std::io::Read>(
+    reader: R,
+    charset: Option<&str>,
+    call: &str,
+    span: Span,
+) -> Result<String> {
+    let body = read_body_bounded(reader, NETWORK_MAX_BODY_BYTES)
         .map_err(|e| Error::Runtime(format!("Failed to read response: {}", e), span))?;
     if body.len() > NETWORK_MAX_BODY_BYTES {
         return Err(Error::Runtime(
@@ -5643,11 +5732,7 @@ fn bounded_body(response: reqwest::blocking::Response, call: &str, span: Span) -
             span,
         ));
     }
-    // Decoded the way `Response::text` decodes a body that declares no charset
-    // of its own: invalid UTF-8 becomes replacement characters rather than an
-    // error. A server that declared a non-UTF-8 charset used to have it
-    // honoured, and that one difference is recorded in the phase report.
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    Ok(decode_body(&body, charset))
 }
 
 /// Builds the client every `network` call uses. A client that cannot be built
@@ -5688,7 +5773,8 @@ fn network_get(url: &str, span: Span) -> Result<Value> {
         .get(url)
         .send()
         .map_err(|e| Error::Runtime(format!("HTTP request failed: {}", e), span))?;
-    bounded_body(response, "get", span).map(Value::Text)
+    let charset = response_charset(response.headers());
+    bounded_text(response, charset.as_deref(), "get", span).map(Value::Text)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -5704,7 +5790,8 @@ fn network_post(url: &str, data: &str, span: Span) -> Result<Value> {
         .body(data.to_string())
         .send()
         .map_err(|e| Error::Runtime(format!("HTTP request failed: {}", e), span))?;
-    bounded_body(response, "post", span).map(Value::Text)
+    let charset = response_charset(response.headers());
+    bounded_text(response, charset.as_deref(), "post", span).map(Value::Text)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -6252,6 +6339,195 @@ mod tests {
             read.len(),
             NETWORK_MAX_BODY_BYTES + 1,
             "the cap must be the published one, and must never hold the whole body"
+        );
+    }
+
+    /// A body one byte past the cap is refused by `bounded_text` with a
+    /// catchable `Runtime` error naming the call and the limit, and the error
+    /// keeps the source span. A body of exactly the cap still succeeds.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn edge_a_body_past_the_network_cap_is_refused_with_a_runtime_error() {
+        let span = Span::new(12, 34);
+        let oversized = vec![b'a'; NETWORK_MAX_BODY_BYTES + 1];
+        let error = bounded_text(std::io::Cursor::new(oversized), None, "get", span)
+            .expect_err("a body one byte past the cap must be refused");
+        assert!(
+            matches!(error, Error::Runtime(_, _)),
+            "the refusal must be a catchable Runtime error, got {error:?}"
+        );
+        assert_eq!(
+            error.span().map(|s| (s.line, s.column)),
+            Some((12, 34)),
+            "the refusal must keep the call's source span"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&NETWORK_MAX_BODY_BYTES.to_string())
+                && message.contains("network.get")
+                && message.contains("larger than"),
+            "the refusal must name network.get and the {NETWORK_MAX_BODY_BYTES}-byte limit, got {message}"
+        );
+
+        let exact = vec![b'b'; NETWORK_MAX_BODY_BYTES];
+        let text = bounded_text(std::io::Cursor::new(exact), None, "post", span)
+            .expect("a body of exactly the cap must still be returned");
+        assert_eq!(
+            text.len(),
+            NETWORK_MAX_BODY_BYTES,
+            "a body at the cap must come back whole"
+        );
+        assert!(
+            text.bytes().all(|byte| byte == b'b'),
+            "the body at the cap must not be truncated or altered"
+        );
+    }
+
+    /// A reader that fails mid-body is reported as a catchable `Runtime` error
+    /// carrying the source span, naming the failed read rather than panicking
+    /// or returning partial text.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn edge_a_reader_failure_is_reported_as_a_catchable_runtime_error() {
+        struct FailingReader;
+
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("connection dropped"))
+            }
+        }
+
+        let span = Span::new(5, 6);
+        let error = bounded_text(FailingReader, None, "post", span)
+            .expect_err("a reader failure must not return a partial body");
+        assert!(
+            matches!(error, Error::Runtime(_, _)),
+            "a read failure must be a catchable Runtime error, got {error:?}"
+        );
+        assert_eq!(
+            error.span().map(|s| (s.line, s.column)),
+            Some((5, 6)),
+            "the read failure must keep the call's source span"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("Failed to read response") && message.contains("connection dropped"),
+            "the error must name the failed read and its cause, got {message}"
+        );
+    }
+
+    /// A server-declared charset is honoured when decoding the bounded body,
+    /// and the header parser reaches it from a real `Content-Type` value. The
+    /// same bytes without a charset (or with an unknown label) fall back to
+    /// UTF-8 with replacement characters, as `Response::text` did.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn edge_a_declared_charset_is_honoured_when_decoding_a_bounded_body() {
+        let span = Span::new(1, 1);
+        let latin1 = [b'c', b'a', b'f', 0xE9];
+
+        let decoded = bounded_text(
+            std::io::Cursor::new(latin1),
+            Some("iso-8859-1"),
+            "get",
+            span,
+        )
+        .expect("latin-1 is a known encoding");
+        assert_eq!(
+            decoded, "caf\u{e9}",
+            "a declared ISO-8859-1 body must decode 0xE9 as é, not U+FFFD"
+        );
+
+        let fallback = bounded_text(std::io::Cursor::new(latin1), None, "get", span)
+            .expect("invalid UTF-8 without a charset is replaced, not refused");
+        assert_eq!(
+            fallback, "caf\u{fffd}",
+            "no declared charset falls back to UTF-8 with replacement characters"
+        );
+
+        let unknown = bounded_text(
+            std::io::Cursor::new(latin1),
+            Some("not-a-real-charset"),
+            "get",
+            span,
+        )
+        .expect("an unknown charset label falls back rather than failing");
+        assert_eq!(
+            unknown, "caf\u{fffd}",
+            "an unknown charset label must fall back to UTF-8 lossy"
+        );
+
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("text/html; charset=\"ISO-8859-1\""),
+        );
+        assert_eq!(
+            response_charset(&headers).as_deref(),
+            Some("ISO-8859-1"),
+            "the charset must be read from the response Content-Type header"
+        );
+        let mut plain = reqwest::header::HeaderMap::new();
+        plain.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        assert_eq!(
+            response_charset(&plain),
+            None,
+            "a Content-Type without a charset declares none"
+        );
+        assert_eq!(
+            charset_from_content_type("text/plain; charset=windows-1252"),
+            Some("windows-1252".to_string()),
+            "an unquoted charset parameter must be parsed too"
+        );
+        assert_eq!(
+            charset_from_content_type(r#"text/plain; foo="a;charset=utf-16"; charset=utf-8"#),
+            Some("utf-8".to_string()),
+            "a `;` inside a quoted parameter value must not start a new parameter, so the \
+             charset named inside `foo` is not the one read"
+        );
+        assert_eq!(
+            charset_from_content_type(r#"text/plain; foo="a;charset=utf-16""#),
+            None,
+            "a charset spelled inside a quoted parameter value declares nothing"
+        );
+        // A quoted-pair is a backslash and the character it escapes, so `\\` is
+        // a literal backslash and `\"` is a literal quote that does not close
+        // the parameter value. Without the escape branch the third backslash
+        // would be ignored and the `"` after it would end the quote early,
+        // exposing the `;charset=utf-16` inside the value as a real parameter.
+        assert_eq!(
+            charset_from_content_type(r#"text/plain; foo="a\\\";charset=utf-16"; charset=utf-8"#),
+            Some("utf-8".to_string()),
+            "an escaped quote must not close a quoted parameter, so the `;charset` it hides is \
+             not read and the real `charset` after the value is"
+        );
+        // An unterminated quote runs to the end of the value: the scanner never
+        // sees a closing `"`, so nothing inside it may be read as a parameter.
+        assert_eq!(
+            charset_from_content_type(r#"text/plain; foo="oops; charset=utf-8"#),
+            None,
+            "an unterminated quoted parameter must not resurrect the charset spelled inside it"
+        );
+        assert_eq!(
+            charset_from_content_type(r#"text/plain; charset=utf-8; foo="oops"#),
+            Some("utf-8".to_string()),
+            "an unterminated quote at the end of the value must not discard a charset that was \
+             already complete"
+        );
+        // An empty parameter value names no encoding, and must not stop the
+        // scan: the next `charset` parameter is the one that counts.
+        assert_eq!(
+            charset_from_content_type(r#"text/plain; charset="""#),
+            None,
+            "an empty quoted charset declares nothing"
+        );
+        assert_eq!(
+            charset_from_content_type(r#"text/plain; charset=""; charset=utf-8"#),
+            Some("utf-8".to_string()),
+            "an empty charset must be skipped rather than returned or treated as the answer"
         );
     }
 
