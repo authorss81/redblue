@@ -28,6 +28,7 @@ mod pattern;
 pub mod project;
 pub mod repl;
 mod runtime;
+pub mod shape;
 pub mod statistics;
 pub mod stdlib;
 pub mod suggest;
@@ -65,6 +66,7 @@ pub use interpreter::{
     MAX_ITERATIONS, MAX_ITERATIONS_ENV, MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS,
     NETWORK_TIMEOUT_SECS,
 };
+pub use shape::ShapeId;
 pub use value::{
     expect_repeat_count, Fields, FunctionBody, FunctionValue, Shared, Value, ValueKind,
     ValueKindOption,

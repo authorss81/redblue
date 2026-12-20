@@ -405,3 +405,52 @@ When executing any optimization phase, the agent must adhere to the following pr
   still triggered for a cycle whose only outside root is an unshared list
   (`edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end`), and the
   full Phase 153 suite stays green.
+
+### Phase 186: V8-Style Record Shapes (Hidden Classes)
+* **Optimization Mechanism**: `LOAD_PROPERTY` now keys its inline cache on the
+  record's interned `ShapeId` instead of its per-record field-storage pointer,
+  so homogeneous records built with the same field order share cache entries.
+  A record grown by one field transitions its shape through the registry, while
+  an overwrite updates the value in place and keeps the cached shape valid, so
+  the mutate-then-read path avoids re-interning the layout. Shapes retain only
+  their own key and parent link (`O(n)` memory for an `n`-field chain) and the
+  registry is capped at `MAX_SHAPES = 16384`, past which layouts answer the
+  opaque `ShapeId::OVERFLOW` marker.
+* **Hardware**: Intel Xeon 6975P-C (4 vCPU visible), Linux 7.0.0-1021-aws,
+  x86_64, `rustc 1.100.1`, release build (`cargo build --release --bin rb`).
+* **Base tree**: `46fb59e` (`v0.24.0`, phase 182) built beside the fixed phase
+  186 tree with the same `rustc`. Each workload was compiled by each side to its
+  own `.rbc`; every pair is byte-identical (`cmp` reports no difference). Seven
+  runs per side alternate the order of the two binaries and the table reports
+  per-side medians.
+* **Workloads**:
+  - *Homogeneous-record property loop*: eight records with the same three-field
+    layout (`{id, value, ok}`), a `repeat 200000 times` loop reading all eight
+    `.value` fields (1,600,000 property reads at one shared cache site).
+  - *Mutate-then-read loop*: one four-field record (`{x, y, z, w}`), a
+    `repeat 500000 times` loop doing `set r.x to total` then
+    `set total to total + r.y`.
+* **Wall-clock (median of seven runs, same machine)**:
+
+  | Workload | Base runs (s) | Current runs (s) | Median before | Median after | Speedup |
+  | :--- | :--- | :--- | ---: | ---: | ---: |
+  | 1,600,000 reads across 8 homogeneous records | 0.9477, 0.9443, 0.9231, 0.9299, 0.9296, 0.9253, 0.9148 | 0.8395, 0.8443, 0.8295, 0.8421, 0.8467, 0.8336, 0.8483 | 0.9296 s | 0.8421 s | $1.10\times$ |
+  | 500,000 mutate-then-read iterations | 0.6632, 0.6714, 0.6838, 0.6712, 0.6704, 0.6769, 0.6717 | 0.6724, 0.6731, 0.6774, 0.6673, 0.6676, 0.6749, 0.6754 | 0.6714 s | 0.6731 s | $1.00\times$ |
+
+  The homogeneous workload gains about 10% from sharing one shape entry across
+  eight distinct record storages. The mutate-then-read workload is at parity:
+  the overwrite path keeps the cached shape valid, so the shape key costs the
+  same as the old pointer compare and does not re-intern the layout per write.
+* **Semantic Invariant**: both binaries print the same answer (`7200000` and
+  `500000`), their `.rbc` files are byte-identical, and the record shape,
+  property-cache, record-keys, and lib suites stay green.
+* **Reproduction**:
+  ```bash
+  # homogeneous3.rb: 8 same-shape records, 200000 repeats x 8 .value reads
+  # mutate_read.rb: {x, y, z, w}, 500000 repeats of set r.x / read r.y
+  base-target/release/rb compile homogeneous3.rb -o homogeneous3-base.rbc
+  cur-target/release/rb  compile homogeneous3.rb -o homogeneous3-cur.rbc
+  cmp homogeneous3-base.rbc homogeneous3-cur.rbc
+  base-target/release/rb vm homogeneous3-base.rbc
+  cur-target/release/rb  vm homogeneous3-cur.rbc
+  ```
