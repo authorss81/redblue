@@ -10,6 +10,7 @@ pub mod decimal;
 pub mod doc;
 mod error;
 pub mod failure;
+pub mod ffi;
 mod formats;
 pub mod formatter;
 mod interpreter;
@@ -114,9 +115,10 @@ struct RunOptions {
 
 /// Parses `rb run`'s arguments.
 ///
-/// Recognises `--profile <core|full>`, `--profile=<core|full>` and the four
+/// Recognises `--profile <core|full>`, `--profile=<core|full>` and the five
 /// capability flags (`--allow-read`, `--allow-write`, `--allow-net`,
-/// `--allow-env`, the first two optionally scoped with `=<path>`). Anything
+/// `--allow-env`, `--allow-ffi`, the first two optionally scoped with
+/// `=<path>`). Anything
 /// else ahead of the file is refused rather than read as a file path. A known
 /// capability spelling written after the file is refused unless the program
 /// arguments are introduced by `--`, so a typo cannot silently grant or drop a
@@ -153,7 +155,7 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
         } else {
             return Err(format!(
                 "`{token}` is not a flag `rb run` knows; it accepts --profile, \
-                 --allow-read, --allow-write, --allow-net and --allow-env"
+                 --allow-read, --allow-write, --allow-net, --allow-env and --allow-ffi"
             ));
         }
     }
@@ -202,7 +204,7 @@ fn capability_spelling(argument: &str) -> Option<&str> {
         .map_or(argument, |(name, _value)| name);
     matches!(
         name,
-        "--allow-read" | "--allow-write" | "--allow-net" | "--allow-env"
+        "--allow-read" | "--allow-write" | "--allow-net" | "--allow-env" | "--allow-ffi"
     )
     .then_some(name)
 }

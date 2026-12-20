@@ -1301,6 +1301,22 @@ say files.exists("{scratch}/no_such_file_here.rb")"#
             "yes\nno\n".to_string(),
         ),
         (
+            "ffi",
+            // The native bridge is opt-in, so the documented module answers a
+            // call by *refusing* one: a program run without `--allow-ffi` is
+            // told it needs the flag, and that refusal is what this row pins.
+            // A row that needed the flag would not run here at all.
+            r#"set answer to "allowed"
+try
+    ffi.open("libm.so.6")
+catch error problem
+    set answer to "denied"
+end
+say answer"#
+                .to_string(),
+            "denied\n".to_string(),
+        ),
+        (
             "json",
             r#"say json.parse("{}")"#.to_string(),
             "{}\n".to_string(),

@@ -198,6 +198,31 @@ fn survey_inventory_is_reconciled_with_the_registry() {
          stdlib than the one that ships.",
         stdlib::BUILTIN_NAMES.len()
     );
+
+    let stated_modules = field(&doc, "Modules a dotted call may name")
+        .and_then(|v| v.split_whitespace().next().map(String::from))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("SURVEY.md has no module-count line to check"));
+    assert_eq!(
+        stated_modules,
+        stdlib::MODULES.len(),
+        "SURVEY.md states {stated_modules} modules and stdlib::MODULES holds {}",
+        stdlib::MODULES.len()
+    );
+
+    let stated_members = field(&doc, "Dotted members those modules accept")
+        .and_then(|v| v.split_whitespace().next().map(String::from))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| panic!("SURVEY.md has no dotted-member count line to check"));
+    let actual_members: usize = stdlib::MODULE_MEMBERS
+        .iter()
+        .map(|(_, members)| members.len())
+        .sum();
+    assert_eq!(
+        stated_members, actual_members,
+        "SURVEY.md states {stated_members} dotted members and stdlib::MODULE_MEMBERS holds \
+         {actual_members}; the inventory has drifted from the registry"
+    );
 }
 
 /// Every citation in the survey resolves to a line that exists, and the regex
