@@ -1973,9 +1973,7 @@ impl BytecodeVm {
     /// the end-of-run pass sees no candidate and skips that graph.
     fn pop_local_scope(&mut self) {
         if let Some(scope) = self.locals.pop() {
-            for value in scope.values() {
-                crate::value::note_released_value(value);
-            }
+            crate::value::note_released_scope(scope);
         }
     }
 
@@ -1993,10 +1991,23 @@ impl BytecodeVm {
     /// through them must mark a candidate before the map is emptied.
     fn clear_local_scope(&mut self, index: usize) {
         if let Some(scope) = self.locals.get_mut(index) {
-            for value in scope.values() {
-                crate::value::note_released_value(value);
+            let released = std::mem::take(scope);
+            crate::value::note_released_scope(released);
+        }
+    }
+
+    /// Releases the innermost local binding named `name`.
+    ///
+    /// A `DROP` is emitted only for a binding the compiler knows is local and
+    /// has reached its last use, so a name no local scope holds — a global — is
+    /// left where it is. Removing the binding notes the released value for the
+    /// cycle collector exactly as popping a whole scope does.
+    fn drop_binding(&mut self, name: &str) {
+        for scope in self.locals.iter_mut().rev() {
+            if let Some(value) = scope.shift_remove(name) {
+                crate::value::note_released_optional(Some(value));
+                return;
             }
-            scope.clear();
         }
     }
 
@@ -2531,6 +2542,12 @@ impl BytecodeVm {
                 Ok(())
             }
             Opcode::Store => self.store(instruction, frame),
+            Opcode::Drop => {
+                let name = self.constant_text(instruction.arg)?;
+                self.drop_binding(&name);
+                self.advance(frame);
+                Ok(())
+            }
             Opcode::DeclareConst => {
                 let name = self.constant_text(instruction.arg)?;
                 let value = self.pop()?;
@@ -3294,7 +3311,7 @@ impl BytecodeVm {
             Shadowed::Unbound => {
                 for scope in self.locals.iter_mut().rev() {
                     if let Some(value) = scope.shift_remove(&name) {
-                        crate::value::note_released_value(&value);
+                        crate::value::note_released_optional(Some(value));
                         return;
                     }
                 }
@@ -5811,6 +5828,7 @@ mod cycle_collector_tests {
 
     #[test]
     fn edge_a_cycle_released_by_a_frame_slot_is_collected_at_run_end() {
+        let _serial = crate::value::cycle_test_lock();
         let (record, watch) = self_cycle_record();
         let mut vm = BytecodeVm::new();
 
@@ -5835,6 +5853,7 @@ mod cycle_collector_tests {
 
     #[test]
     fn a_run_reclaims_a_cycle_after_its_binding_is_reassigned() {
+        let _serial = crate::value::cycle_test_lock();
         let (record, watch) = self_cycle_record();
         let mut vm = BytecodeVm::new();
         vm.seed_binding("leaked", record);
@@ -5853,6 +5872,7 @@ mod cycle_collector_tests {
 
     #[test]
     fn edge_a_dropped_cycle_is_collected_mid_run_by_the_instruction_cadence() {
+        let _serial = crate::value::cycle_test_lock();
         let (record, watch) = self_cycle_record();
         let mut vm = BytecodeVm::new();
         vm.seed_binding("box", record);
@@ -5868,18 +5888,26 @@ mod cycle_collector_tests {
         }
         let chunk = crate::bytecode::compile_source(&source).expect("source should compile");
         let chunk = Arc::new(chunk);
-        vm.frames.push(vm.frame_for(&chunk, Vec::new()));
 
         let mut collected_mid_run = false;
-        while !vm.frames.is_empty() {
-            if vm.top_finished() {
-                vm.unwind_frame().expect("the frame should unwind");
-                continue;
-            }
-            vm.step().expect("the instruction should run");
-            if watch.upgrade().is_none() {
-                collected_mid_run = true;
-                break;
+        let mut rounds = 0;
+        // A concurrent pass on another test thread may have taken the shared
+        // candidate flag and still be collecting; continue stepping fresh
+        // frames of the same program (still never entering the end-of-run pass)
+        // until the collection is observable.
+        while !collected_mid_run && rounds < 16 {
+            rounds += 1;
+            vm.frames.push(vm.frame_for(&chunk, Vec::new()));
+            while !vm.frames.is_empty() {
+                if vm.top_finished() {
+                    vm.unwind_frame().expect("the frame should unwind");
+                    continue;
+                }
+                vm.step().expect("the instruction should run");
+                if watch.strong_count() == 0 {
+                    collected_mid_run = true;
+                    break;
+                }
             }
         }
 

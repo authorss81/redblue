@@ -69,6 +69,15 @@ set G_BYTES to []
 // emptied by the function that fills it and read there.
 set G_TOKENS to []
 set G_PATCHED to []
+// The drop pass's scratch lists: candidates, loops, the plan, the rewoven code
+// and its offset map. They belong to the whole compilation only because a
+// function's binding is program-wide; each is emptied where it is filled.
+set G_DROPS_CANDIDATES to []
+set G_DROPS_LOOPS to []
+set G_DROPS_PLAN to []
+set G_DROPS_OUT to []
+set G_DROPS_POSITIONS to []
+set G_DROPS_FINAL to []
 // The number of binary nodes `fold_num` actually folded this compilation. An
 // optional third argument writes it to a file so the self-host test can pin
 // that folding a left-deep chain is linear rather than quadratic; the
@@ -328,7 +337,7 @@ end
 to encode(chunk)
     set G_BYTES to []
     put([82, 69, 68, 26])
-    put([6, 0])
+    put([7, 0])
     put(u32_le(length(chunk.p)))
     for each each_entry in chunk.p
         put([each_entry.t])
@@ -1245,11 +1254,58 @@ to parse_set(tokens, pos, line)
         set parse_set_stmt to {s: "setproperty", l: line, o: tokens[pos].b, p: tokens[pos + 2].b, e: parse_set_r[0]}
         set parse_set_out to [parse_set_stmt, parse_set_r[1]]
     end
-    if token_kind(tokens, pos + 1) is not "dot" then
-        set parse_set_q to expect_kind(tokens, pos + 1, "to")
-        set parse_set_r to parse_expression(tokens, parse_set_q, 0, 0)
-        set parse_set_stmt to {s: "set", l: line, n: tokens[pos].b, e: parse_set_r[0]}
-        set parse_set_out to [parse_set_stmt, parse_set_r[1]]
+    if token_kind(tokens, pos + 1) is "comma" then
+        // `set a, b to e1, e2`: values first, then stores in reverse name order,
+        // matching `Statement::SetMultiple` in `src/bytecode/codegen.rs`.
+        //
+        // `src/parser.rs` reports both malformed forms at a token rather than
+        // at the statement: the arity mismatch at the last comma, the duplicate
+        // at the offending name. Tracking both and using its wording keeps the
+        // two compilers' diagnostics the same for the same malformed source.
+        set parse_set_names to [tokens[pos].b]
+        set parse_set_names_pos to pos + 1
+        set parse_set_last_comma to line
+        while token_kind(tokens, parse_set_names_pos) is "comma"
+            set parse_set_last_comma to token_line(tokens, parse_set_names_pos)
+            if token_kind(tokens, parse_set_names_pos + 1) is not "id" then
+                refuse(token_line(tokens, parse_set_names_pos + 1), "expected a variable name")
+            end
+            set parse_set_names to push(parse_set_names, tokens[parse_set_names_pos + 1].b)
+            set parse_set_names_pos to parse_set_names_pos + 2
+        end
+        set parse_set_values_pos to expect_kind(tokens, parse_set_names_pos, "to")
+        set parse_set_values to []
+        set parse_set_value_r to parse_expression(tokens, parse_set_values_pos, 0, 0)
+        set parse_set_values to push(parse_set_values, parse_set_value_r[0])
+        set parse_set_values_pos to parse_set_value_r[1]
+        while token_kind(tokens, parse_set_values_pos) is "comma"
+            set parse_set_last_comma to token_line(tokens, parse_set_values_pos)
+            set parse_set_value_r to parse_expression(tokens, parse_set_values_pos + 1, 0, 0)
+            set parse_set_values to push(parse_set_values, parse_set_value_r[0])
+            set parse_set_values_pos to parse_set_value_r[1]
+        end
+        if length(parse_set_names) is not length(parse_set_values) then
+            refuse(parse_set_last_comma, "Multiple assignment has " + to_text(length(parse_set_names)) + " names but " + to_text(length(parse_set_values)) + " values")
+        end
+        set parse_set_seen to []
+        set parse_set_name_pos to pos
+        for each each_set_name in parse_set_names
+            if contains(parse_set_seen, each_set_name) then
+                refuse(token_line(tokens, parse_set_name_pos), "Multiple assignment declares '" + bytes.text(each_set_name) + "' more than once")
+            end
+            set parse_set_seen to push(parse_set_seen, each_set_name)
+            set parse_set_name_pos to parse_set_name_pos + 2
+        end
+        set parse_set_stmt to {s: "setmultiple", l: line, ns: parse_set_names, vs: parse_set_values}
+        set parse_set_out to [parse_set_stmt, parse_set_values_pos]
+    end
+    if type_of(parse_set_stmt) is "nothing" then
+        if token_kind(tokens, pos + 1) is not "dot" then
+            set parse_set_q to expect_kind(tokens, pos + 1, "to")
+            set parse_set_r to parse_expression(tokens, parse_set_q, 0, 0)
+            set parse_set_stmt to {s: "set", l: line, n: tokens[pos].b, e: parse_set_r[0]}
+            set parse_set_out to [parse_set_stmt, parse_set_r[1]]
+        end
     end
     give back parse_set_out
 end
@@ -2603,7 +2659,305 @@ to compile_block(body, kind, name, arity, params, depth, code_start, jumps_start
     set G_CODE to compile_block_code[1]
     set G_JUMPS to compile_block_jumps[1]
     set G_BLOCKS to outer_blocks
-    give back {k: kind, n: name, a: arity, ps: params, code: apply_patches(compile_block_code[0], compile_block_jumps[0], code_start), b: compile_block_own_blocks}
+    set compile_block_patched to apply_patches(compile_block_code[0], compile_block_jumps[0], code_start)
+    set compile_block_final to insert_drops(compile_block_patched, kind, params, name)
+    give back {k: kind, n: name, a: arity, ps: params, code: compile_block_final, b: compile_block_own_blocks}
+end
+
+// Phase 156. A `DROP` (opcode 50) releases a local binding at its last use
+// rather than leaving it for frame teardown. The rules are the ones in
+// `src/bytecode/codegen.rs`'s `insert_drops`: only a parameter, a catch name or
+// a loop's own variable is a candidate, a drop moves past anything that can
+// capture the enclosing scope or observe it from a handler block, and only a
+// loop's own variable may drop inside that loop because its header `STORE`
+// binds it again on the next turn.
+//
+// Opcode numbers below are the frozen byte values from
+// `src/bytecode/opcode.rs`: NOP=0, LOAD=3, STORE=4, CALL=29, CALL_METHOD=30,
+// JUMP=34, JUMP_IF_FALSE=35, DEF_FUNCTION=38, DEF_METHOD=39, DEF_OBJECT=40,
+// TEST=44, DECLARE_CONST=46, MODULE=47, MIGHT_FAIL=49, DROP=50.
+to insert_drops(code, kind, params, name)
+    if kind is 3 then
+        give back code
+    end
+    if kind is 7 then
+        give back code
+    end
+    set G_DROPS_CANDIDATES to []
+    if kind is 1 then
+        insert_drop_params(params)
+    end
+    if kind is 2 then
+        insert_drop_params(params)
+    end
+    if kind is 5 then
+        if length(name) > 0 then
+            set insert_drops_catch_key to intern_lookup(name)
+            if insert_drops_catch_key >= 0 then
+                append("G_DROPS_CANDIDATES", insert_drops_catch_key)
+            end
+        end
+    end
+    insert_drop_loop_headers(code)
+    set insert_drops_sorted to sort(G_DROPS_CANDIDATES)
+    set insert_drops_keys to []
+    set insert_drops_previous to -1
+    for each each_key in insert_drops_sorted
+        if each_key is not insert_drops_previous then
+            append("insert_drops_keys", each_key)
+            set insert_drops_previous to each_key
+        end
+    end
+    if length(insert_drops_keys) is 0 then
+        give back code
+    end
+    set insert_drops_barrier to 0
+    set insert_drops_i to 0
+    while insert_drops_i < length(code)
+        set insert_drops_opcode to code[insert_drops_i].o
+        if insert_drops_opcode is 38 then
+            // DEF_FUNCTION
+            set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+        end
+        if insert_drops_opcode is 39 then
+            // DEF_METHOD
+            set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+        end
+        if insert_drops_opcode is 40 then
+            // DEF_OBJECT
+            set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+        end
+        if insert_drops_opcode is 44 then
+            // TEST
+            set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+        end
+        if insert_drops_opcode is 47 then
+            // MODULE
+            set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+        end
+        if insert_drops_opcode is 0 then
+            // NOP carrying the end-of-try marker
+            if code[insert_drops_i].a is END_TRY_MARKER then
+                set insert_drops_barrier to insert_drops_later(insert_drops_barrier, insert_drops_i + 1)
+            end
+        end
+        set insert_drops_i to insert_drops_i + 1
+    end
+    set G_DROPS_PLAN to []
+    for each each_key in insert_drops_keys
+        set insert_drops_name to []
+        if each_key < length(G_POOL) then
+            if G_POOL[each_key].t is 3 then
+                set insert_drops_name to G_POOL[each_key].b
+            end
+        end
+        set insert_drops_last_ref to -1
+        set insert_drops_i to 0
+        while insert_drops_i < length(code)
+            set insert_drops_instr to code[insert_drops_i]
+            if (insert_drops_instr.o is 3) or (insert_drops_instr.o is 4) or (insert_drops_instr.o is 46) then
+                // LOAD, STORE, DECLARE_CONST
+                if insert_drops_instr.a is each_key then
+                    set insert_drops_last_ref to insert_drops_i
+                end
+            end
+            if insert_drops_instr.o is 29 then
+                // CALL: the callee name is resolved against the local scope
+                // without a preceding LOAD.
+                if insert_drops_instr.a is each_key then
+                    set insert_drops_last_ref to insert_drops_i
+                end
+            end
+            if insert_drops_instr.o is 30 then
+                // CALL_METHOD: a dotted receiver name is resolved against the
+                // local scope without a preceding LOAD.
+                if insert_drops_receiver_is(insert_drops_instr.a, insert_drops_name) then
+                    set insert_drops_last_ref to insert_drops_i
+                end
+            end
+            set insert_drops_i to insert_drops_i + 1
+        end
+        if insert_drops_last_ref >= 0 then
+            set insert_drops_boundary to insert_drops_last_ref + 1
+            if insert_drops_barrier > insert_drops_boundary then
+                set insert_drops_boundary to insert_drops_barrier
+            end
+            set insert_drops_more to yes
+            while insert_drops_more and (insert_drops_boundary < length(code))
+                if code[insert_drops_boundary].o is 4 then
+                    // STORE: do not split a consecutive store run.
+                    set insert_drops_boundary to insert_drops_boundary + 1
+                else
+                    set insert_drops_more to no
+                end
+            end
+            // The store-run extension above can move the boundary past a
+            // loop's top or back edge, so containment is checked *after* it,
+            // mirroring `src/bytecode/codegen.rs`: a drop may only land inside
+            // the loop whose own variable it releases. A loop variable is only
+            // safe to release inside its own loop, so when a barrier pushes the
+            // boundary past the back edge while the last use was inside the
+            // loop, the drop is skipped rather than moved out of the loop: past
+            // the back edge the iteration scope is gone and a DROP there would
+            // remove the binding the loop shadowed. A last use after the loop
+            // reads the post-loop binding and keeps its release.
+            set insert_drops_innermost_top to -1
+            set insert_drops_innermost_var to -1
+            set insert_drops_owner_top to -1
+            set insert_drops_owner_back to -1
+            for each each_loop in G_DROPS_LOOPS
+                if each_loop.v is each_key then
+                    if each_loop.t > insert_drops_owner_top then
+                        set insert_drops_owner_top to each_loop.t
+                        set insert_drops_owner_back to each_loop.b
+                    end
+                end
+                if each_loop.t <= insert_drops_boundary then
+                    if insert_drops_boundary <= each_loop.b then
+                        if each_loop.t > insert_drops_innermost_top then
+                            set insert_drops_innermost_top to each_loop.t
+                            set insert_drops_innermost_var to each_loop.v
+                        end
+                    end
+                end
+            end
+            set insert_drops_keep to yes
+            if insert_drops_innermost_top >= 0 then
+                if insert_drops_innermost_var is not each_key then
+                    set insert_drops_keep to no
+                end
+            end
+            if insert_drops_innermost_top < 0 then
+                if insert_drops_owner_top >= 0 then
+                    if insert_drops_last_ref < insert_drops_owner_back then
+                        set insert_drops_keep to no
+                    end
+                end
+            end
+            if insert_drops_keep then
+                append("G_DROPS_PLAN", {at: insert_drops_boundary, key: each_key})
+            end
+        end
+    end
+    if length(G_DROPS_PLAN) is 0 then
+        give back code
+    end
+    set G_DROPS_OUT to []
+    set G_DROPS_POSITIONS to []
+    set insert_drops_i to 0
+    while insert_drops_i <= length(code)
+        append("G_DROPS_POSITIONS", length(G_DROPS_OUT))
+        for each each_drop in G_DROPS_PLAN
+            if each_drop.at is insert_drops_i then
+                set insert_drops_line to 0
+                if insert_drops_i > 0 then
+                    set insert_drops_line to code[insert_drops_i - 1].l
+                end
+                // DROP
+                append("G_DROPS_OUT", {o: 50, a: each_drop.key, x: 0, l: insert_drops_line})
+            end
+        end
+        if insert_drops_i < length(code) then
+            append("G_DROPS_OUT", code[insert_drops_i])
+        end
+        set insert_drops_i to insert_drops_i + 1
+    end
+    set G_DROPS_FINAL to []
+    for each each_instr in G_DROPS_OUT
+        set insert_drops_target to each_instr.a
+        if (each_instr.o is 34) or (each_instr.o is 35) or (each_instr.o is 49) then
+            // JUMP, JUMP_IF_FALSE, MIGHT_FAIL
+            if each_instr.a >= 0 then
+                if each_instr.a < length(G_DROPS_POSITIONS) then
+                    set insert_drops_target to G_DROPS_POSITIONS[each_instr.a]
+                end
+            end
+        end
+        append("G_DROPS_FINAL", {o: each_instr.o, a: insert_drops_target, x: each_instr.x, l: each_instr.l})
+    end
+    give back G_DROPS_FINAL
+end
+
+to insert_drop_params(params)
+    for each each_param in params
+        set insert_drop_params_key to intern_lookup(each_param)
+        if insert_drop_params_key >= 0 then
+            append("G_DROPS_CANDIDATES", insert_drop_params_key)
+        end
+    end
+end
+
+to insert_drop_loop_headers(code)
+    set G_DROPS_LOOPS to []
+    set insert_drop_loop_headers_i to 0
+    while insert_drop_loop_headers_i < length(code)
+        set insert_drop_loop_headers_instr to code[insert_drop_loop_headers_i]
+        if (insert_drop_loop_headers_instr.o is 34) or (insert_drop_loop_headers_instr.o is 35) then
+            // JUMP or JUMP_IF_FALSE with a backward target marks a loop.
+            if insert_drop_loop_headers_instr.a < insert_drop_loop_headers_i then
+                set insert_drop_loop_headers_top to insert_drop_loop_headers_instr.a
+                set insert_drop_loop_headers_var to -1
+                if code[insert_drop_loop_headers_top].o is 4 then
+                    // STORE at the loop header binds the loop's variable.
+                    set insert_drop_loop_headers_var to code[insert_drop_loop_headers_top].a
+                end
+                append("G_DROPS_LOOPS", {t: insert_drop_loop_headers_top, b: insert_drop_loop_headers_i, v: insert_drop_loop_headers_var})
+                if insert_drop_loop_headers_var >= 0 then
+                    append("G_DROPS_CANDIDATES", insert_drop_loop_headers_var)
+                end
+            end
+        end
+        set insert_drop_loop_headers_i to insert_drop_loop_headers_i + 1
+    end
+end
+
+to insert_drops_later(current, candidate)
+    if candidate > current then
+        give back candidate
+    end
+    give back current
+end
+
+// Whether `dotted_index` names `raw` as the receiver before its first dot.
+// A dotted `CALL_METHOD` pools `receiver.method` as one text constant and
+// resolves the receiver name against the local scope, so the receiver is a
+// reference even though no `LOAD` instruction precedes the call.
+to insert_drops_receiver_is(dotted_index, raw)
+    if length(raw) is 0 then
+        give back no
+    end
+    if dotted_index >= length(G_POOL) then
+        give back no
+    end
+    if G_POOL[dotted_index].t is not 3 then
+        give back no
+    end
+    set insert_drops_receiver_bytes to G_POOL[dotted_index].b
+    set insert_drops_receiver_dot to -1
+    set insert_drops_receiver_i to 0
+    while insert_drops_receiver_i < length(insert_drops_receiver_bytes)
+        if insert_drops_receiver_dot < 0 then
+            if insert_drops_receiver_bytes[insert_drops_receiver_i] is 46 then
+                set insert_drops_receiver_dot to insert_drops_receiver_i
+            end
+        end
+        set insert_drops_receiver_i to insert_drops_receiver_i + 1
+    end
+    if insert_drops_receiver_dot < 0 then
+        give back no
+    end
+    if insert_drops_receiver_dot is not length(raw) then
+        give back no
+    end
+    set insert_drops_receiver_match to yes
+    set insert_drops_receiver_i to 0
+    while insert_drops_receiver_i < length(raw)
+        if insert_drops_receiver_bytes[insert_drops_receiver_i] is not raw[insert_drops_receiver_i] then
+            set insert_drops_receiver_match to no
+        end
+        set insert_drops_receiver_i to insert_drops_receiver_i + 1
+    end
+    give back insert_drops_receiver_match
 end
 
 // `xs` from `start` on, and `xs` without them: what a block being compiled in
@@ -2698,6 +3052,24 @@ to apply_patches(code, patches, start)
         set apply_patches_i to apply_patches_i + 1
     end
     give back G_PATCHED
+end
+
+// The pool index `raw` already has, or `-1` when it has none. The drop pass asks
+// this rather than `intern`: a name it has not seen is one it cannot drop, and
+// interning it would add a constant the reference bytes do not have.
+to intern_lookup(raw)
+    intern_init()
+    set intern_lookup_bucket to intern_hash(raw) mod INTERN_BUCKETS
+    set intern_lookup_chain to G_INTERN_BUCKETS[intern_lookup_bucket]
+    set intern_lookup_found to -1
+    set intern_lookup_i to 0
+    while intern_lookup_i < length(intern_lookup_chain)
+        if G_INTERN[intern_lookup_chain[intern_lookup_i]].k is raw then
+            set intern_lookup_found to G_INTERN[intern_lookup_chain[intern_lookup_i]].n
+        end
+        set intern_lookup_i to intern_lookup_i + 1
+    end
+    give back intern_lookup_found
 end
 
 // The intern table. A name used a hundred times is one entry, so the pool is
@@ -2856,6 +3228,16 @@ to compile_statement(stmt, depth, reads_value, body_kind)
     if stmt.s is "set" then
         compile_expr(stmt.e, stmt.l)
         emit_name(4, stmt.n, 0, stmt.l)
+    end
+    if stmt.s is "setmultiple" then
+        for each each_set_value in stmt.vs
+            compile_expr(each_set_value, stmt.l)
+        end
+        set compile_statement_store_i to length(stmt.ns) - 1
+        while compile_statement_store_i >= 0
+            emit_name(4, stmt.ns[compile_statement_store_i], 0, stmt.l)
+            set compile_statement_store_i to compile_statement_store_i - 1
+        end
     end
     if stmt.s is "constant" then
         compile_expr(stmt.e, stmt.l)
@@ -3118,6 +3500,11 @@ to compile_exports(body, line)
             end
             if each_stmt.s is "set" then
                 set compile_exports_declared to push(compile_exports_declared, each_stmt.n)
+            end
+            if each_stmt.s is "setmultiple" then
+                for each each_set_name in each_stmt.ns
+                    set compile_exports_declared to push(compile_exports_declared, each_set_name)
+                end
             end
             if each_stmt.s is "constant" then
                 set compile_exports_declared to push(compile_exports_declared, each_stmt.n)
