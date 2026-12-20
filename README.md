@@ -252,7 +252,7 @@ resolve a path.
 bytes.from_text(text)        // Text to a list of byte values (0 to 255)
 bytes.text(bytes)            // A byte list back to text
 bytes.write(path, bytes)     // Write a byte list to a file
-bytes.create(size)           // A byte list of `size` zeros (at most 16777216)
+bytes.create(size)           // A byte list of `size` zeros (at most 1048576)
 bytes.read_u8(b, off)        // One byte; the read_u16/32/64_le/be calls below
 bytes.read_u16_le(b, off)    // 2 bytes, low byte first, as a whole number
 bytes.read_u16_be(b, off)    // 2 bytes, high byte first
@@ -269,8 +269,9 @@ bytes.write_u64_le(b, off, v) // 8 bytes, low byte first
 bytes.write_u64_be(b, off, v) // 8 bytes, high byte first
 ```
 A write takes a value that fits the width and answers a new list with the word's
-bytes replaced; an offset past the end of the buffer and a value too wide for the
-width are both refused rather than wrapped.
+bytes replaced; the `u64` ceiling is 18446744073709549568 (the largest whole
+number an `f64` holds below 2^64), and an offset past the end or a too-wide
+value is refused rather than wrapped.
 
 ### Base64, Hex, Hash and UUID
 ```

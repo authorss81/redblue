@@ -1568,7 +1568,7 @@ fn sleep_duration(seconds: f64, span: Span) -> Result<Duration> {
     })
 }
 
-/// A whole number argument to a date builtin, refusing a fraction or a value
+/// A whole-number argument to a date builtin, refusing a fraction or a value
 /// that is not a finite number.
 fn whole_argument(
     args: &[Value],
@@ -1802,7 +1802,7 @@ pub fn seed_random(seed: u64) {
     RANDOM_STATE.with(|state| state.set(splitmix64(seed)));
 }
 
-/// A whole number draw from the inclusive range `[min, max]`.
+/// A whole-number draw from the inclusive range `[min, max]`.
 ///
 /// Both ends are inclusive because that is what makes `random(5, 5)` answer
 /// `5`: a range with one member has one answer, and a half-open range would give
@@ -3432,42 +3432,71 @@ fn decimal_argument(span: Span, name: &str, args: &[Value]) -> Result<crate::dec
     }
 }
 
-/// The largest whole number an `f64` holds exactly.
+/// The exclusive ceiling of a `u64` that a Redblue number can hold.
 ///
-/// Redblue numbers are `f64`, so `2^53 + 1` is not a number this language can
-/// hold: it is the first whole number two neighbours share. A 64-bit word read
-/// out of a buffer above this value would answer something that is not the word
-/// that was in the bytes, so it is refused instead.
-const BYTES_EXACT_WHOLE: u64 = 9_007_199_254_740_992;
+/// `2^64` is exact as an `f64`, so it bounds the domain of whole numbers below
+/// it; `2^64 - 1` is not representable as an `f64` (it rounds up to `2^64`), so
+/// the largest value a program can write is `2^64 - 2048` =
+/// `18_446_744_073_709_549_568`.
+const BYTES_U64_CEILING: f64 = 18_446_744_073_709_551_616.0;
 
-/// The largest buffer `bytes.create` will answer, in bytes.
+/// Whether a `u64` word survives the round trip through an `f64` exactly.
+///
+/// Every whole `f64` below `2^64` is an exact integer, but not every `u64`
+/// below `2^64` is an `f64`: above `2^53` only words whose low bits are zero
+/// survive the round trip. `u64::MAX` rounds up to `2^64` and the saturating
+/// cast would map that back to `u64::MAX`, so the ceiling is checked first.
+fn bytes_u64_is_exact(raw: u64) -> bool {
+    let value = raw as f64;
+    value < BYTES_U64_CEILING && value as u64 == raw
+}
+
+/// The largest buffer `bytes.create` will answer, in entries.
 ///
 /// A size is a length a program chooses, and a length with no ceiling is an
-/// allocation a program can be talked into by its input. Sixteen mebibytes is
-/// the whole of a large packet and four times a zip directory, so a buffer that
-/// needs more is a program that wants a file, not a buffer.
-const BYTES_MAX_BUFFER: u64 = 16_777_216;
+/// allocation a program can be talked into by its input. The cap is sized by
+/// the memory it commits rather than by a round count: a [`Value`] is one
+/// eight-byte handle (see [`crate::value`]), `bytes.create` builds its zeros
+/// from one shared handle, and `1_048_576` entries is eight mebibytes of list
+/// storage — the `const` assertion below refuses a build on which that
+/// arithmetic stops holding. A megabyte of packet is a megabyte of file, so a
+/// buffer that needs more is a program that wants `files`, not a buffer.
+const BYTES_MAX_BUFFER: u64 = 1_048_576;
 
-/// The width in bytes and the byte order a `bytes.read_<suffix>` name asks for.
+/// The memory `bytes.create` may commit for one buffer, in bytes.
 ///
-/// `u8` has no order — one byte is its own byte order — so it answers little
-/// endian and the caller never asks. An unknown suffix answers `None` and the
-/// caller refuses by name rather than guessing a width.
-fn bytes_width_and_order(suffix: &str) -> Option<(usize, bool)> {
-    let (digits, little) = match suffix.split_once('_') {
-        Some((digits, "le")) => (digits, true),
-        Some((digits, "be")) => (digits, false),
-        Some(_) => return None,
-        None => (suffix, true),
+/// The ceiling is checked at compile time: a `Value` is a pointer-sized handle
+/// and all the zeros share one handle, so `BYTES_MAX_BUFFER` entries are
+/// `size_of::<Value>() * BYTES_MAX_BUFFER` bytes of `Vec` storage, never the
+/// width of the widest payload behind the pointer.
+const BYTES_MAX_BUFFER_MEMORY: usize = 8 * 1024 * 1024;
+const _: () =
+    assert!(std::mem::size_of::<Value>() * BYTES_MAX_BUFFER as usize <= BYTES_MAX_BUFFER_MEMORY);
+
+/// One element of a byte list, as the byte it spells.
+///
+/// A value that is not a byte has no bits to pack, and casting it would put a
+/// wrapped zero in the buffer instead of a message on the screen: 256, -1 and
+/// 1.5 are refused rather than truncated, and so is a text or a non-finite
+/// number (a host embedding Redblue can build one through the public `Value`,
+/// even though no source literal spells it).
+fn bytes_byte(span: Span, call: &str, item: &Value) -> Result<u8> {
+    let ValueKind::Number(number) = item.kind() else {
+        return Err(Error::Runtime(
+            format!(
+                "{call} was given a {} where a byte belongs",
+                item.type_name()
+            ),
+            span,
+        ));
     };
-    let width = match digits {
-        "u8" => 1,
-        "u16" => 2,
-        "u32" => 4,
-        "u64" => 8,
-        _ => return None,
-    };
-    Some((width, little))
+    if !number.is_finite() || number.fract() != 0.0 || *number < 0.0 || *number > 255.0 {
+        return Err(Error::Runtime(
+            format!("{call} was given {number}, which is not a byte (0 to 255)"),
+            span,
+        ));
+    }
+    Ok(*number as u8)
 }
 
 /// The byte list a `bytes` call was handed, refused by name when it is not one.
@@ -3475,30 +3504,20 @@ fn bytes_width_and_order(suffix: &str) -> Option<(usize, bool)> {
 /// The check is the same one `bytes.write` makes, for the same reason: a value
 /// that is not a byte has no bits to pack, and casting it would put a wrapped
 /// zero in the buffer instead of a message on the screen.
-fn bytes_buffer(span: Span, call: &str, value: Option<&Value>) -> Result<Vec<u8>> {
+///
+/// The slice is borrowed, not copied: a read of one word out of a large buffer
+/// must not copy the whole buffer into a fresh `Vec<u8>` to look at eight
+/// bytes. Every element is still validated, because a "byte list" with a text
+/// or a 999 in it is not a buffer whatever offset the call asks for, but the
+/// validation only borrows.
+fn bytes_buffer<'a>(span: Span, call: &str, value: Option<&'a Value>) -> Result<&'a [Value]> {
     let Some(ValueKind::List(items)) = value.map(Value::kind) else {
         return Err(Error::Runtime(format!("{call} requires a byte list"), span));
     };
-    let mut bytes = Vec::with_capacity(items.len());
     for item in items {
-        let ValueKind::Number(number) = item.kind() else {
-            return Err(Error::Runtime(
-                format!(
-                    "{call} was given a {} where a byte belongs",
-                    item.type_name()
-                ),
-                span,
-            ));
-        };
-        if !number.is_finite() || number.fract() != 0.0 || *number < 0.0 || *number > 255.0 {
-            return Err(Error::Runtime(
-                format!("{call} was given {number}, which is not a byte (0 to 255)"),
-                span,
-            ));
-        }
-        bytes.push(*number as u8);
+        bytes_byte(span, call, item)?;
     }
-    Ok(bytes)
+    Ok(items.as_slice())
 }
 
 /// The offset a `bytes` call was handed, refused by name when it is not a
@@ -3533,17 +3552,18 @@ fn bytes_offset(span: Span, call: &str, value: Option<&Value>) -> Result<usize> 
 ///
 /// Each width has its own ceiling, and the ceiling is the value rather than a
 /// cast: `bytes.write_u16_le(b, 0, 65536)` is a refusal that names the range, not
-/// a zero written into two bytes. The 64-bit ceiling is `2^53` for the reason
-/// [`BYTES_EXACT_WHOLE`] gives.
+/// a zero written into two bytes. The 64-bit ceiling is the largest whole `f64`
+/// below `2^64`; the literal `18446744073709551615` rounds to `2^64` and is
+/// refused, so the inclusive maximum is `2^64 - 2048`.
 fn bytes_write_value(span: Span, call: &str, width: usize, value: Option<&Value>) -> Result<u64> {
     // The exclusive ceiling as a number, and the inclusive ceiling as a reader
-    // writes it: `2^64` is a whole number an `f64` holds, so the two spellings
-    // of the same bound cannot be one value.
+    // writes it: `2^64` is a whole number an `f64` holds, so the last value
+    // below it is `2^64 - 2048`, not `2^64 - 1`, which parses to `2^64`.
     let (limit, named): (f64, &str) = match width {
         1 => (256.0, "255"),
         2 => (65536.0, "65535"),
         4 => (4_294_967_296.0, "4294967295"),
-        _ => (18_446_744_073_709_551_616.0, "18446744073709551615"),
+        _ => (BYTES_U64_CEILING, "18446744073709549568"),
     };
     let Some(ValueKind::Number(number)) = value.map(Value::kind) else {
         let given = match value {
@@ -3566,87 +3586,64 @@ fn bytes_write_value(span: Span, call: &str, width: usize, value: Option<&Value>
     Ok(*number as u64)
 }
 
-/// `bytes.create`, `bytes.read_u<width>_<order>` and `bytes.write_u<width>_<order>`.
-///
-/// The one implementation both engines reach, because it is dispatched from
-/// [`builtin`] — the single point a tree-walked call and a bytecode `CALL` both
-/// arrive at. Every read is bounded by the buffer's own length and every write
-/// by the width's own ceiling, so an offset past the end is a catchable
-/// `Runtime` failure rather than a panic or a wrapped number.
-fn bytes_pack_builtin(span: Span, name: &str, args: &[Value]) -> Result<Value> {
-    let Some(member) = name.strip_prefix("bytes_") else {
-        return Err(Error::Runtime(format!("{name} is not a bytes call"), span));
+/// `bytes.create`, answering a zero-filled byte list after the size check.
+fn bytes_create(span: Span, args: &[Value]) -> Result<Value> {
+    // The arity check is the same slice pattern the read and write calls take,
+    // so the size below is non-optional by construction and there is no
+    // unreachable "no argument" arm to leave untested.
+    let [size_value] = args else {
+        return Err(Error::Runtime(
+            format!(
+                "bytes.create takes 1 argument (a size), and was given {}",
+                args.len()
+            ),
+            span,
+        ));
     };
-    // The spelling the program wrote: `bytes.read_u32_be` keeps its width and
-    // order, so a refusal names the call the reader can find.
-    let call = format!("bytes.{member}");
-
-    if member == "create" {
-        if args.len() != 1 {
+    let size = match size_value.kind() {
+        ValueKind::Number(number)
+            if number.is_finite()
+                && number.fract() == 0.0
+                && *number >= 0.0
+                && *number <= BYTES_MAX_BUFFER as f64 =>
+        {
+            *number as usize
+        }
+        ValueKind::Number(number) => {
             return Err(Error::Runtime(
                 format!(
-                    "bytes.create takes 1 argument (a size), and was given {}",
-                    args.len()
+                    "bytes.create needs a whole number size from 0 to {BYTES_MAX_BUFFER}, \
+                     and {number} is not one"
                 ),
                 span,
-            ));
+            ))
         }
-        let size = match args.first().map(Value::kind) {
-            Some(ValueKind::Number(number))
-                if number.is_finite()
-                    && number.fract() == 0.0
-                    && *number >= 0.0
-                    && *number <= BYTES_MAX_BUFFER as f64 =>
-            {
-                *number as usize
-            }
-            Some(ValueKind::Number(number)) => {
-                return Err(Error::Runtime(
-                    format!(
-                        "bytes.create needs a whole number size from 0 to {BYTES_MAX_BUFFER}, \
-                         and {number} is not one"
-                    ),
-                    span,
-                ))
-            }
-            Some(other) => {
-                return Err(Error::Runtime(
-                    format!(
-                        "bytes.create needs a whole number size from 0 to {BYTES_MAX_BUFFER}, \
-                         and was given a {}",
-                        other.type_name()
-                    ),
-                    span,
-                ))
-            }
-            None => {
-                return Err(Error::Runtime(
-                    "bytes.create needs a whole number size".to_string(),
-                    span,
-                ))
-            }
-        };
-        return Ok(Value::list(vec![Value::Number(0.0); size]));
-    }
-
-    let (writing, suffix) = match member.split_once('_') {
-        Some(("read", suffix)) => (false, suffix),
-        Some(("write", suffix)) => (true, suffix),
-        _ => {
+        other => {
             return Err(Error::Runtime(
-                format!("bytes.{} is not a packing call", member.replace('_', ".")),
+                format!(
+                    "bytes.create needs a whole number size from 0 to {BYTES_MAX_BUFFER}, \
+                     and was given a {}",
+                    other.type_name()
+                ),
                 span,
             ))
         }
     };
-    let Some((width, little)) = bytes_width_and_order(suffix) else {
-        return Err(Error::Runtime(
-            format!("{call} is not a width this language has"),
-            span,
-        ));
-    };
+    // One zero `Value` handle is built and the vector clones that handle
+    // `size` times, so the entries share one payload and the whole buffer is
+    // `size_of::<Value>() * size` bytes — bounded by the cap above.
+    Ok(Value::list(vec![Value::Number(0.0); size]))
+}
 
-    let wanted = if writing { 3 } else { 2 };
+/// The byte list, offset and end offset a `bytes.read_*` or `bytes.write_*`
+/// call asks for, after arity, type and bounds checks.
+fn bytes_call_bounds<'a>(
+    span: Span,
+    call: &str,
+    args: &'a [Value],
+    wanted: usize,
+    width: usize,
+) -> Result<(&'a [Value], usize, usize)> {
     if args.len() != wanted {
         return Err(Error::Runtime(
             format!(
@@ -3656,14 +3653,13 @@ fn bytes_pack_builtin(span: Span, name: &str, args: &[Value]) -> Result<Value> {
             span,
         ));
     }
-
-    let mut bytes = bytes_buffer(span, &call, args.first())?;
-    let offset = bytes_offset(span, &call, args.get(1))?;
+    let bytes = bytes_buffer(span, call, args.first())?;
+    let offset = bytes_offset(span, call, args.get(1))?;
     let end = offset.checked_add(width).ok_or_else(|| {
         Error::Runtime(
             format!(
                 "{call} was asked for bytes {offset} to {} of a {} byte buffer, which is out of bounds",
-                offset,
+                offset.saturating_add(width - 1),
                 bytes.len()
             ),
             span,
@@ -3679,45 +3675,67 @@ fn bytes_pack_builtin(span: Span, name: &str, args: &[Value]) -> Result<Value> {
             span,
         ));
     }
+    Ok((bytes, offset, end))
+}
 
-    if writing {
-        let value = bytes_write_value(span, &call, width, args.get(2))?;
-        // Little endian keeps the low bytes first, which are the first `width`
-        // bytes of the eight the number widens to; big endian keeps the last.
-        let encoded = if little {
-            value.to_le_bytes()
-        } else {
-            value.to_be_bytes()
-        };
-        let start = if little { 0 } else { 8 - width };
-        bytes[offset..end].copy_from_slice(&encoded[start..start + width]);
-        return Ok(Value::list(
-            bytes
-                .into_iter()
-                .map(|byte| Value::Number(f64::from(byte)))
-                .collect(),
-        ));
+/// `bytes.read_<width>_<order>`: one unsigned word out of the buffer.
+fn bytes_read(span: Span, call: &str, width: usize, little: bool, args: &[Value]) -> Result<Value> {
+    let (bytes, offset, end) = bytes_call_bounds(span, call, args, 2, width)?;
+    // The window is read out of the borrowed list, so a read allocates nothing
+    // but the eight-byte word it answers.
+    let mut chunk = [0u8; 8];
+    for (slot, item) in chunk[..width].iter_mut().zip(&bytes[offset..end]) {
+        *slot = bytes_byte(span, call, item)?;
     }
-
     let mut word = [0u8; 8];
     let raw = if little {
         // The bytes are the low end of the word, so they go first.
-        word[..width].copy_from_slice(&bytes[offset..end]);
+        word[..width].copy_from_slice(&chunk[..width]);
         u64::from_le_bytes(word)
     } else {
-        word[8 - width..].copy_from_slice(&bytes[offset..end]);
+        word[8 - width..].copy_from_slice(&chunk[..width]);
         u64::from_be_bytes(word)
     };
-    if raw > BYTES_EXACT_WHOLE {
+    if !bytes_u64_is_exact(raw) {
         return Err(Error::Runtime(
             format!(
-                "{call} read {raw}, which is above the largest whole number a Redblue number \
-                 holds exactly ({BYTES_EXACT_WHOLE})"
+                "{call} read {raw}, which a Redblue number cannot hold exactly; \
+                 answering the nearest one would not be the word in the buffer"
             ),
             span,
         ));
     }
     Ok(Value::Number(raw as f64))
+}
+
+/// `bytes.write_<width>_<order>`: a new byte list with one word replaced.
+fn bytes_write(
+    span: Span,
+    call: &str,
+    width: usize,
+    little: bool,
+    args: &[Value],
+) -> Result<Value> {
+    let (bytes, offset, end) = bytes_call_bounds(span, call, args, 3, width)?;
+    let value = bytes_write_value(span, call, width, args.get(2))?;
+    // Little endian keeps the low bytes first, which are the first `width`
+    // bytes of the eight the number widens to; big endian keeps the last.
+    let encoded = if little {
+        value.to_le_bytes()
+    } else {
+        value.to_be_bytes()
+    };
+    let start = if little { 0 } else { 8 - width };
+    // A list is immutable, so a write answers a new one: the untouched handles
+    // are cloned (a refcount bump each) and only the word's slots are rebuilt.
+    let mut items = bytes.to_vec();
+    for (slot, byte) in items[offset..end]
+        .iter_mut()
+        .zip(&encoded[start..start + width])
+    {
+        *slot = Value::Number(f64::from(*byte));
+    }
+    Ok(Value::list(items))
 }
 
 /// Every function that is not a user-defined one, in the one place both VMs
@@ -4510,7 +4528,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 }
                 _ => {
                     return Err(Error::Runtime(
-                        "sys.exit requires a whole number status between -2147483648 and \
+                        "sys.exit requires a whole-number status between -2147483648 and \
                          2147483647"
                             .to_string(),
                         span,
@@ -5247,12 +5265,57 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         // own way to the wrong answer. The order is in the name rather than a
         // default, because a default is the bug: `u32` alone is ambiguous and
         // half the formats in the world pick each.
-        "bytes_create" | "bytes_read_u8" | "bytes_read_u16_le" | "bytes_read_u16_be"
-        | "bytes_read_u32_le" | "bytes_read_u32_be" | "bytes_read_u64_le" | "bytes_read_u64_be"
-        | "bytes_write_u8" | "bytes_write_u16_le" | "bytes_write_u16_be" | "bytes_write_u32_le"
-        | "bytes_write_u32_be" | "bytes_write_u64_le" | "bytes_write_u64_be" => {
-            Ok(Some(bytes_pack_builtin(span, name, args)?))
-        }
+        "bytes_create" => Ok(Some(bytes_create(span, args)?)),
+        "bytes_read_u8" => Ok(Some(bytes_read(span, "bytes.read_u8", 1, true, args)?)),
+        "bytes_read_u16_le" => Ok(Some(bytes_read(span, "bytes.read_u16_le", 2, true, args)?)),
+        "bytes_read_u16_be" => Ok(Some(bytes_read(span, "bytes.read_u16_be", 2, false, args)?)),
+        "bytes_read_u32_le" => Ok(Some(bytes_read(span, "bytes.read_u32_le", 4, true, args)?)),
+        "bytes_read_u32_be" => Ok(Some(bytes_read(span, "bytes.read_u32_be", 4, false, args)?)),
+        "bytes_read_u64_le" => Ok(Some(bytes_read(span, "bytes.read_u64_le", 8, true, args)?)),
+        "bytes_read_u64_be" => Ok(Some(bytes_read(span, "bytes.read_u64_be", 8, false, args)?)),
+        "bytes_write_u8" => Ok(Some(bytes_write(span, "bytes.write_u8", 1, true, args)?)),
+        "bytes_write_u16_le" => Ok(Some(bytes_write(
+            span,
+            "bytes.write_u16_le",
+            2,
+            true,
+            args,
+        )?)),
+        "bytes_write_u16_be" => Ok(Some(bytes_write(
+            span,
+            "bytes.write_u16_be",
+            2,
+            false,
+            args,
+        )?)),
+        "bytes_write_u32_le" => Ok(Some(bytes_write(
+            span,
+            "bytes.write_u32_le",
+            4,
+            true,
+            args,
+        )?)),
+        "bytes_write_u32_be" => Ok(Some(bytes_write(
+            span,
+            "bytes.write_u32_be",
+            4,
+            false,
+            args,
+        )?)),
+        "bytes_write_u64_le" => Ok(Some(bytes_write(
+            span,
+            "bytes.write_u64_le",
+            8,
+            true,
+            args,
+        )?)),
+        "bytes_write_u64_be" => Ok(Some(bytes_write(
+            span,
+            "bytes.write_u64_be",
+            8,
+            false,
+            args,
+        )?)),
         "hex_encode" => {
             let bytes = bytes_argument(span, "hex.encode", args.first())?;
             Ok(Some(Value::Text(hex::encode(bytes))))
@@ -5998,6 +6061,42 @@ mod tests {
         }
         assert_eq!(json_stringify(&Value::Number(42.0)).unwrap(), "42");
         assert_eq!(json_stringify(&Value::Number(1.5)).unwrap(), "1.5");
+    }
+
+    /// A host program embedding Redblue can build a `Value::Number` that is
+    /// not finite even though no source program can: `0 / 0` is refused as
+    /// division by zero before it ever reaches a list. A byte list holding one
+    /// is still refused by name rather than cast — `NaN as u8` is `0`, which
+    /// would silently put a zero byte where the caller asked for a number.
+    #[test]
+    fn edge_bytes_refuses_a_non_finite_element() {
+        let span = Span::new(1, 1);
+        for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let buffer = Value::list(vec![Value::Number(number)]);
+            let error = bytes_read(
+                span,
+                "bytes.read_u8",
+                1,
+                true,
+                &[buffer, Value::Number(0.0)],
+            )
+            .expect_err("a non-finite number has no bits to pack as a byte");
+            let message = error.to_string();
+            assert!(
+                message.contains("bytes.read_u8") && message.contains("not a byte (0 to 255)"),
+                "the refusal for {number} should name the call and the byte range, got {message}"
+            );
+        }
+        // The same guard admits a finite whole byte through the same path.
+        let ok = bytes_read(
+            span,
+            "bytes.read_u8",
+            1,
+            true,
+            &[Value::list(vec![Value::Number(255.0)]), Value::Number(0.0)],
+        )
+        .expect("255 is a byte");
+        assert_eq!(ok, Value::Number(255.0));
     }
 
     /// The duplicate-key check stores candidates in a hash bucket. A bucket

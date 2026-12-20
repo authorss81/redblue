@@ -1896,9 +1896,9 @@ byte list that is not valid UTF-8, is a refusal naming the byte rather than a
 wrapped value or a replacement character three files later.
 
 A byte buffer is a byte list, and `bytes.create(size)` answers one of `size`
-zeros (at most 16777216). A fixed-width word is packed and unpacked by name:
-the width says how many bytes, and the suffix says the byte order, because an
-order nobody wrote down is the bug rather than the default.
+zeros (at most 1048576 entries, 8 MiB of eight-byte `Value` handles). A
+fixed-width word is packed and unpacked by name: the width says how many bytes,
+and the suffix says the byte order, because an unwritten order is the bug.
 
 ```redblue
 set b to bytes.create(8)                      // eight zero bytes
@@ -1927,12 +1927,12 @@ say bytes.read_u64_be(c, 0)                   // 4822678189205111
 `bytes.write_u32_be(bytes, offset, value)`, `bytes.write_u64_le(bytes, offset, value)`
 and `bytes.write_u64_be(bytes, offset, value)` answer a **new** byte list with the
 word's bytes replaced. A write takes a value that fits the width — 0 to 255,
-65535, 4294967295, or 18446744073709551615 — and any other value is refused by
-name rather than wrapped. A `read_u64` whose word is above 9007199254740992
-(2^53) is refused as well: a Redblue number is a floating-point number, so the
-nearest one it could answer would not be the word in the buffer. An offset or a
-word that runs past the end of the buffer is a catchable `Runtime` failure
-naming the call, never a wrapped read.
+65535, 4294967295, or 18446744073709549568 for `u64` (the largest whole number
+an `f64` holds below 2^64; the literal 18446744073709551615 rounds to 2^64 and
+is refused) — and any other value is refused by name rather than wrapped. A
+`read_u64` whose word no Redblue number can hold exactly is refused rather than
+rounded; an offset or word past the end of the buffer is a catchable `Runtime`
+failure naming the call, never a wrapped read.
 
 ### hex and base64
 

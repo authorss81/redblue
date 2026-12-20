@@ -3549,7 +3549,7 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     ("bytes_text", "bytes_text(bytes) -> the bytes as text"),
     (
         "bytes_create",
-        "bytes.create(size) -> a byte list of `size` zeros, at most 16777216",
+        "bytes.create(size) -> a byte list of `size` zeros, at most 1048576",
     ),
     (
         "bytes_read_u8",
@@ -3573,11 +3573,11 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     ),
     (
         "bytes_read_u64_le",
-        "bytes.read_u64_le(bytes, offset) -> 8 bytes as a whole number, low byte first; refused above 2^53",
+        "bytes.read_u64_le(bytes, offset) -> 8 bytes as a whole number, low byte first; refused when inexact",
     ),
     (
         "bytes_read_u64_be",
-        "bytes.read_u64_be(bytes, offset) -> 8 bytes as a whole number, high byte first; refused above 2^53",
+        "bytes.read_u64_be(bytes, offset) -> 8 bytes as a whole number, high byte first; refused when inexact",
     ),
     (
         "bytes_write_u8",

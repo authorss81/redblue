@@ -174,6 +174,81 @@ fn edge_out_of_bounds_and_negative_offsets_are_catchable_runtime_errors() {
             "the refusal for `{source}` should mention '{needle}', it said: {message}"
         );
     }
+
+    // An element that is not a byte is refused by name, never cast: 256 and -1
+    // would wrap, 1.5 would truncate and a text has no bits to pack. The check
+    // covers the whole buffer, not only the window asked for, so a 999 sitting
+    // past the word does not slip through as a "byte list".
+    for (source, call, needle) in [
+        (
+            "bytes.read_u8([256], 0)",
+            "bytes.read_u8",
+            "not a byte (0 to 255)",
+        ),
+        (
+            "bytes.read_u8([-1], 0)",
+            "bytes.read_u8",
+            "not a byte (0 to 255)",
+        ),
+        (
+            "bytes.read_u8([1.5], 0)",
+            "bytes.read_u8",
+            "not a byte (0 to 255)",
+        ),
+        (
+            r#"bytes.read_u8(["x"], 0)"#,
+            "bytes.read_u8",
+            "where a byte belongs",
+        ),
+        (
+            "bytes.read_u8([1, 256], 0)",
+            "bytes.read_u8",
+            "not a byte (0 to 255)",
+        ),
+        (
+            "bytes.write_u8([256], 0, 1)",
+            "bytes.write_u8",
+            "not a byte (0 to 255)",
+        ),
+        (
+            r#"bytes.write_u8(["x"], 0, 1)"#,
+            "bytes.write_u8",
+            "where a byte belongs",
+        ),
+    ] {
+        let error = eval_err(source);
+        let message = runtime_message(&error);
+        assert!(
+            message.contains(call) && message.contains(needle),
+            "the refusal for `{source}` should name {call} and mention '{needle}', it said: {message}"
+        );
+    }
+
+    // An offset at or past `usize::MAX` cannot have the width added to it, so
+    // the `checked_add` branch refuses it by name instead of wrapping to a
+    // small offset that would land back inside the buffer.
+    for (source, call) in [
+        (
+            format!("bytes.read_u8({four}, 18446744073709551616)"),
+            "bytes.read_u8",
+        ),
+        (
+            format!("bytes.read_u64_le({four}, 18446744073709551616)"),
+            "bytes.read_u64_le",
+        ),
+        (
+            format!("bytes.write_u32_be({four}, 18446744073709551616, 1)"),
+            "bytes.write_u32_be",
+        ),
+    ] {
+        let error = eval_err(&source);
+        let message = runtime_message(&error);
+        assert!(
+            message.contains(call) && message.contains("out of bounds"),
+            "the overflow refusal for `{source}` should name {call} and say out of \
+             bounds, it said: {message}"
+        );
+    }
 }
 
 /// A width is a promise about how many bits fit. Every value outside it is a
@@ -193,8 +268,12 @@ fn edge_write_refuses_values_that_do_not_fit_the_width() {
             "4294967295",
         ),
         (
+            format!("bytes.write_u64_le({buffer}, 0, 18446744073709551615)"),
+            "18446744073709549568",
+        ),
+        (
             format!("bytes.write_u64_le({buffer}, 0, 18446744073709551616)"),
-            "18446744073709551615",
+            "18446744073709549568",
         ),
         (r#"bytes.write_u16_le("abcd", 0, 1)"#.into(), "byte list"),
     ] {
@@ -222,11 +301,25 @@ fn edge_write_refuses_values_that_do_not_fit_the_width() {
             "{name} did not round-trip its own maximum"
         );
     }
+
+    // `u64`'s largest representable write value is `2^64 - 2048`, the last
+    // `f64` below `2^64`; the literal `18446744073709551615` rounds to `2^64`
+    // and is refused above, so this exact ceiling is what a program can spell.
+    let max_u64 = "18446744073709549568";
+    let round_trip =
+        format!("bytes.read_u64_le(bytes.write_u64_le(bytes.create(8), 0, {max_u64}), 0)");
+    assert_eq!(
+        eval(&round_trip),
+        Value::Number(18_446_744_073_709_549_568.0),
+        "u64 did not round-trip its largest representable value"
+    );
 }
 
 /// A buffer is a length a program chooses, so both ends of the range are
-/// refusals rather than an allocation: zero is a legal (empty) buffer, and a
-/// size past the cap is refused by name instead of reserving the memory.
+/// checked: zero is a legal (empty) buffer, the capped size still answers, and
+/// a size past the cap is refused by name instead of reserving the memory.
+/// The cap is an entry count that commits eight mebibytes of handles, not the
+/// sixteen-million-entry vector that used to be reachable from a source line.
 #[test]
 fn edge_create_answers_zero_filled_buffers_and_refuses_bad_sizes() {
     assert_eq!(eval("bytes.create(0)"), bytes(&[]));
@@ -234,9 +327,10 @@ fn edge_create_answers_zero_filled_buffers_and_refuses_bad_sizes() {
     assert_eq!(eval("bytes.create(3)"), bytes(&[0, 0, 0]));
 
     for (source, needle) in [
+        ("bytes.create()", "takes 1 argument"),
         ("bytes.create(-1)", "size"),
         ("bytes.create(1.5)", "whole number"),
-        ("bytes.create(16777217)", "16777216"),
+        ("bytes.create(1048577)", "1048576"),
         (r#"bytes.create("4")"#, "size"),
     ] {
         let error = eval_err(source);
@@ -248,9 +342,40 @@ fn edge_create_answers_zero_filled_buffers_and_refuses_bad_sizes() {
     }
 }
 
-/// Redblue numbers are `f64`, so a 64-bit value above 2^53 has no exact
-/// representation. Answering the nearest one would be a silent corruption in a
-/// bytecode offset, so it is a refusal that says so.
+/// The accepting side of the buffer cap. The cap is an entry count sized by
+/// the memory it commits — a `Value` is one eight-byte handle and the zeros
+/// share one payload, so the largest buffer is eight mebibytes of list
+/// storage, not a sixteen-million-entry vector. Without this test a cap that
+/// silently dropped to zero would still pass the refusals, and a cap that was
+/// raised back past the memory budget would still pass them too.
+#[test]
+fn edge_create_accepts_the_cap_and_refuses_one_past_it() {
+    assert_eq!(
+        eval("length(bytes.create(1048576))"),
+        Value::Number(1_048_576.0),
+        "the capped create size should answer a buffer of exactly that length"
+    );
+    assert_eq!(
+        eval("bytes.read_u8(bytes.create(1048576), 1048575)"),
+        Value::Number(0.0),
+        "the last byte of the capped buffer should be a zero"
+    );
+    assert_eq!(
+        eval("bytes.read_u8(bytes.create(1048576), 0)"),
+        Value::Number(0.0),
+        "the first byte of the capped buffer should be a zero"
+    );
+    let error = eval_err("bytes.create(1048577)");
+    let message = runtime_message(&error);
+    assert!(
+        message.contains("1048576"),
+        "one past the cap should be refused naming the cap, it said: {message}"
+    );
+}
+
+/// Redblue numbers are `f64`, so a 64-bit word is refused only when it cannot
+/// survive the round trip through an `f64`. Exact words above 2^53, such as
+/// 2^60, must answer rather than be refused for being past the wrong boundary.
 #[test]
 fn edge_read_u64_beyond_the_exact_range_is_refused() {
     // 2^53 exactly: representable, so it answers.
@@ -260,15 +385,80 @@ fn edge_read_u64_beyond_the_exact_range_is_refused() {
         Value::Number(9007199254740992.0)
     );
 
-    // 2^53 + 2: the next value an f64 can even hold, and it is one that the
-    // 64-bit word really contains — so the answer is not the number in the
-    // bytes, and that is exactly the case a refusal is for.
-    let inexact = list_literal(&[0, 0x20, 0, 0, 0, 0, 0, 2]);
+    // 2^53 + 1: the first whole number an f64 cannot hold — it rounds down to
+    // 2^53, so answering it would be a silent corruption.
+    let inexact = list_literal(&[0, 0x20, 0, 0, 0, 0, 0, 1]);
     let error = eval_err(&format!("bytes.read_u64_be({inexact}, 0)"));
     let message = runtime_message(&error);
     assert!(
-        message.contains("9007199254740992"),
-        "the refusal should name the largest exact whole number, it said: {message}"
+        message.contains("cannot hold exactly"),
+        "the refusal should say the word is not exactly representable, it said: {message}"
+    );
+}
+
+/// The write and read domains are the same: every whole number an `f64` holds
+/// below `2^64` can be written and read back, including exact words above
+/// `2^53` like `2^60` and `2^53 + 2`.
+#[test]
+fn edge_u64_exact_words_above_2_53_round_trip() {
+    for value in [
+        "9007199254740994",
+        "1152921504606846976",
+        "18446744073709549568",
+    ] {
+        let source =
+            format!("bytes.read_u64_le(bytes.write_u64_le(bytes.create(8), 0, {value}), 0)");
+        let expected: f64 = value.parse().expect("the test value is a whole f64");
+        assert_eq!(
+            eval(&source),
+            Value::Number(expected),
+            "u64 exact word {value} did not round-trip"
+        );
+    }
+
+    let big_endian =
+        "bytes.read_u64_be(bytes.write_u64_be(bytes.create(8), 0, 1152921504606846976), 0)";
+    assert_eq!(
+        eval(big_endian),
+        Value::Number(1_152_921_504_606_846_976.0),
+        "u64 big endian did not round-trip 2^60"
+    );
+}
+
+/// `u64::MAX` rounds up to 2^64 as an f64, and a saturating float-to-int cast
+/// maps 2^64 back to `u64::MAX`. That coincidence must not let an inexact word
+/// through, so the ceiling check runs before the round-trip cast.
+#[test]
+fn edge_u64_max_word_is_refused_not_saturated() {
+    let all_ff = list_literal(&[255; 8]);
+    let error = eval_err(&format!("bytes.read_u64_be({all_ff}, 0)"));
+    let message = runtime_message(&error);
+    assert!(
+        message.contains("cannot hold exactly"),
+        "u64::MAX should be refused rather than rounded, it said: {message}"
+    );
+}
+
+/// The largest representable `u64` writes exact bytes in both orders, and the
+/// literal `18446744073709551615` is refused by name because it parses to 2^64.
+#[test]
+fn edge_write_u64_max_representable_bytes_are_exact() {
+    assert_eq!(
+        eval("bytes.write_u64_be(bytes.create(8), 0, 18446744073709549568)"),
+        bytes(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf8, 0x00]),
+        "the largest representable u64 wrote the wrong big-endian bytes"
+    );
+    assert_eq!(
+        eval("bytes.write_u64_le(bytes.create(8), 0, 18446744073709549568)"),
+        bytes(&[0x00, 0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+        "the largest representable u64 wrote the wrong little-endian bytes"
+    );
+
+    let error = eval_err("bytes.write_u64_be(bytes.create(8), 0, 18446744073709551615)");
+    let message = runtime_message(&error);
+    assert!(
+        message.contains("18446744073709549568"),
+        "the refused literal ceiling should name the real maximum, it said: {message}"
     );
 }
 
