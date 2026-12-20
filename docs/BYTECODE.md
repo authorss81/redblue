@@ -74,6 +74,12 @@ use for.
 | 5 | Every statement a program *runs* begins with a `NOP` whose operand is `STATEMENT_MARKER`, and that marker is where the step budget is charged. A version-4 file has no marker, so a VM read it would charge that program nothing at all and the budget would silently not apply to it. A version-4 file is refused rather than run unbounded. |
 | 6 | Added `MIGHT_FAIL` at byte 49, which is what `might fail <call>` compiles to, and gave the `NOP` a third marker operand, `MIGHT_FAIL_END_MARKER`, which is where that guard is taken away again on the path where nothing failed. |
 
+`DROP` (byte 50) was added to the version-6 instruction set after it shipped,
+and did not bump the version. It takes a byte no earlier version assigned, so a
+file written before it cannot contain one and every such file still means what it
+meant; a build older than this one reads the version as 6 and refuses the
+instruction as unknown rather than refusing the version.
+
 An earlier file is refused rather than half-read: the same bytes would mean
 two different things, and rule 2 above is what makes that a new version rather
 than an edit.
@@ -236,6 +242,7 @@ always `0`.
 | 47 | `MODULE` | module body block index | — | starts a module declaration; the block holds what it publishes and its body, and its name is the module's |
 | 48 | `EXPORT` | published name index | `NO_CONST` when the declaration does not define that name | nothing: data the `MODULE` that entered the block has already read |
 | 49 | `MIGHT_FAIL` | recovery target | — | guards the instructions that follow against failure: a failure before the `NOP` carrying `MIGHT_FAIL_END_MARKER` is discarded and execution continues at the target, which pushes the `nothing` the expression yields |
+| 50 | `DROP` | name index | — | releases the named local binding: the last use is over, so its value may be reclaimed now; a global of the same name is left alone |
 
 A recovery target names an instruction, so an offset of `len` or more — the block's
 own length, one past its last instruction — is a malformed file and is reported
