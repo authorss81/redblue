@@ -1401,6 +1401,8 @@ set part to text.slice("a1b22c", 1, 2)  // "1b"
 set first_at to text.index_of("a1b22c", "b")  // 2
 set last_at to text.last_index_of("a1b22c", "b")  // 2
 set occurrences to text.count("banana", "a")  // 3
+set clusters to text.graphemes("e\u0301")  // ["e\u0301"]
+set cluster_count to text.grapheme_count("e\u0301")  // 1
 ```
 
 `length` counts **characters**, where a character is one Unicode scalar value:
@@ -1476,7 +1478,17 @@ naming the needle, as is a needle that is not text.
 They are spelled as module members only — `text.slice("abc", 1, 2)` and so on —
 so a bare `slice(x, n, m)` remains an ordinary name a program may declare.
 
-These ten are spelled as module members only — `text.wrap`, `text.diff` and the rest — so a
+`graphemes` answers the **extended grapheme clusters** of a text as a list of
+texts, and `grapheme_count` answers how many there are. A cluster is one
+user-perceived glyph rather than one scalar value: `e` followed by U+0301 is two
+characters and one grapheme, a family emoji joined by zero-width joiners is one
+grapheme, and a pair of regional indicators is one flag grapheme. The empty text
+answers `[]` and `0`. A value that is not a text is a catchable `RuntimeError`
+naming the function. These two are module members only — `text.graphemes("abc")`
+and `text.grapheme_count("abc")` — and they do not change `length` or
+`text.slice`, which still count Unicode scalar values.
+
+These twelve are spelled as module members only — `text.wrap`, `text.diff` and the rest — so a
 bare `wrap(x, n)` remains an ordinary name a program may declare. The earlier text functions keep their flat spellings.
 
 ### math

@@ -978,6 +978,8 @@ mod tests {
             "text_index_of",
             "text_last_index_of",
             "text_count",
+            "text_graphemes",
+            "text_grapheme_count",
             "sys_parse",
             "logging_level",
         ];

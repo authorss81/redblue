@@ -1,5 +1,6 @@
 use crate::value::{Fields, FunctionValue, Value, ValueKind, ValueKindOption};
 use std::collections::HashMap;
+use unicode_segmentation::UnicodeSegmentation;
 
 /// The module names whose functions are registered as `module_function`
 /// builtins, so that a caller can tell `json.parse` — a module — from a
@@ -348,6 +349,8 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
             "index_of",
             "last_index_of",
             "count",
+            "graphemes",
+            "grapheme_count",
             // `length` is registered flat and both documents write it both ways —
             // SPEC.md § text and README.md § Text and § List — so `text.length`
             // and `list.length` are spellings a program may write. Naming them is
@@ -1758,6 +1761,24 @@ fn text_utility_builtin(
             }
             Value::Number(text.matches(needle.as_str()).count() as f64)
         }
+        "text_graphemes" => {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text)] = kinds.as_slice() else {
+                return Err(text_utility_error(span, "graphemes", "needs one text"));
+            };
+            Value::list(
+                text.graphemes(true)
+                    .map(|cluster| Value::Text(cluster.to_string()))
+                    .collect(),
+            )
+        }
+        "text_grapheme_count" => {
+            let kinds = Value::kinds(args);
+            let [ValueKind::Text(text)] = kinds.as_slice() else {
+                return Err(text_utility_error(span, "grapheme_count", "needs one text"));
+            };
+            Value::Number(text.graphemes(true).count() as f64)
+        }
         _ => return Ok(None),
     };
     Ok(Some(answer))
@@ -2588,6 +2609,8 @@ pub const MODULE_ONLY_BUILTINS: &[&str] = &[
     "text_index_of",
     "text_last_index_of",
     "text_count",
+    "text_graphemes",
+    "text_grapheme_count",
     "files_create_exclusive",
     "files_try_lock",
     "ffi_open",
@@ -3012,6 +3035,14 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     (
         "text_count",
         "count(text, needle) -> number of non-overlapping occurrences of `needle`; an empty needle has no answer",
+    ),
+    (
+        "text_graphemes",
+        "graphemes(text) -> list of text, one extended grapheme cluster each",
+    ),
+    (
+        "text_grapheme_count",
+        "grapheme_count(text) -> number of extended grapheme clusters",
     ),
     (
         "text_wrap",

@@ -12,19 +12,20 @@ phase-105; rank 1 gained `filter` and `reduce` and rank 4 gained `sort` and
 readable.
 
 - **Builtins in the registry**: 188 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2480`,
-  which closes with `"input"` at `src/stdlib.rs:2660`. The ten module-only
+  which closes with `"input"` at `src/stdlib.rs:2663`. The twelve module-only
   `text.wrap`, `text.diff`, `text.dedent`, `text.template`, `text.pad`,
-  `text.align`, `text.slice`, `text.index_of`, `text.last_index_of` and
-  `text.count` utilities are deliberately not in this table, and neither is
+  `text.align`, `text.slice`, `text.index_of`, `text.last_index_of`,
+  `text.count`, `text.graphemes` and `text.grapheme_count` utilities are
+  deliberately not in this table, and neither is
   `sys.parse` nor the nine `logging` calls, whose only spellings are
   `sys.parse` and `logging.<member>`.
-- **Modules a dotted call may name**: 26 — `stdlib::MODULES` at `src/stdlib.rs:19`.
-- **Dotted members those modules accept**: 192 — `stdlib::MODULE_MEMBERS` at
-  `src/stdlib.rs:141`.
+- **Modules a dotted call may name**: 26 — `stdlib::MODULES` at `src/stdlib.rs:20`.
+- **Dotted members those modules accept**: 194 — `stdlib::MODULE_MEMBERS` at
+  `src/stdlib.rs:142`.
 
 The two tables are not a summary of what Redblue *could* do; they are the whole
 of what a dotted call is allowed to reach, because a name not in them is refused
-before a call happens (`src/stdlib.rs:406`, `module_has_member`). So the ceiling
+before a call happens (`src/stdlib.rs:409`, `module_has_member`). So the ceiling
 of the language is knowable by reading one file, and that is what this survey
 reads.
 
@@ -118,7 +119,7 @@ survey measures against, and it is short.
 | `regex` | `match`, `is_match`, `capture`, `replace`, `split` | `src/stdlib.rs:260` |
 | `sys` | `argv`, `parse`, `exit` | `src/stdlib.rs:263` |
 | `tar` | `read`, `write` | `src/stdlib.rs:299` |
-| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count` | `src/stdlib.rs:265` |
+| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count`, `graphemes`, `grapheme_count` | `src/stdlib.rs:330` |
 | `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds` | `src/stdlib.rs:301` |
 | `toml` | `parse` | `src/stdlib.rs:296` |
 | `tui` | `frame`, `hsplit`, `vsplit`, `gauge`, `list`, `select`, `poll_key` | `src/stdlib.rs:299` |
@@ -178,7 +179,7 @@ Answers `[2, 3]` since phase-077.
 - **Blocked programs**: 4 — 1, 6, 7, 21 (at survey time; 0 since phase-095)
 - **Implementable**: binding-required
 - **Rust crate**: `regex`
-- **Evidence**: `src/stdlib.rs:2329` — `regex_builtin` binds the crate the ranking
+- **Evidence**: `src/stdlib.rs:2350` — `regex_builtin` binds the crate the ranking
   named. The crate is **already a dependency**, `Cargo.toml:31` (`regex = "1.10"`,
   and again at `Cargo.toml:38` as a dev-dependency), and it had been reachable
   **only** from the test harness: `src/testing/assertions.rs:130` builds a
@@ -257,10 +258,11 @@ Answers `[1, 2, 3]` since phase-077.
 
 - **Blocked programs**: 4 — 21, 23, 24, 25 (at survey time; 0 since phase-134)
 - **Implementable**: implementable-in-Redblue
-- **Evidence**: `src/stdlib.rs:265` — the `text` row now carries the ten original
+- **Evidence**: `src/stdlib.rs:330` — the `text` row now carries the ten original
   names plus `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`,
-  `index_of`, `last_index_of` and `count`. The last four take an index or
-  produce a substring in the same character unit `length` uses. `split` is
+  `index_of`, `last_index_of`, `count`, `graphemes` and `grapheme_count`. The
+  last four take an index or produce a substring in the same character unit
+  `length` uses. `split` is
   documented at `src/stdlib.rs:965` as taking a literal separator, and
   `src/stdlib.rs:965` is the comment explaining why there is no pattern to give
   it. `length` counts **characters**, not bytes (`src/runtime.rs:1523`), which

@@ -49,6 +49,7 @@ uuid = { version = "1", features = ["v4"] }
 getrandom = "0.4"
 ndarray = "0.15"
 unicode-width = "0.2"
+unicode-segmentation = "1.13"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
