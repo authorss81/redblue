@@ -222,6 +222,31 @@ impl Sandbox {
         self.require_path(Capability::Write, &self.write, call, path, span)
     }
 
+    /// The structured reason reading `path` on behalf of `call` is refused.
+    ///
+    /// An adapter with its own error type uses this to keep the explanation
+    /// for a path a scoped grant rejected (a `..` segment, an unresolvable
+    /// spelling, or a real path that could not be resolved) instead of
+    /// flattening every refusal into "the capability is missing".
+    pub(crate) fn check_read_call_refusal(
+        &self,
+        call: &str,
+        path: &str,
+    ) -> std::result::Result<(), PathRefusal> {
+        self.require_path_refusal(Capability::Read, &self.read, call, path)
+    }
+
+    /// The structured reason writing `path` on behalf of `call` is refused.
+    ///
+    /// See [`Self::check_read_call_refusal`].
+    pub(crate) fn check_write_call_refusal(
+        &self,
+        call: &str,
+        path: &str,
+    ) -> std::result::Result<(), PathRefusal> {
+        self.require_path_refusal(Capability::Write, &self.write, call, path)
+    }
+
     /// Whether the network may be reached.
     pub fn check_net(&self, call: &str, span: Span) -> Result<()> {
         if self.net {
@@ -248,55 +273,74 @@ impl Sandbox {
         path: &str,
         span: Span,
     ) -> Result<()> {
+        self.require_path_refusal(capability, scope, call, path)
+            .map_err(|refusal| match refusal {
+                PathRefusal::Denied => denied(call, capability, span),
+                PathRefusal::Rejected(message) | PathRefusal::Outside(message) => {
+                    Error::Runtime(message, span)
+                }
+            })
+    }
+
+    fn require_path_refusal(
+        &self,
+        capability: Capability,
+        scope: &Scope,
+        call: &str,
+        path: &str,
+    ) -> std::result::Result<(), PathRefusal> {
         match scope {
             Scope::All => Ok(()),
-            Scope::Denied => Err(denied(call, capability, span)),
+            Scope::Denied => Err(PathRefusal::Denied),
             Scope::Paths(roots) => {
                 let resolved = match lexical_absolute(path) {
                     Ok(resolved) => resolved,
                     Err(PathFailure::ParentDir) => {
-                        return Err(Error::Runtime(
-                            format!(
-                                "PermissionError: {call} cannot access '{path}': a scoped \
-                                 grant never accepts a '..' segment, because a '..' can \
-                                 leave the granted directory through a symbolic link; name \
-                                 the file inside the granted directory instead"
-                            ),
-                            span,
-                        ));
+                        return Err(PathRefusal::Rejected(format!(
+                            "PermissionError: {call} cannot access '{path}': a scoped \
+                             grant never accepts a '..' segment, because a '..' can \
+                             leave the granted directory through a symbolic link; name \
+                             the file inside the granted directory instead"
+                        )));
                     }
                     Err(PathFailure::Unresolvable(message)) => {
-                        return Err(Error::Runtime(
-                            format!("PermissionError: {call} cannot access '{path}': {message}"),
-                            span,
-                        ));
+                        return Err(PathRefusal::Rejected(format!(
+                            "PermissionError: {call} cannot access '{path}': {message}"
+                        )));
                     }
                 };
                 let real = canonicalize_for_scope(&resolved).map_err(|error| {
-                    Error::Runtime(
-                        format!(
-                            "PermissionError: {call} cannot access '{path}': its real path \
-                             cannot be resolved: {error}"
-                        ),
-                        span,
-                    )
+                    PathRefusal::Rejected(format!(
+                        "PermissionError: {call} cannot access '{path}': its real path \
+                         cannot be resolved: {error}"
+                    ))
                 })?;
                 if roots.iter().any(|root| Path::new(&real).starts_with(root)) {
                     Ok(())
                 } else {
-                    Err(Error::Runtime(
-                        format!(
-                            "PermissionError: {call} cannot access '{path}': it is outside the \
-                             paths granted by {}=<path>; run with {}=<the directory it is in>",
-                            capability.flag(),
-                            capability.flag()
-                        ),
-                        span,
-                    ))
+                    Err(PathRefusal::Outside(format!(
+                        "PermissionError: {call} cannot access '{path}': it is outside the \
+                         paths granted by {}=<path>; run with {}=<the directory it is in>",
+                        capability.flag(),
+                        capability.flag()
+                    )))
                 }
             }
         }
     }
+}
+
+/// Why a path capability check refused a request, before it becomes an
+/// interpreter error.
+///
+/// `Denied` and `Outside` are capability refusals; `Rejected` is the scoped
+/// path rule (`..`, resolution) refusing a path even though the capability
+/// itself may be held, and carries the full explanation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PathRefusal {
+    Denied,
+    Rejected(String),
+    Outside(String),
 }
 
 /// The message a denied capability produces.

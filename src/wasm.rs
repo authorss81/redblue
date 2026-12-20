@@ -24,9 +24,12 @@
 //! `cargo test`, not in a browser.
 
 use std::cell::Cell;
+use std::fmt;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+
+use crate::capability::{Capability, PathRefusal, Sandbox};
 
 /// Whether program output is being collected instead of written to stdout.
 static CAPTURING: AtomicBool = AtomicBool::new(false);
@@ -927,6 +930,1290 @@ pub extern "C" fn rb_set_clock(seconds: f64) {
         // export exists in both builds so one set of bindings drives both.
         let _ = seconds;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Structured WASI 0.2 host adapters
+//
+// The playground ABI above is the bare transport: pointers, lengths, and two
+// output channels. A host that wants to expose operating-system capabilities
+// to a component — stdio, clocks, and the filesystem — needs the same shape
+// WASI 0.2 gives those calls: an explicit linear-memory window, a capability
+// check, and an error code a host can switch on rather than parse.
+//
+// These adapters are deliberately not another filesystem or another runtime.
+// `HostStdio` moves bytes between host buffers and guest memory; `HostClock`
+// converts one host-supplied wall time into the canonical `datetime` record
+// and a monotonic counter into a WASI `instant`; `HostFs` sends reads and
+// writes through [`crate::vfs`] (so native and wasm agree) after checking the
+// explicit [`Sandbox`] it was built with. Every one returns `Result<_, WasmError>`
+// with named variants and a `wasi_code` spelling, and none of them panics on a
+// guest-supplied offset or length.
+//
+// The adapters themselves are also a host-side Rust library API: they borrow a
+// linear-memory window and carry a capability set. A host that only sees the
+// module's wasm exports drives the same adapters through the `rb_wasi_*` shim
+// set below — one process-global [`WasiHost`] behind the [`run_lock`], with
+// stdio, clock, filesystem and capability calls that take plain pointers and
+// lengths. The version handshake ([`rb_wasi_version_ptr`] /
+// [`rb_wasi_version_len`]) and the error bridge ([`rb_bridge_error`]) are part
+// of the same exported surface.
+// ---------------------------------------------------------------------------
+
+/// The WASI version these structured host bindings implement.
+pub const WASI_VERSION: &str = "wasi@0.2.0";
+
+/// The largest single slice one structured binding will accept from guest
+/// memory. The ABI takes lengths as `u32`, so a host could otherwise ask the
+/// module to inspect a range near 4 GiB; the same bound as the playground's
+/// captured output keeps every copy inside the limit the module already
+/// enforces.
+pub const MAX_HOST_SLICE_BYTES: usize = MAX_OUTPUT_BYTES;
+
+/// The canonical ABI byte width of a WASI 0.2 `datetime` record.
+///
+/// `record datetime { seconds: u64, nanoseconds: u32 }` aligns to 8 bytes, so
+/// the layout is `seconds` at 0..8, `nanoseconds` at 8..12, and four zero
+/// padding bytes at 12..16.
+pub const WALL_CLOCK_BYTES: usize = 16;
+
+/// A structured failure from a WASI 0.2 host binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WasmError {
+    /// A guest length was above [`MAX_HOST_SLICE_BYTES`].
+    BufferTooLarge { length: usize, limit: usize },
+    /// One stream's captured bytes would have exceeded [`MAX_OUTPUT_BYTES`].
+    OutputTooLarge { length: usize, limit: usize },
+    /// A host file was larger than [`MAX_HOST_SLICE_BYTES`].
+    ///
+    /// `length` is at least the limit: the bounded read stops one byte past
+    /// the limit so the host never allocates the whole file to find out.
+    FileTooLarge { length: usize, limit: usize },
+    /// A guest `(offset, length)` range does not lie inside linear memory.
+    MemoryOutOfBounds {
+        offset: usize,
+        length: usize,
+        memory_len: usize,
+    },
+    /// Adding a guest offset and length overflowed `usize`.
+    OffsetOverflow { offset: usize, length: usize },
+    /// A guest buffer was inside memory but too small for the answer.
+    ///
+    /// When the answer is a file larger than `capacity`, `needed` is the one
+    /// byte past the capacity the bounded read had to see (`capacity + 1`), not
+    /// the file's full size — the adapter refuses without ever allocating the
+    /// whole file.
+    BufferTooSmall { capacity: usize, needed: usize },
+    /// The explicit sandbox did not grant the required capability.
+    CapabilityDenied {
+        capability: Capability,
+        call: &'static str,
+        path: String,
+    },
+    /// A scoped grant refused the path's spelling or resolution even though
+    /// the capability itself may be held (for example, a `..` segment).
+    PathRefused {
+        call: &'static str,
+        path: String,
+        reason: String,
+    },
+    /// A host-supplied wall clock was not a finite, non-negative instant.
+    InvalidClock { reason: &'static str },
+    /// No wall clock has been supplied by the host.
+    NoClock,
+    /// Monotonic clock arithmetic overflowed its `u64` nanosecond counter.
+    ClockOverflow,
+    /// The underlying host filesystem or stream failed.
+    Io(String),
+}
+
+impl WasmError {
+    /// The WASI 0.2 `error-code` spelling a host can switch on.
+    ///
+    /// The mapping is total and stable, and every spelling is a real variant of
+    /// the `wasi:filesystem/types` `error-code` enum — a host switching on the
+    /// standard names recognizes all of them. Address faults and short buffers
+    /// are `invalid`, a file past the host limit is `file-too-large`, length and
+    /// arithmetic overflows are `overflow`, a denied capability is `access`, and
+    /// I/O or a missing clock is `io`.
+    pub fn wasi_code(&self) -> &'static str {
+        match self {
+            WasmError::BufferTooLarge { .. }
+            | WasmError::OutputTooLarge { .. }
+            | WasmError::OffsetOverflow { .. }
+            | WasmError::ClockOverflow => "overflow",
+            WasmError::FileTooLarge { .. } => "file-too-large",
+            WasmError::MemoryOutOfBounds { .. }
+            | WasmError::BufferTooSmall { .. }
+            | WasmError::InvalidClock { .. } => "invalid",
+            WasmError::CapabilityDenied { .. } | WasmError::PathRefused { .. } => "access",
+            WasmError::NoClock | WasmError::Io(_) => "io",
+        }
+    }
+}
+
+impl fmt::Display for WasmError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WasmError::BufferTooLarge { length, limit } => write!(
+                formatter,
+                "buffer length {length} exceeds the WASI host limit of {limit} bytes"
+            ),
+            WasmError::OutputTooLarge { length, limit } => write!(
+                formatter,
+                "captured output length {length} exceeds the WASI host limit of {limit} bytes"
+            ),
+            WasmError::FileTooLarge { length, limit } => write!(
+                formatter,
+                "host file is larger than the WASI host limit of {limit} bytes (read at least {length})"
+            ),
+            WasmError::MemoryOutOfBounds {
+                offset,
+                length,
+                memory_len,
+            } => {
+                let end = offset.saturating_add(*length);
+                write!(
+                    formatter,
+                    "guest memory range {offset}..{end} is outside the {memory_len}-byte linear memory"
+                )
+            }
+            WasmError::OffsetOverflow { offset, length } => write!(
+                formatter,
+                "guest memory offset {offset} plus length {length} overflows the address space"
+            ),
+            WasmError::BufferTooSmall { capacity, needed } => write!(
+                formatter,
+                "guest buffer holds {capacity} bytes but the answer needs at least {needed}"
+            ),
+            WasmError::CapabilityDenied {
+                capability,
+                call,
+                path,
+            } => write!(
+                formatter,
+                "PermissionError: {call} cannot access '{path}': requires the \"{}\" capability; run with {}",
+                capability.name(),
+                capability.flag()
+            ),
+            WasmError::PathRefused { reason, .. } => write!(formatter, "{reason}"),
+            WasmError::InvalidClock { reason } => {
+                write!(formatter, "wall clock value is not valid: {reason}")
+            }
+            WasmError::NoClock => {
+                write!(formatter, "the host has not supplied a wall clock")
+            }
+            WasmError::ClockOverflow => {
+                write!(formatter, "the host monotonic clock would overflow")
+            }
+            WasmError::Io(message) => write!(formatter, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for WasmError {}
+
+/// A bounds-checked window onto a module's linear memory for one host call.
+///
+/// Every structured binding takes one of these rather than a raw pointer, so
+/// the offset and length checks happen in one place before any byte is read or
+/// written. A zero-length slice is legal at any offset up to and including the
+/// end of memory, and is refused past the end — the same boundary a Rust slice
+/// has.
+#[derive(Debug)]
+pub struct HostMemory<'a> {
+    bytes: &'a mut [u8],
+}
+
+impl<'a> HostMemory<'a> {
+    /// Wraps the guest's linear memory for the duration of a host call.
+    pub fn new(bytes: &'a mut [u8]) -> Self {
+        Self { bytes }
+    }
+
+    /// How many bytes of linear memory this window covers.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Whether this window is empty.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn checked_range(&self, offset: u32, length: u32) -> Result<std::ops::Range<usize>, WasmError> {
+        let offset = offset as usize;
+        let length = length as usize;
+        if length > MAX_HOST_SLICE_BYTES {
+            return Err(WasmError::BufferTooLarge {
+                length,
+                limit: MAX_HOST_SLICE_BYTES,
+            });
+        }
+        let end = offset
+            .checked_add(length)
+            .ok_or(WasmError::OffsetOverflow { offset, length })?;
+        if end > self.bytes.len() {
+            return Err(WasmError::MemoryOutOfBounds {
+                offset,
+                length,
+                memory_len: self.bytes.len(),
+            });
+        }
+        Ok(offset..end)
+    }
+
+    /// The guest slice at `offset` for `length` bytes.
+    pub fn slice(&self, offset: u32, length: u32) -> Result<&[u8], WasmError> {
+        let range = self.checked_range(offset, length)?;
+        Ok(&self.bytes[range])
+    }
+
+    /// The writable guest slice at `offset` for `length` bytes.
+    pub fn slice_mut(&mut self, offset: u32, length: u32) -> Result<&mut [u8], WasmError> {
+        let range = self.checked_range(offset, length)?;
+        Ok(&mut self.bytes[range])
+    }
+
+    /// Copies `data` into guest memory at `offset`.
+    ///
+    /// The whole range is validated before the copy, so a refused write leaves
+    /// every byte of linear memory unchanged.
+    pub fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), WasmError> {
+        if data.len() > MAX_HOST_SLICE_BYTES {
+            return Err(WasmError::BufferTooLarge {
+                length: data.len(),
+                limit: MAX_HOST_SLICE_BYTES,
+            });
+        }
+        let length = u32::try_from(data.len()).map_err(|_| WasmError::BufferTooLarge {
+            length: data.len(),
+            limit: MAX_HOST_SLICE_BYTES,
+        })?;
+        let destination = self.slice_mut(offset, length)?;
+        destination.copy_from_slice(data);
+        Ok(())
+    }
+
+    /// Reads a little-endian `u32` from `offset`.
+    pub fn read_u32(&self, offset: u32) -> Result<u32, WasmError> {
+        let bytes = self.slice(offset, 4)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+}
+
+/// The structured WASI 0.2 stdio host adapter.
+///
+/// The bytes a component writes to stdout/stderr and reads from stdin live in
+/// this host-side adapter rather than in the module's output channel, so a test
+/// can assert each stream independently and a host can route each one on its
+/// own terms.
+#[derive(Clone, Debug, Default)]
+pub struct HostStdio {
+    stdin: Vec<u8>,
+    stdin_offset: usize,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl HostStdio {
+    /// An adapter with empty stdin and nothing written yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An adapter whose stdin will supply `stdin` when the guest reads it.
+    pub fn with_stdin(stdin: impl AsRef<[u8]>) -> Self {
+        let mut stdio = Self::default();
+        stdio.set_stdin(stdin);
+        stdio
+    }
+
+    /// Replaces stdin with `stdin` and rewinds it to the first byte.
+    pub fn set_stdin(&mut self, stdin: impl AsRef<[u8]>) {
+        self.stdin = stdin.as_ref().to_vec();
+        self.stdin_offset = 0;
+    }
+
+    /// Bytes the guest has written to stdout.
+    pub fn stdout(&self) -> &[u8] {
+        &self.stdout
+    }
+
+    /// Bytes the guest has written to stderr.
+    pub fn stderr(&self) -> &[u8] {
+        &self.stderr
+    }
+
+    /// How many stdin bytes have not been consumed yet.
+    pub fn stdin_remaining(&self) -> usize {
+        self.stdin.len().saturating_sub(self.stdin_offset)
+    }
+
+    /// Appends `bytes` to one stream, refusing to grow it past
+    /// [`MAX_OUTPUT_BYTES`].
+    ///
+    /// A refused append leaves the bytes already captured intact, so a guest
+    /// that loops over the limit keeps exactly the output that fitted.
+    fn append(stream: &mut Vec<u8>, bytes: &[u8], len: u32) -> Result<u32, WasmError> {
+        let length = stream.len().saturating_add(bytes.len());
+        if length > MAX_OUTPUT_BYTES {
+            return Err(WasmError::OutputTooLarge {
+                length,
+                limit: MAX_OUTPUT_BYTES,
+            });
+        }
+        stream.extend_from_slice(bytes);
+        Ok(len)
+    }
+
+    /// Writes the guest slice at `ptr`/`len` to stdout and returns bytes moved.
+    ///
+    /// The stream as a whole is bounded by [`MAX_OUTPUT_BYTES`]: a refused
+    /// write fails before appending and keeps everything captured before it.
+    pub fn write_stdout(
+        &mut self,
+        memory: &HostMemory<'_>,
+        ptr: u32,
+        len: u32,
+    ) -> Result<u32, WasmError> {
+        let bytes = memory.slice(ptr, len)?;
+        Self::append(&mut self.stdout, bytes, len)
+    }
+
+    /// Writes the guest slice at `ptr`/`len` to stderr and returns bytes moved.
+    ///
+    /// Bounded exactly like [`Self::write_stdout`].
+    pub fn write_stderr(
+        &mut self,
+        memory: &HostMemory<'_>,
+        ptr: u32,
+        len: u32,
+    ) -> Result<u32, WasmError> {
+        let bytes = memory.slice(ptr, len)?;
+        Self::append(&mut self.stderr, bytes, len)
+    }
+
+    /// Copies at most `len` of the remaining stdin into guest memory at `ptr`.
+    ///
+    /// Returns how many bytes were written: zero at end of input, including a
+    /// zero-length request, which must not consume anything.
+    pub fn read_stdin(
+        &mut self,
+        memory: &mut HostMemory<'_>,
+        ptr: u32,
+        len: u32,
+    ) -> Result<u32, WasmError> {
+        let destination = memory.slice_mut(ptr, len)?;
+        let available = self.stdin.len().saturating_sub(self.stdin_offset);
+        let count = available.min(destination.len());
+        destination[..count]
+            .copy_from_slice(&self.stdin[self.stdin_offset..self.stdin_offset + count]);
+        self.stdin_offset += count;
+        Ok(count as u32)
+    }
+}
+
+/// A WASI 0.2 wall-clock instant: seconds and nanoseconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WallClock {
+    seconds: u64,
+    nanoseconds: u32,
+}
+
+impl WallClock {
+    /// Builds an instant from its parts, refusing a fractional part that is a
+    /// whole second or more.
+    pub fn new(seconds: u64, nanoseconds: u32) -> Result<Self, WasmError> {
+        if nanoseconds >= 1_000_000_000 {
+            return Err(WasmError::InvalidClock {
+                reason: "nanoseconds must be below one second",
+            });
+        }
+        Ok(Self {
+            seconds,
+            nanoseconds,
+        })
+    }
+
+    /// Splits a host wall clock in Unix seconds into a WASI `datetime`.
+    ///
+    /// NaN, infinities, times before 1970 and values past what a `Duration`
+    /// can hold are refused cleanly rather than turning into a panic or a
+    /// wrapped timestamp.
+    pub fn from_unix_seconds(seconds: f64) -> Result<Self, WasmError> {
+        if !seconds.is_finite() {
+            return Err(WasmError::InvalidClock {
+                reason: "time is not finite",
+            });
+        }
+        if seconds < 0.0 {
+            return Err(WasmError::InvalidClock {
+                reason: "time is before the Unix epoch",
+            });
+        }
+        let duration = std::time::Duration::try_from_secs_f64(seconds).map_err(|_| {
+            WasmError::InvalidClock {
+                reason: "time is outside the representable range",
+            }
+        })?;
+        Self::new(duration.as_secs(), duration.subsec_nanos())
+    }
+
+    /// Whole seconds since the Unix epoch.
+    pub fn seconds(self) -> u64 {
+        self.seconds
+    }
+
+    /// Nanoseconds within the second, always below one billion.
+    pub fn nanoseconds(self) -> u32 {
+        self.nanoseconds
+    }
+
+    /// The canonical WASI 0.2 `datetime` record bytes.
+    pub fn to_le_bytes(self) -> [u8; WALL_CLOCK_BYTES] {
+        let mut bytes = [0u8; WALL_CLOCK_BYTES];
+        bytes[..8].copy_from_slice(&self.seconds.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.nanoseconds.to_le_bytes());
+        bytes
+    }
+}
+
+/// The structured WASI 0.2 clock host adapter.
+///
+/// It holds one host-supplied wall clock and one monotonic nanosecond counter.
+/// Neither reads the machine's clock implicitly: the host sets the wall time
+/// (so a test and a deterministic run get the instant they asked for) and
+/// advances the monotonic counter by known steps.
+#[derive(Clone, Debug, Default)]
+pub struct HostClock {
+    wall: Option<WallClock>,
+    monotonic_nanos: u64,
+}
+
+impl HostClock {
+    /// A clock with no wall time supplied yet and monotonic time at zero.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Installs a wall clock from Unix seconds, refusing invalid values.
+    pub fn set_wall_clock(&mut self, unix_seconds: f64) -> Result<WallClock, WasmError> {
+        let wall = WallClock::from_unix_seconds(unix_seconds)?;
+        self.wall = Some(wall);
+        Ok(wall)
+    }
+
+    /// Removes the wall clock, returning the adapter to "no clock supplied".
+    pub fn clear_wall_clock(&mut self) {
+        self.wall = None;
+    }
+
+    /// The installed wall clock, or [`WasmError::NoClock`].
+    pub fn wall_clock(&self) -> Result<WallClock, WasmError> {
+        self.wall.ok_or(WasmError::NoClock)
+    }
+
+    /// The wall clock as `seconds`/`nanoseconds`, written to guest memory.
+    pub fn write_wall_time(
+        &self,
+        memory: &mut HostMemory<'_>,
+        ptr: u32,
+    ) -> Result<WallClock, WasmError> {
+        let wall = self.wall_clock()?;
+        memory.write(ptr, &wall.to_le_bytes())?;
+        Ok(wall)
+    }
+
+    /// The resolution of the wall clock as a WASI `datetime`: one nanosecond.
+    pub fn wall_resolution(&self) -> WallClock {
+        WallClock {
+            seconds: 0,
+            nanoseconds: 1,
+        }
+    }
+
+    /// Current monotonic time in nanoseconds.
+    pub fn monotonic_now(&self) -> u64 {
+        self.monotonic_nanos
+    }
+
+    /// Advances the monotonic clock and returns the new value.
+    pub fn advance_monotonic(&mut self, nanos: u64) -> Result<u64, WasmError> {
+        let next = self
+            .monotonic_nanos
+            .checked_add(nanos)
+            .ok_or(WasmError::ClockOverflow)?;
+        self.monotonic_nanos = next;
+        Ok(next)
+    }
+
+    /// Writes the monotonic clock as a little-endian `u64` `instant`.
+    pub fn write_monotonic(&self, memory: &mut HostMemory<'_>, ptr: u32) -> Result<u64, WasmError> {
+        memory.write(ptr, &self.monotonic_nanos.to_le_bytes())?;
+        Ok(self.monotonic_nanos)
+    }
+}
+
+/// The structured WASI 0.2 filesystem host adapter.
+///
+/// Every operation checks the explicit [`Sandbox`] the adapter was built with.
+/// Unlike the CLI's compatibility mode — no flag means ambient authority — an
+/// adapter's default sandbox grants nothing, because a host embedding a
+/// component should have to say which paths it lends it.
+#[derive(Clone, Debug, Default)]
+pub struct HostFs {
+    sandbox: Sandbox,
+}
+
+impl HostFs {
+    /// A filesystem adapter granting exactly what `sandbox` grants.
+    pub fn new(sandbox: Sandbox) -> Self {
+        Self { sandbox }
+    }
+
+    /// The sandbox this adapter enforces.
+    pub fn sandbox(&self) -> &Sandbox {
+        &self.sandbox
+    }
+
+    /// The sandbox this adapter enforces, for granting a capability to a host
+    /// that is configured after it was built.
+    pub fn sandbox_mut(&mut self) -> &mut Sandbox {
+        &mut self.sandbox
+    }
+
+    fn check_read(&self, path: &str) -> Result<(), WasmError> {
+        match self
+            .sandbox
+            .check_read_call_refusal("wasi:filesystem/read", path)
+        {
+            Ok(()) => Ok(()),
+            Err(PathRefusal::Denied | PathRefusal::Outside(_)) => {
+                Err(WasmError::CapabilityDenied {
+                    capability: Capability::Read,
+                    call: "wasi:filesystem/read",
+                    path: path.to_string(),
+                })
+            }
+            Err(PathRefusal::Rejected(reason)) => Err(WasmError::PathRefused {
+                call: "wasi:filesystem/read",
+                path: path.to_string(),
+                reason,
+            }),
+        }
+    }
+
+    fn check_write(&self, path: &str) -> Result<(), WasmError> {
+        match self
+            .sandbox
+            .check_write_call_refusal("wasi:filesystem/write", path)
+        {
+            Ok(()) => Ok(()),
+            Err(PathRefusal::Denied | PathRefusal::Outside(_)) => {
+                Err(WasmError::CapabilityDenied {
+                    capability: Capability::Write,
+                    call: "wasi:filesystem/write",
+                    path: path.to_string(),
+                })
+            }
+            Err(PathRefusal::Rejected(reason)) => Err(WasmError::PathRefused {
+                call: "wasi:filesystem/write",
+                path: path.to_string(),
+                reason,
+            }),
+        }
+    }
+
+    /// Reads the whole file at `path` as bytes, bounded by
+    /// [`MAX_HOST_SLICE_BYTES`].
+    ///
+    /// The read stops one byte past the limit, so a huge file, a FIFO or a
+    /// device cannot make the host allocate an unbounded buffer; a file past
+    /// the limit is [`WasmError::FileTooLarge`].
+    pub fn read(&self, path: &str) -> Result<Vec<u8>, WasmError> {
+        self.check_read(path)?;
+        let bytes = crate::vfs::read_bytes_bounded(path, MAX_HOST_SLICE_BYTES)
+            .map_err(|error| WasmError::Io(format!("{path}: {error}")))?;
+        if bytes.len() > MAX_HOST_SLICE_BYTES {
+            return Err(WasmError::FileTooLarge {
+                length: bytes.len(),
+                limit: MAX_HOST_SLICE_BYTES,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Reads the file at `path` into the guest buffer at `ptr` with `capacity`.
+    ///
+    /// The capability is checked before the host filesystem is touched, the
+    /// declared guest buffer is bounds-checked before the file is read, and the
+    /// file is read through a `capacity`-bounded read (at most `capacity + 1`
+    /// bytes) so a file larger than the buffer is [`WasmError::BufferTooSmall`]
+    /// rather than a silently truncated read — or an allocation as large as the
+    /// file before the buffer can refuse it.
+    pub fn read_into(
+        &self,
+        path: &str,
+        memory: &mut HostMemory<'_>,
+        ptr: u32,
+        capacity: u32,
+    ) -> Result<u32, WasmError> {
+        self.check_read(path)?;
+        let _ = memory.slice(ptr, capacity)?;
+        let limit = capacity as usize;
+        let bytes = crate::vfs::read_bytes_bounded(path, limit)
+            .map_err(|error| WasmError::Io(format!("{path}: {error}")))?;
+        if bytes.len() > limit {
+            return Err(WasmError::BufferTooSmall {
+                capacity: limit,
+                needed: bytes.len(),
+            });
+        }
+        memory.write(ptr, &bytes)?;
+        Ok(bytes.len() as u32)
+    }
+
+    /// Writes `contents` to the file at `path` and returns the byte count.
+    pub fn write(&self, path: &str, contents: &[u8]) -> Result<u32, WasmError> {
+        self.check_write(path)?;
+        if contents.len() > MAX_HOST_SLICE_BYTES {
+            return Err(WasmError::BufferTooLarge {
+                length: contents.len(),
+                limit: MAX_HOST_SLICE_BYTES,
+            });
+        }
+        crate::vfs::write_bytes(path, contents)
+            .map_err(|error| WasmError::Io(format!("{path}: {error}")))?;
+        Ok(contents.len() as u32)
+    }
+
+    /// Writes the guest slice at `ptr`/`len` to the file at `path`.
+    pub fn write_from(
+        &self,
+        path: &str,
+        memory: &HostMemory<'_>,
+        ptr: u32,
+        len: u32,
+    ) -> Result<u32, WasmError> {
+        self.check_write(path)?;
+        let bytes = memory.slice(ptr, len)?;
+        crate::vfs::write_bytes(path, bytes)
+            .map_err(|error| WasmError::Io(format!("{path}: {error}")))?;
+        Ok(len)
+    }
+}
+
+/// The complete structured WASI 0.2 host bridge for one module instance.
+///
+/// It groups the stdio, clock and filesystem adapters a host drives against
+/// one linear-memory window. The default bridge has an empty sandbox and no
+/// wall clock: a component gets nothing until its host lends it.
+#[derive(Clone, Debug, Default)]
+pub struct WasiHost {
+    stdio: HostStdio,
+    clock: HostClock,
+    fs: HostFs,
+}
+
+impl WasiHost {
+    /// A host bridge whose filesystem grants exactly what `sandbox` grants.
+    pub fn new(sandbox: Sandbox) -> Self {
+        Self {
+            stdio: HostStdio::new(),
+            clock: HostClock::new(),
+            fs: HostFs::new(sandbox),
+        }
+    }
+
+    /// The stdio adapter.
+    pub fn stdio(&self) -> &HostStdio {
+        &self.stdio
+    }
+
+    /// The stdio adapter for reading stdin state or supplying guest input.
+    pub fn stdio_mut(&mut self) -> &mut HostStdio {
+        &mut self.stdio
+    }
+
+    /// The clock adapter.
+    pub fn clock(&self) -> &HostClock {
+        &self.clock
+    }
+
+    /// The clock adapter for setting the host wall time or advancing monotonic.
+    pub fn clock_mut(&mut self) -> &mut HostClock {
+        &mut self.clock
+    }
+
+    /// The filesystem adapter.
+    pub fn fs(&self) -> &HostFs {
+        &self.fs
+    }
+
+    /// The filesystem adapter, for granting a capability after the host was
+    /// built.
+    pub fn fs_mut(&mut self) -> &mut HostFs {
+        &mut self.fs
+    }
+}
+
+/// Writes `rendered` into the exported error channel and returns the refusal
+/// status `-1`. The caller holds [`run_lock`].
+fn bridge_message(rendered: &str) -> i32 {
+    host_error().set(rendered);
+    -1
+}
+
+/// Bridges a structured host failure onto the module's exported error channel.
+///
+/// Returns the C ABI's refusal status (`-1`) and leaves the rendered message
+/// where a host already reads failures (`rb_read_error`). What the run already
+/// wrote to the output channel is left untouched, matching `run_outcome`: a
+/// refusal must not look like a run that printed nothing when it printed bytes
+/// before failing. This is the one place a [`WasmError`] crosses from the
+/// structured adapter back to the `rb_*` transport.
+pub fn bridge_error(error: &WasmError) -> i32 {
+    let _run = run_lock();
+    bridge_message(&error.to_string())
+}
+
+/// The WASI version these bindings implement, by the same pointer-and-length
+/// pair as [`rb_version_ptr`] / [`rb_version_len`]. A `&'static str`, so the
+/// address is stable for the life of the module.
+#[no_mangle]
+pub extern "C" fn rb_wasi_version_ptr() -> *const u8 {
+    WASI_VERSION.as_ptr()
+}
+
+/// The byte length of [`rb_wasi_version_ptr`].
+#[no_mangle]
+pub extern "C" fn rb_wasi_version_len() -> i32 {
+    i32::try_from(WASI_VERSION.len()).unwrap_or(i32::MAX)
+}
+
+// ---------------------------------------------------------------------------
+// The `rb_wasi_*` C ABI shim set
+//
+// The structured adapters borrow a linear-memory window and carry a `Sandbox`,
+// which is a fine Rust library API and not something a C ABI can carry. These
+// exports are the same adapters over the transport the rest of the module
+// already speaks: plain pointers, `i32`/`u32` lengths, and the error channel
+// for a refusal. One process-global [`WasiHost`] sits behind [`run_lock`], so a
+// host that only sees the wasm exports can configure a component (grant
+// capabilities, supply stdin, set the wall clock) and then drive stdio, the
+// clock and the filesystem the same way `rb_run` drives a program.
+//
+// Every function that takes a host pointer has the same contract the rest of
+// the ABI has: the pointer names the number of bytes the matching length says,
+// and the bytes stay valid for the call. Every guest offset and length goes
+// through [`HostMemory`], so a bad range is a named [`WasmError`] in the error
+// channel, never a panic.
+// ---------------------------------------------------------------------------
+
+/// The process-global structured host the shim set drives.
+///
+/// A `Mutex` rather than a `RefCell` for the same reason the capture buffer is
+/// one: the module is compiled natively too, and `cargo test` calls these
+/// exports from parallel threads. The lock is always taken after [`run_lock`],
+/// which is what serialises a shim against a run and against another shim.
+///
+/// Every host pointer argument to these exports — a string, a linear-memory
+/// window, a capture destination, or the bridge message — must be non-null
+/// whatever its length or capacity: a null pointer is refused with `-1` before
+/// any slice is constructed or any channel is touched. A non-null pointer with
+/// length zero is a valid empty region.
+static WASI_HOST: OnceLock<Mutex<WasiHost>> = OnceLock::new();
+
+fn wasi_host() -> MutexGuard<'static, WasiHost> {
+    WASI_HOST
+        .get_or_init(|| Mutex::new(WasiHost::new(Sandbox::new())))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A host-supplied byte string, bounded before it is ever read.
+///
+/// A null pointer of any length, a negative length, or a length past
+/// [`MAX_HOST_SLICE_BYTES`] is refused without constructing the slice, so a
+/// host cannot ask the module to scan a range near 2 GiB. A non-null pointer
+/// with `len == 0` is an empty string.
+///
+/// # Safety
+///
+/// `ptr` must be non-null and point at `len` initialised bytes when `len` is
+/// positive.
+unsafe fn host_bytes<'a>(ptr: *const u8, len: i32) -> Result<&'a [u8], i32> {
+    if ptr.is_null() || len < 0 || len as usize > MAX_HOST_SLICE_BYTES {
+        return Err(-1);
+    }
+    Ok(if len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr, len as usize) }
+    })
+}
+
+/// A host-supplied UTF-8 string, copied out so it cannot alias the guest
+/// memory window it is passed beside.
+///
+/// The same null-pointer, negative-length and slice-limit rule as
+/// [`host_bytes`] applies.
+///
+/// # Safety
+///
+/// `ptr` must be non-null and point at `len` initialised bytes when `len` is
+/// positive.
+unsafe fn host_text(ptr: *const u8, len: i32) -> Result<String, i32> {
+    let bytes = unsafe { host_bytes(ptr, len) }?;
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|_| -1)
+}
+
+/// The guest linear-memory window one shim call borrows.
+///
+/// A null pointer of any length, a negative length, or a length past
+/// [`MAX_HOST_SLICE_BYTES`] is refused without constructing the slice, so a
+/// host cannot make the module accept a range larger than the host limit. A
+/// zero-length window is built from a dangling non-null pointer, so each call
+/// gets an independent empty region rather than a shared promoted `&mut []`.
+///
+/// # Safety
+///
+/// `memory` must be non-null and point at `memory_len` writable bytes when
+/// `memory_len` is positive.
+unsafe fn host_window<'a>(memory: *mut u8, memory_len: i32) -> Result<HostMemory<'a>, i32> {
+    if memory.is_null() || memory_len < 0 || memory_len as usize > MAX_HOST_SLICE_BYTES {
+        return Err(-1);
+    }
+    let bytes: &'a mut [u8] = if memory_len == 0 {
+        unsafe { std::slice::from_raw_parts_mut(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0) }
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(memory, memory_len as usize) }
+    };
+    Ok(HostMemory::new(bytes))
+}
+
+/// Copies one captured stream out, under the caller's [`run_lock`].
+///
+/// A null `dest` is refused with `-1` for every `cap`, matching the other host
+/// pointer arguments in this shim set. A negative `cap` is the length query
+/// and writes nothing; any other `cap` copies `min(cap, len)` bytes.
+///
+/// # Safety
+///
+/// `dest` must be non-null and point at `cap` writable bytes when `cap` is not
+/// negative.
+unsafe fn copy_stream(bytes: &[u8], dest: *mut u8, cap: i32) -> i32 {
+    if dest.is_null() {
+        return -1;
+    }
+    if cap < 0 {
+        return i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+    }
+    let count = (cap as usize).min(bytes.len());
+    if count > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, count) };
+    }
+    i32::try_from(count).unwrap_or(i32::MAX)
+}
+
+/// Resets the process-global structured host to an empty sandbox, no wall clock
+/// and empty streams, and returns `0`.
+///
+/// A host calls this before configuring a component, so one module instance can
+/// serve one run after another without inheriting the previous run's grants or
+/// stdin.
+#[no_mangle]
+pub extern "C" fn rb_wasi_reset() -> i32 {
+    let _run = run_lock();
+    *wasi_host() = WasiHost::new(Sandbox::new());
+    0
+}
+
+/// Grants one capability flag — `--allow-read[=path]`, `--allow-write[=path]`,
+/// `--allow-net` or `--allow-env` — to the process-global host's sandbox.
+///
+/// Returns `0`, or `-1` with the reason in the error channel.
+///
+/// # Safety
+///
+/// `flag` must point at `len` initialised bytes when `len` is positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_grant(flag: *const u8, len: i32) -> i32 {
+    let _run = run_lock();
+    let flag = match unsafe { host_text(flag, len) } {
+        Ok(flag) => flag,
+        Err(status) => return status,
+    };
+    match wasi_host().fs_mut().sandbox_mut().grant(&flag) {
+        Ok(()) => 0,
+        Err(message) => bridge_message(&message),
+    }
+}
+
+/// Replaces the host's stdin with `bytes` and rewinds it to the first byte.
+///
+/// Returns `0`, or `-1` for a null pointer, a negative length or a length past
+/// [`MAX_HOST_SLICE_BYTES`].
+///
+/// # Safety
+///
+/// `bytes` must be non-null and point at `len` initialised bytes when `len` is
+/// positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_set_stdin(bytes: *const u8, len: i32) -> i32 {
+    let _run = run_lock();
+    match unsafe { host_bytes(bytes, len) } {
+        Ok(bytes) => {
+            wasi_host().stdio_mut().set_stdin(bytes);
+            0
+        }
+        Err(status) => status,
+    }
+}
+
+/// How many bytes the host's stdout has captured.
+#[no_mangle]
+pub extern "C" fn rb_wasi_stdout_len() -> i32 {
+    let _run = run_lock();
+    i32::try_from(wasi_host().stdio().stdout().len()).unwrap_or(i32::MAX)
+}
+
+/// How many bytes the host's stderr has captured.
+#[no_mangle]
+pub extern "C" fn rb_wasi_stderr_len() -> i32 {
+    let _run = run_lock();
+    i32::try_from(wasi_host().stdio().stderr().len()).unwrap_or(i32::MAX)
+}
+
+/// How many stdin bytes the guest has not consumed yet.
+#[no_mangle]
+pub extern "C" fn rb_wasi_stdin_remaining() -> i32 {
+    let _run = run_lock();
+    i32::try_from(wasi_host().stdio().stdin_remaining()).unwrap_or(i32::MAX)
+}
+
+/// Copies captured stdout into `dest` and returns how many bytes went.
+///
+/// A negative `cap` asks only for the length and writes nothing; a null `dest`
+/// is `-1` for any `cap`, matching the rest of the `rb_wasi_*` exports.
+///
+/// # Safety
+///
+/// `dest` must be non-null and point at `cap` writable bytes when `cap` is not
+/// negative.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_read_stdout(dest: *mut u8, cap: i32) -> i32 {
+    let _run = run_lock();
+    unsafe { copy_stream(wasi_host().stdio().stdout(), dest, cap) }
+}
+
+/// Copies captured stderr into `dest` and returns how many bytes went.
+///
+/// See [`rb_wasi_read_stdout`] for the `cap` and null-pointer rules.
+///
+/// # Safety
+///
+/// `dest` must point at `cap` writable bytes when `cap` is not negative.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_read_stderr(dest: *mut u8, cap: i32) -> i32 {
+    let _run = run_lock();
+    unsafe { copy_stream(wasi_host().stdio().stderr(), dest, cap) }
+}
+
+/// Writes the guest slice at `ptr`/`len` in `memory`/`memory_len` to stdout.
+///
+/// Returns the number of bytes moved, or `-1` with a named message in the error
+/// channel for a range outside the window, a length past
+/// [`MAX_HOST_SLICE_BYTES`], or a stream past [`MAX_OUTPUT_BYTES`].
+///
+/// # Safety
+///
+/// `memory` must point at `memory_len` writable bytes when `memory_len` is
+/// positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_write_stdout(
+    memory: *mut u8,
+    memory_len: i32,
+    ptr: u32,
+    len: u32,
+) -> i32 {
+    let _run = run_lock();
+    let window = match unsafe { host_window(memory, memory_len) } {
+        Ok(window) => window,
+        Err(status) => return status,
+    };
+    match wasi_host().stdio_mut().write_stdout(&window, ptr, len) {
+        Ok(moved) => moved as i32,
+        Err(error) => bridge_message(&error.to_string()),
+    }
+}
+
+/// Writes the guest slice at `ptr`/`len` in `memory`/`memory_len` to stderr.
+///
+/// Bounded exactly like [`rb_wasi_write_stdout`].
+///
+/// # Safety
+///
+/// `memory` must point at `memory_len` writable bytes when `memory_len` is
+/// positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_write_stderr(
+    memory: *mut u8,
+    memory_len: i32,
+    ptr: u32,
+    len: u32,
+) -> i32 {
+    let _run = run_lock();
+    let window = match unsafe { host_window(memory, memory_len) } {
+        Ok(window) => window,
+        Err(status) => return status,
+    };
+    match wasi_host().stdio_mut().write_stderr(&window, ptr, len) {
+        Ok(moved) => moved as i32,
+        Err(error) => bridge_message(&error.to_string()),
+    }
+}
+
+/// Copies at most `len` of the remaining stdin into guest memory at `ptr`.
+///
+/// Returns how many bytes were written — zero at end of input, including a
+/// zero-length request — or `-1` for a range outside the window.
+///
+/// # Safety
+///
+/// `memory` must point at `memory_len` writable bytes when `memory_len` is
+/// positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_read_stdin(
+    memory: *mut u8,
+    memory_len: i32,
+    ptr: u32,
+    len: u32,
+) -> i32 {
+    let _run = run_lock();
+    let mut window = match unsafe { host_window(memory, memory_len) } {
+        Ok(window) => window,
+        Err(status) => return status,
+    };
+    match wasi_host().stdio_mut().read_stdin(&mut window, ptr, len) {
+        Ok(read) => read as i32,
+        Err(error) => bridge_message(&error.to_string()),
+    }
+}
+
+/// Installs the host wall clock, in Unix seconds, in the process-global host.
+///
+/// Returns `0`, or `-1` for a NaN, infinite, negative or out-of-range instant.
+#[no_mangle]
+pub extern "C" fn rb_wasi_set_wall_clock(seconds: f64) -> i32 {
+    let _run = run_lock();
+    match wasi_host().clock_mut().set_wall_clock(seconds) {
+        Ok(_) => 0,
+        Err(error) => bridge_message(&error.to_string()),
+    }
+}
+
+/// Removes the process-global host's wall clock, returning it to
+/// "no clock supplied".
+#[no_mangle]
+pub extern "C" fn rb_wasi_clear_wall_clock() {
+    let _run = run_lock();
+    wasi_host().clock_mut().clear_wall_clock();
+}
+
+/// Writes the host wall clock as a WASI `datetime` record at `ptr`.
+///
+/// Returns `0`, or `-1` with [`WasmError::NoClock`]'s message in the error
+/// channel when no clock is installed or the range is outside the window.
+///
+/// # Safety
+///
+/// `memory` must point at `memory_len` writable bytes when `memory_len` is
+/// positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_write_wall_time(
+    memory: *mut u8,
+    memory_len: i32,
+    ptr: u32,
+) -> i32 {
+    let _run = run_lock();
+    let mut window = match unsafe { host_window(memory, memory_len) } {
+        Ok(window) => window,
+        Err(status) => return status,
+    };
+    match wasi_host().clock().write_wall_time(&mut window, ptr) {
+        Ok(_) => 0,
+        Err(error) => bridge_message(&error.to_string()),
+    }
+}
+
+/// Writes the monotonic clock as a little-endian `u64` `instant` at `ptr`.
+///
+/// Returns `0`, or `-1` for a range outside the window.
+///
+/// # Safety
+///
+/// `memory` must point at `memory_len` writable bytes when `memory_len` is
+/// positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_write_monotonic(
+    memory: *mut u8,
+    memory_len: i32,
+    ptr: u32,
+) -> i32 {
+    let _run = run_lock();
+    let mut window = match unsafe { host_window(memory, memory_len) } {
+        Ok(window) => window,
+        Err(status) => return status,
+    };
+    match wasi_host().clock().write_monotonic(&mut window, ptr) {
+        Ok(_) => 0,
+        Err(error) => bridge_message(&error.to_string()),
+    }
+}
+
+/// Advances the monotonic clock by `nanos` and writes the new value at `ptr`.
+///
+/// The destination is validated before the counter moves, so a refused write
+/// leaves the clock unchanged. Returns `0`, or `-1` for a range outside the
+/// window or a `u64` overflow.
+///
+/// # Safety
+///
+/// `memory` must point at `memory_len` writable bytes when `memory_len` is
+/// positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_advance_monotonic(
+    memory: *mut u8,
+    memory_len: i32,
+    ptr: u32,
+    nanos: u64,
+) -> i32 {
+    let _run = run_lock();
+    let mut window = match unsafe { host_window(memory, memory_len) } {
+        Ok(window) => window,
+        Err(status) => return status,
+    };
+    if let Err(error) = window.slice_mut(ptr, 8) {
+        return bridge_message(&error.to_string());
+    }
+    let mut host = wasi_host();
+    let next = match host.clock_mut().advance_monotonic(nanos) {
+        Ok(next) => next,
+        Err(error) => return bridge_message(&error.to_string()),
+    };
+    match window.write(ptr, &next.to_le_bytes()) {
+        Ok(()) => 0,
+        Err(error) => bridge_message(&error.to_string()),
+    }
+}
+
+/// Reads the file at `path` into the guest buffer at `ptr` with `capacity`.
+///
+/// The capability check, the bounded read and the "the file did not fit" answer
+/// are [`HostFs::read_into`]'s; this only unpacks the C ABI arguments. Returns
+/// the number of bytes read, or `-1` with a named message in the error channel.
+///
+/// # Safety
+///
+/// `memory` must point at `memory_len` writable bytes when `memory_len` is
+/// positive; `path` must point at `path_len` initialised bytes when `path_len`
+/// is positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_fs_read(
+    memory: *mut u8,
+    memory_len: i32,
+    path: *const u8,
+    path_len: i32,
+    ptr: u32,
+    capacity: u32,
+) -> i32 {
+    let _run = run_lock();
+    let path = match unsafe { host_text(path, path_len) } {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let mut window = match unsafe { host_window(memory, memory_len) } {
+        Ok(window) => window,
+        Err(status) => return status,
+    };
+    match wasi_host()
+        .fs()
+        .read_into(&path, &mut window, ptr, capacity)
+    {
+        Ok(read) => read as i32,
+        Err(error) => bridge_message(&error.to_string()),
+    }
+}
+
+/// Writes the guest slice at `ptr`/`len` in `memory`/`memory_len` to `path`.
+///
+/// Returns the number of bytes written, or `-1` with a named message in the
+/// error channel for a denied capability or a range outside the window.
+///
+/// # Safety
+///
+/// `memory` must point at `memory_len` writable bytes when `memory_len` is
+/// positive; `path` must point at `path_len` initialised bytes when `path_len`
+/// is positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_wasi_fs_write(
+    memory: *mut u8,
+    memory_len: i32,
+    path: *const u8,
+    path_len: i32,
+    ptr: u32,
+    len: u32,
+) -> i32 {
+    let _run = run_lock();
+    let path = match unsafe { host_text(path, path_len) } {
+        Ok(path) => path,
+        Err(status) => return status,
+    };
+    let window = match unsafe { host_window(memory, memory_len) } {
+        Ok(window) => window,
+        Err(status) => return status,
+    };
+    match wasi_host().fs().write_from(&path, &window, ptr, len) {
+        Ok(written) => written as i32,
+        Err(error) => bridge_message(&error.to_string()),
+    }
+}
+
+/// The C ABI form of [`bridge_error`]: writes the host's UTF-8 message to the
+/// exported error channel and returns the refusal status `-1`.
+///
+/// A host that only sees the module's exports cannot construct a Rust
+/// [`WasmError`], so it hands over the message it rendered. As with
+/// [`bridge_error`], output already written before the refusal is left intact.
+/// A negative `len`, a null `message` of any length, or a length past
+/// [`MAX_HOST_SLICE_BYTES`] is refused without touching either channel: the
+/// slice is never constructed, so a caller cannot make the module scan a range
+/// near `i32::MAX` of memory the module does not own. A non-null, zero-length
+/// message intentionally writes an empty message, which clears the channel.
+/// Bytes that are not UTF-8 become a fixed message because the channel is text.
+///
+/// # Safety
+///
+/// `message` must be non-null and point at `len` initialised bytes when `len`
+/// is positive.
+#[no_mangle]
+pub unsafe extern "C" fn rb_bridge_error(message: *const u8, len: i32) -> i32 {
+    if message.is_null() || len < 0 || len as usize > MAX_HOST_SLICE_BYTES {
+        return -1;
+    }
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(message, len as usize) }
+    };
+    let rendered =
+        std::str::from_utf8(bytes).unwrap_or("the host error message is not valid UTF-8");
+    let _run = run_lock();
+    bridge_message(rendered)
 }
 
 #[cfg(test)]

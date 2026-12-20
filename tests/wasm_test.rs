@@ -2001,3 +2001,1442 @@ fn read_output() -> String {
 fn read_error() -> String {
     read_channel(wasm::rb_read_error)
 }
+
+// ---------------------------------------------------------------------------
+// Structured WASI 0.2 host adapters (src/wasm.rs)
+// ---------------------------------------------------------------------------
+
+/// Builds a sandbox from CLI capability flags. Every flag here is compiled into
+/// the test, so a parse failure is a bug in the test or the flag parser and
+/// must fail loudly rather than leave a half-granted sandbox.
+fn sandbox_with_flags(flags: &[String]) -> redblue::capability::Sandbox {
+    let mut sandbox = redblue::capability::Sandbox::new();
+    for flag in flags {
+        sandbox
+            .grant(flag)
+            .unwrap_or_else(|error| panic!("{flag} must be a valid capability flag: {error}"));
+    }
+    sandbox
+}
+
+#[test]
+fn wasi_host_binds_stdio_clock_and_fs_adapters() {
+    let dir = temp_dir("wasi_host_bindings");
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let sandbox = sandbox_with_flags(&[
+        format!("--allow-read={root}"),
+        format!("--allow-write={root}"),
+    ]);
+    let mut host = wasm::WasiHost::new(sandbox);
+    host.stdio_mut().set_stdin("stdin bytes");
+    host.clock_mut()
+        .set_wall_clock(1_700_000_000.25)
+        .expect("a finite non-negative wall clock must be accepted");
+    assert_eq!(
+        host.clock_mut().advance_monotonic(250).expect("advance"),
+        250
+    );
+
+    let mut memory = vec![0u8; 256];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    guest
+        .write(0, b"hello\n")
+        .expect("guest memory is writable");
+    assert_eq!(
+        host.stdio_mut()
+            .write_stdout(&guest, 0, 6)
+            .expect("stdout binding must accept an in-bounds slice"),
+        6
+    );
+    assert_eq!(host.stdio().stdout(), b"hello\n");
+
+    guest.write(8, b"err!").expect("guest memory is writable");
+    assert_eq!(
+        host.stdio_mut()
+            .write_stderr(&guest, 8, 4)
+            .expect("stderr binding must accept an in-bounds slice"),
+        4
+    );
+    assert_eq!(host.stdio().stderr(), b"err!");
+
+    assert_eq!(
+        host.stdio_mut()
+            .read_stdin(&mut guest, 16, 11)
+            .expect("stdin binding must fill the guest buffer"),
+        11
+    );
+    assert_eq!(
+        guest.slice(16, 11).expect("stdin bytes are in memory"),
+        b"stdin bytes"
+    );
+    assert_eq!(
+        host.stdio_mut()
+            .read_stdin(&mut guest, 16, 11)
+            .expect("an exhausted stdin is zero, not an error"),
+        0
+    );
+
+    let wall = host
+        .clock()
+        .write_wall_time(&mut guest, 40)
+        .expect("a set clock must write its datetime record");
+    assert_eq!(
+        (wall.seconds(), wall.nanoseconds()),
+        (1_700_000_000, 250_000_000)
+    );
+    let wall_bytes = guest
+        .slice(40, wasm::WALL_CLOCK_BYTES as u32)
+        .expect("wall record is inside memory");
+    assert_eq!(&wall_bytes[..8], &1_700_000_000u64.to_le_bytes());
+    assert_eq!(&wall_bytes[8..12], &250_000_000u32.to_le_bytes());
+    assert_eq!(&wall_bytes[12..], &[0u8; 4], "canonical padding is zero");
+
+    let monotonic = host
+        .clock()
+        .write_monotonic(&mut guest, 64)
+        .expect("monotonic instant must write");
+    assert_eq!(monotonic, 250);
+    assert_eq!(
+        guest.slice(64, 8).expect("instant is u64"),
+        &250u64.to_le_bytes()
+    );
+
+    guest
+        .write(72, b"from guest")
+        .expect("guest memory is writable");
+    let path = format!("{root}/guest.bin");
+    assert_eq!(
+        host.fs()
+            .write_from(&path, &guest, 72, 10)
+            .expect("granted write must land"),
+        10
+    );
+    let mut target = [0u8; 16];
+    let read = {
+        let mut out = wasm::HostMemory::new(&mut target);
+        let read = host
+            .fs()
+            .read_into(&path, &mut out, 0, 16)
+            .expect("granted read must return the bytes");
+        assert_eq!(out.slice(0, 10).expect("read bytes"), b"from guest");
+        read
+    };
+    assert_eq!(read, 10);
+    assert_eq!(std::fs::read(&path).expect("file exists"), b"from guest");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_zero_length_slices_are_accepted_only_inside_memory() {
+    let mut memory = [1u8, 2, 3];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    assert_eq!(guest.slice(0, 0).expect("zero at start"), &[] as &[u8]);
+    assert_eq!(guest.slice(3, 0).expect("zero at end"), &[] as &[u8]);
+    assert_eq!(
+        guest.slice(4, 0),
+        Err(wasm::WasmError::MemoryOutOfBounds {
+            offset: 4,
+            length: 0,
+            memory_len: 3,
+        }),
+        "a zero-length slice past the end is still out of bounds"
+    );
+    assert_eq!(
+        guest.slice_mut(4, 0).map(|slice| slice.len()),
+        Err(wasm::WasmError::MemoryOutOfBounds {
+            offset: 4,
+            length: 0,
+            memory_len: 3,
+        })
+    );
+
+    let mut stdio = wasm::HostStdio::new();
+    assert_eq!(
+        stdio
+            .write_stdout(&guest, 3, 0)
+            .expect("zero at the end is valid"),
+        0
+    );
+    assert!(stdio.stdout().is_empty());
+
+    let mut stdio = wasm::HostStdio::with_stdin("abc");
+    assert_eq!(
+        stdio
+            .read_stdin(&mut guest, 0, 0)
+            .expect("zero-length read is valid"),
+        0
+    );
+    assert_eq!(
+        stdio.stdin_remaining(),
+        3,
+        "a zero-length read must not consume stdin"
+    );
+
+    let dir = temp_dir("wasi_zero_length");
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let sandbox = sandbox_with_flags(&[
+        format!("--allow-read={root}"),
+        format!("--allow-write={root}"),
+    ]);
+    let fs = wasm::HostFs::new(sandbox);
+    let path = format!("{root}/empty.bin");
+    assert_eq!(
+        fs.write_from(&path, &guest, 3, 0)
+            .expect("zero-length write is valid at the end of memory"),
+        0
+    );
+    assert_eq!(std::fs::read(&path).expect("file exists"), b"");
+    let mut empty = [];
+    let mut out = wasm::HostMemory::new(&mut empty);
+    assert_eq!(
+        fs.read_into(&path, &mut out, 0, 0)
+            .expect("empty file fits a zero-capacity buffer"),
+        0
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_oversized_lengths_and_invalid_offsets_fail_with_named_wasm_errors() {
+    let mut memory = [0u8; 8];
+    let guest = wasm::HostMemory::new(&mut memory);
+    let too_large = wasm::MAX_HOST_SLICE_BYTES + 1;
+    let error = guest
+        .slice(0, too_large as u32)
+        .expect_err("an oversized length must be refused even inside memory");
+    assert_eq!(
+        error,
+        wasm::WasmError::BufferTooLarge {
+            length: too_large,
+            limit: wasm::MAX_HOST_SLICE_BYTES,
+        }
+    );
+    assert_eq!(error.wasi_code(), "overflow");
+    assert!(
+        error.to_string().contains("limit"),
+        "the refusal must name the limit, got: {error}"
+    );
+
+    let out_of_bounds = guest
+        .slice(6, 3)
+        .expect_err("an offset past memory must be refused");
+    assert_eq!(
+        out_of_bounds,
+        wasm::WasmError::MemoryOutOfBounds {
+            offset: 6,
+            length: 3,
+            memory_len: 8,
+        }
+    );
+    assert_eq!(out_of_bounds.wasi_code(), "invalid");
+    assert!(
+        out_of_bounds.to_string().contains("outside"),
+        "the refusal must name the fault, got: {out_of_bounds}"
+    );
+
+    let mut memory = [0u8; 4];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    let big = vec![0u8; wasm::MAX_HOST_SLICE_BYTES + 1];
+    let error = guest
+        .write(0, &big)
+        .expect_err("an oversized write must be refused");
+    assert_eq!(
+        error,
+        wasm::WasmError::BufferTooLarge {
+            length: big.len(),
+            limit: wasm::MAX_HOST_SLICE_BYTES,
+        }
+    );
+    assert_eq!(
+        guest.slice(0, 4).expect("memory is readable"),
+        &[0u8; 4],
+        "a refused write must not modify linear memory"
+    );
+
+    let error = guest
+        .write(2, &[1, 2, 3, 4])
+        .expect_err("a write crossing the end must be refused");
+    assert_eq!(
+        error,
+        wasm::WasmError::MemoryOutOfBounds {
+            offset: 2,
+            length: 4,
+            memory_len: 4,
+        }
+    );
+    assert_eq!(
+        guest.slice(0, 4).expect("memory is readable"),
+        &[0u8; 4],
+        "a refused write must not partially copy"
+    );
+
+    let mut memory = [1u8; 4];
+    let guest = wasm::HostMemory::new(&mut memory);
+    let mut stdio = wasm::HostStdio::new();
+    let error = stdio
+        .write_stdout(&guest, 0, too_large as u32)
+        .expect_err("an oversized stdout length must be refused");
+    assert_eq!(
+        error,
+        wasm::WasmError::BufferTooLarge {
+            length: too_large,
+            limit: wasm::MAX_HOST_SLICE_BYTES,
+        }
+    );
+    assert!(
+        stdio.stdout().is_empty(),
+        "a refused stdout write must capture nothing"
+    );
+}
+
+#[test]
+fn edge_repeated_stdout_and_stderr_writes_past_the_limit_keep_what_fitted() {
+    let limit = wasm::MAX_OUTPUT_BYTES;
+    let mut memory = vec![0u8; limit];
+    memory[0] = 0x41;
+    memory[limit - 1] = 0x5A;
+    let guest = wasm::HostMemory::new(&mut memory);
+    let mut stdio = wasm::HostStdio::new();
+
+    assert_eq!(
+        stdio
+            .write_stdout(&guest, 0, limit as u32)
+            .expect("exactly the output limit fits"),
+        limit as u32
+    );
+    let error = stdio
+        .write_stdout(&guest, 0, 1)
+        .expect_err("a write past the output limit must be refused");
+    assert_eq!(
+        error,
+        wasm::WasmError::OutputTooLarge {
+            length: limit + 1,
+            limit,
+        }
+    );
+    assert_eq!(error.wasi_code(), "overflow");
+    assert!(
+        error.to_string().contains("captured output"),
+        "the refusal must name the bounded stream, got: {error}"
+    );
+    assert_eq!(
+        stdio.stdout().len(),
+        limit,
+        "a refused write must not grow the captured output"
+    );
+    assert_eq!(stdio.stdout()[0], 0x41);
+    assert_eq!(stdio.stdout()[limit - 1], 0x5A);
+
+    assert_eq!(
+        stdio
+            .write_stderr(&guest, 0, limit as u32)
+            .expect("exactly the output limit fits stderr too"),
+        limit as u32
+    );
+    let error = stdio
+        .write_stderr(&guest, 0, 1)
+        .expect_err("a stderr write past the output limit must be refused");
+    assert_eq!(
+        error,
+        wasm::WasmError::OutputTooLarge {
+            length: limit + 1,
+            limit,
+        }
+    );
+    assert_eq!(
+        stdio.stderr().len(),
+        limit,
+        "a refused stderr write must not grow the captured output"
+    );
+    assert_eq!(stdio.stderr()[0], 0x41);
+    assert_eq!(stdio.stderr()[limit - 1], 0x5A);
+}
+
+#[test]
+fn edge_fs_and_clock_bindings_refuse_bad_ranges_without_touching_state() {
+    let dir = temp_dir("wasi_bad_ranges");
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let sandbox = sandbox_with_flags(&[
+        format!("--allow-read={root}"),
+        format!("--allow-write={root}"),
+    ]);
+    let fs = wasm::HostFs::new(sandbox);
+    let path = format!("{root}/guard.bin");
+    std::fs::write(&path, b"guard").expect("fixture file");
+
+    let mut memory = [0xAAu8; 8];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+
+    let oversized = wasm::MAX_HOST_SLICE_BYTES + 1;
+    let error = fs
+        .write_from(&path, &guest, 0, oversized as u32)
+        .expect_err("an oversized write slice must be refused");
+    assert_eq!(
+        error,
+        wasm::WasmError::BufferTooLarge {
+            length: oversized,
+            limit: wasm::MAX_HOST_SLICE_BYTES,
+        }
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("fixture still exists"),
+        b"guard",
+        "an oversized write must not alter the file"
+    );
+
+    let error = fs
+        .write_from(&path, &guest, 6, 4)
+        .expect_err("an out-of-bounds write slice must be refused");
+    assert_eq!(
+        error,
+        wasm::WasmError::MemoryOutOfBounds {
+            offset: 6,
+            length: 4,
+            memory_len: 8,
+        }
+    );
+    assert_eq!(
+        std::fs::read(&path).expect("fixture still exists"),
+        b"guard",
+        "an out-of-bounds write must not alter the file"
+    );
+
+    let error = fs
+        .read_into(&path, &mut guest, 0, oversized as u32)
+        .expect_err("an oversized read capacity must be refused");
+    assert_eq!(
+        error,
+        wasm::WasmError::BufferTooLarge {
+            length: oversized,
+            limit: wasm::MAX_HOST_SLICE_BYTES,
+        }
+    );
+    assert_eq!(
+        guest.slice(0, 8).expect("memory is readable"),
+        &[0xAA; 8],
+        "an oversized read capacity must leave guest memory untouched"
+    );
+
+    let error = fs
+        .read_into(&path, &mut guest, 6, 4)
+        .expect_err("an out-of-bounds read buffer must be refused");
+    assert_eq!(
+        error,
+        wasm::WasmError::MemoryOutOfBounds {
+            offset: 6,
+            length: 4,
+            memory_len: 8,
+        }
+    );
+    assert_eq!(
+        guest.slice(0, 8).expect("memory is readable"),
+        &[0xAA; 8],
+        "an out-of-bounds read must leave guest memory untouched"
+    );
+
+    let mut clock = wasm::HostClock::new();
+    clock
+        .set_wall_clock(1_700_000_000.0)
+        .expect("a valid clock installs");
+    let mut clock_memory = [0xAAu8; 8];
+    let mut clock_guest = wasm::HostMemory::new(&mut clock_memory);
+    let error = clock
+        .write_wall_time(&mut clock_guest, 0)
+        .expect_err("a wall-clock record must not cross the end of memory");
+    assert_eq!(
+        error,
+        wasm::WasmError::MemoryOutOfBounds {
+            offset: 0,
+            length: wasm::WALL_CLOCK_BYTES,
+            memory_len: 8,
+        }
+    );
+    assert_eq!(
+        clock_guest.slice(0, 8).expect("memory is readable"),
+        &[0xAA; 8],
+        "a refused wall-clock write must leave guest memory untouched"
+    );
+    assert!(
+        clock.wall_clock().is_ok(),
+        "a refused memory write must leave the installed clock alone"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_capability_denial_inside_the_wasm_host_refuses_read_and_write() {
+    let dir = temp_dir("wasi_capability_denied");
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let path = format!("{root}/secret.txt");
+    std::fs::write(&path, "secret").expect("fixture file");
+
+    let mut memory = vec![0u8; 32];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    guest
+        .write(0, b"overwrite")
+        .expect("guest memory is writable");
+
+    let denied = wasm::HostFs::new(redblue::capability::Sandbox::new());
+    let denied_write = denied
+        .write_from(&path, &guest, 0, 9)
+        .expect_err("writing must require the write capability");
+    assert_eq!(
+        denied_write,
+        wasm::WasmError::CapabilityDenied {
+            capability: redblue::capability::Capability::Write,
+            call: "wasi:filesystem/write",
+            path: path.clone(),
+        }
+    );
+    assert_eq!(denied_write.wasi_code(), "access");
+    assert!(
+        denied_write.to_string().contains("PermissionError"),
+        "a denial must name itself, got: {denied_write}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("fixture still exists"),
+        "secret",
+        "a denied write must not alter the file"
+    );
+
+    let denied_read = denied
+        .read_into(&path, &mut guest, 0, 32)
+        .expect_err("reading must require the read capability");
+    assert_eq!(
+        denied_read,
+        wasm::WasmError::CapabilityDenied {
+            capability: redblue::capability::Capability::Read,
+            call: "wasi:filesystem/read",
+            path: path.clone(),
+        }
+    );
+    assert_eq!(
+        guest.slice(0, 9).expect("memory intact"),
+        b"overwrite",
+        "a denied read must not touch guest memory"
+    );
+    assert!(
+        denied_read.to_string().contains("PermissionError")
+            && denied_read.to_string().contains("\"read\"")
+            && denied_read.to_string().contains("--allow-read"),
+        "the denial must name the read capability, got: {denied_read}"
+    );
+
+    let read_only = wasm::HostFs::new(sandbox_with_flags(&[format!("--allow-read={root}")]));
+    let outside_dir = temp_dir("wasi_capability_outside");
+    let outside_path = outside_dir.join("other.txt");
+    std::fs::write(&outside_path, "outside").expect("outside fixture");
+    let outside = outside_path.to_string_lossy().replace('\\', "/");
+    let refused = read_only
+        .read_into(&outside, &mut guest, 0, 32)
+        .expect_err("a path outside the scoped grant must be denied");
+    assert_eq!(
+        refused,
+        wasm::WasmError::CapabilityDenied {
+            capability: redblue::capability::Capability::Read,
+            call: "wasi:filesystem/read",
+            path: outside,
+        }
+    );
+
+    let mut inside_memory = [0u8; 16];
+    let mut inside_guest = wasm::HostMemory::new(&mut inside_memory);
+    assert_eq!(
+        read_only
+            .read_into(&path, &mut inside_guest, 0, 16)
+            .expect("a path inside the grant must be readable"),
+        6
+    );
+    assert_eq!(inside_guest.slice(0, 6).expect("read bytes"), b"secret");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&outside_dir);
+}
+
+#[test]
+fn edge_scoped_grant_refuses_parent_dir_with_actionable_reason() {
+    let dir = temp_dir("wasi_scoped_parent_dir");
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let inside = format!("{root}/secret.txt");
+    std::fs::write(&inside, "secret").expect("fixture file");
+    let traversal = format!("{root}/nested/../secret.txt");
+    let sandbox = sandbox_with_flags(&[
+        format!("--allow-read={root}"),
+        format!("--allow-write={root}"),
+    ]);
+    let fs = wasm::HostFs::new(sandbox);
+
+    let mut memory = [0u8; 32];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    guest
+        .write(0, b"overwrite")
+        .expect("guest memory is writable");
+
+    let read_error = fs
+        .read_into(&traversal, &mut guest, 0, 32)
+        .expect_err("a `..` segment must be refused even under a scoped read grant");
+    assert!(
+        matches!(read_error, wasm::WasmError::PathRefused { .. }),
+        "the `..` guard must stay a path refusal, not a missing capability, got: {read_error:?}"
+    );
+    assert_eq!(read_error.wasi_code(), "access");
+    let read_message = read_error.to_string();
+    assert!(
+        read_message.contains("never accepts a '..' segment"),
+        "the refusal must explain the scoped-grant `..` rule, got: {read_message}"
+    );
+    assert!(
+        read_message.contains("name the file inside the granted directory"),
+        "the refusal must keep its actionable hint, got: {read_message}"
+    );
+    assert!(
+        !read_message.contains("requires the \"read\" capability"),
+        "a held capability must not be reported as missing, got: {read_message}"
+    );
+    assert_eq!(
+        guest.slice(0, 9).expect("memory intact"),
+        b"overwrite",
+        "a refused read must leave guest memory untouched"
+    );
+
+    let read_direct = fs
+        .read(&traversal)
+        .expect_err("a direct read through the same grant must also be refused");
+    assert!(matches!(read_direct, wasm::WasmError::PathRefused { .. }));
+    assert!(
+        read_direct
+            .to_string()
+            .contains("never accepts a '..' segment"),
+        "a direct read must keep the same explanation, got: {read_direct}"
+    );
+
+    let write_error = fs
+        .write_from(&traversal, &guest, 0, 9)
+        .expect_err("a `..` segment must be refused even under a scoped write grant");
+    assert!(
+        matches!(write_error, wasm::WasmError::PathRefused { .. }),
+        "a refused write must preserve the scoped path explanation, got: {write_error:?}"
+    );
+    assert!(
+        write_error
+            .to_string()
+            .contains("never accepts a '..' segment"),
+        "the write refusal must keep the `..` explanation, got: {write_error}"
+    );
+    assert_eq!(
+        std::fs::read(&inside).expect("fixture still exists"),
+        b"secret",
+        "a refused write must not touch the target file"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_invalid_clock_values_and_a_missing_wall_clock_are_named_errors() {
+    let mut clock = wasm::HostClock::new();
+    assert_eq!(clock.wall_clock(), Err(wasm::WasmError::NoClock));
+    assert_eq!(wasm::WasmError::NoClock.wasi_code(), "io");
+
+    let mut memory = [0u8; wasm::WALL_CLOCK_BYTES];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    assert_eq!(
+        clock.write_wall_time(&mut guest, 0),
+        Err(wasm::WasmError::NoClock)
+    );
+    assert_eq!(
+        guest
+            .slice(0, wasm::WALL_CLOCK_BYTES as u32)
+            .expect("memory is readable"),
+        &[0u8; wasm::WALL_CLOCK_BYTES],
+        "a missing clock must not write a datetime"
+    );
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+        let error = clock
+            .set_wall_clock(bad)
+            .expect_err("an invalid wall clock must be refused");
+        assert!(
+            matches!(error, wasm::WasmError::InvalidClock { .. }),
+            "{bad} must map to InvalidClock, got {error:?}"
+        );
+        assert_eq!(error.wasi_code(), "invalid");
+        assert_eq!(
+            clock.wall_clock(),
+            Err(wasm::WasmError::NoClock),
+            "a refused clock must not be installed"
+        );
+    }
+
+    assert!(
+        matches!(
+            wasm::WallClock::new(1, 1_000_000_000),
+            Err(wasm::WasmError::InvalidClock { .. })
+        ),
+        "a nanosecond count of one whole second must be refused"
+    );
+    assert_eq!(
+        wasm::WallClock::new(0, 999_999_999)
+            .expect("the largest fractional part is valid")
+            .nanoseconds(),
+        999_999_999
+    );
+
+    let epoch = clock
+        .set_wall_clock(0.0)
+        .expect("the epoch is a valid clock");
+    assert_eq!((epoch.seconds(), epoch.nanoseconds()), (0, 0));
+    assert_eq!(
+        clock.advance_monotonic(u64::MAX),
+        Ok(u64::MAX),
+        "the monotonic boundary is reachable"
+    );
+    let overflow = clock
+        .advance_monotonic(1)
+        .expect_err("monotonic overflow must be refused");
+    assert_eq!(overflow, wasm::WasmError::ClockOverflow);
+    assert_eq!(overflow.wasi_code(), "overflow");
+    assert_eq!(
+        clock.monotonic_now(),
+        u64::MAX,
+        "a failed advance must leave the clock alone"
+    );
+}
+
+#[test]
+fn edge_short_guest_buffers_and_missing_files_map_to_named_wasm_errors() {
+    let dir = temp_dir("wasi_short_buffer");
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let sandbox = sandbox_with_flags(&[
+        format!("--allow-read={root}"),
+        format!("--allow-write={root}"),
+    ]);
+    let fs = wasm::HostFs::new(sandbox);
+    let path = format!("{root}/five.bin");
+    std::fs::write(&path, b"hello").expect("fixture file");
+
+    let mut memory = [0xAAu8; 8];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    let error = fs
+        .read_into(&path, &mut guest, 0, 4)
+        .expect_err("four bytes cannot hold five");
+    assert_eq!(
+        error,
+        wasm::WasmError::BufferTooSmall {
+            capacity: 4,
+            needed: 5,
+        }
+    );
+    assert_eq!(error.wasi_code(), "invalid");
+    assert!(
+        error.to_string().contains('5'),
+        "the refusal must name the needed size, got: {error}"
+    );
+    assert_eq!(
+        guest.slice(0, 8).expect("memory is readable"),
+        &[0xAA; 8],
+        "a short buffer must leave memory untouched"
+    );
+
+    let missing = format!("{root}/missing.bin");
+    let io_error = fs
+        .read(&missing)
+        .expect_err("a missing file is an I/O failure");
+    assert!(matches!(io_error, wasm::WasmError::Io(_)));
+    assert_eq!(io_error.wasi_code(), "io");
+    assert!(
+        io_error.to_string().contains(&missing),
+        "an I/O error must name the path, got: {io_error}"
+    );
+
+    let unicode_path = format!("{root}/naïve-😀.bin");
+    let text = "héllo 世界";
+    assert_eq!(
+        fs.write(&unicode_path, text.as_bytes())
+            .expect("unicode path and content must write"),
+        text.len() as u32
+    );
+    assert_eq!(
+        fs.read(&unicode_path)
+            .expect("unicode path and content must read back"),
+        text.as_bytes()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_stdin_read_consumes_once_and_leaves_the_rest_of_the_slice_alone() {
+    let mut memory = [0xCCu8; 6];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    let mut stdio = wasm::HostStdio::with_stdin("abc");
+    assert_eq!(
+        stdio
+            .read_stdin(&mut guest, 0, 0)
+            .expect("zero-length read is valid"),
+        0
+    );
+    assert_eq!(stdio.stdin_remaining(), 3);
+    assert_eq!(
+        stdio
+            .read_stdin(&mut guest, 0, 2)
+            .expect("a partial read returns what is available"),
+        2
+    );
+    assert_eq!(guest.slice(0, 2).expect("read bytes"), b"ab");
+    assert_eq!(
+        stdio
+            .read_stdin(&mut guest, 2, 4)
+            .expect("the last byte fits"),
+        1
+    );
+    assert_eq!(guest.slice(0, 2).expect("read bytes"), b"ab");
+    assert_eq!(
+        guest.slice(2, 2).expect("read bytes"),
+        b"c\xCC",
+        "only the byte the read returned may be written"
+    );
+    assert_eq!(
+        stdio
+            .read_stdin(&mut guest, 0, 5)
+            .expect("exhausted stdin returns zero"),
+        0
+    );
+    assert_eq!(
+        stdio.read_stdin(&mut guest, 7, 0),
+        Err(wasm::WasmError::MemoryOutOfBounds {
+            offset: 7,
+            length: 0,
+            memory_len: 6,
+        })
+    );
+}
+
+#[test]
+fn edge_bridge_error_writes_the_message_to_the_exported_channel() {
+    let _channels = host_channels();
+    let source = "print \"kept\"\nset x to 1 / 0\n";
+    unsafe {
+        let input = wasm::rb_alloc(source.len() as i32);
+        assert!(!input.is_null(), "rb_alloc returned null");
+        std::ptr::copy_nonoverlapping(source.as_ptr(), input, source.len());
+
+        let status = wasm::rb_run(input, source.len() as i32);
+        assert_eq!(status, 1, "a division by zero must fail the run");
+        assert_eq!(
+            read_output(),
+            "kept",
+            "the run's output channel holds what was printed before the failure"
+        );
+        assert_eq!(wasm::rb_release(input.cast_const()), 0);
+    }
+
+    let error = wasm::WasmError::MemoryOutOfBounds {
+        offset: 9,
+        length: 4,
+        memory_len: 8,
+    };
+    assert_eq!(wasm::bridge_error(&error), -1);
+    let message = read_error();
+    assert!(
+        message.contains("outside") && message.contains("9..13"),
+        "the channel must carry the rendered error, got: {message}"
+    );
+    assert_eq!(
+        read_output(),
+        "kept",
+        "a bridged refusal must keep output written before it, like a failed run"
+    );
+
+    assert_eq!(
+        wasm::WasmError::BufferTooLarge {
+            length: 9,
+            limit: 8,
+        }
+        .wasi_code(),
+        "overflow"
+    );
+    assert_eq!(
+        wasm::WasmError::OffsetOverflow {
+            offset: usize::MAX,
+            length: 1,
+        }
+        .wasi_code(),
+        "overflow"
+    );
+    assert_eq!(wasm::WasmError::Io("closed".to_string()).wasi_code(), "io");
+}
+
+#[test]
+fn edge_bounded_fs_reads_refuse_oversized_files_without_reading_them_all() {
+    let dir = temp_dir("wasi_bounded_fs_reads");
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let sandbox = sandbox_with_flags(&[
+        format!("--allow-read={root}"),
+        format!("--allow-write={root}"),
+    ]);
+    let fs = wasm::HostFs::new(sandbox);
+
+    let small = format!("{root}/sixty-four.bin");
+    std::fs::write(&small, [0x42u8; 64]).expect("fixture file");
+    let mut memory = [0xAAu8; 16];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    let error = fs
+        .read_into(&small, &mut guest, 0, 8)
+        .expect_err("a 64-byte file cannot fit an 8-byte buffer");
+    assert_eq!(
+        error,
+        wasm::WasmError::BufferTooSmall {
+            capacity: 8,
+            needed: 9,
+        },
+        "the bounded read stops one byte past the buffer, not at the file's size"
+    );
+    assert_eq!(
+        guest.slice(0, 16).expect("memory is readable"),
+        &[0xAA; 16],
+        "a refused bounded read must leave guest memory untouched"
+    );
+
+    let limit = wasm::MAX_HOST_SLICE_BYTES;
+    let huge = format!("{root}/huge.bin");
+    std::fs::write(&huge, vec![0x55u8; limit + 1]).expect("oversized fixture file");
+
+    let error = fs
+        .read(&huge)
+        .expect_err("a file past the host slice limit must be refused");
+    assert_eq!(
+        error,
+        wasm::WasmError::FileTooLarge {
+            length: limit + 1,
+            limit,
+        }
+    );
+    assert_eq!(error.wasi_code(), "file-too-large");
+    assert!(
+        error.to_string().contains("larger than"),
+        "the refusal must say the file is too large, got: {error}"
+    );
+
+    let mut memory = [0xAAu8; 16];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    let error = fs
+        .read_into(&huge, &mut guest, 0, 8)
+        .expect_err("a huge file cannot fit an 8-byte buffer");
+    assert_eq!(
+        error,
+        wasm::WasmError::BufferTooSmall {
+            capacity: 8,
+            needed: 9,
+        },
+        "read_into must bound its read by the guest capacity, not the file size"
+    );
+    assert_eq!(
+        guest.slice(0, 16).expect("memory is readable"),
+        &[0xAA; 16],
+        "a refused huge-file read must leave guest memory untouched"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_bounded_fs_reads_refuse_non_regular_files_without_opening_them() {
+    let dir = temp_dir("wasi_bounded_fs_reads_directory");
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let sandbox = sandbox_with_flags(&[format!("--allow-read={root}")]);
+    let fs = wasm::HostFs::new(sandbox);
+
+    let directory = format!("{root}/not-a-file");
+    std::fs::create_dir_all(&directory).expect("fixture directory");
+
+    let error = fs
+        .read(&directory)
+        .expect_err("a directory is not a regular file");
+    assert!(
+        matches!(error, wasm::WasmError::Io(_)),
+        "a non-regular path must be a named Io refusal, got: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("non-regular file"),
+        "the refusal must say why the path was not read, got: {error}"
+    );
+    assert_eq!(error.wasi_code(), "io");
+
+    assert!(
+        redblue::vfs::read_bytes_bounded(&directory, 8).is_err(),
+        "the bounded read itself must refuse a directory rather than open it"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_memory_bounded_reads_stop_one_byte_past_the_limit() {
+    let _serialised = memory_filesystem();
+    let path = "/playground/bounded-memory.bin";
+    redblue::vfs::memory::clear();
+    redblue::vfs::memory::write_bytes(path, &[0x5Au8; 9]).expect("fixture file");
+
+    assert_eq!(
+        redblue::vfs::memory::read_bytes_bounded(path, 8)
+            .expect("the in-memory twin reads a file")
+            .len(),
+        9,
+        "a file one byte past the limit comes back as limit + 1, never the whole file"
+    );
+    assert_eq!(
+        redblue::vfs::memory::read_bytes_bounded(path, 9).expect("the file fits exactly"),
+        vec![0x5A; 9],
+        "a file exactly at the limit is not truncated"
+    );
+
+    redblue::vfs::memory::write_bytes(path, &[]).expect("empty fixture file");
+    assert_eq!(
+        redblue::vfs::memory::read_bytes_bounded(path, 8).expect("an empty file reads"),
+        Vec::<u8>::new(),
+        "an empty file is zero bytes, not an error"
+    );
+
+    assert!(
+        redblue::vfs::memory::read_bytes_bounded("/playground/missing-bounded.bin", 8).is_err(),
+        "a missing file must be an error, not an empty read"
+    );
+    redblue::vfs::memory::clear();
+}
+
+#[test]
+fn wasi_c_abi_shims_drive_stdio_clock_and_fs() {
+    let _channels = host_channels();
+    let dir = temp_dir("wasi_c_abi_shims");
+    let root = dir.to_string_lossy().replace('\\', "/");
+
+    assert_eq!(wasm::rb_wasi_reset(), 0);
+    for flag in [
+        format!("--allow-read={root}"),
+        format!("--allow-write={root}"),
+    ] {
+        assert_eq!(
+            unsafe { wasm::rb_wasi_grant(flag.as_ptr(), flag.len() as i32) },
+            0,
+            "the shim must accept {flag}"
+        );
+    }
+
+    let input = b"guest input";
+    assert_eq!(
+        unsafe { wasm::rb_wasi_set_stdin(input.as_ptr(), input.len() as i32) },
+        0
+    );
+    assert_eq!(wasm::rb_wasi_stdin_remaining(), input.len() as i32);
+
+    let mut memory = [0u8; 32];
+    memory[..5].copy_from_slice(b"hello");
+    assert_eq!(
+        unsafe { wasm::rb_wasi_write_stdout(memory.as_mut_ptr(), 32, 0, 5) },
+        5
+    );
+    memory[..3].copy_from_slice(b"err");
+    assert_eq!(
+        unsafe { wasm::rb_wasi_write_stderr(memory.as_mut_ptr(), 32, 0, 3) },
+        3
+    );
+    assert_eq!(wasm::rb_wasi_stdout_len(), 5);
+    assert_eq!(wasm::rb_wasi_stderr_len(), 3);
+
+    let mut out = [0u8; 8];
+    assert_eq!(unsafe { wasm::rb_wasi_read_stdout(out.as_mut_ptr(), 8) }, 5);
+    assert_eq!(&out[..5], b"hello");
+    let mut err = [0u8; 8];
+    assert_eq!(unsafe { wasm::rb_wasi_read_stderr(err.as_mut_ptr(), 8) }, 3);
+    assert_eq!(&err[..3], b"err");
+
+    let mut guest = [0u8; 32];
+    assert_eq!(
+        unsafe { wasm::rb_wasi_read_stdin(guest.as_mut_ptr(), 32, 0, 8) },
+        8,
+        "the guest reads as much of stdin as its slice holds"
+    );
+    assert_eq!(&guest[..8], b"guest in");
+    assert_eq!(wasm::rb_wasi_stdin_remaining(), 3);
+
+    assert_eq!(wasm::rb_wasi_set_wall_clock(1_700_000_000.0), 0);
+    let mut record = [0u8; wasm::WALL_CLOCK_BYTES];
+    assert_eq!(
+        unsafe { wasm::rb_wasi_write_wall_time(record.as_mut_ptr(), record.len() as i32, 0) },
+        0
+    );
+    assert_eq!(
+        u64::from_le_bytes(record[..8].try_into().expect("eight seconds bytes")),
+        1_700_000_000,
+        "the wall clock crosses the ABI as a WASI datetime record"
+    );
+    assert_eq!(
+        u32::from_le_bytes(record[8..12].try_into().expect("four nanoseconds bytes")),
+        0
+    );
+    assert_eq!(&record[12..], &[0u8; 4], "the record padding is zero");
+
+    assert_eq!(
+        unsafe { wasm::rb_wasi_advance_monotonic(record.as_mut_ptr(), 16, 0, 5) },
+        0
+    );
+    assert_eq!(
+        u64::from_le_bytes(record[..8].try_into().expect("eight instant bytes")),
+        5,
+        "advancing the monotonic clock writes the new value"
+    );
+
+    let path = format!("{root}/shim.txt");
+    let mut contents = *b"written through the C ABI";
+    assert_eq!(
+        unsafe {
+            wasm::rb_wasi_fs_write(
+                contents.as_mut_ptr(),
+                contents.len() as i32,
+                path.as_ptr(),
+                path.len() as i32,
+                0,
+                contents.len() as u32,
+            )
+        },
+        contents.len() as i32
+    );
+    let mut read_back = [0u8; 64];
+    assert_eq!(
+        unsafe {
+            wasm::rb_wasi_fs_read(
+                read_back.as_mut_ptr(),
+                read_back.len() as i32,
+                path.as_ptr(),
+                path.len() as i32,
+                0,
+                read_back.len() as u32,
+            )
+        },
+        contents.len() as i32
+    );
+    assert_eq!(&read_back[..contents.len()], &contents);
+
+    assert_eq!(wasm::rb_wasi_reset(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn edge_wasi_c_abi_shims_refuse_denied_and_oversized_calls() {
+    let _channels = host_channels();
+    assert_eq!(wasm::rb_wasi_reset(), 0);
+
+    let mut memory = [0u8; 16];
+    let path = "wasi-shim-denied.txt";
+    assert_eq!(
+        unsafe {
+            wasm::rb_wasi_fs_read(
+                memory.as_mut_ptr(),
+                16,
+                path.as_ptr(),
+                path.len() as i32,
+                0,
+                16,
+            )
+        },
+        -1,
+        "an empty sandbox must refuse a filesystem read"
+    );
+    let denied = read_error();
+    assert!(
+        denied.contains("PermissionError") && denied.contains("wasi:filesystem/read"),
+        "the refusal must name the denied capability, got: {denied}"
+    );
+
+    let flag = b"--allow-read";
+    assert_eq!(
+        unsafe { wasm::rb_wasi_grant(flag.as_ptr(), (wasm::MAX_HOST_SLICE_BYTES + 1) as i32) },
+        -1,
+        "a host string past the slice limit must be refused before it is read"
+    );
+    assert_eq!(
+        unsafe { wasm::rb_wasi_set_stdin(flag.as_ptr(), (wasm::MAX_HOST_SLICE_BYTES + 1) as i32) },
+        -1,
+        "an oversized host stdin string must be refused before it is read"
+    );
+    assert_eq!(
+        wasm::rb_wasi_stdin_remaining(),
+        0,
+        "a refused stdin string must leave stdin untouched"
+    );
+
+    assert_eq!(
+        unsafe { wasm::rb_wasi_grant(std::ptr::null(), 0) },
+        -1,
+        "a null host flag must be refused even at zero length"
+    );
+    assert_eq!(
+        unsafe { wasm::rb_wasi_set_stdin(std::ptr::null(), 0) },
+        -1,
+        "a null stdin pointer must be refused even at zero length"
+    );
+    assert_eq!(
+        unsafe { wasm::rb_wasi_write_stdout(std::ptr::null_mut(), 0, 0, 0) },
+        -1,
+        "a null memory pointer must be refused even for an empty window"
+    );
+    assert_eq!(
+        unsafe { wasm::rb_wasi_write_stdout(std::ptr::null_mut(), 16, 0, 0) },
+        -1,
+        "a null memory pointer with a positive length must be refused"
+    );
+    assert_eq!(
+        unsafe {
+            wasm::rb_wasi_write_stdout(
+                memory.as_mut_ptr(),
+                (wasm::MAX_HOST_SLICE_BYTES + 1) as i32,
+                0,
+                0,
+            )
+        },
+        -1,
+        "a memory window past the slice limit must be refused"
+    );
+
+    assert_eq!(
+        unsafe { wasm::rb_wasi_write_stdout(memory.as_mut_ptr(), 16, 8, 16) },
+        -1,
+        "a guest range crossing the end of the window must be refused"
+    );
+    let out_of_bounds = read_error();
+    assert!(
+        out_of_bounds.contains("outside"),
+        "the refusal must say the range is outside memory, got: {out_of_bounds}"
+    );
+
+    let mut captured = [0u8; 4];
+    assert_eq!(
+        unsafe { wasm::rb_wasi_read_stdout(captured.as_mut_ptr(), 4) },
+        0,
+        "an empty capture reads zero bytes"
+    );
+    assert_eq!(
+        unsafe { wasm::rb_wasi_read_stdout(std::ptr::null_mut(), 0) },
+        -1,
+        "a null capture destination must be refused even at zero capacity"
+    );
+    assert_eq!(
+        unsafe { wasm::rb_wasi_read_stdout(std::ptr::null_mut(), -1) },
+        -1,
+        "a null capture destination must be refused for a length query too"
+    );
+
+    let dir = temp_dir("wasi_shim_oob_write");
+    let root = dir.to_string_lossy().replace('\\', "/");
+    let write_flag = b"--allow-write";
+    assert_eq!(
+        unsafe { wasm::rb_wasi_grant(write_flag.as_ptr(), write_flag.len() as i32) },
+        0
+    );
+    let target = format!("{root}/out-of-window.txt");
+    assert_eq!(
+        unsafe {
+            wasm::rb_wasi_fs_write(
+                memory.as_mut_ptr(),
+                16,
+                target.as_ptr(),
+                target.len() as i32,
+                8,
+                16,
+            )
+        },
+        -1,
+        "a guest range crossing the end of memory must be refused before the file is written"
+    );
+    let write_out_of_bounds = read_error();
+    assert!(
+        write_out_of_bounds.contains("outside"),
+        "the write refusal must say the range is outside memory, got: {write_out_of_bounds}"
+    );
+    assert!(
+        !std::path::Path::new(&target).exists(),
+        "a refused write must not create the target file"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(
+        wasm::rb_wasi_set_wall_clock(f64::NAN),
+        -1,
+        "a NaN wall clock must be refused"
+    );
+    assert!(
+        read_error().contains("not finite"),
+        "the refusal must name the invalid clock value"
+    );
+
+    assert_eq!(
+        unsafe { wasm::rb_wasi_write_stdout(memory.as_mut_ptr(), -1, 0, 0) },
+        -1,
+        "a negative memory length must be refused"
+    );
+
+    assert_eq!(wasm::rb_wasi_reset(), 0);
+}
+
+#[test]
+fn edge_clock_clearing_memory_word_reads_and_error_display_are_pinned() {
+    let mut memory = [0xAAu8; 16];
+    let mut guest = wasm::HostMemory::new(&mut memory);
+    assert_eq!(
+        guest
+            .read_u32(12)
+            .expect("the last four bytes are inside memory"),
+        0xAAAA_AAAA
+    );
+    assert_eq!(
+        guest.read_u32(13),
+        Err(wasm::WasmError::MemoryOutOfBounds {
+            offset: 13,
+            length: 4,
+            memory_len: 16,
+        }),
+        "a u32 read crossing the end must be refused"
+    );
+    assert_eq!(
+        guest.read_u32(16),
+        Err(wasm::WasmError::MemoryOutOfBounds {
+            offset: 16,
+            length: 4,
+            memory_len: 16,
+        }),
+        "a u32 read starting at the end must be refused"
+    );
+    guest
+        .write(0, &[0x78, 0x56, 0x34, 0x12])
+        .expect("memory is writable");
+    assert_eq!(
+        guest.read_u32(0).expect("known little-endian bytes"),
+        0x1234_5678,
+        "read_u32 must decode little-endian"
+    );
+
+    let mut clock = wasm::HostClock::new();
+    clock
+        .set_wall_clock(1_700_000_000.5)
+        .expect("a valid clock installs");
+    assert_eq!(
+        clock.wall_resolution(),
+        wasm::WallClock::new(0, 1).expect("one nanosecond is a valid resolution"),
+        "the wall-clock resolution is one nanosecond"
+    );
+    clock.clear_wall_clock();
+    assert_eq!(
+        clock.wall_clock(),
+        Err(wasm::WasmError::NoClock),
+        "clearing the clock returns it to no-clock-supplied"
+    );
+    let mut clock_memory = [0xAAu8; wasm::WALL_CLOCK_BYTES];
+    let mut clock_guest = wasm::HostMemory::new(&mut clock_memory);
+    assert_eq!(
+        clock.write_wall_time(&mut clock_guest, 0),
+        Err(wasm::WasmError::NoClock)
+    );
+    assert_eq!(
+        clock_guest
+            .slice(0, wasm::WALL_CLOCK_BYTES as u32)
+            .expect("memory is readable"),
+        &[0xAA; wasm::WALL_CLOCK_BYTES],
+        "writing a cleared clock must leave memory untouched"
+    );
+
+    assert!(
+        wasm::WasmError::NoClock.to_string().contains("wall clock"),
+        "NoClock must name the missing wall clock"
+    );
+    assert!(
+        wasm::WasmError::ClockOverflow
+            .to_string()
+            .contains("overflow"),
+        "ClockOverflow must name the overflow"
+    );
+    assert!(
+        wasm::WasmError::InvalidClock {
+            reason: "test reason"
+        }
+        .to_string()
+        .contains("test reason"),
+        "InvalidClock must carry its reason"
+    );
+    assert!(
+        wasm::WasmError::OffsetOverflow {
+            offset: usize::MAX,
+            length: 1,
+        }
+        .to_string()
+        .contains("overflows"),
+        "OffsetOverflow must name the overflow"
+    );
+}
+
+#[test]
+fn edge_wasi_version_and_bridge_error_are_exported_over_the_c_abi() {
+    assert_eq!(wasm::WASI_VERSION, "wasi@0.2.0");
+    let len = wasm::rb_wasi_version_len();
+    assert!(len > 0, "the module must advertise a WASI version");
+    let ptr = wasm::rb_wasi_version_ptr();
+    assert!(!ptr.is_null());
+    let advertised = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    assert_eq!(
+        std::str::from_utf8(advertised).expect("version is UTF-8"),
+        wasm::WASI_VERSION,
+        "the exported version bytes must match WASI_VERSION"
+    );
+
+    let _channels = host_channels();
+    let source = "print \"kept\"\nset x to 1 / 0\n";
+    unsafe {
+        let input = wasm::rb_alloc(source.len() as i32);
+        assert!(!input.is_null(), "rb_alloc returned null");
+        std::ptr::copy_nonoverlapping(source.as_ptr(), input, source.len());
+        assert_eq!(wasm::rb_run(input, source.len() as i32), 1);
+        assert_eq!(wasm::rb_release(input.cast_const()), 0);
+    }
+    assert_eq!(read_output(), "kept");
+
+    let message = b"wasi:filesystem/read refused: access";
+    assert_eq!(
+        unsafe { wasm::rb_bridge_error(message.as_ptr(), message.len() as i32) },
+        -1,
+        "the exported bridge must return the refusal status"
+    );
+    assert_eq!(
+        read_error(),
+        String::from_utf8_lossy(message),
+        "the exported bridge must carry the host's message"
+    );
+    assert_eq!(
+        read_output(),
+        "kept",
+        "the exported bridge must keep output written before the refusal"
+    );
+
+    assert_eq!(
+        unsafe { wasm::rb_bridge_error(std::ptr::null(), 1) },
+        -1,
+        "a null pointer with a non-zero length must be refused"
+    );
+    assert_eq!(
+        unsafe { wasm::rb_bridge_error(std::ptr::null(), 0) },
+        -1,
+        "a null pointer with a zero length must be refused rather than clearing the channel"
+    );
+    assert_eq!(
+        unsafe { wasm::rb_bridge_error(message.as_ptr(), -1) },
+        -1,
+        "a negative length must be refused"
+    );
+    assert_eq!(
+        unsafe { wasm::rb_bridge_error(message.as_ptr(), (wasm::MAX_HOST_SLICE_BYTES + 1) as i32) },
+        -1,
+        "a length past the host slice limit must be refused before the slice is built"
+    );
+    assert_eq!(
+        read_error(),
+        String::from_utf8_lossy(message),
+        "an invalid bridge call must not clobber the previous message"
+    );
+}

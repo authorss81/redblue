@@ -97,6 +97,52 @@ mod native {
         std::fs::read(path)
     }
 
+    /// A binary read that never holds more than `limit + 1` bytes, and never
+    /// opens anything that is not a regular file.
+    ///
+    /// [`read_bytes`] is `std::fs::read`, which sizes its buffer from the file
+    /// and grows it as it reads, so a caller that wants to refuse a file bigger
+    /// than some bound has already allocated the whole file by the time it can
+    /// look at the length. That is fine for a path the program itself named and
+    /// wrong for one a host is asked to open: a huge file would make the host
+    /// allocate however much the other end supplies.
+    ///
+    /// Allocation is bounded in time by [`std::io::Read::take`], but that alone
+    /// does not bound *when the call returns*: opening a FIFO with no writer
+    /// blocks indefinitely, and a character device can keep supplying bytes
+    /// slowly forever. Since a guest names the path, every path is checked with
+    /// [`std::fs::metadata`] before it is opened and must be a regular file — a
+    /// FIFO, device, socket or directory is an `InvalidInput` error rather than
+    /// a hang. The check is repeated on the open handle to narrow the window
+    /// between the two calls.
+    ///
+    /// This reads through [`std::io::Read::take`] as well, so at most one byte
+    /// past the caller's limit is ever read. A returned `Vec` longer than
+    /// `limit` is the caller's signal that the file did not fit; it is at most
+    /// `limit + 1` bytes long, never the file's real size.
+    pub fn read_bytes_bounded(path: &str, limit: usize) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+
+        fn not_regular_file() -> io::Error {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to read a non-regular file (a directory, FIFO, socket or device)",
+            )
+        }
+
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(not_regular_file());
+        }
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(not_regular_file());
+        }
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
     /// The names directly inside `path`, sorted so a listing is deterministic.
     ///
     /// A directory that does not exist is an error, as it is for `read_dir`
@@ -113,7 +159,10 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native::{append, create_exclusive, exists, is_file, read_bytes, read_dir, write_bytes};
+pub use native::{
+    append, create_exclusive, exists, is_file, read_bytes, read_bytes_bounded, read_dir,
+    write_bytes,
+};
 
 /// The path `relative` names inside `root`, as the one string a read takes.
 ///
@@ -200,6 +249,20 @@ pub mod memory {
     pub fn read_bytes(path: &str) -> io::Result<Vec<u8>> {
         let key = file_key(path)?;
         lock().get(&key).cloned().ok_or_else(not_found)
+    }
+
+    /// The in-memory twin of the native bounded read: at most `limit + 1`
+    /// bytes come back, so a caller sees the same "the file did not fit"
+    /// signal here as it does against a disk.
+    pub fn read_bytes_bounded(path: &str, limit: usize) -> io::Result<Vec<u8>> {
+        let key = file_key(path)?;
+        let files = lock();
+        let stored = files.get(&key).ok_or_else(not_found)?;
+        Ok(stored
+            .iter()
+            .copied()
+            .take(limit.saturating_add(1))
+            .collect())
     }
 
     /// `bytes.write`, against the same map as `files.write` — a byte-oriented
@@ -540,6 +603,6 @@ pub mod memory {
 
 #[cfg(target_arch = "wasm32")]
 pub use memory::{
-    append, copy, create_exclusive, exists, is_file, read_bytes, read_dir, read_to_string,
-    remove_file, rename, write, write_bytes,
+    append, copy, create_exclusive, exists, is_file, read_bytes, read_bytes_bounded, read_dir,
+    read_to_string, remove_file, rename, write, write_bytes,
 };
