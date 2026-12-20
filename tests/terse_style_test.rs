@@ -960,6 +960,113 @@ fn run_format(args: &[&str], source: &str) -> Run {
 }
 
 #[test]
+fn edge_grammar_terse_productions_are_pinned_to_the_parser() {
+    let grammar = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/GRAMMAR.md"))
+        .expect("docs/GRAMMAR.md must be readable");
+    for production in [
+        "terse_assignment = 'let' identifier '=' expression",
+        "| 'let' identifier { ',' identifier } '=' expression { ',' expression }",
+        "| 'let' identifier '.' identifier '=' expression",
+        "| 'let' 'this' '.' identifier '=' expression",
+        "| 'ret' [ expression ]",
+    ] {
+        assert!(
+            grammar.contains(production),
+            "docs/GRAMMAR.md must keep the terse production {:?}",
+            production
+        );
+    }
+
+    let source = "\
+to update(rec)
+    let x = 1
+    let a, b = 2, 3
+    let rec.field = 4
+    let this.field = 5
+    ret x + a + b
+end
+";
+    parser::parse(Lexer::tokenize(source).expect("documented terse forms must lex"))
+        .expect("every documented terse production must parse");
+}
+
+#[test]
+fn edge_terse_unary_assignment_operands_round_trip() {
+    let english = "\
+to pick(flag)
+    set value to -1
+    set inverse to not flag
+    if inverse then
+        give back value
+    end
+    give back 0
+end
+say pick(yes)
+say pick(no)
+";
+    let terse = "\
+to pick(flag)
+    let value = -1
+    let inverse = !flag
+    if inverse then
+        ret value
+    end
+    ret 0
+end
+say pick(yes)
+say pick(no)
+";
+    assert_same_behavior(english, terse, "unary assignment operands");
+    assert_eq!(
+        run_output(terse).expect("terse unary assignment program should run"),
+        vec!["0".to_string(), "-1".to_string()]
+    );
+    let formatted = formatter::format_with_style(english, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(formatted.contains("let value = -1"), "got:\n{}", formatted);
+    assert!(
+        formatted.contains("let inverse = !flag"),
+        "got:\n{}",
+        formatted
+    );
+    assert_same_behavior(english, &formatted, "formatted unary assignments");
+}
+
+#[test]
+fn edge_terse_property_targets_with_mixed_delimiters_are_rejected() {
+    let invalid = [
+        ("let rec.field to 1\n", "cannot be mixed"),
+        ("let this.field to 1\n", "cannot be mixed"),
+        ("set rec.field = 1\n", "cannot be mixed"),
+        ("set this.field = 1\n", "cannot be mixed"),
+    ];
+    for (source, expected) in invalid {
+        let tokens = Lexer::tokenize(source).expect("mixed property form must lex");
+        let error = parser::parse(tokens)
+            .err()
+            .unwrap_or_else(|| panic!("{:?} must be rejected, not parsed", source));
+        assert!(
+            matches!(error, Error::Parser(_, _)),
+            "{:?} must fail in the parser, got {:?}",
+            source,
+            error
+        );
+        assert!(
+            error.message().contains(expected),
+            "{:?} must mention {:?}, got: {}",
+            source,
+            expected,
+            error.message()
+        );
+        assert!(
+            formatter::format_with_style(source, FormatStyle::Terse).is_err(),
+            "{:?} must be refused by the formatter too",
+            source
+        );
+    }
+}
+
+#[test]
 fn cli_format_style_options_and_checks() {
     let english_source = "set x to 1\ngive back x\n";
     let terse_expected = "let x = 1\nret x\n";

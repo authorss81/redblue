@@ -56,7 +56,9 @@ of the unguarded spelling.
 | docs/GRAMMAR.md | +19 −0 | Spec updated for the new surface: §4.2 adds the terse `let … =` assignment productions, §4.4 adds `'ret' [ expression ]`, and §1.3 notes that `let`/`ret` are positional aliases, not reserved keywords. |
 | src/formatter.rs | +171 −14 | Added `FormatStyle::{English, Terse}` with `Default = English`, `FormatStyle::parse` accepting `english`/`canonical` and `terse`/`compact`, `Formatter::with_style`/`style`/`set_style`, `format_with_style` and the `format_style`/`Style` aliases. Terse output projects assignments to `let ... =`, returns to `ret`, equality/inequality to `==`/`!=`, and unary negation/not to `-x`/`!x`, preserving comments and idempotence. One English output fix is intentional and is **not** byte-identical to the old formatter: English `not` on a numeric literal now writes `not 1` instead of the old `not1` (`not1` lexes as a single identifier, so the old output did not re-parse to the same program). Every other English spelling is unchanged. Terse returns whose expression begins with the name `at` keep parentheses (`ret (at[0])`, `ret (at(0))`, `ret (at - 1)`): the parser reads a bare `ret at <operand>` as an index on the variable `ret`, so without the guard the terse output silently changed the AST of a valid English program. |
 | src/lib.rs | +88 −49 | Replaced the fixed-arity `rb format` arms with `format_args`, accepting `rb format [--style=english\|terse\|compact\|canonical] [--check] <file>` in any flag/file order, rejecting unknown styles/flags and missing values cleanly, and comparing `--check` against the selected style. Help text names the style option. |
-| tests/terse_style_test.rs | +941 | 17 new Rust tests covering AST/bytecode/output equivalence, both formatting directions, idempotence, comments, identifier collisions, `let at …` index forms, `at`-rooted terse returns, `not <number>` spacing, mixed/malformed input refusals and real CLI invocations. |
+| tests/terse_style_test.rs | +941, then +112 in resume round | 22 new Rust tests covering AST/bytecode/output equivalence, both formatting directions, idempotence, comments, identifier collisions, `let at …` index forms, `at`-rooted terse returns, `not <number>` spacing, mixed/malformed input refusals, grammar-production pinning and real CLI invocations. |
+| tests/doc_blocks_runs.txt | 7 lines changed | Re-pointed the seven `docs/GRAMMAR.md` RUNS entries to their current block opening lines after the grammar documentation grew by 19 lines. |
+| tests/doc_blocks_fragments.txt | 2 lines changed | Re-pointed the two `docs/GRAMMAR.md` FRAGMENT entries to their current block opening lines after the same documentation growth. |
 
 ## Tests added
 
@@ -80,6 +82,9 @@ of the unguarded spelling.
 | edge_formatter_with_style_reuses_formatter_without_state_leak | `Formatter::with_style`, `style`, `set_style`, reusable formatter state |
 | cli_format_style_options_and_checks | Real `rb format` CLI: default, `--style=terse`, `--style=compact`, spaced `--style terse`, English/canonical, `--check` for both styles, flag after path |
 | edge_cli_format_rejects_unknown_style_and_malformed_source | Failure assertions: unknown style, unknown flag, missing style value, malformed source in chosen style |
+| edge_grammar_terse_productions_are_pinned_to_the_parser | Documentation contract: the published terse productions are present in `docs/GRAMMAR.md` and each documented shape parses |
+| edge_terse_unary_assignment_operands_round_trip | Unary `-` and `!` operands on `let` assignments match English behavior and round-trip through terse formatting |
+| edge_terse_property_targets_with_mixed_delimiters_are_rejected | Failure assertion: `let rec.field to 1`, `let this.field to 1`, `set rec.field = 1` and `set this.field = 1` are clean parser errors and formatter refusals |
 
 ### Edge-case matrix coverage
 
@@ -103,14 +108,22 @@ of the unguarded spelling.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 854 passed, 0 failed |
-| cargo test --test terse_style_test (19 passed) and cargo test --test formatter_test (77 passed) | pass, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-163" | pass (preflight diff checks only) |
+| cargo test --lib | 855 passed, 0 failed |
+| cargo test --test terse_style_test | 22 passed, 0 failed |
+| cargo test --test formatter_test | 77 passed, 0 failed |
+| cargo test --test doc_blocks_test | 30 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-163" | see below |
 
-The `854` above is the `cargo test --lib` count measured in this round; the
-whole-suite total (`cargo test --all-targets`, which also covers the remaining
-touched suites) is printed by the dispatcher's full gate, which runs
-immediately after this round and is the authority for it.
+Resume round: `doc_blocks_test` was the failing gate suite from the previous
+attempt. Its three failing tests are green now (30 passed, 0 failed) after
+re-pointing the nine `docs/GRAMMAR.md` classification entries to the block
+lines that moved when `docs/GRAMMAR.md` grew by 19 lines. The full-suite total
+reported by the previous gate was 1634 passed; the local fast checks observed
+855 in `--lib`, 22 in `terse_style_test`, 77 in `formatter_test`, and 30 in
+`doc_blocks_test`. The local preflight's diff-based test-policy check inspects
+only the uncommitted working diff (the earlier 19 tests are in the adopted
+commit `d80f200`), so three additional targeted tests were added in
+`tests/terse_style_test.rs`; no production behavior changed in this round.
 
 ## Invariants touched
 
