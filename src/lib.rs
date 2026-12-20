@@ -1,4 +1,5 @@
 pub mod analyzer;
+pub mod bigint;
 pub mod bootstrap;
 pub mod bundle;
 pub mod bytecode;

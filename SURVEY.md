@@ -11,28 +11,28 @@ phase-105; rank 1 gained `filter` and `reduce` and rank 4 gained `sort` and
 `reverse` in phase-077. The entries are kept so the ranking and its history stay
 readable.
 
-- **Builtins in the registry**: 188 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2480`,
-  which closes with `"input"` at `src/stdlib.rs:2663`. The twelve module-only
+- **Builtins in the registry**: 193 — `stdlib::BUILTIN_NAMES` at `src/stdlib.rs:2758`,
+  which closes with `"input"` at `src/stdlib.rs:2951`. The twelve module-only
   `text.wrap`, `text.diff`, `text.dedent`, `text.template`, `text.pad`,
   `text.align`, `text.slice`, `text.index_of`, `text.last_index_of`,
   `text.count`, `text.graphemes` and `text.grapheme_count` utilities are
   deliberately not in this table, and neither is
   `sys.parse` nor the nine `logging` calls, whose only spellings are
   `sys.parse` and `logging.<member>`.
-- **Modules a dotted call may name**: 26 — `stdlib::MODULES` at `src/stdlib.rs:20`.
-- **Dotted members those modules accept**: 194 — `stdlib::MODULE_MEMBERS` at
-  `src/stdlib.rs:142`.
+- **Modules a dotted call may name**: 27 — `stdlib::MODULES` at `src/stdlib.rs:20`.
+- **Dotted members those modules accept**: 199 — `stdlib::MODULE_MEMBERS` at
+  `src/stdlib.rs:143`.
 
 The two tables are not a summary of what Redblue *could* do; they are the whole
 of what a dotted call is allowed to reach, because a name not in them is refused
-before a call happens (`src/stdlib.rs:409`, `module_has_member`). So the ceiling
+before a call happens (`src/stdlib.rs:414`, `module_has_member`). So the ceiling
 of the language is knowable by reading one file, and that is what this survey
 reads.
 
 ## Method
 
-1. **Enumerate what exists.** `MODULES` (`src/stdlib.rs:19`) and
-   `MODULE_MEMBERS` (`src/stdlib.rs:141`) are the authoritative surface, and
+1. **Enumerate what exists.** `MODULES` (`src/stdlib.rs:20`) and
+   `MODULE_MEMBERS` (`src/stdlib.rs:143`) are the authoritative surface, and
    `tests/stdlib_module_names_test.rs` reconciles them against `SPEC.md` and
    `README.md` in both directions. Anything absent from those tables is absent
    from the language, whether or not a registry entry exists.
@@ -99,32 +99,33 @@ survey measures against, and it is short.
 
 | Module | Members | Line |
 |---|---|---|
-| `base64` | `encode`, `decode` | `src/stdlib.rs:86` |
-| `bytes` | `from_text`, `text`, `write`, `create`, `read_u8`, `read_u16_le`, `read_u16_be`, `read_u32_le`, `read_u32_be`, `read_u64_le`, `read_u64_be`, `write_u8`, `write_u16_le`, `write_u16_be`, `write_u32_le`, `write_u32_be`, `write_u64_le`, `write_u64_be` | `src/stdlib.rs:143` |
-| `collections` | `counter`, `count`, `most_common`, `defaultdict`, `get`, `put`, `deque`, `push_left`, `push_right`, `pop_left`, `pop_right`, `namedtuple`, `field` | `src/stdlib.rs:88` |
-| `console` | `log`, `error`, `clear` | `src/stdlib.rs:106` |
-| `logging` | `debug`, `info`, `warn`, `error`, `set_level`, `level`, `set_timestamps`, `set_destination`, `reset` | `src/stdlib.rs:107` |
-| `csv` | `parse`, `stringify` | `src/stdlib.rs:121` |
-| `decimal` | `from_text`, `from_number`, `to_text`, `to_number`, `sum` | `src/stdlib.rs:276` |
-| `ffi` | `open`, `symbol`, `call`, `close` | `src/stdlib.rs:204` |
-| `files` | `read`, `write`, `append`, `exists`, `lines`, `delete`, `copy`, `rename`, `create_exclusive`, `try_lock` | `src/stdlib.rs:122` |
-| `hash` | `sha256`, `sha512` | `src/stdlib.rs:128` |
-| `hex` | `encode`, `decode` | `src/stdlib.rs:129` |
-| `json` | `parse`, `stringify`, `parse_lines`, `stringify_lines` | `src/stdlib.rs:130` |
-| `list` | `map`, `length`, `filter`, `reduce`, `sort`, `reverse`, `zip`, `enumerate` | `src/stdlib.rs:171` |
-| `math` | `abs`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `log`, `exp`, `mean`, `median`, `mode`, `variance`, `standard_deviation`, `percentile`, `correlation` | `src/stdlib.rs:184` |
-| `matrix` | `zeros`, `ones`, `identity`, `from_lists`, `to_lists`, `shape`, `add`, `subtract`, `multiply`, `divide`, `scale`, `matmul`, `transpose`, `sum`, `mean`, `min`, `max`, `at`, `row`, `column` | `src/stdlib.rs:220` |
-| `network` | `get`, `post` | `src/stdlib.rs:245` |
-| `path` | `join`, `parent`, `filename`, `stem`, `extension`, `is_absolute`, `resolve`, `normalize`, `list`, `realpath`, `readlink`, `same_file`, `lstat` | `src/stdlib.rs:246` |
-| `regex` | `match`, `is_match`, `capture`, `replace`, `split` | `src/stdlib.rs:260` |
-| `sys` | `argv`, `parse`, `exit` | `src/stdlib.rs:263` |
-| `tar` | `read`, `write` | `src/stdlib.rs:299` |
-| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count`, `graphemes`, `grapheme_count` | `src/stdlib.rs:330` |
-| `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds` | `src/stdlib.rs:301` |
-| `toml` | `parse` | `src/stdlib.rs:296` |
-| `tui` | `frame`, `hsplit`, `vsplit`, `gauge`, `list`, `select`, `poll_key` | `src/stdlib.rs:299` |
-| `uuid` | `generate`, `parse` | `src/stdlib.rs:297` |
-| `zip` | `read`, `write` | `src/stdlib.rs:298` |
+| `base64` | `encode`, `decode` | `src/stdlib.rs:144` |
+| `bigint` | `from_text`, `from_number`, `to_text`, `to_number`, `abs` | `src/stdlib.rs:145` |
+| `bytes` | `from_text`, `text`, `write`, `create`, `read_u8`, `read_u16_le`, `read_u16_be`, `read_u32_le`, `read_u32_be`, `read_u64_le`, `read_u64_be`, `write_u8`, `write_u16_le`, `write_u16_be`, `write_u32_le`, `write_u32_be`, `write_u64_le`, `write_u64_be` | `src/stdlib.rs:149` |
+| `collections` | `counter`, `count`, `most_common`, `defaultdict`, `get`, `put`, `deque`, `push_left`, `push_right`, `pop_left`, `pop_right`, `namedtuple`, `field` | `src/stdlib.rs:172` |
+| `console` | `log`, `error`, `clear` | `src/stdlib.rs:190` |
+| `logging` | `debug`, `info`, `warn`, `error`, `set_level`, `level`, `set_timestamps`, `set_destination`, `reset` | `src/stdlib.rs:191` |
+| `csv` | `parse`, `stringify` | `src/stdlib.rs:205` |
+| `decimal` | `from_text`, `from_number`, `to_text`, `to_number`, `sum` | `src/stdlib.rs:282` |
+| `ffi` | `open`, `symbol`, `call`, `close` | `src/stdlib.rs:210` |
+| `files` | `read`, `write`, `append`, `exists`, `lines`, `delete`, `copy`, `rename`, `create_exclusive`, `try_lock` | `src/stdlib.rs:211` |
+| `hash` | `sha256`, `sha512` | `src/stdlib.rs:226` |
+| `hex` | `encode`, `decode` | `src/stdlib.rs:227` |
+| `json` | `parse`, `stringify`, `parse_lines`, `stringify_lines` | `src/stdlib.rs:228` |
+| `list` | `map`, `length`, `filter`, `reduce`, `sort`, `reverse`, `zip`, `enumerate` | `src/stdlib.rs:246` |
+| `math` | `abs`, `floor`, `ceil`, `round`, `sqrt`, `pow`, `sin`, `cos`, `tan`, `log`, `exp`, `mean`, `median`, `mode`, `variance`, `standard_deviation`, `percentile`, `correlation` | `src/stdlib.rs:259` |
+| `matrix` | `zeros`, `ones`, `identity`, `from_lists`, `to_lists`, `shape`, `add`, `subtract`, `multiply`, `divide`, `scale`, `matmul`, `transpose`, `sum`, `mean`, `min`, `max`, `at`, `row`, `column` | `src/stdlib.rs:286` |
+| `network` | `get`, `post` | `src/stdlib.rs:311` |
+| `path` | `join`, `parent`, `filename`, `stem`, `extension`, `is_absolute`, `resolve`, `normalize`, `list`, `realpath`, `readlink`, `same_file`, `lstat` | `src/stdlib.rs:312` |
+| `regex` | `match`, `is_match`, `capture`, `replace`, `split` | `src/stdlib.rs:330` |
+| `sys` | `argv`, `parse`, `exit` | `src/stdlib.rs:334` |
+| `tar` | `read`, `write` | `src/stdlib.rs:378` |
+| `text` | `uppercase`, `lowercase`, `trim`, `split`, `join`, `contains`, `starts_with`, `ends_with`, `replace`, `length`, `wrap`, `diff`, `dedent`, `template`, `pad`, `align`, `slice`, `index_of`, `last_index_of`, `count`, `graphemes`, `grapheme_count` | `src/stdlib.rs:335` |
+| `time` | `now`, `sleep`, `format`, `parse`, `unix`, `from_unix`, `date`, `datetime`, `duration`, `add_years`, `add_months`, `add_days`, `add_hours`, `add_minutes`, `add_seconds` | `src/stdlib.rs:379` |
+| `toml` | `parse` | `src/stdlib.rs:369` |
+| `tui` | `frame`, `hsplit`, `vsplit`, `gauge`, `list`, `select`, `poll_key` | `src/stdlib.rs:370` |
+| `uuid` | `generate`, `parse` | `src/stdlib.rs:376` |
+| `zip` | `read`, `write` | `src/stdlib.rs:377` |
 Two observations from that table that the rest of this document depends on:
 
 - **`text` cannot take every piece of a text.** `split` and `join` can get
@@ -179,7 +180,7 @@ Answers `[2, 3]` since phase-077.
 - **Blocked programs**: 4 — 1, 6, 7, 21 (at survey time; 0 since phase-095)
 - **Implementable**: binding-required
 - **Rust crate**: `regex`
-- **Evidence**: `src/stdlib.rs:2350` — `regex_builtin` binds the crate the ranking
+- **Evidence**: `src/stdlib.rs:2364` — `regex_builtin` binds the crate the ranking
   named. The crate is **already a dependency**, `Cargo.toml:31` (`regex = "1.10"`,
   and again at `Cargo.toml:38` as a dev-dependency), and it had been reachable
   **only** from the test harness: `src/testing/assertions.rs:130` builds a
@@ -371,7 +372,7 @@ Refused as `AnalyzerError: Unknown variable 'percent'`.
   `to_number` are the only two conversions between a number and anything else,
   and neither takes a second argument. There is no precision, no base, no
   thousands separator and no padding. The nearest thing to formatting is
-  `src/stdlib.rs:2459`, `to_text(any) -> text`, which is the default rendering.
+  `src/stdlib.rs:3226`, `to_text(any) -> text`, which is the default rendering.
 - **Why**: "print $1,234.50" is the last line of a money program, and
   "parse the integer after the marker" is a step of program 10. Both need the
   same thing — a format the caller states.

@@ -1635,10 +1635,59 @@ say decimal.to_text(decimal.from_number(as_number))
 **The `number` boundary is 2^53.** A whole `number` is exact only up to
 `9007199254740992` (2^53); the next whole number, `9007199254740993`, is held
 as `9007199254740992` because an `f64` cannot tell them apart. Use `decimal` for
-integers or amounts beyond that boundary, or for any fractional amount that
-must add up exactly. This limit applies to `number` values and to literals read
-as numbers; decimal text is not subject to it, and `decimal.from_number` is
-where a number has already lost the distinction.
+fractional amounts beyond that boundary, or `bigint` for integers that must stay
+exact past it. This limit applies to `number` values and to literals read
+as numbers; decimal and bigint text are not subject to it, and
+`decimal.from_number` is where a number has already lost the distinction.
+
+### bigint
+
+A `bigint` is an exact arbitrary-precision signed integer, capped at 1,000 base-`10^9` limbs (9,000 decimal digits):
+an operation or parse whose result exceeds that cap is refused with a catchable `Limit` error "The bigint is too large"
+rather than exhausting the host. It is the explicit opt-in type for arithmetic whose integer result must stay exact
+past the `2^53` precision boundary of a `number` and past `i64`, so `bigint.from_text("9007199254740993") + 1`
+is exactly `9007199254740994` and factorial of 50 is exact.
+
+The module spells its members `bigint.from_text(text)`,
+`bigint.from_number(number)`, `bigint.to_text(bigint)`,
+`bigint.to_number(bigint)` and `bigint.abs(bigint)`. `bigint.from_text` trims
+whitespace, accepts an optional leading `+` or `-` and ASCII digits, and
+refuses empty text, fractions, exponents and every other character with a catchable `RuntimeError`.
+`bigint.from_number` converts a finite whole `number` and refuses a fraction or
+non-finite value. `bigint.to_number` converts back to an `f64`, which is lossy
+past `2^53` and refuses a value outside the finite `f64` range with a catchable `RuntimeError`; `bigint.to_text` and `bigint.abs` do not round.
+
+`+`, `-`, `*`, `/`, `%`, unary `-`, and the comparisons `is`, `is not`, `<`,
+`<=`, `>`, `>=` operate exactly on two bigints. `+`, `-`, `*`, `/` and `%`
+between a bigint and a whole finite `number` promote the number to a bigint and
+answer a bigint; a fractional number is refused explicitly, so convert text or
+use an integer. Comparison and equality between a bigint and any number compare
+the exact integer against the number instead of rounding the bigint to an
+`f64`. Division and modulo truncate toward zero, keep the dividend's sign on the
+remainder, and division or modulo by zero is a catchable `RuntimeError`.
+`abs`, `floor`, `ceil` and `round` accept a bigint and answer the same bigint
+unchanged apart from `abs` removing its sign.
+
+```redblue
+set exact to bigint.from_text("9007199254740993")
+say bigint.to_text(exact + 1)            // 9007199254740994
+say bigint.abs(exact - bigint.from_text("10000000000000000000"))
+set small to bigint.from_number(42)
+say small is 42                          // yes
+say bigint.to_number(small)              // 42
+set product to bigint.from_number(1)
+set i to 1
+repeat 10 times
+    set product to product * i
+    set i to i + 1
+end
+say bigint.to_text(product)              // 3628800
+try
+    set bad to exact / bigint.from_text("0")
+catch error
+    say "division by zero is caught"
+end
+```
 
 ### files and path
 
@@ -1720,7 +1769,7 @@ set cells to values({b: 2, a: 1})                                      // [2, 1]
 
 `map`, `filter` and `reduce` are higher-order builtins, and each is a member
 of `list`; the flat `filter(xs, f)` and `reduce(xs, f[, start])` answer the same way. `sort(xs)` orders a homogeneous list ascending when its items are
-numbers, text, `yes`/`no` values, decimals, dates, or durations; a homogeneous
+numbers, text, `yes`/`no` values, decimals, bigints, dates, or durations; a homogeneous
 list of any other kind is refused. `sort(xs, field)` orders records by one
 field; `sort` is stable and refuses a list that mixes kinds. `reverse(xs)` answers the list backwards, and
 `reduce(xs, f)` folds from the first item (an empty list is refused).

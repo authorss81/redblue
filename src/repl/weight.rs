@@ -59,6 +59,9 @@ pub fn value_bytes(value: &Value) -> usize {
             Pending::Value(ValueKind::Decimal(_)) => {
                 bytes += std::mem::size_of::<crate::decimal::Decimal>()
             }
+            Pending::Value(ValueKind::BigInt(bigint)) => {
+                bytes += std::mem::size_of::<crate::bigint::BigInt>() + bigint.to_string().len()
+            }
             Pending::Value(ValueKind::Text(text)) => bytes += text.len(),
             Pending::Value(ValueKind::Builtin(name)) => bytes += name.len(),
             Pending::Value(kind @ ValueKind::List(items)) => {

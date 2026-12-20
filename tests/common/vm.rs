@@ -57,6 +57,7 @@ impl Typed {
             ValueKind::Date(date) => Typed::Opaque(format!("Date {date}")),
             ValueKind::Duration(duration) => Typed::Opaque(format!("Duration {duration:?}")),
             ValueKind::Decimal(decimal) => Typed::Opaque(format!("Decimal {decimal}")),
+            ValueKind::BigInt(bigint) => Typed::Opaque(format!("BigInt {bigint}")),
         }
     }
 

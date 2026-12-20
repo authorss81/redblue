@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{NaiveDateTime, TimeDelta};
 
+use crate::bigint::BigInt;
 use crate::decimal::Decimal;
 use crate::intrusive::{TYPE_LIST, TYPE_RECORD};
 use indexmap::IndexMap;
@@ -461,6 +462,9 @@ pub enum ValueKind {
     /// An exact base-10 number, for money and other values an `f64` cannot
     /// hold exactly. See [`crate::decimal`].
     Decimal(Box<Decimal>),
+    /// An exact arbitrary-precision integer, for values past the `2^53`
+    /// precision boundary of a `number`. See [`crate::bigint`].
+    BigInt(Box<BigInt>),
 }
 
 /// A Redblue runtime value: one machine word.
@@ -574,6 +578,12 @@ impl PartialEq for Value {
             (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
             (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
             (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
+            (ValueKind::BigInt(left), ValueKind::BigInt(right)) => left == right,
+            (ValueKind::BigInt(left), ValueKind::Number(right))
+            | (ValueKind::Number(right), ValueKind::BigInt(left)) => {
+                crate::runtime::compare_bigint_number(left, *right)
+                    == Some(std::cmp::Ordering::Equal)
+            }
             _ => false,
         }
     }
@@ -1443,6 +1453,11 @@ impl Value {
     /// An exact base-10 number.
     pub fn Decimal(decimal: Box<Decimal>) -> Value {
         Value::from_kind(ValueKind::Decimal(decimal))
+    }
+
+    /// An exact arbitrary-precision integer value.
+    pub fn BigInt(bigint: Box<BigInt>) -> Value {
+        Value::from_kind(ValueKind::BigInt(bigint))
     }
 
     /// A list holding `items`.
@@ -2662,6 +2677,7 @@ impl fmt::Display for ValueKind {
             ValueKind::Date(date) => write!(f, "{}", date_text(**date)),
             ValueKind::Duration(duration) => write!(f, "{}", display_duration(**duration)),
             ValueKind::Decimal(decimal) => write!(f, "{}", decimal),
+            ValueKind::BigInt(bigint) => write!(f, "{}", bigint),
         }
     }
 }
@@ -2758,6 +2774,7 @@ impl ValueKind {
             ValueKind::Date(_) => "date",
             ValueKind::Duration(_) => "duration",
             ValueKind::Decimal(_) => "decimal",
+            ValueKind::BigInt(_) => "bigint",
         }
     }
 
@@ -2775,6 +2792,7 @@ impl ValueKind {
             ValueKind::Date(_) => true,
             ValueKind::Duration(_) => true,
             ValueKind::Decimal(decimal) => !decimal.is_zero(),
+            ValueKind::BigInt(bigint) => !bigint.is_zero(),
         }
     }
 }

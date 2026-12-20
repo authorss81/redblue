@@ -1353,6 +1353,11 @@ say answer"#
             "21.59\n".to_string(),
         ),
         (
+            "bigint",
+            r#"say bigint.to_text(bigint.from_text("9007199254740993") + 1)"#.to_string(),
+            "9007199254740994\n".to_string(),
+        ),
+        (
             "matrix",
             r#"say matrix.sum(matrix.from_lists([[1, 2], [3, 4]]))"#.to_string(),
             "10\n".to_string(),

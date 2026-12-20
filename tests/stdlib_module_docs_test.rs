@@ -702,6 +702,31 @@ fn answerable_builtins(address: &str) -> Vec<(String, String, String)> {
             "0.3\n".into(),
         ),
         (
+            "bigint_from_text",
+            "say bigint.from_text(\"9007199254740993\")".into(),
+            "9007199254740993\n".into(),
+        ),
+        (
+            "bigint_from_number",
+            "say bigint.from_number(42)".into(),
+            "42\n".into(),
+        ),
+        (
+            "bigint_to_text",
+            "say bigint.to_text(bigint.from_text(\"-9007199254740993\"))".into(),
+            "-9007199254740993\n".into(),
+        ),
+        (
+            "bigint_to_number",
+            "say bigint.to_number(bigint.from_text(\"42\"))".into(),
+            "42\n".into(),
+        ),
+        (
+            "bigint_abs",
+            "say bigint.abs(bigint.from_text(\"-42\"))".into(),
+            "42\n".into(),
+        ),
+        (
             "matrix_zeros",
             "say matrix.sum(matrix.zeros(2, 3))".into(),
             "0\n".into(),

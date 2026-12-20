@@ -19,6 +19,7 @@ use unicode_segmentation::UnicodeSegmentation;
 /// less clearly than it does now.
 pub const MODULES: &[&str] = &[
     "base64",
+    "bigint",
     "bytes",
     "collections",
     "console",
@@ -141,6 +142,10 @@ impl StdlibProfile {
 /// `<module>.<member>` is how a program reaches them.
 pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
     ("base64", &["encode", "decode"]),
+    (
+        "bigint",
+        &["from_text", "from_number", "to_text", "to_number", "abs"],
+    ),
     (
         "bytes",
         &[
@@ -712,6 +717,15 @@ fn builtins_full() -> HashMap<String, Value> {
         "decimal_to_text",
         "decimal_to_number",
         "decimal_sum",
+    ] {
+        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+    }
+    for name in [
+        "bigint_from_text",
+        "bigint_from_number",
+        "bigint_to_text",
+        "bigint_to_number",
+        "bigint_abs",
     ] {
         globals.insert(name.to_string(), Value::Builtin(name.to_string()));
     }
@@ -2815,6 +2829,11 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "decimal_to_text",
     "decimal_to_number",
     "decimal_sum",
+    "bigint_from_text",
+    "bigint_from_number",
+    "bigint_to_text",
+    "bigint_to_number",
+    "bigint_abs",
     "files_read",
     "files_write",
     "files_append",
@@ -2949,19 +2968,19 @@ pub const BUILTIN_NAMES: &[&str] = &[
 pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
     (
         "abs",
-        "abs(number or decimal) -> the same kind, without its sign",
+        "abs(number, decimal or bigint) -> the same kind, without its sign",
     ),
     (
         "floor",
-        "floor(number or decimal) -> number or decimal, rounded down",
+        "floor(number, decimal or bigint) -> same kind, rounded down",
     ),
     (
         "ceil",
-        "ceil(number or decimal) -> number or decimal, rounded up",
+        "ceil(number, decimal or bigint) -> same kind, rounded up",
     ),
     (
         "round",
-        "round(number or decimal) -> number or decimal, nearest, ties away from zero",
+        "round(number, decimal or bigint) -> same kind, nearest, ties away from zero",
     ),
     ("sqrt", "sqrt(number) -> number, or nothing for a negative"),
     (
@@ -3231,6 +3250,20 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
         "decimal_sum",
         "decimal.sum(list of decimal) -> decimal, exactly; the empty list is zero",
     ),
+    (
+        "bigint_from_text",
+        "bigint.from_text(text) -> bigint, exact arbitrary-precision integer text",
+    ),
+    (
+        "bigint_from_number",
+        "bigint.from_number(number) -> bigint; refuses a fraction or non-finite number",
+    ),
+    ("bigint_to_text", "bigint.to_text(bigint) -> exact decimal text"),
+    (
+        "bigint_to_number",
+        "bigint.to_number(bigint) -> number, which is lossy past 2^53 and refuses overflow",
+    ),
+    ("bigint_abs", "bigint.abs(bigint) -> bigint, the same value without its sign"),
     ("files_read", "files_read(text) -> the whole file as text"),
     (
         "files_write",
@@ -3857,6 +3890,7 @@ impl Value {
                 .absolute()
                 .map(|d| Value::Decimal(Box::new(d)))
                 .unwrap_or(Value::Nothing()),
+            ValueKind::BigInt(bigint) => Value::BigInt(Box::new(bigint.abs())),
             _ => Value::Nothing(),
         }
     }
@@ -3865,6 +3899,7 @@ impl Value {
         match (self).kind() {
             ValueKind::Number(n) => Value::Number(n.floor()),
             ValueKind::Decimal(decimal) => Value::Decimal(Box::new(decimal.floor())),
+            ValueKind::BigInt(bigint) => Value::BigInt(bigint.clone()),
             _ => Value::Nothing(),
         }
     }
@@ -3873,6 +3908,7 @@ impl Value {
         match (self).kind() {
             ValueKind::Number(n) => Value::Number(n.ceil()),
             ValueKind::Decimal(decimal) => Value::Decimal(Box::new(decimal.ceil())),
+            ValueKind::BigInt(bigint) => Value::BigInt(bigint.clone()),
             _ => Value::Nothing(),
         }
     }
@@ -3881,6 +3917,7 @@ impl Value {
         match (self).kind() {
             ValueKind::Number(n) => Value::Number(n.round()),
             ValueKind::Decimal(decimal) => Value::Decimal(Box::new(decimal.round())),
+            ValueKind::BigInt(bigint) => Value::BigInt(bigint.clone()),
             _ => Value::Nothing(),
         }
     }

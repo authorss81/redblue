@@ -413,7 +413,25 @@ abs(d), floor(d), ceil(d), round(d)  // stay decimal; round ties away from zero
 A decimal never mixes implicitly with a `number`: `decimal.from_text("0.1") + 0.2`
 is a runtime error naming both kinds. Convert with `decimal.from_number` or
 `decimal.to_number` when that is what the program means. A `number` is exact only
-to 2^53; use a decimal for money and for any larger integer that must stay exact.
+to 2^53; use a decimal for money and fractional amounts, and a bigint for
+integers past that boundary.
+
+### BigInt
+```
+bigint.from_text("9007199254740993")  // exact arbitrary-precision integer text
+bigint.from_number(42)                // converts a finite whole number
+bigint.to_text(n)                     // exact signed decimal text
+bigint.to_number(n)                   // an f64, lossy past 2^53; refuses overflow
+bigint.abs(n)                         // the same bigint without its sign
+```
+
+A bigint is an exact arbitrary-precision signed integer used explicitly for
+arithmetic past the `2^53` precision boundary of a `number`. `+`, `-`, `*`,
+`/`, `%`, unary `-`, equality and ordering are exact on bigints; arithmetic
+with a whole finite number promotes that number to a bigint, while a fractional
+number is refused with a catchable runtime error. Division and modulo truncate
+toward zero and refuse a zero divisor. `abs`, `floor`, `ceil` and `round` keep
+a bigint a bigint. Values are capped at 9,000 decimal digits, and an operation or parse past that limit raises a catchable limit error instead of exhausting the host.
 
 ### Text
 ```

@@ -376,6 +376,21 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
     match op {
         BinaryOp::Add => match ((left).into_kind(), (right).into_kind()) {
             (ValueKind::Number(a), ValueKind::Number(b)) => Value::number(a + b, span),
+            (ValueKind::BigInt(a), ValueKind::BigInt(b)) => bigint_limited(span, a.add(&b)),
+            (ValueKind::BigInt(a), ValueKind::Number(b)) => {
+                let promoted = promote_number_to_bigint(span, "add", b)?;
+                bigint_limited(span, a.add(&promoted))
+            }
+            (ValueKind::Number(a), ValueKind::BigInt(b)) => {
+                let promoted = promote_number_to_bigint(span, "add", a)?;
+                bigint_limited(span, promoted.add(&b))
+            }
+            (ValueKind::BigInt(_), other) => {
+                Err(bigint_mixed(span, "add", "bigint", other.type_name()))
+            }
+            (other, ValueKind::BigInt(_)) => {
+                Err(bigint_mixed(span, "add", other.type_name(), "bigint"))
+            }
             (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
                 .sum_with(*b)
                 .map(|d| Value::Decimal(Box::new(d)))
@@ -403,6 +418,21 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
         },
         BinaryOp::Sub => match ((left).into_kind(), (right).into_kind()) {
             (ValueKind::Number(a), ValueKind::Number(b)) => Value::number(a - b, span),
+            (ValueKind::BigInt(a), ValueKind::BigInt(b)) => bigint_limited(span, a.sub(&b)),
+            (ValueKind::BigInt(a), ValueKind::Number(b)) => {
+                let promoted = promote_number_to_bigint(span, "subtract", b)?;
+                bigint_limited(span, a.sub(&promoted))
+            }
+            (ValueKind::Number(a), ValueKind::BigInt(b)) => {
+                let promoted = promote_number_to_bigint(span, "subtract", a)?;
+                bigint_limited(span, promoted.sub(&b))
+            }
+            (ValueKind::BigInt(_), other) => {
+                Err(bigint_mixed(span, "subtract", "bigint", other.type_name()))
+            }
+            (other, ValueKind::BigInt(_)) => {
+                Err(bigint_mixed(span, "subtract", other.type_name(), "bigint"))
+            }
             (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
                 .difference(*b)
                 .map(|d| Value::Decimal(Box::new(d)))
@@ -436,6 +466,21 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
         },
         BinaryOp::Mul => match ((left).into_kind(), (right).into_kind()) {
             (ValueKind::Number(a), ValueKind::Number(b)) => Value::number(a * b, span),
+            (ValueKind::BigInt(a), ValueKind::BigInt(b)) => bigint_limited(span, a.mul(&b)),
+            (ValueKind::BigInt(a), ValueKind::Number(b)) => {
+                let promoted = promote_number_to_bigint(span, "multiply", b)?;
+                bigint_limited(span, a.mul(&promoted))
+            }
+            (ValueKind::Number(a), ValueKind::BigInt(b)) => {
+                let promoted = promote_number_to_bigint(span, "multiply", a)?;
+                bigint_limited(span, promoted.mul(&b))
+            }
+            (ValueKind::BigInt(_), other) => {
+                Err(bigint_mixed(span, "multiply", "bigint", other.type_name()))
+            }
+            (other, ValueKind::BigInt(_)) => {
+                Err(bigint_mixed(span, "multiply", other.type_name(), "bigint"))
+            }
             (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
                 .product(*b)
                 .map(|d| Value::Decimal(Box::new(d)))
@@ -465,6 +510,29 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
                     Value::number(a / b, span)
                 }
             }
+            (ValueKind::BigInt(a), ValueKind::BigInt(b)) => a
+                .quotient(&b)
+                .map(|q| Value::BigInt(Box::new(q)))
+                .map_err(|message| Error::Runtime(message, span)),
+            (ValueKind::BigInt(a), ValueKind::Number(b)) => {
+                let promoted = promote_number_to_bigint(span, "divide", b)?;
+                a.quotient(&promoted)
+                    .map(|q| Value::BigInt(Box::new(q)))
+                    .map_err(|message| Error::Runtime(message, span))
+            }
+            (ValueKind::Number(a), ValueKind::BigInt(b)) => {
+                let promoted = promote_number_to_bigint(span, "divide", a)?;
+                promoted
+                    .quotient(&b)
+                    .map(|q| Value::BigInt(Box::new(q)))
+                    .map_err(|message| Error::Runtime(message, span))
+            }
+            (ValueKind::BigInt(_), other) => {
+                Err(bigint_mixed(span, "divide", "bigint", other.type_name()))
+            }
+            (other, ValueKind::BigInt(_)) => {
+                Err(bigint_mixed(span, "divide", other.type_name(), "bigint"))
+            }
             (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
                 .quotient(*b)
                 .map(|d| Value::Decimal(Box::new(d)))
@@ -493,6 +561,29 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
                 } else {
                     Value::number(a % b, span)
                 }
+            }
+            (ValueKind::BigInt(a), ValueKind::BigInt(b)) => a
+                .remainder(&b)
+                .map(|r| Value::BigInt(Box::new(r)))
+                .map_err(|message| Error::Runtime(message, span)),
+            (ValueKind::BigInt(a), ValueKind::Number(b)) => {
+                let promoted = promote_number_to_bigint(span, "modulo", b)?;
+                a.remainder(&promoted)
+                    .map(|r| Value::BigInt(Box::new(r)))
+                    .map_err(|message| Error::Runtime(message, span))
+            }
+            (ValueKind::Number(a), ValueKind::BigInt(b)) => {
+                let promoted = promote_number_to_bigint(span, "modulo", a)?;
+                promoted
+                    .remainder(&b)
+                    .map(|r| Value::BigInt(Box::new(r)))
+                    .map_err(|message| Error::Runtime(message, span))
+            }
+            (ValueKind::BigInt(_), other) => {
+                Err(bigint_mixed(span, "modulo", "bigint", other.type_name()))
+            }
+            (other, ValueKind::BigInt(_)) => {
+                Err(bigint_mixed(span, "modulo", other.type_name(), "bigint"))
             }
             (ValueKind::Decimal(a), ValueKind::Decimal(b)) => a
                 .remainder(*b)
@@ -536,6 +627,97 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
                     "Right side of 'in' must be a list".to_string(),
                     span,
                 ))
+            }
+        }
+    }
+}
+
+/// Wraps a checked `BigInt` result, reporting a magnitude-cap refusal as the
+/// host's resource limit rather than a program type error.
+fn bigint_limited(
+    span: Span,
+    result: std::result::Result<crate::bigint::BigInt, String>,
+) -> Result<Value> {
+    result
+        .map(|value| Value::BigInt(Box::new(value)))
+        .map_err(|message| {
+            if message == crate::bigint::TOO_LARGE {
+                Error::Limit(message, span)
+            } else {
+                Error::Runtime(message, span)
+            }
+        })
+}
+
+/// Promotes a whole finite `number` to a `BigInt` for mixed arithmetic,
+/// refusing a fraction or a non-finite value explicitly.
+fn promote_number_to_bigint(
+    span: Span,
+    operation: &str,
+    number: f64,
+) -> Result<crate::bigint::BigInt> {
+    if !number.is_finite() || number.fract() != 0.0 {
+        return Err(Error::Runtime(
+            format!(
+                "Cannot {operation} a bigint with {number}: only whole numbers promote; \
+                 convert explicitly with bigint.from_text"
+            ),
+            span,
+        ));
+    }
+    crate::bigint::BigInt::from_f64(number).map_err(|message| Error::Runtime(message, span))
+}
+
+/// The refusal a binary operation gives when one side is a bigint and the other
+/// is a kind that has no exact integer value to promote.
+fn bigint_mixed(span: Span, operation: &str, left: &str, right: &str) -> Error {
+    let with_article = |kind: &str| {
+        if kind.starts_with("a ") || kind.starts_with("an ") {
+            kind.to_string()
+        } else {
+            format!("a {kind}")
+        }
+    };
+    Error::Runtime(
+        format!(
+            "Cannot {operation} {} with {}; convert explicitly with bigint.from_text or \
+             bigint.to_text",
+            with_article(left),
+            with_article(right)
+        ),
+        span,
+    )
+}
+
+/// Compares a `BigInt` with a finite `f64` exactly, without converting the
+/// bigint to an `f64`.
+pub(crate) fn compare_bigint_number(
+    big: &crate::bigint::BigInt,
+    number: f64,
+) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if number.is_nan() {
+        return None;
+    }
+    if number == f64::INFINITY {
+        return Some(Ordering::Less);
+    }
+    if number == f64::NEG_INFINITY {
+        return Some(Ordering::Greater);
+    }
+    let truncated = number.trunc();
+    let whole = crate::bigint::BigInt::from_f64(truncated).ok()?;
+    let fraction = number - truncated;
+    match big.cmp(&whole) {
+        Ordering::Less => Some(Ordering::Less),
+        Ordering::Greater => Some(Ordering::Greater),
+        Ordering::Equal => {
+            if fraction > 0.0 {
+                Some(Ordering::Less)
+            } else if fraction < 0.0 {
+                Some(Ordering::Greater)
+            } else {
+                Some(Ordering::Equal)
             }
         }
     }
@@ -644,6 +826,8 @@ fn direct_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'st
         (ValueKind::Number(_), ValueKind::Duration(_)) => Some(("number", "duration")),
         (ValueKind::Decimal(_), ValueKind::Number(_)) => Some(("decimal", "number")),
         (ValueKind::Number(_), ValueKind::Decimal(_)) => Some(("number", "decimal")),
+        (ValueKind::BigInt(_), ValueKind::Decimal(_)) => Some(("bigint", "decimal")),
+        (ValueKind::Decimal(_), ValueKind::BigInt(_)) => Some(("decimal", "bigint")),
         _ => None,
     }
 }
@@ -725,6 +909,11 @@ fn compare(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result<Value
 
     let ordering = match (left.kind(), right.kind()) {
         (ValueKind::Number(a), ValueKind::Number(b)) => a.partial_cmp(b),
+        (ValueKind::BigInt(a), ValueKind::BigInt(b)) => Some(a.cmp(b)),
+        (ValueKind::BigInt(a), ValueKind::Number(b)) => compare_bigint_number(a, *b),
+        (ValueKind::Number(a), ValueKind::BigInt(b)) => {
+            compare_bigint_number(b, *a).map(std::cmp::Ordering::reverse)
+        }
         (ValueKind::Decimal(a), ValueKind::Decimal(b)) => Some(
             a.compare(**b)
                 .map_err(|message| Error::Runtime(message, span))?,
@@ -767,6 +956,18 @@ fn compare(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result<Value
                 span,
             ))
         }
+        (ValueKind::BigInt(_), other) => {
+            return Err(Error::Runtime(
+                format!("Cannot compare a bigint with a {}", other.type_name()),
+                span,
+            ))
+        }
+        (other, ValueKind::BigInt(_)) => {
+            return Err(Error::Runtime(
+                format!("Cannot compare a {} with a bigint", other.type_name()),
+                span,
+            ))
+        }
         _ => {
             return Err(Error::Runtime(
                 "Cannot compare non-numbers".to_string(),
@@ -796,6 +997,7 @@ pub fn unary_op(span: Span, op: &UnaryOp, value: Value) -> Result<Value> {
     match op {
         UnaryOp::Neg => match (value).kind() {
             ValueKind::Number(n) => Ok(Value::Number(-n)),
+            ValueKind::BigInt(big) => Ok(Value::BigInt(Box::new(big.negated()))),
             ValueKind::Decimal(decimal) => decimal
                 .negated()
                 .map(|d| Value::Decimal(Box::new(d)))
@@ -2138,6 +2340,7 @@ fn sortable_kind(value: &Value) -> bool {
             | ValueKind::Text(_)
             | ValueKind::YesNo(_)
             | ValueKind::Decimal(_)
+            | ValueKind::BigInt(_)
             | ValueKind::Date(_)
             | ValueKind::Duration(_)
     )
@@ -2158,6 +2361,7 @@ fn sort_order(span: Span, left: &Value, right: &Value) -> Result<std::cmp::Order
             a.compare(**b)
                 .map_err(|message| Error::Runtime(message, span))?,
         ),
+        (ValueKind::BigInt(a), ValueKind::BigInt(b)) => Some(a.cmp(b)),
         (ValueKind::Date(a), ValueKind::Date(b)) => Some(a.cmp(b)),
         (ValueKind::Duration(a), ValueKind::Duration(b)) => Some(a.cmp(b)),
         _ => {
@@ -2255,6 +2459,7 @@ const HASH_BUILTIN: u8 = 14;
 const HASH_DATE: u8 = 15;
 const HASH_DURATION: u8 = 16;
 const HASH_DECIMAL: u8 = 17;
+const HASH_BIGINT: u8 = 18;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -2330,6 +2535,30 @@ fn group_value_hash(value: &Value) -> u64 {
         }
         ValueKind::Decimal(decimal) => {
             hash_tagged_bytes(HASH_DECIMAL, decimal.to_string().as_bytes())
+        }
+        ValueKind::BigInt(bigint) => {
+            // `bigint 42 is 42` is true, so equal values must share a hash
+            // bucket for `groupby`, `Counter` and set-like lookups. A bigint
+            // that no `f64` represents exactly hashes by its sign and magnitude
+            // limbs, without allocating a decimal string; extra collisions from
+            // rounding toward a number are harmless.
+            let number = bigint.to_f64();
+            if number.is_finite()
+                && compare_bigint_number(bigint, number) == Some(std::cmp::Ordering::Equal)
+            {
+                let bits = if number == 0.0 {
+                    0.0f64.to_bits()
+                } else {
+                    number.to_bits()
+                };
+                hash_tagged_u64(HASH_NUMBER, bits)
+            } else {
+                let mut hash = hash_tagged_u64(HASH_BIGINT, u64::from(bigint.signum() < 0));
+                for &limb in bigint.limbs() {
+                    hash = combine_hash(hash, hash_tagged_u64(HASH_BIGINT, u64::from(limb)));
+                }
+                hash
+            }
         }
     }
 }
@@ -3313,6 +3542,98 @@ fn decode_base64(span: Span, text: &str) -> Result<Vec<u8>> {
     })
 }
 
+/// The `bigint` module, bound to [`crate::bigint`].
+///
+/// Conversion to and from text and numbers is explicit, and arithmetic on a
+/// `bigint` is exact because the value itself is arbitrary precision.
+fn bigint_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> {
+    let answer = match name {
+        "bigint_from_text" => {
+            let text = match (args.first()).kind() {
+                Some(ValueKind::Text(text)) => text,
+                Some(other) => {
+                    return Err(Error::Runtime(
+                        format!(
+                            "bigint.from_text requires text, but was given {}",
+                            other.type_name()
+                        ),
+                        span,
+                    ))
+                }
+                None => {
+                    return Err(Error::Runtime(
+                        "bigint.from_text requires a text argument".to_string(),
+                        span,
+                    ))
+                }
+            };
+            crate::bigint::BigInt::parse(text)
+                .map(|value| Value::BigInt(Box::new(value)))
+                .map_err(|message| {
+                    if message == crate::bigint::TOO_LARGE {
+                        Error::Limit(message, span)
+                    } else {
+                        Error::Runtime(message, span)
+                    }
+                })?
+        }
+        "bigint_from_number" => {
+            let number = match (args.first()).kind() {
+                Some(ValueKind::Number(number)) => *number,
+                Some(other) => {
+                    return Err(Error::Runtime(
+                        format!(
+                            "bigint.from_number requires a number, but was given {}",
+                            other.type_name()
+                        ),
+                        span,
+                    ))
+                }
+                None => {
+                    return Err(Error::Runtime(
+                        "bigint.from_number requires a number argument".to_string(),
+                        span,
+                    ))
+                }
+            };
+            crate::bigint::BigInt::from_f64(number)
+                .map(|value| Value::BigInt(Box::new(value)))
+                .map_err(|message| Error::Runtime(message, span))?
+        }
+        "bigint_to_text" => {
+            let bigint = bigint_argument(span, "bigint.to_text", args)?;
+            Value::Text(bigint.to_string())
+        }
+        "bigint_to_number" => {
+            let bigint = bigint_argument(span, "bigint.to_number", args)?;
+            Value::number(bigint.to_f64(), span)?
+        }
+        "bigint_abs" => {
+            let bigint = bigint_argument(span, "bigint.abs", args)?;
+            Value::BigInt(Box::new(bigint.abs()))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(answer))
+}
+
+fn bigint_argument(span: Span, name: &str, args: &[Value]) -> Result<crate::bigint::BigInt> {
+    match (args.first()).kind() {
+        Some(ValueKind::BigInt(bigint)) => Ok((**bigint).clone()),
+        Some(other) => Err(Error::Runtime(
+            format!(
+                "{name} requires a bigint, but was given {}",
+                other.type_name()
+            ),
+            span,
+        )),
+        None => Err(Error::Runtime(
+            format!("{name} requires a bigint argument"),
+            span,
+        )),
+    }
+}
+
 /// The `decimal` module, bound to [`crate::decimal`].
 ///
 /// Creation and conversion are named functions rather than implicit coercions:
@@ -3754,6 +4075,9 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         return Ok(Some(value));
     }
     if let Some(value) = decimal_builtin(span, name, args)? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = bigint_builtin(span, name, args)? {
         return Ok(Some(value));
     }
     if let Some(value) = crate::matrix::builtin(span, name, args)? {
@@ -6268,6 +6592,7 @@ pub(crate) fn json_stringify(value: &Value) -> std::result::Result<String, Strin
         // base-10 text. JSON numbers have no fixed precision, so nothing is
         // rounded on the way out.
         ValueKind::Decimal(decimal) => Ok(decimal.to_string()),
+        ValueKind::BigInt(bigint) => Ok(bigint.to_string()),
     }
 }
 

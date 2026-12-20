@@ -298,6 +298,7 @@ pub fn assert_type<T: 'static>(value: &Value) -> Result<(), TestAssertionError> 
         ValueKind::Date(_) => TypeId::of::<Value>(),
         ValueKind::Duration(_) => TypeId::of::<Value>(),
         ValueKind::Decimal(_) => TypeId::of::<Value>(),
+        ValueKind::BigInt(_) => TypeId::of::<Value>(),
     };
 
     let expected_type = TypeId::of::<T>();
