@@ -150,43 +150,42 @@ to_op        = 'to'
 
 ### 2.1 Type Expressions
 
-Not implemented. Redblue has no static types, no type expressions and no type
-annotations: every production in this section is kept here as the shape a future
-implementation has to match, and nothing below parses today. `number`, `text`,
-`list of`, `record of`, `function` and the type names a program would spell are
-ordinary identifiers, not reserved words — `set number to 1` is a program, and
-`set numbers to list of number` is a refusal naming the three names it could not
-resolve.
+Gradual annotations are implemented for a small vocabulary: `number`, `text`,
+`yes/no`, `nothing`, `anything`, a union `A or B`, and `list of <type>`. They are
+optional everywhere they are written, and a program that writes none is
+unchecked. None of the words is reserved — a type is read only after a colon has
+already said a type follows, so `set number to 1` still binds an ordinary name.
 
 The five productions that read a `type_expression` back — §4.1's annotated
 `declaration`, §4.5's `function_decl` and `parameter`, §4.6's `property_decl` —
-carry the same note. Each is pinned by `tests/type_annotation_test.rs`, which
-runs every annotated form in the language and requires the parser to refuse it;
-the moment one of them is implemented that test goes red and the note has to come
-off in the same change.
+are implemented: each parses, and the analyzer reports a contradiction it can
+see as a spanned `AnalyzerError`. `tests/type_annotation_test.rs` runs each form
+and requires the refusals the notes below still claim. The richer type
+expressions in the second half of the block (`record of`, `object`, `function`,
+generic `name of …`) are still Not Implemented.
 
 ```
-// NOT IMPLEMENTED. Nothing below parses today: `type_expression` is written down
-// as the shape a future implementation has to match, and §4.1, §4.5 and §4.6 all
-// carry this same note on the productions that read a type expression back.
-type_expression  = primitive_type
-                 | list_type
-                 | record_type
-                 | object_type
-                 | function_type
-                 | generic_type
-                 | union_type
-                 | 'nothing'
+// Implemented. `anything` is the gradual unknown — a value whose type the
+// analyzer does not know is accepted wherever an annotation is checked — and
+// `A or B` is how an optional value is written.
+type_expression  = union_type
+union_type       = primitive_type { 'or' primitive_type }
+primitive_type   = 'number' | 'text' | 'yes/no' | 'nothing' | 'anything' | list_type
+list_type        = 'list of' primitive_type
 
-primitive_type   = 'number' | 'text' | 'yes/no'
-list_type        = 'list of' type_expression
+// NOT IMPLEMENTED. The `record of { … }` type is still refused: the parser
+// reads no record type, so it is kept here as the shape a future implementation
+// has to match.
 record_type      = 'record of' '{' type_field { ',' type_field } '}'
+// NOT IMPLEMENTED, for the reason `record_type` gives.
 type_field       = identifier ':' type_expression
+// NOT IMPLEMENTED: `object Name` and `extends` are not read.
 object_type      = 'object' identifier [ 'extends' identifier ]
+// NOT IMPLEMENTED: `function` and `to` are not read as a type.
 function_type    = 'function' [ type_expression ] 'to' [ type_expression ]
                  | 'function' '(' [ type_expression { ',' type_expression } ] ')' 'to' [ type_expression ]
+// NOT IMPLEMENTED: a generic `name of A and B` is not read.
 generic_type     = identifier 'of' type_expression { 'and' type_expression }
-union_type       = type_expression 'or' type_expression
 ```
 
 ---
@@ -221,19 +220,15 @@ script           = { statement }
 ### 4.1 Declaration Statements
 
 ```
-// Variable declaration — NOT IMPLEMENTED (partial) in the annotated form: the
-// `':' type_expression` bracket is a §2.1 type expression and the parser does
-// not read one, so `set x : number to 1` is a parser error and `set x to 1` is
-// the whole of what parses today. The multiple-assignment form below, which
-// carries no annotation, does parse.
+// Variable declaration, with an optional gradual annotation: `set x : number to
+// 1` declares `x` as a number and `set x to 1` is unchecked. The
+// multiple-assignment form below carries no annotation.
 declaration      = 'set' identifier [ ':' type_expression ] 'to' expression
 
 // Multiple assignment; the name and value lists have equal length and each name appears once
 declaration      = 'set' identifier { ',' identifier } 'to' expression { ',' expression }
 
-// Constant declaration — NOT IMPLEMENTED (partial) in the annotated form, for the reason
-// the `set` declaration above gives: `constant C : number to 1` is a parser
-// error, and `constant C to 1` is the whole of what parses today.
+// Constant declaration, with the same optional annotation as `set`.
 declaration      = 'constant' identifier [ ':' type_expression ] 'to' expression
 ```
 
@@ -339,20 +334,22 @@ it, so a `break` in one is refused too. See SPEC.md, "Break and Skip".
 ### 4.5 Function Declaration
 
 ```
-// NOT IMPLEMENTED (partial) in the annotated forms. `needs` and `gives` are not reserved
-// words: they are ordinary identifiers, so `to f(a) needs number` parses as two
-// expressions in a row and is refused by the analyzer with `Unknown variable
-// 'needs'`. A bare `to f(a)` is the whole of what parses today. The parameter
-// list below carries the same note on the parameters themselves.
+// The return annotation is the `':' type_expression` bracket: `to f(a) : number`
+// declares what the function gives back, and `to f(a)` is unchecked.
+// NOT IMPLEMENTED (partial) in the `needs` and `gives` clauses. `needs` and
+// `gives` are not reserved words: they are ordinary identifiers, so
+// `to f(a) needs number` parses as two expressions in a row and is refused by
+// the analyzer with `Unknown variable 'needs'`.
 function_decl    = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
+                   [ ':' type_expression ]
                    [ 'needs' type_expression { ',' type_expression } ]
                    [ 'gives' type_expression ]
                    { statement }
                    'end'
 
-// NOT IMPLEMENTED (partial) in the annotated forms. Neither `to f(x : number)` nor `to f(x of
-// number)` parses: the first is a parser error at the colon, the second at the
-// word `of`. `to f(x)` is the whole of what parses today.
+// The `:` annotation is implemented: `to f(x : number)` declares the parameter's
+// type. NOT IMPLEMENTED (partial) in the `of` form: `to f(x of number)` is
+// refused, so `to f(x)` and `to f(x : number)` are what parse today.
 parameter        = identifier [ ':' type_expression ]
                  | identifier 'of' type_expression
 ```
@@ -364,10 +361,10 @@ object_decl      = 'object' identifier [ 'extends' identifier ]
                     { property_decl | method_decl }
                     'end'
 
-// NOT IMPLEMENTED (partial) in the annotated form: `has x : number` is a parser error.
-// `has x` and `has x default 1` both parse; a property with no default is given
-// its value by writing to the declaration — see SPEC.md, "Lookup order and
-// shadowing".
+// `has x : number` annotates the field's type, which the analyzer checks on a
+// `default` and on a later `set Object.x`. `has x` and `has x default 1` are the
+// unannotated forms; a property with no default is given its value by writing
+// to the declaration — see SPEC.md, "Lookup order and shadowing".
 property_decl    = 'has' identifier [ ':' type_expression ] [ 'default' expression ]
 
 method_decl      = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]

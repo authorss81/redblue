@@ -5629,6 +5629,7 @@ impl BytecodeVm {
             })
             .collect();
         let program = Program {
+            annotations: Vec::new(),
             statements: body
                 .iter()
                 .filter(|stmt| {

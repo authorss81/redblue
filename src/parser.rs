@@ -317,6 +317,107 @@ pub struct Stmt {
 #[derive(Debug, Clone)]
 pub struct Program {
     pub statements: Vec<Stmt>,
+    /// The optional gradual type annotations the program wrote, beside the
+    /// executable statements.
+    ///
+    /// They are erased metadata rather than runtime instructions, so a program
+    /// that writes none — every dynamic program there has ever been — has a
+    /// tree and a VM behaviour identical to before the forms existed. Each
+    /// annotation names the statement it belongs to by that statement's span,
+    /// which is what the analyzer and the formatter read them back through.
+    pub annotations: Vec<Annotation>,
+}
+
+/// A type expression a gradual annotation names.
+///
+/// The vocabulary `docs/GRAMMAR.md` §2.1 lists is wider than this: `record of`,
+/// `object`, `function` and generic `name of …` are still not implemented, and
+/// §2.1 says so. What a program can write here is what the analyzer can check.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeExpr {
+    Number,
+    Text,
+    Boolean,
+    Nothing,
+    /// `anything` — the unknown at the top of the gradual lattice. A value of
+    /// unknown type is accepted wherever an annotation is checked, and a value
+    /// of known type is accepted as `anything`. An absent annotation is this
+    /// type too.
+    Anything,
+    List(Box<TypeExpr>),
+    /// `A or B` — a union, which is how an optional value is written: `text or
+    /// nothing`.
+    Union(Vec<TypeExpr>),
+}
+
+impl TypeExpr {
+    /// The English spelling a diagnostic shows, which is also the formatter's:
+    /// every word here is one a program writes.
+    pub fn describe(&self) -> String {
+        match self {
+            TypeExpr::Number => "number".to_string(),
+            TypeExpr::Text => "text".to_string(),
+            TypeExpr::Boolean => "yes/no".to_string(),
+            TypeExpr::Nothing => "nothing".to_string(),
+            TypeExpr::Anything => "anything".to_string(),
+            TypeExpr::List(element) => format!("list of {}", element.describe()),
+            TypeExpr::Union(members) => members
+                .iter()
+                .map(TypeExpr::describe)
+                .collect::<Vec<_>>()
+                .join(" or "),
+        }
+    }
+
+    /// Whether a value of type `self` may be stored where `declared` is asked
+    /// for. This is the gradual compatibility relation, not equality: the
+    /// unknown type (`Anything`) converts both ways, so an unannotated value
+    /// never produces a diagnostic, and `nothing` is admitted only where the
+    /// declaration names it — directly or as a union member.
+    ///
+    /// A union on the *declared* side admits any one of its members, which is
+    /// what makes `text or nothing` optional. A union on the *value* side is
+    /// admitted only where every one of its members is: a value that may be
+    /// `number or text` cannot be stored in a `number`, because it may be the
+    /// text.
+    pub fn admits(&self, declared: &TypeExpr) -> bool {
+        match (self, declared) {
+            (_, TypeExpr::Anything) | (TypeExpr::Anything, _) => true,
+            (TypeExpr::Union(values), declared) => {
+                values.iter().all(|value| value.admits(declared))
+            }
+            (value, TypeExpr::Union(declared)) => {
+                declared.iter().any(|declared| value.admits(declared))
+            }
+            (TypeExpr::List(value), TypeExpr::List(declared)) => value.admits(declared),
+            (value, declared) => value == declared,
+        }
+    }
+}
+
+/// Where a type annotation was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationTarget {
+    /// `set x : number to 1`, keyed by the statement's span.
+    Binding { statement: Span },
+    /// `constant C : number to 1`, keyed by the statement's span.
+    Constant { statement: Span },
+    /// The `index`-th parameter of the function or method written at
+    /// `statement`, counted from zero.
+    Parameter { statement: Span, index: usize },
+    /// The return annotation of the function or method written at `statement`.
+    Return { statement: Span },
+    /// `has x : number`, keyed by the `has` statement's span.
+    Field { statement: Span },
+}
+
+/// One optional type annotation: what it annotates, what it says, and where the
+/// colon that introduced it was written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Annotation {
+    pub target: AnnotationTarget,
+    pub ty: TypeExpr,
+    pub span: Span,
 }
 
 /// The statements a module file's body is: the inside of its `module ...
@@ -421,6 +522,8 @@ pub struct Parser {
     /// would start again at zero at every level, and the nesting it is here to
     /// bound would be unbounded.
     interp_depth: Rc<Cell<usize>>,
+    /// The gradual type annotations read so far, in source order.
+    annotations: Vec<Annotation>,
 }
 
 impl Parser {
@@ -431,6 +534,7 @@ impl Parser {
             depth: 0,
             block_depth: 0,
             interp_depth: Rc::new(Cell::new(0)),
+            annotations: Vec::new(),
         }
     }
 
@@ -518,6 +622,22 @@ impl Parser {
     /// Releases `count` nesting levels claimed by [`Parser::enter_nesting`].
     fn leave_nesting(&mut self, count: usize) {
         self.depth = self.depth.saturating_sub(count);
+    }
+
+    /// Accounts for one more level of type-annotation nesting.
+    ///
+    /// `list of` recurses through [`Parser::parse_primary_type`], so a
+    /// pathological `list of list of …` is bounded here rather than allowed to
+    /// overflow the stack.
+    fn enter_type_nesting(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING_DEPTH {
+            return Err(Error::Parser(
+                format!("Type annotation nests more than {MAX_NESTING_DEPTH} levels deep"),
+                self.span(),
+            ));
+        }
+        Ok(())
     }
 
     /// Whether the upcoming statement opens a `... end` block, and so parses its
@@ -614,7 +734,10 @@ impl Parser {
             self.skip_newlines();
         }
 
-        Ok(Program { statements })
+        Ok(Program {
+            statements,
+            annotations: std::mem::take(&mut self.annotations),
+        })
     }
 
     fn parse_statement(&mut self) -> Result<Option<Stmt>> {
@@ -829,6 +952,7 @@ impl Parser {
     }
 
     fn parse_set(&mut self) -> Result<Option<Statement>> {
+        let statement_span = self.span();
         self.advance(); // consume 'set'
 
         let name_span = self.span();
@@ -858,12 +982,21 @@ impl Parser {
             }
         };
 
+        // A gradual annotation on the name: `set x : number to 1`.
+        let annotation = self.parse_optional_annotation()?;
+
         // Check for property access: set x.y to value
         if let Some(Token {
             kind: TokenKind::Dot,
             ..
         }) = self.current()
         {
+            if let Some((_, annotation_span)) = &annotation {
+                return Err(Error::Parser(
+                    "A property assignment cannot carry a type annotation".to_string(),
+                    *annotation_span,
+                ));
+            }
             self.advance();
             let property = match self.current() {
                 Some(Token {
@@ -897,6 +1030,12 @@ impl Parser {
             ..
         }) = self.current()
         {
+            if let Some((_, annotation_span)) = &annotation {
+                return Err(Error::Parser(
+                    "A multiple assignment cannot carry a type annotation".to_string(),
+                    *annotation_span,
+                ));
+            }
             let mut names = vec![name];
             let mut name_spans = vec![name_span];
             let mut last_comma = self.span();
@@ -963,6 +1102,16 @@ impl Parser {
             return Ok(Some(Statement::SetMultiple { names, values }));
         }
 
+        if let Some((ty, span)) = annotation {
+            self.annotations.push(Annotation {
+                target: AnnotationTarget::Binding {
+                    statement: statement_span,
+                },
+                ty,
+                span,
+            });
+        }
+
         self.expect(&TokenKind::To)?;
         let value = self.parse_expression()?;
 
@@ -999,6 +1148,7 @@ impl Parser {
     /// Parses `constant NAME to <expr>` — a `set` whose name may not be bound
     /// again afterwards, so the runtime can refuse a later assignment to it.
     fn parse_constant(&mut self) -> Result<Option<Statement>> {
+        let statement_span = self.span();
         self.advance(); // consume 'constant'
 
         let name = match self.current() {
@@ -1017,6 +1167,16 @@ impl Parser {
                 ))
             }
         };
+
+        if let Some((ty, span)) = self.parse_optional_annotation()? {
+            self.annotations.push(Annotation {
+                target: AnnotationTarget::Constant {
+                    statement: statement_span,
+                },
+                ty,
+                span,
+            });
+        }
 
         self.expect(&TokenKind::To)?;
         let value = self.parse_expression()?;
@@ -1437,9 +1597,10 @@ impl Parser {
     }
 
     fn parse_function(&mut self) -> Result<Option<Statement>> {
+        let span = self.span();
         self.advance(); // consume 'to'
 
-        let (name, params, body) = self.parse_callable()?;
+        let (name, params, body) = self.parse_callable(Some(span))?;
         Ok(Some(Statement::Function {
             name,
             params,
@@ -1547,7 +1708,7 @@ impl Parser {
         if is_method {
             self.advance(); // consume 'can'
         }
-        let parsed = self.parse_callable();
+        let parsed = self.parse_callable(Some(span));
         self.leave_block();
         let (name, params, body) = parsed?;
         let statement = if is_method {
@@ -1581,7 +1742,7 @@ impl Parser {
             self.advance();
         }
 
-        let (name, params, body) = self.parse_callable()?;
+        let (name, params, body) = self.parse_callable(Some(span))?;
         Ok(Some(Stmt {
             span,
             statement: Statement::Method {
@@ -1615,6 +1776,14 @@ impl Parser {
                 ))
             }
         };
+
+        if let Some((ty, annotation_span)) = self.parse_optional_annotation()? {
+            self.annotations.push(Annotation {
+                target: AnnotationTarget::Field { statement: span },
+                ty,
+                span: annotation_span,
+            });
+        }
 
         // `default` is not a keyword in the lexer, so it is matched by name
         // here rather than by a token kind.
@@ -1658,7 +1827,7 @@ impl Parser {
         let open_line = self.span().line;
         self.advance(); // consume 'to'
 
-        let params = self.parse_optional_params()?;
+        let params = self.parse_optional_params(None)?;
         let body = self.parse_literal_body(open_line)?;
 
         match self.current().map(|t| &t.kind) {
@@ -1747,7 +1916,7 @@ impl Parser {
 
     /// Parses the shared tail of `to name(...)` and `to can name(...)`: the
     /// name, the parameter list, the body, and the closing `end`.
-    fn parse_callable(&mut self) -> Result<(String, Vec<String>, Vec<Stmt>)> {
+    fn parse_callable(&mut self, owner: Option<Span>) -> Result<(String, Vec<String>, Vec<Stmt>)> {
         let name = match self.current() {
             Some(Token {
                 kind: TokenKind::Identifier(name),
@@ -1766,7 +1935,18 @@ impl Parser {
         };
 
         // Parse parameters
-        let params = self.parse_optional_params()?;
+        let params = self.parse_optional_params(owner)?;
+
+        // A return annotation, written `to f(x : number) : text`.
+        if let Some(statement) = owner {
+            if let Some((ty, span)) = self.parse_optional_annotation()? {
+                self.annotations.push(Annotation {
+                    target: AnnotationTarget::Return { statement },
+                    ty,
+                    span,
+                });
+            }
+        }
 
         let body = self.parse_block_body()?;
 
@@ -1778,7 +1958,12 @@ impl Parser {
     /// The `(a, b)` of a callable, when it has one: the parameter list is
     /// optional, so `to f give back 1 end` and `to f() give back 1 end` are
     /// the same zero-parameter declaration.
-    fn parse_optional_params(&mut self) -> Result<Vec<String>> {
+    ///
+    /// `owner` is the span of the statement the parameters belong to, when
+    /// they are a named declaration's and so may carry a `: type` annotation.
+    /// A function literal's parameters have no statement of their own, so they
+    /// carry none: the colon is refused there as it always was.
+    fn parse_optional_params(&mut self, owner: Option<Span>) -> Result<Vec<String>> {
         let mut params = Vec::new();
         if let Some(Token {
             kind: TokenKind::LeftParen,
@@ -1792,8 +1977,19 @@ impl Parser {
                 ..
             }) = self.current()
             {
+                let index = params.len();
                 params.push(name.clone());
                 self.advance();
+
+                if let Some(statement) = owner {
+                    if let Some((ty, span)) = self.parse_optional_annotation()? {
+                        self.annotations.push(Annotation {
+                            target: AnnotationTarget::Parameter { statement, index },
+                            ty,
+                            span,
+                        });
+                    }
+                }
 
                 if let Some(Token {
                     kind: TokenKind::Comma,
@@ -1810,6 +2006,123 @@ impl Parser {
         }
 
         Ok(params)
+    }
+
+    /// The `: <type>` after a name, when one is written: the type and the span
+    /// of the colon that introduced it. `None` when the next token is anything
+    /// else, including when there is no type to read.
+    fn parse_optional_annotation(&mut self) -> Result<Option<(TypeExpr, Span)>> {
+        if !matches!(
+            self.current().map(|token| &token.kind),
+            Some(TokenKind::Colon)
+        ) {
+            return Ok(None);
+        }
+        let span = self.span();
+        self.advance(); // consume ':'
+        let ty = self.parse_type_expression()?;
+        Ok(Some((ty, span)))
+    }
+
+    /// A gradual type expression: `A or B or …` over the primary types §2.1
+    /// implements.
+    fn parse_type_expression(&mut self) -> Result<TypeExpr> {
+        let first = self.parse_primary_type()?;
+        if !matches!(self.current().map(|token| &token.kind), Some(TokenKind::Or)) {
+            return Ok(first);
+        }
+        let mut members = vec![first];
+        while matches!(self.current().map(|token| &token.kind), Some(TokenKind::Or)) {
+            self.advance(); // consume 'or'
+            members.push(self.parse_primary_type()?);
+        }
+        Ok(TypeExpr::Union(members))
+    }
+
+    /// A primary type: one of the names the type vocabulary spells.
+    ///
+    /// None of these words is reserved — `set number to 1` is still an ordinary
+    /// program — because they are read only where a colon has already said a
+    /// type follows. `yes/no` is the two reserved booleans around the `/` the
+    /// grammar spells.
+    fn parse_primary_type(&mut self) -> Result<TypeExpr> {
+        let span = self.span();
+        let kind =
+            match self.current().map(|token| &token.kind) {
+                Some(TokenKind::Nothing) => {
+                    self.advance();
+                    Some(TypeExpr::Nothing)
+                }
+                Some(TokenKind::Identifier(name)) if name == "number" => {
+                    self.advance();
+                    Some(TypeExpr::Number)
+                }
+                Some(TokenKind::Identifier(name)) if name == "text" => {
+                    self.advance();
+                    Some(TypeExpr::Text)
+                }
+                Some(TokenKind::Identifier(name)) if name == "anything" => {
+                    self.advance();
+                    Some(TypeExpr::Anything)
+                }
+                Some(TokenKind::Identifier(name)) if name == "list" => {
+                    self.advance();
+                    match self.current() {
+                        Some(Token {
+                            kind: TokenKind::Identifier(of),
+                            ..
+                        }) if of == "of" => {
+                            self.advance();
+                        }
+                        _ => return Err(Error::Parser(
+                            "Expected 'of' after 'list' to spell a list type ('list of number')"
+                                .to_string(),
+                            self.span(),
+                        )),
+                    }
+                    self.enter_type_nesting()?;
+                    let element = self.parse_primary_type();
+                    self.leave_nesting(1);
+                    Some(TypeExpr::List(Box::new(element?)))
+                }
+                Some(TokenKind::YesNo(true)) => {
+                    self.advance();
+                    let slash = matches!(
+                        self.current().map(|token| &token.kind),
+                        Some(TokenKind::Slash)
+                    );
+                    if !slash || !matches!(self.current_at(1), Some(TokenKind::YesNo(false))) {
+                        return Err(Error::Parser(
+                            "Expected '/no' after 'yes' to spell the yes/no type".to_string(),
+                            self.span(),
+                        ));
+                    }
+                    self.advance(); // consume '/'
+                    self.advance(); // consume 'no'
+                    Some(TypeExpr::Boolean)
+                }
+                _ => None,
+            };
+        match kind {
+            Some(ty) => Ok(ty),
+            None => {
+                let found = match self.current() {
+                    Some(token) => match written_word(token) {
+                        Some(word) => format!("'{}'", word),
+                        None => format!("{:?}", token.kind),
+                    },
+                    None => "end of input".to_string(),
+                };
+                Err(Error::Parser(
+                    format!(
+                        "Expected a type after ':' — number, text, yes/no, nothing, anything or \
+                         list of <type> — but got {}",
+                        found
+                    ),
+                    span,
+                ))
+            }
+        }
     }
 
     /// The statements of an `... end` block, up to but not including the

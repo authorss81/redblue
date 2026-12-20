@@ -295,7 +295,10 @@ impl TestHarness {
     /// Same as [`Self::execute_test_code`], for a block the parser already
     /// turned into statements.
     fn execute_test_statements(&mut self, body: Vec<Stmt>) -> std::result::Result<(), TestFailure> {
-        let program = Program { statements: body };
+        let program = Program {
+            annotations: Vec::new(),
+            statements: body,
+        };
 
         self.analyze(&program).map_err(TestFailure::Error)?;
 
