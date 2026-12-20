@@ -1,5 +1,7 @@
 use crate::error::{Error, Result, Span};
-use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt};
+use crate::parser::{
+    AnnotationTarget, BinaryOp, Expr, Program, Statement, Stmt, TypeExpr, UnaryOp,
+};
 use crate::stdlib;
 use crate::suggest;
 use std::collections::{HashMap, HashSet};
@@ -104,6 +106,83 @@ pub struct Analyzer {
     /// conditional one may be skipped, and then the import loads the file after
     /// all, so its names must still be bound here.
     declared_modules: HashSet<String>,
+    /// Gradual type annotations, read once from the program before the walk and
+    /// keyed by the statement they annotate.
+    ///
+    /// Keyed by position rather than hung on the statement so that the
+    /// executable tree stays exactly what it was: an annotation is erased static
+    /// metadata, and a program that writes none walks the same tree it always
+    /// did.
+    binding_annotations: HashMap<StmtKey, (TypeExpr, Span)>,
+    constant_annotations: HashMap<StmtKey, (TypeExpr, Span)>,
+    field_annotations: HashMap<StmtKey, (TypeExpr, Span)>,
+    param_annotations: HashMap<StmtKey, Vec<Option<(TypeExpr, Span)>>>,
+    return_annotations: HashMap<StmtKey, (TypeExpr, Span)>,
+    /// The declared type of every annotated name, per scope, in step with
+    /// `scopes`.
+    ///
+    /// An annotated binding is the one place a name has a static type, so this
+    /// is what a later unannotated `set` of the name is checked against and
+    /// what a read of the name infers. A name with no entry is the gradual
+    /// unknown and nothing is reported about it.
+    typed_scopes: Vec<HashMap<String, TypeExpr>>,
+    /// The signatures of annotated functions, per scope, in step with
+    /// `scopes`.
+    ///
+    /// A function declaration binds its name in the scope it is written in, so
+    /// a function declared inside another body, a `module` or a branch shadows
+    /// an outer function of the same name only there. Its signature is popped
+    /// with that scope, leaving the outer function's signature intact for every
+    /// call outside it.
+    function_signatures: Vec<HashMap<String, TypeSignature>>,
+    /// Method signatures, keyed first by the object that declares the method
+    /// and then by the method name.
+    ///
+    /// Two objects may legitimately declare the same method name with
+    /// different annotations, and a method call on some other receiver (a
+    /// list, a record, a module, another object) must not be checked against a
+    /// declaration that receiver never saw.
+    method_signatures: HashMap<String, HashMap<String, TypeSignature>>,
+    /// Field types per object name, from `has` declarations. A field written
+    /// without an annotation records `anything`, which keeps a child's
+    /// unannotated field from inheriting an annotation its parent declared for
+    /// the same name.
+    field_types: HashMap<String, HashMap<String, TypeExpr>>,
+    /// The object each object extends, when one was written. Used to resolve an
+    /// inherited field or method through the chain exactly as the runtime
+    /// does.
+    object_parents: HashMap<String, Option<String>>,
+    /// The scope depth at which each object name was declared.
+    ///
+    /// A receiver spelled like an object only names that object when no nearer
+    /// scope binds the same name; a parameter, loop binder or `catch` binder
+    /// of that spelling is the caller's value instead. The depth is what
+    /// distinguishes the declaration from a shadow of it.
+    object_scopes: HashMap<String, usize>,
+    /// The object whose body the walk is inside, for a `has` annotation.
+    current_object: Option<String>,
+    /// The return annotations of the function, method and literal bodies the
+    /// walk is inside, innermost last, so a `give back` is checked against its
+    /// own declaration and no other.
+    ///
+    /// Every callable body pushes an entry, and an unannotated body pushes
+    /// `None`. That entry is a barrier: the `give back` of an unannotated
+    /// function, method or literal nested inside an annotated one is its own
+    /// return, so the walk stops at `None` instead of checking it against the
+    /// enclosing declaration's type.
+    return_stack: Vec<Option<(String, TypeExpr, Span)>>,
+}
+
+/// A statement's position, which is what an annotation is keyed by.
+type StmtKey = (usize, usize);
+
+/// The static signature an annotated declaration carries.
+#[derive(Debug, Clone, Default)]
+struct TypeSignature {
+    /// One entry per parameter, `None` where that parameter is unannotated.
+    params: Vec<Option<(TypeExpr, Span)>>,
+    /// The declared return type, and the span of the colon that introduced it.
+    returns: Option<(TypeExpr, Span)>,
 }
 
 impl Analyzer {
@@ -145,6 +224,19 @@ impl Analyzer {
             deferred_depth: 0,
             conditional_depth: 0,
             declared_modules: HashSet::new(),
+            binding_annotations: HashMap::new(),
+            constant_annotations: HashMap::new(),
+            field_annotations: HashMap::new(),
+            param_annotations: HashMap::new(),
+            return_annotations: HashMap::new(),
+            typed_scopes: vec![HashMap::new()],
+            function_signatures: vec![HashMap::new()],
+            method_signatures: HashMap::new(),
+            field_types: HashMap::new(),
+            object_parents: HashMap::new(),
+            object_scopes: HashMap::new(),
+            current_object: None,
+            return_stack: Vec::new(),
         }
     }
 
@@ -178,6 +270,7 @@ impl Analyzer {
         // program rather than of one statement in it.
         let root = self.root.clone();
         collect_later_names(&program.statements, &root, &mut self.pins, &mut self.later);
+        self.load_annotations(program);
 
         for statement in &program.statements {
             self.analyze_statement(statement);
@@ -205,15 +298,260 @@ impl Analyzer {
 
     fn push_scope(&mut self) {
         self.scopes.push(HashSet::new());
+        self.typed_scopes.push(HashMap::new());
+        self.function_signatures.push(HashMap::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.typed_scopes.pop();
+        self.function_signatures.pop();
+    }
+
+    /// The position an annotation is keyed by: where its statement starts.
+    fn stmt_key(span: Span) -> StmtKey {
+        (span.line, span.column)
+    }
+
+    /// Loads the program's gradual annotations into the analyzer, replacing any
+    /// a previous walk left.
+    fn load_annotations(&mut self, program: &Program) {
+        self.binding_annotations.clear();
+        self.constant_annotations.clear();
+        self.field_annotations.clear();
+        self.param_annotations.clear();
+        self.return_annotations.clear();
+        self.function_signatures = vec![HashMap::new()];
+        // The types a previous walk recorded belong to that program, whose
+        // annotations have just been cleared. A name the program scope still
+        // holds — a session's earlier lines — keeps no static type, which is
+        // the gradual unknown, rather than being checked against the types of a
+        // program that is no longer here.
+        self.typed_scopes = vec![HashMap::new()];
+        for annotation in &program.annotations {
+            let ty = annotation.ty.clone();
+            let span = annotation.span;
+            match annotation.target {
+                AnnotationTarget::Binding { statement } => {
+                    self.binding_annotations
+                        .insert(Self::stmt_key(statement), (ty, span));
+                }
+                AnnotationTarget::Constant { statement } => {
+                    self.constant_annotations
+                        .insert(Self::stmt_key(statement), (ty, span));
+                }
+                AnnotationTarget::Field { statement } => {
+                    self.field_annotations
+                        .insert(Self::stmt_key(statement), (ty, span));
+                }
+                AnnotationTarget::Parameter { statement, index } => {
+                    let params = self
+                        .param_annotations
+                        .entry(Self::stmt_key(statement))
+                        .or_default();
+                    if params.len() <= index {
+                        params.resize(index + 1, None);
+                    }
+                    params[index] = Some((ty, span));
+                }
+                AnnotationTarget::Return { statement } => {
+                    self.return_annotations
+                        .insert(Self::stmt_key(statement), (ty, span));
+                }
+            }
+        }
+    }
+
+    /// The signature declared at `span`, with each parameter's annotation.
+    fn declared_signature(&self, span: Span, params: &[String]) -> TypeSignature {
+        let key = Self::stmt_key(span);
+        let declared = self.param_annotations.get(&key);
+        let params = (0..params.len())
+            .map(|index| declared.and_then(|list| list.get(index).cloned().flatten()))
+            .collect();
+        TypeSignature {
+            params,
+            returns: self.return_annotations.get(&key).cloned(),
+        }
+    }
+
+    /// The declared type of `name` where the walk is, if an annotation gave it
+    /// one.
+    fn variable_type(&self, name: &str) -> Option<TypeExpr> {
+        self.typed_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+
+    /// Records the declared type of a name an annotated `set` binds, in the
+    /// scope the write lands in — the one that already holds the name, or the
+    /// program's own — exactly as [`Analyzer::declare_assigned`] chooses.
+    ///
+    /// That scope is not always the block the `set` is written in: a `set`
+    /// writes to the innermost live scope that already holds the name and to
+    /// the program's own scope otherwise (`Vm::set_var`), so a name first set
+    /// inside an `if`, a loop or a function body is a program-level name. Its
+    /// annotation is the type of that name, so a later unannotated `set` of it
+    /// is checked against it — which is the same variable being written.
+    fn bind_variable_type(&mut self, name: &str, ty: TypeExpr) {
+        for scope in self.typed_scopes.iter_mut().rev() {
+            if scope.contains_key(name) {
+                scope.insert(name.to_string(), ty);
+                return;
+            }
+        }
+        if let Some(scope) = self.typed_scopes.first_mut() {
+            scope.insert(name.to_string(), ty);
+        }
+    }
+
+    /// Records the declared type of a `constant`, which the VM binds globally.
+    fn bind_constant_type(&mut self, name: &str, ty: TypeExpr) {
+        if let Some(scope) = self.typed_scopes.first_mut() {
+            scope.insert(name.to_string(), ty);
+        }
+    }
+
+    /// The declared signature of `name` visible where the walk is, with an
+    /// inner declaration shadowing an outer one of the same spelling and the
+    /// outer signature returning once that scope is left.
+    fn function_signature(&self, name: &str) -> Option<TypeSignature> {
+        self.function_signatures
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+
+    /// The static type the analyzer can see `expr` has, with `Anything` for
+    /// every expression whose type it does not know.
+    ///
+    /// This is deliberately shallow: a literal knows its kind, a `list` of
+    /// uniformly typed items knows its element type, arithmetic over numbers is
+    /// a number, and a call to a function with a declared return type is that
+    /// type. Everything else — a record, an index, a property, an unannotated
+    /// name — is the unknown the gradual checker never reports on.
+    fn infer_type(&self, expr: &Expr) -> TypeExpr {
+        match expr {
+            Expr::Number(_) => TypeExpr::Number,
+            Expr::Text(_) | Expr::InterpolatedText(_) => TypeExpr::Text,
+            Expr::YesNo(_) => TypeExpr::Boolean,
+            Expr::Nothing => TypeExpr::Nothing,
+            Expr::Variable(name, _) => self.variable_type(name).unwrap_or(TypeExpr::Anything),
+            Expr::Unary { op, expr } => match op {
+                UnaryOp::Neg => {
+                    if self.infer_type(expr) == TypeExpr::Number {
+                        TypeExpr::Number
+                    } else {
+                        TypeExpr::Anything
+                    }
+                }
+                UnaryOp::Not => TypeExpr::Boolean,
+            },
+            Expr::Binary { op, left, right } => match op {
+                BinaryOp::Add => {
+                    let left = self.infer_type(left);
+                    let right = self.infer_type(right);
+                    match (&left, &right) {
+                        (TypeExpr::Number, TypeExpr::Number) => TypeExpr::Number,
+                        (TypeExpr::Text, TypeExpr::Text) => TypeExpr::Text,
+                        _ => TypeExpr::Anything,
+                    }
+                }
+                BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                    let left = self.infer_type(left);
+                    let right = self.infer_type(right);
+                    if left == TypeExpr::Number && right == TypeExpr::Number {
+                        TypeExpr::Number
+                    } else {
+                        TypeExpr::Anything
+                    }
+                }
+                BinaryOp::Equal
+                | BinaryOp::NotEqual
+                | BinaryOp::Less
+                | BinaryOp::LessEqual
+                | BinaryOp::Greater
+                | BinaryOp::GreaterEqual
+                | BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::In => TypeExpr::Boolean,
+            },
+            Expr::List(items) => {
+                let mut element: Option<TypeExpr> = None;
+                for item in items {
+                    let ty = self.infer_type(item);
+                    element = match element {
+                        None => Some(ty),
+                        Some(existing) if existing == ty => Some(existing),
+                        Some(_) => return TypeExpr::List(Box::new(TypeExpr::Anything)),
+                    };
+                }
+                TypeExpr::List(Box::new(element.unwrap_or(TypeExpr::Anything)))
+            }
+            Expr::Call { name, .. } => self
+                .function_signature(name)
+                .and_then(|signature| signature.returns)
+                .map(|(ty, _)| ty)
+                .unwrap_or(TypeExpr::Anything),
+            _ => TypeExpr::Anything,
+        }
+    }
+
+    /// Reports every argument whose inferred type contradicts the parameter it
+    /// is passed for. A parameter with no annotation, or an argument of unknown
+    /// type, is silent — that is what makes the check opt-in.
+    fn check_arguments(&mut self, name: &str, signature: &TypeSignature, args: &[Expr]) {
+        for (index, (arg, declared)) in args.iter().zip(signature.params.iter()).enumerate() {
+            let Some((declared, annotation_span)) = declared else {
+                continue;
+            };
+            let actual = self.infer_type(arg);
+            if !actual.admits(declared) {
+                self.add_error(
+                    &format!(
+                        "Argument {} of '{}' is declared as {}, but the value is {}",
+                        index + 1,
+                        name,
+                        declared.describe(),
+                        actual.describe()
+                    ),
+                    *annotation_span,
+                );
+            }
+        }
+    }
+
+    /// Reports a contradiction when a value of `expr`'s inferred type cannot be
+    /// stored where `declared` is asked for. Silence when either side is the
+    /// gradual unknown.
+    fn check_value(&mut self, what: &str, declared: &TypeExpr, annotation_span: Span, expr: &Expr) {
+        let actual = self.infer_type(expr);
+        if !actual.admits(declared) {
+            self.add_error(
+                &format!(
+                    "'{}' is declared as {}, but the value is {}",
+                    what,
+                    declared.describe(),
+                    actual.describe()
+                ),
+                annotation_span,
+            );
+        }
     }
 
     fn declare(&mut self, name: &str) {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_string());
+        }
+        // A declaration shadows an annotation of the same name in an enclosing
+        // scope — a loop or `catch` binder, a parameter, a function or object
+        // name. The tombstone is the gradual unknown, so a read of the binder
+        // infers nothing rather than the shadowed outer annotation, which
+        // would report a contradiction against a binding the write never
+        // touches.
+        if let Some(scope) = self.typed_scopes.last_mut() {
+            scope.insert(name.to_string(), TypeExpr::Anything);
         }
     }
 
@@ -441,6 +779,13 @@ impl Analyzer {
                 self.analyze_expr(value, &span);
                 self.refuse_last_value_target(name, span);
                 self.declare_assigned(name);
+                let key = Self::stmt_key(span);
+                if let Some((ty, annotation_span)) = self.binding_annotations.get(&key).cloned() {
+                    self.check_value(name, &ty, annotation_span, value);
+                    self.bind_variable_type(name, ty);
+                } else if let Some(ty) = self.variable_type(name) {
+                    self.check_value(name, &ty, span, value);
+                }
             }
             Statement::SetMultiple { names, values } => {
                 for value in values {
@@ -449,6 +794,12 @@ impl Analyzer {
                 for name in names {
                     self.refuse_last_value_target(name, span);
                     self.declare_assigned(name);
+                    // The multiple-assignment form has no annotation of its
+                    // own, so a recorded type for a name it assigns is stale:
+                    // the write may put a value of any type there. Forgetting
+                    // it keeps a later unannotated write from being checked
+                    // against a type the program has already contradicted.
+                    self.bind_variable_type(name, TypeExpr::Anything);
                 }
             }
             // A `constant` binds its name for every statement after it, exactly
@@ -459,14 +810,37 @@ impl Analyzer {
                 self.analyze_expr(value, &span);
                 self.refuse_last_value_target(name, span);
                 self.declare_constant(name);
+                let key = Self::stmt_key(span);
+                if let Some((ty, annotation_span)) = self.constant_annotations.get(&key).cloned() {
+                    self.check_value(name, &ty, annotation_span, value);
+                    self.bind_constant_type(name, ty);
+                } else if let Some(ty) = self.variable_type(name) {
+                    self.check_value(name, &ty, span, value);
+                }
             }
             Statement::SetProperty {
-                object: _,
-                property: _,
+                object,
+                property,
                 value,
             } => {
                 self.analyze_expr(value, &span);
+                // A method mutates its own fields as `set this.x to …`, so
+                // `this` names the object whose body the walk is inside rather
+                // than an object called `this`. Resolving it here is what puts
+                // an in-method write through the same field check an external
+                // `set Object.x` gets.
+                let resolved = if object == "this" {
+                    self.current_object.clone()
+                } else {
+                    Some(object.clone())
+                };
                 // Property access is valid if object exists
+                if let Some(ty) = resolved
+                    .as_deref()
+                    .and_then(|object| self.resolve_field_type(object, property))
+                {
+                    self.check_value(property, &ty, span, value);
+                }
             }
             Statement::If {
                 condition,
@@ -555,6 +929,30 @@ impl Analyzer {
                 if let Some(e) = expr {
                     self.analyze_expr(e, &span);
                 }
+                if let Some(Some((function, declared, annotation_span))) =
+                    self.return_stack.last().cloned()
+                {
+                    // A bare `give back`/`return` gives back `nothing`, which
+                    // is a value the annotation can be checked against.
+                    // Leaving the `None` arm unchecked accepted a function
+                    // declared to give back a number that actually gives back
+                    // nothing.
+                    let actual = expr
+                        .as_ref()
+                        .map(|e| self.infer_type(e))
+                        .unwrap_or(TypeExpr::Nothing);
+                    if !actual.admits(&declared) {
+                        self.add_error(
+                            &format!(
+                                "'{}' is declared to give back {}, but this returns {}",
+                                function,
+                                declared.describe(),
+                                actual.describe()
+                            ),
+                            annotation_span,
+                        );
+                    }
+                }
             }
             Statement::Function {
                 name, params, body, ..
@@ -562,31 +960,86 @@ impl Analyzer {
                 self.refuse_last_value_target(name, span);
                 self.declare(name);
                 self.functions.insert(name.clone(), params.clone());
+                let signature = self.declared_signature(span, params);
+                if let Some(scope) = self.function_signatures.last_mut() {
+                    scope.insert(name.clone(), signature.clone());
+                }
                 self.push_scope();
-                for param in params {
+                for (index, param) in params.iter().enumerate() {
                     self.refuse_last_value_target(param, span);
                     self.declare(param);
+                    if let Some(Some((ty, _))) = signature.params.get(index) {
+                        if let Some(scope) = self.typed_scopes.last_mut() {
+                            scope.insert(param.clone(), ty.clone());
+                        }
+                    }
                 }
+                // Every callable body pushes an entry: the annotated return
+                // when the declaration has one, `None` otherwise. The `None`
+                // entry is the barrier that keeps a nested unannotated body's
+                // `give back` from being checked against an enclosing
+                // declaration's return type.
+                let return_entry = signature
+                    .returns
+                    .clone()
+                    .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
+                self.return_stack.push(return_entry);
                 self.analyze_deferred_body(body);
+                self.return_stack.pop();
                 self.pop_scope();
             }
             Statement::Method {
                 name, params, body, ..
             } => {
                 self.refuse_last_value_target(name, span);
+                let signature = self.declared_signature(span, params);
+                if let Some(object) = self.current_object.clone() {
+                    self.method_signatures
+                        .entry(object)
+                        .or_default()
+                        .insert(name.clone(), signature.clone());
+                }
                 self.push_scope();
                 self.declare("this");
-                for param in params {
+                for (index, param) in params.iter().enumerate() {
                     self.refuse_last_value_target(param, span);
                     self.declare(param);
+                    if let Some(Some((ty, _))) = signature.params.get(index) {
+                        if let Some(scope) = self.typed_scopes.last_mut() {
+                            scope.insert(param.clone(), ty.clone());
+                        }
+                    }
                 }
+                // The same barrier as a function: an unannotated method body
+                // pushes `None` so a nested unannotated callable is not checked
+                // against an enclosing method's declared return type.
+                let return_entry = signature
+                    .returns
+                    .clone()
+                    .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
+                self.return_stack.push(return_entry);
                 self.analyze_deferred_body(body);
+                self.return_stack.pop();
                 self.pop_scope();
             }
             Statement::Has { name, default } => {
                 self.refuse_last_value_target(name, span);
                 if let Some(expr) = default {
                     self.analyze_expr(expr, &span);
+                }
+                let key = Self::stmt_key(span);
+                let annotation = self.field_annotations.get(&key).cloned();
+                if let Some((ty, annotation_span)) = annotation.as_ref() {
+                    if let Some(expr) = default {
+                        self.check_value(name, ty, *annotation_span, expr);
+                    }
+                }
+                if let Some(object) = self.current_object.clone() {
+                    let ty = annotation.map(|(ty, _)| ty).unwrap_or(TypeExpr::Anything);
+                    self.field_types
+                        .entry(object)
+                        .or_default()
+                        .insert(name.clone(), ty);
                 }
             }
             Statement::Object {
@@ -596,6 +1049,9 @@ impl Analyzer {
             } => {
                 self.refuse_last_value_target(name, span);
                 self.declare(name);
+                self.object_parents.insert(name.clone(), extends.clone());
+                self.object_scopes
+                    .insert(name.clone(), self.scopes.len().saturating_sub(1));
                 if let Some(parent) = extends {
                     if !self.lookup(parent) {
                         self.add_error(&format!("Unknown parent object '{}'", parent), span);
@@ -603,7 +1059,9 @@ impl Analyzer {
                 }
                 self.push_scope();
                 self.declare("this");
+                let previous_object = self.current_object.replace(name.clone());
                 self.analyze_deferred_body(body);
+                self.current_object = previous_object;
                 self.pop_scope();
             }
             Statement::Try {
@@ -730,6 +1188,88 @@ impl Analyzer {
         }
     }
 
+    /// The object a method receiver statically names, if the analyzer can tell.
+    ///
+    /// Only a receiver that is the object itself — `Box.add(..)`, or `this` in
+    /// a method body — names an object. A list, a record, a module or any other
+    /// expression has an unknown receiver type, and the gradual rule is silence
+    /// rather than checking it against some unrelated object's declaration.
+    fn receiver_object(&self, receiver: &Expr) -> Option<String> {
+        match receiver {
+            Expr::Variable(name, _) if name == "this" => self.current_object.clone(),
+            Expr::Variable(name, _) if self.object_parents.contains_key(name) => {
+                if self.object_name_is_shadowed(name) {
+                    None
+                } else {
+                    Some(name.clone())
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a binding nearer than the object declaration spells `name`.
+    ///
+    /// An object is declared at a known scope depth. A scope inside that one
+    /// holding the same name is a parameter, a loop binder, a `catch` binder or
+    /// another declaration that shadows it, so a receiver of that spelling is
+    /// the binding's value rather than the object. A declaration whose scope
+    /// has already ended resolves to nothing at all.
+    fn object_name_is_shadowed(&self, name: &str) -> bool {
+        let Some(&declared_at) = self.object_scopes.get(name) else {
+            return false;
+        };
+        if self.scopes.len() <= declared_at || !self.scopes[declared_at].contains(name) {
+            return true;
+        }
+        self.scopes
+            .iter()
+            .skip(declared_at + 1)
+            .any(|scope| scope.contains(name))
+    }
+
+    /// The declared type of a field on `object`, walking the `extends` chain
+    /// exactly as the runtime resolves an inherited field.
+    ///
+    /// A child that declares the same field itself — annotated or not — stops
+    /// the walk, because the child's declaration shadows the parent's.
+    fn resolve_field_type(&self, object: &str, field: &str) -> Option<TypeExpr> {
+        let mut seen = HashSet::new();
+        let mut current = Some(object.to_string());
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                break;
+            }
+            if let Some(fields) = self.field_types.get(&name) {
+                if let Some(ty) = fields.get(field) {
+                    return Some(ty.clone());
+                }
+            }
+            current = self.object_parents.get(&name).and_then(|p| p.clone());
+        }
+        None
+    }
+
+    /// The declared signature of `method` reachable from `object`, walking the
+    /// `extends` chain. A method the object itself declares shadows the
+    /// parent's of the same name.
+    fn resolve_method_signature(&self, object: &str, method: &str) -> Option<TypeSignature> {
+        let mut seen = HashSet::new();
+        let mut current = Some(object.to_string());
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                break;
+            }
+            if let Some(methods) = self.method_signatures.get(&name) {
+                if let Some(signature) = methods.get(method) {
+                    return Some(signature.clone());
+                }
+            }
+            current = self.object_parents.get(&name).and_then(|p| p.clone());
+        }
+        None
+    }
+
     fn analyze_expr(&mut self, expr: &Expr, span: &Span) {
         match expr {
             Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing => {}
@@ -750,11 +1290,14 @@ impl Analyzer {
             Expr::Unary { op: _, expr } => {
                 self.analyze_expr(expr, span);
             }
-            Expr::Call { name: _, args } => {
+            Expr::Call { name, args } => {
                 for arg in args {
                     self.analyze_expr(arg, span);
                 }
                 // Function existence is checked at runtime for builtins
+                if let Some(signature) = self.function_signature(name) {
+                    self.check_arguments(name, &signature, args);
+                }
             }
             Expr::Property {
                 object,
@@ -764,7 +1307,7 @@ impl Analyzer {
             }
             Expr::MethodCall {
                 receiver,
-                method: _,
+                method,
                 args,
             } => {
                 match &**receiver {
@@ -781,6 +1324,11 @@ impl Analyzer {
                 }
                 for arg in args {
                     self.analyze_expr(arg, span);
+                }
+                if let Some(object) = self.receiver_object(receiver) {
+                    if let Some(signature) = self.resolve_method_signature(&object, method) {
+                        self.check_arguments(method, &signature, args);
+                    }
                 }
             }
             Expr::Index { object, index } => {
@@ -811,7 +1359,12 @@ impl Analyzer {
                     self.refuse_last_value_target(param, *span);
                     self.declare(param);
                 }
+                // A literal cannot carry a return annotation, so its body is a
+                // barrier: a `give back` inside it is the literal's own and is
+                // not checked against an enclosing annotated declaration.
+                self.return_stack.push(None);
                 self.analyze_deferred_body(body);
+                self.return_stack.pop();
                 self.pop_scope();
             }
             Expr::MightFail(inner) => self.analyze_expr(inner, span),
