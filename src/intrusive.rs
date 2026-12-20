@@ -269,6 +269,40 @@ impl<T> Shared<T> {
     pub fn ptr_eq(left: &Self, right: &Self) -> bool {
         std::ptr::eq(left.pointer.as_ptr(), right.pointer.as_ptr())
     }
+
+    /// Moves the payload out when this is the only owning handle.
+    ///
+    /// Returns `Err(self)` when another owner remains, leaving the handle
+    /// untouched. Claiming the last strong count with a compare-exchange means
+    /// a [`SharedWeak::upgrade`] racing with the take either wins (and this
+    /// call reports `Err`) or observes zero (and its upgrade fails), so the
+    /// payload can be moved out only when no other owner can reach it.
+    ///
+    /// This is what lets a value's `Drop` dismantle a deep chain iteratively
+    /// instead of recursing through the payload's own child handles.
+    pub fn into_inner(this: Self) -> std::result::Result<T, Self> {
+        let header = header_of(this.pointer.as_ptr());
+        // SAFETY: the header belongs to this allocation and stays valid until
+        // the last weak handle is released below.
+        unsafe {
+            if (*header)
+                .ref_count
+                .compare_exchange(1, 0, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+                .is_err()
+            {
+                return Err(this);
+            }
+            let value = std::ptr::read(this.pointer.as_ptr());
+            // The payload has moved out; release the implicit weak handle the
+            // strong owner held. If no weak handle remains, free the header.
+            if (*header).weak_count.fetch_sub(1, AtomicOrdering::Release) == 1 {
+                let (layout, _) = allocation_layout::<T>();
+                alloc::dealloc(header as *mut u8, layout);
+            }
+            std::mem::forget(this);
+            Ok(value)
+        }
+    }
 }
 
 impl<T> Clone for Shared<T> {

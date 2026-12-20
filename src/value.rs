@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::fmt;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -486,8 +486,169 @@ pub enum ValueKind {
 /// Every constructor below is named after the variant it builds, so
 /// `Value::Number(1.0)` and `Value::Text(..)` read exactly as they did when
 /// `Value` was the enum itself.
-#[derive(Clone)]
-pub struct Value(Arc<CycleCell<ValueKind>>);
+///
+/// The `Arc` sits in a [`ManuallyDrop`] so the custom [`Drop`] can move the
+/// handle out and dismantle a deeply nested value iteratively, without the
+/// compiler's field drop running the same handle a second time.
+pub struct Value(ManuallyDrop<Arc<CycleCell<ValueKind>>>);
+
+impl Clone for Value {
+    fn clone(&self) -> Self {
+        Value(ManuallyDrop::new(Arc::clone(&self.0)))
+    }
+}
+
+/// Releases the value graph without recursing through the call stack.
+///
+/// Dropping a 20,000-deep chain of lists would otherwise put one `Drop` frame
+/// on the stack per level (`Value` -> `ValueKind` -> `SmallList` -> `Value`)
+/// and abort the process. Instead, when this handle is the last owner, its
+/// children are moved into an explicit work list and released one by one; a
+/// handle that still has another owner just decrements its count.
+impl Drop for Value {
+    fn drop(&mut self) {
+        // SAFETY: the field is in `ManuallyDrop` and this is its only removal.
+        let handle = unsafe { ManuallyDrop::take(&mut self.0) };
+        // `dismantle` claims the payload with `Arc::into_inner`, so a handle
+        // another owner still holds is released there without harvesting its
+        // children. Checking the count here as well would only add a racy read.
+        // Leaf kinds hold no nested `Value`, so their ordinary drop cannot
+        // recurse; skipping the work list keeps the common scalar path cheap.
+        let is_leaf = matches!(
+            // SAFETY: this handle keeps the cell alive for the read.
+            unsafe { &*handle.get() },
+            ValueKind::Nothing
+                | ValueKind::Number(_)
+                | ValueKind::Text(_)
+                | ValueKind::YesNo(_)
+                | ValueKind::Builtin(_)
+                | ValueKind::Date(_)
+                | ValueKind::Duration(_)
+                | ValueKind::Decimal(_)
+        );
+        if is_leaf {
+            drop(handle);
+            return;
+        }
+        dismantle(handle);
+    }
+}
+
+/// Moves a child's backing handle out of its [`Value`] without running
+/// [`Value::drop`], so the dismantling loop owns every child.
+fn take_handle(value: Value) -> Arc<CycleCell<ValueKind>> {
+    let mut value = ManuallyDrop::new(value);
+    // SAFETY: the `ManuallyDrop<Value>` suppresses `Value`'s own destructor, so
+    // the handle is taken exactly once.
+    unsafe { ManuallyDrop::take(&mut value.0) }
+}
+
+/// Releases one owned value node, harvesting every child into an explicit work
+/// list instead of letting nested `Drop` glue recurse.
+fn dismantle(handle: Arc<CycleCell<ValueKind>>) {
+    let mut work: Vec<Arc<CycleCell<ValueKind>>> = vec![handle];
+    while let Some(handle) = work.pop() {
+        // `None` means another owner remains; consuming the handle released
+        // this reference and the other owner will destroy the payload later.
+        let Some(cell) = Arc::into_inner(handle) else {
+            continue;
+        };
+        match cell.into_inner() {
+            ValueKind::List(mut list) => list.take_items_into(&mut work),
+            ValueKind::Record(fields) => match Shared::into_inner(fields) {
+                Ok(fields) => {
+                    for (_, value) in fields {
+                        work.push(take_handle(value));
+                    }
+                }
+                Err(fields) => drop(fields),
+            },
+            ValueKind::Object(object) => {
+                let ObjectValue { name: _, fields } = *object;
+                match Shared::into_inner(fields) {
+                    Ok(fields) => {
+                        for (_, value) in fields {
+                            work.push(take_handle(value));
+                        }
+                    }
+                    Err(fields) => drop(fields),
+                }
+            }
+            ValueKind::Function(function) => {
+                let FunctionValue {
+                    id: _,
+                    name: _,
+                    params: _,
+                    body: _,
+                    captured,
+                    cache,
+                } = *function;
+                match Arc::try_unwrap(captured) {
+                    Ok(scopes) => {
+                        for scope in scopes {
+                            for (_, value) in scope {
+                                work.push(take_handle(value));
+                            }
+                        }
+                    }
+                    Err(captured) => drop(captured),
+                }
+                if let Some(cache) = Arc::try_unwrap(cache)
+                    .ok()
+                    .and_then(|slot| slot.into_inner())
+                {
+                    let cache = cache
+                        .into_inner()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    for (args, answer) in cache.into_entries() {
+                        for value in args {
+                            work.push(take_handle(value));
+                        }
+                        work.push(take_handle(answer));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// SmallList helper used by `dismantle` to move items out without dropping
+/// them; see `SmallList::take_items_into`.
+impl SmallList {
+    /// Moves every item into `work` as a backing handle, leaving this list
+    /// empty so its own destructor has nothing left to drop.
+    fn take_items_into(&mut self, work: &mut Vec<Arc<CycleCell<ValueKind>>>) {
+        if self.is_heap() {
+            let handle = unsafe {
+                // Move the shared handle out, then overwrite the union with an
+                // empty inline list so `SmallList::drop` sees no heap payload.
+                let handle = std::ptr::read(&self.repr.heap);
+                self.repr = Self::inline_repr(std::array::from_fn(|_| MaybeUninit::uninit()), 0);
+                ManuallyDrop::into_inner(handle)
+            };
+            match Shared::into_inner(handle) {
+                Ok(items) => {
+                    for value in items {
+                        work.push(take_handle(value));
+                    }
+                }
+                Err(handle) => drop(handle),
+            }
+            return;
+        }
+        let inline = unsafe { &mut self.repr.inline };
+        let len = inline.len as usize;
+        inline.len = 0;
+        let pointer = inline.items.as_mut_ptr() as *mut Value;
+        for index in 0..len {
+            // SAFETY: only the first `len` slots were initialized, and `len` is
+            // now zero so the inline destructor will not drop them again.
+            let value = unsafe { std::ptr::read(pointer.add(index)) };
+            work.push(take_handle(value));
+        }
+    }
+}
 
 /// Lets a `match` on `Option<Value>` or `Option<&Value>` see the variants, so a
 /// pattern reads `Some(ValueKind::Text(..))` just as `Some(Value::Text(..))`
@@ -546,36 +707,229 @@ pub struct ObjectValue {
 /// leaking the construction history through `is`, `==`, Counter keys and
 /// `collections.get`. The runtime answers the logical comparison; an object that
 /// is not a well-formed deque falls back to the structural rule below.
+///
+/// The structural comparison itself is `structural_eq`, which is coinductive
+/// and iterative: a record can reach itself through a field holding a function
+/// whose captured scope holds the record again (a host embedding the runtime
+/// can build such a graph, and `lru_cache` answers can close one), and a
+/// structure can be nested deeper than the call stack. Comparing either used to
+/// overflow the stack.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
-        match (self.kind(), other.kind()) {
-            (ValueKind::Nothing, ValueKind::Nothing) => true,
-            (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
-            (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
-            (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
-            (ValueKind::List(left), ValueKind::List(right)) => left == right,
-            (ValueKind::Record(left), ValueKind::Record(right)) => left == right,
-            (ValueKind::Object(object), ValueKind::Text(text)) => {
-                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
+        structural_eq(self, other)
+    }
+}
+
+/// Whether two values are structurally equal, coinductively.
+///
+/// The two values are walked in lockstep with an explicit work list rather than
+/// by recursion, so how deeply they nest is bounded by memory instead of by the
+/// call stack. A pair of containers already being compared is assumed equal
+/// when it is reached again: that is what lets a self-referential record, or
+/// two separately built cycles of the same shape, answer `true` instead of
+/// descending into the cycle forever, while two cycles that differ anywhere
+/// still answer `false` when the walk reaches the difference.
+///
+/// Equality of a record or object's fields is order-independent, matching
+/// `IndexMap`'s own equality: the same names with the same values compare
+/// equal whichever order the fields were written in.
+pub(crate) fn structural_eq(left: &Value, right: &Value) -> bool {
+    let mut work: Vec<EqTask> = Vec::new();
+    // Only the pairs on the current path are remembered. A pair reached again
+    // while it is still being compared is a cycle and is assumed equal; a pair
+    // reached twice along different branches is simply compared twice. The set
+    // is therefore bounded by the nesting depth, not by the number of
+    // containers, so a wide value pays no cycle bookkeeping at all. An empty
+    // `Vec` and `HashSet` allocate nothing, so scalar and identity comparisons
+    // still allocate no work buffers.
+    let mut active: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    if !step_eq(left, right, &mut work, &mut active) {
+        return false;
+    }
+    while let Some(task) = work.pop() {
+        match task {
+            EqTask::Leave(pair) => {
+                active.remove(&pair);
             }
-            (ValueKind::Text(text), ValueKind::Object(object)) => {
-                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
-            }
-            (ValueKind::Object(left), ValueKind::Object(right)) => {
-                if left.name == "deque" && right.name == "deque" {
-                    if let Some(equal) = crate::runtime::deques_equal(self, other) {
-                        return equal;
-                    }
+            EqTask::Compare(left, right) => {
+                if !step_eq(&left, &right, &mut work, &mut active) {
+                    return false;
                 }
-                left.name == right.name && left.fields == right.fields
             }
-            (ValueKind::Function(left), ValueKind::Function(right)) => left == right,
-            (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
-            (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
-            (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
-            (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
-            _ => false,
         }
+    }
+    true
+}
+
+/// A pending step in the iterative [`structural_eq`] walk.
+enum EqTask {
+    /// Compare this pair, queueing its children.
+    Compare(Value, Value),
+    /// The pair's whole subtree has been compared, so it is no longer on the
+    /// path and can be entered again without looking like a cycle.
+    Leave((usize, usize)),
+}
+
+/// Compares one pair for [`structural_eq`], queueing its children instead of
+/// recursing into them.
+fn step_eq(
+    left: &Value,
+    right: &Value,
+    work: &mut Vec<EqTask>,
+    active: &mut std::collections::HashSet<(usize, usize)>,
+) -> bool {
+    let (left_kind, right_kind) = ((left).kind(), (right).kind());
+    let (left_value, right_value) = (left, right);
+    match (left_kind, right_kind) {
+        (ValueKind::Nothing, ValueKind::Nothing) => true,
+        (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
+        (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
+        (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
+        (ValueKind::List(left), ValueKind::List(right)) => {
+            // One storage allocation means one list: no walk or visited entry
+            // is needed.
+            if left.identity(left_kind) == right.identity(right_kind) {
+                return true;
+            }
+            if left.len() != right.len() {
+                return false;
+            }
+            if !enter_pair(left_kind, right_kind, work, active) {
+                return true;
+            }
+            work.extend(
+                left.iter()
+                    .cloned()
+                    .zip(right.iter().cloned())
+                    .map(|(left, right)| EqTask::Compare(left, right)),
+            );
+            true
+        }
+        (ValueKind::Record(left), ValueKind::Record(right)) => {
+            if Shared::ptr_eq(left, right) {
+                return true;
+            }
+            if left.len() != right.len() {
+                return false;
+            }
+            if !enter_pair(left_kind, right_kind, work, active) {
+                return true;
+            }
+            queue_scope(left, right, work)
+        }
+        (ValueKind::Object(object), ValueKind::Text(text)) => {
+            crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
+        }
+        (ValueKind::Text(text), ValueKind::Object(object)) => {
+            crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
+        }
+        (ValueKind::Object(left), ValueKind::Object(right)) => {
+            if left.name == right.name && Shared::ptr_eq(&left.fields, &right.fields) {
+                return true;
+            }
+            if left.name == "deque" && right.name == "deque" {
+                if let Some(equal) = crate::runtime::deques_equal(left_value, right_value) {
+                    return equal;
+                }
+            }
+            if left.name != right.name || left.fields.len() != right.fields.len() {
+                return false;
+            }
+            if !enter_pair(left_kind, right_kind, work, active) {
+                return true;
+            }
+            queue_scope(&left.fields, &right.fields, work)
+        }
+        (ValueKind::Function(left), ValueKind::Function(right)) => {
+            if left.name != right.name
+                || left.params != right.params
+                || left.captured.len() != right.captured.len()
+            {
+                return false;
+            }
+            if Arc::ptr_eq(&left.captured, &right.captured) {
+                return true;
+            }
+            if !enter_pair(left_kind, right_kind, work, active) {
+                return true;
+            }
+            left.captured
+                .iter()
+                .zip(right.captured.iter())
+                .all(|(left, right)| queue_scope(left, right, work))
+        }
+        (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
+        (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
+        (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
+        (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Marks a pair of containers as being compared, answering `false` when the
+/// pair is already on the current path and may therefore be assumed equal.
+///
+/// The matching [`EqTask::Leave`] is pushed before the caller queues the pair's
+/// children, so it is popped after them: the pair stays on the path for exactly
+/// the subtree it covers.
+///
+/// A `ValueKind` borrowed from a value lives inside its `Arc` and does not move
+/// while the top-level pair is held, so [`node_identity`] stays fixed for the
+/// whole walk, and every container the walk reaches is kept alive by the value
+/// it was reached through.
+fn enter_pair(
+    left: &ValueKind,
+    right: &ValueKind,
+    work: &mut Vec<EqTask>,
+    active: &mut std::collections::HashSet<(usize, usize)>,
+) -> bool {
+    match (node_identity(left), node_identity(right)) {
+        (Some(left), Some(right)) => {
+            let pair = (left, right);
+            if !active.insert(pair) {
+                return false;
+            }
+            work.push(EqTask::Leave(pair));
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Queues one pair of value pairs for every field name both maps share.
+///
+/// Field order is not compared, matching `IndexMap`'s own equality. Both maps
+/// must hold the same number of fields: a scope that is a strict subset of
+/// the other is a different scope and must not compare equal (the `Record` and
+/// `Object` callers check this first, and the `Function` arm relies on this
+/// check for each captured scope pair).
+fn queue_scope(left: &Fields, right: &Fields, work: &mut Vec<EqTask>) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    for (name, value) in left.iter() {
+        let Some(other) = right.get(name) else {
+            return false;
+        };
+        work.push(EqTask::Compare(value.clone(), other.clone()));
+    }
+    true
+}
+
+/// A process-unique address for a container value, or `None` for a scalar.
+///
+/// Used to recognise a pair the equality walk has already assumed equal, and by
+/// the runtime's mixed-kind scan for the same purpose. An inline list is
+/// identified by the `ValueKind` that owns it, which the caller must pass.
+pub(crate) fn node_identity(kind: &ValueKind) -> Option<usize> {
+    match kind {
+        ValueKind::List(items) => Some(items.identity(kind)),
+        ValueKind::Record(fields) => Some(Shared::as_ptr(fields) as *const () as usize),
+        ValueKind::Object(object) => Some(Shared::as_ptr(&object.fields) as *const () as usize),
+        ValueKind::Function(function) => {
+            Some(Arc::as_ptr(&function.captured) as *const () as usize)
+        }
+        _ => None,
     }
 }
 
@@ -1324,7 +1678,11 @@ impl Value {
     /// [`Value::append`] rather than holding onto a `&mut` across a read.
     pub fn kind_mut(&mut self) -> KindMut<'_> {
         let kind = self.kind().clone();
-        self.0 = Arc::new(CycleCell::new(kind));
+        // SAFETY: the field is a `ManuallyDrop`, so the old handle is removed
+        // explicitly and released once the new node is installed.
+        let previous = unsafe { ManuallyDrop::take(&mut self.0) };
+        self.0 = ManuallyDrop::new(Arc::new(CycleCell::new(kind)));
+        drop(previous);
         KindMut { value: self }
     }
 
@@ -1351,7 +1709,7 @@ impl Value {
     /// when it is constructed. Functions are rare next to records and lists, so
     /// the hot path stays clean.
     pub fn from_kind(kind: ValueKind) -> Value {
-        let value = Value(Arc::new(CycleCell::new(kind)));
+        let value = Value(ManuallyDrop::new(Arc::new(CycleCell::new(kind))));
         if matches!(value.kind(), ValueKind::Function(_)) {
             register_cycle_node(&value.0);
         }
@@ -1363,8 +1721,12 @@ impl Value {
     /// When this value holds the last handle the variant moves without copying.
     /// When another handle still shares it the variant is cloned, because the
     /// caller asked to own one and the other binding must keep its value.
-    pub fn into_kind(self) -> ValueKind {
-        match Arc::try_unwrap(self.0) {
+    pub fn into_kind(mut self) -> ValueKind {
+        // SAFETY: the field is a `ManuallyDrop`; taking it leaves the `Value`
+        // with no handle, and `forget` keeps its destructor from reading it.
+        let handle = unsafe { ManuallyDrop::take(&mut self.0) };
+        std::mem::forget(self);
+        match Arc::try_unwrap(handle) {
             Ok(kind) => kind.into_inner(),
             Err(shared) => unsafe { (*shared.get()).clone() },
         }
@@ -2442,7 +2804,7 @@ fn collect_cycles_locked() {
             }
             let address = cycle_node_address(value);
             if seen.insert(address) {
-                let child = value.0.clone();
+                let child = Arc::clone(&value.0);
                 reachable.push(child.clone());
                 nodes.push(child);
             }
@@ -2972,7 +3334,8 @@ mod cycle_registry_tests {
             let node = Arc::clone(&write.value.0);
             match &mut *write {
                 ValueKind::Record(fields) => {
-                    Shared::make_mut(fields).insert("self".to_string(), Value(node));
+                    Shared::make_mut(fields)
+                        .insert("self".to_string(), Value(ManuallyDrop::new(node)));
                 }
                 other => panic!("expected a record, got {other:?}"),
             }
@@ -3058,11 +3421,11 @@ mod cycle_registry_tests {
         // First pass: the node is garbage at the root test, but the late handle
         // appears before the write, so the re-check must leave it untouched.
         collect_cycles_locked();
-        let node = Value(
+        let node = Value(ManuallyDrop::new(
             watch
                 .upgrade()
                 .expect("the node must survive the pass that skipped it"),
-        );
+        ));
         let still_cached = match node.kind() {
             ValueKind::Function(inner) => inner.cached(&[]).is_some(),
             other => panic!("expected a function, got {other:?}"),
@@ -3118,8 +3481,8 @@ mod cycle_registry_tests {
         // N is built raw (no automatic registration) so it can be registered
         // after M. It carries a self-cycle so it stays garbage but alive
         // through the pass that skips it.
-        let n = Value(Arc::new(CycleCell::new(ValueKind::Record(
-            Shared::new_typed(Fields::new(), TYPE_RECORD),
+        let n = Value(ManuallyDrop::new(Arc::new(CycleCell::new(
+            ValueKind::Record(Shared::new_typed(Fields::new(), TYPE_RECORD)),
         ))));
         let n_watch = match n.kind() {
             ValueKind::Record(fields) => Shared::downgrade(fields),

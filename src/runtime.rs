@@ -599,7 +599,9 @@ fn date_sub(span: Span, date: NaiveDateTime, delta: TimeDelta) -> Result<Value> 
 /// holding a decimal and one holding a number are just as mixed as their
 /// elements, and answering `no` there would hide the same mistake.
 fn equality(span: Span, left: Value, right: Value, negated: bool) -> Result<Value> {
-    if let Some((left_kind, right_kind)) = mixed_kinds(&left, &right) {
+    let mixed = find_mixed_kinds(&left, &right, direct_mixed_kinds)
+        .map_err(|message| Error::Runtime(message.to_string(), span))?;
+    if let Some((left_kind, right_kind)) = mixed {
         return Err(Error::Runtime(
             format!("Cannot compare a {left_kind} with a {right_kind}"),
             span,
@@ -617,23 +619,15 @@ fn equality(span: Span, left: Value, right: Value, negated: bool) -> Result<Valu
 /// phase that added decimals made every operation between them explicit, so a
 /// membership answer of `no` would hide a conversion the program did not write.
 fn membership(span: Span, left: &Value, item: &Value) -> Result<bool> {
-    if let Some((left_kind, right_kind)) = decimal_mixed_kinds(left, item) {
+    let mixed = find_mixed_kinds(left, item, direct_decimal_mixed_kinds)
+        .map_err(|message| Error::Runtime(message.to_string(), span))?;
+    if let Some((left_kind, right_kind)) = mixed {
         return Err(Error::Runtime(
             format!("Cannot compare a {left_kind} with a {right_kind}"),
             span,
         ));
     }
     Ok(left == item)
-}
-
-/// The first pair of directly mixed kinds found at or below `left` and `right`.
-fn mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
-    find_mixed_kinds(left, right, direct_mixed_kinds)
-}
-
-/// The first decimal/number mix found at or below `left` and `right`.
-fn decimal_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
-    find_mixed_kinds(left, right, direct_decimal_mixed_kinds)
 }
 
 fn direct_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static str, &'static str)> {
@@ -656,63 +650,235 @@ fn direct_decimal_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static s
     }
 }
 
-fn find_mixed_kinds(
-    left: &Value,
-    right: &Value,
-    direct: fn(&Value, &Value) -> Option<(&'static str, &'static str)>,
-) -> Option<(&'static str, &'static str)> {
-    if let Some(found) = direct(left, right) {
-        return Some(found);
+/// The most container pairs one mixed-kind scan will queue for the unpaired
+/// tail of two lists of different lengths.
+///
+/// The index-aligned prefix is linear in the shorter list and is queued
+/// directly, and the unpaired tail collapses repeated kinds to one
+/// representative per kind (containers per kind and object name), so a mismatch
+/// of ordinary lists stays linear. A cross product of many distinct container
+/// names can still be quadratic in memory; past this many pairs the scan
+/// reports a clean `Runtime` error instead of exhausting the heap.
+const MAX_MIXED_KIND_PAIRS: usize = 2_000_000;
+
+/// The message reported when a mixed-kind scan exceeds its pair budget.
+const MIXED_KIND_SCAN_LIMIT: &str =
+    "Cannot compare these values: too many unpaired container pairs to scan for mixed kinds";
+
+/// A tag naming a value's top-level kind.
+///
+/// Used to collapse repeated kinds in the unpaired part of a list scan: both
+/// mixed-kind checks depend on the top-level kind alone.
+fn mixed_kind_tag(value: &Value) -> u8 {
+    match value.kind() {
+        ValueKind::Nothing => 0,
+        ValueKind::Number(_) => 1,
+        ValueKind::Text(_) => 2,
+        ValueKind::YesNo(_) => 3,
+        ValueKind::List(_) => 4,
+        ValueKind::Record(_) => 5,
+        ValueKind::Object(_) => 6,
+        ValueKind::Function(_) => 7,
+        ValueKind::Builtin(_) => 8,
+        ValueKind::Date(_) => 9,
+        ValueKind::Duration(_) => 10,
+        ValueKind::Decimal(_) => 11,
     }
-    match ((left).kind(), (right).kind()) {
-        (ValueKind::List(a), ValueKind::List(b)) => find_list_mixed(a, b, direct),
-        (ValueKind::Record(a), ValueKind::Record(b)) => a.iter().find_map(|(name, value)| {
-            b.get(name)
-                .and_then(|other| find_mixed_kinds(value, other, direct))
-        }),
-        (ValueKind::Object(a), ValueKind::Object(b)) if a.name == b.name => {
-            a.fields.iter().find_map(|(name, value)| {
-                b.fields
-                    .get(name)
-                    .and_then(|other| find_mixed_kinds(value, other, direct))
-            })
-        }
+}
+
+/// Whether a tag names a scalar, which the mixed-kind checks can compare
+/// directly with another scalar.
+fn is_scalar_tag(tag: u8) -> bool {
+    matches!(tag, 0 | 1 | 2 | 3 | 8 | 9 | 10 | 11)
+}
+
+/// The object name of a container value for the tail collapse, or `None` when
+/// the value is not a container the recursive match arm descends into.
+///
+/// Lists and records have no name, which is the inner `None`; an object's name
+/// is what makes two objects of the same kind compatible.
+fn container_name(value: &Value) -> Option<Option<&str>> {
+    match value.kind() {
+        ValueKind::List(_) | ValueKind::Record(_) => Some(None),
+        ValueKind::Object(object) => Some(Some(object.name.as_str())),
         _ => None,
     }
 }
 
-/// Finds a mixed pair even when the two lists are different lengths.
+/// Queues one pair while accounting against the scan's pair budget.
+fn push_mixed_pair<'a>(
+    work: &mut Vec<(&'a Value, &'a Value)>,
+    pair: (&'a Value, &'a Value),
+    budget: &mut usize,
+) -> std::result::Result<(), &'static str> {
+    if *budget == 0 {
+        return Err(MIXED_KIND_SCAN_LIMIT);
+    }
+    *budget -= 1;
+    work.push(pair);
+    Ok(())
+}
+
+/// Queues the comparisons between the unpaired tail of one list and the other
+/// list, keeping the walk linear for repeated kinds.
 ///
-/// A plain zip stops at the shorter list, so `[1, decimal] is [1]` compared only
-/// the first elements and answered `no` even though the decimal was mixed with
-/// the number on the other side. An unpaired element is checked against every
-/// element of the other list, so the mix is found wherever it sits.
-fn find_list_mixed(
-    a: &[Value],
-    b: &[Value],
-    direct: fn(&Value, &Value) -> Option<(&'static str, &'static str)>,
-) -> Option<(&'static str, &'static str)> {
-    for index in 0..a.len().max(b.len()) {
-        match (a.get(index), b.get(index)) {
-            (Some(a), Some(b)) => {
-                if let Some(found) = find_mixed_kinds(a, b, direct) {
-                    return Some(found);
-                }
+/// The recursive walk paired every unpaired element with every element of the
+/// other list, which is quadratic when one list is far longer than the other.
+/// Only two families of those pairs can ever produce a result: scalar versus
+/// scalar (the direct check depends only on the two kinds), and container
+/// versus container of the same recursive family (`List`/`List`,
+/// `Record`/`Record`, and `Object`/`Object` with the same name).
+///
+/// Repeated kinds are collapsed to their first occurrence, preserving the
+/// original left-to-right order: scalars by top-level kind, and containers by
+/// kind and object name — the two facts the recursive match arm keys on. A
+/// mismatch of `[record] * 1_000` with `[record] * 3_000` therefore queues one
+/// representative against the shorter list instead of two million cross pairs.
+/// The pair budget still bounds a cross product of many distinct names.
+fn queue_unpaired<'a>(
+    tail_source: &'a [Value],
+    common: usize,
+    other: &'a [Value],
+    tail_is_left: bool,
+    work: &mut Vec<(&'a Value, &'a Value)>,
+    budget: &mut usize,
+) -> std::result::Result<(), &'static str> {
+    let mut kept: Vec<&'a Value> = Vec::new();
+    let mut seen_scalar = [false; 12];
+    let mut seen_container: HashSet<(u8, Option<&'a str>)> = HashSet::new();
+    for item in &tail_source[common..] {
+        let tag = mixed_kind_tag(item);
+        if let Some(name) = container_name(item) {
+            if seen_container.insert((tag, name)) {
+                kept.push(item);
             }
-            (Some(a), None) => {
-                if let Some(found) = b.iter().find_map(|b| find_mixed_kinds(a, b, direct)) {
-                    return Some(found);
-                }
-            }
-            (None, Some(b)) => {
-                if let Some(found) = a.iter().find_map(|a| find_mixed_kinds(a, b, direct)) {
-                    return Some(found);
-                }
-            }
-            (None, None) => {}
+        } else if is_scalar_tag(tag) && !seen_scalar[tag as usize] {
+            seen_scalar[tag as usize] = true;
+            kept.push(item);
         }
     }
-    None
+    let mut other_scalars: Vec<&'a Value> = Vec::new();
+    let mut seen_other = [false; 12];
+    for item in other {
+        let tag = mixed_kind_tag(item);
+        if is_scalar_tag(tag) && !seen_other[tag as usize] {
+            seen_other[tag as usize] = true;
+            other_scalars.push(item);
+        }
+    }
+
+    let ordered = |item: &'a Value, mate: &'a Value| {
+        if tail_is_left {
+            (item, mate)
+        } else {
+            (mate, item)
+        }
+    };
+
+    for item in kept.into_iter().rev() {
+        match mixed_kind_tag(item) {
+            tag @ 4..=6 => {
+                for mate in other.iter().rev() {
+                    let compatible = match (tag, item.kind(), mate.kind()) {
+                        (4, ValueKind::List(_), ValueKind::List(_)) => true,
+                        (5, ValueKind::Record(_), ValueKind::Record(_)) => true,
+                        (6, ValueKind::Object(item), ValueKind::Object(mate)) => {
+                            item.name == mate.name
+                        }
+                        _ => false,
+                    };
+                    if compatible {
+                        push_mixed_pair(work, ordered(item, mate), budget)?;
+                    }
+                }
+            }
+            _ => {
+                for &mate in other_scalars.iter().rev() {
+                    push_mixed_pair(work, ordered(item, mate), budget)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The scan for a mixed pair below `left` and `right`, remembering the
+/// container pairs it has already entered.
+///
+/// The walk is an explicit work list rather than recursion, so how deeply the
+/// two values nest is bounded by heap rather than by the call stack. A host or
+/// a program can build a deeply nested list (`set x to [x]` in a loop), and
+/// `is`/`is in` must answer or refuse it rather than abort the process.
+///
+/// A host-built record (or object or list) can also reach itself through a
+/// field, and without the visited pairs the walk would descend the same pair of
+/// nodes forever. An already-entered pair has had all its children queued on
+/// that first visit, so skipping it loses no mix and terminates. Children are
+/// pushed in reverse so they are popped in the same left-to-right order the
+/// recursive walk visited them, keeping the first reported kind pair stable.
+///
+/// Lists of different lengths queue their unpaired elements through
+/// [`queue_unpaired`] and report a clean error once the pair budget is spent.
+fn find_mixed_kinds<'a>(
+    left: &'a Value,
+    right: &'a Value,
+    direct: fn(&Value, &Value) -> Option<(&'static str, &'static str)>,
+) -> std::result::Result<Option<(&'static str, &'static str)>, &'static str> {
+    let mut seen = HashSet::new();
+    let mut work: Vec<(&Value, &Value)> = vec![(left, right)];
+    let mut budget = MAX_MIXED_KIND_PAIRS;
+    while let Some((left, right)) = work.pop() {
+        if let Some(found) = direct(left, right) {
+            return Ok(Some(found));
+        }
+        if let (Some(left_node), Some(right_node)) = (
+            crate::value::node_identity(left.kind()),
+            crate::value::node_identity(right.kind()),
+        ) {
+            if !seen.insert((left_node, right_node)) {
+                continue;
+            }
+        }
+        match (left.kind(), right.kind()) {
+            (ValueKind::List(a), ValueKind::List(b)) => {
+                // A plain zip stops at the shorter list, so `[1, decimal] is
+                // [1]` compared only the first elements and answered `no` even
+                // though the decimal was mixed with the number on the other
+                // side. Unpaired elements are still checked against the other
+                // list, via the linear tail queue rather than every cross pair.
+                let common = a.len().min(b.len());
+                // The aligned prefix is linear in the shorter list and its
+                // answer is fixed by the two kinds at each index, so it is
+                // queued directly rather than charged against the cross-product
+                // budget: equal-length lists of any size never refuse here.
+                for index in (0..common).rev() {
+                    work.push((&a[index], &b[index]));
+                }
+                if a.len() > common {
+                    queue_unpaired(a, common, b, true, &mut work, &mut budget)?;
+                }
+                if b.len() > common {
+                    queue_unpaired(b, common, a, false, &mut work, &mut budget)?;
+                }
+            }
+            (ValueKind::Record(a), ValueKind::Record(b)) => {
+                for (name, value) in a.iter().rev() {
+                    if let Some(other) = b.get(name) {
+                        work.push((value, other));
+                    }
+                }
+            }
+            (ValueKind::Object(a), ValueKind::Object(b)) if a.name == b.name => {
+                for (name, value) in a.fields.iter().rev() {
+                    if let Some(other) = b.fields.get(name) {
+                        work.push((value, other));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
 }
 
 /// `<`, `<=`, `>` and `>=` over numbers, dates and durations.
@@ -2006,6 +2172,12 @@ impl LruCache {
         &self.entries
     }
 
+    /// Moves the remembered entries out, for iterative teardown of a function
+    /// value whose cache holds deep structures.
+    pub(crate) fn into_entries(self) -> Vec<(Vec<Value>, Value)> {
+        self.entries
+    }
+
     /// Drops every remembered answer, keeping the capacity for the next run.
     pub fn clear(&mut self) {
         self.entries.clear();
@@ -2277,6 +2449,41 @@ fn combine_hash(hash: u64, value: u64) -> u64 {
     (hash ^ value).wrapping_mul(FNV_PRIME)
 }
 
+/// The message reported when a collection hash reaches a value that contains
+/// itself.
+///
+/// A hash has to agree with equality, and equality is coinductive: a one-node
+/// cycle and a two-node cycle with the same labels compare equal, so hashing a
+/// cyclic value by unfolding it would give them different hashes. Until a
+/// canonical hash for cycles exists, the walk reports this clean refusal rather
+/// than expanding a cycle without bound.
+const HASH_CYCLE_LIMIT: &str =
+    "Cannot hash this value: it contains itself and has no stable hash";
+
+/// A pending step in the iterative [`group_value_hash`] walk.
+enum HashTask {
+    /// Compute the hash of this value and push it onto the result stack.
+    Visit(Value),
+    /// A container's whole subtree has been hashed; it is no longer on the
+    /// active path and may appear again without looking like a cycle.
+    Leave(usize),
+    /// Combine the field-name hash with the top result.
+    CombineFieldName(String),
+    /// Pop `len` results and push the ordered list hash.
+    FinishList { len: usize },
+    /// Pop `len` field contributions and push the fields-map hash.
+    FinishFields { tag: u8, len: usize },
+    /// Combine an object's name hash with the fields hash on top.
+    FinishObjectName { name_hash: u64 },
+    /// Pop the per-scope field contributions and finish a function hash.
+    FinishFunction {
+        prefix: u64,
+        scope_counts: Vec<usize>,
+    },
+    /// Pop `len` item hashes and finish a deque's logical-items hash.
+    FinishDeque { len: usize },
+}
+
 /// A deterministic hash whose only invariant is that `a == b` implies
 /// `hash(a) == hash(b)`.
 ///
@@ -2288,87 +2495,201 @@ fn combine_hash(hash: u64, value: u64) -> u64 {
 /// function's captured stack is. A deque made by `collections` is hashed by
 /// the items it holds rather than by its two stack trees, because `Value`
 /// equality compares two deques by those items.
-fn group_value_hash(value: &Value) -> u64 {
-    match (value).kind() {
-        ValueKind::Nothing => hash_tagged_u64(HASH_NOTHING, 0),
-        ValueKind::Number(number) => {
-            let bits = if *number == 0.0 {
-                0.0f64.to_bits()
-            } else {
-                number.to_bits()
-            };
-            hash_tagged_u64(HASH_NUMBER, bits)
-        }
-        ValueKind::Text(text) => hash_tagged_bytes(HASH_TEXT, text.as_bytes()),
-        ValueKind::YesNo(flag) => hash_tagged_u64(HASH_YES_NO, u64::from(*flag)),
-        ValueKind::List(items) => {
-            let mut hash = hash_tagged_u64(HASH_LIST, items.len() as u64);
-            for item in items.iter() {
-                hash = combine_hash(hash, group_value_hash(item));
+///
+/// The walk uses an explicit task stack and result stack rather than
+/// recursion, so hashing a deeply nested value (for example a 20,000-deep
+/// list built by a Redblue loop) is bounded by heap instead of the call stack.
+/// It preserves the exact hash values the recursive walk produced, folded in
+/// the same child order. The containers on the current path are remembered, so
+/// reaching one again is a cycle and returns [`HASH_CYCLE_LIMIT`] rather than
+/// expanding without bound (see `phases/phase-178/FINDINGS.md` for why a
+/// canonical cyclic hash is a later phase). A value that merely shares a
+/// container along two branches is not a cycle and still hashes.
+fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
+    let mut tasks = vec![HashTask::Visit(value.clone())];
+    let mut results: Vec<u64> = Vec::new();
+    let mut active: HashSet<usize> = HashSet::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            HashTask::Leave(identity) => {
+                active.remove(&identity);
             }
-            hash
-        }
-        ValueKind::Record(fields) => group_fields_hash(HASH_RECORD, fields),
-        ValueKind::Object(object) => {
-            if let Some(text) = crate::path::object_text(&object.name, &object.fields) {
-                return hash_tagged_bytes(HASH_TEXT, text.as_bytes());
-            }
-            if object.name == "deque" {
-                if let Some(hash) = deque_items_hash(value) {
-                    return hash;
+            HashTask::Visit(value) => {
+                let kind = (value).kind();
+                if let Some(identity) = crate::value::node_identity(kind) {
+                    if !active.insert(identity) {
+                        return Err(HASH_CYCLE_LIMIT);
+                    }
+                    tasks.push(HashTask::Leave(identity));
                 }
+                match kind {
+                ValueKind::Nothing => results.push(hash_tagged_u64(HASH_NOTHING, 0)),
+                ValueKind::Number(number) => {
+                    let bits = if *number == 0.0 {
+                        0.0f64.to_bits()
+                    } else {
+                        number.to_bits()
+                    };
+                    results.push(hash_tagged_u64(HASH_NUMBER, bits));
+                }
+                ValueKind::Text(text) => {
+                    results.push(hash_tagged_bytes(HASH_TEXT, text.as_bytes()));
+                }
+                ValueKind::YesNo(flag) => {
+                    results.push(hash_tagged_u64(HASH_YES_NO, u64::from(*flag)));
+                }
+                ValueKind::List(items) => {
+                    tasks.push(HashTask::FinishList { len: items.len() });
+                    for item in items.iter().rev() {
+                        tasks.push(HashTask::Visit(item.clone()));
+                    }
+                }
+                ValueKind::Record(fields) => {
+                    tasks.push(HashTask::FinishFields {
+                        tag: HASH_RECORD,
+                        len: fields.len(),
+                    });
+                    queue_hash_field_tasks(fields, &mut tasks);
+                }
+                ValueKind::Object(object) => {
+                    if let Some(text) = crate::path::object_text(&object.name, &object.fields) {
+                        results.push(hash_tagged_bytes(HASH_TEXT, text.as_bytes()));
+                        continue;
+                    }
+                    if object.name == "deque" {
+                        if let Some(items) = deque_items(&value) {
+                            tasks.push(HashTask::FinishDeque { len: items.len() });
+                            for item in items.into_iter().rev() {
+                                tasks.push(HashTask::Visit(item));
+                            }
+                            continue;
+                        }
+                    }
+                    let name_hash = hash_tagged_bytes(HASH_OBJECT_NAME, object.name.as_bytes());
+                    tasks.push(HashTask::FinishObjectName { name_hash });
+                    tasks.push(HashTask::FinishFields {
+                        tag: HASH_OBJECT_FIELDS,
+                        len: object.fields.len(),
+                    });
+                    queue_hash_field_tasks(&object.fields, &mut tasks);
+                }
+                ValueKind::Function(function) => {
+                    let mut prefix =
+                        hash_tagged_bytes(HASH_FUNCTION_NAME, function.name.as_bytes());
+                    prefix = combine_hash(
+                        prefix,
+                        hash_tagged_u64(HASH_FUNCTION_PARAMS_LEN, function.params.len() as u64),
+                    );
+                    for param in &function.params {
+                        prefix = combine_hash(
+                            prefix,
+                            hash_tagged_bytes(HASH_FUNCTION_PARAM, param.as_bytes()),
+                        );
+                    }
+                    prefix = combine_hash(
+                        prefix,
+                        hash_tagged_u64(HASH_FUNCTION_SCOPES_LEN, function.captured.len() as u64),
+                    );
+                    let scope_counts: Vec<usize> =
+                        function.captured.iter().map(|scope| scope.len()).collect();
+                    tasks.push(HashTask::FinishFunction {
+                        prefix,
+                        scope_counts,
+                    });
+                    for scope in function.captured.iter().rev() {
+                        queue_hash_field_tasks(scope, &mut tasks);
+                    }
+                }
+                ValueKind::Builtin(name) => {
+                    results.push(hash_tagged_bytes(HASH_BUILTIN, name.as_bytes()));
+                }
+                ValueKind::Date(date) => {
+                    results.push(hash_tagged_bytes(
+                        HASH_DATE,
+                        format!("{:?}", date).as_bytes(),
+                    ));
+                }
+                ValueKind::Duration(duration) => {
+                    results.push(hash_tagged_bytes(
+                        HASH_DURATION,
+                        format!("{:?}", duration).as_bytes(),
+                    ));
+                }
+                ValueKind::Decimal(decimal) => {
+                    results.push(hash_tagged_bytes(
+                        HASH_DECIMAL,
+                        decimal.to_string().as_bytes(),
+                    ));
+                }
+            },
+            HashTask::CombineFieldName(name) => {
+                let child = results.pop().expect("a visited field has a hash");
+                let key = hash_tagged_bytes(HASH_FIELD_NAME, name.as_bytes());
+                results.push(combine_hash(key, child));
             }
-            let mut hash = hash_tagged_bytes(HASH_OBJECT_NAME, object.name.as_bytes());
-            hash = combine_hash(hash, group_fields_hash(HASH_OBJECT_FIELDS, &object.fields));
-            hash
-        }
-        ValueKind::Function(function) => group_function_hash(function),
-        ValueKind::Builtin(name) => hash_tagged_bytes(HASH_BUILTIN, name.as_bytes()),
-        ValueKind::Date(date) => hash_tagged_bytes(HASH_DATE, format!("{:?}", date).as_bytes()),
-        ValueKind::Duration(duration) => {
-            hash_tagged_bytes(HASH_DURATION, format!("{:?}", duration).as_bytes())
-        }
-        ValueKind::Decimal(decimal) => {
-            hash_tagged_bytes(HASH_DECIMAL, decimal.to_string().as_bytes())
+            HashTask::FinishList { len } => {
+                let start = results.len() - len;
+                let mut hash = hash_tagged_u64(HASH_LIST, len as u64);
+                for item_hash in results.drain(start..) {
+                    hash = combine_hash(hash, item_hash);
+                }
+                results.push(hash);
+            }
+            HashTask::FinishFields { tag, len } => {
+                let start = results.len() - len;
+                let mut entries = 0u64;
+                for contribution in results.drain(start..) {
+                    entries = entries.wrapping_add(contribution);
+                }
+                results.push(combine_hash(hash_tagged_u64(tag, len as u64), entries));
+            }
+            HashTask::FinishObjectName { name_hash } => {
+                let fields_hash = results
+                    .pop()
+                    .expect("an object's fields hash is on the stack");
+                results.push(combine_hash(name_hash, fields_hash));
+            }
+            HashTask::FinishFunction {
+                prefix,
+                scope_counts,
+            } => {
+                let total: usize = scope_counts.iter().sum();
+                let start = results.len() - total;
+                let mut hash = prefix;
+                {
+                    let mut children = results.drain(start..);
+                    for count in scope_counts {
+                        let mut entries = 0u64;
+                        for _ in 0..count {
+                            let child = children.next().expect("a captured field has a hash");
+                            entries = entries.wrapping_add(child);
+                        }
+                        hash = combine_hash(hash, entries);
+                    }
+                }
+                results.push(hash);
+            }
+            HashTask::FinishDeque { len } => {
+                let start = results.len() - len;
+                let mut hash = hash_tagged_bytes(HASH_OBJECT_NAME, b"deque");
+                for item_hash in results.drain(start..) {
+                    hash = combine_hash(hash, item_hash);
+                }
+                hash = combine_hash(hash, hash_tagged_u64(HASH_LIST, len as u64));
+                results.push(hash);
+            }
         }
     }
+    results.pop().expect("the root value has a hash")
 }
 
-fn group_fields_hash(tag: u8, fields: &crate::value::Fields) -> u64 {
-    let hash = hash_tagged_u64(tag, fields.len() as u64);
-    let mut entries = 0u64;
-    for (name, value) in fields.iter() {
-        let key = hash_tagged_bytes(HASH_FIELD_NAME, name.as_bytes());
-        entries = entries.wrapping_add(combine_hash(key, group_value_hash(value)));
+/// Queues one field value and its name combination, in reverse so the task
+/// stack pops them in the map's insertion order.
+fn queue_hash_field_tasks(fields: &Fields, tasks: &mut Vec<HashTask>) {
+    for (name, value) in fields.iter().rev() {
+        tasks.push(HashTask::CombineFieldName(name.clone()));
+        tasks.push(HashTask::Visit(value.clone()));
     }
-    combine_hash(hash, entries)
-}
-
-fn group_function_hash(function: &crate::value::FunctionValue) -> u64 {
-    let mut hash = hash_tagged_bytes(HASH_FUNCTION_NAME, function.name.as_bytes());
-    hash = combine_hash(
-        hash,
-        hash_tagged_u64(HASH_FUNCTION_PARAMS_LEN, function.params.len() as u64),
-    );
-    for param in &function.params {
-        hash = combine_hash(
-            hash,
-            hash_tagged_bytes(HASH_FUNCTION_PARAM, param.as_bytes()),
-        );
-    }
-    hash = combine_hash(
-        hash,
-        hash_tagged_u64(HASH_FUNCTION_SCOPES_LEN, function.captured.len() as u64),
-    );
-    for scope in function.captured.iter() {
-        let mut entries = 0u64;
-        for (name, value) in scope.iter() {
-            let key = hash_tagged_bytes(HASH_FIELD_NAME, name.as_bytes());
-            entries = entries.wrapping_add(combine_hash(key, group_value_hash(value)));
-        }
-        hash = combine_hash(hash, entries);
-    }
-    hash
 }
 
 /// The `[key, value]` pairs a Counter or a defaultdict stores.
@@ -2752,20 +3073,19 @@ pub(crate) fn deques_equal(left: &Value, right: &Value) -> Option<bool> {
     }
 }
 
-/// The key hash of a deque, folded one item at a time.
+/// The logical items of a well-formed deque, in order.
 ///
-/// The tag order differs from the eager version, but equal deques still walk the
-/// same items in the same order and therefore hash the same.
-fn deque_items_hash(value: &Value) -> Option<u64> {
+/// `None` means at least one side is not a well-formed deque, which lets the
+/// hash caller keep the ordinary structural fields hash for a value that only
+/// looks like a deque.
+fn deque_items(value: &Value) -> Option<Vec<Value>> {
     let span = Span::new(1, 1);
     let mut items = DequeItems::new(span, value).ok()?;
-    let mut hash = hash_tagged_bytes(HASH_OBJECT_NAME, b"deque");
-    let mut count = 0u64;
+    let mut collected = Vec::new();
     while let Some(item) = items.next(span).ok()? {
-        hash = combine_hash(hash, group_value_hash(&item));
-        count += 1;
+        collected.push(item);
     }
-    Some(combine_hash(hash, hash_tagged_u64(HASH_LIST, count)))
+    Some(collected)
 }
 
 /// Whether two deques are equal as `lru_cache` keys, comparing their items with
@@ -6908,6 +7228,253 @@ mod tests {
                 text
             );
         }
+    }
+
+    /// A record whose own field map holds the record itself.
+    ///
+    /// The language surface copies before writing, so it cannot close a cycle;
+    /// this is the same escape hatch phase 153 uses to build one. The whole
+    /// test is single-threaded and no map is borrowed across the call.
+    ///
+    /// `self` is inserted before `when` so that a scan iterating the fields in
+    /// insertion order must cross the back-edge before it reaches the value
+    /// stored in `when`. With the mix stored first the old recursive walk would
+    /// have found it at the top level and never tested the cycle guard at all.
+    fn cyclic_record_holding(value: Value) -> Value {
+        let record = Value::record(crate::value::Fields::new());
+        let fields = match record.kind() {
+            ValueKind::Record(fields) => fields,
+            other => panic!("expected a record, got {other:?}"),
+        };
+        let raw = Shared::as_ptr(fields) as *mut crate::value::Fields;
+        // SAFETY: this test is the only thread touching the record and the map
+        // is not borrowed across the call.
+        unsafe {
+            (*raw).insert("self".to_string(), record.clone());
+            (*raw).insert("when".to_string(), value);
+        }
+        record.register_cycle_candidate();
+        record
+    }
+
+    /// An object whose own field map holds the object itself, with `self`
+    /// inserted before the value field for the same reason as the record
+    /// helper above.
+    fn cyclic_object_holding(value: Value) -> Value {
+        let object = Value::object("Node".to_string(), crate::value::Fields::new());
+        let fields = match object.kind() {
+            ValueKind::Object(inner) => &inner.fields,
+            other => panic!("expected an object, got {other:?}"),
+        };
+        let raw = Shared::as_ptr(fields) as *mut crate::value::Fields;
+        // SAFETY: single-threaded test; the shared map is unborrowed here.
+        unsafe {
+            (*raw).insert("self".to_string(), object.clone());
+            (*raw).insert("when".to_string(), value);
+        }
+        object.register_cycle_candidate();
+        object
+    }
+
+    /// A heap-backed list whose first item is the list itself and whose second
+    /// item is `value`.
+    fn cyclic_list_holding(value: Value) -> Value {
+        let items = Shared::new_typed(
+            vec![Value::Nothing(), value, Value::Nothing()],
+            crate::intrusive::TYPE_LIST,
+        );
+        let list = Value::List(items.clone());
+        let raw = Shared::as_ptr(&items) as *mut Vec<Value>;
+        // SAFETY: single-threaded test; the shared Vec is mutated only here and
+        // the list already owns the same allocation.
+        unsafe {
+            (&mut *raw)[0] = list.clone();
+        }
+        list.register_cycle_candidate();
+        list
+    }
+
+    /// Builds a chain of `depth` one-item lists around `leaf`.
+    fn nested_lists(depth: usize, leaf: Value) -> Value {
+        let mut value = leaf;
+        for _ in 0..depth {
+            value = Value::list(vec![value]);
+        }
+        value
+    }
+
+    /// The mixed-kind scan ran before equality comparison and recursed through
+    /// record fields, so a self-referential record made `is` descend forever
+    /// instead of reaching its refusal. The scan now remembers the pairs it has
+    /// entered; the mix inside the cycle must still be found and named.
+    #[test]
+    fn edge_mixed_kind_scan_terminates_on_a_cyclic_record() {
+        let date = Value::Date(Box::new(
+            parse_iso8601("2024-01-15 12:30:00", "test", Span::new(1, 1))
+                .expect("a real date must parse"),
+        ));
+        let left = cyclic_record_holding(date);
+        let right = cyclic_record_holding(Value::Number(1.0));
+
+        let error = equality(Span::new(1, 1), left, right, false)
+            .expect_err("a date inside a cyclic record compared with a number must be refused");
+        let message = match error {
+            Error::Runtime(message, _) => message,
+            other => panic!("expected a Runtime error, got {other:?}"),
+        };
+        assert!(
+            message.contains("date") && message.contains("number"),
+            "the refusal must name both kinds, got `{message}`"
+        );
+
+        // Two records that are both self-referential and hold no mix compare
+        // equal instead of recursing down the cycle.
+        let one = cyclic_record_holding(Value::Number(1.0));
+        let also_one = cyclic_record_holding(Value::Number(1.0));
+        let equal = equality(Span::new(1, 1), one, also_one, false)
+            .expect("two equal cyclic records are comparable");
+        assert_eq!(equal, Value::YesNo(true));
+    }
+
+    /// The same cycle guard through the other two container kinds and through
+    /// the membership operator's decimal-only mix scan. The mix sits after the
+    /// back-edge in the field/item order, so the scan has to traverse the cycle
+    /// first and terminate on the repeated pair before finding it.
+    #[test]
+    fn edge_mixed_kind_scan_terminates_on_cyclic_object_and_list() {
+        let decimal = Value::Decimal(Box::new(
+            crate::decimal::Decimal::parse("1.5").expect("a real decimal must parse"),
+        ));
+        let number = Value::Number(1.5);
+
+        let direct = membership(Span::new(1, 1), &decimal, &number)
+            .expect_err("a decimal compared with a number by membership must be refused");
+        let direct_message = match direct {
+            Error::Runtime(message, _) => message,
+            other => panic!("expected a Runtime error, got {other:?}"),
+        };
+        assert!(
+            direct_message.contains("decimal") && direct_message.contains("number"),
+            "the refusal must name both kinds, got `{direct_message}`"
+        );
+
+        for (shape, left, right) in [
+            (
+                "record",
+                cyclic_record_holding(decimal.clone()),
+                cyclic_record_holding(number.clone()),
+            ),
+            (
+                "object",
+                cyclic_object_holding(decimal.clone()),
+                cyclic_object_holding(number.clone()),
+            ),
+            (
+                "list",
+                cyclic_list_holding(decimal.clone()),
+                cyclic_list_holding(number.clone()),
+            ),
+        ] {
+            let error = membership(Span::new(1, 1), &left, &right).expect_err(&format!(
+                "a decimal inside a cyclic {shape} compared with a number must be refused"
+            ));
+            let message = match error {
+                Error::Runtime(message, _) => message,
+                other => panic!("expected a Runtime error for {shape}, got {other:?}"),
+            };
+            assert!(
+                message.contains("decimal") && message.contains("number"),
+                "{shape} refusal must name both kinds, got `{message}`"
+            );
+        }
+    }
+
+    /// The equality walk and the collection hash must agree for values nested
+    /// as deeply as the equality walk is tested to survive. A Counter or set
+    /// keyed by such a value finds its entry by hash before it compares, so
+    /// hashing cannot recurse either.
+    #[test]
+    fn edge_deep_equal_lists_hash_the_same() {
+        let depth = 20_000;
+        let left = nested_lists(depth, Value::Number(1.0));
+        let right = nested_lists(depth, Value::Number(1.0));
+        let different = nested_lists(depth, Value::Number(2.0));
+        assert!(
+            left == right,
+            "a {depth}-deep chain of one-item lists must compare equal"
+        );
+        assert_eq!(
+            group_value_hash(&left),
+            group_value_hash(&right),
+            "equal {depth}-deep values must produce the same collection hash"
+        );
+        assert!(
+            !(left == different),
+            "a different leaf at the bottom must make the chains unequal"
+        );
+        assert_ne!(
+            group_value_hash(&left),
+            group_value_hash(&different),
+            "a different leaf at the bottom must change the collection hash"
+        );
+        // Dropping the deep chains is now iterative too, so cleanup needs no
+        // dismantling loop (which would mark cycle candidates as a side effect).
+        drop(left);
+        drop(right);
+        drop(different);
+    }
+
+    /// A thousand-element list compared with a 200,000-element one used to
+    /// queue one pair per cross product element (~200 million pairs) in the
+    /// mixed-kind scan. The repeated scalar kinds are collapsed to one
+    /// representative, so the decimal in the unpaired tail is still found in
+    /// linear time and named with the number kind.
+    #[test]
+    fn edge_unequal_large_scalar_lists_find_a_mixed_tail_in_linear_time() {
+        let short = Value::list((0..1_000).map(|_| Value::Number(1.0)).collect());
+        let mut long_items: Vec<Value> = (0..200_000).map(|_| Value::Number(1.0)).collect();
+        long_items.push(Value::Decimal(Box::new(
+            crate::decimal::Decimal::parse("1.5").expect("a real decimal must parse"),
+        )));
+        let long = Value::list(long_items);
+
+        let error = equality(Span::new(1, 1), long, short, false)
+            .expect_err("a decimal in the unpaired tail must mix with a number list");
+        let message = match error {
+            Error::Runtime(message, _) => message,
+            other => panic!("expected a Runtime error, got {other:?}"),
+        };
+        assert!(
+            message.contains("decimal") && message.contains("number"),
+            "the refusal must name both kinds, got `{message}`"
+        );
+    }
+
+    /// The unpaired container cross product is still quadratic in the worst
+    /// case; past the scan's pair budget it must return a clean `Runtime`
+    /// error instead of allocating until the process dies.
+    #[test]
+    fn edge_unpaired_container_scan_reports_a_clean_limit_error() {
+        let make = |count: usize| {
+            Value::list(
+                (0..count)
+                    .map(|_| Value::list(vec![Value::Number(1.0)]))
+                    .collect(),
+            )
+        };
+        let short = make(1_000);
+        let long = make(3_000);
+
+        let error = equality(Span::new(1, 1), long, short, false)
+            .expect_err("an unpaired container cross product past the budget must fail");
+        let message = match error {
+            Error::Runtime(message, _) => message,
+            other => panic!("expected a Runtime error, got {other:?}"),
+        };
+        assert!(
+            message.contains("too many unpaired elements"),
+            "the refusal must name the scan limit, got `{message}`"
+        );
     }
 }
 
