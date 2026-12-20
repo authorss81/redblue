@@ -1272,9 +1272,12 @@ mod grammar_conformance {
     Spec {
         name: "generic_type",
         rhs_contains: "",
-        kind: Kind::NotImplemented,
-        accepted: &[],
-        refused: &["set x : box of number and text to 1\n"],
+        kind: Kind::Parses,
+        accepted: &[
+            "to f(s : stack of number)\n    set t : stack of number to s\nend\n",
+            "to f(p : pair of text and number)\n    set q : pair of text and number to p\nend\n",
+        ],
+        refused: &["set x : stack of to 1\n"],
     },
     // §3.1 Module
     Spec {
@@ -2965,9 +2968,9 @@ mod grammar_conformance {
         }
 
         assert_eq!(
-            checked, 17,
-            "checked {} Not Implemented sample(s); the conformance table carries 17, so the \
-         report's evidence line must say 17",
+            checked, 16,
+            "checked {} Not Implemented sample(s); the conformance table carries 16, so the \
+         report's evidence line must say 16",
             checked
         );
     }

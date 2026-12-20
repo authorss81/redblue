@@ -195,9 +195,13 @@ Not implemented for the type declarations this section shows (`list of`,
 not reserved words, so each line below is a program the front end refuses).
 What *is* implemented is a gradual annotation after a colon: a binding, a
 constant, a parameter, a field or a return may be annotated with `number`,
-`text`, `yes/no`, `nothing`, `anything`, a union `A or B`, or `list of <type>`;
-the analyzer checks the obvious contradictions and stays silent about the
-unknown, so an unannotated program behaves exactly as before. See "Explicit
+`text`, `yes/no`, `nothing`, `anything`, a union `A or B`, `list of <type>`, or
+a generic instantiation `name of <type>` — `stack of number`, `pair of text and
+number`; the analyzer checks the obvious contradictions and stays silent about
+the unknown, so an unannotated program behaves exactly as before. A generic
+instantiation is checked by name, by the number of arguments, and argument by
+argument all the way down, so `stack of text` is not a `stack of number` and
+`pair of number` is not a `pair of number and text`. See "Explicit
 Types" and "Type Annotations" below, and `docs/GRAMMAR.md` §2, where the
 declaration forms still marked Not Implemented are the ones refused here.
 

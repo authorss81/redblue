@@ -473,8 +473,8 @@ pub struct Program {
 /// A type expression a gradual annotation names.
 ///
 /// The vocabulary `docs/GRAMMAR.md` §2.1 lists is wider than this: `record of`,
-/// `object`, `function` and generic `name of …` are still not implemented, and
-/// §2.1 says so. What a program can write here is what the analyzer can check.
+/// `object` and `function` are still not implemented, and §2.1 says so. What a
+/// program can write here is what the analyzer can check.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypeExpr {
     Number,
@@ -487,6 +487,10 @@ pub enum TypeExpr {
     /// type too.
     Anything,
     List(Box<TypeExpr>),
+    /// `stack of number` — a generic instantiation: the type name a program
+    /// chose and the argument types it was instantiated with, left to right.
+    /// `pair of text and number` carries two arguments.
+    Generic(String, Vec<TypeExpr>),
     /// `A or B` — a union, which is how an optional value is written: `text or
     /// nothing`.
     Union(Vec<TypeExpr>),
@@ -503,6 +507,15 @@ impl TypeExpr {
             TypeExpr::Nothing => "nothing".to_string(),
             TypeExpr::Anything => "anything".to_string(),
             TypeExpr::List(element) => format!("list of {}", element.describe()),
+            TypeExpr::Generic(name, arguments) => format!(
+                "{} of {}",
+                name,
+                arguments
+                    .iter()
+                    .map(TypeExpr::describe)
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            ),
             TypeExpr::Union(members) => members
                 .iter()
                 .map(TypeExpr::describe)
@@ -532,6 +545,14 @@ impl TypeExpr {
                 declared.iter().any(|declared| value.admits(declared))
             }
             (TypeExpr::List(value), TypeExpr::List(declared)) => value.admits(declared),
+            (TypeExpr::Generic(value_name, values), TypeExpr::Generic(declared_name, declared)) => {
+                value_name == declared_name
+                    && values.len() == declared.len()
+                    && values
+                        .iter()
+                        .zip(declared)
+                        .all(|(value, declared)| value.admits(declared))
+            }
             (value, declared) => value == declared,
         }
     }
@@ -2581,6 +2602,22 @@ impl Parser {
                     self.leave_nesting(1);
                     Some(TypeExpr::List(Box::new(element?)))
                 }
+                // Any other name followed by `of` is a generic instantiation:
+                // `stack of number`, `pair of text and number`.
+                Some(TokenKind::Identifier(name))
+                    if matches!(
+                        self.current_at(1),
+                        Some(TokenKind::Identifier(of)) if of == "of"
+                    ) =>
+                {
+                    let name = name.clone();
+                    self.advance(); // the type name
+                    self.advance(); // consume 'of'
+                    self.enter_type_nesting()?;
+                    let arguments = self.parse_generic_arguments();
+                    self.leave_nesting(1);
+                    Some(TypeExpr::Generic(name, arguments?))
+                }
                 Some(TokenKind::YesNo(true)) => {
                     self.advance();
                     let slash = matches!(
@@ -2611,14 +2648,33 @@ impl Parser {
                 };
                 Err(Error::Parser(
                     format!(
-                        "Expected a type after ':' — number, text, yes/no, nothing, anything or \
-                         list of <type> — but got {}",
+                        "Expected a type after ':' — number, text, yes/no, nothing, anything, \
+                         list of <type> or <name> of <type> — but got {}",
                         found
                     ),
                     span,
                 ))
             }
         }
+    }
+
+    /// The arguments of a generic instantiation: `type { 'and' type }`.
+    ///
+    /// Each argument is a primary type, so `stack of number or nothing` reads as
+    /// the union of a `stack of number` and `nothing` — an optional stack —
+    /// rather than as a stack of a union. That is the reading `list of` already
+    /// has, and it keeps `or` meaning the same thing everywhere in an
+    /// annotation.
+    fn parse_generic_arguments(&mut self) -> Result<Vec<TypeExpr>> {
+        let mut arguments = vec![self.parse_primary_type()?];
+        while matches!(
+            self.current().map(|token| &token.kind),
+            Some(TokenKind::And)
+        ) {
+            self.advance(); // consume 'and'
+            arguments.push(self.parse_primary_type()?);
+        }
+        Ok(arguments)
     }
 
     /// The statements of an `... end` block, up to but not including the
