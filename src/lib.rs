@@ -1178,7 +1178,7 @@ fn print_version() {
 
 pub use value::{
     collect_cycles, collect_cycles_step, purple_roots_buffered, try_collect_cycles_step,
-    CycleSweepError, PurpleSweepReport, PURPLE_SWEEP_BUDGET,
+    CycleSweepError, PurpleSweepReport, PURPLE_SWEEP_BUDGET, PURPLE_SWEEP_NODE_BUDGET,
 };
 
 #[cfg(test)]

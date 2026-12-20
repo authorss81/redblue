@@ -5,7 +5,8 @@
 //! at every cadence tick. Collection is now driven by a bounded buffer of purple
 //! roots — nodes a cycle-closing write published, or whose reference count
 //! dropped — and one incremental step examines at most `PURPLE_SWEEP_BUDGET` of
-//! them, leaving the rest for the next step.
+//! them and visits at most `PURPLE_SWEEP_NODE_BUDGET` cycle nodes, carrying an
+//! unfinished component sweep to the next step.
 //!
 //! Everything is observed through `SharedWeak<Fields>`, so a test can tell that
 //! the storage was actually freed instead of merely becoming unreachable. No
@@ -17,7 +18,7 @@ use redblue::intrusive::SharedWeak;
 use redblue::parser::Stmt;
 use redblue::{
     collect_cycles, collect_cycles_step, purple_roots_buffered, Fields, FunctionBody,
-    FunctionValue, Shared, Value, ValueKind, PURPLE_SWEEP_BUDGET,
+    FunctionValue, Shared, Value, ValueKind, PURPLE_SWEEP_BUDGET, PURPLE_SWEEP_NODE_BUDGET,
 };
 
 /// Serialises the tests in this file.
@@ -147,17 +148,22 @@ fn edge_purple_sweep_is_bounded_per_step() {
 
     let report = collect_cycles_step();
 
-    assert_eq!(
-        report.examined, PURPLE_SWEEP_BUDGET,
-        "one step must examine exactly the budget when more roots are buffered"
+    assert!(
+        report.examined > 0 && report.examined <= PURPLE_SWEEP_BUDGET,
+        "one step must examine between one and its candidate budget of roots"
     );
     assert!(
-        report.examined <= PURPLE_SWEEP_BUDGET,
-        "a bounded step must never examine more than {PURPLE_SWEEP_BUDGET} roots"
+        report.nodes_visited <= PURPLE_SWEEP_NODE_BUDGET,
+        "one step must stay inside its node budget, visited {} nodes",
+        report.nodes_visited
     );
     assert_eq!(
-        report.deferred,
-        buffered - PURPLE_SWEEP_BUDGET,
+        report.examined + report.skipped_dead + report.deferred,
+        buffered,
+        "every buffered root must be examined, skipped as dead, or deferred"
+    );
+    assert!(
+        report.deferred > 0,
         "the roots the step did not examine must stay buffered for the next step"
     );
 
@@ -201,14 +207,47 @@ fn edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep() {
 
     let report = collect_cycles_step();
 
-    assert!(report.examined > 0, "the buffered roots must be examined");
+    assert!(report.examined > 0, "the buffered root must be examined");
     assert!(
-        report.examined <= PURPLE_SWEEP_BUDGET,
-        "the step must stay inside its budget even for a {depth}-node cycle"
+        report.nodes_visited <= PURPLE_SWEEP_NODE_BUDGET,
+        "one step must visit at most its node budget even for a {depth}-node cycle, visited {}",
+        report.nodes_visited
+    );
+    assert!(
+        report.sweep_pending,
+        "a {depth}-node cycle cannot be trial-deleted inside one bounded step"
+    );
+    assert!(
+        watch.upgrade().is_some(),
+        "a step that spent its node budget must leave the {depth}-node cycle alive for the next step"
+    );
+
+    // Every following step resumes the carried component sweep and stays inside
+    // the same node budget; together they finish the trial deletion.
+    let mut steps = 1;
+    loop {
+        let report = collect_cycles_step();
+        assert!(
+            report.nodes_visited <= PURPLE_SWEEP_NODE_BUDGET,
+            "every resumed step must stay inside the node budget, visited {}",
+            report.nodes_visited
+        );
+        steps += 1;
+        if !report.sweep_pending {
+            break;
+        }
+        assert!(
+            steps < 64,
+            "a {depth}-node cycle must finish in a bounded number of steps"
+        );
+    }
+    assert!(
+        steps > 1,
+        "a {depth}-node cycle must need more than one bounded step"
     );
     assert!(
         watch.upgrade().is_none(),
-        "one bounded step must reclaim a {depth}-node cycle reachable from a buffered root"
+        "the carried component sweep must reclaim the {depth}-node cycle once its steps finish"
     );
 
     collect_cycles();
@@ -226,10 +265,24 @@ fn edge_live_cycle_reachable_from_a_root_survives_bounded_sweeps() {
     let (record, watch) = self_cycle();
 
     for _ in 0..4 {
+        let buffered = purple_roots_buffered();
         let report = collect_cycles_step();
         assert!(
-            report.examined <= PURPLE_SWEEP_BUDGET,
-            "every step must stay inside its budget"
+            report.examined <= buffered,
+            "a step cannot examine more roots than were buffered"
+        );
+        assert_eq!(
+            report.deferred,
+            purple_roots_buffered(),
+            "the deferred count must equal the roots left buffered"
+        );
+        assert!(
+            report.examined + report.skipped_dead + report.deferred == buffered,
+            "every buffered root must be examined, skipped as dead, or deferred"
+        );
+        assert!(
+            watch.upgrade().is_some(),
+            "the live cycle must survive each bounded sweep step"
         );
     }
     collect_cycles();

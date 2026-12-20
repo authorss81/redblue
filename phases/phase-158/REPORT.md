@@ -24,57 +24,79 @@ error[E0432]: unresolved imports `redblue::collect_cycles_step`,
   --> tests/phase_158_purple_roots_test.rs:19:21
 ```
 
-After the change the integration target passes 5/5, and the phase's four unit
-tests in `src/value.rs` pass.
+After the change the integration target passes 5/5, and the library suite
+passes 865/865.
 
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/value.rs | +545 −15 | New `PurpleBuffer` (deduplicated FIFO of `Weak` roots, cap `PURPLE_BUFFER_CAPACITY = 4096`), `buffer_purple_root`, `take_purple_batch`, `purple_sweep_step_locked`, `collect_cycles_step_locked`; `collect_cycles_locked` drains the buffer in bounded steps and falls back to the registry snapshot only when a release left no live candidate (`UNTRACKED_RELEASE`) or the buffer overflowed (`PURPLE_OVERFLOWED`). The old snapshot-plus-trial-deletion body is extracted as `full_registry_sweep_locked` / `sweep_cycle_roots` and seeded from the purple batch instead of the whole heap. `register_cycle_node` buffers every write-published node; `note_released_value` buffers a still-shared release and flags a full pass for a last-handle release. `PurpleBuffer` stores each address's weak handle so a dead buffered address is replaced instead of suppressing a reused slot, and a stale entry popped later cannot erase the newer reservation. `collect_cycles_step_locked` runs the registry backstop in the same tick when `UNTRACKED_RELEASE` or `PURPLE_OVERFLOWED` is set, so a cadence step reclaims an unshared-container release mid-run instead of leaking until end of run. `try_collect_cycles_step` recovers from a poisoned lock and reports `Busy` only on `WouldBlock`. New `collect_cycles_step`, `try_collect_cycles_step`, `purple_roots_buffered`, `PurpleSweepReport`, `CycleSweepError`, `PURPLE_SWEEP_BUDGET = 256`; unit tests for deferred-root drain, cadence backstop, busy refusal and address reuse. |
-| src/interpreter.rs | +4 −3 | Mid-run cadence calls `collect_then_step(())` instead of the full `collect_then(())`. End-of-run still calls `collect_then` (complete drain). |
+| src/value.rs | +1035 −299 | New `PurpleBuffer` (deduplicated FIFO of `Weak` roots, cap `PURPLE_BUFFER_CAPACITY = 4096`), `buffer_purple_root`, `take_purple_roots`, `purple_sweep_step_locked`, `collect_cycles_step_locked`; `collect_cycles_locked` drains the buffer in bounded steps and then **unconditionally** runs `full_registry_sweep_locked` so explicit/end-of-run collection always reclaims every registered cycle. The trial deletion is a resumable `PendingSweep` state machine (`SweepPhase::Expand → CountInternal → CountContainers → SeedLiveness → ExternalEdges → ReachLiveness → Clear`) carried in `PENDING_SWEEP` between steps: each step visits at most `PURPLE_SWEEP_NODE_BUDGET = 1024` cycle nodes across those phases, so neither the candidate walk nor the component walk depends on component size, and a component sweep that spends its node budget resumes on the next tick. `sweep_cycle_roots` is now a driver over that same machine for the one-shot registry backstop. `collect_cycles_step_locked` consumes `PURPLE_OVERFLOWED` exactly once right before deciding to run the registry backstop; an overflow raised while the backstop itself runs is left set (a dropped candidate is still in its registry, so the backstop snapshot covers anything raised before it, and anything raised during it is re-armed for the next tick). `PurpleBuffer::push` drops dead roots from the front for other addresses, compacts dead entries before the cap overflows, and keeps a stale dead entry at a reused address until it is popped so forgetting it cannot erase the newer live reservation. `try_collect_cycles_step` reports `Busy` on `WouldBlock` and recovers poisoned locks. New exports: `collect_cycles_step`, `try_collect_cycles_step`, `purple_roots_buffered`, `PurpleSweepReport` (now reporting `examined`, `skipped_dead`, `deferred`, `nodes_visited`, `sweep_pending`, `registry_sweep`), `CycleSweepError`, `PURPLE_SWEEP_BUDGET = 256`, `PURPLE_SWEEP_NODE_BUDGET = 1024`. Unit tests for deferred-root drain, unshared-release child buffering, plain-write/overflow behavior, explicit unconditional sweep, busy refusal, overflow backstop in a cadence step, overflow raised during the backstop, and address reuse. Review round 3 fixes: `PendingSweep` now records a `GRAPH_MUTATION_EPOCH` generation (bumped by `mark_cycle_candidate` and `buffer_purple_root` on every write, release and registration, while excluding the collector's own clear pass via a thread-local `InCollectorSweep` guard) and keeps weak handles to its seeds; `advance` compares the generation on every node visit and re-expands from the seeds when the graph changed while the sweep was parked, so stale `internal`/`remaining` counts can never clear a node that became externally reachable. `collect_cycles_step_locked` discards any parked `PendingSweep` (and clears `report.sweep_pending`) before running the overflow backstop, so the parked snapshot handles are released instead of being counted as outside roots by the backstop's liveness test. |
+| src/interpreter.rs | +4 −3 | Mid-run cadence calls `collect_then_step(())` instead of the full `collect_then(())`. End-of-run still calls `collect_then` (complete drain plus registry sweep). |
 | src/bytecode/vm.rs | +4 −3 | Same cadence change for the bytecode VM. |
-| src/lib.rs | +4 −1 | Re-exports the bounded-step API and its report/error types. |
-| tests/phase_158_purple_roots_test.rs | +307 −0 | Five integration tests: bounded step, 1,000-node cycle, live-root survival, dead-root recovery mid-sweep, empty-buffer no-op. |
+| src/lib.rs | +1 −1 | Re-exports the bounded-step API, report/error types and `PURPLE_SWEEP_NODE_BUDGET`. |
+| tests/phase_158_purple_roots_test.rs | +68 −15 | Five integration tests: bounded step, 1,000-node cycle, live-root survival, dead-root recovery, empty-buffer no-op. The budget checks assert both bounds: at most `PURPLE_SWEEP_BUDGET` roots examined and at most `PURPLE_SWEEP_NODE_BUDGET` nodes visited per step, with the 1,000-node cycle now proven to need more than one bounded step and to be reclaimed by the carried continuation. |
 
 ## Tests added
 | Test | Location | Edge class covered |
 |---|---|---|
-| edge_purple_sweep_is_bounded_per_step | tests/phase_158_purple_roots_test.rs | boundary / budget — examines exactly `PURPLE_SWEEP_BUDGET`, defers the rest, reclaims only some cycles |
-| edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep | tests/phase_158_purple_roots_test.rs | resource_limit / nesting — one bounded step reclaims a 1,000-node cycle iteratively |
+| edge_purple_sweep_is_bounded_per_step | tests/phase_158_purple_roots_test.rs | boundary / budget — examines between 1 and `PURPLE_SWEEP_BUDGET` roots, visits at most `PURPLE_SWEEP_NODE_BUDGET` nodes, accounts every root as examined/skipped/deferred, reclaims only some cycles |
+| edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep | tests/phase_158_purple_roots_test.rs | resource_limit / nesting — a 1,000-node cycle needs more than one step, each step stays inside the node budget, the continuation reclaims it iteratively |
 | edge_live_cycle_reachable_from_a_root_survives_bounded_sweeps | tests/phase_158_purple_roots_test.rs | singleton / live root — a cycle held by a binding survives four steps plus a full drain, then is reclaimed after release |
 | edge_sweep_recovers_from_a_dead_purple_root | tests/phase_158_purple_roots_test.rs | failure recovery mid-sweep — a dead buffered root is skipped and counted, later garbage still reclaimed |
 | edge_an_empty_purple_buffer_makes_a_step_a_noop | tests/phase_158_purple_roots_test.rs | empty — an empty buffer examines, skips and defers nothing |
 | edge_end_of_run_drain_finishes_roots_deferred_by_a_cadence_step | src/value.rs | end-of-run drain after a bounded cadence step deferred roots — tests the re-armed flag and the buffer trigger |
-| edge_cadence_step_runs_registry_backstop_for_an_untracked_release | src/value.rs | failure/backstop — an unshared container release arms `UNTRACKED_RELEASE` and a cadence step reclaims the cycle mid-run without returning from the run |
-| edge_a_busy_collector_refuses_a_bounded_step | src/value.rs | failure assertion (`is_err`) — a held collection lock makes `try_collect_cycles_step` return `Err(Busy)`, then `Ok` after release |
+| edge_unshared_container_release_buffers_its_shared_cycle_child | src/value.rs | unshared container release — `note_released_value` does not arm a backstop; the dying container buffers its shared child edge and one bounded step reclaims the cycle without a registry sweep |
+| edge_plain_record_writes_do_not_force_registry_sweeps | src/value.rs | resource_limit / repeated writes — over 4,000 fresh record writes and unshared acyclic releases never overflow the buffer or invoke a full registry sweep |
+| edge_explicit_collection_clears_overflow_backstop | src/value.rs | resource_limit / overflow — a full buffer arms the backstop, then an explicit drain plus sweep clears it and empties the buffer |
+| edge_cadence_step_runs_registry_backstop_on_buffer_overflow | src/value.rs | overflow backstop in one cadence tick — overflowing the buffer then calling `collect_cycles_step_locked` increments `FULL_REGISTRY_SWEEPS`, reclaims a registered orphan the buffer cannot see, and leaves the overflow flag clear |
+| edge_overflow_raised_during_the_backstop_survives_for_the_next_step | src/value.rs | overflow flag lifecycle — an overflow raised during the backstop's own sweep is not silently consumed: the flag stays set, the next tick re-arms and runs exactly one more backstop |
+| edge_explicit_collection_sweeps_registry_even_with_live_candidates | src/value.rs | explicit collection contract — a released registered cycle is reclaimed even while live buffered candidates keep the buffer non-empty |
+| edge_a_busy_collector_refuses_a_bounded_step | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a held collection lock makes `try_collect_cycles_step` return the Busy error, then `Ok` after release |
 | edge_reused_address_is_buffered_after_stale_root_dies | src/value.rs | dedup / address reuse — a dead buffered address is replaced for a live node reusing the slot, and the stale pop cannot erase the newer reservation |
+| edge_mutation_while_parked_restarts_the_sweep_instead_of_clearing_a_reachable_node | src/value.rs | race of ticks / liveness — after a sweep parks following its snapshot, removing an internal edge and creating a new external handle leaves the node's strong count unchanged; the restart must keep the reachable node's edges intact, and the component is still reclaimable once the root is gone |
+| edge_overflow_backstop_reclaims_a_parked_component_in_the_same_tick | src/value.rs | overflow backstop with parked sweep — a cycle larger than one step parks in `PENDING_SWEEP`; overflowing the purple buffer then running a cadence step must discard the parked sweep and reclaim the component in that same tick |
 
 ## Edge-case matrix
 | Row | Covered / N/A |
 |---|---|
 | empty | covered — `edge_an_empty_purple_buffer_makes_a_step_a_noop` |
 | singleton | covered — `edge_live_cycle_reachable_from_a_root_survives_bounded_sweeps` (one live root) |
-| boundary | covered — `edge_purple_sweep_is_bounded_per_step` (exactly the 256-root budget, remainder deferred) |
+| boundary | covered — `edge_purple_sweep_is_bounded_per_step` (candidate budget and node budget) and `edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep` (carried continuation budget) |
 | out_of_bounds | N/A — no indexing or slicing was added; the step takes `min(len, budget)` and the clear pass is unchanged |
 | type_mismatch | N/A — the change adds no type-checking or coercion path |
 | numeric_boundary | N/A — the budget and buffer caps are compile-time constants; no numeric arithmetic on values was added |
 | unicode | N/A — no text parsing, formatting or rendering path changed |
 | nesting_recursion | covered — `edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep` (1,000-node cyclic chain walked by work list, no recursion) |
-| duplicate_missing_keys | covered — duplicate purple roots are deduplicated by address with a live-weak check; `edge_reused_address_is_buffered_after_stale_root_dies` proves a freed address is replaced and its stale pop does not erase the new reservation |
+| duplicate_missing_keys | covered — duplicate purple roots are deduplicated by live address; `edge_reused_address_is_buffered_after_stale_root_dies` proves a freed address is replaced and its stale pop does not erase the new reservation |
 | malformed_input | N/A — no source parsing path changed |
-| resource_limit | covered — `edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep`, the buffer cap (`PURPLE_BUFFER_CAPACITY`) overflow backstop, and `edge_cadence_step_runs_registry_backstop_for_an_untracked_release` for a mid-run full pass when the candidate set is incomplete |
+| resource_limit | covered — `edge_thousand_node_cycle_is_reclaimed_by_a_bounded_sweep` (node-visit budget across resumed steps), `edge_plain_record_writes_do_not_force_registry_sweeps`, `edge_explicit_collection_clears_overflow_backstop`, `edge_cadence_step_runs_registry_backstop_on_buffer_overflow`, `edge_overflow_raised_during_the_backstop_survives_for_the_next_step`, and `edge_unshared_container_release_buffers_its_shared_cycle_child` |
 
 ## Invariants touched
 - The `Shared<T>` intrusive header, `Value` variants, copy-on-write semantics and
-  the public `collect_cycles()` contract are unchanged. `collect_cycles()` still
-  reclaims every registered cycle; it now drains the purple buffer in bounded
-  steps and only falls back to the full registry snapshot when a release left no
-  live candidate behind or the buffer overflowed.
-- The mid-run cadence now runs one bounded step per tick instead of a full-heap
-  pass, so a running program's pause is bounded by the candidate set. When a
-  last-handle release or buffer overflow makes the candidate set incomplete, the
-  same tick runs the registry backstop so such a cycle cannot leak until the run
-  returns.
+  the public `collect_cycles()` contract are unchanged. `collect_cycles()` always
+  drains the purple buffer in bounded steps and then runs the registry sweep, so
+  it reclaims every registered cycle even when a release path never noted the
+  handle it dropped or when live candidates kept the buffer non-empty.
+- The mid-run cadence runs one bounded step per tick instead of a full-heap
+  pass. A step is bounded on both axes: at most `PURPLE_SWEEP_BUDGET` roots are
+  examined and at most `PURPLE_SWEEP_NODE_BUDGET` cycle nodes are visited; a
+  component sweep that spends its budget is parked in `PENDING_SWEEP` and
+  resumed next tick. Because the graph can mutate between those ticks, a parked
+  sweep records the mutation generation its snapshot was taken at and re-expands
+  from its seeds whenever a write or release happened while it was parked, so a
+  stale snapshot can never clear a node that became reachable. A buffer overflow
+  still runs the registry backstop in that tick so discarded candidates cannot
+  leave a cycle alive until the run returns: it first discards any parked sweep
+  so its snapshot handles are not mistaken for outside roots, and an overflow
+  raised while that backstop runs stays set for the next tick.
+- An unshared release is handled at node teardown: `CycleCell`'s drop hook
+  walks only the direct child edges of the node that actually dies and buffers
+  any child that remains shared. The amortized cost is O(1) per edge and
+  no per-release subtree traversal is done; function caches are inspected only
+  when the dying node owns the only cache handle.
+- Test-only late handles are held across the whole collection so the
+  late-handle re-check tests exercise both the bounded drain and the registry
+  sweep.
 - `hold_cycle_collection` is no longer exported in the public API; the
   busy-refusal test lives in `src/value.rs` as a unit test instead of exposing
   the collection lock guard.
@@ -82,17 +104,19 @@ tests in `src/value.rs` pass.
 ## Gates
 | Gate | Result |
 |---|---|
+| cargo test --all-targets | 3896 passed, 0 failed (dispatcher full gate) |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 844 passed, 0 failed |
+| cargo test --lib | 865 passed, 0 failed |
 | cargo test --test phase_158_purple_roots_test | 5 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158" | PREFLIGHT CLEAN |
 
 ## Known gaps / follow-ups
-- One bounded step's cost is bounded by the number of candidates it examines
-  (256) plus the components they reach; a single candidate at the head of a
-  large live component still walks that component. Fully bounding the component
-  walk would need a gray-stack continuation carried across steps.
+- One bounded step's work is capped by `PURPLE_SWEEP_NODE_BUDGET` node visits
+  plus the outgoing edges of the node a step stopped on; a single node's own
+  fan-out (its container size) is part of that node's visit, not the component's
+  size.
 - The purple buffer holds `Weak` handles and an address map; an entry can only
   be dropped by a sweep or by the cap overflow, both of which leave the registry
-  backstop responsible for the dropped candidate.
+  responsible for the dropped candidate. The registry sweep remains O(live) and
+  is expected at explicit/end-of-run collection and on overflow recovery.
