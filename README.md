@@ -214,6 +214,9 @@ files.write(path, content)
 files.append(path, content)
 files.exists(path)   // Check if file exists
 files.lines(path)    // Read as list of lines
+files.open_lines(path)   // Open a streaming line reader, holding one line at a time
+files.next_line(handle)  // The next line, or nothing at end of file
+files.close(handle)      // Release the reader and its file handle
 files.delete(path)
 files.copy(from, to)     // Copy a file
 files.rename(from, to)   // Rename it, or move it
