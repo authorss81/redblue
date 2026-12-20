@@ -32,6 +32,25 @@ bump it; it now asserts 7. `bootstrap/compiler.rb`, `NATIVE.md` and `README.md`
 emit and state 7. The resumed tree also removed the scratch benchmark probe
 `tests/zz_tmp_bench.rs`, which was not phase work and made `cargo test` fail.
 
+### Resumed attempt — cycle-collector wake-up race in the parallel suite
+The gate's fast suites failed intermittently on
+`interpreter::tests::edge_a_mid_run_collected_cycle_cannot_be_revived`, and the
+same race could fail `edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence`
+and the bytecode cadence test. The process-wide `CYCLE_CANDIDATES` flag was
+cleared before the collection lock was held, and releases armed it before
+dropping the value/scope that was the cycle's outside root, so a collector on
+another test thread could consume the wake-up and scan while the released
+handle still kept the cycle alive. `mark_cycle_candidate()` now promotes the
+staged registry before storing the flag, `note_released_optional()` and the new
+`note_released_scope()` drop the released handles before arming it,
+`collect_then()` only peeks and clears the flag inside
+`collect_cycles_locked()` under the collection lock, and the cycle tests share
+one `cycle_test_lock()`, observe a weak strong count rather than taking a
+transient strong handle with `upgrade()`, and keep driving trivial statements
+until a concurrent pass finishes. `src/repl/mod.rs`'s test-only `script_editor`
+now runs the script through `/bin/sh` so a parallel test's inherited writer
+descriptor cannot cause `ETXTBSY`.
+
 ## Tests added
 | Test | Edge class covered |
 |---|---|
@@ -77,7 +96,7 @@ emit and state 7. The resumed tree also removed the scratch benchmark probe
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 854 passed, 0 failed |
+| cargo test --lib | 875 passed, 0 failed (100 consecutive parallel runs, 0 failed) |
 | cargo test --test phase_156_drop_insertion_test | 21 passed, 0 failed |
 | cargo test --test bytecode_test | 51 passed, 0 failed |
 | cargo test --test bytecode_docs_test | 21 passed, 0 failed |
@@ -85,6 +104,7 @@ emit and state 7. The resumed tree also removed the scratch benchmark probe
 | cargo test --test disasm_cli_test | 11 passed, 0 failed |
 | cargo test --test repl_test | 123 passed, 0 failed |
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
+| cargo test --doc | 2 passed, 0 failed |
 | cargo test (full suite) | deferred to the dispatcher gate after this fix round; not re-run locally |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-156" | pass |
 
@@ -94,6 +114,6 @@ emit and state 7. The resumed tree also removed the scratch benchmark probe
 
 ## Known gaps / follow-ups
 - Drop insertion is conservative: `set`-bound locals are not dropped early because a name may resolve to a global at run time, and modules/object bodies own no bindings this pass may release. A parameter last read inside a loop that is not its own loop is skipped rather than moved past the loop, because a drop inside the loop would make the next turn read a stale outer binding; `edge_a_parameter_read_inside_a_loop_is_not_dropped_inside_it` pins that explicit no-drop. The block-wide barrier is also conservative: a nested declaration anywhere later in the block delays a drop until after the last one, so a function declaring a helper at its bottom leaves its parameters to frame teardown rather than dropping early, and a loop variable whose own last use is before a later declaration is skipped rather than released outside the loop where the binding would be the one the loop shadowed (`edge_a_nested_helper_disables_an_earlier_loop_variable_drop`). A slot-resolved compiler is where a complete liveness pass belongs; recorded here rather than smuggled into this phase.
-- The earlier adaptive cycle-collection cadence change in `src/value.rs` and `src/interpreter.rs` was out of scope for this phase and has been removed; `DROP` releases still call the existing `note_released_value` hook, and collection cadence remains at the base interval in both engines.
+- The cycle collector still uses a single process-wide candidate flag; cycle tests serialise with `cycle_test_lock()` and tolerate an unrelated concurrent test consuming the flag by continuing to drive statements until the collection is observable rather than switching to per-thread flags, which is a collector design change outside this phase. The earlier adaptive cycle-collection cadence change in `src/value.rs` and `src/interpreter.rs` remains removed; `DROP` and scope releases use `note_released_scope` / `note_released_optional`, and collection cadence remains at the base interval in both engines.
 - `DROP` is a no-op for a name no local scope holds, so an over-eager future insertion cannot corrupt a global, but it also cannot be detected as a bug by output alone; the malformed-operand test is the only failure channel.
 - A loop variable's last-use `DROP` sits before the back edge, so a `break` (or falling out of a sequence loop) that leaves before executing it does not run that instruction. The binding is still released on that path: `BytecodeVm::leave_loop` truncates the loop's iteration scope and restores any outer binding the loop body shadowed. Emitting an extra exit-boundary `DROP` would run *after* that restore and could remove the outer binding, so none is emitted; `edge_a_loop_variable_drops_on_the_break_path` pins the release and restoration on both engines.
