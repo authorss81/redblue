@@ -139,7 +139,29 @@ impl StdlibProfile {
 /// `<module>.<member>` is how a program reaches them.
 pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
     ("base64", &["encode", "decode"]),
-    ("bytes", &["from_text", "text", "write"]),
+    (
+        "bytes",
+        &[
+            "from_text",
+            "text",
+            "write",
+            "create",
+            "read_u8",
+            "read_u16_le",
+            "read_u16_be",
+            "read_u32_le",
+            "read_u32_be",
+            "read_u64_le",
+            "read_u64_be",
+            "write_u8",
+            "write_u16_le",
+            "write_u16_be",
+            "write_u32_le",
+            "write_u32_be",
+            "write_u64_le",
+            "write_u64_be",
+        ],
+    ),
     (
         "collections",
         &[
@@ -1001,6 +1023,30 @@ fn builtins_full() -> HashMap<String, Value> {
         "bytes_text".to_string(),
         Value::Builtin("bytes_text".to_string()),
     );
+
+    // Struct packing. `bytes` could write bytes it could not spell; these say
+    // what a group of them *means* — a fixed-width unsigned word in a named byte
+    // order — which is what a bytecode header, a zip directory entry and a
+    // network packet are made of.
+    for name in [
+        "bytes_create",
+        "bytes_read_u8",
+        "bytes_read_u16_le",
+        "bytes_read_u16_be",
+        "bytes_read_u32_le",
+        "bytes_read_u32_be",
+        "bytes_read_u64_le",
+        "bytes_read_u64_be",
+        "bytes_write_u8",
+        "bytes_write_u16_le",
+        "bytes_write_u16_be",
+        "bytes_write_u32_le",
+        "bytes_write_u32_be",
+        "bytes_write_u64_le",
+        "bytes_write_u64_be",
+    ] {
+        globals.insert(name.to_string(), Value::Builtin(name.to_string()));
+    }
 
     // Encodings, digests and identifiers. The algorithms are the crates'
     // (`base64`, `hex`, `sha2`, `uuid`), not versions written in Redblue: a
@@ -2826,6 +2872,21 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "bytes_from_text",
     "bytes_write",
     "bytes_text",
+    "bytes_create",
+    "bytes_read_u8",
+    "bytes_read_u16_le",
+    "bytes_read_u16_be",
+    "bytes_read_u32_le",
+    "bytes_read_u32_be",
+    "bytes_read_u64_le",
+    "bytes_read_u64_be",
+    "bytes_write_u8",
+    "bytes_write_u16_le",
+    "bytes_write_u16_be",
+    "bytes_write_u32_le",
+    "bytes_write_u32_be",
+    "bytes_write_u64_le",
+    "bytes_write_u64_be",
     "base64_encode",
     "base64_decode",
     "hex_encode",
@@ -3486,6 +3547,66 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
         "bytes_write(path, bytes) -> write the byte values to a file",
     ),
     ("bytes_text", "bytes_text(bytes) -> the bytes as text"),
+    (
+        "bytes_create",
+        "bytes.create(size) -> a byte list of `size` zeros, at most 16777216",
+    ),
+    (
+        "bytes_read_u8",
+        "bytes.read_u8(bytes, offset) -> the byte at `offset`, 0 to 255",
+    ),
+    (
+        "bytes_read_u16_le",
+        "bytes.read_u16_le(bytes, offset) -> 2 bytes as a whole number, low byte first",
+    ),
+    (
+        "bytes_read_u16_be",
+        "bytes.read_u16_be(bytes, offset) -> 2 bytes as a whole number, high byte first",
+    ),
+    (
+        "bytes_read_u32_le",
+        "bytes.read_u32_le(bytes, offset) -> 4 bytes as a whole number, low byte first",
+    ),
+    (
+        "bytes_read_u32_be",
+        "bytes.read_u32_be(bytes, offset) -> 4 bytes as a whole number, high byte first",
+    ),
+    (
+        "bytes_read_u64_le",
+        "bytes.read_u64_le(bytes, offset) -> 8 bytes as a whole number, low byte first; refused above 2^53",
+    ),
+    (
+        "bytes_read_u64_be",
+        "bytes.read_u64_be(bytes, offset) -> 8 bytes as a whole number, high byte first; refused above 2^53",
+    ),
+    (
+        "bytes_write_u8",
+        "bytes.write_u8(bytes, offset, value) -> a copy with one byte set",
+    ),
+    (
+        "bytes_write_u16_le",
+        "bytes.write_u16_le(bytes, offset, value) -> a copy with 2 bytes set, low byte first",
+    ),
+    (
+        "bytes_write_u16_be",
+        "bytes.write_u16_be(bytes, offset, value) -> a copy with 2 bytes set, high byte first",
+    ),
+    (
+        "bytes_write_u32_le",
+        "bytes.write_u32_le(bytes, offset, value) -> a copy with 4 bytes set, low byte first",
+    ),
+    (
+        "bytes_write_u32_be",
+        "bytes.write_u32_be(bytes, offset, value) -> a copy with 4 bytes set, high byte first",
+    ),
+    (
+        "bytes_write_u64_le",
+        "bytes.write_u64_le(bytes, offset, value) -> a copy with 8 bytes set, low byte first",
+    ),
+    (
+        "bytes_write_u64_be",
+        "bytes.write_u64_be(bytes, offset, value) -> a copy with 8 bytes set, high byte first",
+    ),
     (
         "base64_encode",
         "base64.encode(bytes) -> base64 text with canonical padding",
