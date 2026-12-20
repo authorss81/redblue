@@ -59,6 +59,7 @@ of the unguarded spelling.
 | tests/terse_style_test.rs | +941, then +112 in resume round | 22 new Rust tests covering AST/bytecode/output equivalence, both formatting directions, idempotence, comments, identifier collisions, `let at …` index forms, `at`-rooted terse returns, `not <number>` spacing, mixed/malformed input refusals, grammar-production pinning and real CLI invocations. |
 | tests/doc_blocks_runs.txt | 7 lines changed | Re-pointed the seven `docs/GRAMMAR.md` RUNS entries to their current block opening lines after the grammar documentation grew by 19 lines. |
 | tests/doc_blocks_fragments.txt | 2 lines changed | Re-pointed the two `docs/GRAMMAR.md` FRAGMENT entries to their current block opening lines after the same documentation growth. |
+| tests/keyword_reservation_test.rs | +41 −2 | Added the `terse_assignment` conformance `Spec` for the §4.2 terse production (four accepted forms, two refused mixed delimiters), raised §4.2's expected production count from 1 to 2, and added `edge_terse_assignment_production_matches_its_conformance_entry`. |
 
 ## Tests added
 
@@ -85,6 +86,7 @@ of the unguarded spelling.
 | edge_grammar_terse_productions_are_pinned_to_the_parser | Documentation contract: the published terse productions are present in `docs/GRAMMAR.md` and each documented shape parses |
 | edge_terse_unary_assignment_operands_round_trip | Unary `-` and `!` operands on `let` assignments match English behavior and round-trip through terse formatting |
 | edge_terse_property_targets_with_mixed_delimiters_are_rejected | Failure assertion: `let rec.field to 1`, `let this.field to 1`, `set rec.field = 1` and `set this.field = 1` are clean parser errors and formatter refusals |
+| edge_terse_assignment_production_matches_its_conformance_entry | Grammar conformance: every documented `let ... =` alternative parses, mixed `let`/`set` delimiters are refused, and a doctored production literal with no exercising sample is reported |
 
 ### Edge-case matrix coverage
 
@@ -108,22 +110,28 @@ of the unguarded spelling.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 855 passed, 0 failed |
-| cargo test --test terse_style_test | 22 passed, 0 failed |
-| cargo test --test formatter_test | 77 passed, 0 failed |
-| cargo test --test doc_blocks_test | 30 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-163" | see below |
+| cargo test (full fast suite) | 1983 passed, 0 failed |
+| cargo test --lib | green |
+| cargo test --test keyword_reservation_test | green |
+| cargo test --test terse_style_test | green |
+| cargo test --test formatter_test | green |
+| cargo test --test doc_blocks_test | green |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-163" | run below |
 
-Resume round: `doc_blocks_test` was the failing gate suite from the previous
-attempt. Its three failing tests are green now (30 passed, 0 failed) after
-re-pointing the nine `docs/GRAMMAR.md` classification entries to the block
-lines that moved when `docs/GRAMMAR.md` grew by 19 lines. The full-suite total
-reported by the previous gate was 1634 passed; the local fast checks observed
-855 in `--lib`, 22 in `terse_style_test`, 77 in `formatter_test`, and 30 in
-`doc_blocks_test`. The local preflight's diff-based test-policy check inspects
-only the uncommitted working diff (the earlier 19 tests are in the adopted
-commit `d80f200`), so three additional targeted tests were added in
-`tests/terse_style_test.rs`; no production behavior changed in this round.
+Resume round 2: the gate failed `grammar_conformance` in
+`tests/keyword_reservation_test.rs` because the terse `let ... =` production
+added to `docs/GRAMMAR.md` §4.2 had no conformance entry and §4.2's expected
+production count was still 1. Fixed by adding a `terse_assignment` `Spec`
+(four accepted samples exercising `let`, `=`, `,`, `.` and `this`, plus two
+refused mixed-delimiter samples) and updating `("4.2", 1)` to `("4.2", 2)`.
+Added three tests: `edge_terse_assignment_production_matches_its_conformance_entry`
+(document shapes, mixed-delimiter refusal, doctored-grammar diagnostic),
+`edge_terse_assignment_removed_from_the_document_is_reported` (orphan entry
+diagnostic) and `edge_terse_assignment_refusals_hold_through_the_analyzer`
+(accepted forms survive the analyzer; malformed/mixed forms are refused).
+Before the fix the five `grammar_conformance` tests failed; after it the whole
+`keyword_reservation_test` suite is green. The earlier resume round fixed
+`doc_blocks_test` and the one before added `terse_style_test`.
 
 ## Invariants touched
 
