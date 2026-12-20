@@ -367,11 +367,18 @@ object_decl      = 'object' identifier [ 'extends' identifier ]
 // to the declaration — see SPEC.md, "Lookup order and shadowing".
 property_decl    = 'has' identifier [ ':' type_expression ] [ 'default' expression ]
 
+// The optional `':' type_expression` bracket declares what the method gives
+// back: `to bump() : number` and `to can bump() : number` are checked, and an
+// unannotated method is unchecked. A parameter annotation is checked at a call
+// whose receiver names the object itself (`Box.add(..)`) or `this`; any other
+// receiver is the gradual unknown, as SPEC.md "Type Annotations" says.
 method_decl      = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
+                    [ ':' type_expression ]
                     { statement }
                     'end'
 
 method_decl      = 'to' 'can' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
+                    [ ':' type_expression ]
                     { statement }
                     'end'
 ```

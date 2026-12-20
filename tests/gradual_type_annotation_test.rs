@@ -499,6 +499,45 @@ fn edge_return_contradiction_points_at_return_annotation() {
     );
 }
 
+/// A bare `give back` or `return` gives back `nothing`, so a function declared
+/// to give back a concrete type contradicts its annotation just as a value
+/// would; a `nothing` or optional return admits the bare form.
+#[test]
+fn edge_a_bare_give_back_is_checked_against_the_return_annotation() {
+    for source in [
+        "to f() : number\n    give back\nend\nsay f()\n",
+        "to f() : number\n    return\nend\nsay f()\n",
+    ] {
+        let error = expect_error(source);
+        let rendered = error.to_string();
+        assert!(
+            matches!(error, Error::Analyzer(_, _)),
+            "a bare return contradiction is an analyzer error, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("'f'")
+                && rendered.contains("give back")
+                && rendered.contains("number")
+                && rendered.contains("nothing"),
+            "the message must name the function, the declared type and nothing, got: {rendered}"
+        );
+        assert_eq!(
+            error.span().map(|span| (span.line, span.column)),
+            Some((1, 8)),
+            "the diagnostic must point at the return annotation, got: {rendered}"
+        );
+    }
+
+    assert!(
+        front_end_error("to f() : nothing\n    give back\nend\nsay f()\n").is_none(),
+        "a function declared to give back nothing admits a bare return"
+    );
+    assert!(
+        front_end_error("to f() : text or nothing\n    give back\nend\nsay f()\n").is_none(),
+        "an optional return annotation admits a bare return"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Constants, fields and methods
 // ---------------------------------------------------------------------------
@@ -832,6 +871,115 @@ fn edge_unrelated_receivers_are_not_checked_against_a_user_method_signature() {
     );
 }
 
+/// Only a receiver that names the object declaration itself (`Counter.bump(..)`)
+/// or `this` is checked against a method's parameter annotation. A variable
+/// holding an object is the gradual unknown, as SPEC.md "Type Annotations" and
+/// docs/GRAMMAR.md §4.6 document: the analyzer does not track what a variable
+/// holds, so an instance call is not checked against the declaration.
+#[test]
+fn edge_a_variable_receiver_is_the_gradual_unknown_for_method_parameters() {
+    let instance_call = "object Counter\n    \
+        has total default 0\n    \
+        to can create()\n        \
+            give back this\n    \
+        end\n    \
+        to can bump(v : number)\n        \
+            set this.total to this.total + v\n        \
+            give back this.total\n    \
+        end\n\
+    end\n\
+    set c to Counter.create()\n\
+    say c.bump(\"text\")\n";
+    assert!(
+        front_end_error(instance_call).is_none(),
+        "a variable receiver is the gradual unknown, not a contradiction"
+    );
+
+    // The declaration receiver is the form the annotation does check.
+    let declaration_call = "object Counter\n    \
+        has total default 0\n    \
+        to can bump(v : number)\n        \
+            set this.total to this.total + v\n        \
+            give back this.total\n    \
+        end\n\
+    end\n\
+    say Counter.bump(\"text\")\n";
+    let error = expect_error(declaration_call);
+    assert!(
+        error.to_string().contains("Argument 1 of 'bump'")
+            && error.to_string().contains("number")
+            && error.to_string().contains("text"),
+        "the object declaration receiver is still checked, got: {error}"
+    );
+}
+
+/// A parameter, loop binder or `catch` binder spelled like an object shadows
+/// the declaration: the receiver is that binding's value, not the object, so a
+/// method's parameter annotation must not be applied to it.
+#[test]
+fn edge_a_shadowing_binder_is_not_the_object_receiver() {
+    let parameter = "object Box\n    \
+        to can add(x : number)\n        \
+            give back x\n    \
+        end\n\
+    end\n\
+    to f(Box)\n        \
+        give back Box.add(\"text\")\n    \
+    end\n\
+    say f(1)\n";
+    assert!(
+        front_end_error(parameter).is_none(),
+        "a parameter named like the object is not the object declaration"
+    );
+
+    let loop_binder = "object Box\n    \
+        to can add(x : number)\n        \
+            give back x\n    \
+        end\n\
+    end\n\
+    for Box in [1]\n    \
+        say Box.add(\"text\")\n\
+    end\n";
+    assert!(
+        front_end_error(loop_binder).is_none(),
+        "a loop binder named like the object is not the object declaration"
+    );
+
+    // The object declaration itself is still checked.
+    let declaration = "object Box\n    \
+        to can add(x : number)\n        \
+            give back x\n    \
+        end\n\
+    end\n\
+    say Box.add(\"text\")\n";
+    let error = expect_error(declaration);
+    assert!(
+        error.to_string().contains("Argument 1 of 'add'"),
+        "the declaration receiver is still checked, got: {error}"
+    );
+}
+
+/// The multiple-assignment form carries no annotation of its own, so it
+/// invalidates the recorded type of every name it assigns: a later unannotated
+/// write must not be checked against a type the program already contradicted.
+#[test]
+fn edge_multiple_assignment_invalidates_a_recorded_type() {
+    let source = "set x : number to 1\nset x, y to \"a\", 2\nset x to \"b\"\nsay x\n";
+    assert!(
+        front_end_error(source).is_none(),
+        "a multiple assignment must leave 'x' at the gradual unknown"
+    );
+    assert_eq!(run(source), vec!["b"]);
+
+    let error = expect_error("set x, y to \"a\", 2\nset x : number to \"b\"\n");
+    assert!(
+        error.to_string().contains("'x'")
+            && error.to_string().contains("number")
+            && error.to_string().contains("text"),
+        "a later annotated write is still checked, got: {error}"
+    );
+}
+
 /// The multiple-assignment and property-assignment forms do not carry
 /// annotations, so writing one is refused rather than silently dropped.
 #[test]
@@ -960,5 +1108,258 @@ fn edge_inherited_method_annotations_are_checked() {
             && rendered.contains("number")
             && rendered.contains("text"),
         "the inherited method's parameter annotation must be checked, got: {rendered}"
+    );
+}
+
+/// A function declared inside another function body or a module binds its own
+/// name in that scope only: it must not overwrite the signature of an outer
+/// function of the same spelling for calls outside that body.
+#[test]
+fn edge_a_nested_function_does_not_overwrite_an_outer_signature() {
+    let nested = "to f(x : number)\n    give back x\nend\n\
+                  to g()\n    to f(x : text)\n        give back x\n    end\n    give back 0\nend\n\
+                  say f(1)\n";
+    assert!(
+        front_end_error(nested).is_none(),
+        "a function declared inside 'g' must not replace the outer 'f' signature"
+    );
+    assert_eq!(
+        run(nested),
+        vec!["1"],
+        "the top-level call must still run the outer 'f'"
+    );
+
+    let wrong_outer = "to f(x : number)\n    give back x\nend\n\
+                  to g()\n    to f(x : text)\n        give back x\n    end\n    give back 0\nend\n\
+                  say f(\"no\")\n";
+    let error = expect_error(wrong_outer);
+    let rendered = error.to_string();
+    assert!(
+        matches!(error, Error::Analyzer(_, _))
+            && rendered.contains("Argument 1 of 'f'")
+            && rendered.contains("number")
+            && rendered.contains("text"),
+        "the top-level call is still checked against the outer 'f', got: {rendered}"
+    );
+    let span = error.span().expect("a contradiction carries a position");
+    assert_eq!(
+        (span.line, span.column),
+        (1, 8),
+        "the diagnostic must point at the outer parameter's colon, got: {rendered}"
+    );
+
+    let shadow_inside = "to f(x : number)\n    give back x\nend\n\
+                  to g()\n    to f(x : text)\n        give back x\n    end\n    say f(1)\nend\n\
+                  say f(1)\n";
+    let error = expect_error(shadow_inside);
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("Argument 1 of 'f'")
+            && rendered.contains("text")
+            && rendered.contains("number"),
+        "inside 'g' the nested 'f' shadows the outer annotation, got: {rendered}"
+    );
+    assert_eq!(
+        error.span().map(|span| span.line),
+        Some(5),
+        "the diagnostic must point at the nested parameter's colon, got: {rendered}"
+    );
+
+    let module_shadow = "to f(x : number)\n    give back x\nend\n\
+                         module M\n    to f(x : text)\n        give back x\n    end\n    export all\nend\n\
+                         say f(1)\n";
+    assert!(
+        front_end_error(module_shadow).is_none(),
+        "a function declared inside a module must not replace the outer 'f' signature"
+    );
+}
+
+/// A nested callable's `give back`/`return` is its own, not the enclosing
+/// annotated function's: an unannotated function, method or function literal
+/// written inside a function declared `: number` may return any value without
+/// being checked against that outer declaration.
+#[test]
+fn edge_a_nested_unannotated_function_is_not_checked_against_the_outer_return() {
+    for source in [
+        // A nested named function returning text inside a `: number` function.
+        "to outer() : number\n    to inner()\n        give back \"hello\"\n    end\n    give back 1\nend\nsay outer()\n",
+        // The same with the `return` spelling.
+        "to outer() : number\n    to inner()\n        return \"hello\"\n    end\n    return 1\nend\nsay outer()\n",
+        // A function literal whose body returns text inside a `: number` function.
+        "to outer() : number\n    set f to to (x) give back \"text\"\n    give back 1\nend\nsay outer()\n",
+        // A nested unannotated function inside a `: text` method body.
+        "object Box\n    has n : number\n    to outer() : text\n        to inner()\n            give back 1\n        end\n        give back \"ok\"\n    end\nend\nsay Box.outer()\n",
+        // A function literal inside an annotated method.
+        "object Box\n    has n : number\n    to outer() : number\n        set f to to (x) give back \"no\"\n        give back 2\n    end\nend\nsay Box.outer()\n",
+        // The nested unannotated function is checked against nothing at all:
+        // a value of the outer type would be fine, any other value is too.
+        "to outer() : number\n    to inner()\n        give back nothing\n    end\n    to other()\n        give back yes\n    end\n    give back 1\nend\nsay outer()\n",
+    ] {
+        assert!(
+            front_end_error(source).is_none(),
+            "a nested unannotated callable must not be checked against the outer return type:\n{}",
+            source
+        );
+    }
+
+    // A nested *annotated* function is still checked against its own
+    // declaration, and the outer declaration still applies to the outer body
+    // after the nested one has been walked.
+    let nested_contradiction = "to outer() : number\n    to inner() : text\n        give back 1\n    end\n    give back 1\nend\nsay outer()\n";
+    let error = expect_error(nested_contradiction);
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("'inner'") && rendered.contains("text") && rendered.contains("number"),
+        "a nested annotated function is checked against its own return type, got: {rendered}"
+    );
+    assert_eq!(
+        error.span().map(|span| span.line),
+        Some(2),
+        "the diagnostic must point at the nested function's return annotation, got: {rendered}"
+    );
+
+    let outer_contradiction = "to outer() : number\n    to inner()\n        give back \"hello\"\n    end\n    give back \"no\"\nend\nsay outer()\n";
+    let error = expect_error(outer_contradiction);
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("'outer'") && rendered.contains("number") && rendered.contains("text"),
+        "the outer body's own return must still be checked after a nested function, got: {rendered}"
+    );
+    assert_eq!(
+        error.span().map(|span| span.line),
+        Some(1),
+        "the diagnostic must point at the outer return annotation, got: {rendered}"
+    );
+}
+
+/// An annotated `set` records its type where the VM actually writes the name.
+///
+/// A `set` writes to the innermost live scope that already holds the name and
+/// to the program's own scope otherwise, so an annotated `set` inside a function
+/// or a branch binds a program-level name unless an inner binding already holds
+/// it. A later unannotated `set` of that same name is therefore checked, and a
+/// name annotated in one function does not leak into an unrelated function's
+/// parameter or local of another spelling.
+#[test]
+fn edge_an_annotated_set_lands_where_the_vm_writes_it() {
+    // The write lands on the program scope, so the type follows the name.
+    let same_global =
+        "to f()\n    set x : number to 1\nend\nto g()\n    set x to \"text\"\nend\nsay x\n";
+    let error = expect_error(same_global);
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("'x'") && rendered.contains("number") && rendered.contains("text"),
+        "an annotated set in a function body binds the global the VM writes, got: {rendered}"
+    );
+    assert_eq!(
+        error.span().map(|span| (span.line, span.column)),
+        Some((5, 5)),
+        "the diagnostic must point at the unannotated `set` that contradicts the declaration, got: {rendered}"
+    );
+
+    // An annotated `set` inside an `if` body also writes the program scope.
+    let inside_branch = "if yes then\n    set x : number to 1\nend\nset x to \"text\"\n";
+    let error = expect_error(inside_branch);
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("'x'") && rendered.contains("number") && rendered.contains("text"),
+        "an annotated set inside a branch binds the global the VM writes, got: {rendered}"
+    );
+
+    // A name already held by an inner scope keeps the write there: a parameter
+    // annotated in one function does not leak to a different function.
+    let separate_params = "to f(a : number)\n    set a to 2\n    give back a\nend\n\
+                           to g(a)\n    set a to \"text\"\n    give back a\nend\n\
+                           say f(1)\nsay g(2)\n";
+    assert!(
+        front_end_error(separate_params).is_none(),
+        "an annotated parameter in one function must not leak into another function"
+    );
+    assert_eq!(
+        run(separate_params),
+        vec!["2", "text"],
+        "the annotated parameter must run as written"
+    );
+
+    // Two functions that each `set` the same spelling with no local binding
+    // write the same program-level variable, so the second write is checked.
+    let shared_program_name = "to f()\n    set y : number to 1\n    give back y\nend\n\
+                     to g()\n    set y to \"text\"\n    give back y\nend\n\
+                     say f()\nsay g()\n";
+    let error = expect_error(shared_program_name);
+    assert!(
+        error.to_string().contains("'y'")
+            && error.to_string().contains("number")
+            && error.to_string().contains("text"),
+        "a `set` with no local binding writes the same program-level name in both bodies, got: {error}"
+    );
+
+    // Types do not survive from one `analyze` call to the next on one analyzer:
+    // a program with no annotations of its own is not checked against a
+    // previous program's types.
+    let first = parse_source("set x : number to 1\nsay x\n");
+    let second = parse_source("set x to \"text\"\nsay x\n");
+    let mut analyzer = redblue::analyzer::Analyzer::new();
+    analyzer
+        .analyze(&first)
+        .expect("the annotated program should analyze");
+    analyzer
+        .analyze(&second)
+        .expect("a fresh program must not inherit the previous program's types");
+}
+
+/// Parses `source` into a `Program` for a test that reuses one analyzer.
+fn parse_source(source: &str) -> redblue::parser::Program {
+    let tokens = Lexer::tokenize(source).expect("the source should lex");
+    parse(tokens).expect("the source should parse")
+}
+
+/// Arithmetic over operands the analyzer cannot prove are numbers is the
+/// gradual unknown, not a number: only a number on both sides makes the result
+/// a number, so a contradictory annotation is still reported when both sides
+/// are known and silence holds when either side is unknown.
+#[test]
+fn edge_arithmetic_over_unknown_operands_is_the_gradual_unknown() {
+    // Both sides known to be numbers: the result is a number, so a text
+    // declaration is still rejected.
+    let error = expect_error("set x : text to 1 - 2\nsay x\n");
+    assert!(
+        error.to_string().contains("number") && error.to_string().contains("text"),
+        "a known-number subtraction must still be a number, got: {error}"
+    );
+    let error = expect_error("set x : text to -1\nsay x\n");
+    assert!(
+        error.to_string().contains("number") && error.to_string().contains("text"),
+        "negating a number must still be a number, got: {error}"
+    );
+
+    // An operand the analyzer cannot prove is a number leaves the result
+    // unknown, so neither declaration is contradicted.
+    for source in [
+        "set x : number to nothing - 1\nsay x\n",
+        "set x : text to nothing - 1\nsay x\n",
+        "set x : number to [1] * 2\nsay x\n",
+        "set x : text to [1] * 2\nsay x\n",
+        "set x : number to {a: 1} / 2\nsay x\n",
+        "set x : text to {a: 1} / 2\nsay x\n",
+        "set x : number to -\"text\"\n",
+        "set x : text to -\"text\"\n",
+        "set y to 1\nset x : number to y - 1\nsay x\n",
+        "set y to 1\nset x : text to y - 1\nsay x\n",
+    ] {
+        assert!(
+            front_end_error(source).is_none(),
+            "arithmetic on an unknown operand must stay silent:\n{}",
+            source
+        );
+    }
+
+    // With both names annotated number the result is a number again.
+    let error = expect_error(
+        "to f(a : number, b : number) : text\n    give back a - b\nend\nsay f(1, 2)\n",
+    );
+    assert!(
+        error.to_string().contains("number") && error.to_string().contains("text"),
+        "subtracting two annotated numbers must be a number, got: {error}"
     );
 }

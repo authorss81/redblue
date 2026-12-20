@@ -126,9 +126,15 @@ pub struct Analyzer {
     /// what a read of the name infers. A name with no entry is the gradual
     /// unknown and nothing is reported about it.
     typed_scopes: Vec<HashMap<String, TypeExpr>>,
-    /// The signatures of functions and methods whose parameters or return the
-    /// program annotated, by name, read when the declaration is walked.
-    function_signatures: HashMap<String, TypeSignature>,
+    /// The signatures of annotated functions, per scope, in step with
+    /// `scopes`.
+    ///
+    /// A function declaration binds its name in the scope it is written in, so
+    /// a function declared inside another body, a `module` or a branch shadows
+    /// an outer function of the same name only there. Its signature is popped
+    /// with that scope, leaving the outer function's signature intact for every
+    /// call outside it.
+    function_signatures: Vec<HashMap<String, TypeSignature>>,
     /// Method signatures, keyed first by the object that declares the method
     /// and then by the method name.
     ///
@@ -146,11 +152,25 @@ pub struct Analyzer {
     /// inherited field or method through the chain exactly as the runtime
     /// does.
     object_parents: HashMap<String, Option<String>>,
+    /// The scope depth at which each object name was declared.
+    ///
+    /// A receiver spelled like an object only names that object when no nearer
+    /// scope binds the same name; a parameter, loop binder or `catch` binder
+    /// of that spelling is the caller's value instead. The depth is what
+    /// distinguishes the declaration from a shadow of it.
+    object_scopes: HashMap<String, usize>,
     /// The object whose body the walk is inside, for a `has` annotation.
     current_object: Option<String>,
-    /// The return annotations of the function and method bodies the walk is
-    /// inside, so a `give back` is checked against its declaration.
-    return_stack: Vec<(String, TypeExpr, Span)>,
+    /// The return annotations of the function, method and literal bodies the
+    /// walk is inside, innermost last, so a `give back` is checked against its
+    /// own declaration and no other.
+    ///
+    /// Every callable body pushes an entry, and an unannotated body pushes
+    /// `None`. That entry is a barrier: the `give back` of an unannotated
+    /// function, method or literal nested inside an annotated one is its own
+    /// return, so the walk stops at `None` instead of checking it against the
+    /// enclosing declaration's type.
+    return_stack: Vec<Option<(String, TypeExpr, Span)>>,
 }
 
 /// A statement's position, which is what an annotation is keyed by.
@@ -210,10 +230,11 @@ impl Analyzer {
             param_annotations: HashMap::new(),
             return_annotations: HashMap::new(),
             typed_scopes: vec![HashMap::new()],
-            function_signatures: HashMap::new(),
+            function_signatures: vec![HashMap::new()],
             method_signatures: HashMap::new(),
             field_types: HashMap::new(),
             object_parents: HashMap::new(),
+            object_scopes: HashMap::new(),
             current_object: None,
             return_stack: Vec::new(),
         }
@@ -278,11 +299,13 @@ impl Analyzer {
     fn push_scope(&mut self) {
         self.scopes.push(HashSet::new());
         self.typed_scopes.push(HashMap::new());
+        self.function_signatures.push(HashMap::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
         self.typed_scopes.pop();
+        self.function_signatures.pop();
     }
 
     /// The position an annotation is keyed by: where its statement starts.
@@ -298,6 +321,13 @@ impl Analyzer {
         self.field_annotations.clear();
         self.param_annotations.clear();
         self.return_annotations.clear();
+        self.function_signatures = vec![HashMap::new()];
+        // The types a previous walk recorded belong to that program, whose
+        // annotations have just been cleared. A name the program scope still
+        // holds — a session's earlier lines — keeps no static type, which is
+        // the gradual unknown, rather than being checked against the types of a
+        // program that is no longer here.
+        self.typed_scopes = vec![HashMap::new()];
         for annotation in &program.annotations {
             let ty = annotation.ty.clone();
             let span = annotation.span;
@@ -357,6 +387,13 @@ impl Analyzer {
     /// Records the declared type of a name an annotated `set` binds, in the
     /// scope the write lands in — the one that already holds the name, or the
     /// program's own — exactly as [`Analyzer::declare_assigned`] chooses.
+    ///
+    /// That scope is not always the block the `set` is written in: a `set`
+    /// writes to the innermost live scope that already holds the name and to
+    /// the program's own scope otherwise (`Vm::set_var`), so a name first set
+    /// inside an `if`, a loop or a function body is a program-level name. Its
+    /// annotation is the type of that name, so a later unannotated `set` of it
+    /// is checked against it — which is the same variable being written.
     fn bind_variable_type(&mut self, name: &str, ty: TypeExpr) {
         for scope in self.typed_scopes.iter_mut().rev() {
             if scope.contains_key(name) {
@@ -376,6 +413,16 @@ impl Analyzer {
         }
     }
 
+    /// The declared signature of `name` visible where the walk is, with an
+    /// inner declaration shadowing an outer one of the same spelling and the
+    /// outer signature returning once that scope is left.
+    fn function_signature(&self, name: &str) -> Option<TypeSignature> {
+        self.function_signatures
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).cloned())
+    }
+
     /// The static type the analyzer can see `expr` has, with `Anything` for
     /// every expression whose type it does not know.
     ///
@@ -391,8 +438,14 @@ impl Analyzer {
             Expr::YesNo(_) => TypeExpr::Boolean,
             Expr::Nothing => TypeExpr::Nothing,
             Expr::Variable(name, _) => self.variable_type(name).unwrap_or(TypeExpr::Anything),
-            Expr::Unary { op, .. } => match op {
-                UnaryOp::Neg => TypeExpr::Number,
+            Expr::Unary { op, expr } => match op {
+                UnaryOp::Neg => {
+                    if self.infer_type(expr) == TypeExpr::Number {
+                        TypeExpr::Number
+                    } else {
+                        TypeExpr::Anything
+                    }
+                }
                 UnaryOp::Not => TypeExpr::Boolean,
             },
             Expr::Binary { op, left, right } => match op {
@@ -408,11 +461,10 @@ impl Analyzer {
                 BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
                     let left = self.infer_type(left);
                     let right = self.infer_type(right);
-                    let text = |ty: &TypeExpr| matches!(ty, TypeExpr::Text | TypeExpr::Boolean);
-                    if text(&left) || text(&right) {
-                        TypeExpr::Anything
-                    } else {
+                    if left == TypeExpr::Number && right == TypeExpr::Number {
                         TypeExpr::Number
+                    } else {
+                        TypeExpr::Anything
                     }
                 }
                 BinaryOp::Equal
@@ -438,10 +490,9 @@ impl Analyzer {
                 TypeExpr::List(Box::new(element.unwrap_or(TypeExpr::Anything)))
             }
             Expr::Call { name, .. } => self
-                .function_signatures
-                .get(name)
-                .and_then(|signature| signature.returns.as_ref())
-                .map(|(ty, _)| ty.clone())
+                .function_signature(name)
+                .and_then(|signature| signature.returns)
+                .map(|(ty, _)| ty)
                 .unwrap_or(TypeExpr::Anything),
             _ => TypeExpr::Anything,
         }
@@ -743,6 +794,12 @@ impl Analyzer {
                 for name in names {
                     self.refuse_last_value_target(name, span);
                     self.declare_assigned(name);
+                    // The multiple-assignment form has no annotation of its
+                    // own, so a recorded type for a name it assigns is stale:
+                    // the write may put a value of any type there. Forgetting
+                    // it keeps a later unannotated write from being checked
+                    // against a type the program has already contradicted.
+                    self.bind_variable_type(name, TypeExpr::Anything);
                 }
             }
             // A `constant` binds its name for every statement after it, exactly
@@ -871,21 +928,29 @@ impl Analyzer {
             Statement::Return(expr) | Statement::GiveBack(expr) => {
                 if let Some(e) = expr {
                     self.analyze_expr(e, &span);
-                    if let Some((function, declared, annotation_span)) =
-                        self.return_stack.last().cloned()
-                    {
-                        let actual = self.infer_type(e);
-                        if !actual.admits(&declared) {
-                            self.add_error(
-                                &format!(
-                                    "'{}' is declared to give back {}, but this returns {}",
-                                    function,
-                                    declared.describe(),
-                                    actual.describe()
-                                ),
-                                annotation_span,
-                            );
-                        }
+                }
+                if let Some(Some((function, declared, annotation_span))) =
+                    self.return_stack.last().cloned()
+                {
+                    // A bare `give back`/`return` gives back `nothing`, which
+                    // is a value the annotation can be checked against.
+                    // Leaving the `None` arm unchecked accepted a function
+                    // declared to give back a number that actually gives back
+                    // nothing.
+                    let actual = expr
+                        .as_ref()
+                        .map(|e| self.infer_type(e))
+                        .unwrap_or(TypeExpr::Nothing);
+                    if !actual.admits(&declared) {
+                        self.add_error(
+                            &format!(
+                                "'{}' is declared to give back {}, but this returns {}",
+                                function,
+                                declared.describe(),
+                                actual.describe()
+                            ),
+                            annotation_span,
+                        );
                     }
                 }
             }
@@ -896,8 +961,9 @@ impl Analyzer {
                 self.declare(name);
                 self.functions.insert(name.clone(), params.clone());
                 let signature = self.declared_signature(span, params);
-                self.function_signatures
-                    .insert(name.clone(), signature.clone());
+                if let Some(scope) = self.function_signatures.last_mut() {
+                    scope.insert(name.clone(), signature.clone());
+                }
                 self.push_scope();
                 for (index, param) in params.iter().enumerate() {
                     self.refuse_last_value_target(param, span);
@@ -908,17 +974,18 @@ impl Analyzer {
                         }
                     }
                 }
-                let had_return = signature
+                // Every callable body pushes an entry: the annotated return
+                // when the declaration has one, `None` otherwise. The `None`
+                // entry is the barrier that keeps a nested unannotated body's
+                // `give back` from being checked against an enclosing
+                // declaration's return type.
+                let return_entry = signature
                     .returns
                     .clone()
                     .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
-                if let Some(entry) = had_return {
-                    self.return_stack.push(entry);
-                }
+                self.return_stack.push(return_entry);
                 self.analyze_deferred_body(body);
-                if signature.returns.is_some() {
-                    self.return_stack.pop();
-                }
+                self.return_stack.pop();
                 self.pop_scope();
             }
             Statement::Method {
@@ -943,13 +1010,16 @@ impl Analyzer {
                         }
                     }
                 }
-                if let Some((ty, annotation_span)) = signature.returns.clone() {
-                    self.return_stack.push((name.clone(), ty, annotation_span));
-                }
+                // The same barrier as a function: an unannotated method body
+                // pushes `None` so a nested unannotated callable is not checked
+                // against an enclosing method's declared return type.
+                let return_entry = signature
+                    .returns
+                    .clone()
+                    .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
+                self.return_stack.push(return_entry);
                 self.analyze_deferred_body(body);
-                if signature.returns.is_some() {
-                    self.return_stack.pop();
-                }
+                self.return_stack.pop();
                 self.pop_scope();
             }
             Statement::Has { name, default } => {
@@ -980,6 +1050,8 @@ impl Analyzer {
                 self.refuse_last_value_target(name, span);
                 self.declare(name);
                 self.object_parents.insert(name.clone(), extends.clone());
+                self.object_scopes
+                    .insert(name.clone(), self.scopes.len().saturating_sub(1));
                 if let Some(parent) = extends {
                     if !self.lookup(parent) {
                         self.add_error(&format!("Unknown parent object '{}'", parent), span);
@@ -1125,9 +1197,35 @@ impl Analyzer {
     fn receiver_object(&self, receiver: &Expr) -> Option<String> {
         match receiver {
             Expr::Variable(name, _) if name == "this" => self.current_object.clone(),
-            Expr::Variable(name, _) if self.object_parents.contains_key(name) => Some(name.clone()),
+            Expr::Variable(name, _) if self.object_parents.contains_key(name) => {
+                if self.object_name_is_shadowed(name) {
+                    None
+                } else {
+                    Some(name.clone())
+                }
+            }
             _ => None,
         }
+    }
+
+    /// Whether a binding nearer than the object declaration spells `name`.
+    ///
+    /// An object is declared at a known scope depth. A scope inside that one
+    /// holding the same name is a parameter, a loop binder, a `catch` binder or
+    /// another declaration that shadows it, so a receiver of that spelling is
+    /// the binding's value rather than the object. A declaration whose scope
+    /// has already ended resolves to nothing at all.
+    fn object_name_is_shadowed(&self, name: &str) -> bool {
+        let Some(&declared_at) = self.object_scopes.get(name) else {
+            return false;
+        };
+        if self.scopes.len() <= declared_at || !self.scopes[declared_at].contains(name) {
+            return true;
+        }
+        self.scopes
+            .iter()
+            .skip(declared_at + 1)
+            .any(|scope| scope.contains(name))
     }
 
     /// The declared type of a field on `object`, walking the `extends` chain
@@ -1197,7 +1295,7 @@ impl Analyzer {
                     self.analyze_expr(arg, span);
                 }
                 // Function existence is checked at runtime for builtins
-                if let Some(signature) = self.function_signatures.get(name).cloned() {
+                if let Some(signature) = self.function_signature(name) {
                     self.check_arguments(name, &signature, args);
                 }
             }
@@ -1261,7 +1359,12 @@ impl Analyzer {
                     self.refuse_last_value_target(param, *span);
                     self.declare(param);
                 }
+                // A literal cannot carry a return annotation, so its body is a
+                // barrier: a `give back` inside it is the literal's own and is
+                // not checked against an enclosing annotated declaration.
+                self.return_stack.push(None);
                 self.analyze_deferred_body(body);
+                self.return_stack.pop();
                 self.pop_scope();
             }
             Expr::MightFail(inner) => self.analyze_expr(inner, span),

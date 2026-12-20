@@ -1466,6 +1466,7 @@ mod grammar_conformance {
         kind: Kind::Parses,
         accepted: &[
             "object Counter\n    has count\n    to bump()\n        set this.count to 1\n    end\nend\n",
+            "object Counter\n    has count\n    to bump() : number\n        give back 1\n    end\nend\n",
         ],
         refused: &[],
     },
@@ -1475,6 +1476,7 @@ mod grammar_conformance {
         kind: Kind::Parses,
         accepted: &[
             "object Counter\n    has count\n    to can bump()\n        set this.count to 1\n    end\nend\n",
+            "object Counter\n    has count\n    to can bump() : text\n        give back \"x\"\n    end\nend\n",
         ],
         refused: &[],
     },

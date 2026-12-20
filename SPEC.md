@@ -702,6 +702,13 @@ because `as` is reserved for `import ... as ...` and the parameter reader has
 no rule for it. A parameter with no annotation, and a program with no
 annotations anywhere, behaves exactly as it always did.
 
+A method's parameter annotation is checked at a call whose receiver names the
+object declaration itself (`Box.add(..)`) or `this` inside the object's own
+body. Any other receiver is the gradual unknown: the analyzer does not track
+the object a variable holds, so `set c to Box.create()` followed by
+`c.add("text")` is not checked against `Box`'s declaration. A method's return
+annotation is checked inside the method body, so it applies to every receiver.
+
 ```redblue
 to add(a as number, b as number) as number
     give back a + b
