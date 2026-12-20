@@ -1329,11 +1329,18 @@ mod grammar_conformance {
         kind: Kind::Parses,
         accepted: &[
             "let x = 1\n",
+            "let this = 1\n",
             "let a, b = 1, 2\n",
             "let r.x = 1\n",
             "let this.x = 1\n",
         ],
-        refused: &["let x to 1\n", "let x = \n"],
+        refused: &[
+            "let x to 1\n",
+            "let x = \n",
+            "let a, b = 1\n",
+            "let a = 1, 2\n",
+            "let this, b = 1, 2\n",
+        ],
     },
     // §4.3 Control Flow Statements
     Spec {
@@ -2977,6 +2984,7 @@ mod grammar_conformance {
         // entry must agree with the front end.
         for source in [
             "let x = 1\n",
+            "let this = 1\n",
             "let a, b = 1, 2\n",
             "let r.x = 1\n",
             "let this.x = 1\n",
@@ -2989,8 +2997,8 @@ mod grammar_conformance {
         }
 
         // Mixing the two spellings is refused, so the entry cannot be satisfied
-        // by a sample that only looks terse.
-        for source in ["let x to 1\n", "set x = 1\n"] {
+        // by a sample that only looks terse. `this` is a single-target form.
+        for source in ["let x to 1\n", "set x = 1\n", "let this, b = 1, 2\n"] {
             assert!(
                 parses(source).is_err(),
                 "a mixed assignment delimiter must be refused: {:?}",
@@ -3065,6 +3073,7 @@ mod grammar_conformance {
             "let x = \n",
             "let = 1\n",
             "let a, = 1\n",
+            "let this, b = 1, 2\n",
             "set x = 1\n",
         ] {
             assert!(

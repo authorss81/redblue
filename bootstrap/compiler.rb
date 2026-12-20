@@ -1164,6 +1164,11 @@ to is_expression_start(tokens, pos)
     if is_expression_start_k is "mightfail" then
         set is_expression_start_starts to yes
     end
+    // `expect … to be …` is an expression: `give back expect …` and the terse
+    // formatter's `ret expect …` return one.
+    if is_expression_start_k is "expect" then
+        set is_expression_start_starts to yes
+    end
     give back is_expression_start_starts
 end
 
@@ -2354,6 +2359,15 @@ to parse_primary(tokens, pos, depth)
             refuse(token_line(tokens, pos), "'might fail <call>' is not compiled yet; run programs that use one with 'rb run'")
         end
     end
+    // `expect … to be …` is an expression as well as a statement: a returned
+    // expectation (`give back expect …`) is one `expect` node, and both VMs
+    // give it the value `nothing` when the comparison holds.
+    if type_of(parse_primary_out) is "nothing" then
+        if token_kind(tokens, pos) is "expect" then
+            set parse_primary_expect to parse_expect(tokens, pos + 1)
+            set parse_primary_out to [{k: "expect", a: parse_primary_expect[0][0], b: parse_primary_expect[0][1]}, parse_primary_expect[1]]
+        end
+    end
     if type_of(parse_primary_out) is "nothing" then
         refuse(token_line(tokens, pos), "unexpected token " + token_kind(tokens, pos))
     end
@@ -2844,13 +2858,11 @@ to compile_statement(stmt, depth, reads_value, body_kind)
     if stmt.s is "expr" then
         compile_expr(stmt.e, stmt.l)
         // A block nobody reads the value of is a statement, and a statement
-        // consumes what it produced. An `expect` is the one expression that
-        // pushes nothing — it compares both operands itself — so a `POP` after
-        // one would underflow rather than discard.
+        // consumes what it produced. Every expression leaves one value — an
+        // `expect` answers `nothing` on both VMs — so the discard is emitted
+        // for each of them.
         if reads_value is no then
-            if stmt.e.k is not "expect" then
-                emit(2, 0, 0, stmt.l)
-            end
+            emit(2, 0, 0, stmt.l)
         end
     end
     if stmt.s is "set" then

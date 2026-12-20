@@ -223,6 +223,20 @@ pub enum FormatStyle {
 pub type Style = FormatStyle;
 
 impl FormatStyle {
+    /// Every `--style` spelling [`FormatStyle::parse`] accepts, in the order
+    /// diagnostics and help text list them.
+    pub const ACCEPTED: [&'static str; 4] = ["english", "canonical", "terse", "compact"];
+
+    /// The accepted spellings separated by `|`, for `--style=...` usage text.
+    pub fn accepted_alternatives() -> String {
+        Self::ACCEPTED.join("|")
+    }
+
+    /// The accepted spellings separated by `, `, for diagnostics.
+    pub fn accepted_spellings() -> String {
+        Self::ACCEPTED.join(", ")
+    }
+
     /// Parses the value of `--style=...`, accepting the documented names plus
     /// the roadmap's `compact` and `canonical` synonyms.
     pub fn parse(value: &str) -> Option<Self> {
@@ -330,6 +344,27 @@ impl Formatter {
             self.format_statement(stmt);
             self.write_trailing_comment(stmt.span.line);
             self.newline();
+        }
+    }
+
+    /// Writes `ret [expr]` for either return statement in the terse style.
+    ///
+    /// `ret at[0]` would re-parse as an index on a variable called `ret`, so a
+    /// return that begins with `at` keeps parentheses.
+    fn write_terse_return(&mut self, expr: &Option<Expr>) {
+        match expr {
+            None => self.write("ret"),
+            Some(e) => {
+                self.write("ret ");
+                let parenthesise = terse_return_needs_parentheses(e);
+                if parenthesise {
+                    self.write("(");
+                }
+                self.format_expression(e);
+                if parenthesise {
+                    self.write(")");
+                }
+            }
         }
     }
 
@@ -497,29 +532,25 @@ impl Formatter {
                 self.write("skip");
             }
             Statement::Return(expr) => {
-                self.write("return");
-                if let Some(e) = expr {
-                    self.write(" ");
-                    self.format_expression(e);
+                if self.style == FormatStyle::Terse {
+                    self.write_terse_return(expr);
+                } else {
+                    self.write("return");
+                    if let Some(e) = expr {
+                        self.write(" ");
+                        self.format_expression(e);
+                    }
                 }
             }
-            Statement::GiveBack(None) => self.write(if self.style == FormatStyle::Terse {
-                "ret"
-            } else {
-                "give back"
-            }),
-            Statement::GiveBack(Some(e)) => {
-                let terse = self.style == FormatStyle::Terse;
-                self.write(if terse { "ret " } else { "give back " });
-                // `ret at[0]` would re-parse as an index on a variable called
-                // `ret`, so a return that begins with `at` keeps parentheses.
-                let parenthesise = terse && terse_return_needs_parentheses(e);
-                if parenthesise {
-                    self.write("(");
-                }
-                self.format_expression(e);
-                if parenthesise {
-                    self.write(")");
+            Statement::GiveBack(expr) => {
+                if self.style == FormatStyle::Terse {
+                    self.write_terse_return(expr);
+                } else {
+                    self.write("give back");
+                    if let Some(e) = expr {
+                        self.write(" ");
+                        self.format_expression(e);
+                    }
                 }
             }
             Statement::Function {

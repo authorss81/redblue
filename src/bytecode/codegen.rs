@@ -279,15 +279,10 @@ impl Compiler {
                 self.expr(expr, code, blocks, depth, line)?;
                 // A block whose value nobody reads is a statement, and a
                 // statement consumes what it produced; `POP` is how the file
-                // says so.
-                //
-                // An `expect` is the one expression that pushes nothing — it pops
-                // both of its operands to compare them, and the tree-walking VM
-                // gives an `expect` statement the value `nothing`. A `POP` after
-                // one would therefore underflow rather than discard, and the
-                // operand stack is already where a discarded value would leave
-                // it.
-                if !reads_value && !matches!(expr, Expr::Expect { .. }) {
+                // says so. Every expression leaves one value — an `expect`
+                // answers `nothing` on both VMs — so the discard is the same
+                // for each of them.
+                if !reads_value {
                     emit(code, Opcode::Pop, 0, 0, line);
                 }
             }

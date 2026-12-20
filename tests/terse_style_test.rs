@@ -27,6 +27,13 @@ fn bytecode(source: &str) -> Vec<u8> {
         .encode()
 }
 
+fn run_bytecode_output(source: &str) -> Result<Vec<String>, Error> {
+    let chunk = compile_source(source)?;
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    vm.run(&chunk)?;
+    Ok(vm.take_output())
+}
+
 fn assert_same_behavior(english: &str, terse: &str, label: &str) {
     let terse_output = run_output(terse).unwrap_or_else(|e| {
         panic!(
@@ -548,6 +555,129 @@ say probe()
 }
 
 #[test]
+fn edge_terse_formats_return_keyword_as_ret_with_the_at_guard() {
+    let english = "\
+to answer()
+    return 1 + 2
+end
+to at_index()
+    set at to [5, 6]
+    return at[1]
+end
+say answer()
+say at_index()
+";
+    let terse = formatter::format_with_style(english, FormatStyle::Terse)
+        .expect("terse formatting should succeed");
+    assert!(
+        terse.contains("ret 1 + 2"),
+        "`return` must project to terse `ret`, got:\n{}",
+        terse
+    );
+    assert!(
+        terse.contains("ret (at[1])"),
+        "a `return at[...]` must keep the terse `at` guard, got:\n{}",
+        terse
+    );
+    assert!(
+        !terse
+            .lines()
+            .any(|line| line.trim_start().starts_with("return ")),
+        "terse style must not leave the English `return`, got:\n{}",
+        terse
+    );
+    assert!(!terse.contains("give back"), "got:\n{}", terse);
+    assert_same_behavior(english, &terse, "terse formatting of `return`");
+    assert_eq!(
+        run_output(&terse).expect("terse `return` output should run"),
+        vec!["3".to_string(), "6".to_string()]
+    );
+    assert_eq!(
+        formatter::format_with_style(&terse, FormatStyle::Terse).expect("terse twice"),
+        terse,
+        "terse `ret` output must be idempotent"
+    );
+    let english_again = formatter::format_with_style(&terse, FormatStyle::English)
+        .expect("terse -> English should succeed");
+    assert!(
+        english_again
+            .lines()
+            .any(|line| line.trim() == "give back 1 + 2"),
+        "terse `ret` maps back to the English `give back`, got:\n{}",
+        english_again
+    );
+    assert_same_behavior(
+        english,
+        &english_again,
+        "terse return projected back to English",
+    );
+}
+
+#[test]
+fn edge_terse_ret_adjacency_survives_tabs_and_crlf() {
+    let build = |indent: &str, newline: &str| {
+        let lines = [
+            "to negative()".to_string(),
+            format!("{indent}ret -1"),
+            "end".to_string(),
+            "to subtract()".to_string(),
+            format!("{indent}set ret to 10"),
+            format!("{indent}ret - 1"),
+            format!("{indent}give back ret"),
+            "end".to_string(),
+            "say negative()".to_string(),
+            "say subtract()".to_string(),
+        ];
+        lines.join(newline) + newline
+    };
+
+    for (label, source) in [
+        ("tab-indented LF", build("\t", "\n")),
+        ("CRLF", build("    ", "\r\n")),
+        ("tab-indented CRLF", build("\t", "\r\n")),
+    ] {
+        assert_eq!(
+            run_output(&source).unwrap_or_else(|e| panic!("{label}: source must run: {e}")),
+            vec!["-1".to_string(), "10".to_string()],
+            "{label}: `ret -1` must return -1 while `ret - 1` subtracts from the variable ret"
+        );
+
+        let terse = formatter::format_with_style(&source, FormatStyle::Terse)
+            .unwrap_or_else(|e| panic!("{label}: terse formatting must succeed: {e}"));
+        assert!(
+            terse.lines().any(|line| line.trim() == "ret -1"),
+            "{label}: negative return must stay `ret -1`, got:\n{terse}"
+        );
+        assert!(
+            terse.lines().any(|line| line.trim() == "ret - 1"),
+            "{label}: subtraction must stay `ret - 1`, got:\n{terse}"
+        );
+        assert_eq!(
+            run_output(&terse).unwrap_or_else(|e| panic!("{label}: terse output must run: {e}")),
+            vec!["-1".to_string(), "10".to_string()],
+            "{label}: terse output must preserve the two meanings"
+        );
+        assert_eq!(
+            formatter::format_with_style(&terse, FormatStyle::Terse)
+                .unwrap_or_else(|e| panic!("{label}: second terse formatting failed: {e}")),
+            terse,
+            "{label}: terse formatting must be idempotent"
+        );
+    }
+
+    let malformed = "to broken()\r\n\tret -\r\nend\r\n";
+    let error = parser::parse(
+        Lexer::tokenize(malformed).expect("malformed CRLF/tab source must still lex"),
+    )
+    .expect_err("a dangling `ret -` must be a clean parser error");
+    assert!(
+        matches!(error, Error::Parser(_, _)),
+        "a dangling `ret -` must fail in the parser, got {:?}",
+        error
+    );
+}
+
+#[test]
 fn edge_let_at_forms_stay_ordinary_index_expressions() {
     // `at` is not a reserved word and is also the index operator, so it needs
     // the same guard on `let` that `ret at 0` already has: with an operand
@@ -965,7 +1095,8 @@ fn edge_grammar_terse_productions_are_pinned_to_the_parser() {
         .expect("docs/GRAMMAR.md must be readable");
     for production in [
         "terse_assignment = 'let' identifier '=' expression",
-        "| 'let' identifier { ',' identifier } '=' expression { ',' expression }",
+        "| 'let' 'this' '=' expression",
+        "| 'let' identifier ',' identifier { ',' identifier } '=' expression ',' expression { ',' expression }",
         "| 'let' identifier '.' identifier '=' expression",
         "| 'let' 'this' '.' identifier '=' expression",
         "| 'ret' [ expression ]",
@@ -980,10 +1111,11 @@ fn edge_grammar_terse_productions_are_pinned_to_the_parser() {
     let source = "\
 to update(rec)
     let x = 1
+    let this = 6
     let a, b = 2, 3
     let rec.field = 4
     let this.field = 5
-    ret x + a + b
+    ret x + a + b + this
 end
 ";
     parser::parse(Lexer::tokenize(source).expect("documented terse forms must lex"))
@@ -1182,5 +1314,191 @@ fn edge_cli_format_rejects_unknown_style_and_malformed_source() {
         malformed.stderr.contains("Format error"),
         "got: {}",
         malformed.stderr
+    );
+}
+
+#[test]
+fn edge_cli_format_end_of_options_accepts_dash_prefixed_file() {
+    let dir = scratch_dir();
+    let name = format!("-draft-{}.rb", std::process::id());
+    let path = dir.join(&name);
+    fs::write(&path, "set x to 1\n").expect("fixture should be writable");
+    let out = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .current_dir(&dir)
+        .args(["format", "--style=terse", "--", &name])
+        .output()
+        .expect("the rb binary should run");
+    let _ = fs::remove_file(&path);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "let x = 1\n");
+}
+
+#[test]
+fn edge_terse_return_of_expect_expression_round_trips_and_fails_on_mismatch() {
+    let english = "\
+to checked()
+    give back expect 1 + 1 to be 2
+end
+say checked()
+";
+    let terse = "\
+to checked()
+    ret expect 1 + 1 to be 2
+end
+say checked()
+";
+    assert_same_behavior(english, terse, "returned expect expression");
+    assert_eq!(
+        run_output(terse).expect("a passing returned `expect` must run"),
+        vec!["nothing".to_string()],
+        "a passing `expect` returns nothing"
+    );
+    assert_eq!(
+        run_bytecode_output(terse).expect("the bytecode VM must run a returned `expect`"),
+        vec!["nothing".to_string()],
+        "both VMs must give a passing returned `expect` the value nothing"
+    );
+
+    // The return must be one statement holding the expectation, not a valueless
+    // `ret` followed by a separate reachable/unreachable assertion statement.
+    let tokens = Lexer::tokenize(terse).expect("terse returned expect must lex");
+    let ast = parser::parse(tokens).expect("terse returned expect must parse");
+    let body = ast
+        .statements
+        .iter()
+        .find_map(|stmt| match &stmt.statement {
+            parser::Statement::Function { name, body, .. } if name == "checked" => Some(body),
+            _ => None,
+        })
+        .expect("the function declaration must be in the AST");
+    assert_eq!(
+        body.len(),
+        1,
+        "`ret expect ...` must build one GiveBack statement, got: {body:?}"
+    );
+    assert!(
+        matches!(
+            &body[0].statement,
+            parser::Statement::GiveBack(Some(parser::Expr::Expect { .. }))
+        ),
+        "`ret expect ...` must return the Expect expression, got: {:?}",
+        body[0].statement
+    );
+
+    // Both formatter directions carry the returned expectation unchanged.
+    let formatted_terse = formatter::format_with_style(english, FormatStyle::Terse)
+        .expect("terse formatting of a returned expect should succeed");
+    assert!(
+        formatted_terse.contains("    ret expect 1 + 1 to be 2\n"),
+        "got:\n{}",
+        formatted_terse
+    );
+    assert_same_behavior(english, &formatted_terse, "formatted returned expect");
+    let formatted_english = formatter::format_with_style(&formatted_terse, FormatStyle::English)
+        .expect("English formatting of a terse returned expect should succeed");
+    assert!(
+        formatted_english.contains("    give back expect 1 + 1 to be 2\n"),
+        "got:\n{}",
+        formatted_english
+    );
+    assert_eq!(
+        formatter::format_with_style(&formatted_terse, FormatStyle::Terse)
+            .expect("terse formatting should be idempotent"),
+        formatted_terse,
+        "terse returned expect formatting must be stable"
+    );
+
+    // A failing expectation returned from the function must fail the run on
+    // both engines, not silently return nothing.
+    let mismatch = "\
+to bad()
+    ret expect 1 to be 2
+end
+say bad()
+";
+    let tree_error = run_output(mismatch).expect_err("a returned failing expect must fail the run");
+    let byte_error =
+        run_bytecode_output(mismatch).expect_err("bytecode must also fail the returned expect");
+    assert!(
+        matches!(tree_error, Error::Runtime(_, _)),
+        "got {tree_error:?}"
+    );
+    assert!(
+        matches!(byte_error, Error::Runtime(_, _)),
+        "got {byte_error:?}"
+    );
+    assert!(
+        tree_error.message().contains('1') && tree_error.message().contains('2'),
+        "the failure must name both compared values, got: {}",
+        tree_error.message()
+    );
+
+    // An `expect` is usable in any expression position too, and both engines
+    // give it the value nothing.
+    let value_use = "set result to expect 1 to be 1\nsay result\n";
+    assert_eq!(
+        run_output(value_use).expect("an expect value in a set must run"),
+        vec!["nothing".to_string()]
+    );
+    assert_eq!(
+        run_bytecode_output(value_use).expect("bytecode must run an expect value in a set"),
+        vec!["nothing".to_string()]
+    );
+}
+
+#[test]
+fn edge_terse_this_multi_target_is_rejected() {
+    for source in [
+        "let this, b = 1, 2\n",
+        "to update()\n    let this, b = 1, 2\nend\n",
+    ] {
+        let error = parser::parse(Lexer::tokenize(source).expect("the source must lex"))
+            .expect_err("`let this` with a comma must be refused");
+        assert!(
+            matches!(error, Error::Parser(_, _)),
+            "{source:?} must be a clean parser error, got {error:?}"
+        );
+        assert!(
+            error.message().contains("this"),
+            "the diagnostic must name `this`, got: {}",
+            error.message()
+        );
+
+        let format_error = formatter::format_with_style(source, FormatStyle::Terse)
+            .expect_err("the formatter must refuse the same shape");
+        assert!(
+            format_error.contains("Parser error") && format_error.contains("this"),
+            "{source:?} must fail in the formatter's parser too, got {format_error:?}"
+        );
+    }
+}
+
+#[test]
+fn edge_cli_format_diagnostics_and_help_name_every_accepted_style_alias() {
+    let bad_style = run_format(&["format", "--style=loose"], "set x to 1\n");
+    assert_eq!(bad_style.code, 1);
+    for spelling in ["english", "canonical", "terse", "compact"] {
+        assert!(
+            bad_style.stderr.contains(spelling),
+            "unknown-style diagnostic must name accepted alias {spelling:?}, got: {}",
+            bad_style.stderr
+        );
+    }
+
+    let out = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .args(["help"])
+        .output()
+        .expect("the rb binary should run");
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        help.contains("--style=english|canonical|terse|compact"),
+        "help must list every accepted style alias, got:\n{}",
+        help
     );
 }

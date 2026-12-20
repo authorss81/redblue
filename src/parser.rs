@@ -1035,6 +1035,13 @@ impl Parser {
         self.advance(); // consume 'let'
 
         let name_span = self.span();
+        let name_is_this = matches!(
+            self.current(),
+            Some(Token {
+                kind: TokenKind::This,
+                ..
+            })
+        );
         let name = match self.current() {
             Some(Token {
                 kind: TokenKind::Identifier(name),
@@ -1095,6 +1102,14 @@ impl Parser {
             ..
         }) = self.current()
         {
+            if name_is_this {
+                return Err(Error::Parser(
+                    "`let this` cannot be one of several targets; \
+                     `let this = value` takes a single value"
+                        .to_string(),
+                    name_span,
+                ));
+            }
             let mut names = vec![name];
             let mut name_spans = vec![name_span];
             let mut last_comma = self.span();
@@ -2551,7 +2566,21 @@ impl Parser {
     /// expect `<actual>` to be `<expected>`
     /// expect `<actual>` to `<expected>`
     fn parse_expect(&mut self) -> Result<Option<Statement>> {
+        Ok(Some(Statement::Expr(self.parse_expect_expression()?)))
+    }
+
+    /// Reads one `expect … to [be] …` expression.
+    ///
+    /// `expect` is an expression as well as a statement shape: `give back
+    /// expect …` and the terse formatter's `ret expect …` both return the
+    /// comparison, and a program can use the value it answers (`nothing` when
+    /// the assertion holds). It fails the run on a mismatch, like the statement
+    /// spelling. The nesting budget covers the recursive operand reads so a
+    /// pathological `expect expect …` is a diagnostic rather than a stack
+    /// overflow.
+    fn parse_expect_expression(&mut self) -> Result<Expr> {
         self.advance(); // consume 'expect'
+        self.enter_nesting()?;
 
         let actual = self.parse_expression()?;
         self.expect(&TokenKind::To)?;
@@ -2567,11 +2596,12 @@ impl Parser {
         }
 
         let expected = self.parse_expression()?;
+        self.leave_nesting(1);
 
-        Ok(Some(Statement::Expr(Expr::Expect {
+        Ok(Expr::Expect {
             actual: Box::new(actual),
             expected: Box::new(expected),
-        })))
+        })
     }
 
     fn is_expression_start(&self) -> bool {
@@ -2606,6 +2636,10 @@ impl Parser {
             // below exists to prevent.
             | TokenKind::This
             | TokenKind::To => true,
+            // `expect … to be …` is an expression in its own right, so a
+            // returned expression may begin with one (`give back expect 1 to be
+            // 2`, the terse formatter's `ret expect …`) and a statement may too.
+            TokenKind::Expect => true,
             // `might fail f()` is an expression in its own right, so a
             // statement may begin with one and an argument list may hold one.
             TokenKind::MightFail => true,
@@ -3435,6 +3469,11 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Nothing)
             }
+            // `expect … to be …` returns `nothing` on success and fails the
+            // run on a mismatch. It is a primary so a returned expectation
+            // (`give back expect …`, `ret expect …`) parses as one expression
+            // rather than a valueless return followed by a separate assertion.
+            TokenKind::Expect => self.parse_expect_expression(),
             TokenKind::Identifier(name) => {
                 // `length of x` — SPEC.md § List Operations writes it as the
                 // length form, and it did not work: `of` is an ordinary

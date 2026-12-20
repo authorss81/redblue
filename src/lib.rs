@@ -810,42 +810,57 @@ pub fn run_cli() {
     }
 }
 
-/// `rb format [--style=english|terse] [--check] <file>` — parses the format
-/// flags in any order, defaulting to the canonical English style.
+/// `rb format [--style=<alternatives>] [--check] [--] <file>` — parses the
+/// format flags in any order, defaulting to the canonical English style.
 fn format_args(rest: &[String]) -> Result<(String, formatter::FormatStyle, bool), String> {
     let mut path: Option<String> = None;
     let mut style = formatter::FormatStyle::English;
     let mut check = false;
     let mut index = 0;
+    let mut options_ended = false;
 
     while index < rest.len() {
         let argument = &rest[index];
-        if argument == "--check" {
+        if !options_ended && argument == "--" {
+            options_ended = true;
+        } else if !options_ended && argument == "--check" {
             check = true;
-            index += 1;
-        } else if let Some(value) = argument.strip_prefix("--style=") {
-            style = parse_format_style(value)?;
-            index += 1;
-        } else if argument == "--style" {
-            let value = rest
-                .get(index + 1)
-                .ok_or_else(|| "--style needs a value: english or terse".to_string())?;
-            style = parse_format_style(value)?;
-            index += 2;
-        } else if argument.starts_with('-') && argument != "-" {
-            return Err(format!("rb format does not take {argument}"));
+        } else if !options_ended {
+            if let Some(value) = argument.strip_prefix("--style=") {
+                style = parse_format_style(value)?;
+            } else if argument == "--style" {
+                let value = rest.get(index + 1).ok_or_else(|| {
+                    format!(
+                        "--style needs a value: {}",
+                        formatter::FormatStyle::accepted_alternatives()
+                    )
+                })?;
+                style = parse_format_style(value)?;
+                index += 1;
+            } else if argument.starts_with('-') && argument != "-" {
+                return Err(format!("rb format does not take {argument}"));
+            } else if path.is_some() {
+                return Err(format!(
+                    "rb format takes one file, and {argument} is a second"
+                ));
+            } else {
+                path = Some(argument.clone());
+            }
         } else if path.is_some() {
             return Err(format!(
                 "rb format takes one file, and {argument} is a second"
             ));
         } else {
             path = Some(argument.clone());
-            index += 1;
         }
+        index += 1;
     }
 
     let path = path.ok_or_else(|| {
-        "rb format needs a file, as in `rb format [--style=english|terse] file.rb`".to_string()
+        format!(
+            "rb format needs a file, as in `rb format [--style={}] file.rb`",
+            formatter::FormatStyle::accepted_alternatives()
+        )
     })?;
     Ok((path, style, check))
 }
@@ -853,8 +868,9 @@ fn format_args(rest: &[String]) -> Result<(String, formatter::FormatStyle, bool)
 fn parse_format_style(value: &str) -> Result<formatter::FormatStyle, String> {
     formatter::FormatStyle::parse(value).ok_or_else(|| {
         format!(
-            "Unknown format style '{}'; expected 'english' or 'terse'",
-            value
+            "Unknown format style '{}'; expected one of: {}",
+            value,
+            formatter::FormatStyle::accepted_spellings()
         )
     })
 }
@@ -1179,8 +1195,14 @@ fn print_help() {
     println!("  rb test        Run the current project's tests");
     println!("  rb test <file> Run specific test file");
     println!("  rb doc <file>  Generate Markdown API reference from /// doc-comments");
-    println!("  rb format [--style=english|terse] <file>  Format a Redblue file");
-    println!("  rb format [--style=english|terse] --check <file>  Check formatting");
+    println!(
+        "  rb format [--style={}] <file>  Format a Redblue file",
+        formatter::FormatStyle::accepted_alternatives()
+    );
+    println!(
+        "  rb format [--style={}] --check <file>  Check formatting",
+        formatter::FormatStyle::accepted_alternatives()
+    );
     println!("  rb lint <file>  Lint a Redblue file");
     println!(
         "  rb debug <file> [--break <line>] [-b <line>] [--break=<line>]  Debug a Redblue file"

@@ -48,18 +48,45 @@ shapes whose second token is not an operand start keep the bare `ret` form.
 `edge_terse_return_of_at_stays_a_return` pins all of it, including the failure
 of the unguarded spelling.
 
+## Round 3 review fix — `return` in terse mode, documented adjacency, CLI escapes and aliases
+
+- `Statement::Return` is semantically identical to `Statement::GiveBack` in the
+  analyzer, interpreter and bytecode generator, so `rb format --style=terse`
+  now projects both spellings to `ret`, including the `ret (at…)` guard for
+  expressions beginning with `at`. English formatting still preserves `return`
+  versus `give back`.
+- `docs/GRAMMAR.md` §4.4 now documents the same-line adjacency rules that decide
+  whether a statement-starting `ret` is the terse return or an ordinary
+  expression on a variable named `ret`, covering `ret (` / `ret [`, `ret -1` /
+  `ret - 1`, `ret at …`, and the expression operators that keep `ret` a variable.
+- `rb format` accepts a bare `--` end-of-options marker, so a file named
+  `-draft.rb` can be formatted. The unknown-style diagnostic and help text now
+  derive their list from `FormatStyle::ACCEPTED`, naming all four accepted
+  spellings (`english`, `canonical`, `terse`, `compact`).
+- `docs/GRAMMAR.md` §4.2 now spells the multi-target terse assignment with at
+  least two names and two values (`'let' identifier ',' identifier
+  { ',' identifier } '=' expression ',' expression { ',' expression }`) and
+  states the equal-count constraint, and adds the `let this = value` target
+  alongside `let this.field = value`. The conformance spec and the grammar
+  pinning test carry samples for both (`let this = 1`, plus refusals for
+  `let a, b = 1` and `let a = 1, 2`).
+- Added `edge_terse_ret_adjacency_survives_tabs_and_crlf`,
+  `edge_terse_formats_return_keyword_as_ret_with_the_at_guard`,
+  `edge_cli_format_end_of_options_accepts_dash_prefixed_file` and
+  `edge_cli_format_diagnostics_and_help_name_every_accepted_style_alias`.
+
 ## What changed
 
 | File | Lines | What |
 |---|---|---|
 | src/parser.rs | +397 −4 | Positional terse statement aliases: `let x = value`, `let a, b = x, y`, `let obj.field = value` and `let this.field = value` build the same `Set`, `SetMultiple` and `SetProperty` nodes as `set ... to`, and `ret [expr]` builds the same `GiveBack` node as `give back [expr]`. `let`/`ret` stay ordinary identifiers outside those statement shapes. Mixed delimiters (`let x to 1`, `let x == 1`, `set x = 1`, `set x == 1`, `set x != 1`, `set x is 1`, `constant x = 1`) are clean `Error::Parser` diagnostics naming the conflicting spelling, and malformed arity/duplicate targets/empty values fail in the parser. The lookahead preserves `ret` as a function/array variable (`ret(3)`, `ret[0]`, `ret at 0`, `ret - 1`) while `ret -1`, `ret -x`, `ret !no`, spaced `ret (expr)`, `ret [items]` and bare `ret` are the terse return. The same `at` guard applies to `let`: `let at 0` and `let at at` are index expressions on the variable `let`, while `let at = 5` assigns to the variable `at`. Both `at` guards exclude `TokenKind::To` so `let at to 1` keeps its mixed-delimiter diagnostic and `ret at to 5` is not read as an index on `ret`. |
-| docs/GRAMMAR.md | +19 −0 | Spec updated for the new surface: §4.2 adds the terse `let … =` assignment productions, §4.4 adds `'ret' [ expression ]`, and §1.3 notes that `let`/`ret` are positional aliases, not reserved keywords. |
-| src/formatter.rs | +171 −14 | Added `FormatStyle::{English, Terse}` with `Default = English`, `FormatStyle::parse` accepting `english`/`canonical` and `terse`/`compact`, `Formatter::with_style`/`style`/`set_style`, `format_with_style` and the `format_style`/`Style` aliases. Terse output projects assignments to `let ... =`, returns to `ret`, equality/inequality to `==`/`!=`, and unary negation/not to `-x`/`!x`, preserving comments and idempotence. One English output fix is intentional and is **not** byte-identical to the old formatter: English `not` on a numeric literal now writes `not 1` instead of the old `not1` (`not1` lexes as a single identifier, so the old output did not re-parse to the same program). Every other English spelling is unchanged. Terse returns whose expression begins with the name `at` keep parentheses (`ret (at[0])`, `ret (at(0))`, `ret (at - 1)`): the parser reads a bare `ret at <operand>` as an index on the variable `ret`, so without the guard the terse output silently changed the AST of a valid English program. |
-| src/lib.rs | +88 −49 | Replaced the fixed-arity `rb format` arms with `format_args`, accepting `rb format [--style=english\|terse\|compact\|canonical] [--check] <file>` in any flag/file order, rejecting unknown styles/flags and missing values cleanly, and comparing `--check` against the selected style. Help text names the style option. |
-| tests/terse_style_test.rs | +941, then +112 in resume round | 22 new Rust tests covering AST/bytecode/output equivalence, both formatting directions, idempotence, comments, identifier collisions, `let at …` index forms, `at`-rooted terse returns, `not <number>` spacing, mixed/malformed input refusals, grammar-production pinning and real CLI invocations. |
-| tests/doc_blocks_runs.txt | 7 lines changed | Re-pointed the seven `docs/GRAMMAR.md` RUNS entries to their current block opening lines after the grammar documentation grew by 19 lines. |
+| docs/GRAMMAR.md | +21 −0 then +16 −0 | Spec updated for the new surface: §4.2 adds the terse `let … =` assignment productions (with the equal name/value count constraint and the `let this = value` target), §4.4 adds `'ret' [ expression ]` plus the same-line adjacency rules for `ret (` / `ret [`, `ret -1` / `ret - 1`, `ret at …` and the expression operators that keep `ret` a variable, and §1.3 notes that `let`/`ret` are positional aliases, not reserved keywords. |
+| src/formatter.rs | +171 −14 then return-style refactor | Added `FormatStyle::{English, Terse}` with `Default = English`, `FormatStyle::parse` accepting `english`/`canonical` and `terse`/`compact` with `FormatStyle::ACCEPTED` driving diagnostics/help, `Formatter::with_style`/`style`/`set_style`, `format_with_style` and the `format_style`/`Style` aliases. Terse output projects assignments to `let ... =`, both return spellings (`return` and `give back`) to `ret`, equality/inequality to `==`/`!=`, and unary negation/not to `-x`/`!x`, preserving comments and idempotence. One English output fix is intentional and is **not** byte-identical to the old formatter: English `not` on a numeric literal now writes `not 1` instead of the old `not1` (`not1` lexes as a single identifier, so the old output did not re-parse to the same program). Every other English spelling is unchanged. Terse returns whose expression begins with the name `at` keep parentheses (`ret (at[0])`, `ret (at(0))`, `ret (at - 1)`) for both `Return` and `GiveBack`: the parser reads a bare `ret at <operand>` as an index on the variable `ret`, so without the guard the terse output silently changed the AST of a valid English program. |
+| src/lib.rs | +88 −49 then end-of-options/alias updates | Replaced the fixed-arity `rb format` arms with `format_args`, accepting `rb format [--style=english\|canonical\|terse\|compact] [--check] [--] <file>` in any flag/file order, accepting a bare `--` before a dash-prefixed filename, rejecting unknown styles/flags and missing values cleanly, deriving the diagnostic/help style list from `FormatStyle::ACCEPTED`, and comparing `--check` against the selected style. |
+| tests/terse_style_test.rs | +941, then +112, then +205, then +4 | 25 new Rust tests (26 in the file) covering AST/bytecode/output equivalence, both formatting directions, idempotence, comments, identifier collisions, `let at …` index forms, `at`-rooted terse returns, `return` projection and `at` guard, CRLF/tab adjacency and failure assertions, `not <number>` spacing, mixed/malformed input refusals, grammar-production pinning, `--` filenames, alias-listing diagnostics/help and real CLI invocations. |
+| tests/doc_blocks_runs.txt | 7 lines changed | Re-pointed the seven `docs/GRAMMAR.md` RUNS entries to their current block opening lines after the grammar documentation grew to +35 lines. |
 | tests/doc_blocks_fragments.txt | 2 lines changed | Re-pointed the two `docs/GRAMMAR.md` FRAGMENT entries to their current block opening lines after the same documentation growth. |
-| tests/keyword_reservation_test.rs | +119 −1 | Added the `terse_assignment` conformance `Spec` for the §4.2 terse production (four accepted forms, two refused mixed delimiters), raised §4.2's expected production count from 1 to 2, and added three tests pinning the documented forms, the mixed-delimiter refusal, the doctored-grammar diagnostic and the orphan-entry diagnostic. |
+| tests/keyword_reservation_test.rs | +119 −1, then +12 −2 | Added the `terse_assignment` conformance `Spec` for the §4.2 terse production (five accepted forms including `let this = 1`, four refused mixed-delimiter and arity-mismatch forms), raised §4.2's expected production count from 1 to 2, and added three tests pinning the documented forms, the mixed-delimiter refusals, the doctored-grammar diagnostic and the orphan-entry diagnostic. |
 
 ## Tests added
 
@@ -89,6 +116,10 @@ of the unguarded spelling.
 | edge_terse_assignment_production_matches_its_conformance_entry | Grammar conformance: every documented `let ... =` alternative parses, mixed `let`/`set` delimiters are refused, and a doctored production literal with no exercising sample is reported |
 | edge_terse_assignment_removed_from_the_document_is_reported | Failure assertion: renaming the §4.2 terse production leaves the `terse_assignment` conformance entry orphaned and is reported |
 | edge_terse_assignment_refusals_hold_through_the_analyzer | Full front end: accepted terse forms survive the analyzer, malformed and mixed forms are refused |
+| edge_terse_formats_return_keyword_as_ret_with_the_at_guard | `return` projects to terse `ret`, `return at[...]` keeps `ret (at[...])`, bytecode/output parity, idempotence |
+| edge_terse_ret_adjacency_survives_tabs_and_crlf | CRLF and tab-indented `ret -1` vs `ret - 1` stay distinct under execution and terse formatting; dangling `ret -` is a clean `Error::Parser` |
+| edge_cli_format_end_of_options_accepts_dash_prefixed_file | `rb format -- -draft.rb` accepts a dash-prefixed filename after `--` |
+| edge_cli_format_diagnostics_and_help_name_every_accepted_style_alias | Unknown-style diagnostic and `rb help` list all four accepted aliases |
 
 ### Edge-case matrix coverage
 
@@ -112,7 +143,7 @@ of the unguarded spelling.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test (full fast suite) | 1986 passed, 0 failed |
+| cargo test (full fast suite) | 3910 passed, 0 failed |
 | cargo test --lib | green |
 | cargo test --test keyword_reservation_test | green |
 | cargo test --test terse_style_test | green |
@@ -134,8 +165,21 @@ diagnostic) and `edge_terse_assignment_refusals_hold_through_the_analyzer`
 Before the fix the five `grammar_conformance` tests failed; after it the whole
 `keyword_reservation_test` suite is green (all 50 tests in that file green).
 The earlier resume round fixed `doc_blocks_test` and the one before added
-`terse_style_test`. The gate's pre-fix fast-suite run totalled 1983 tests plus
-these 3 new ones, giving the 1986 total above.
+`terse_style_test` (26 tests in that file).
+
+Resume round 3/4: the review found the `Gates` table still carried the
+pre-round-3 count (1986) even though four round-3 tests had been added, and
+that the published `terse_assignment` production over-generated unequal arities
+and omitted `let this = value`. The production and its conformance samples are
+now fixed, and the gate was re-run on the final tree. The full fast suite
+(`cargo test --lib --bins` plus every `tests/*.rs` suite except the three
+nightly long-pole suites `differential_test`, `bootstrap_selfhost_test` and
+`bootstrap_ship_test`) reports **3910 passed, 0 failed**: `cargo test --lib`
+855 passed, `terse_style_test` 26, `keyword_reservation_test` 50,
+`formatter_test` 77, `doc_blocks_test` 30. All four gate commands
+(`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, the
+fast test suite and `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-163"`) pass on
+this final tree.
 
 ## Invariants touched
 
