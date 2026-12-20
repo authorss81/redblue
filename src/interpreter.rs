@@ -4246,6 +4246,7 @@ classify({})
         vm.run_iteration(Some("item"), Some(record), &[])
             .expect("the loop turn should run");
         vm.run(&Program {
+            annotations: Vec::new(),
             statements: Vec::new(),
         })
         .expect("the empty program should run");

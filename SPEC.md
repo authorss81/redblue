@@ -183,17 +183,25 @@ Whitespace is ignored except as a statement separator. Use newlines or `end` to 
 | `nothing` | Null/void | `nothing` |
 
 These four name the kinds a *value* can have, which is what the table above
-documents. None of them is a type a program can write down: Redblue has no type
-system, no type expressions and no type annotations, and none of the words in the
-left-hand column is reserved — `set number to 1` is an ordinary program that
-binds an ordinary name. See "Complex Types" below.
+documents. None of them is reserved: `set number to 1` is an ordinary program
+that binds an ordinary name. They are also the words a gradual type
+annotation names, written after a colon — `set x : number to 1` — which the
+analyzer checks; see "Explicit Types" and `docs/GRAMMAR.md` §2.
 
 ### Complex Types
 
-Not implemented. Nothing in this section parses. `list of`, `record of`,
-`function` and the type names after them are ordinary identifiers, not reserved
-words, so each line below is a program the front end refuses rather than a
-declaration:
+Not implemented for the type declarations this section shows (`list of`,
+`record of`, `function` and the type names after them are ordinary identifiers,
+not reserved words, so each line below is a program the front end refuses).
+What *is* implemented is a gradual annotation after a colon: a binding, a
+constant, a parameter, a field or a return may be annotated with `number`,
+`text`, `yes/no`, `nothing`, `anything`, a union `A or B`, or `list of <type>`;
+the analyzer checks the obvious contradictions and stays silent about the
+unknown, so an unannotated program behaves exactly as before. See "Explicit
+Types" and "Type Annotations" below, and `docs/GRAMMAR.md` §2, where the
+declaration forms still marked Not Implemented are the ones refused here.
+
+Each declaration below stays refused:
 
 - `set numbers to list of number` — `AnalyzerError: Unknown variable 'list'`,
   then the same for `of` and `number`, because the parser reads three
@@ -202,15 +210,7 @@ declaration:
   variable 'record'`. The record literal Redblue does have is spelled `{ x:
   1 }`, with the braces and no leading word; see "Records";
 - `set Person to object` — `ParserError: Unexpected token 'object'`.
-
-The grammar that would have to be implemented to make them work is written down
-in `docs/GRAMMAR.md` §2, marked Not Implemented there in the same way as the
-async and pattern-matching productions. The annotation the grammar reads back —
-`set x : number to 1`, `constant C : number to 1`, `to f(x : number)`,
-`object P` / `has x : number`, `to f(a) needs number` — is refused too, and
-`tests/type_annotation_test.rs` runs every one of those forms and requires the
-rejection. A future phase that implements them has to take the note off in the
-same change; the test is what stops the promise from drifting back in.
+The examples in the block below are those refusals, not declarations.
 
 ```redblue
 // List of a type
@@ -237,11 +237,11 @@ set name to "Hi"   // name holds a text value
 
 ### Explicit Types
 
-Not implemented. Redblue has no type annotations at all, so there is no `as` form
-to write: `set x to 10 as number` is `ParserError: Unexpected token 'as'`,
-because `as` is reserved for `import ... as ...` and the expression reader has
-no rule for it here. The annotation the grammar does spell — `set x : number to
-1` — is not implemented either, for the reason "Complex Types" above gives.
+The `as` spelling is still not implemented: `set x to 10 as number` is a
+`ParserError: Unexpected token 'as'`, because `as` is reserved for `import ...
+as ...` and the expression reader has no rule for it here. The colon spelling
+is implemented: `set x : number to 1` declares `x` as a number, and
+`set x : number to "text"` is an `AnalyzerError` pointing at the colon.
 
 ```redblue
 set x to 10 as number
@@ -694,13 +694,20 @@ end
 
 ### Type Annotations
 
-Not implemented. There are no type annotations in Redblue, and the two spellings
-the grammar has ever offered are both refused: `to add(a as number, b as number)
-as number` is a parser error at the first `as`, because `as` is reserved for
-`import ... as ...` and the parameter reader has no rule for it, and the
-`identifier ':' type_expression` parameter of `docs/GRAMMAR.md` §4.5 — written
-`to add(a : number)` — is a parser error at the colon. A parameter is written
-`to add(a, b)`, and nothing checks what it is given. See "Complex Types" above.
+A parameter, a return and a field may carry a `: <type>` annotation, checked by
+the analyzer: `to add(a : number, b : number) : number` is implemented, and so
+is `has total : number` on an object. The `as` spelling is still refused: `to
+add(a as number, b as number) as number` is a parser error at the first `as`,
+because `as` is reserved for `import ... as ...` and the parameter reader has
+no rule for it. A parameter with no annotation, and a program with no
+annotations anywhere, behaves exactly as it always did.
+
+A method's parameter annotation is checked at a call whose receiver names the
+object declaration itself (`Box.add(..)`) or `this` inside the object's own
+body. Any other receiver is the gradual unknown: the analyzer does not track
+the object a variable holds, so `set c to Box.create()` followed by
+`c.add("text")` is not checked against `Box`'s declaration. A method's return
+annotation is checked inside the method body, so it applies to every receiver.
 
 ```redblue
 to add(a as number, b as number) as number

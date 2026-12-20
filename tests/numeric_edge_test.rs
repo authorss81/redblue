@@ -498,6 +498,7 @@ fn edge_a_numeric_for_range_cannot_step_into_a_non_finite_number() {
     // the same door as any computed number — a step that overflows it is a
     // runtime error, not an infinity that ends the loop by accident.
     let program = redblue::parser::Program {
+        annotations: Vec::new(),
         statements: vec![redblue::parser::Stmt {
             span: redblue::Span::new(1, 1),
             statement: redblue::parser::Statement::ForRange {
@@ -607,6 +608,7 @@ fn edge_a_non_finite_number_given_as_a_repeat_count_is_refused_by_both_engines()
 
     for (count, expected) in cases {
         let program = Program {
+            annotations: Vec::new(),
             statements: vec![Stmt {
                 span: redblue::Span::new(1, 1),
                 statement: Statement::Repeat {
