@@ -1519,6 +1519,81 @@ say files.exists("{}")"#,
             "hi\n".into(),
         ),
         (
+            "bytes_create",
+            "say bytes.create(2)".into(),
+            "[0, 0]\n".into(),
+        ),
+        (
+            "bytes_read_u8",
+            "say bytes.read_u8([7, 255], 1)".into(),
+            "255\n".into(),
+        ),
+        (
+            "bytes_read_u16_le",
+            "say bytes.read_u16_le([52, 18], 0)".into(),
+            "4660\n".into(),
+        ),
+        (
+            "bytes_read_u16_be",
+            "say bytes.read_u16_be([18, 52], 0)".into(),
+            "4660\n".into(),
+        ),
+        (
+            "bytes_read_u32_le",
+            "say bytes.read_u32_le([120, 86, 52, 18], 0)".into(),
+            "305419896\n".into(),
+        ),
+        (
+            "bytes_read_u32_be",
+            "say bytes.read_u32_be([18, 52, 86, 120], 0)".into(),
+            "305419896\n".into(),
+        ),
+        (
+            "bytes_read_u64_le",
+            "say bytes.read_u64_le([119, 102, 85, 68, 51, 34, 17, 0], 0)".into(),
+            "4822678189205111\n".into(),
+        ),
+        (
+            "bytes_read_u64_be",
+            "say bytes.read_u64_be([0, 17, 34, 51, 68, 85, 102, 119], 0)".into(),
+            "4822678189205111\n".into(),
+        ),
+        (
+            "bytes_write_u8",
+            "say bytes.write_u8([1, 2], 1, 255)".into(),
+            "[1, 255]\n".into(),
+        ),
+        (
+            "bytes_write_u16_le",
+            "say bytes.write_u16_le([0, 0], 0, 4660)".into(),
+            "[52, 18]\n".into(),
+        ),
+        (
+            "bytes_write_u16_be",
+            "say bytes.write_u16_be([0, 0], 0, 4660)".into(),
+            "[18, 52]\n".into(),
+        ),
+        (
+            "bytes_write_u32_le",
+            "say bytes.write_u32_le([0, 0, 0, 0], 0, 305419896)".into(),
+            "[120, 86, 52, 18]\n".into(),
+        ),
+        (
+            "bytes_write_u32_be",
+            "say bytes.write_u32_be([0, 0, 0, 0], 0, 305419896)".into(),
+            "[18, 52, 86, 120]\n".into(),
+        ),
+        (
+            "bytes_write_u64_le",
+            "say bytes.write_u64_le([0, 0, 0, 0, 0, 0, 0, 0], 0, 4822678189205111)".into(),
+            "[119, 102, 85, 68, 51, 34, 17, 0]\n".into(),
+        ),
+        (
+            "bytes_write_u64_be",
+            "say bytes.write_u64_be([0, 0, 0, 0, 0, 0, 0, 0], 0, 4822678189205111)".into(),
+            "[0, 17, 34, 51, 68, 85, 102, 119]\n".into(),
+        ),
+        (
             "base64_encode",
             r#"say base64.encode(bytes.from_text("hi"))"#.into(),
             "aGk=\n".into(),
