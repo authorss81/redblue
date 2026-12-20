@@ -59,7 +59,7 @@ of the unguarded spelling.
 | tests/terse_style_test.rs | +941, then +112 in resume round | 22 new Rust tests covering AST/bytecode/output equivalence, both formatting directions, idempotence, comments, identifier collisions, `let at …` index forms, `at`-rooted terse returns, `not <number>` spacing, mixed/malformed input refusals, grammar-production pinning and real CLI invocations. |
 | tests/doc_blocks_runs.txt | 7 lines changed | Re-pointed the seven `docs/GRAMMAR.md` RUNS entries to their current block opening lines after the grammar documentation grew by 19 lines. |
 | tests/doc_blocks_fragments.txt | 2 lines changed | Re-pointed the two `docs/GRAMMAR.md` FRAGMENT entries to their current block opening lines after the same documentation growth. |
-| tests/keyword_reservation_test.rs | +41 −2 | Added the `terse_assignment` conformance `Spec` for the §4.2 terse production (four accepted forms, two refused mixed delimiters), raised §4.2's expected production count from 1 to 2, and added `edge_terse_assignment_production_matches_its_conformance_entry`. |
+| tests/keyword_reservation_test.rs | +119 −1 | Added the `terse_assignment` conformance `Spec` for the §4.2 terse production (four accepted forms, two refused mixed delimiters), raised §4.2's expected production count from 1 to 2, and added three tests pinning the documented forms, the mixed-delimiter refusal, the doctored-grammar diagnostic and the orphan-entry diagnostic. |
 
 ## Tests added
 
@@ -87,6 +87,8 @@ of the unguarded spelling.
 | edge_terse_unary_assignment_operands_round_trip | Unary `-` and `!` operands on `let` assignments match English behavior and round-trip through terse formatting |
 | edge_terse_property_targets_with_mixed_delimiters_are_rejected | Failure assertion: `let rec.field to 1`, `let this.field to 1`, `set rec.field = 1` and `set this.field = 1` are clean parser errors and formatter refusals |
 | edge_terse_assignment_production_matches_its_conformance_entry | Grammar conformance: every documented `let ... =` alternative parses, mixed `let`/`set` delimiters are refused, and a doctored production literal with no exercising sample is reported |
+| edge_terse_assignment_removed_from_the_document_is_reported | Failure assertion: renaming the §4.2 terse production leaves the `terse_assignment` conformance entry orphaned and is reported |
+| edge_terse_assignment_refusals_hold_through_the_analyzer | Full front end: accepted terse forms survive the analyzer, malformed and mixed forms are refused |
 
 ### Edge-case matrix coverage
 
@@ -110,7 +112,7 @@ of the unguarded spelling.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test (full fast suite) | 1983 passed, 0 failed |
+| cargo test (full fast suite) | 1986 passed, 0 failed |
 | cargo test --lib | green |
 | cargo test --test keyword_reservation_test | green |
 | cargo test --test terse_style_test | green |
@@ -130,8 +132,10 @@ Added three tests: `edge_terse_assignment_production_matches_its_conformance_ent
 diagnostic) and `edge_terse_assignment_refusals_hold_through_the_analyzer`
 (accepted forms survive the analyzer; malformed/mixed forms are refused).
 Before the fix the five `grammar_conformance` tests failed; after it the whole
-`keyword_reservation_test` suite is green. The earlier resume round fixed
-`doc_blocks_test` and the one before added `terse_style_test`.
+`keyword_reservation_test` suite is green (all 50 tests in that file green).
+The earlier resume round fixed `doc_blocks_test` and the one before added
+`terse_style_test`. The gate's pre-fix fast-suite run totalled 1983 tests plus
+these 3 new ones, giving the 1986 total above.
 
 ## Invariants touched
 
