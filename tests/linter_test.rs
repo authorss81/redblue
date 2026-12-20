@@ -979,3 +979,39 @@ fn edge_the_two_lint_entry_points_report_the_same_file_the_same_way() {
         "both findings must reach the reader, not one of them: {stderr}"
     );
 }
+
+/// Contract clauses are executable code, so a name read only in a `needs` or
+/// `guarantees` clause is used, not an unused variable. A parameter used only
+/// by its precondition must not be reported either.
+#[test]
+fn edge_contract_clauses_mark_names_as_read() {
+    let parameter_only = "\
+to positive(x)
+    needs x > 0
+    say \"hi\"
+end
+positive(1)
+";
+    assert_eq!(
+        every_message(parameter_only),
+        Vec::<String>::new(),
+        "a parameter read only by its `needs` clause is used"
+    );
+
+    let globals = "\
+set upper to 10
+set lower to 0
+to bounded(x)
+    needs x < upper
+    set doubled to x * 2
+    give back doubled
+    guarantees result > lower
+end
+say bounded(5)
+";
+    assert_eq!(
+        warnings(globals),
+        Vec::<String>::new(),
+        "variables read only by a clause must not be reported unused"
+    );
+}

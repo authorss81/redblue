@@ -344,14 +344,18 @@ fn every_unimplemented_type_declaration_is_still_refused() {
     }
 }
 
-/// The `needs`, `gives` and `list` words are ordinary identifiers in the still
-/// refused forms, and the analyzer names the unknown variable; the type words
-/// `number`, `text`, `list`, `record`, `anything` remain usable as ordinary
-/// binding names.
+/// `needs` is a contract clause now, so `needs number` is refused for the
+/// unknown condition name `number`; `gives` and `list` remain ordinary
+/// identifiers the analyzer names. All three stay usable as binding names, and
+/// the type words `number`, `text`, `list`, `record`, `anything` remain usable
+/// as ordinary binding names as well.
 #[test]
 fn edge_needs_gives_and_list_of_are_ordinary_identifiers_the_analyzer_names() {
     for (source, named) in [
-        ("to f(a)\n    needs number\n    give back a\nend\n", "needs"),
+        (
+            "to f(a)\n    needs number\n    give back a\nend\n",
+            "number",
+        ),
         ("to f(a)\n    gives number\n    give back a\nend\n", "gives"),
         ("set numbers to list of number\n", "list"),
     ] {

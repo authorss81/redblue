@@ -761,6 +761,23 @@ impl Analyzer {
         self.deferred_depth -= 1;
     }
 
+    /// Declares `result` and analyzes a callable's `guarantees` clauses.
+    ///
+    /// Called after the body, because the VM evaluates the clauses in the frame
+    /// the body just ran in: a postcondition may name a binding the body
+    /// introduced, and the value the call answers with is in scope as `result`
+    /// — the VM binds it there immediately before the clauses run, which is what
+    /// makes `guarantees result is greater than 0` the canonical form.
+    fn declare_guarantees(&mut self, guarantees: &[Expr], span: &Span) {
+        if guarantees.is_empty() {
+            return;
+        }
+        self.declare("result");
+        for condition in guarantees {
+            self.analyze_expr(condition, span);
+        }
+    }
+
     /// Analyzes a body that runs only on some path: an `if` or `unless` branch,
     /// a loop body, a `try`, `catch` or `finally`, or a `test`.
     ///
@@ -1026,7 +1043,9 @@ impl Analyzer {
                         }
                     }
                 }
-                for condition in needs.iter().chain(guarantees.iter()) {
+                // The preconditions read only what is in scope before the body
+                // runs, so they are analyzed here.
+                for condition in needs.iter() {
                     self.analyze_expr(condition, &span);
                 }
                 // Every callable body pushes an entry: the annotated return
@@ -1040,6 +1059,14 @@ impl Analyzer {
                     .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
                 self.return_stack.push(return_entry);
                 self.analyze_deferred_body(body);
+                // The postconditions are analyzed *after* the body, because the
+                // VM evaluates them in the frame the body just ran in: a clause
+                // may name a binding the body introduced, and the value the
+                // call answers with is in scope as `result`. Analyzing them
+                // first refused `set y to x + 1` … `guarantees y > 0` with
+                // `Unknown variable 'y'` while the interpreter would have
+                // evaluated it happily.
+                self.declare_guarantees(guarantees, &span);
                 self.return_stack.pop();
                 self.pop_scope();
             }
@@ -1070,7 +1097,9 @@ impl Analyzer {
                         }
                     }
                 }
-                for condition in needs.iter().chain(guarantees.iter()) {
+                // The preconditions read only what is in scope before the body
+                // runs, so they are analyzed here.
+                for condition in needs.iter() {
                     self.analyze_expr(condition, &span);
                 }
                 // The same barrier as a function: an unannotated method body
@@ -1082,6 +1111,9 @@ impl Analyzer {
                     .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
                 self.return_stack.push(return_entry);
                 self.analyze_deferred_body(body);
+                // The postconditions see the body's bindings and `result`, for
+                // the same reason a function's do.
+                self.declare_guarantees(guarantees, &span);
                 self.return_stack.pop();
                 self.pop_scope();
             }

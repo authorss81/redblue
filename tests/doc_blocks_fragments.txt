@@ -6,33 +6,34 @@
 #
 # FORMAT
 #   <doc>:<line><TAB><reason>
-SPEC.md:146	excerpt - a catalogue of five refusals, one per line, each of which is a separate program that fails on purpose; run as one program it is neither a program nor a promise about a single outcome
-SPEC.md:215	excerpt - a declaration-refusal catalogue: `set numbers to list of number`, `record { x: number, y: number }` and `set Person to object` are declaration spellings the parser still refuses; `list of number` is a type only after an annotation's colon, never a declaration value, and each line fails on its own so the block is a catalogue rather than one program
-SPEC.md:246	excerpt - an "Explicit Types" illustration; `as number` is not a form the parser accepts, and the block above it says the same thing without it
-SPEC.md:257	excerpt - `value` is introduced by the prose about rebinding and bound nowhere in the block
-SPEC.md:265	excerpt - `new_value` is introduced by the prose and bound nowhere in the block
-SPEC.md:351	excerpt - a comparison catalogue: ten bare `if` headers, no bodies and no `end`; this is a table of spellings, not a program
-SPEC.md:368	excerpt - a boolean-operator catalogue: three bare `if` headers, no bodies and no `end`; the operators `and`, `or` and `not` are spelled correctly, only the statements around them are not there
-SPEC.md:376	excerpt - `name`, `x` and `y` are introduced by the prose about interpolation and bound nowhere in the block
-SPEC.md:383	excerpt - `person` and `point` are introduced by the prose about field access and bound nowhere in the block
-SPEC.md:397	excerpt - `items` and `words` are bound nowhere, and the closing `if "hello" is in words` has no body and no `end`. The `items at 0` and `length of items` forms this block documents are covered one at a time by tests/index_words_test.rs; the block as written is not a program
-SPEC.md:454	excerpt - placeholder bodies (`// statements`, `// then branch`) and an unbound `condition`
-SPEC.md:507	excerpt - `is_valid` is introduced by the prose about `unless` and bound nowhere in the block
-SPEC.md:515	excerpt - `items` is introduced by the prose about `for each ... in` and bound nowhere in the block
-SPEC.md:561	excerpt - `x` is introduced by the prose about `while` and bound nowhere in the block
-SPEC.md:569	excerpt - `x` is introduced by the prose about `repeat`/`until` and bound nowhere in the block
-SPEC.md:577	excerpt - `items` and `process` are bound nowhere in the block
-SPEC.md:614	excerpt - `names` and `record` are bound nowhere in the block
-SPEC.md:688	excerpt - placeholder body (`// parameters`) plus `default`, which the parser does not accept in a parameter list
-SPEC.md:716	excerpt - a type-annotated signature; `a as number` and `as number` are not forms the parser accepts
-SPEC.md:815	excerpt - `Employee extends Person` with no `Person` in the block; the parent is declared elsewhere
-SPEC.md:984	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
-SPEC.md:1112	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
-SPEC.md:1121	excerpt - `process` is bound nowhere in the block, and `files.open`/`files.close` are illustrative names
-SPEC.md:1211	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
-SPEC.md:1567	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
-SPEC.md:1870	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
-SPEC.md:2522	excerpt - `lock_path`, `records_path`, `link_path` and `status` are introduced by the prose about lock files and bound nowhere in the block. The behaviour is executed by tests/phase_203_sysmon_core_test.rs
+SPEC.md:148	excerpt - a catalogue of five refusals, one per line, each of which is a separate program that fails on purpose; run as one program it is neither a program nor a promise about a single outcome
+SPEC.md:217	excerpt - a declaration-refusal catalogue: `set numbers to list of number`, `record { x: number, y: number }` and `set Person to object` are declaration spellings the parser still refuses; `list of number` is a type only after an annotation's colon, never a declaration value, and each line fails on its own so the block is a catalogue rather than one program
+SPEC.md:248	excerpt - an "Explicit Types" illustration; `as number` is not a form the parser accepts, and the block above it says the same thing without it
+SPEC.md:259	excerpt - `value` is introduced by the prose about rebinding and bound nowhere in the block
+SPEC.md:267	excerpt - `new_value` is introduced by the prose and bound nowhere in the block
+SPEC.md:353	excerpt - a comparison catalogue: ten bare `if` headers, no bodies and no `end`; this is a table of spellings, not a program
+SPEC.md:370	excerpt - a boolean-operator catalogue: three bare `if` headers, no bodies and no `end`; the operators `and`, `or` and `not` are spelled correctly, only the statements around them are not there
+SPEC.md:378	excerpt - `name`, `x` and `y` are introduced by the prose about interpolation and bound nowhere in the block
+SPEC.md:385	excerpt - `person` and `point` are introduced by the prose about field access and bound nowhere in the block
+SPEC.md:399	excerpt - `items` and `words` are bound nowhere, and the closing `if "hello" is in words` has no body and no `end`. The `items at 0` and `length of items` forms this block documents are covered one at a time by tests/index_words_test.rs; the block as written is not a program
+SPEC.md:456	excerpt - placeholder bodies (`// statements`, `// then branch`) and an unbound `condition`
+SPEC.md:509	excerpt - `is_valid` is introduced by the prose about `unless` and bound nowhere in the block
+SPEC.md:517	excerpt - `items` is introduced by the prose about `for each ... in` and bound nowhere in the block
+SPEC.md:563	excerpt - `x` is introduced by the prose about `while` and bound nowhere in the block
+SPEC.md:571	excerpt - `x` is introduced by the prose about `repeat`/`until` and bound nowhere in the block
+SPEC.md:579	excerpt - `items` and `process` are bound nowhere in the block
+SPEC.md:616	excerpt - `names` and `record` are bound nowhere in the block
+SPEC.md:690	excerpt - placeholder body (`// parameters`) plus `default`, which the parser does not accept in a parameter list
+SPEC.md:718	excerpt - a type-annotated signature; `a as number` and `as number` are not forms the parser accepts
+SPEC.md:730	excerpt - a declaration-only illustration of the contract clauses; bytecode support for `needs`/`guarantees` is not implemented in this release, so `rb compile` refuses it and the block does not compile as a program. The behaviour is executed by tests/contract_test.rs
+SPEC.md:878	excerpt - `Employee extends Person` with no `Person` in the block; the parent is declared elsewhere
+SPEC.md:1047	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
+SPEC.md:1175	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
+SPEC.md:1184	excerpt - `process` is bound nowhere in the block, and `files.open`/`files.close` are illustrative names
+SPEC.md:1274	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
+SPEC.md:1630	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
+SPEC.md:1933	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
+SPEC.md:2585	excerpt - `lock_path`, `records_path`, `link_path` and `status` are introduced by the prose about lock files and bound nowhere in the block. The behaviour is executed by tests/phase_203_sysmon_core_test.rs
 PHILOSOPHY.md:9	excerpt - illustrative pseudo-English, not Redblue: `allow user to vote` and `user age` are not forms the parser accepts, and `user` is bound nowhere
 PHILOSOPHY.md:16	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: braces, `;` and `vote()` from another language
 PHILOSOPHY.md:142	excerpt - `temperature` is introduced by the prose about `else if` and bound nowhere in the block
@@ -41,5 +42,5 @@ PHILOSOPHY.md:177	excerpt - illustrative pseudo-code: `to calculate total(items)
 PHILOSOPHY.md:198	excerpt - `has purchase history`, `to can email others(message)` and `this purchase count` are not Redblue spellings; `to can email others` also has a placeholder body (`// Implementation`)
 PHILOSOPHY.md:228	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: `async`, `wait`, `parallel` and `until done`
 PHILOSOPHY.md:246	excerpt - `process` and `close connections` are bound nowhere in the block
-docs/GRAMMAR.md:606	excerpt - the guarded read is bound to `report`, but the third line reads `body`, which is bound nowhere. The first two lines are the forms this block documents
-docs/GRAMMAR.md:686	excerpt - `age` is bound in the preceding block and not in this one, so the two are one fragment written as two
+docs/GRAMMAR.md:624	excerpt - the guarded read is bound to `report`, but the third line reads `body`, which is bound nowhere. The first two lines are the forms this block documents
+docs/GRAMMAR.md:704	excerpt - `age` is bound in the preceding block and not in this one, so the two are one fragment written as two

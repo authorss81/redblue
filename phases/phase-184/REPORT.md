@@ -19,15 +19,43 @@ unknown variables.
 
 | File | Lines | What |
 |---|---|---|
-| src/parser.rs | +170 −15 | `Statement::Function`/`Statement::Method` carry `needs` and `guarantees` clauses; `parse_callable` lifts leading `needs` and trailing `guarantees` out of the body; `describe_expr` renders a clause for diagnostics |
-| src/value.rs | +28 −0 | `FunctionValue` stores the declaration's contract clauses (shared via `Arc`) with `with_contracts`, `needs` and `guarantees` accessors |
-| src/interpreter.rs | +64 −14 | `make_function_with_contracts`; `call_user_function` checks `needs` before the body and `guarantees` after every successful exit path, raising `ContractError: precondition/postcondition of '<fn>' failed: <condition>` |
-| src/analyzer.rs | +12 −4 | `needs`/`guarantees` expressions are analyzed in the callable's scope so parameters and captures resolve |
-| src/formatter.rs | +52 −13 | Formats `needs`/`guarantees` clauses around a callable body |
-| src/bytecode/codegen.rs | +14 −0 | Refuses contract clauses explicitly instead of silently dropping them (bytecode support is a follow-up) |
-| tests/formatter_test.rs | +34 −6 | Existing AST comparison covers the new clause fields |
+| src/parser.rs | +138 −7 | `Statement::Function`/`Statement::Method` carry `needs` and `guarantees` clauses; `parse_callable` lifts leading `needs` and trailing `guarantees` out of the body; `contract_clause_ahead` keeps `guarantees(1)` a call; `describe_expr` renders a clause for diagnostics |
+| src/value.rs | +26 −1 | `FunctionValue` stores the declaration's contract clauses (shared via `Arc`) with `with_contracts`, `needs` and `guarantees` accessors |
+| src/interpreter.rs | +90 −10 | `make_function_with_contracts`; `call_user_function` checks `needs` before the cache and the body, and `guarantees` (with `result` bound to the answered value) after every successful exit path, raising `ContractError: precondition/postcondition of '<fn>' failed: <condition>` |
+| src/analyzer.rs | +40 −6 | `needs` is analyzed before the body and `guarantees` after it (so a body local and `result` resolve), both in the callable's scope so parameters and captures resolve |
+| src/formatter.rs | +27 −2 | Formats `needs`/`guarantees` clauses around a callable body |
+| src/bytecode/codegen.rs | +18 −0 | Refuses contract clauses explicitly instead of silently dropping them (bytecode support is a follow-up) |
+| SPEC.md | +75 −6 | `## Functions` → `### Function Contracts`: clause position and ordering, frame visibility (`result`, body locals), error format, the contextual-keyword rule, `lru_cache` interaction; the keyword appendix now calls `needs`/`guarantees` contextual instead of ordinary identifiers |
+| docs/GRAMMAR.md | +36 −14 | §4.5 `function_decl` and §4.6 `method_decl` carry the clause productions; the stale "`needs` is an ordinary identifier" note is replaced by the contextual-keyword rule |
+| tests/keyword_reservation_test.rs | +12 −11 | The grammar-conformance table's `function_decl` and both `method_decl` entries follow the documented clauses: accepted samples exercise `needs` and `guarantees`, `to f(a) needs number` is no longer listed as refused because it now parses |
+| tests/doc_blocks_runs.txt / tests/doc_blocks_fragments.txt | ±93 entries | Every `SPEC.md` and `docs/GRAMMAR.md` block line re-pointed after the new section moved them; the new contract example is classified FRAGMENT with the reason that bytecode support for the clauses is not implemented |
+| tests/formatter_test.rs | +25 −2 | Existing AST comparison covers the new clause fields |
 | tests/bytecode_test.rs | +2 −0 | Existing `Statement::Function` constructor includes empty clause fields |
-| tests/contract_test.rs | +336 (new) | Precondition, postcondition, multi-clause, return-path, recursion, method, zero-arg, malformed-clause, failing-condition and formatter coverage |
+| tests/type_annotation_test.rs | +9 −5 | `needs` is a contract clause now, so the test pins that `needs number` names the unknown condition variable `number` while `gives`, `list` and all binding names keep their identifier behaviour |
+| tests/contract_test.rs | +665 −0 | Precondition, postcondition, multi-clause, return-path, recursion, method, zero-arg, malformed-clause, failing-condition, analysis-refusal, cache+contract and formatter coverage |
+
+## Review round 1
+
+| Finding | Fix |
+|---|---|
+| 1 (BLOCKER) `needs` skipped on an `lru_cache` hit | `call_user_function` no longer takes the pre-frame cache shortcut for a declaration that has a `needs` clause; after the frame is pushed the precondition is checked, and only then is the cache consulted. `edge_precondition_is_enforced_on_a_cache_hit` spends the budget the clause reads between two identical calls and requires the second to raise `ContractError`; `edge_cache_hit_with_a_satisfied_precondition_still_answers` keeps the hit path working. |
+| 2 (MAJOR) analyzer refused a body-local `guarantees` the VM accepts | `guarantees` is analyzed after `analyze_deferred_body(body)`, inside the same frame scope, and `result` is declared alongside it. `edge_guarantees_may_name_a_body_local` and `edge_guarantees_naming_a_body_local_can_fail` pin the agreement, and the canonical `guarantees result is greater than 0` is now expressible and tested by `guarantees_may_name_the_answered_value_as_result` (the VM binds `result` in the frame before the postcondition runs). |
+| 3 (MAJOR) SPEC.md / GRAMMAR.md drift | `SPEC.md` § Functions gains `### Function Contracts` and the keyword appendix now calls the two words contextual; `docs/GRAMMAR.md` §4.5 and §4.6 carry the productions and drop the stale "`needs` is an ordinary identifier" note. The two document-driven suites were kept green rather than skipped: `tests/keyword_reservation_test.rs`'s conformance samples now exercise `needs`/`guarantees`, and `tests/doc_blocks_runs.txt` / `tests/doc_blocks_fragments.txt` are re-pointed at the moved blocks with the new example classified FRAGMENT because the bytecode compiler refuses contracts. |
+| 4 (MAJOR) `guarantees(1)` in a body rewritten into a postcondition | `contract_clause_ahead` requires the word not to be followed by `(`; `parse_contract_clauses` and `parse_contract_body` both use it. `edge_callable_named_guarantees_is_not_read_as_a_clause` declares `to guarantees(x)` and calls it from a body statement. |
+| 5 (MAJOR) block-depth accounting after `parse_callable` switched to `parse_contract_body` | Checked: `parse_block_body` never called `enter_block` (it is unchanged from the parent commit); the budget is claimed in `parse_statement` via `opens_block`, which lists `TokenKind::To`. `parse_contract_body`'s doc now says so, and `edge_contract_body_respects_the_block_nesting_limit` nests real `to` declarations past `MAX_BLOCK_DEPTH` and requires the parser's `Blocks nest more than 64 levels deep` error. |
+| 6 (MINOR) formatter emits a comment above the body's last statement below the `guarantees` lines | Deferred — recorded in `FINDINGS.md`. |
+| 7 (MINOR) contract error span points at the last body statement, not the clause | Deferred — `Expr` carries no span outside `Variable`, so this needs a clause-level span carried through the AST; recorded in `FINDINGS.md`. |
+
+## Review round 2
+
+| Finding | Fix |
+|---|---|
+| 1 (MAJOR) linter did not walk `needs`/`guarantees` expressions | `Linter::analyze_callable` now receives both clause slices and walks them inside the callable's scope: `needs` before the body and `guarantees` after it, alongside parameters and body locals. Both `Statement::Function` and `Statement::Method` bind and pass the clauses; `Expr::FunctionLiteral` passes empty slices. `edge_contract_clauses_mark_names_as_read` pins a global read only by each clause kind and a parameter read only by a precondition. |
+| 2 (MINOR) `contract_clause_ahead` exempted only `(` | `contract_clause_ahead` now also exempts `Dot` and `LeftBracket`, so property/index statements on a value named `needs`/`guarantees` stay in the body instead of becoming clauses. `edge_callable_named_guarantees_may_be_used_with_postfix_operators` pins `guarantees.foo()` and `guarantees[0]` as statements, including a trailing one. |
+| 3 (MINOR) coverage expression walk | Not a defect in this tree: `src/testing/coverage.rs` has no expression walk. `visit_statement` records statement spans only, and `Statement::Function`/`Statement::Method` recurse into body statements. Contract clauses are `Expr`s, not statements, so there is no expression walk to chain them through and no statement line is skipped. No code change. |
+| 4 (MINOR) formatter moves comments around contract clauses | `Parser` records each clause head's source line in parse order (`contract_clause_lines()`); `Formatter` consumes those lines in `format_contract_body`, emits preceding comments before each clause, advances `last_line`, writes a trailing comment on the clause line, and flushes comments between the last clause and `end`. `edge_formatter_keeps_comments_around_contract_clauses` pins leading, trailing, between-body-and-postcondition and before-`end` comments plus idempotency. |
+| 5 (MINOR) contract error span points into the body | `FunctionValue` stores the declaration span (`with_contract_span` builder), `make_function_with_contracts` receives it from function/method declarations, and `check_contracts` reports both precondition and postcondition failures at the callable declaration instead of the last executed body statement. `edge_contract_failure_points_at_the_declaration` pins both failure kinds. |
+| 6 (STYLE) stale `parse_callable` doc on `parse_contract_clauses` | Removed the stray first sentence from `parse_contract_clauses` and restored it on `parse_callable`. |
 
 ## Tests added
 
@@ -43,7 +71,22 @@ unknown variables.
 | edge_method_contracts | method declarations with contracts |
 | edge_malformed_contract_clause_is_refused | malformed input; missing condition is a parser error, not a panic |
 | edge_contract_condition_runtime_failure_is_clean | failing condition expression is a clean runtime error |
+| edge_contract_condition_unknown_variable_is_refused_by_the_analyzer | failure assertion; unknown condition name is an analyzer error |
+| edge_failed_precondition_leaves_later_calls_working | failure path unwinds cleanly and later valid calls succeed |
+| method_guarantees_violation_reports_postcondition | failure assertion; method postcondition text on return |
+| edge_malformed_guarantees_clause_is_refused | malformed input; empty `guarantees` clause is a parser error |
 | edge_formatter_preserves_contract_clauses | formatter preserves both clause kinds and is idempotent |
+| edge_precondition_is_enforced_on_a_cache_hit | failure assertion; a `needs` clause that reads state outside the frame still fails on an `lru_cache` hit |
+| edge_cache_hit_with_a_satisfied_precondition_still_answers | a cache hit still answers from memory when the precondition holds, and counts one body run |
+| edge_guarantees_may_name_a_body_local | analyzer and VM agree that a postcondition reads the frame the body ran in |
+| edge_guarantees_naming_a_body_local_can_fail | failure assertion; the body-local postcondition is really evaluated |
+| guarantees_may_name_the_answered_value_as_result | `result` is bound to the answered value; both the passing and failing sides are checked |
+| edge_callable_named_guarantees_is_not_read_as_a_clause | contextual keyword; a callable named `guarantees` and a bare `guarantees(x)` body statement keep their meaning |
+| edge_callable_named_guarantees_may_be_used_with_postfix_operators | contextual keyword; method call and index statements on a value named `guarantees`, including trailing expression statements |
+| edge_contract_body_respects_the_block_nesting_limit | malformed input / resource; nesting real `to` declarations past `MAX_BLOCK_DEPTH` is the parser's clean error |
+| edge_contract_clauses_mark_names_as_read | linter; globals and parameters read only inside `needs`/`guarantees` are not reported unused |
+| edge_formatter_keeps_comments_around_contract_clauses | formatter; comments before, trailing and between clauses and body stay on their lines, idempotent |
+| edge_contract_failure_points_at_the_declaration | failure assertion; pre- and postcondition failures report the callable declaration span |
 
 ## Edge-case matrix
 
@@ -67,11 +110,23 @@ unknown variables.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
+| cargo test | 4079 passed, 0 failed (round-1 full gate; see count note below) |
 | cargo test --lib | 886 passed, 0 failed |
-| cargo test --test contract_test | 11 passed, 0 failed |
+| cargo test --test type_annotation_test | 18 passed, 0 failed |
+| cargo test --test contract_test | 25 passed, 0 failed |
+| cargo test --test linter_test | 54 passed, 0 failed |
 | cargo test --test formatter_test | 77 passed, 0 failed |
+| cargo test --test coverage_test | 24 passed, 0 failed |
 | cargo test --test bytecode_test | 51 passed, 0 failed |
+| cargo test --test doc_blocks_test | 30 passed, 0 failed |
+| cargo test --test keyword_reservation_test | 47 passed, 0 failed |
+| cargo test --test doc_test | 185 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-184" | pass (preflight clean; build gates skipped) |
+
+The `cargo test` line is the 4079 the round-1 full gate measured on this tree.
+Review round 2 adds three tests to `tests/contract_test.rs` (22 → 25) and one to
+`tests/linter_test.rs`, so the dispatcher's full gate re-measures should read
+4083. The targeted rows above were run on the round-2 tree.
 
 ## Invariants touched
 
@@ -80,7 +135,10 @@ unknown variables.
   `ContractError:` message prefix.
 - Existing `.rb` programs without contracts parse and behave identically; the
   `.rbc` bytecode format and existing bytecode output are unchanged.
-- No existing test was weakened or skipped.
+- The existing type-annotation test was updated, not weakened: it still asserts
+  that binding and reading `needs`, `gives` and `list` works as ordinary names,
+  and now pins the analysed refusal that `needs number` names `number` because
+  `needs` introduces a contract condition. No test was deleted or skipped.
 
 ## Known gaps / follow-ups
 
@@ -91,3 +149,6 @@ unknown variables.
   scope.
 - Function literals do not yet accept contract clauses; only named functions and
   methods do.
+- Contract failures point at the callable's declaration line rather than at the
+  exact `needs`/`guarantees` clause line; carrying a clause-level span through
+  the AST is left for a follow-up.

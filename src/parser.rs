@@ -685,6 +685,9 @@ pub struct Parser {
     interp_depth: Rc<Cell<usize>>,
     /// The gradual type annotations read so far, in source order.
     annotations: Vec<Annotation>,
+    /// The source line of each `needs`/`guarantees` clause head, in the order
+    /// the parser read them.
+    contract_clause_lines: Vec<usize>,
 }
 
 impl Parser {
@@ -696,6 +699,7 @@ impl Parser {
             block_depth: 0,
             interp_depth: Rc::new(Cell::new(0)),
             annotations: Vec::new(),
+            contract_clause_lines: Vec::new(),
         }
     }
 
@@ -2427,15 +2431,15 @@ impl Parser {
             .unwrap_or(0)
     }
 
-    /// Parses the shared tail of `to name(...)` and `to can name(...)`: the
-    /// name, the parameter list, the body, and the closing `end`.
-    /// Parses the `needs <cond>` / `guarantees <cond>` clauses that begin a
-    /// callable declaration. The clause keyword is contextual rather than a
-    /// lexer keyword, so it is matched by name at a statement position.
+    /// The `needs <cond>` / `guarantees <cond>` clauses that begin a callable
+    /// declaration. The clause keyword is contextual rather than a lexer
+    /// keyword, so it is matched by name at a statement position.
     fn parse_contract_clauses(&mut self, keyword: &str) -> Result<Vec<Expr>> {
         let mut clauses = Vec::new();
         self.skip_newlines();
-        while self.is_word_ahead(0, keyword) {
+        while self.contract_clause_ahead(keyword) {
+            let line = self.span().line;
+            self.contract_clause_lines.push(line);
             self.advance();
             clauses.push(self.parse_expression()?);
             self.skip_newlines();
@@ -2443,14 +2447,49 @@ impl Parser {
         Ok(clauses)
     }
 
+    /// The line of each contract clause head in source order, for tooling that
+    /// needs to keep comments and diagnostics attached to the clause line.
+    pub fn contract_clause_lines(&self) -> &[usize] {
+        &self.contract_clause_lines
+    }
+
+    /// Whether the next token is the contract word `keyword` written as a clause
+    /// head rather than as a name.
+    ///
+    /// `needs` and `guarantees` are contextual, not reserved: they are ordinary
+    /// identifiers everywhere else, so `to guarantees(x)` declares a function
+    /// called `guarantees` and a body statement `guarantees(1)` calls it. A
+    /// clause is the word followed by its condition, and a condition written
+    /// with a leading `(` is indistinguishable from an argument list on the same
+    /// line — so `guarantees(1)` stays the call it looks like instead of being
+    /// silently rewritten into a postcondition, and a clause that has to
+    /// parenthesise writes the bracket inside the condition (`guarantees not
+    /// (x)`) or names the value first. For the same reason a word followed by
+    /// `.` or `[` is a property/index expression on a value named `guarantees`,
+    /// not a postcondition.
+    fn contract_clause_ahead(&self, keyword: &str) -> bool {
+        self.is_word_ahead(0, keyword)
+            && !matches!(
+                self.tokens.get(self.pos + 1).map(|token| &token.kind),
+                Some(TokenKind::LeftParen | TokenKind::Dot | TokenKind::LeftBracket)
+            )
+    }
+
     /// Parses a callable body, stopping before the trailing `guarantees`
     /// clauses so [`Parser::parse_callable`] can lift them out of the body.
+    ///
+    /// The body is parsed as statements, so it claims the same block budget as
+    /// every other `... end` form: [`Parser::parse_statement`] enters the block
+    /// for the `to` keyword itself — see [`Parser::opens_block`], which lists
+    /// `to` — and that is what bounds nesting at [`MAX_BLOCK_DEPTH`]. This
+    /// function does not enter one of its own, exactly as
+    /// [`Parser::parse_block_body`] does not.
     fn parse_contract_body(&mut self) -> Result<Vec<Stmt>> {
         self.skip_newlines();
         let mut body = Vec::new();
         while self.current().map(|t| &t.kind) != Some(&TokenKind::End)
             && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
-            && !self.is_word_ahead(0, "guarantees")
+            && !self.contract_clause_ahead("guarantees")
         {
             if let Some(stmt) = self.parse_statement()? {
                 body.push(stmt);
@@ -2460,6 +2499,8 @@ impl Parser {
         Ok(body)
     }
 
+    /// Parses the shared tail of `to name(...)` and `to can name(...)`: the
+    /// name, the parameter list, the body, and the closing `end`.
     fn parse_callable(&mut self, owner: Option<Span>) -> Result<ParsedCallable> {
         let name = match self.current() {
             Some(Token {

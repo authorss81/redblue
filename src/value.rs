@@ -122,6 +122,10 @@ pub struct FunctionValue {
     /// declaration wrote, checked on every call.
     needs: Arc<Vec<Expr>>,
     guarantees: Arc<Vec<Expr>>,
+    /// Where the declaration that carries these clauses was written, so a
+    /// clause failure points at the callable rather than at whatever body
+    /// statement happened to run last.
+    declaration_span: Span,
 }
 
 /// The next identity [`FunctionValue::new`] hands out.
@@ -149,6 +153,7 @@ impl FunctionValue {
             cache: Arc::new(OnceLock::new()),
             needs: Arc::new(Vec::new()),
             guarantees: Arc::new(Vec::new()),
+            declaration_span: Span::unknown(),
         }
     }
 
@@ -159,6 +164,17 @@ impl FunctionValue {
             guarantees: Arc::new(guarantees),
             ..self
         }
+    }
+
+    /// Records where the declaration carrying the contract clauses was written.
+    pub fn with_contract_span(mut self, span: Span) -> Self {
+        self.declaration_span = span;
+        self
+    }
+
+    /// The span of the declaration that carries these contract clauses.
+    pub fn declaration_span(&self) -> Span {
+        self.declaration_span
     }
 
     /// The `needs` preconditions, in the order they were written.

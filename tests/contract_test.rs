@@ -326,6 +326,99 @@ compare(\"not a number\")
     );
 }
 
+/// A condition that names an unknown variable is refused by the analyzer in
+/// the callable's scope rather than reaching the VM.
+#[test]
+fn edge_contract_condition_unknown_variable_is_refused_by_the_analyzer() {
+    let error = run_source_value(
+        "\
+to positive(x)
+    needs limit > 0
+    give back x
+end
+positive(1)
+",
+    )
+    .expect_err("an unknown variable in a contract condition must be refused");
+    assert!(
+        matches!(error, Error::Analyzer(_, _)),
+        "an unknown condition name must be an analyzer error, got: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("Unknown variable 'limit'"),
+        "the refusal must name the unknown variable, got: {error}"
+    );
+}
+
+/// A failed precondition unwinds cleanly: a later call with a satisfying
+/// argument still runs and returns its value.
+#[test]
+fn edge_failed_precondition_leaves_later_calls_working() {
+    let source = "\
+to halve(x)
+    needs x >= 0
+    give back x / 2
+end
+set caught to no
+try
+    halve(-4)
+catch error
+    set caught to yes
+end
+expect caught to be yes
+halve(8)
+";
+    let result = run_source_value(source).expect("the later valid call should succeed");
+    assert_eq!(result, Value::Number(4.0));
+}
+
+/// A method's postcondition is checked on return and reports its condition
+/// text, exactly like a function's.
+#[test]
+fn method_guarantees_violation_reports_postcondition() {
+    let message = contract_error(
+        "\
+object Counter
+    has value default 0
+    to can add(amount)
+        set this.value to this.value + amount
+        give back this.value
+        guarantees amount > 0
+    end
+end
+Counter.add(0)
+",
+    );
+    assert!(
+        message.contains("ContractError") && message.contains("postcondition"),
+        "a method postcondition failure must name ContractError and postcondition, got: {message}"
+    );
+    assert!(
+        message.contains("add") && message.contains("amount > 0"),
+        "a method postcondition failure must name the method and condition, got: {message}"
+    );
+}
+
+/// A `guarantees` clause with no condition is a parser error rather than a
+/// panic, just like an empty `needs` clause.
+#[test]
+fn edge_malformed_guarantees_clause_is_refused() {
+    let error = run_source_value(
+        "\
+to broken(x)
+    give back x
+    guarantees
+end
+broken(1)
+",
+    )
+    .expect_err("an empty guarantees clause must be rejected");
+    assert!(
+        matches!(error, Error::Parser(_, _)),
+        "an empty guarantees clause should be a parser error, got: {error:?}"
+    );
+}
+
 /// The formatter preserves contract clauses and stays idempotent on them.
 #[test]
 fn edge_formatter_preserves_contract_clauses() {
@@ -349,4 +442,305 @@ end
     let again =
         redblue::formatter::format(&formatted).expect("formatted contract source should reparse");
     assert_eq!(again, formatted, "formatting contracts must be idempotent");
+}
+
+// ---------------------------------------------------------------------------
+// Contracts and the `lru_cache` decorator
+// ---------------------------------------------------------------------------
+
+/// A `needs` clause is enforced on a cache hit as well. The clause may name
+/// state outside the frame, so a remembered answer is not a licence to skip the
+/// caller's obligation: `spend(5)` twice must fail the second time, once the
+/// budget the clause reads has been spent.
+#[test]
+fn edge_precondition_is_enforced_on_a_cache_hit() {
+    let message = contract_error(
+        "\
+set budget to 1
+lru_cache(8) to spend(x)
+    needs budget is greater than 0
+    set budget to budget - 1
+    give back x
+end
+set first to spend(5)
+expect first to be 5
+spend(5)
+",
+    );
+    assert!(
+        message.contains("precondition"),
+        "a spent budget must fail the precondition even on a cache hit, got: {message}"
+    );
+    assert!(
+        message.contains("budget > 0"),
+        "the failure must carry the clause text, got: {message}"
+    );
+}
+
+/// A cache hit for a declaration with a satisfying precondition still answers
+/// from memory, and the postcondition is not re-run against a body that did not
+/// execute.
+#[test]
+fn edge_cache_hit_with_a_satisfied_precondition_still_answers() {
+    let result = run_source_value(
+        "\
+set calls to 0
+lru_cache(8) to cached(x)
+    needs x >= 0
+    set calls to calls + 1
+    give back x + 1
+end
+set first to cached(2)
+set second to cached(2)
+expect calls to be 1
+first + second
+",
+    )
+    .expect("a satisfying precondition must let a cache hit through");
+
+    assert_eq!(result, Value::Number(6.0));
+}
+
+// ---------------------------------------------------------------------------
+// Postconditions read the frame the body ran in
+// ---------------------------------------------------------------------------
+
+/// The analyzer and the VM agree that a `guarantees` clause reads the frame the
+/// body ran in, so a clause may name a binding the body introduced.
+#[test]
+fn edge_guarantees_may_name_a_body_local() {
+    let result = run_source_value(
+        "\
+to bump(x)
+    set y to x + 1
+    give back y
+    guarantees y is greater than 0
+end
+bump(4)
+",
+    )
+    .expect("a postcondition naming a body local must be analyzed and evaluated");
+
+    assert_eq!(result, Value::Number(5.0));
+}
+
+/// A postcondition naming a body local is really evaluated against that local,
+/// so an unsatisfied one fails with the clause text.
+#[test]
+fn edge_guarantees_naming_a_body_local_can_fail() {
+    let message = contract_error(
+        "\
+to shrink(x)
+    set y to x - 10
+    give back y
+    guarantees y is greater than 0
+end
+shrink(4)
+",
+    );
+    assert!(
+        message.contains("postcondition") && message.contains("y > 0"),
+        "a body-local postcondition must be evaluated, got: {message}"
+    );
+}
+
+/// The value the call answers with is in scope as `result`, so the canonical
+/// `guarantees result is greater than 0` is expressible.
+#[test]
+fn guarantees_may_name_the_answered_value_as_result() {
+    let result = run_source_value(
+        "\
+to double(x)
+    give back x * 2
+    guarantees result is greater than 0
+end
+double(3)
+",
+    )
+    .expect("`result` must be bound to the answered value");
+
+    assert_eq!(result, Value::Number(6.0));
+
+    let message = contract_error(
+        "\
+to negate(x)
+    give back 0 - x
+    guarantees result is greater than 0
+end
+negate(3)
+",
+    );
+    assert!(
+        message.contains("postcondition") && message.contains("result > 0"),
+        "a failing `result` postcondition must be reported, got: {message}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The clause words stay ordinary names
+// ---------------------------------------------------------------------------
+
+/// `guarantees` is not reserved: a callable may be named `guarantees`, and a
+/// body statement that calls it stays a call rather than being rewritten into a
+/// postcondition that drops it.
+#[test]
+fn edge_callable_named_guarantees_is_not_read_as_a_clause() {
+    run_source_value(
+        "\
+set calls to 0
+to guarantees(x)
+    set calls to calls + 1
+    give back x + 1
+end
+to use(x)
+    guarantees(x)
+    give back x
+end
+expect use(3) to be 3
+expect calls to be 1
+",
+    )
+    .expect("a call to a callable named guarantees must run");
+}
+
+/// A body whose last statement is a property/index expression on a variable
+/// named `guarantees` stays an expression statement, not a postcondition.
+#[test]
+fn edge_callable_named_guarantees_may_be_used_with_postfix_operators() {
+    let method_call = "\
+object guarantees
+    to can foo()
+        give back 7
+    end
+end
+to call()
+    set seen to 0
+    guarantees.foo()
+    give back seen + 1
+end
+call()
+";
+    assert_eq!(
+        run_source_value(method_call).expect("a method call on `guarantees` must run"),
+        Value::Number(1.0)
+    );
+
+    let indexed = "\
+set guarantees to [9]
+to pick()
+    give back guarantees[0]
+end
+pick()
+";
+    assert_eq!(
+        run_source_value(indexed).expect("an index expression on `guarantees` must run"),
+        Value::Number(9.0)
+    );
+
+    let last_statement = "\
+object guarantees
+    to can foo()
+        give back 7
+    end
+end
+to tail()
+    guarantees.foo()
+end
+tail()
+";
+    assert_eq!(
+        run_source_value(last_statement)
+            .expect("a trailing expression statement on `guarantees` must stay in the body"),
+        Value::Number(7.0)
+    );
+}
+
+/// Comments around contract clauses stay attached to the line they were
+/// written on: trailing a clause, between clauses and the body, and after the
+/// last clause before `end`.
+#[test]
+fn edge_formatter_keeps_comments_around_contract_clauses() {
+    let source = "\
+to checked(x) // declaration
+    // before the precondition
+    needs x > 0 // positive input
+    // about the body
+    give back x
+    // about the postcondition
+    guarantees result > 0 // still positive
+    // after the postcondition
+end
+";
+    let formatted =
+        redblue::formatter::format(source).expect("contract source should format cleanly");
+    assert_eq!(
+        formatted, source,
+        "comments around contract clauses must stay on their own lines"
+    );
+    let again =
+        redblue::formatter::format(&formatted).expect("formatted contract source should reparse");
+    assert_eq!(again, formatted, "formatting contracts must be idempotent");
+}
+
+/// A contract failure points at the callable's declaration rather than at the
+/// last body statement the interpreter happened to execute.
+#[test]
+fn edge_contract_failure_points_at_the_declaration() {
+    let pre = run_source_value(
+        "\
+to positive(x)
+    needs x > 0
+    give back x
+end
+positive(0)
+",
+    )
+    .expect_err("a precondition failure must be reported");
+    assert_eq!(
+        pre.span().map(|span| span.line),
+        Some(1),
+        "a precondition failure must point at the declaration, got: {pre:?}"
+    );
+
+    let post = run_source_value(
+        "\
+to small(x)
+    give back x * 2
+    guarantees result > 100
+end
+small(1)
+",
+    )
+    .expect_err("a postcondition failure must be reported");
+    assert_eq!(
+        post.span().map(|span| span.line),
+        Some(1),
+        "a postcondition failure must point at the declaration, not a body line, got: {post:?}"
+    );
+}
+
+/// A callable body claims the same block budget as every other `... end` form,
+/// so nesting `to` declarations past the limit is the parser's own clean error
+/// rather than a stack overflow.
+#[test]
+fn edge_contract_body_respects_the_block_nesting_limit() {
+    let depth = redblue::parser::MAX_BLOCK_DEPTH + 2;
+    let mut source = String::new();
+    for index in 0..depth {
+        source.push_str(&format!("to nested{index}()\n"));
+    }
+    source.push_str("    give back 1\n");
+    for _ in 0..depth {
+        source.push_str("end\n");
+    }
+
+    let error = run_source_value(&source).expect_err("nesting past the limit must be refused");
+    assert!(
+        matches!(error, Error::Parser(_, _)),
+        "past MAX_BLOCK_DEPTH must be a parser error, got: {error:?}"
+    );
+    assert!(
+        error.to_string().contains("Blocks nest more than"),
+        "the refusal must be the block-depth limit, got: {error}"
+    );
 }
