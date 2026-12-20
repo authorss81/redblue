@@ -201,9 +201,16 @@ number`; the analyzer checks the obvious contradictions and stays silent about
 the unknown, so an unannotated program behaves exactly as before. A generic
 instantiation is checked by name, by the number of arguments, and argument by
 argument all the way down, so `stack of text` is not a `stack of number` and
-`pair of number` is not a `pair of number and text`. See "Explicit
-Types" and "Type Annotations" below, and `docs/GRAMMAR.md` §2, where the
-declaration forms still marked Not Implemented are the ones refused here.
+`pair of number` is not a `pair of number and text`. A generic instantiation is
+nominal: no concrete runtime value inhabits it, so `set s : stack of number to
+[1, 2]` and `set s : stack of number to 1` are analyzer errors, while an
+unannotated expression (the gradual unknown) stays accepted. `and` joins the
+arguments of the outermost instantiation, so `pair of stack of number and text`
+is a pair of a stack of number and the text; a nested instantiation that needs
+arguments of its own is grouped in parentheses, as in `pair of (stack of number
+and text) and text`. See "Explicit Types" and "Type Annotations" below, and
+`docs/GRAMMAR.md` §2, where the declaration forms still marked Not Implemented
+are the ones refused here.
 
 Each declaration below stays refused:
 

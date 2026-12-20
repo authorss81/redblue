@@ -318,10 +318,18 @@ fn every_unimplemented_type_declaration_is_still_refused() {
             "set x : record of { x: number } to 1\n",
             "record type annotation",
         ),
+        (
+            "set x : record of number to 1\n",
+            "record type annotation without fields",
+        ),
         ("set x : object to 1\n", "object type annotation"),
         (
             "set x : function to number to 1\n",
             "function type annotation",
+        ),
+        (
+            "set x : function of number to 1\n",
+            "function type annotation with `of`",
         ),
         ("set x : banana to 1\n", "unknown type name"),
         ("set x to 10 as number\n", "`as` annotation spelling"),

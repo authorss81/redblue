@@ -171,18 +171,34 @@ richer type expressions in the second half of the block (`record of`, `object`,
 ```
 // Implemented. `anything` is the gradual unknown — a value whose type the
 // analyzer does not know is accepted wherever an annotation is checked — and
-// `A or B` is how an optional value is written.
+// `A or B` is how an optional value is written. Parentheses group a type back
+// into one operand, as in `list of (number or text)`.
 type_expression  = union_type
 union_type       = primitive_type { 'or' primitive_type }
 primitive_type   = 'number' | 'text' | 'yes/no' | 'nothing' | 'anything'
                  | list_type | generic_type
+                 | '(' type_expression ')'
 list_type        = 'list of' primitive_type
-// Implemented. A generic instantiation names the type and its arguments, which
-// the analyzer checks pairwise: `stack of number` is not a `stack of text`, and
-// `pair of number` is not a `pair of number and text`. Each argument is a
-// primary type, so `stack of number or nothing` is an optional stack, the same
-// reading `list of` has.
-generic_type     = identifier 'of' primitive_type { 'and' primitive_type }
+// Implemented. A generic instantiation names the type and its arguments. The
+// name is any identifier except number, text, anything, list, record, function.
+// Arguments are checked pairwise: stack of number is not stack of text, and
+// pair of number is not pair of number and text. It is nominal: no concrete
+// runtime value inhabits it, so `set s : stack of number to [1, 2]` is an
+// analyzer error, while an unannotated expression stays accepted. Each argument
+// is a generic_argument, so `and` binds to the outermost generic: `pair of
+// stack of number and text` is a pair of a stack of number and the text, and
+// `triple of number and stack of text and yes/no` is a triple of number, a
+// stack of text and yes/no. A nested instantiation that needs its own `and`
+// list or union is grouped in parentheses: `pair of (stack of number and text)
+// and text`.
+generic_type     = identifier 'of' generic_argument { 'and' generic_argument }
+// Implemented. One argument of a generic instantiation. A bare nested
+// instantiation takes exactly one argument of its own — the next `and`
+// belongs to the enclosing generic — and `list of` reads its element here too,
+// so `stack of number or nothing` stays an optional stack.
+generic_argument = 'number' | 'text' | 'yes/no' | 'nothing' | 'anything'
+                 | 'list of' generic_argument | identifier 'of' generic_argument
+                 | '(' type_expression ')'
 
 // NOT IMPLEMENTED. The `record of { … }` type is still refused: the parser
 // reads no record type, so it is kept here as the shape a future implementation

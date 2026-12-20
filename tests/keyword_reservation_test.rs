@@ -1225,6 +1225,7 @@ mod grammar_conformance {
             "set x : nothing to 1\n",
             "set x : anything to 1\n",
             "set x : list of number to 1\n",
+            "set x : (number or text) to 1\n",
         ],
         refused: &[],
     },
@@ -1240,7 +1241,10 @@ mod grammar_conformance {
         rhs_contains: "",
         kind: Kind::NotImplemented,
         accepted: &[],
-        refused: &["set x : record of { a: number } to 1\n"],
+        refused: &[
+            "set x : record of { a: number } to 1\n",
+            "set x : record of number to 1\n",
+        ],
     },
     Spec {
         name: "type_field",
@@ -1267,6 +1271,7 @@ mod grammar_conformance {
         refused: &[
             "set x : function to number to 1\n",
             "set x : function(number) to number to 1\n",
+            "set x : function of number to 1\n",
         ],
     },
     Spec {
@@ -1276,8 +1281,32 @@ mod grammar_conformance {
         accepted: &[
             "to f(s : stack of number)\n    set t : stack of number to s\nend\n",
             "to f(p : pair of text and number)\n    set q : pair of text and number to p\nend\n",
+            "to f(p : pair of stack of number and text)\n    set q : pair of stack of number and text to p\nend\n",
+            "to f(p : pair of (stack of number and text) and text)\n    set q : pair of (stack of number and text) and text to p\nend\n",
         ],
-        refused: &["set x : stack of to 1\n"],
+        refused: &[
+            "set x : stack of to 1\n",
+            "set x : stack of number and to 1\n",
+            "set x : list of number and text to 1\n",
+        ],
+    },
+    Spec {
+        name: "generic_argument",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "set x : stack of number to 1\n",
+            "set x : stack of text to 1\n",
+            "set x : stack of yes/no to 1\n",
+            "set x : stack of nothing to 1\n",
+            "set x : stack of anything to 1\n",
+            "set x : stack of list of number to 1\n",
+            "set x : stack of (number or text) to 1\n",
+        ],
+        refused: &[
+            "set x : stack of (number to 1\n",
+            "set x : stack of to 1\n",
+        ],
     },
     // §3.1 Module
     Spec {
@@ -2968,9 +2997,9 @@ mod grammar_conformance {
         }
 
         assert_eq!(
-            checked, 16,
-            "checked {} Not Implemented sample(s); the conformance table carries 16, so the \
-         report's evidence line must say 16",
+            checked, 18,
+            "checked {} Not Implemented sample(s); the conformance table carries 18, so the \
+         report's evidence line must say 18",
             checked
         );
     }
@@ -3251,7 +3280,7 @@ mod grammar_conformance {
         ("1.3", 1),
         ("1.4", 10),
         ("1.5", 18),
-        ("2.1", 9),
+        ("2.1", 10),
         ("3.1", 3),
         ("3.2", 1),
         ("4.1", 3),

@@ -490,6 +490,12 @@ pub enum TypeExpr {
     /// `stack of number` — a generic instantiation: the type name a program
     /// chose and the argument types it was instantiated with, left to right.
     /// `pair of text and number` carries two arguments.
+    ///
+    /// A generic instantiation is nominal: it is related only to another
+    /// instantiation of the same name and arity, never to a concrete runtime
+    /// type such as `list of number` or `number`, so no concrete runtime value
+    /// inhabits it. An unannotated expression is the gradual unknown
+    /// (`Anything`) and is still accepted silently.
     Generic(String, Vec<TypeExpr>),
     /// `A or B` — a union, which is how an optional value is written: `text or
     /// nothing`.
@@ -499,28 +505,78 @@ pub enum TypeExpr {
 impl TypeExpr {
     /// The English spelling a diagnostic shows, which is also the formatter's:
     /// every word here is one a program writes.
+    ///
+    /// Parentheses appear wherever the bare spelling would read differently:
+    /// a nested instantiation with more than one argument, a union written as
+    /// a generic argument or as a `list of` element, a union nested inside
+    /// another union's member, and every argument or element of those.
+    /// Describing a tree and re-parsing the description therefore always gives
+    /// that same tree back.
     pub fn describe(&self) -> String {
+        self.describe_in(DescribeContext::Top)
+    }
+
+    /// The spelling of this type in a particular slot of a larger annotation,
+    /// which decides whether `or` and an `and` list can be written bare.
+    fn describe_in(&self, context: DescribeContext) -> String {
         match self {
             TypeExpr::Number => "number".to_string(),
             TypeExpr::Text => "text".to_string(),
             TypeExpr::Boolean => "yes/no".to_string(),
             TypeExpr::Nothing => "nothing".to_string(),
             TypeExpr::Anything => "anything".to_string(),
-            TypeExpr::List(element) => format!("list of {}", element.describe()),
-            TypeExpr::Generic(name, arguments) => format!(
-                "{} of {}",
-                name,
-                arguments
+            TypeExpr::List(element) => {
+                let child = match context {
+                    DescribeContext::Argument => DescribeContext::Argument,
+                    DescribeContext::Top | DescribeContext::ListElement => {
+                        DescribeContext::ListElement
+                    }
+                };
+                format!("list of {}", element.describe_in(child))
+            }
+            TypeExpr::Generic(name, arguments) => {
+                let spelled = format!(
+                    "{} of {}",
+                    name,
+                    arguments
+                        .iter()
+                        .map(|argument| argument.describe_in(DescribeContext::Argument))
+                        .collect::<Vec<_>>()
+                        .join(" and ")
+                );
+                // A bare nested instantiation takes exactly one argument, so a
+                // multi-argument one needs parentheses to keep its own `and`
+                // list from being read as the enclosing one's.
+                if context == DescribeContext::Argument && arguments.len() != 1 {
+                    format!("({})", spelled)
+                } else {
+                    spelled
+                }
+            }
+            TypeExpr::Union(members) => {
+                let spelled = members
                     .iter()
-                    .map(TypeExpr::describe)
+                    .map(|member| {
+                        let described = member.describe_in(DescribeContext::Top);
+                        // A union inside a union member would otherwise flatten
+                        // back into the enclosing member list when re-parsed.
+                        if matches!(member, TypeExpr::Union(_)) {
+                            format!("({})", described)
+                        } else {
+                            described
+                        }
+                    })
                     .collect::<Vec<_>>()
-                    .join(" and ")
-            ),
-            TypeExpr::Union(members) => members
-                .iter()
-                .map(TypeExpr::describe)
-                .collect::<Vec<_>>()
-                .join(" or "),
+                    .join(" or ");
+                // `or` only reads for the top of a type expression: in an
+                // argument or a `list of` element it would otherwise join the
+                // enclosing type instead.
+                if context == DescribeContext::Top {
+                    spelled
+                } else {
+                    format!("({})", spelled)
+                }
+            }
         }
     }
 
@@ -535,6 +591,11 @@ impl TypeExpr {
     /// admitted only where every one of its members is: a value that may be
     /// `number or text` cannot be stored in a `number`, because it may be the
     /// text.
+    ///
+    /// A generic instantiation is nominal: it is admitted only by the same
+    /// instantiation (name, arity and arguments all agreeing), never by a
+    /// concrete runtime type. The gradual unknown `Anything` still passes both
+    /// ways, so an expression the analyzer cannot type produces no diagnostic.
     pub fn admits(&self, declared: &TypeExpr) -> bool {
         match (self, declared) {
             (_, TypeExpr::Anything) | (TypeExpr::Anything, _) => true,
@@ -553,9 +614,26 @@ impl TypeExpr {
                         .zip(declared)
                         .all(|(value, declared)| value.admits(declared))
             }
+            (TypeExpr::Generic(..), _) | (_, TypeExpr::Generic(..)) => false,
             (value, declared) => value == declared,
         }
     }
+}
+
+/// A slot of a larger annotation a [`TypeExpr`] is being described in, which
+/// decides whether `or` and a generic `and` list can be written bare.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DescribeContext {
+    /// The top of a type expression or a union member: `or` and a generic's
+    /// `and` list read for this type.
+    Top,
+    /// The element of a `list of` at the top: `or` would read for the
+    /// enclosing type, while a generic's `and` list still reads for itself.
+    ListElement,
+    /// An argument of a generic instantiation, or a `list of` element inside
+    /// one: `or` would read for the enclosing type and a bare nested generic
+    /// takes exactly one argument.
+    Argument,
 }
 
 /// Where a type annotation was written.
@@ -2562,7 +2640,31 @@ impl Parser {
     /// program — because they are read only where a colon has already said a
     /// type follows. `yes/no` is the two reserved booleans around the `/` the
     /// grammar spells.
+    ///
+    /// An `and`-joined argument list belongs to the outermost generic
+    /// instantiation in the annotation, so [`Parser::parse_primary_type`] is
+    /// the spelling for the top of a type expression. A generic argument or a
+    /// `list of` element inside one reads through
+    /// [`Parser::parse_generic_argument`], where a bare nested instantiation
+    /// takes exactly one argument of its own: `pair of stack of number and
+    /// text` is a pair of a stack of number and the text. Parentheses group a
+    /// wider type back into an argument: `pair of (stack of number and text)
+    /// and text`.
     fn parse_primary_type(&mut self) -> Result<TypeExpr> {
+        self.parse_primary_type_in(false)
+    }
+
+    /// One argument of a generic instantiation (`generic_argument` in
+    /// `docs/GRAMMAR.md` §2.1), or the element of a `list of` written in that
+    /// position.
+    fn parse_generic_argument(&mut self) -> Result<TypeExpr> {
+        self.parse_primary_type_in(true)
+    }
+
+    /// A primary type read at the top of a type expression, or — when
+    /// `argument` is set — in an operand position, where a bare nested generic
+    /// takes exactly one argument and `or` reads for the enclosing type.
+    fn parse_primary_type_in(&mut self, argument: bool) -> Result<TypeExpr> {
         let span = self.span();
         let kind =
             match self.current().map(|token| &token.kind) {
@@ -2582,6 +2684,26 @@ impl Parser {
                     self.advance();
                     Some(TypeExpr::Anything)
                 }
+                Some(TokenKind::LeftParen) => {
+                    self.advance(); // consume '('
+                    self.enter_type_nesting()?;
+                    let grouped = self.parse_type_expression();
+                    self.leave_nesting(1);
+                    let grouped = grouped?;
+                    if !matches!(
+                        self.current().map(|token| &token.kind),
+                        Some(TokenKind::RightParen)
+                    ) {
+                        return Err(Error::Parser(
+                            "Expected ')' to close a grouped type ('(stack of number and \
+                             text)')"
+                                .to_string(),
+                            self.span(),
+                        ));
+                    }
+                    self.advance(); // consume ')'
+                    Some(grouped)
+                }
                 Some(TokenKind::Identifier(name)) if name == "list" => {
                     self.advance();
                     match self.current() {
@@ -2598,23 +2720,38 @@ impl Parser {
                         )),
                     }
                     self.enter_type_nesting()?;
-                    let element = self.parse_primary_type();
+                    let element = if argument {
+                        self.parse_generic_argument()
+                    } else {
+                        self.parse_primary_type()
+                    };
                     self.leave_nesting(1);
                     Some(TypeExpr::List(Box::new(element?)))
                 }
                 // Any other name followed by `of` is a generic instantiation:
-                // `stack of number`, `pair of text and number`.
+                // `stack of number`, `pair of text and number`. `record` and
+                // `function` are still refused as type forms, so they are not
+                // generic names.
                 Some(TokenKind::Identifier(name))
-                    if matches!(
-                        self.current_at(1),
-                        Some(TokenKind::Identifier(of)) if of == "of"
-                    ) =>
+                    if name != "record"
+                        && name != "function"
+                        && matches!(
+                            self.current_at(1),
+                            Some(TokenKind::Identifier(of)) if of == "of"
+                        ) =>
                 {
                     let name = name.clone();
                     self.advance(); // the type name
                     self.advance(); // consume 'of'
                     self.enter_type_nesting()?;
-                    let arguments = self.parse_generic_arguments();
+                    let arguments = if argument {
+                        // A bare nested instantiation takes exactly one
+                        // argument: the next `and` belongs to the enclosing
+                        // list. Group it in parentheses to write more.
+                        self.parse_generic_argument().map(|only| vec![only])
+                    } else {
+                        self.parse_generic_arguments()
+                    };
                     self.leave_nesting(1);
                     Some(TypeExpr::Generic(name, arguments?))
                 }
@@ -2649,7 +2786,7 @@ impl Parser {
                 Err(Error::Parser(
                     format!(
                         "Expected a type after ':' — number, text, yes/no, nothing, anything, \
-                         list of <type> or <name> of <type> — but got {}",
+                         list of <type>, <name> of <type> or a parenthesized type — but got {}",
                         found
                     ),
                     span,
@@ -2658,21 +2795,25 @@ impl Parser {
         }
     }
 
-    /// The arguments of a generic instantiation: `type { 'and' type }`.
+    /// The arguments of a generic instantiation: `generic_argument { 'and'
+    /// generic_argument }`.
     ///
-    /// Each argument is a primary type, so `stack of number or nothing` reads as
-    /// the union of a `stack of number` and `nothing` — an optional stack —
-    /// rather than as a stack of a union. That is the reading `list of` already
-    /// has, and it keeps `or` meaning the same thing everywhere in an
-    /// annotation.
+    /// Each argument is read in argument position, so `stack of number or
+    /// nothing` is the union of a `stack of number` and `nothing` — an
+    /// optional stack — rather than a stack of a union, the reading `list of`
+    /// already has. It also makes `and` bind to the outermost generic:
+    /// `pair of stack of number and text` is a pair of a stack of number and
+    /// the text, because the nested `stack` takes only `number` as its own
+    /// argument. `pair of (stack of number and text) and text` groups the
+    /// nested instantiation when it needs two arguments of its own.
     fn parse_generic_arguments(&mut self) -> Result<Vec<TypeExpr>> {
-        let mut arguments = vec![self.parse_primary_type()?];
+        let mut arguments = vec![self.parse_generic_argument()?];
         while matches!(
             self.current().map(|token| &token.kind),
             Some(TokenKind::And)
         ) {
             self.advance(); // consume 'and'
-            arguments.push(self.parse_primary_type()?);
+            arguments.push(self.parse_generic_argument()?);
         }
         Ok(arguments)
     }
