@@ -26,13 +26,13 @@ SPEC.md:614	excerpt - `names` and `record` are bound nowhere in the block
 SPEC.md:688	excerpt - placeholder body (`// parameters`) plus `default`, which the parser does not accept in a parameter list
 SPEC.md:716	excerpt - a type-annotated signature; `a as number` and `as number` are not forms the parser accepts
 SPEC.md:815	excerpt - `Employee extends Person` with no `Person` in the block; the parent is declared elsewhere
-SPEC.md:984	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
-SPEC.md:1112	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
-SPEC.md:1121	excerpt - `process` is bound nowhere in the block, and `files.open`/`files.close` are illustrative names
-SPEC.md:1211	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
-SPEC.md:1567	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
-SPEC.md:1870	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
-SPEC.md:2522	excerpt - `lock_path`, `records_path`, `link_path` and `status` are introduced by the prose about lock files and bound nowhere in the block. The behaviour is executed by tests/phase_203_sysmon_core_test.rs
+SPEC.md:1026	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
+SPEC.md:1154	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
+SPEC.md:1163	excerpt - `process` is bound nowhere in the block, and `files.open`/`files.close` are illustrative names
+SPEC.md:1253	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
+SPEC.md:1609	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
+SPEC.md:1912	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
+SPEC.md:2564	excerpt - `lock_path`, `records_path`, `link_path` and `status` are introduced by the prose about lock files and bound nowhere in the block. The behaviour is executed by tests/phase_203_sysmon_core_test.rs
 PHILOSOPHY.md:9	excerpt - illustrative pseudo-English, not Redblue: `allow user to vote` and `user age` are not forms the parser accepts, and `user` is bound nowhere
 PHILOSOPHY.md:16	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: braces, `;` and `vote()` from another language
 PHILOSOPHY.md:142	excerpt - `temperature` is introduced by the prose about `else if` and bound nowhere in the block
@@ -41,5 +41,5 @@ PHILOSOPHY.md:177	excerpt - illustrative pseudo-code: `to calculate total(items)
 PHILOSOPHY.md:198	excerpt - `has purchase history`, `to can email others(message)` and `this purchase count` are not Redblue spellings; `to can email others` also has a placeholder body (`// Implementation`)
 PHILOSOPHY.md:228	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: `async`, `wait`, `parallel` and `until done`
 PHILOSOPHY.md:246	excerpt - `process` and `close connections` are bound nowhere in the block
-docs/GRAMMAR.md:606	excerpt - the guarded read is bound to `report`, but the third line reads `body`, which is bound nowhere. The first two lines are the forms this block documents
-docs/GRAMMAR.md:686	excerpt - `age` is bound in the preceding block and not in this one, so the two are one fragment written as two
+docs/GRAMMAR.md:613	excerpt - the guarded read is bound to `report`, but the third line reads `body`, which is bound nowhere. The first two lines are the forms this block documents
+docs/GRAMMAR.md:693	excerpt - `age` is bound in the preceding block and not in this one, so the two are one fragment written as two

@@ -52,7 +52,7 @@ keywords = 'set' | 'constant' | 'to' | 'is' | 'nothing' | 'yes' | 'no'
          | 'give' 'back'             // `give back <expr>` is one form
          | 'might' 'fail'            // `might fail <call>` is one form
          | 'say' | 'print'
-         | 'module' | 'import' | 'export' | 'as'
+         | 'module' | 'import' | 'export' | 'public' | 'private' | 'as'
          | 'and' | 'or' | 'not' | 'mod'
          | 'try' | 'catch' | 'finally'
          | 'test' | 'expect'
@@ -206,6 +206,10 @@ import_statement = 'import' identifier [ 'as' identifier ] { ',' identifier [ 'a
 
 export_statement = 'export' identifier { ',' identifier }
                  | 'export' 'all'
+
+// A module declaration's `to` declarations may carry `'public'` or `'private'`
+// (§4.5). A declaration with none is public, so every module written before
+// the modifier keeps the surface it always had.
 ```
 **Not Implemented:** the parser refuses `import a.b as c` with `ParserError: Dotted imports are not implemented; use 'import name' or 'import name as alias'`. Use `import a` or `import a as b` instead.
 
@@ -341,7 +345,10 @@ it, so a `break` in one is refused too. See SPEC.md, "Break and Skip".
 // `gives` are not reserved words: they are ordinary identifiers, so
 // `to f(a) needs number` parses as two expressions in a row and is refused by
 // the analyzer with `Unknown variable 'needs'`.
-function_decl    = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
+// `[ 'public' | 'private' ] 'to' ...`: `private to helper()` is reachable
+// only inside its module; a declaration with no modifier is public, and
+// `public to f()` is the explicit spelling of that default.
+function_decl    = [ 'public' | 'private' ] 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
                    [ ':' type_expression ]
                    [ 'needs' type_expression { ',' type_expression } ]
                    [ 'gives' type_expression ]

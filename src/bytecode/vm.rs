@@ -4259,6 +4259,16 @@ impl BytecodeVm {
                 .cloned()
                 .unwrap_or_else(|| receiver_name.to_string());
             let qualified = qualified_member(&module, method);
+            // A member the module marked `private` is not published, and the
+            // refusal names the boundary rather than pretending the member does
+            // not exist; the tree-walking VM asks the same question of the same
+            // loaded module. See [`crate::interpreter::Vm::call_method`].
+            if self.member_is_private(&module, method) {
+                return Err(Error::Runtime(
+                    format!("Module '{module}' member '{method}' is private"),
+                    self.span(),
+                ));
+            }
             // A profile that omits this module refuses the call by name before
             // the dotted-call rule, which would otherwise report the member as
             // missing from a module the language does have. A module the
@@ -5439,10 +5449,18 @@ impl BytecodeVm {
                 let (compiled, functions, program) = self.compile_module(&path, self.span())?;
                 let chunk = Arc::new(compiled);
                 // Read before the module runs, because the module's own `STORE`
-                // is what overwrites them.
-                let saved: Vec<(String, Option<Value>)> = functions
+                // is what overwrites them. The third field is whether the
+                // declaration was marked `private`, which decides whether the
+                // module publishes it or only its own functions may call it.
+                let saved: Vec<(String, Option<Value>, bool)> = functions
                     .iter()
-                    .map(|member| (member.clone(), self.globals.get(member).cloned()))
+                    .map(|(member, is_private)| {
+                        (
+                            member.clone(),
+                            self.globals.get(member).cloned(),
+                            *is_private,
+                        )
+                    })
                     .collect();
                 // An import is one unit: a module that fails part way through
                 // must not leave the declarations it already bound behind.
@@ -5537,6 +5555,20 @@ impl BytecodeVm {
             self.advance(frame);
         }
         Ok(())
+    }
+
+    /// Whether `module` marked `member` a `private` declaration.
+    ///
+    /// An imported module file keeps the declaration it was parsed from in
+    /// `modules`, so the visibility a member was written with is read back
+    /// from there; the tree-walking VM reads the same record.
+    fn member_is_private(&self, module: &str, member: &str) -> bool {
+        let Some(program) = self.modules.get(module) else {
+            return false;
+        };
+        crate::parser::module_private_names(crate::parser::module_body(program))
+            .iter()
+            .any(|private| private == member)
     }
 
     /// Whether `name` names a module this program built: a module file it
@@ -5662,21 +5694,35 @@ impl BytecodeVm {
         let Some(name) = frame.module_body.clone() else {
             return;
         };
+        // Every function the module's body declared, private helpers included:
+        // a member calling a sibling by its bare name has to find it, exactly
+        // as it does in the tree-walking VM, where a module's declarations
+        // share one scope. A private helper is captured here and never
+        // published, so it stays the module's own.
+        let mut siblings = CapturedScope::new();
+        if let Some(scope) = self.locals.last() {
+            for (member, value) in scope.iter() {
+                if matches!(value.kind(), ValueKind::Function(_)) {
+                    siblings.insert(member.clone(), value.clone());
+                }
+            }
+        }
         let mut members = Vec::new();
         for member in &frame.module_exports {
             let Some(value) = self.declare_member(member) else {
                 continue;
+            };
+            let value = match value.kind() {
+                ValueKind::Function(function) => Value::Function(Box::new(
+                    (**function).clone().with_captured_scope(siblings.clone()),
+                )),
+                _ => value,
             };
             let qualified = qualified_member(&name, member);
             self.publish_name(qualified.clone());
             self.set_global(qualified.clone(), value.clone());
             members.push((member.clone(), qualified, value));
         }
-        let published: Vec<(String, String)> = members
-            .iter()
-            .map(|(member, qualified, _)| (member.clone(), qualified.clone()))
-            .collect();
-        self.share_module_siblings(&published);
         self.record_declared_module(&name);
         self.declared_modules
             .insert(name.clone(), DeclaredModule { members });
@@ -5714,59 +5760,49 @@ impl BytecodeVm {
     /// `saved` is each member's value in the importing program from before the
     /// module ran, taken by the caller because this is the point where what the
     /// module bound is still readable.
-    fn publish_module_functions(&mut self, name: &str, saved: Vec<(String, Option<Value>)>) {
-        let mut published = Vec::new();
-        for (member, previous) in saved {
+    fn publish_module_functions(&mut self, name: &str, saved: Vec<(String, Option<Value>, bool)>) {
+        // Every function the module bound is taken out of the importing
+        // program's globals, and whatever it held under that bare name is put
+        // back: a `to` inside a module is never a name of the program that
+        // imported it.
+        let mut functions: Vec<(String, Value, bool)> = Vec::new();
+        for (member, previous, is_private) in saved {
             self.record_global(&member);
             let Some(value) = self.globals.remove(&member) else {
                 continue;
             };
-            let qualified = qualified_member(name, &member);
-            self.publish_name(qualified.clone());
-            self.set_global(qualified.clone(), value);
             if let Some(previous) = previous {
                 self.set_global(member.clone(), previous);
             }
-            published.push((member, qualified));
+            functions.push((member, value, is_private));
         }
-        self.share_module_siblings(&published);
-    }
-
-    /// Lets every function a module published call the module's other
-    /// functions by their bare names.
-    ///
-    /// A module body runs in a `globals_only` frame, so its `to` declarations
-    /// bind `globals` and are moved onto qualified names when the module
-    /// finishes. A body calling a sibling by bare name would then find nothing
-    /// and fall through to the builtin of that spelling if one exists: the
-    /// registry's `math_matrix` declares `matrix_multiply` and its `multiply`
-    /// alias calls it, and the builtin of that name answered `Expected a
-    /// matrix, got list` for a list of rows. The tree-walking VM keeps a
-    /// module's declarations in one scope that all of its functions captured,
-    /// so the same call finds the sibling there; this gives the bytecode side
-    /// the same binding, and keeps every function's identity so an `lru_cache`
-    /// declaration still answers from one memory.
-    fn share_module_siblings(&mut self, published: &[(String, String)]) {
-        let mut siblings = CapturedScope::new();
-        for (member, qualified) in published {
-            if let Some(value) = self.globals.get(qualified) {
-                if matches!(value.kind(), ValueKind::Function(_)) {
-                    siblings.insert(member.clone(), value.clone());
-                }
-            }
-        }
-        if siblings.is_empty() {
+        if functions.is_empty() {
             return;
         }
-        for (_, qualified) in published {
-            let Some(value) = self.globals.get(qualified).cloned() else {
-                continue;
+        // The module's own functions call each other by their bare names, so
+        // the sibling scope holds every function the module declared — the
+        // private ones included, since a helper is the module's to call.
+        let mut siblings = CapturedScope::new();
+        for (member, value, _) in &functions {
+            if matches!(value.kind(), ValueKind::Function(_)) {
+                siblings.insert(member.clone(), value.clone());
+            }
+        }
+        for (member, value, is_private) in functions {
+            let value = match value.kind() {
+                ValueKind::Function(function) => Value::Function(Box::new(
+                    (**function).clone().with_captured_scope(siblings.clone()),
+                )),
+                _ => value,
             };
-            let ValueKind::Function(function) = value.kind() else {
+            // A `private` declaration stays in the module: it is not published
+            // under a qualified name, so no importer reaches it.
+            if is_private {
                 continue;
-            };
-            let rebuilt = (**function).clone().with_captured_scope(siblings.clone());
-            self.set_global(qualified.clone(), Value::Function(Box::new(rebuilt)));
+            }
+            let qualified = qualified_member(name, &member);
+            self.publish_name(qualified.clone());
+            self.set_global(qualified.clone(), value);
         }
     }
 
@@ -5796,7 +5832,7 @@ impl BytecodeVm {
         &self,
         path: &str,
         span: crate::Span,
-    ) -> Result<(Chunk, Vec<String>, Arc<Program>)> {
+    ) -> Result<(Chunk, Vec<ModuleFunction>, Arc<Program>)> {
         // An `import` reads a file on the program's behalf, so it needs the
         // read capability here exactly as it does on the tree-walking VM.
         crate::capability::check_read(path, span)?;
@@ -5805,10 +5841,12 @@ impl BytecodeVm {
         let tokens = Lexer::tokenize(&source)?;
         let ast = parser::parse(tokens)?;
         let body = parser::module_body(&ast);
-        let functions: Vec<String> = body
+        let functions: Vec<ModuleFunction> = body
             .iter()
             .filter_map(|stmt| match &stmt.statement {
-                Statement::Function { name, .. } => Some(name.clone()),
+                Statement::Function {
+                    name, visibility, ..
+                } => Some((name.clone(), !visibility.is_public())),
                 _ => None,
             })
             .collect();
@@ -5832,6 +5870,14 @@ impl BytecodeVm {
         Ok((compiled, functions, Arc::new(ast)))
     }
 }
+
+/// One `to` declaration a module file made: its name, and whether it was
+/// marked `private`.
+///
+/// The visibility travels beside the name because the loader has to take the
+/// declaration out of the importing program's globals either way, and only a
+/// public one is put back under its qualified name.
+type ModuleFunction = (String, bool);
 
 /// The three limits a program runs under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

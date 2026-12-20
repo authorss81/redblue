@@ -226,7 +226,7 @@ pub enum Statement {
     // give back value
     GiveBack(Option<Expr>),
 
-    // to function(args) ... end
+    // [public | private] to function(args) ... end
     Function {
         name: String,
         params: Vec<String>,
@@ -234,6 +234,10 @@ pub enum Statement {
         /// The capacity an `lru_cache(n) to ...` decorator gave this
         /// declaration, or `None` for an ordinary function.
         cache: Option<usize>,
+        /// The visibility the declaration carries. `private` keeps a module
+        /// helper out of the module's published surface; every legacy
+        /// declaration, which writes no modifier, is `Public`.
+        visibility: Visibility,
     },
 
     // to can method(args) ... end, or a bare `to method(...)` inside an object
@@ -443,6 +447,27 @@ impl std::fmt::Display for Pattern {
     }
 }
 
+/// Whether a `to` declaration is published as part of its module's surface.
+///
+/// A declaration with no modifier is [`Visibility::Public`], which is what
+/// every module written before visibility existed is: the modifier adds a way
+/// to close a boundary, never a change to a legacy module's surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    /// Reachable from outside the module, as `Module.member`.
+    #[default]
+    Public,
+    /// Reachable only from inside the module that declares it.
+    Private,
+}
+
+impl Visibility {
+    /// Whether a member carrying this visibility is published to importers.
+    pub fn is_public(self) -> bool {
+        matches!(self, Visibility::Public)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportItem {
     pub name: String,
@@ -601,6 +626,50 @@ pub fn module_declared_names(body: &[Stmt]) -> Vec<String> {
             }
             Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
             _ => {}
+        }
+    }
+    names
+}
+
+/// The names a module body declares that an importer may reach: every `to`
+/// declaration not marked `private`, plus every `set`, `constant` and name a
+/// multiple assignment binds.
+///
+/// The published half of [`module_declared_names`]: a `private to` declaration
+/// is still declared — its module calls it by name — and is deliberately absent
+/// here, which is what keeps it off the module's surface.
+pub fn module_public_names(body: &[Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in body {
+        match &stmt.statement {
+            Statement::Function {
+                name, visibility, ..
+            } if visibility.is_public() => names.push(name.clone()),
+            Statement::Set { name, .. } | Statement::Constant { name, .. } => {
+                names.push(name.clone())
+            }
+            Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// The `to` declarations a module body marks `private`.
+///
+/// Reachable inside the module that declares them, never from an importer:
+/// both VMs publish only [`module_public_names`], and a call to one of these
+/// from outside is refused by name.
+pub fn module_private_names(body: &[Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in body {
+        if let Statement::Function {
+            name, visibility, ..
+        } = &stmt.statement
+        {
+            if !visibility.is_public() {
+                names.push(name.clone());
+            }
         }
     }
     names
@@ -1004,7 +1073,8 @@ impl Parser {
                 };
                 Some(Statement::GiveBack(expr))
             }
-            TokenKind::To => self.parse_function()?,
+            TokenKind::To => self.parse_function(Visibility::Public)?,
+            TokenKind::Public | TokenKind::Private => self.parse_visibility_declaration()?,
             TokenKind::Object => self.parse_object()?,
             TokenKind::Try => self.parse_try()?,
             TokenKind::Test => self.parse_test()?,
@@ -2092,7 +2162,7 @@ impl Parser {
         Ok(Some(Statement::While { condition, body }))
     }
 
-    fn parse_function(&mut self) -> Result<Option<Statement>> {
+    fn parse_function(&mut self, visibility: Visibility) -> Result<Option<Statement>> {
         let span = self.span();
         self.advance(); // consume 'to'
 
@@ -2102,7 +2172,49 @@ impl Parser {
             params,
             body,
             cache: None,
+            visibility,
         }))
+    }
+
+    /// `public to name(...)` or `private to name(...)` — a `to` declaration
+    /// carrying a visibility modifier.
+    ///
+    /// The modifier is a keyword so that `private to helper()` cannot be read
+    /// as a bare expression `private` followed by an ordinary public `to`, which
+    /// is what it meant when `private` was an ordinary word: the modifier was
+    /// silently discarded and the helper was published. Two modifiers on one
+    /// declaration, or a modifier on anything that is not a `to` declaration,
+    /// are parser errors naming what was written rather than being dropped.
+    fn parse_visibility_declaration(&mut self) -> Result<Option<Statement>> {
+        let visibility = match self.current().map(|token| &token.kind) {
+            Some(TokenKind::Public) => Visibility::Public,
+            Some(TokenKind::Private) => Visibility::Private,
+            _ => {
+                return Err(Error::Parser(
+                    "Expected `public` or `private` to mark a declaration".to_string(),
+                    self.span(),
+                ))
+            }
+        };
+        self.advance();
+
+        if let Some(kind) = self.current().map(|token| &token.kind) {
+            if matches!(kind, TokenKind::Public | TokenKind::Private) {
+                return Err(Error::Parser(
+                    "A declaration may carry only one visibility modifier".to_string(),
+                    self.span(),
+                ));
+            }
+        }
+
+        match self.current().map(|token| &token.kind) {
+            Some(TokenKind::To) => self.parse_function(visibility),
+            _ => Err(Error::Parser(
+                "`public` and `private` mark a `to` declaration, as in `private to helper()`"
+                    .to_string(),
+                self.span(),
+            )),
+        }
     }
 
     /// The capacity an `lru_cache` decorator gets when it names none.
@@ -2221,6 +2333,7 @@ impl Parser {
                 params,
                 body,
                 cache: Some(capacity),
+                visibility: Visibility::Public,
             }
         };
         Ok(Some(Stmt { span, statement }))
