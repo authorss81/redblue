@@ -1895,6 +1895,45 @@ compiler writing a bytecode file cannot avoid. A value that is not a byte, or a
 byte list that is not valid UTF-8, is a refusal naming the byte rather than a
 wrapped value or a replacement character three files later.
 
+A byte buffer is a byte list, and `bytes.create(size)` answers one of `size`
+zeros (at most 1048576 entries, 8 MiB of eight-byte `Value` handles). A
+fixed-width word is packed and unpacked by name: the width says how many bytes,
+and the suffix says the byte order, because an unwritten order is the bug.
+
+```redblue
+set b to bytes.create(8)                      // eight zero bytes
+say bytes.write_u8(b, 0, 255)                 // [255, 0, 0, 0, 0, 0, 0, 0]
+say bytes.write_u16_le(b, 0, 4660)            // [52, 18, 0, 0, 0, 0, 0, 0]
+say bytes.write_u16_be(b, 0, 4660)            // [18, 52, 0, 0, 0, 0, 0, 0]
+say bytes.write_u32_le(b, 0, 305419896)       // [120, 86, 52, 18, 0, 0, 0, 0]
+say bytes.write_u32_be(b, 0, 305419896)       // [18, 52, 86, 120, 0, 0, 0, 0]
+set b to bytes.write_u64_le(b, 0, 4822678189205111)
+say bytes.read_u8(b, 0)                       // 119 — the low byte
+say bytes.read_u16_le(b, 0)                   // 26231 — two bytes, low first
+say bytes.read_u16_be(b, 0)                   // 30566 — two bytes, high first
+say bytes.read_u32_le(b, 0)                   // 1146447479
+say bytes.read_u32_be(b, 0)                   // 2003195204
+say bytes.read_u64_le(b, 0)                   // 4822678189205111
+set c to bytes.write_u64_be(b, 0, 4822678189205111)
+say bytes.read_u64_be(c, 0)                   // 4822678189205111
+```
+
+`bytes.read_u8(bytes, offset)`, `bytes.read_u16_le(bytes, offset)`,
+`bytes.read_u16_be(bytes, offset)`, `bytes.read_u32_le(bytes, offset)`,
+`bytes.read_u32_be(bytes, offset)`, `bytes.read_u64_le(bytes, offset)` and
+`bytes.read_u64_be(bytes, offset)` answer one whole number, and the matching
+`bytes.write_u8(bytes, offset, value)`, `bytes.write_u16_le(bytes, offset, value)`,
+`bytes.write_u16_be(bytes, offset, value)`, `bytes.write_u32_le(bytes, offset, value)`,
+`bytes.write_u32_be(bytes, offset, value)`, `bytes.write_u64_le(bytes, offset, value)`
+and `bytes.write_u64_be(bytes, offset, value)` answer a **new** byte list with the
+word's bytes replaced. A write takes a value that fits the width — 0 to 255,
+65535, 4294967295, or 18446744073709549568 for `u64` (the largest whole number
+an `f64` holds below 2^64; the literal 18446744073709551615 rounds to 2^64 and
+is refused) — and any other value is refused by name rather than wrapped. A
+`read_u64` whose word no Redblue number can hold exactly is refused rather than
+rounded; an offset or word past the end of the buffer is a catchable `Runtime`
+failure naming the call, never a wrapped read.
+
 ### hex and base64
 
 ```redblue
