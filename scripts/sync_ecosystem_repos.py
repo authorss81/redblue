@@ -761,6 +761,7 @@ ${eff_msg}"
         last_cpu=""
         stalled=0
         quota_aborted=0
+        QUOTA_HIT=0
         code=0
 
         if [ -n "$eff_msg" ]; then
@@ -840,6 +841,7 @@ ${eff_msg}"
         if [ "$quota_aborted" -eq 1 ] || tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | grep -qiE \
             '(Free usage limit reached|free usage limit|balance is empty|insufficient quota|quota exceeded|429 Too Many Requests|rate limit exceeded)'; then
             [ -z "$pfile" ] || rm -f "$pfile"
+            QUOTA_HIT=1
             log "quota/rate limit hit on $m; terminating turn immediately to checkpoint WIP and respawn on a fresh VM (skipping key/model fallback)."
             return 1
         fi
@@ -1469,7 +1471,7 @@ PY
     }
 
     sweep_scratch
-    if [ "${build_rc:-0}" -ne 0 ] && grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
+    if [ "${build_rc:-0}" -ne 0 ] && { [ "${QUOTA_HIT:-0}" -eq 1 ] || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; }; then
         log "DEFERRED_QUOTA: build hit quota/rate limit; skipping gate/review on exhausted VM to checkpoint WIP and respawn immediately."
         mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
         stop_checkpoint_loop 1
@@ -1537,7 +1539,7 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL]/[MAJOR] or failed review; refusing to ship."
         local end_fp
         end_fp="$(tree_fingerprint)"
-        if [ "$review_failed" -eq 1 ] || [ "$end_fp" = "${start_fp:-}" ] || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
+        if [ "$review_failed" -eq 1 ] || [ "$end_fp" = "${start_fp:-}" ] || [ "${QUOTA_HIT:-0}" -eq 1 ] || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
             # A reviewer that failed to run (or a turn that wrote nothing) is an
             # infrastructure signal, not a defect in the target. Counting it as an
             # attempt retired whole packages after three model hiccups.
@@ -1590,7 +1592,7 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
     else
         local end_fp
         end_fp="$(tree_fingerprint)"
-        if { [ "${build_rc:-0}" -ne 0 ] && [ "$gate_ok" -eq 0 ] && [ "$end_fp" = "${start_fp:-}" ]; } || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
+        if { [ "${build_rc:-0}" -ne 0 ] && [ "$gate_ok" -eq 0 ] && [ "$end_fp" = "${start_fp:-}" ]; } || [ "${QUOTA_HIT:-0}" -eq 1 ] || grep -q "quota/rate limit hit on" "$phase_log" 2>/dev/null; then
             log "DEFERRED_INFRA: All models exhausted with no workspace changes; recording infra deferral."
             mark_phase_status "$phase_id" "pending" "" "" "inc_defer"
         else
