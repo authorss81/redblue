@@ -2452,7 +2452,7 @@ impl BytecodeVm {
         // flag and does nothing when the work since the last check made none.
         self.cycle_countdown -= 1;
         if self.cycle_countdown == 0 {
-            self.cycle_countdown = crate::value::cycle_collection_interval();
+            self.cycle_countdown = crate::value::CYCLE_COLLECTION_INTERVAL;
             crate::value::collect_then(());
         }
         outcome

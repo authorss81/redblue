@@ -186,7 +186,11 @@ impl Compiler {
     /// safely; a parameter is not rebound, so a drop inside a loop would make
     /// the next turn read a stale outer binding. Such a parameter is skipped
     /// entirely rather than moved past the loop, a conservative choice pinned
-    /// by `edge_a_parameter_read_inside_a_loop_is_not_dropped_inside_it`.
+    /// by `edge_a_parameter_read_inside_a_loop_is_not_dropped_inside_it`. A
+    /// loop variable whose own last use is inside its loop is skipped the same
+    /// way when a later barrier pushes the boundary past the back edge: outside
+    /// the loop the binding that a `DROP` would remove is the shadowed one, so
+    /// `edge_a_nested_helper_disables_an_earlier_loop_variable_drop` pins it.
     ///
     /// Jump targets are rewritten around the inserted instructions. A branch
     /// that names a boundary where drops go in lands on the first of those
@@ -252,6 +256,16 @@ impl Compiler {
         // A `try` can be observed by its `catch`/`finally` bodies, which are
         // separate blocks: a drop may not move before the region closes, so the
         // boundary is raised to the end of every protected region in the block.
+        // A nested declaration or `test`/`module` captures the enclosing scope
+        // when it is emitted, so a drop is conservatively delayed past the last
+        // such construct in the block: a later declaration may close over the
+        // binding even though its body does not appear in this block's `LOAD`s.
+        // This can push a drop past the end of the block for a function that
+        // declares a helper at its bottom, leaving the binding to frame
+        // teardown, which is the safe direction. For a loop variable whose
+        // last use is inside its loop it pushes the drop past the back edge,
+        // and the containment check below then skips the drop rather than
+        // releasing the outer binding the loop shadowed.
         let mut barrier = 0usize;
         for (index, instruction) in code.iter().enumerate() {
             if matches!(
@@ -269,14 +283,30 @@ impl Compiler {
 
         let mut drops: Vec<Vec<u32>> = vec![Vec::new(); code.len() + 1];
         for key in candidates {
+            let candidate_name = match self.constants.get(key as usize) {
+                Some(Constant::Text(name)) => Some(name.as_str()),
+                _ => None,
+            };
             let last = code
                 .iter()
                 .enumerate()
-                .filter(|(_, instruction)| {
-                    matches!(
-                        instruction.opcode,
-                        Opcode::Load | Opcode::Store | Opcode::DeclareConst
-                    ) && instruction.arg == key
+                .filter(|(_, instruction)| match instruction.opcode {
+                    // A parameter can be read as a value (`LOAD`/`STORE`/
+                    // `DECLARE_CONST`) or named directly as a callee (`CALL`),
+                    // and a dotted `CALL_METHOD` resolves its receiver name
+                    // against the local scope rather than loading it.
+                    Opcode::Load | Opcode::Store | Opcode::DeclareConst | Opcode::Call => {
+                        instruction.arg == key
+                    }
+                    Opcode::CallMethod => {
+                        match (candidate_name, self.constants.get(instruction.arg as usize)) {
+                            (Some(name), Some(Constant::Text(dotted))) => dotted
+                                .split_once('.')
+                                .is_some_and(|(receiver, _)| receiver == name),
+                            _ => false,
+                        }
+                    }
+                    _ => false,
                 })
                 .map(|(index, _)| index + 1)
                 .max();
@@ -295,13 +325,39 @@ impl Compiler {
             // The run extension above can move the boundary past a loop's top or
             // back edge, so containment is checked *after* it: a drop may only
             // land inside the loop whose own variable it releases.
-            if let Some(&(_, _, variable)) = loops
+            //
+            // A loop variable is only safe to release inside its own loop: the
+            // `STORE` at the top of the next turn binds it again, so the turn's
+            // value can be released at the bottom. Past the back edge the
+            // iteration scope is gone — `leave_loop` truncates it — so the
+            // innermost binding of that name is the one the loop shadowed, and a
+            // `DROP` there would remove the outer value instead. A barrier that
+            // pushes the boundary out of the loop (a nested declaration after
+            // the loop, a protected region) therefore skips the drop rather than
+            // moving it, the same conservative direction as a parameter read
+            // inside another loop. A last use *after* the loop is different: it
+            // reads the post-loop binding, which is what a `DROP` there removes,
+            // so that release is kept.
+            let owner = loops
+                .iter()
+                .filter(|(_, _, variable)| *variable == key)
+                .max_by_key(|(top, _, _)| *top);
+            match loops
                 .iter()
                 .filter(|(top, back, _)| *top <= boundary && boundary <= *back)
                 .max_by_key(|(top, _, _)| *top)
             {
-                if variable != key {
-                    continue;
+                Some(&(_, _, variable)) => {
+                    if variable != key {
+                        continue;
+                    }
+                }
+                None => {
+                    if let Some(&(_, back, _)) = owner {
+                        if last <= back {
+                            continue;
+                        }
+                    }
                 }
             }
             drops[boundary].push(key);

@@ -224,6 +224,13 @@ fn edge_unknown_opcode_byte_is_rejected() {
         error.message().contains("opcode") || error.message().contains("255"),
         "the error should name the unknown opcode, got: {error}"
     );
+    assert!(
+        error
+            .message()
+            .contains(&format!("bytecode format version {FORMAT_VERSION}")),
+        "the error should name the bytecode format version so a too-new file is \
+         diagnosable, got: {error}"
+    );
 }
 
 /// Byte offset of the first instruction record in an encoded chunk: header,

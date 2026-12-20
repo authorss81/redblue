@@ -58,7 +58,7 @@ lookups.
 
 A realistic first backend has this pipeline:
 
-1. **Read the existing IR.** Decode `.rbc` version 6 (`src/bytecode/format.rs:87`)
+1. **Read the existing IR.** Decode `.rbc` version 7 (`src/bytecode/format.rs:87`)
    or take a `Chunk` in memory.
 2. **Build a control-flow graph.** Bytecode jumps are block-local
    (`docs/BYTECODE.md` block section), but a function is still a block tree and a
@@ -177,15 +177,15 @@ be written down and tested, not assumed.
 
 ### 7. The `.rbc` format is a compatibility contract
 
-`FORMAT_VERSION` is 6 (`src/bytecode/format.rs:87`). The decoder refuses any
+`FORMAT_VERSION` is 7 (`src/bytecode/format.rs:87`). The decoder refuses any
 other version (`src/bytecode/format.rs:314`), and the format rules say a byte
-value already written never changes while any semantic change bumps the version
-(`docs/BYTECODE.md:22`). `rb dis` prints the version in its banner
-(`src/bytecode/disasm.rs:107`).
+value already written never changes while any change an earlier reader would
+refuse or decode differently bumps the version (`docs/BYTECODE.md:25`). `rb dis`
+prints the version in its banner (`src/bytecode/disasm.rs:107`).
 
-**Cost:** a first backend should consume version 6 unchanged. If it needs slot
-annotations, type feedback, a different closure layout, or opcodes that change
-what an existing byte means, that is a new format version, a decoder change, a `docs/BYTECODE.md` change, a
+**Cost:** a first backend should consume version 7 unchanged. If it needs slot
+annotations, type feedback, a different closure layout, or new opcodes, that is
+a new format version, a decoder change, a `docs/BYTECODE.md` change, a
 disassembler change, and new tests that old files are still refused or still
 read as the rules say. Keeping native-only metadata in a side table avoids that
 cost but adds a second source of truth.
@@ -239,14 +239,14 @@ optimisation ceiling is higher, but paying its system-toolchain cost before the
 IR has slot resolution and type feedback would be optimising the wrong layer.
 No crate is added by this phase, so none of these costs are incurred yet.
 
-## Effect on `.rbc` version 6 and `rb dis`
+## Effect on `.rbc` version 7 and `rb dis`
 
-A first backend should **read version 6 unchanged**. That has three consequences:
+A first backend should **read version 7 unchanged**. That has three consequences:
 
 1. **No format bump is required for execution.** The backend consumes the same
    `Chunk`, `Block`, `Instruction` and `Constant` values the VM consumes
    (`src/bytecode/format.rs:244`, `src/bytecode/format.rs:222`, `src/bytecode/format.rs:158`, `src/bytecode/format.rs:111`). `FORMAT_VERSION`
-   stays 6 (`src/bytecode/format.rs:87`).
+   stays 7 (`src/bytecode/format.rs:87`).
 2. **`rb dis` is unaffected.** It is a pure function of a chunk and its banner
    prints the format version (`src/bytecode/disasm.rs:102`, `src/bytecode/disasm.rs:107`). If the
    backend adds no opcodes and no operand meanings, the disassembly of an
@@ -352,7 +352,7 @@ A future reader should check these conditions rather than re-derive the whole
 study. The deferral is wrong if any of them becomes true.
 
 1. **The cost of the missing layers collapses.** If a minimal Cranelift lowerer
-   for version 6 can be built in a few hundred lines, with a runtime ABI that is
+   for version 7 can be built in a few hundred lines, with a runtime ABI that is
    already stable, and gives at least 3x on the benchmark suite, then waiting for
    slot resolution and type feedback is unnecessary.
 2. **CI or self-hosting becomes the bottleneck.** If running the corpus and the
@@ -383,10 +383,10 @@ study. The deferral is wrong if any of them becomes true.
 
 - **Decision:** defer.
 - **First implementation if the trigger fires:** a Cranelift backend that consumes
-  `.rbc` version 6, preserves the existing runtime semantics, and is gated by
+  `.rbc` version 7, preserves the existing runtime semantics, and is gated by
   differential tests plus the byte-identical self-hosted fixed point.
 - **Not part of this phase:** any code generator, any new dependency, any
   format change, any OS or GPU work.
 - **Review note:** the opening line of `docs/BYTECODE.md` now states "Format
-  version: 6", matching `src/bytecode/format.rs:87` and `docs/BYTECODE.md:56`.
+  version: 7", matching `src/bytecode/format.rs:87` and `docs/BYTECODE.md:61`.
   Phase 130 corrected the former version-4 sentence and added a guard test.

@@ -6,6 +6,11 @@
 //! `DROP` now follows the last reference, that branches and closures still see
 //! the binding when they run, and that a malformed `DROP` is a clean error.
 
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::process::Command;
+
 use redblue::bytecode::vm::BytecodeVm;
 use redblue::bytecode::{compile_source, Block, BlockKind, Chunk, Instruction, Opcode};
 use redblue::Error;
@@ -865,5 +870,343 @@ fn edge_a_loop_variable_drops_on_the_break_path() {
         tree_output,
         vec!["none", "outer"],
         "the break leaves the loop, releases its own value and restores the outer binding"
+    );
+}
+
+#[test]
+fn edge_a_nested_helper_disables_an_earlier_loop_variable_drop() {
+    // The loop sits above a nested helper. The helper may close over the loop's
+    // variable, so the drop may not move inside the loop, and a `DROP` past the
+    // back edge would remove the binding the loop shadowed, because leaving the
+    // loop truncates the iteration scope. The conservative outcome is that the
+    // nested helper disables the loop variable's drop: it is left to teardown.
+    let source = concat!(
+        "to scan(xs)\n",
+        "    for each item in xs\n",
+        "        say item\n",
+        "    end\n",
+        "    to helper()\n",
+        "        give back 7\n",
+        "    end\n",
+        "    say helper()\n",
+        "end\n",
+        "say scan([1, 2])\n",
+    );
+    let chunk = compile_source(source).expect("the program should compile");
+    let functions = blocks_of_kind(&chunk.main, BlockKind::Function);
+    let scan = functions
+        .iter()
+        .find(|block| block.name == "scan")
+        .expect("the scan function block exists");
+    let item_key = chunk
+        .constants
+        .iter()
+        .position(|constant| {
+            matches!(constant, redblue::bytecode::Constant::Text(text) if text == "item")
+        })
+        .expect("item is in the constant pool") as u32;
+    let item_drop = scan
+        .code
+        .iter()
+        .position(|instruction| instruction.opcode == Opcode::Drop && instruction.arg == item_key);
+    assert_eq!(
+        item_drop,
+        None,
+        "a helper after the loop disables the loop variable's drop rather than \
+         emitting it outside the loop, got: {:?}",
+        names(scan)
+    );
+
+    let (byte_output, byte_result) = run_bytecode(&chunk);
+    let (tree_output, tree_result) = run_tree(source);
+    assert_eq!(tree_result, Ok(()));
+    assert_eq!(byte_result, Ok(()));
+    assert_eq!(tree_output, byte_output);
+    assert_eq!(tree_output, vec!["1", "2", "7", "nothing"]);
+    assert_stage2_matches_stage1("drop_loop_later_helper", source);
+}
+
+#[test]
+fn edge_a_parameter_called_after_its_last_load_is_not_dropped() {
+    let source = concat!(
+        "to double(n)\n",
+        "    give back n * 2\n",
+        "end\n",
+        "to apply(f)\n",
+        "    set copy to f\n",
+        "    give back f(1)\n",
+        "end\n",
+        "say apply(double)\n",
+    );
+    let chunk = compile_source(source).expect("the program should compile");
+    let functions = blocks_of_kind(&chunk.main, BlockKind::Function);
+    let apply = functions
+        .iter()
+        .find(|block| block.name == "apply")
+        .expect("the apply function block exists");
+    let f_key = chunk
+        .constants
+        .iter()
+        .position(
+            |constant| matches!(constant, redblue::bytecode::Constant::Text(text) if text == "f"),
+        )
+        .expect("f is in the constant pool") as u32;
+    let code = &apply.code;
+
+    let call = code
+        .iter()
+        .position(|instruction| instruction.opcode == Opcode::Call && instruction.arg == f_key)
+        .unwrap_or_else(|| {
+            panic!(
+                "f(1) must compile to CALL naming f, got: {:?}",
+                names(apply)
+            )
+        });
+    let drop = code
+        .iter()
+        .position(|instruction| instruction.opcode == Opcode::Drop && instruction.arg == f_key)
+        .unwrap_or_else(|| {
+            panic!(
+                "the parameter f must still drop after its last use, got: {:?}",
+                names(apply)
+            )
+        });
+    assert!(
+        drop > call,
+        "the CALL naming f is a use of the parameter, so the drop must follow it: \
+         call {call} < drop {drop}, got: {:?}",
+        names(apply)
+    );
+
+    let (byte_output, byte_result) = run_bytecode(&chunk);
+    let (tree_output, tree_result) = run_tree(source);
+    assert_eq!(tree_result, Ok(()));
+    assert_eq!(byte_result, Ok(()));
+    assert_eq!(tree_output, byte_output);
+    assert_eq!(tree_output, vec!["2"]);
+}
+
+#[test]
+fn edge_an_object_parameter_method_call_after_a_load_is_not_dropped() {
+    let source = concat!(
+        "object Shape\n",
+        "    has label default \"shape\"\n",
+        "    to can describe()\n",
+        "        give back this.label\n",
+        "    end\n",
+        "end\n",
+        "to show(Shape)\n",
+        "    set alias to Shape\n",
+        "    give back Shape.describe()\n",
+        "end\n",
+        "say show({ label: \"parameter\" })\n",
+    );
+    let chunk = compile_source(source).expect("the program should compile");
+    let functions = blocks_of_kind(&chunk.main, BlockKind::Function);
+    let show = functions
+        .iter()
+        .find(|block| block.name == "show")
+        .expect("the show function block exists");
+    let shape_key = chunk
+        .constants
+        .iter()
+        .position(
+            |constant| matches!(constant, redblue::bytecode::Constant::Text(text) if text == "Shape"),
+        )
+        .expect("Shape is in the constant pool") as u32;
+    let code = &show.code;
+
+    let call_method = code
+        .iter()
+        .position(|instruction| instruction.opcode == Opcode::CallMethod)
+        .unwrap_or_else(|| {
+            panic!(
+                "Shape.describe() must compile to CALL_METHOD, got: {:?}",
+                names(show)
+            )
+        });
+    let drop = code
+        .iter()
+        .position(|instruction| instruction.opcode == Opcode::Drop && instruction.arg == shape_key)
+        .unwrap_or_else(|| {
+            panic!(
+                "the parameter Shape must still drop after its last use, got: {:?}",
+                names(show)
+            )
+        });
+    assert!(
+        drop > call_method,
+        "a dotted CALL_METHOD resolves its receiver name Shape against the \
+         local scope, so the drop must follow it: call {call_method} < drop {drop}, \
+         got: {:?}",
+        names(show)
+    );
+
+    let (byte_output, byte_result) = run_bytecode(&chunk);
+    let (tree_output, tree_result) = run_tree(source);
+    assert_eq!(tree_result, Ok(()));
+    assert_eq!(byte_result, Ok(()));
+    assert_eq!(tree_output, byte_output);
+    assert_eq!(tree_output, vec!["parameter"]);
+}
+
+fn stage2_compile_result(name: &str, source: &str) -> Result<Vec<u8>, String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp/phase_156_stage2");
+    fs::create_dir_all(&dir).expect("scratch directory");
+    let input = dir.join(format!("{name}.rb"));
+    let output = dir.join(format!("{name}.rbc"));
+    fs::write(&input, source).expect("write the source program");
+    match fs::remove_file(&output) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "the stale stage-2 output {} could not be removed: {error}",
+                output.display()
+            ))
+        }
+    }
+    let compiler = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rb");
+    let run = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .arg("run")
+        .arg(&compiler)
+        .arg(&input)
+        .arg(&output)
+        .output()
+        .expect("the rb binary runs");
+    if !run.status.success() {
+        return Err(String::from_utf8_lossy(&run.stderr).into_owned());
+    }
+    fs::read(&output).map_err(|error| {
+        format!(
+            "stage 2 wrote no readable output at {}: {error}",
+            output.display()
+        )
+    })
+}
+
+fn stage2_compile(name: &str, source: &str) -> Vec<u8> {
+    match stage2_compile_result(name, source) {
+        Ok(bytes) => bytes,
+        Err(message) => panic!("stage 2 failed on {name}:\n{message}\nsource:\n{source}"),
+    }
+}
+
+fn assert_stage2_matches_stage1(name: &str, source: &str) {
+    let expected = compile_source(source)
+        .unwrap_or_else(|error| panic!("stage 1 refuses {name}: {error:?}\nsource:\n{source}"))
+        .encode();
+    let actual = stage2_compile(name, source);
+    assert!(
+        !expected.is_empty() && !actual.is_empty(),
+        "both compilers must emit a file for {name}"
+    );
+    assert_eq!(
+        actual, expected,
+        "stage 2's bytes differ from stage 1's for {name}\nsource:\n{source}"
+    );
+}
+
+#[test]
+fn edge_stage2_agrees_with_stage1_on_parameter_call_and_method_drop_branches() {
+    let apply_source = concat!(
+        "to double(n)\n",
+        "    give back n * 2\n",
+        "end\n",
+        "to apply(f)\n",
+        "    set copy to f\n",
+        "    give back f(1)\n",
+        "end\n",
+        "say apply(double)\n",
+    );
+    assert_stage2_matches_stage1("drop_apply_call", apply_source);
+
+    let show_source = concat!(
+        "object Shape\n",
+        "    has label default \"shape\"\n",
+        "    to can describe()\n",
+        "        give back this.label\n",
+        "    end\n",
+        "end\n",
+        "to show(Shape)\n",
+        "    set alias to Shape\n",
+        "    give back Shape.describe()\n",
+        "end\n",
+        "say show({ label: \"parameter\" })\n",
+    );
+    assert_stage2_matches_stage1("drop_method_receiver", show_source);
+}
+
+#[test]
+fn edge_stage2_agrees_with_stage1_on_a_store_run_abutting_a_loop_header() {
+    let source = concat!(
+        "to scan(x)\n",
+        "    set a, b to 1, x\n",
+        "    for each i in [1, 2]\n",
+        "        set c, d to 1, 2\n",
+        "        say a + b + c + d + i\n",
+        "    end\n",
+        "    give back 0\n",
+        "end\n",
+        "say scan(5)\n",
+    );
+    assert_stage2_matches_stage1("drop_store_run_loop", source);
+}
+
+#[test]
+fn edge_stage2_refuses_malformed_multiple_assignment() {
+    // Stage 1 reports the arity mismatch as a parser error at the last comma,
+    // with both counts in the message. Stage 2 must refuse the same source at
+    // stage 1's line with the same words, not at the statement with a wording
+    // of its own.
+    let arity_source = "set a, b to 1\n";
+    let stage1_error = compile_source(arity_source)
+        .expect_err("stage 1 must refuse a multiple assignment whose arity does not match");
+    assert!(
+        matches!(stage1_error, Error::Parser(..)),
+        "stage 1 reports an arity mismatch as a parser error, got: {stage1_error:?}"
+    );
+    assert_eq!(
+        stage1_error.message(),
+        "Multiple assignment has 2 names but 1 values",
+        "stage 1 names both counts"
+    );
+    let stage1_line = stage1_error
+        .span()
+        .map(|span| span.line)
+        .expect("the arity mismatch has a source position");
+    let stage2_error = stage2_compile_result("drop_bad_multiple_assignment", arity_source)
+        .expect_err("stage 2 must refuse the same malformed multiple assignment");
+    assert!(
+        stage2_error.contains(&format!(
+            "bootstrap/compiler.rb: {stage1_line}: Multiple assignment has 2 names but 1 values"
+        )),
+        "stage 2 must report the arity mismatch at stage 1's line with stage 1's \
+         wording, got:\n{stage2_error}"
+    );
+
+    // A duplicated name is reported at the offending name by stage 1; stage 2
+    // carries that name's line and the same wording too.
+    let duplicate_source = "set a, a to 1, 2\n";
+    let stage1_duplicate = compile_source(duplicate_source)
+        .expect_err("stage 1 must refuse a multiple assignment that declares a name twice");
+    assert_eq!(
+        stage1_duplicate.message(),
+        "Multiple assignment declares 'a' more than once",
+        "stage 1 names the duplicated name"
+    );
+    let stage1_duplicate_line = stage1_duplicate
+        .span()
+        .map(|span| span.line)
+        .expect("the duplicate declaration has a source position");
+    let stage2_duplicate =
+        stage2_compile_result("drop_duplicate_multiple_assignment", duplicate_source)
+            .expect_err("stage 2 must refuse the same duplicated name");
+    assert!(
+        stage2_duplicate.contains(&format!(
+            "bootstrap/compiler.rb: {stage1_duplicate_line}: Multiple assignment declares 'a' more than once"
+        )),
+        "stage 2 must report the duplicate at stage 1's line with stage 1's \
+         wording, got:\n{stage2_duplicate}"
     );
 }
