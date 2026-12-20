@@ -77,10 +77,12 @@ the named types and the span at the declaring colon.
 | `edge_a_nested_function_does_not_overwrite_an_outer_signature` | nested function/module function-name shadowing; outer signature preserved; inner call checked against the shadowing declaration |
 | `edge_a_union_typed_value_is_not_admitted_by_a_narrower_declaration` | value-side union requires every member; widening still accepted |
 | `edge_field_assignment_through_this_is_checked` | in-method `set this.x` field assignment checked against `has` annotation |
-| `edge_a_candidate_consumed_by_another_thread_still_arms_this_threads_pass` | concurrency: a foreign collector consuming the shared candidate flag must not swallow this thread's own end-of-run pass |
-| `edge_a_thread_candidate_is_consumed_by_its_own_collection` | boundary: this thread's mark is cleared by the collection that consumed it |
-| `edge_another_threads_collection_does_not_clear_this_threads_candidate` | concurrency: another thread's collection leaves this thread's mark intact |
+| `edge_multiple_assignment_checks_a_recorded_type` | failure: multiple assignment to an annotated name is checked; a satisfying write keeps the type; unannotated names stay unknown |
+| `edge_object_metadata_does_not_leak_between_programs` | analyzer reuse: field, method and `extends` metadata of one program does not apply to the next |
 | `edge_annotations_in_never_executed_code_are_still_reported` | failure: contradictions in untaken branches, loop bodies and uncalled functions are reported with the declaring line |
+| `edge_a_union_argument_accepts_each_member_and_rejects_a_third_type` | union parameter argument acceptance/rejection with named types and parameter span |
+| `edge_a_generic_list_return_annotation_checks_the_returned_list` | generic list return checks element types and non-list returns |
+| `edge_an_optional_list_argument_admits_nothing_and_rejects_a_mismatched_list` | optional generic list argument admits `nothing`, empty lists, and rejects mismatched element lists |
 
 Mandatory edge-case matrix coverage:
 - empty — covered by empty list and empty text annotations.
@@ -103,8 +105,10 @@ Exact observed results from the resumed run in this tree:
 |---|---|
 | cargo fmt --all -- --check | pass (exit 0) |
 | cargo clippy --all-targets -- -D warnings | pass (exit 0) |
-| cargo test --lib | 878 passed, 0 failed, 0 ignored |
-| cargo test --test gradual_type_annotation_test | 35 passed, 0 failed, 0 ignored |
+| cargo test | 3993 passed, 0 failed (previous full run of this tree; the fix round adds one lib test and leaves the full run to the dispatcher) |
+| cargo test --lib | 879 passed, 0 failed, 0 ignored |
+| cargo test --test gradual_type_annotation_test | 38 passed, 0 failed, 0 ignored |
+| cargo test --test unreviewed_work_ack_test | 32 passed, 0 failed, 0 ignored |
 | cargo test --test type_annotation_test | 18 passed, 0 failed, 0 ignored |
 | cargo test --test keyword_reservation_test | 47 passed, 0 failed, 0 ignored |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed, 0 ignored |
@@ -117,6 +121,28 @@ Exact observed results from the resumed run in this tree:
 
 The full non-preflight gate (`cargo test` across every target, examples sweep,
 test policy and diff hygiene) is run by the dispatcher after this worker stops.
+
+## Resumed run 3 — gate failure: rebuilt phase-174 delivery SHA in the acknowledgement list
+
+The gate rejected the adopted tree because
+`tests/unreviewed_work_ack_test.rs` pinned `dfe76f0…` for
+`resume phase-174: adopt preserved work`, while HEAD's ancestry carries the
+rebuilt commit `ea9d693…` with the same subject and identical numstat
+(`+672/-8`, 4 files, `+176/-8` under `src/`). `dfe76f0…` was therefore stale
+and `ea9d693…` was reported as unreviewed work.
+
+- **Fix** `tests/unreviewed_work_ack_test.rs`: replaced the stale
+  `dfe76f0…` entry with `ea9d693…`, keeping the reason and the measured
+  numstat unchanged.
+- **Tests added** (`tests/gradual_type_annotation_test.rs`):
+  `edge_a_union_argument_accepts_each_member_and_rejects_a_third_type`,
+  `edge_a_generic_list_return_annotation_checks_the_returned_list`, and
+  `edge_an_optional_list_argument_admits_nothing_and_rejects_a_mismatched_list`.
+  They add union-parameter, generic-list return and optional-list argument
+  coverage and each asserts a failure is produced against a spanned
+  `Error::Analyzer`.
+- `cargo test --test unreviewed_work_ack_test` = 32 passed, 0 failed;
+  `cargo test --test gradual_type_annotation_test` = 38 passed, 0 failed.
 
 The gate was invoked with `TERM` unset because this shell exports
 `TERM=dumb`; see FINDINGS.md. With `TERM=dumb`, the unrelated
@@ -265,3 +291,36 @@ WARN report claims 864 passing, actual run has 874 — under-claimed, fix the nu
 - Runtime values are not enforced against annotations; the gate is static
   (`rb run` executes the value the program wrote).
 - Ambient `TERM=dumb` makes the unrelated `repl_color_test` fail → FINDINGS.md.
+
+## Review round 1 (final) — report accuracy, multiple-assignment check, object metadata reset
+
+- **BLOCKER (fabricated test rows)** `phases/phase-166/REPORT.md`: removed the
+  three `edge_*_candidate*` / `edge_another_threads_collection_*` rows. Those
+  tests exist in `src/value.rs` from an earlier phase, not in
+  `tests/gradual_type_annotation_test.rs` or this phase's diff, so listing them
+  among this phase's added tests overstated the evidence. The
+  `cargo test --test gradual_type_annotation_test` count (38) matches the file.
+- **BLOCKER (`SetMultiple` erased annotations)** `src/analyzer.rs`: the
+  `Statement::SetMultiple` arm now checks each assigned value against the
+  name's recorded `variable_type(name)` through `check_value` before touching
+  the recorded type, mirroring `Statement::Set`. A contradicting value is
+  reported as a spanned `Error::Analyzer` naming the binding and both types; a
+  satisfying write keeps the declaration in force, and a name with no recorded
+  type stays at the gradual unknown. The comment that said the type was
+  deliberately forgotten is gone.
+  Test: `edge_multiple_assignment_checks_a_recorded_type` in
+  `tests/gradual_type_annotation_test.rs` (replaces the test that pinned the
+  old forgiving behaviour).
+- **MAJOR (stale object metadata across programs)** `src/analyzer.rs`:
+  `load_annotations` now clears `method_signatures`, `field_types`,
+  `object_parents` and `object_scopes` alongside the other per-program state, so
+  a reused analyzer cannot apply an earlier program's object field/method
+  annotations, `extends` chain or declaration depth to a later program.
+  Test: `edge_object_metadata_does_not_leak_between_programs` in
+  `src/analyzer.rs` pins that a later program does not inherit the earlier
+  field/`extends` or method metadata while the same-program check still fires.
+- Re-ran `cargo fmt --all -- --check` (pass), `cargo clippy --all-targets -- -D
+  warnings` (pass), `cargo test --lib` (879 passed, 0 failed), `cargo test --test
+  gradual_type_annotation_test` (38 passed, 0 failed) and
+  `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-166"` (PREFLIGHT CLEAN). The full
+  `cargo test` across every target is left to the dispatcher.

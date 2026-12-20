@@ -322,6 +322,15 @@ impl Analyzer {
         self.param_annotations.clear();
         self.return_annotations.clear();
         self.function_signatures = vec![HashMap::new()];
+        // Object metadata is per-program too. An object a later program never
+        // declares must not inherit an earlier program's field or method
+        // annotations, its `extends` chain, or the depth it was declared at,
+        // which would report contradictions against a declaration that program
+        // does not contain or hide a shadow that it does.
+        self.method_signatures.clear();
+        self.field_types.clear();
+        self.object_parents.clear();
+        self.object_scopes.clear();
         // The types a previous walk recorded belong to that program, whose
         // annotations have just been cleared. A name the program scope still
         // holds — a session's earlier lines — keeps no static type, which is
@@ -791,15 +800,20 @@ impl Analyzer {
                 for value in values {
                     self.analyze_expr(value, &span);
                 }
-                for name in names {
+                // The multiple-assignment form carries no annotation of its
+                // own, but a name it assigns may already have one from an
+                // earlier annotated `set`. This write is that same variable
+                // being written, so it is checked against the declared type
+                // exactly as a single `set` is. Erasing the recorded type
+                // instead would turn a contradiction into silent acceptance.
+                for (name, value) in names.iter().zip(values) {
                     self.refuse_last_value_target(name, span);
                     self.declare_assigned(name);
-                    // The multiple-assignment form has no annotation of its
-                    // own, so a recorded type for a name it assigns is stale:
-                    // the write may put a value of any type there. Forgetting
-                    // it keeps a later unannotated write from being checked
-                    // against a type the program has already contradicted.
-                    self.bind_variable_type(name, TypeExpr::Anything);
+                    if let Some(ty) = self.variable_type(name) {
+                        self.check_value(name, &ty, span, value);
+                    } else {
+                        self.bind_variable_type(name, TypeExpr::Anything);
+                    }
                 }
             }
             // A `constant` binds its name for every statement after it, exactly
@@ -1739,5 +1753,48 @@ mod tests {
             .expect("an in-memory tree is not refused by an unrelated manifest's range");
         super::analyze_in(&source, &root)
             .expect_err("a program found in the directory is refused by its own manifest's range");
+    }
+
+    /// Object metadata recorded while walking one program belongs to that
+    /// program only. A reused analyzer must not apply an earlier program's
+    /// field or method annotations, or its `extends` chain, to a later program
+    /// that never declared them — each later program is analyzed on its own.
+    #[test]
+    fn edge_object_metadata_does_not_leak_between_programs() {
+        // Field annotation reached through the earlier program's `extends`.
+        let declarations =
+            program("object Base\n    has label : number\nend\nobject Box extends Base\nend\n");
+        let mut analyzer = super::Analyzer::new();
+        analyzer
+            .analyze(&declarations)
+            .expect("the declaring program is well formed");
+        let outcome = analyzer.analyze(&program("set Box.label to \"text\"\n"));
+        assert!(
+            outcome.is_ok(),
+            "the later program has no `Box` declaration and must not inherit the earlier field type: {outcome:?}"
+        );
+        // Within the same program the inherited annotation is still enforced.
+        let mut fresh = super::Analyzer::new();
+        let combined = program(
+            "object Base\n    has label : number\nend\nobject Box extends Base\nend\nset Box.label to \"text\"\n",
+        );
+        assert!(
+            fresh.analyze(&combined).is_err(),
+            "a field annotation declared in this program is still checked through `extends`"
+        );
+
+        // Method signature declared for an object of the same name earlier.
+        let with_method = program(
+            "object Thing\n    to can add(x : number)\n        give back x\n    end\nend\n",
+        );
+        let mut analyzer = super::Analyzer::new();
+        analyzer
+            .analyze(&with_method)
+            .expect("the declaring program is well formed");
+        let outcome = analyzer.analyze(&program("object Thing\nend\nsay Thing.add(\"text\")\n"));
+        assert!(
+            outcome.is_ok(),
+            "the later program's `Thing` declares no `add` and must not inherit the earlier signature: {outcome:?}"
+        );
     }
 }

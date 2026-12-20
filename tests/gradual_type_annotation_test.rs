@@ -961,17 +961,38 @@ fn edge_a_shadowing_binder_is_not_the_object_receiver() {
     );
 }
 
-/// The multiple-assignment form carries no annotation of its own, so it
-/// invalidates the recorded type of every name it assigns: a later unannotated
-/// write must not be checked against a type the program already contradicted.
+/// The multiple-assignment form carries no annotation of its own, but a name it
+/// assigns may already have a type from an earlier annotated `set`: the write
+/// is that variable being written, so a contradicting value is rejected and a
+/// satisfying one leaves the declaration in force.
 #[test]
-fn edge_multiple_assignment_invalidates_a_recorded_type() {
-    let source = "set x : number to 1\nset x, y to \"a\", 2\nset x to \"b\"\nsay x\n";
+fn edge_multiple_assignment_checks_a_recorded_type() {
+    let error = expect_error("set x : number to 1\nset x, y to \"a\", 2\nsay x\n");
+    let rendered = error.to_string();
     assert!(
-        front_end_error(source).is_none(),
-        "a multiple assignment must leave 'x' at the gradual unknown"
+        matches!(error, Error::Analyzer(_, _)),
+        "a multiple assignment that contradicts a declaration is the analyzer's to report, got: {rendered}"
     );
-    assert_eq!(run(source), vec!["b"]);
+    assert!(
+        rendered.contains("'x'") && rendered.contains("number") && rendered.contains("text"),
+        "the message must name the binding and both types, got: {rendered}"
+    );
+    assert!(
+        error.span().is_some(),
+        "the contradiction must carry a position"
+    );
+
+    let later = expect_error("set x : number to 1\nset x, y to 3, 2\nset x to \"b\"\nsay x\n");
+    assert!(
+        later.to_string().contains("'x'") && later.to_string().contains("number"),
+        "a satisfying multiple assignment must leave the declaration in force, got: {later}"
+    );
+
+    assert!(
+        front_end_error("set a, b to \"a\", 2\nset a to 3\nsay a\nsay b\n").is_none(),
+        "an unannotated name must stay at the gradual unknown"
+    );
+    assert_eq!(run("set a, b to \"a\", 2\nsay a\nsay b\n"), vec!["a", "2"]);
 
     let error = expect_error("set x, y to \"a\", 2\nset x : number to \"b\"\n");
     assert!(
@@ -1415,4 +1436,112 @@ fn edge_annotations_in_never_executed_code_are_still_reported() {
         run("if no then\n    set x : number to 1\nend\nsay \"done\"\n"),
         vec!["done"]
     );
+}
+
+/// A union parameter accepts every member at the call site and rejects a type
+/// that is none of them, naming the parameter, its union and the argument's
+/// type at the parameter annotation.
+#[test]
+fn edge_a_union_argument_accepts_each_member_and_rejects_a_third_type() {
+    let source = "to show(v : number or text) : text\n    give back \"ok\"\nend\n";
+    assert!(
+        front_end_error(&format!("{source}say show(1)\n")).is_none(),
+        "a number argument must satisfy `number or text`"
+    );
+    assert!(
+        front_end_error(&format!("{source}say show(\"x\")\n")).is_none(),
+        "a text argument must satisfy `number or text`"
+    );
+    let rejected = format!("{source}say show(yes)\n");
+    let tokens = Lexer::tokenize(&rejected).expect("the rejected program should lex");
+    let ast = parse(tokens).expect("the rejected program should parse");
+    assert!(
+        redblue::analyzer::analyze(&ast).is_err(),
+        "a union parameter must reject a type outside its members"
+    );
+    let error = expect_error(&rejected);
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("Argument 1 of 'show'")
+            && rendered.contains("number or text")
+            && rendered.contains("yes/no"),
+        "the union argument rejection must name the argument and both types, got: {rendered}"
+    );
+    assert_eq!(
+        error.span().map(|span| (span.line, span.column)),
+        Some((1, 11)),
+        "the rejection must point at the parameter annotation, got: {rendered}"
+    );
+}
+
+/// A generic list return annotation checks the list's element types as well as
+/// being a list, and a non-list return contradicts it.
+#[test]
+fn edge_a_generic_list_return_annotation_checks_the_returned_list() {
+    assert!(
+        front_end_error("to nums() : list of number\n    give back [1, 2]\nend\nsay nums()\n")
+            .is_none(),
+        "a list of numbers must satisfy `list of number`"
+    );
+
+    let element =
+        expect_error("to nums() : list of number\n    give back [\"a\"]\nend\nsay nums()\n");
+    let rendered = element.to_string();
+    assert!(
+        matches!(element, Error::Analyzer(_, _)),
+        "a mismatched list return must be an analyzer error, got: {rendered}"
+    );
+    assert!(
+        rendered.contains("'nums'")
+            && rendered.contains("list of number")
+            && rendered.contains("list of text"),
+        "the return rejection must name the function and both list types, got: {rendered}"
+    );
+    assert!(element.span().is_some());
+
+    let not_list = expect_error("to nums() : list of number\n    give back 5\nend\nsay nums()\n");
+    let rendered = not_list.to_string();
+    assert!(
+        rendered.contains("'nums'")
+            && rendered.contains("list of number")
+            && rendered.contains("number"),
+        "a non-list return must be refused against the declared list type, got: {rendered}"
+    );
+    assert!(not_list.span().is_some());
+}
+
+/// An optional generic list annotation admits `nothing` and a list of its
+/// member type, and rejects a list whose element type is a different concrete
+/// type.
+#[test]
+fn edge_an_optional_list_argument_admits_nothing_and_rejects_a_mismatched_list() {
+    let source = "to take(xs : list of text or nothing) : text\n    give back \"ok\"\nend\n";
+    assert!(
+        front_end_error(&format!("{source}say take(nothing)\n")).is_none(),
+        "an optional list annotation must admit nothing"
+    );
+    assert!(
+        front_end_error(&format!("{source}say take([\"a\", \"b\"])\n")).is_none(),
+        "an optional list annotation must admit a list of its member type"
+    );
+    assert!(
+        front_end_error(&format!("{source}say take([])\n")).is_none(),
+        "an empty list is compatible with the generic element type"
+    );
+    let rejected = format!("{source}say take([1])\n");
+    let tokens = Lexer::tokenize(&rejected).expect("the rejected program should lex");
+    let ast = parse(tokens).expect("the rejected program should parse");
+    assert!(
+        redblue::analyzer::analyze(&ast).is_err(),
+        "an optional list annotation must reject a list of another type"
+    );
+    let error = expect_error(&rejected);
+    let rendered = error.to_string();
+    assert!(
+        rendered.contains("Argument 1 of 'take'")
+            && rendered.contains("list of text or nothing")
+            && rendered.contains("list of number"),
+        "the optional list rejection must name the argument and both types, got: {rendered}"
+    );
+    assert!(error.span().is_some());
 }
