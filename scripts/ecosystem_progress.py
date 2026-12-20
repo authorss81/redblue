@@ -593,7 +593,7 @@ def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: in
         "repo": repo,
         "runs_scanned": 0,
         "no_key_mode": False,
-        "max_retry_wait_secs": 120,
+        "max_retry_wait_secs": 300,
         "workflow_terminate_ok": False,
         "api_key_rotation_ok": False,
         "new_quota_loaded": False,

@@ -2753,8 +2753,8 @@ __WORKER_ROUNDS__
               NEXT_KEY=$(( (KSLOT % MKEYS) + 1 ))
               NEXT_STREAK=$(( QSTREAK + 1 ))
               if [ "$NEXT_STREAK" -ge 3 ]; then
-                echo "Quota exhausted $NEXT_STREAK consecutive times on worker $WID; sleeping 120s (max 2m) before fresh VM respawn."
-                sleep 120
+                echo "Quota exhausted $NEXT_STREAK consecutive times on worker $WID; sleeping 300s (5m, temp A/B) before fresh VM respawn."
+                sleep 300
               else
                 sleep 5
               fi
