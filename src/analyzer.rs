@@ -1002,7 +1002,12 @@ impl Analyzer {
                 }
             }
             Statement::Function {
-                name, params, body, ..
+                name,
+                params,
+                body,
+                needs,
+                guarantees,
+                ..
             } => {
                 self.refuse_last_value_target(name, span);
                 self.declare(name);
@@ -1021,6 +1026,9 @@ impl Analyzer {
                         }
                     }
                 }
+                for condition in needs.iter().chain(guarantees.iter()) {
+                    self.analyze_expr(condition, &span);
+                }
                 // Every callable body pushes an entry: the annotated return
                 // when the declaration has one, `None` otherwise. The `None`
                 // entry is the barrier that keeps a nested unannotated body's
@@ -1036,7 +1044,12 @@ impl Analyzer {
                 self.pop_scope();
             }
             Statement::Method {
-                name, params, body, ..
+                name,
+                params,
+                body,
+                needs,
+                guarantees,
+                ..
             } => {
                 self.refuse_last_value_target(name, span);
                 let signature = self.declared_signature(span, params);
@@ -1056,6 +1069,9 @@ impl Analyzer {
                             scope.insert(param.clone(), ty.clone());
                         }
                     }
+                }
+                for condition in needs.iter().chain(guarantees.iter()) {
+                    self.analyze_expr(condition, &span);
                 }
                 // The same barrier as a function: an unannotated method body
                 // pushes `None` so a nested unannotated callable is not checked

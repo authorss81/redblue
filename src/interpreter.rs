@@ -2084,13 +2084,31 @@ impl Vm {
     /// not captured and are read live, which is what a declaration that
     /// changes a global — a counter, a registry — is written to do.
     fn make_function(&self, name: &str, params: &[String], body: &[Stmt]) -> Value {
+        self.make_function_with_contracts(name, params, body, &[], &[])
+    }
+
+    /// Builds a function value carrying the declaration's contract clauses.
+    fn make_function_with_contracts(
+        &self,
+        name: &str,
+        params: &[String],
+        body: &[Stmt],
+        needs: &[Expr],
+        guarantees: &[Expr],
+    ) -> Value {
         let captured: Captured = self.locals.clone();
-        Value::Function(Box::new(FunctionValue::new(
+        let function = FunctionValue::new(
             name.to_string(),
             params.to_vec(),
             FunctionBody::Statements(Arc::new(body.to_vec())),
             Arc::new(captured),
-        )))
+        );
+        let function = if needs.is_empty() && guarantees.is_empty() {
+            function
+        } else {
+            function.with_contracts(needs.to_vec(), guarantees.to_vec())
+        };
+        Value::Function(Box::new(function))
     }
 
     /// Runs `program` and collects unreachable cycle-capable values afterwards.
@@ -2992,13 +3010,19 @@ impl Vm {
                 params,
                 body,
                 cache,
+                needs,
+                guarantees,
             } => {
                 // The cache lives in the function value, so rebinding a name
                 // drops the memory of the declaration that had it and a loop
                 // that declares a cached function cannot grow an unreachable
                 // cache per turn. A closure that escaped keeps its own memory
                 // because the clone it escaped as shares this value's cache.
-                let function = match (cache, (self.make_function(name, params, body)).into_kind()) {
+                let function = match (
+                    cache,
+                    (self.make_function_with_contracts(name, params, body, needs, guarantees))
+                        .into_kind(),
+                ) {
                     (Some(capacity), ValueKind::Function(function)) => {
                         Value::Function(Box::new((*function).with_cache(*capacity)))
                     }
@@ -3014,9 +3038,15 @@ impl Vm {
                 params,
                 body,
                 cache,
+                needs,
+                guarantees,
                 ..
             } => {
-                let method = match (cache, (self.make_function(name, params, body)).into_kind()) {
+                let method = match (
+                    cache,
+                    (self.make_function_with_contracts(name, params, body, needs, guarantees))
+                        .into_kind(),
+                ) {
                     (Some(capacity), ValueKind::Function(function)) => {
                         Value::Function(Box::new((*function).with_cache(*capacity)))
                     }
@@ -3886,12 +3916,16 @@ impl Vm {
                     params,
                     body,
                     cache,
+                    needs,
+                    guarantees,
                     ..
                 } => {
                     self.record_line(stmt.span.line);
                     let function = match (
                         cache,
-                        (self.make_function(method, params, body)).into_kind(),
+                        (self
+                            .make_function_with_contracts(method, params, body, needs, guarantees))
+                        .into_kind(),
                     ) {
                         (Some(capacity), ValueKind::Function(function)) => {
                             Value::Function(Box::new((*function).with_cache(*capacity)))
@@ -3959,6 +3993,23 @@ impl Vm {
         self.run_block(&rest)?;
 
         Ok(Value::Nothing())
+    }
+
+    /// Checks a declaration's contract clauses in the callee's frame, reporting
+    /// the clause text when one is not satisfied.
+    fn check_contracts(&mut self, clauses: &[Expr], kind: &str, function: &str) -> Result<()> {
+        for clause in clauses {
+            if !self.evaluate(clause)?.is_truthy() {
+                return Err(Error::Runtime(
+                    format!(
+                        "ContractError: {kind} of '{function}' failed: {}",
+                        crate::parser::describe_expr(clause)
+                    ),
+                    self.span(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn call_user_function(
@@ -4046,8 +4097,16 @@ impl Vm {
                 self.span(),
             ));
         };
-        let outcome = self.execute_statements(body);
+        let outcome = self
+            .check_contracts(function.needs(), "precondition", name)
+            .and_then(|()| self.execute_statements(body));
         let returned = self.return_value.take();
+        let outcome = match outcome {
+            Ok(value) => self
+                .check_contracts(function.guarantees(), "postcondition", name)
+                .map(|()| value),
+            Err(error) => Err(error),
+        };
         self.call_depth -= 1;
         self.loop_depth = caller_loop_depth;
         self.loop_control = caller_loop_control;

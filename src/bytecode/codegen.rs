@@ -531,7 +531,16 @@ impl Compiler {
                 params,
                 body,
                 cache,
+                needs,
+                guarantees,
             } => {
+                if !needs.is_empty() || !guarantees.is_empty() {
+                    return Err(Error::Parser(
+                        "function contracts are not supported by the bytecode compiler yet"
+                            .to_string(),
+                        stmt.span,
+                    ));
+                }
                 let block = self.nested(
                     Decl {
                         kind: BlockKind::Function,
@@ -572,8 +581,17 @@ impl Compiler {
                 params,
                 body,
                 cache,
+                needs,
+                guarantees,
                 ..
             } => {
+                if !needs.is_empty() || !guarantees.is_empty() {
+                    return Err(Error::Parser(
+                        "method contracts are not supported by the bytecode compiler yet"
+                            .to_string(),
+                        stmt.span,
+                    ));
+                }
                 let block = self.nested(
                     Decl {
                         kind: BlockKind::Method,
