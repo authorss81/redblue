@@ -354,6 +354,19 @@ network.get(url)     // HTTP GET
 network.post(url, body)
 ```
 
+### FFI
+```
+ffi.open(path)                          // needs rb run --allow-ffi
+ffi.symbol(library, name)               // a C identifier in that library
+ffi.call(symbol, signature, arguments)  // a C signature, e.g. "int(char*, int)"
+ffi.close(handle)                       // using a closed handle is a clean error
+```
+The native bridge is opt-in: without `--allow-ffi` every `ffi.*` call is a
+`PermissionError`, and `--allow-ffi` takes no path. Handles are opaque records
+that cannot be forged or reused after `ffi.close`, and `ffi.call` type-checks the
+signature and every argument before it refuses: this build validates a
+declaration and does not yet marshal the native call.
+
 ### JSON and CSV
 ```
 json.parse(text)     // Parse JSON to record

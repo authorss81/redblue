@@ -23,6 +23,7 @@ pub const MODULES: &[&str] = &[
     "console",
     "csv",
     "decimal",
+    "ffi",
     "files",
     "hash",
     "hex",
@@ -196,6 +197,11 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("csv", &["parse", "stringify"]),
+    // The opt-in native bridge. Each member is a module-only builtin: the flat
+    // spelling `ffi_open` is deliberately not in the registry, because a native
+    // call is a capability-gated operation and not a name a program should find
+    // offered beside `files.read`.
+    ("ffi", &["open", "symbol", "call", "close"]),
     (
         "files",
         &[
@@ -2584,6 +2590,10 @@ pub const MODULE_ONLY_BUILTINS: &[&str] = &[
     "text_count",
     "files_create_exclusive",
     "files_try_lock",
+    "ffi_open",
+    "ffi_symbol",
+    "ffi_call",
+    "ffi_close",
     "path_realpath",
     "path_readlink",
     "path_same_file",

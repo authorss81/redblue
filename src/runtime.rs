@@ -4893,6 +4893,57 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                 .map(Some)
                 .map_err(|message| Error::Runtime(format!("tar.read: {message}"), span))
         }
+        // The opt-in native bridge. Every arm is capability-gated inside
+        // `ffi`, because `ffi` is denied by default: `guard` above only runs
+        // when a sandbox is installed, and `ffi` must be refused even when one
+        // is not.
+        "ffi_open" => {
+            crate::capability::check_ffi("ffi.open", span)?;
+            let path = args.first().ok_or_else(|| {
+                Error::Runtime(
+                    "ffi.open requires a path to a shared library".to_string(),
+                    span,
+                )
+            })?;
+            crate::ffi::open(path, span).map(Some)
+        }
+        "ffi_symbol" => {
+            crate::capability::check_ffi("ffi.symbol", span)?;
+            let library = args.first().ok_or_else(|| {
+                Error::Runtime(
+                    "ffi.symbol requires a library handle and a symbol name".to_string(),
+                    span,
+                )
+            })?;
+            let name = args.get(1).ok_or_else(|| {
+                Error::Runtime("ffi.symbol requires a symbol name".to_string(), span)
+            })?;
+            crate::ffi::symbol(library, name, span).map(Some)
+        }
+        "ffi_call" => {
+            crate::capability::check_ffi("ffi.call", span)?;
+            let symbol = args.first().ok_or_else(|| {
+                Error::Runtime(
+                    "ffi.call requires a symbol handle, a signature and a list of arguments"
+                        .to_string(),
+                    span,
+                )
+            })?;
+            let signature = args
+                .get(1)
+                .ok_or_else(|| Error::Runtime("ffi.call requires a signature".to_string(), span))?;
+            let arguments = args.get(2).ok_or_else(|| {
+                Error::Runtime("ffi.call requires a list of arguments".to_string(), span)
+            })?;
+            crate::ffi::call(symbol, signature, arguments, span).map(Some)
+        }
+        "ffi_close" => {
+            crate::capability::check_ffi("ffi.close", span)?;
+            let handle = args
+                .first()
+                .ok_or_else(|| Error::Runtime("ffi.close requires a handle".to_string(), span))?;
+            crate::ffi::close(handle, span).map(Some)
+        }
         // Network module
         "network_get" => {
             let url = match (args.first()).kind() {

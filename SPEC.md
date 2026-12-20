@@ -1804,6 +1804,60 @@ Both calls block until the response arrives, so there is nothing to write in
 front of them. `wait` is an ordinary identifier, and the `wait`-prefixed spelling
 this section used to carry did not parse. See "Asynchronous Programming" above.
 
+### ffi
+
+```redblue
+try
+    set library to ffi.open("libm.so.6")
+    set symbol to ffi.symbol(library, "cos")
+    set answer to ffi.call(symbol, "double(double)", [0.5])
+    ffi.close(library)
+catch error problem
+    say "ffi needs --allow-ffi"
+end
+```
+
+`ffi` is the opt-in bridge to a native shared library, and it is the one module a
+program cannot use by default: every call is refused with a `PermissionError`
+unless `rb run` was started with `--allow-ffi`. Reading a file and reaching the
+network are authorities every program already had, which is why they stay
+available when no sandbox is asked for; a native call is authority no program has
+ever had, so there is no compatibility mode that grants it. `--allow-ffi` takes
+no path — it is the whole capability or nothing.
+
+Run without the flag, the block above catches the refusal and says so. With
+`--allow-ffi`, `ffi.open` answers an opaque **library** handle for a path that
+names a regular file, `ffi.symbol` answers a **symbol** handle for a C identifier
+in that library, and `ffi.close` marks a handle closed, after which using it is a
+clean error rather than a dangling pointer. Closing a library also closes the
+symbols looked up in it: a symbol handle whose library is closed is refused by
+name even if the library's slot has since been reused. A handle is a record a
+program can print, and the registry checks all of it: the kind, the id, and the
+serial the registry issued for that slot. An edited record, a record that names
+no live slot, and a handle left over from a recycled slot are all refused by
+name. The serial is a per-process counter rather than a secret: it is printed in
+the record, so a record rebuilt from a handle the program was given names that
+same live slot and validates; uniqueness, not secrecy, is what keeps a stale
+handle from naming a recycled slot.
+
+`--allow-ffi` is also the authority for the one filesystem question the bridge
+asks: `ffi.open` checks that the path names a regular file. A scoped
+`--allow-read=<path>` does not restrict that check, and `--allow-ffi` does not
+grant reading the file's contents.
+
+`ffi.call` takes a C signature — `void`, `int`, `long`, `float`, `double`,
+`char*`, `void*` or `bool`, as in `int(char*, int)` — and a list of arguments. It
+refuses a signature it cannot parse, a `void` parameter, more than 16 parameters,
+the wrong number of arguments, and any argument that is not the type the
+signature names: a fraction where an `int` is wanted, a number outside the `int`
+range, a number larger than 2^53 where a `long` is wanted, a non-finite number or
+a number an `f32` cannot carry where a `float` is wanted, text carrying a NUL
+byte where a `char*` is wanted, or a non-`yes`/`no` value where a `bool` is wanted, or a
+library handle where a `void*` is wanted. This build validates the declaration
+and does not yet marshal the call, so a signature that passes every check is
+refused with a `RuntimeError` naming the missing native stage rather than
+answering a value it did not compute.
+
 ### json and csv
 
 ```redblue

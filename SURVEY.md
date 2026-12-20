@@ -18,20 +18,20 @@ readable.
   `text.count` utilities are deliberately not in this table, and neither is
   `sys.parse` nor the nine `logging` calls, whose only spellings are
   `sys.parse` and `logging.<member>`.
-- **Modules a dotted call may name**: 25 — `stdlib::MODULES` at `src/stdlib.rs:19`.
-- **Dotted members those modules accept**: 166 — `stdlib::MODULE_MEMBERS` at
-  `src/stdlib.rs:86`.
+- **Modules a dotted call may name**: 26 — `stdlib::MODULES` at `src/stdlib.rs:19`.
+- **Dotted members those modules accept**: 192 — `stdlib::MODULE_MEMBERS` at
+  `src/stdlib.rs:141`.
 
 The two tables are not a summary of what Redblue *could* do; they are the whole
 of what a dotted call is allowed to reach, because a name not in them is refused
-before a call happens (`src/stdlib.rs:400`, `module_has_member`). So the ceiling
+before a call happens (`src/stdlib.rs:406`, `module_has_member`). So the ceiling
 of the language is knowable by reading one file, and that is what this survey
 reads.
 
 ## Method
 
 1. **Enumerate what exists.** `MODULES` (`src/stdlib.rs:19`) and
-   `MODULE_MEMBERS` (`src/stdlib.rs:85`) are the authoritative surface, and
+   `MODULE_MEMBERS` (`src/stdlib.rs:141`) are the authoritative surface, and
    `tests/stdlib_module_names_test.rs` reconciles them against `SPEC.md` and
    `README.md` in both directions. Anything absent from those tables is absent
    from the language, whether or not a registry entry exists.
@@ -104,7 +104,8 @@ survey measures against, and it is short.
 | `console` | `log`, `error`, `clear` | `src/stdlib.rs:106` |
 | `logging` | `debug`, `info`, `warn`, `error`, `set_level`, `level`, `set_timestamps`, `set_destination`, `reset` | `src/stdlib.rs:107` |
 | `csv` | `parse`, `stringify` | `src/stdlib.rs:121` |
-| `decimal` | `from_text`, `from_number`, `to_text`, `to_number`, `sum` | `src/stdlib.rs:216` |
+| `decimal` | `from_text`, `from_number`, `to_text`, `to_number`, `sum` | `src/stdlib.rs:276` |
+| `ffi` | `open`, `symbol`, `call`, `close` | `src/stdlib.rs:204` |
 | `files` | `read`, `write`, `append`, `exists`, `lines`, `delete`, `copy`, `rename`, `create_exclusive`, `try_lock` | `src/stdlib.rs:122` |
 | `hash` | `sha256`, `sha512` | `src/stdlib.rs:128` |
 | `hex` | `encode`, `decode` | `src/stdlib.rs:129` |
@@ -177,7 +178,7 @@ Answers `[2, 3]` since phase-077.
 - **Blocked programs**: 4 — 1, 6, 7, 21 (at survey time; 0 since phase-095)
 - **Implementable**: binding-required
 - **Rust crate**: `regex`
-- **Evidence**: `src/stdlib.rs:2323` — `regex_builtin` binds the crate the ranking
+- **Evidence**: `src/stdlib.rs:2329` — `regex_builtin` binds the crate the ranking
   named. The crate is **already a dependency**, `Cargo.toml:31` (`regex = "1.10"`,
   and again at `Cargo.toml:38` as a dev-dependency), and it had been reachable
   **only** from the test harness: `src/testing/assertions.rs:130` builds a

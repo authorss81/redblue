@@ -7,7 +7,7 @@
 //! for code the author did not write — a third-party package, a downloaded
 //! script, a tool run from a pipeline.
 //!
-//! `rb run` therefore accepts four capability flags, one per authority the
+//! `rb run` therefore accepts five capability flags, one per authority the
 //! runtime can exercise on a program's behalf:
 //!
 //! | Flag | Authority |
@@ -16,6 +16,7 @@
 //! | `--allow-write[=<path>]` | writing, appending, deleting, copying, renaming |
 //! | `--allow-net` | `network.get` and `network.post` |
 //! | `--allow-env` | the process environment (accepted for forward compatibility; no shipped builtin reads it yet) |
+//! | `--allow-ffi` | the opt-in `ffi` bridge to native shared libraries |
 //!
 //! Any capability flag — including `--allow-env` — engages the sandbox, so a
 //! run that names only an authority the runtime cannot yet exercise still
@@ -56,6 +57,8 @@ pub enum Capability {
     Net,
     /// Reading the process environment.
     Env,
+    /// Reaching a native shared library through the `ffi` module.
+    Ffi,
 }
 
 impl Capability {
@@ -66,6 +69,7 @@ impl Capability {
             Capability::Write => "write",
             Capability::Net => "net",
             Capability::Env => "env",
+            Capability::Ffi => "ffi",
         }
     }
 
@@ -76,6 +80,7 @@ impl Capability {
             Capability::Write => "--allow-write",
             Capability::Net => "--allow-net",
             Capability::Env => "--allow-env",
+            Capability::Ffi => "--allow-ffi",
         }
     }
 }
@@ -151,6 +156,7 @@ pub struct Sandbox {
     write: Scope,
     net: bool,
     env: bool,
+    ffi: bool,
 }
 
 impl Sandbox {
@@ -174,9 +180,10 @@ impl Sandbox {
             "--allow-write" => self.write.grant(name, path),
             "--allow-net" => self.flag_without_path(name, path).map(|()| self.net = true),
             "--allow-env" => self.flag_without_path(name, path).map(|()| self.env = true),
+            "--allow-ffi" => self.flag_without_path(name, path).map(|()| self.ffi = true),
             _ => Err(format!(
                 "`{flag}` is not a capability flag; `rb run` accepts --allow-read, \
-                 --allow-write, --allow-net, --allow-env and --profile"
+                 --allow-write, --allow-net, --allow-env, --allow-ffi and --profile"
             )),
         }
     }
@@ -199,7 +206,11 @@ impl Sandbox {
     /// authority. `--allow-env` grants no path or network access, so a run that
     /// names only it correctly denies both.
     pub fn is_empty(&self) -> bool {
-        self.read == Scope::Denied && self.write == Scope::Denied && !self.net && !self.env
+        self.read == Scope::Denied
+            && self.write == Scope::Denied
+            && !self.net
+            && !self.env
+            && !self.ffi
     }
 
     /// Whether reading `path` is inside what was granted.
@@ -262,6 +273,15 @@ impl Sandbox {
             Ok(())
         } else {
             Err(denied(call, Capability::Env, span))
+        }
+    }
+
+    /// Whether a native shared library may be reached.
+    pub fn check_ffi(&self, call: &str, span: Span) -> Result<()> {
+        if self.ffi {
+            Ok(())
+        } else {
+            Err(denied(call, Capability::Ffi, span))
         }
     }
 
@@ -534,6 +554,21 @@ pub fn check_env(call: &str, span: Span) -> Result<()> {
     }
 }
 
+/// Refuses `call` unless the run was started with `--allow-ffi`.
+///
+/// This is the one capability with no compatibility mode. `files.read` and
+/// `network.get` are allowed when no sandbox is installed because every program
+/// that existed before the sandbox already had that authority; a native call is
+/// authority no program ever had, so the absence of a sandbox is a denial here
+/// rather than a grant. An explicit `--allow-ffi` is the only thing that makes
+/// `ffi.*` answer.
+pub fn check_ffi(call: &str, span: Span) -> Result<()> {
+    match installed() {
+        Some(sandbox) => sandbox.check_ffi(call, span),
+        None => Err(denied(call, Capability::Ffi, span)),
+    }
+}
+
 /// The capability a builtin in the runtime registry needs, if it needs one.
 ///
 /// This is the one table the sandbox reads. It is keyed by the registry name
@@ -560,6 +595,8 @@ enum Need {
     WriteBoth(usize, usize),
     /// Reading one path and writing another.
     ReadWrite(usize, usize),
+    /// The opt-in native-library authority.
+    Ffi,
 }
 
 /// Every builtin the sandbox guards, with the authority it needs.
@@ -592,6 +629,13 @@ const NEEDS: &[(&str, Need)] = &[
     ("path_lstat", Need::Read(0)),
     ("network_get", Need::Net),
     ("network_post", Need::Net),
+    // The `ffi` bridge. `guard` runs only when a sandbox is installed, so these
+    // rows are the sandbox-side half; `ffi::*` also asks `check_ffi` itself,
+    // which is what denies the call when no sandbox exists at all.
+    ("ffi_open", Need::Ffi),
+    ("ffi_symbol", Need::Ffi),
+    ("ffi_call", Need::Ffi),
+    ("ffi_close", Need::Ffi),
 ];
 
 /// The capability a registry builtin needs, or `None` when it needs none.
@@ -631,6 +675,7 @@ fn guard_with(sandbox: &Sandbox, name: &str, args: &[Value], span: Span) -> Resu
     let path = |index: usize| args.get(index).and_then(crate::path::text_of);
     match need {
         Need::Net => sandbox.check_net(&call, span),
+        Need::Ffi => sandbox.check_ffi(&call, span),
         Need::Read(index) => match path(index) {
             Some(path) => sandbox.check_read_call(&call, path, span),
             None => Ok(()),
