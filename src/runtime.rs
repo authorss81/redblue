@@ -5588,6 +5588,68 @@ pub const NETWORK_TIMEOUT_SECS: u64 = 10;
 /// packets is given up on before the whole-request timeout is reached.
 pub const NETWORK_CONNECT_TIMEOUT_SECS: u64 = 5;
 
+/// The largest response body `network.get` and `network.post` will hold.
+///
+/// A timeout bounds how long a request may take; it does not bound how much it
+/// returns. `Response::text` reads to the end of the body and only then hands it
+/// back, so a host that streams a gigabyte makes the interpreter allocate a
+/// gigabyte before the program can look at a single byte of it — and the size
+/// is chosen by the other end, not by the program. Eight mebibytes is the same
+/// order as the largest file the archive readers accept, and it is far past
+/// anything an English-like `network.get` call is asked to fetch.
+pub const NETWORK_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Reads a response body, holding at most `limit + 1` bytes of it.
+///
+/// A body is untrusted: its length is decided by the other end, and a
+/// `Content-Length` header is a claim rather than a bound, so it cannot be used
+/// to refuse a body before reading one. [`std::io::Read::take`] can: it stops
+/// the reader at `limit + 1` bytes, and the one byte past the limit is how the
+/// caller learns the body did not fit without ever holding the rest of it.
+///
+/// This is a plain `std::io` function rather than something inside the two
+/// `network` builtins so the boundary can be tested without a network: the
+/// limit is the interesting part, and a test that needs a server to reach it is
+/// a test that runs only sometimes.
+pub fn read_body_bounded<R: std::io::Read>(reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut body = Vec::new();
+    reader
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut body)?;
+    Ok(body)
+}
+
+/// The body of `response` as text, refused when it does not fit the cap.
+///
+/// The cap is checked after the read rather than before it because a
+/// `Content-Length` header is the other end's claim: a body that omits it or
+/// lies about it would otherwise stream past any check made on the headers
+/// alone. [`read_body_bounded`] is what makes the read itself bounded, so the
+/// length test here is only the verdict on a body that has already been held
+/// to `NETWORK_MAX_BODY_BYTES + 1` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+fn bounded_body(response: reqwest::blocking::Response, call: &str, span: Span) -> Result<String> {
+    let body = read_body_bounded(response, NETWORK_MAX_BODY_BYTES)
+        .map_err(|e| Error::Runtime(format!("Failed to read response: {}", e), span))?;
+    if body.len() > NETWORK_MAX_BODY_BYTES {
+        return Err(Error::Runtime(
+            format!(
+                "network.{call} response body is larger than the \
+                 {NETWORK_MAX_BODY_BYTES}-byte limit, so it was refused rather than \
+                 read into memory"
+            ),
+            span,
+        ));
+    }
+    // Decoded the way `Response::text` decodes a body that declares no charset
+    // of its own: invalid UTF-8 becomes replacement characters rather than an
+    // error. A server that declared a non-UTF-8 charset used to have it
+    // honoured, and that one difference is recorded in the phase report.
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// Builds the client every `network` call uses. A client that cannot be built
 /// is a `Runtime` error rather than a panic: a Redblue program must not be able
 /// to abort the process.
@@ -5626,10 +5688,7 @@ fn network_get(url: &str, span: Span) -> Result<Value> {
         .get(url)
         .send()
         .map_err(|e| Error::Runtime(format!("HTTP request failed: {}", e), span))?;
-    let body = response
-        .text()
-        .map_err(|e| Error::Runtime(format!("Failed to read response: {}", e), span))?;
-    Ok(Value::Text(body))
+    bounded_body(response, "get", span).map(Value::Text)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -5645,10 +5704,7 @@ fn network_post(url: &str, data: &str, span: Span) -> Result<Value> {
         .body(data.to_string())
         .send()
         .map_err(|e| Error::Runtime(format!("HTTP request failed: {}", e), span))?;
-    let body = response
-        .text()
-        .map_err(|e| Error::Runtime(format!("Failed to read response: {}", e), span))?;
-    Ok(Value::Text(body))
+    bounded_body(response, "post", span).map(Value::Text)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -6112,6 +6168,91 @@ mod tests {
         }
         assert_eq!(json_stringify(&Value::Number(42.0)).unwrap(), "42");
         assert_eq!(json_stringify(&Value::Number(1.5)).unwrap(), "1.5");
+    }
+
+    /// A bounded read holds at most `limit + 1` bytes, so a caller can see that
+    /// the body did not fit without ever holding the rest of it.
+    #[test]
+    fn edge_a_body_larger_than_the_limit_is_cut_off_one_byte_past_it() {
+        let body = vec![b'x'; 100];
+        let read = read_body_bounded(std::io::Cursor::new(&body), 10)
+            .expect("a cursor cannot fail to read");
+        assert_eq!(
+            read.len(),
+            11,
+            "a read bounded to 10 bytes must return 11: the ten it may keep and the one \
+             byte that says there was more"
+        );
+        assert!(
+            read.iter().all(|byte| *byte == b'x'),
+            "the bytes that do come back must be the body's own, not padding"
+        );
+    }
+
+    /// A body that fits exactly is not a body that was cut off: the boundary is
+    /// `> limit`, and an off-by-one here would refuse a body of exactly the
+    /// documented size.
+    #[test]
+    fn edge_a_body_exactly_at_the_limit_is_not_cut_off() {
+        let body = vec![b'y'; 10];
+        let read =
+            read_body_bounded(std::io::Cursor::new(&body), 10).expect("a cursor cannot fail");
+        assert_eq!(
+            read.len(),
+            10,
+            "a body of exactly the limit fits, so nothing is held back"
+        );
+        assert_eq!(read, body, "a body that fits must be returned unchanged");
+    }
+
+    /// Nothing at all is a legitimate body, and a limit of zero is a legitimate
+    /// limit: neither is a panic, and neither is an error.
+    #[test]
+    fn edge_an_empty_body_and_a_zero_limit_read_as_empty() {
+        let empty = read_body_bounded(std::io::Cursor::new(Vec::<u8>::new()), 10)
+            .expect("an empty body is not a failure");
+        assert!(
+            empty.is_empty(),
+            "an empty body must read as no bytes, got {empty:?}"
+        );
+        let nothing_fits =
+            read_body_bounded(std::io::Cursor::new(vec![b'z'; 4]), 0).expect("zero is a limit");
+        assert_eq!(
+            nothing_fits,
+            vec![b'z'],
+            "with a limit of zero the one byte that says `there was more` is all that is held"
+        );
+    }
+
+    /// The cap `network.get` and `network.post` use is published, positive, and
+    /// small enough to be a cap rather than a formality.
+    #[test]
+    fn edge_the_network_body_cap_is_published_and_bounded() {
+        const {
+            assert!(
+                NETWORK_MAX_BODY_BYTES > 0,
+                "a body cap of zero would refuse every response"
+            );
+            assert!(
+                NETWORK_MAX_BODY_BYTES <= 64 * 1024 * 1024,
+                "a cap past 64 MiB does not bound a hostile body usefully"
+            );
+            assert!(
+                NETWORK_MAX_BODY_BYTES > 64 * 1024,
+                "a cap below 64 KiB would refuse an ordinary page"
+            );
+        }
+
+        // The published constant is the one in force: a body one byte past it
+        // comes back as exactly the limit plus one, never as the whole body.
+        let oversized = vec![b'a'; NETWORK_MAX_BODY_BYTES + 5];
+        let read = read_body_bounded(std::io::Cursor::new(oversized), NETWORK_MAX_BODY_BYTES)
+            .expect("a cursor cannot fail");
+        assert_eq!(
+            read.len(),
+            NETWORK_MAX_BODY_BYTES + 1,
+            "the cap must be the published one, and must never hold the whole body"
+        );
     }
 
     /// A host program embedding Redblue can build a `Value::Number` that is

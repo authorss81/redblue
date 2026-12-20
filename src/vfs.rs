@@ -468,6 +468,20 @@ pub mod memory {
     /// popped by a `..` — not only the one before a *final* `..` — is checked
     /// against the store before it is folded away.
     fn normalize(path: &str, files: &Store) -> io::Result<Option<String>> {
+        // A NUL byte is not a filename character on any host: `std::fs` refuses
+        // the path outright, because the OS call takes a NUL-terminated string
+        // and a byte inside one would silently truncate it. The map is keyed by
+        // text and would happily store `"a\0b"` as its own file, so without this
+        // check a playground program could write and read a name no native build
+        // can ever open — the one thing this module promises cannot happen.
+        //
+        // It is checked here rather than in each entry point because every
+        // operation reaches the store through `normalize`, so one guard covers
+        // reads, writes, listings, renames and the two existence questions. The
+        // wording is `std::fs`'s own, so the message is the same in both builds.
+        if path.contains('\0') {
+            return Err(nul_in_path());
+        }
         if path.is_empty() {
             return Ok(None);
         }
@@ -567,6 +581,19 @@ pub mod memory {
             return Err(is_a_directory());
         }
         Ok(key)
+    }
+
+    /// The wording `std::fs` uses for a path carrying a NUL byte, so a Redblue
+    /// program that reads the message reads the same sentence in both builds.
+    ///
+    /// A NUL byte is not a filename character: the host call takes a
+    /// NUL-terminated string, so a path with one inside it would be truncated at
+    /// that byte — the classic way a name check and the open it guards disagree.
+    fn nul_in_path() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file name contained an unexpected NUL byte",
+        )
     }
 
     /// The wording `std::fs` uses for a path that is a directory, so a Redblue
