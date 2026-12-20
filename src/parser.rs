@@ -648,6 +648,18 @@ impl Parser {
         }
 
         let stmt: Option<Statement> = match &token.kind {
+            // Terse aliases are read positionally rather than reserved in
+            // `KEYWORDS`. `let` and `ret` are ordinary identifiers everywhere
+            // else, so an existing program that names a variable `let` or
+            // `ret` keeps working; only the statement shapes `let name = …`
+            // and `ret [expr]` are the compact spelling. The English forms
+            // (`set … to`, `give back`) are untouched.
+            TokenKind::Identifier(word) if word == "let" && self.terse_let_ahead() => {
+                self.parse_terse_set()?
+            }
+            TokenKind::Identifier(word) if word == "ret" && self.terse_ret_ahead() => {
+                self.parse_terse_ret()?
+            }
             TokenKind::Say => {
                 self.advance();
                 let expr = self.parse_expression()?;
@@ -828,6 +840,384 @@ impl Parser {
         Ok(stmt.map(|statement| Stmt { span, statement }))
     }
 
+    /// Whether the statement at the cursor is the terse assignment
+    /// `let <name> = <value>` (or its field/multiple-target forms).
+    ///
+    /// `let` is not a reserved word: a program may still name a variable
+    /// `let`. Only `let` followed on the same line by a target name is the
+    /// alias, which is also the shape whose mixed spelling (`let x to 1`) has
+    /// to be reported rather than silently split into two statements.
+    ///
+    /// The word `at` is the one target name that is also an operator, so it
+    /// needs the same disambiguation [`Parser::terse_ret_ahead`] gives it:
+    /// `let at 0` and `let at at` are the index expression on the variable
+    /// `let` (the exact mirror of `ret at 0`), while `let at = 5` — whose `at`
+    /// has no operand after it — is still the assignment to the variable `at`.
+    /// Reading `let at 0` as an assignment rejected previously-accepted input
+    /// with `Expected '=' after the name in a \`let\` assignment`.
+    fn terse_let_ahead(&self) -> bool {
+        if !self.is_word_ahead(0, "let") {
+            return false;
+        }
+        let Some(first) = self.current() else {
+            return false;
+        };
+        let Some(next) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        if next.line != first.line {
+            return false;
+        }
+        match &next.kind {
+            TokenKind::Identifier(word) if word == "at" => {
+                let after = self.tokens.get(self.pos + 2);
+                !after.is_some_and(|operand| {
+                    operand.line == next.line
+                        && Self::kind_starts_operand(&operand.kind)
+                        // `to` is in the operand table for function literals
+                        // and ranges, but after `let at` it can only be the
+                        // mixed spelling `let at to 1`, which must keep its
+                        // "cannot be mixed" diagnostic rather than be read as
+                        // an index operand.
+                        && operand.kind != TokenKind::To
+                })
+            }
+            TokenKind::Identifier(_)
+            | TokenKind::This
+            | TokenKind::Number(_)
+            | TokenKind::Text(_)
+            | TokenKind::YesNo(_)
+            | TokenKind::Nothing
+            | TokenKind::Comma
+            | TokenKind::LeftBrace => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the statement at the cursor is the terse return `ret [expr]`.
+    ///
+    /// A `ret` that continues as a property read, a call/index, an `at` index
+    /// or a binary expression (`ret.x`, `ret(1)`, `ret[0]`, `ret at 0`,
+    /// `ret - 1`, `ret = 1`, `ret is 5`, `ret + 1`) is still the ordinary
+    /// variable or function named `ret`, so those shapes are left to the
+    /// expression parser. Everything else at a statement start is the compact
+    /// `give back` spelling. Unary `-` and `!`/`not` are return operands: a
+    /// negative result is the shape `ret -1` a terse writer reaches for most.
+    fn terse_ret_ahead(&self) -> bool {
+        if !self.is_word_ahead(0, "ret") {
+            return false;
+        }
+        let Some(first) = self.current() else {
+            return false;
+        };
+        let Some(next) = self.tokens.get(self.pos + 1) else {
+            return true;
+        };
+        if next.line != first.line {
+            return true;
+        }
+        match &next.kind {
+            TokenKind::Equal
+            | TokenKind::NotEqual
+            | TokenKind::Dot
+            | TokenKind::Less
+            | TokenKind::LessEqual
+            | TokenKind::Greater
+            | TokenKind::GreaterEqual
+            | TokenKind::Plus
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::Mod
+            | TokenKind::And
+            | TokenKind::Or
+            | TokenKind::Is
+            | TokenKind::In => false,
+            // `ret -1` / `ret -x` is a unary negative return when the `-` is
+            // separated from `ret` and attached to its operand; `ret - 1` and
+            // `ret-1` keep parsing as subtraction from the variable `ret`.
+            TokenKind::Minus => {
+                let separate_before = next.column > first.end_column;
+                let attached_after = self.tokens.get(self.pos + 2).is_some_and(|operand| {
+                    operand.line == next.line && operand.column == next.end_column
+                });
+                separate_before && attached_after
+            }
+            // A call or bracket index written tight against `ret` is a
+            // postfix expression on the variable; separated, `(expr)` and
+            // `[items]` are the returned expression and list literal.
+            TokenKind::LeftParen | TokenKind::LeftBracket => next.column != first.end_column,
+            TokenKind::Identifier(word) if word == "at" => {
+                // `ret at 0` is indexing the variable `ret`; without an
+                // operand on the same line, `ret at` returns the variable `at`.
+                // `to` is in the operand table for function literals and
+                // ranges, but after `ret at` it is not an index operand, the
+                // same exclusion the mirrored `let` guard makes for `let at
+                // to 1`.
+                !self.tokens.get(self.pos + 2).is_some_and(|operand| {
+                    operand.line == next.line
+                        && Self::kind_starts_operand(&operand.kind)
+                        && operand.kind != TokenKind::To
+                })
+            }
+            _ => true,
+        }
+    }
+
+    /// Consumes the single `=` separator of a terse assignment.
+    ///
+    /// `==` is a single `TokenKind::Equal` token too, so its width is what
+    /// tells the assignment `=` from the equality spelling: accepting `==`
+    /// here would turn `let x == 1` into an assignment to 1. A `to` separator
+    /// is refused with the mixed-form diagnostic rather than parsed as a
+    /// second statement.
+    fn expect_terse_equal(&mut self) -> Result<()> {
+        let Some(token) = self.current().cloned() else {
+            return Err(Error::Parser(
+                "Expected '=' after the name in a `let` assignment".to_string(),
+                self.span(),
+            ));
+        };
+        match token.kind {
+            TokenKind::Equal
+                if token.line == token.end_line
+                    && token.end_column.saturating_sub(token.column) < 2 =>
+            {
+                self.advance();
+                Ok(())
+            }
+            TokenKind::Equal => Err(Error::Parser(
+                "A `let` assignment uses one '='; '==' compares for equality".to_string(),
+                token.span(),
+            )),
+            TokenKind::To | TokenKind::Is | TokenKind::NotEqual => Err(Error::Parser(
+                format!(
+                    "A `let` assignment uses '=' not {}; `set ... to` is the English form, \
+                     and the two styles cannot be mixed",
+                    token_spelling(&token)
+                ),
+                token.span(),
+            )),
+            _ => Err(Error::Parser(
+                format!(
+                    "Expected '=' after the name in a `let` assignment, found {}",
+                    token_spelling(&token)
+                ),
+                token.span(),
+            )),
+        }
+    }
+
+    /// Consumes the English `to` of `set ... to` / `constant ... to`, naming
+    /// a terse delimiter written in its place as the mixed-style mistake it is.
+    fn expect_english_assignment_to(&mut self, head: &str) -> Result<()> {
+        if let Some(token) = self.current() {
+            if matches!(
+                token.kind,
+                TokenKind::Equal | TokenKind::NotEqual | TokenKind::Is
+            ) {
+                return Err(Error::Parser(
+                    format!(
+                        "`{head} ... to` uses 'to', not {}; `let ... =` is the terse form, \
+                         and the two styles cannot be mixed",
+                        token_spelling(token)
+                    ),
+                    token.span(),
+                ));
+            }
+        }
+        self.expect(&TokenKind::To)?;
+        Ok(())
+    }
+
+    /// Parses `let x = value`, `let a, b = x, y` and `let obj.field = value`
+    /// into the same statements `set ... to` builds.
+    fn parse_terse_set(&mut self) -> Result<Option<Statement>> {
+        self.advance(); // consume 'let'
+
+        let name_span = self.span();
+        let name = match self.current() {
+            Some(Token {
+                kind: TokenKind::Identifier(name),
+                ..
+            }) => {
+                let n = name.clone();
+                self.advance();
+                n
+            }
+            Some(Token {
+                kind: TokenKind::This,
+                ..
+            }) => {
+                self.advance();
+                "this".to_string()
+            }
+            _ => {
+                return Err(Error::Parser(
+                    expected_name("variable name", self.current()),
+                    self.span(),
+                ))
+            }
+        };
+
+        if let Some(Token {
+            kind: TokenKind::Dot,
+            ..
+        }) = self.current()
+        {
+            self.advance();
+            let property = match self.current() {
+                Some(Token {
+                    kind: TokenKind::Identifier(prop),
+                    ..
+                }) => {
+                    let p = prop.clone();
+                    self.advance();
+                    p
+                }
+                _ => {
+                    return Err(Error::Parser(
+                        expected_name("property name", self.current()),
+                        self.span(),
+                    ))
+                }
+            };
+            self.expect_terse_equal()?;
+            let value = self.parse_expression()?;
+            return Ok(Some(Statement::SetProperty {
+                object: name,
+                property,
+                value,
+            }));
+        }
+
+        if let Some(Token {
+            kind: TokenKind::Comma,
+            ..
+        }) = self.current()
+        {
+            let mut names = vec![name];
+            let mut name_spans = vec![name_span];
+            let mut last_comma = self.span();
+            while let Some(Token {
+                kind: TokenKind::Comma,
+                ..
+            }) = self.current()
+            {
+                last_comma = self.span();
+                self.advance();
+                match self.current() {
+                    Some(Token {
+                        kind: TokenKind::Identifier(name),
+                        ..
+                    }) => {
+                        let n = name.clone();
+                        let span = self.span();
+                        self.advance();
+                        names.push(n);
+                        name_spans.push(span);
+                    }
+                    _ => {
+                        return Err(Error::Parser(
+                            expected_name("variable name", self.current()),
+                            self.span(),
+                        ))
+                    }
+                }
+            }
+
+            self.expect_terse_equal()?;
+            let mut values = vec![self.parse_expression()?];
+            while let Some(Token {
+                kind: TokenKind::Comma,
+                ..
+            }) = self.current()
+            {
+                last_comma = self.span();
+                self.advance();
+                values.push(self.parse_expression()?);
+            }
+
+            if names.len() != values.len() {
+                return Err(Error::Parser(
+                    format!(
+                        "Multiple assignment has {} names but {} values",
+                        names.len(),
+                        values.len()
+                    ),
+                    last_comma,
+                ));
+            }
+
+            let mut seen = std::collections::HashSet::new();
+            for (name, span) in names.iter().zip(&name_spans) {
+                if !seen.insert(name) {
+                    return Err(Error::Parser(
+                        format!("Multiple assignment declares '{}' more than once", name),
+                        *span,
+                    ));
+                }
+            }
+
+            return Ok(Some(Statement::SetMultiple { names, values }));
+        }
+
+        self.expect_terse_equal()?;
+        let value = self.parse_expression()?;
+
+        if let Some(Token {
+            kind: TokenKind::Comma,
+            ..
+        }) = self.current()
+        {
+            let mut values = 1;
+            let mut last_comma = self.span();
+            while let Some(Token {
+                kind: TokenKind::Comma,
+                ..
+            }) = self.current()
+            {
+                last_comma = self.span();
+                self.advance();
+                self.parse_expression()?;
+                values += 1;
+            }
+            return Err(Error::Parser(
+                format!("A let with 1 name cannot take {values} values"),
+                last_comma,
+            ));
+        }
+
+        Ok(Some(Statement::Set { name, value }))
+    }
+
+    /// Parses `ret [expr]` into the same [`Statement::GiveBack`] that
+    /// `give back [expr]` builds.
+    ///
+    /// The operand must start on the same line as `ret`, mirroring the
+    /// decision [`Parser::terse_ret_ahead`] already made: a `ret` whose next
+    /// token is on a later line is the bare return, so the next line stays its
+    /// own statement. The lexer's `Newline` tokens keep a real file's lines
+    /// apart on their own, but the lookahead's answer and this parser's must
+    /// not be two different rules: the terse formatter writes
+    /// `GiveBack(None)` as `ret` and `Set` as `let … = …`, and `let` is an
+    /// ordinary identifier that a return would otherwise take as its operand.
+    fn parse_terse_ret(&mut self) -> Result<Option<Statement>> {
+        let ret_line = self.current().map(|token| token.line);
+        self.advance(); // consume 'ret'
+        let starts_operand = match (ret_line, self.current()) {
+            (Some(line), Some(token)) => {
+                token.line == line && Self::kind_starts_expression(&token.kind)
+            }
+            _ => false,
+        };
+        let expr = if starts_operand {
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
+        Ok(Some(Statement::GiveBack(expr)))
+    }
+
     fn parse_set(&mut self) -> Result<Option<Statement>> {
         self.advance(); // consume 'set'
 
@@ -882,7 +1272,7 @@ impl Parser {
                 }
             };
 
-            self.expect(&TokenKind::To)?;
+            self.expect_english_assignment_to("set")?;
             let value = self.parse_expression()?;
 
             return Ok(Some(Statement::SetProperty {
@@ -927,7 +1317,7 @@ impl Parser {
                 }
             }
 
-            self.expect(&TokenKind::To)?;
+            self.expect_english_assignment_to("set")?;
             let mut values = vec![self.parse_expression()?];
             while let Some(Token {
                 kind: TokenKind::Comma,
@@ -963,7 +1353,7 @@ impl Parser {
             return Ok(Some(Statement::SetMultiple { names, values }));
         }
 
-        self.expect(&TokenKind::To)?;
+        self.expect_english_assignment_to("set")?;
         let value = self.parse_expression()?;
 
         // A comma here means more right-hand sides were written than the one
@@ -1018,7 +1408,7 @@ impl Parser {
             }
         };
 
-        self.expect(&TokenKind::To)?;
+        self.expect_english_assignment_to("constant")?;
         let value = self.parse_expression()?;
 
         Ok(Some(Statement::Constant { name, value }))
@@ -3445,6 +3835,31 @@ fn written_word(token: &Token) -> Option<&str> {
     }
 }
 
+/// How to name a token in a diagnostic about a delimiter: its written word
+/// when it came from one, and its symbol spelling otherwise.
+fn token_spelling(token: &Token) -> String {
+    match written_word(token) {
+        Some(word) => format!("'{}'", word),
+        None => match token.kind {
+            TokenKind::Equal => {
+                if token.end_line == token.line
+                    && token.end_column.saturating_sub(token.column) == 2
+                {
+                    "'=='".to_string()
+                } else {
+                    "'='".to_string()
+                }
+            }
+            TokenKind::NotEqual => "'!='".to_string(),
+            TokenKind::Less => "'<'".to_string(),
+            TokenKind::LessEqual => "'<='".to_string(),
+            TokenKind::Greater => "'>'".to_string(),
+            TokenKind::GreaterEqual => "'>='".to_string(),
+            _ => format!("{:?}", token.kind),
+        },
+    }
+}
+
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     let mut parser = Parser::new(tokens);
     parser.parse()
@@ -4331,6 +4746,57 @@ mod tests {
                 Statement::GiveBack(Some(_))
             ),
             "`back 5` is a valued return of its own"
+        );
+    }
+
+    /// The terse return reads its operand only from the line the `ret` is on.
+    ///
+    /// [`Parser::terse_ret_ahead`] makes that decision, and
+    /// [`Parser::parse_terse_ret`] has to reach the same one. The lexer puts a
+    /// `Newline` token between the lines, so a real file cannot show the
+    /// difference; a token stream with the newlines removed leaves only the
+    /// line numbers to say that `x` on the next line is a separate statement.
+    /// A `ret` that read across that boundary swallowed the statement, and
+    /// `ret` followed by `let x = 1` — the shape the terse formatter writes —
+    /// lost the assignment to a return of the variable `let`.
+    #[test]
+    fn edge_terse_ret_reads_an_operand_only_from_its_own_line() {
+        let stream = |tokens: Vec<Token>| {
+            let mut parser = Parser::new(tokens);
+            parser.parse().expect("the synthetic stream should parse")
+        };
+
+        let across_lines = stream(vec![
+            Token::new(TokenKind::Identifier("ret".to_string()), 1, 1),
+            Token::new(TokenKind::Identifier("x".to_string()), 2, 1),
+            Token::new(TokenKind::Eof, 3, 1),
+        ]);
+        assert_eq!(
+            across_lines.statements.len(),
+            2,
+            "a `ret` whose operand is on the next line is a bare return plus a \
+             separate statement"
+        );
+        assert!(
+            matches!(
+                &across_lines.statements[0].statement,
+                Statement::GiveBack(None)
+            ),
+            "`ret` on its own line returns nothing"
+        );
+
+        let same_line = stream(vec![
+            Token::new(TokenKind::Identifier("ret".to_string()), 1, 1),
+            Token::new(TokenKind::Number(5.0), 1, 5),
+            Token::new(TokenKind::Eof, 2, 1),
+        ]);
+        assert_eq!(same_line.statements.len(), 1, "`ret 5` is one statement");
+        assert!(
+            matches!(
+                &same_line.statements[0].statement,
+                Statement::GiveBack(Some(_))
+            ),
+            "an operand on the `ret` line is the returned expression"
         );
     }
 
