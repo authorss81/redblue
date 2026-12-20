@@ -2433,12 +2433,13 @@ impl BytecodeVm {
         self.current_span = previous_span;
         // A loop can build and drop a cycle on every turn, so waiting for the
         // run to return would keep each dropped cycle alive for the whole run.
-        // Check on a cadence instead; `collect_then` consumes the candidate
-        // flag and does nothing when the work since the last check made none.
+        // Check on a cadence instead; `collect_then_step` consumes the
+        // candidate flag and runs one bounded purple sweep step, doing nothing
+        // when the work since the last check made no candidate.
         self.cycle_countdown -= 1;
         if self.cycle_countdown == 0 {
             self.cycle_countdown = crate::value::CYCLE_COLLECTION_INTERVAL;
-            crate::value::collect_then(());
+            crate::value::collect_then_step(());
         }
         outcome
     }
