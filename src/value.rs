@@ -2004,7 +2004,7 @@ fn is_cycle_node(kind: &ValueKind) -> bool {
 /// constructed. The first node on a thread is staged without allocating; a
 /// second one promotes it into the full registry. A write that can close a
 /// cycle arms the next end-of-run pass (and promotes the staged node) through
-/// [`mark_cycle_candidate`]; see [`KindMut::drop`]. That is what keeps a cycle
+/// [`mark_cycle_candidate_at`]; see [`KindMut::drop`]. That is what keeps a cycle
 /// closed by a write visible even when no `note_released_value` call follows.
 fn register_cycle_node(node: &Arc<CycleCell>) {
     if !is_cycle_node(unsafe { &*node.get() }) {
@@ -2676,7 +2676,7 @@ impl PurpleBuffer {
         self.addresses.insert(address, weak.clone());
         self.roots.push_back((address, weak));
         if self.roots.len() >= PURPLE_BUFFER_CAPACITY {
-            self.compact_dead();
+            let _ = self.compact_dead();
         }
         if self.roots.len() >= PURPLE_BUFFER_CAPACITY {
             for _ in 0..PURPLE_BUFFER_CAPACITY / 2 {
@@ -2693,17 +2693,21 @@ impl PurpleBuffer {
     ///
     /// Only needed when live roots pin the front of the queue while dead ones
     /// behind them would otherwise reach the capacity cap.
-    fn compact_dead(&mut self) {
+    fn compact_dead(&mut self) -> usize {
         let mut kept = std::collections::VecDeque::with_capacity(self.roots.len());
         let mut addresses = HashMap::with_capacity(self.addresses.len());
+        let mut removed = 0usize;
         while let Some((address, weak)) = self.roots.pop_front() {
             if weak.strong_count() > 0 {
                 addresses.entry(address).or_insert_with(|| weak.clone());
                 kept.push_back((address, weak));
+            } else {
+                removed += 1;
             }
         }
         self.roots = kept;
         self.addresses = addresses;
+        removed
     }
 
     /// Forgets `address` when its buffered handle is popped, unless a newer live
@@ -3365,6 +3369,7 @@ fn purple_sweep_step_locked() -> PurpleSweepReport {
         }
     }
     drop(slot);
+    report.skipped_dead += lock_purple_buffer().compact_dead();
     report.deferred = purple_roots_buffered();
     report
 }
@@ -5019,6 +5024,166 @@ mod cycle_registry_tests {
             "the reclaimed cycle must leave no buffered root behind"
         );
         collect_cycles();
+    }
+
+    /// Builds a cycle larger than one bounded step's node budget without
+    /// registering any intermediate node, so only the root the caller buffers
+    /// is in the purple buffer. Returns `bottom` (whose cell is the cycle's
+    /// observation point) and a weak handle to it.
+    fn raw_cycle_over_budget() -> (Value, Weak<CycleCell>) {
+        let mut root = Value::record(Fields::new());
+        let watch = Arc::downgrade(&root.0);
+        let bottom = root.clone();
+        for _ in 0..(PURPLE_SWEEP_NODE_BUDGET + 64) {
+            let parent = Value::record(Fields::new());
+            force_insert_record(&parent, "next", root);
+            root = parent;
+        }
+        force_insert_record(&bottom, "next", root);
+        (bottom, watch)
+    }
+
+    #[test]
+    fn edge_step_compacts_dead_roots_after_a_parked_sweep() {
+        let _serial = test_lock();
+        let _collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+        assert_eq!(purple_roots_buffered(), 0);
+
+        let (cycle, watch) = raw_cycle_over_budget();
+        buffer_purple_root(&cycle.0);
+        drop(cycle);
+
+        let dead = Value::record(Fields::new());
+        buffer_purple_root(&dead.0);
+        drop(dead);
+        assert_eq!(
+            purple_roots_buffered(),
+            2,
+            "the parked seed and the dead root must both be buffered"
+        );
+
+        let report = collect_cycles_step_locked();
+
+        assert!(
+            report.sweep_pending,
+            "the over-budget cycle must park in the continuation"
+        );
+        assert!(
+            report.skipped_dead >= 1,
+            "the dead root behind the parked seed must be compacted and counted"
+        );
+        assert_eq!(
+            purple_roots_buffered(),
+            0,
+            "a dead root behind a parked sweep must not stay buffered"
+        );
+        assert!(
+            watch.upgrade().is_some(),
+            "the parked sweep still holds the large cycle until its continuation finishes"
+        );
+
+        collect_cycles_locked();
+        assert!(
+            watch.upgrade().is_none(),
+            "the continuation must reclaim the large cycle on the explicit drain"
+        );
+    }
+
+    #[test]
+    fn edge_step_compacts_dead_roots_but_keeps_live_buffered_roots() {
+        let _serial = test_lock();
+        let _collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+
+        let (cycle, watch) = raw_cycle_over_budget();
+        buffer_purple_root(&cycle.0);
+        drop(cycle);
+
+        let dead = Value::record(Fields::new());
+        buffer_purple_root(&dead.0);
+        drop(dead);
+
+        let live = Value::record(Fields::new());
+        let live_watch = Arc::downgrade(&live.0);
+        force_insert_record(&live, "self", live.clone());
+        live.register_cycle_candidate();
+        assert_eq!(purple_roots_buffered(), 3);
+
+        let report = collect_cycles_step_locked();
+
+        assert!(report.sweep_pending);
+        assert!(
+            report.skipped_dead >= 1,
+            "the dead buffered root must be compacted and counted"
+        );
+        assert_eq!(
+            report.deferred, 1,
+            "the live root must stay deferred behind the parked sweep"
+        );
+        assert_eq!(
+            purple_roots_buffered(),
+            1,
+            "compaction must keep the live root and remove only the dead one"
+        );
+        assert!(
+            live_watch.upgrade().is_some(),
+            "the live cycle reachable from a binding must never be freed"
+        );
+        assert!(watch.upgrade().is_some());
+
+        collect_cycles_locked();
+        assert!(watch.upgrade().is_none());
+        assert!(
+            live_watch.upgrade().is_some(),
+            "explicit collection must preserve the cycle still held by a binding"
+        );
+        drop(live);
+        collect_cycles_locked();
+        assert!(
+            live_watch.upgrade().is_none(),
+            "the cycle must be reclaimed once its binding is released"
+        );
+    }
+
+    #[test]
+    fn edge_busy_bounded_step_preserves_dead_buffer_for_next_step() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles();
+        assert_eq!(purple_roots_buffered(), 0);
+
+        let dead = Value::record(Fields::new());
+        buffer_purple_root(&dead.0);
+        drop(dead);
+        assert_eq!(purple_roots_buffered(), 1);
+
+        let held = lock_cycle_collection();
+        let refused = try_collect_cycles_step();
+        assert!(
+            refused.is_err(),
+            "a busy collector must refuse the step instead of racing the buffer"
+        );
+        assert_eq!(
+            refused.unwrap_err(),
+            CycleSweepError::Busy,
+            "the refusal must name the busy collector"
+        );
+        assert_eq!(
+            purple_roots_buffered(),
+            1,
+            "a refused step must not compact or consume buffered roots"
+        );
+        drop(held);
+
+        let report = try_collect_cycles_step().expect("the step must run once the lock is free");
+        assert!(
+            report.skipped_dead >= 1,
+            "the next step must compact and count the dead buffered root"
+        );
+        assert_eq!(purple_roots_buffered(), 0);
     }
 
     #[test]
