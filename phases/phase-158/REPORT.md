@@ -25,7 +25,7 @@ error[E0432]: unresolved imports `redblue::collect_cycles_step`,
 ```
 
 After the change the integration target passes 5/5, and the library suite
-passes 891/891.
+passes 894/894.
 
 ## What changed
 | File | Lines | What |
@@ -58,6 +58,9 @@ passes 891/891.
 | edge_step_compacts_dead_roots_after_a_parked_sweep | src/value.rs | resource_limit / dead-root cleanup — an over-budget parked component followed by a dead buffered root compacts the dead root at step end and counts it as `skipped_dead`; the continuation still reclaims the component |
 | edge_step_compacts_dead_roots_but_keeps_live_buffered_roots | src/value.rs | live root preservation — step-end compaction removes only the dead buffered root behind the parked sweep, defers the live root, and the live cycle survives explicit collection until its binding is released |
 | edge_busy_bounded_step_preserves_dead_buffer_for_next_step | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a refused busy step leaves the dead buffered root untouched, and the next successful step compacts and counts it |
+| edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect | src/value.rs | cross-thread isolation — a live purple root left buffered by another thread must not make this thread's acyclic `collect_then` run a collection |
+| edge_other_threads_complete_collection_discharges_deferred_purple_work | src/value.rs | obligation lifecycle — a bounded step records this thread's deferred-work epoch; a complete collection on another thread discharges it and reclaims the deferred cycles, so end of run does not collect twice |
+| edge_busy_step_preserves_deferred_obligation_until_end_of_run | src/value.rs | failure assertion (`is_err`, exact `CycleSweepError::Busy`) — a refused step leaves the deferred obligation and its roots intact; end-of-run still drains them |
 
 ## Edge-case matrix
 | Row | Covered / N/A |
@@ -109,9 +112,22 @@ passes 891/891.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 891 passed, 0 failed |
+| cargo test --lib | 894 passed, 0 failed |
 | cargo test --test phase_158_purple_roots_test | 5 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-158" | PREFLIGHT CLEAN |
+
+## Resumed-attempt fix
+The gate failed `value::cycle_registry_tests::edge_acyclic_live_graph_does_not_force_end_of_run_collection`
+with `left: 1, right: 0`: `collect_then` triggered on process-wide leftover
+purple state (`purple_roots_buffered()`, `sweep_pending()`,
+`cycle_backstop_pending()`), so any concurrent test thread that buffered a root
+made an unrelated acyclic run pay a collection. The end-of-run obligation is
+now per-thread: a bounded step that leaves work behind records the current
+`FULL_DRAIN_EPOCH` in a thread-local `DEFERRED_PURPLE_EPOCH`, and any complete
+`collect_cycles_locked` advances the epoch to discharge every earlier
+obligation. `collect_then` drains when the candidate flag is armed or this
+thread has an undischarged deferred obligation. `sweep_pending` is now
+`#[cfg(test)]` because it is only used by unit tests.
 
 ## Known gaps / follow-ups
 - One bounded step's work is capped by `PURPLE_SWEEP_NODE_BUDGET` node visits

@@ -2732,6 +2732,41 @@ impl PurpleBuffer {
 /// Whether the purple buffer discarded any candidate when it overflowed.
 static PURPLE_OVERFLOWED: AtomicBool = AtomicBool::new(false);
 
+/// Incremented whenever a complete collection drains the purple buffer and runs
+/// the registry sweep.
+///
+/// A bounded step that leaves work behind records this epoch on its own thread
+/// as an obligation to finish the drain at end of run. Any thread's complete
+/// collection advances the epoch, which discharges every earlier obligation:
+/// the work those threads deferred has already been reclaimed.
+static FULL_DRAIN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The [`FULL_DRAIN_EPOCH`] at which a bounded step on this thread left
+    /// purple work behind, if any.
+    ///
+    /// The end-of-run drain consults only this thread's own obligation. Work
+    /// another thread buffered or deferred is that thread's responsibility and
+    /// must not make an unrelated acyclic run pay a collection it did not ask
+    /// for.
+    static DEFERRED_PURPLE_EPOCH: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Records that this thread's bounded step left purple work for the end-of-run
+/// drain to finish.
+fn note_deferred_purple_work() {
+    let epoch = FULL_DRAIN_EPOCH.load(Ordering::SeqCst);
+    DEFERRED_PURPLE_EPOCH.with(|deferred| deferred.set(Some(epoch)));
+}
+
+/// Whether this thread deferred purple work that no complete collection has
+/// drained since.
+fn has_deferred_purple_work() -> bool {
+    let current = FULL_DRAIN_EPOCH.load(Ordering::SeqCst);
+    DEFERRED_PURPLE_EPOCH.with(|deferred| deferred.get().is_some_and(|epoch| epoch >= current))
+}
+
 /// Bumped by every graph mutation that can change a node's edge counts while a
 /// component sweep is parked between two bounded steps.
 ///
@@ -3312,6 +3347,7 @@ fn lock_pending_sweep() -> MutexGuard<'static, Option<PendingSweep>> {
 }
 
 /// Whether a previous bounded step left a component sweep unfinished.
+#[cfg(test)]
 fn sweep_pending() -> bool {
     lock_pending_sweep().is_some()
 }
@@ -3465,6 +3501,9 @@ fn collect_cycles_locked() {
     // the next collection repeats the sweep instead of silently dropping it.
     let _ = PURPLE_OVERFLOWED.swap(false, Ordering::SeqCst);
     full_registry_sweep_locked();
+    // The buffer is drained and the registry swept, so any bounded step's
+    // deferred work on any thread is finished.
+    FULL_DRAIN_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Takes one bounded step over the purple buffer.
@@ -3533,6 +3572,7 @@ fn collect_cycles_step_locked() -> PurpleSweepReport {
     // clear, and both the next tick and the end-of-run pass would no-op.
     if report.deferred > 0 || report.sweep_pending || cycle_backstop_pending() {
         CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
+        note_deferred_purple_work();
     }
     report
 }
@@ -3616,11 +3656,13 @@ fn sweep_cycle_roots(nodes: Vec<Arc<CycleCell>>) {
 pub(crate) fn collect_then<T>(value: T) -> T {
     // Always consume the flag, even when the buffer already holds work, so a
     // later run is not handed a stale candidate. Deferred roots from a previous
-    // bounded step, a parked component sweep, and a pending backstop all mean
-    // that step could not finish, so the end-of-run drain must run even when no
-    // write armed the flag since.
+    // bounded step on this thread, a parked component sweep, and a pending
+    // backstop all mean that step could not finish, so the end-of-run drain
+    // must run even when no write armed the flag since. Work left behind by
+    // another thread is that thread's to finish; draining it here would make an
+    // unrelated acyclic run pay a scan it did not cause.
     let armed = take_cycle_candidates();
-    if armed || purple_roots_buffered() > 0 || sweep_pending() || cycle_backstop_pending() {
+    if armed || has_deferred_purple_work() {
         collect_cycles();
     }
     value
@@ -4322,6 +4364,158 @@ mod cycle_registry_tests {
             0,
             "the end-of-run drain must empty the purple buffer"
         );
+    }
+
+    #[test]
+    fn edge_leftover_purple_roots_on_another_thread_do_not_force_an_acyclic_run_to_collect() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+        assert_eq!(purple_roots_buffered(), 0);
+
+        // Another thread buffers a live purple root and leaves it behind with
+        // no candidate flag armed for this thread.
+        let keep_alive = Value::record(Fields::new());
+        let clone = keep_alive.clone();
+        let kept = std::thread::spawn(move || {
+            buffer_purple_root(&clone.0);
+            let _ = take_cycle_candidates();
+            clone
+        })
+        .join()
+        .expect("the buffering thread should finish");
+        assert!(
+            purple_roots_buffered() > 0,
+            "the other thread must leave a buffered root behind"
+        );
+        assert!(
+            !has_deferred_purple_work(),
+            "this thread deferred nothing, so it owes no end-of-run drain"
+        );
+
+        let graph = Value::list((0..100).map(|n| Value::Number(n as f64)).collect());
+        let before = collection_passes();
+        let kept_graph = collect_then(graph.clone());
+        assert_eq!(
+            collection_passes(),
+            before,
+            "another thread's leftover purple root must not force this thread's acyclic run to collect"
+        );
+        assert!(
+            matches!(kept_graph.kind(), ValueKind::List(items) if items.len() == 100),
+            "the acyclic graph must survive unchanged"
+        );
+
+        drop(kept_graph);
+        drop(graph);
+        drop(kept);
+        drop(keep_alive);
+        collect_cycles_locked();
+        assert_eq!(purple_roots_buffered(), 0);
+    }
+
+    #[test]
+    fn edge_other_threads_complete_collection_discharges_deferred_purple_work() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+
+        // This thread runs a bounded step that leaves roots deferred, so it
+        // owes an end-of-run drain.
+        let cycles = PURPLE_SWEEP_BUDGET + 4;
+        let mut watches = Vec::with_capacity(cycles);
+        for _ in 0..cycles {
+            let record = Value::record(Fields::new());
+            force_insert_record(&record, "self", record.clone());
+            record.register_cycle_candidate();
+            watches.push(Arc::downgrade(&record.0));
+            drop(record);
+        }
+        let _ = take_cycle_candidates();
+        let report = collect_cycles_step_locked();
+        assert!(
+            report.deferred > 0,
+            "the bounded step must leave roots deferred"
+        );
+        assert!(
+            has_deferred_purple_work(),
+            "a step that left work behind must record this thread's drain obligation"
+        );
+
+        // Another thread completes a full collection, reclaiming the deferred
+        // roots and discharging this thread's obligation.
+        std::thread::spawn(collect_cycles)
+            .join()
+            .expect("the draining thread should finish");
+        assert!(
+            !has_deferred_purple_work(),
+            "a complete collection on another thread must discharge this thread's obligation"
+        );
+        assert!(
+            watches.iter().all(|watch| watch.upgrade().is_none()),
+            "the other thread's full collection must reclaim every deferred cycle"
+        );
+        assert_eq!(purple_roots_buffered(), 0);
+
+        let before = collection_passes();
+        collect_then(());
+        assert_eq!(
+            collection_passes(),
+            before,
+            "a discharged obligation must not force a second collection at end of run"
+        );
+    }
+
+    #[test]
+    fn edge_busy_step_preserves_deferred_obligation_until_end_of_run() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+
+        let cycles = PURPLE_SWEEP_BUDGET + 4;
+        let mut watches = Vec::with_capacity(cycles);
+        for _ in 0..cycles {
+            let record = Value::record(Fields::new());
+            force_insert_record(&record, "self", record.clone());
+            record.register_cycle_candidate();
+            watches.push(Arc::downgrade(&record.0));
+            drop(record);
+        }
+        let _ = take_cycle_candidates();
+        let report = collect_cycles_step_locked();
+        assert!(
+            report.deferred > 0,
+            "the bounded step must leave roots deferred"
+        );
+
+        let held = lock_cycle_collection();
+        let refused = try_collect_cycles_step();
+        assert!(
+            refused.is_err(),
+            "a busy collector must refuse the step instead of racing the buffer"
+        );
+        assert_eq!(
+            refused.unwrap_err(),
+            CycleSweepError::Busy,
+            "the refusal must name the busy collector"
+        );
+        assert!(
+            has_deferred_purple_work(),
+            "a refused step must not discharge this thread's deferred obligation"
+        );
+        assert!(
+            watches.iter().any(|watch| watch.upgrade().is_some()),
+            "a refused step must leave the deferred cycles alive"
+        );
+        drop(held);
+
+        let _ = take_cycle_candidates();
+        collect_then(());
+        assert!(
+            watches.iter().all(|watch| watch.upgrade().is_none()),
+            "the end-of-run drain must still reclaim every deferred cycle"
+        );
+        assert_eq!(purple_roots_buffered(), 0);
     }
 
     #[test]
