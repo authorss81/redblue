@@ -918,12 +918,13 @@ fn edge_a_typed_catch_changes_no_operand_shape_in_the_bytecode() {
         "a typed handler must not change how TRY is written"
     );
 
-    // The format did not move, so a `.rbc` written today decodes and still names
-    // the kind the handler matches.
+    // The format moved from 6 to 7 when phase-156 added `DROP` at byte 50, so a
+    // `.rbc` written today decodes and still names the kind the handler matches
+    // under the version it now states.
     assert_eq!(
         redblue::bytecode::FORMAT_VERSION,
-        6,
-        "the format version is unchanged"
+        7,
+        "the format version moves with an added instruction (phase-156 added DROP)"
     );
     let round_tripped =
         redblue::bytecode::Chunk::decode(&typed_chunk.encode()).expect("a .rbc decodes");

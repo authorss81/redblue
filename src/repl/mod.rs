@@ -12946,7 +12946,12 @@ mod tests {
             fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
                 .expect("the editor script is made executable");
             fs::rename(&tmp, &path).expect("the editor script is atomically moved into place");
-            path.to_string_lossy().to_string()
+            // Run the script through `sh` rather than exec'ing it by path: a
+            // concurrent `fork` in another test thread can inherit a writer
+            // descriptor while the script is being written, and exec'ing a file
+            // open for writing fails with ETXTBSY. `sh path` opens the script
+            // for reading, which is always allowed.
+            format!("/bin/sh {}", path.display())
         }
 
         /// What an edit left in `dir`, other than the editor script itself.
