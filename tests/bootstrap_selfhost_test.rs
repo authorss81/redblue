@@ -714,6 +714,170 @@ fn edge_a_construct_stage_two_cannot_compile_is_refused_rather_than_mistranslate
     );
 }
 
+/// The source files under `directory`, recursively.
+///
+/// `.rb` is not the only extension a stage-2 input can carry: `.rbl` is the
+/// canonical one and `.redblue` is still accepted, so a walk that only opened
+/// `.rb` would let a terse alias in through a file it never read. The walk is
+/// recursive for the same reason — a corpus subdirectory is still corpus.
+fn source_files(directory: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let entries = fs::read_dir(directory)
+        .unwrap_or_else(|e| panic!("{} is readable: {e}", directory.display()));
+    for entry in entries {
+        let path = entry.expect("a directory entry").path();
+        if path.is_dir() {
+            files.extend(source_files(&path));
+        } else if matches!(
+            path.extension().and_then(|extension| extension.to_str()),
+            Some("rb") | Some("rbl") | Some("redblue")
+        ) {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
+
+/// The lines of `source` the parser read through the terse `let`/`ret` arms, or
+/// `None` when the frontend refuses the program.
+///
+/// The first word of a line is not the question: `ret at 0` and `let + 1` are
+/// ordinary English statements about variables named `ret` and `let`, so a
+/// guard that flagged the bare word would fail on a legitimate source file.
+/// Asking the parser is exact, because it is the same lookahead the compiler
+/// makes. A program the frontend refuses is skipped rather than reported —
+/// stage 2 refuses it whole, so it can never reach the fixed-point corpus.
+fn terse_alias_lines(source: &str) -> Option<Vec<usize>> {
+    let tokens = redblue::lexer::Lexer::tokenize(source).ok()?;
+    let mut parser = redblue::parser::Parser::new(tokens);
+    parser.parse().ok()?;
+    Some(parser.terse_alias_lines().to_vec())
+}
+
+/// Terse statement aliases are deliberately excluded from the stage-2 corpus.
+///
+/// The Rust frontend accepts `let … =` and `ret` (phase 163), but the
+/// self-hosted compiler has no statement arms for either. Its lexer records
+/// token columns and its parser mirrors the adjacency lookahead only to refuse
+/// a terse statement by name (F-163-01) — it cannot compile one. Until a
+/// follow-up phase adds the arms, no stage-2 source (corpus, examples, modules
+/// or `bootstrap/` itself) may use those aliases, and stage 2 refuses a terse
+/// program cleanly rather than writing bytes from a half-parsed program. This
+/// test pins both halves of that exclusion.
+#[test]
+fn edge_terse_alias_sources_are_excluded_from_the_stage2_corpus_and_refused() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // `bootstrap/` is a stage-2 input itself: a terse alias in
+    // `bootstrap/compiler.rb` is a terse alias in the program the fixed-point
+    // gate compiles, so it is guarded like the corpus.
+    let mut checked = 0usize;
+    for directory in ["corpus", "examples", "modules", "bootstrap"] {
+        let files = source_files(&root.join(directory));
+        assert!(
+            !files.is_empty(),
+            "{directory}/ holds no source files, so this guard checked nothing"
+        );
+        for path in files {
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("{} is readable: {e}", path.display()));
+            let Some(lines) = terse_alias_lines(&source) else {
+                continue;
+            };
+            assert!(
+                lines.is_empty(),
+                "{}:{} uses a terse `let`/`ret` statement alias, which stage 2 \
+                 cannot compile (F-163-01); keep the stage-2 corpus English-only",
+                path.display(),
+                lines[0]
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked > 300,
+        "the guard checked only {checked} stage-2 sources, so the walk missed the corpus"
+    );
+
+    let source = "to answer()\n    let x = 5\n    ret x\nend\nsay answer()\n";
+    assert!(
+        redblue::compile_source(source).is_ok(),
+        "stage 1 must accept the terse aliases this test excludes from stage 2"
+    );
+    let run = stage2("edge_terse_alias_source_is_refused", source);
+    assert!(
+        !run.succeeded,
+        "stage 2 compiled the terse aliases it has no statement arms for"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 left a {} byte .rbc for the terse source it refused",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error") && run.stderr.contains("terse `let"),
+        "stage 2 must refuse the terse assignment by name, got:\n{}",
+        run.stderr
+    );
+
+    let ret_only = "to answer()\n    ret 5\nend\nsay answer()\n";
+    assert!(
+        redblue::compile_source(ret_only).is_ok(),
+        "stage 1 must accept the terse `ret` this test excludes from stage 2"
+    );
+    let run = stage2("edge_terse_ret_alias_source_is_refused", ret_only);
+    assert!(
+        !run.succeeded,
+        "stage 2 compiled the terse `ret` return it has no statement arm for"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 left a {} byte .rbc for the terse return it refused",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error") && run.stderr.contains("terse `ret"),
+        "stage 2 must refuse the terse return by name, got:\n{}",
+        run.stderr
+    );
+}
+
+/// The stage-2 corpus guard must read the parser's lookahead, not the first
+/// word of a line.
+///
+/// `ret`, `let` and `at` are ordinary names, so an English program can begin a
+/// statement with `ret` or `let` without using the terse aliases (`ret at 0`,
+/// `let + 1`, a `ret` that is returned or printed). A guard that flagged the
+/// bare word would reject such a program and push a writer to rename a variable
+/// to satisfy a test. Asking the parser cannot: the guard is the same
+/// lookahead the compiler uses. This pins both directions.
+#[test]
+fn edge_terse_alias_guard_reads_the_statement_shape_not_the_bare_word() {
+    let english = [
+        "to f()\n    set ret to 5\n    set let to 6\n    give back ret + let\nend\nsay f()\n",
+        "to f()\n    set ret to [5]\n    give back ret at 0\nend\nsay f()\n",
+        "to f()\n    set let to 1\n    give back let + 1\nend\nsay f()\n",
+        "to f()\n    set ret to 3\n    give back ret - 1\nend\nsay f()\n",
+        "to f()\n    let at 0\nend\n",
+    ];
+    for source in english {
+        assert_eq!(
+            terse_alias_lines(source),
+            Some(Vec::new()),
+            "an English statement about a variable named `let`/`ret` is not a terse \
+             alias:\n{source}"
+        );
+    }
+    assert_eq!(
+        terse_alias_lines("to f()\n    let x = 5\n    ret x\nend\nsay f()\n"),
+        Some(vec![2, 3]),
+        "the terse `let` and `ret` statements are what this guard exists to find"
+    );
+    // A refused program is skipped rather than reported: stage 2 refuses it
+    // whole, so it cannot reach the fixed-point corpus.
+    assert_eq!(terse_alias_lines("to f(\n"), None);
+}
+
 /// A stage-2 compiler that cannot fail is not a compiler: it writes a file for
 /// every input, and the file is wrong for the inputs it did not understand.
 ///

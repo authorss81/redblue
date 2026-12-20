@@ -405,3 +405,32 @@ When executing any optimization phase, the agent must adhere to the following pr
   still triggered for a cycle whose only outside root is an unshared list
   (`edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end`), and the
   full Phase 153 suite stays green.
+
+### Phase 163: Linear Stage-2 Lexer Columns (`bootstrap/compiler.rb`)
+* **Finding**: the self-hosted compiler's lexer recorded a token's 1-based byte
+  column by calling `column_at(src, pos)`, which scanned backwards to the
+  previous line break. It was called at every token constructor, so lexing one
+  long line cost `O(tokens × line length)` and a single-line generated program
+  (large list/JSON literal) dominated stage 2 with redundant byte scans — even
+  though stage 2 only reads columns for the terse `let`/`ret` refusal lookahead.
+* **Fix**: `lex` now carries the current byte column and advances it by the
+  bytes each token consumed; `column_after` resets it on a line break inside a
+  token (multi-line text literals). Column values on every token are unchanged,
+  so refusal decisions and emitted bytecode are identical, and lexing is
+  `O(source length)`.
+* **Hardware**: Intel(R) Xeon(R) 6973P-C (4 vCPU visible), Linux, x86_64,
+  `rustc 1.100.1`, debug build (`cargo test`-built `target/debug/rb`, which runs
+  stage 2 through the tree-walking interpreter).
+* **Back-to-back same-machine control** (same input, same binary, alternating):
+
+  | Stage-2 compiler | Long single-line `[1, 2, …]` (400 numbers, 1,205-byte line) |
+  | :--- | ---: |
+  | before (`column_at` per token) | 43.10 s, 44.47 s |
+  | after (incremental `column_after`) | 33.16 s, 32.70 s |
+
+  The remaining ~33 s is a separate parser quadratic (`parse_statements` /
+  list-element `push` copies), not the lexer; the removed scan accounts for the
+  10–12 s delta at this length and grows quadratically with line length.
+* **Bytecode fixed point**: both stage-2 variants emit byte-identical `.rbc` for
+  the benchmark (`cmp` reports no difference), equal to stage 1's
+  `rb compile` output.

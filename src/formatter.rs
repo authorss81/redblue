@@ -55,6 +55,47 @@ fn expression_precedence(expr: &Expr) -> u8 {
     }
 }
 
+/// Whether a returned expression needs its parentheses kept in the terse
+/// `ret <expr>` form.
+///
+/// `at` is not a reserved word: it is both the index operator and a perfectly
+/// good variable or function name. The parser's lookahead leaves
+/// `ret at <operand>` to the expression parser, so `ret at[0]`, `ret at(0)`
+/// and `ret at - 1` read back as an index on a variable called `ret` rather
+/// than as a return of `at[0]`, `at(0)` or `at - 1`. Those shapes are
+/// therefore written `ret (at[0])`, whose spaced `(` the lookahead reads as a
+/// return operand.
+///
+/// Only a token that starts an operand directly after the leading `at` is
+/// ambiguous; `at`, `at.x`, `at + 1` and `not at` already read back as the
+/// return they are.
+fn terse_return_needs_parentheses(expr: &Expr) -> bool {
+    match expr {
+        // `at(…)` is a call of the variable `at`, printed tight against it.
+        Expr::Call { name, .. } => name == "at",
+        // A postfix chain prints its base first, so the token following the
+        // leading `at` belongs to the node that wraps it: a bracket index
+        // starts an operand, a property or method access does not.
+        Expr::Index { object, .. } => {
+            matches!(object.as_ref(), Expr::Variable(name, _) if name == "at")
+                || terse_return_needs_parentheses(object)
+        }
+        Expr::Property { object, .. }
+        | Expr::MethodCall {
+            receiver: object, ..
+        } => terse_return_needs_parentheses(object),
+        Expr::Binary { op, left, .. } => match left.as_ref() {
+            // `at - 1` prints the sign straight after `at`, and a sign is how
+            // a negative operand begins (`ret at -1`), so the lookahead reads
+            // it as an index on `ret`. Every other operator word or symbol is
+            // not an operand start.
+            Expr::Variable(name, _) if name == "at" => matches!(op, BinaryOp::Sub),
+            _ => terse_return_needs_parentheses(left),
+        },
+        _ => false,
+    }
+}
+
 /// Reads every `//` comment out of `source`, with its 1-based line.
 ///
 /// A `//` inside a text literal is text, not a comment, so the scan tracks
@@ -162,6 +203,59 @@ fn closing_lines(tokens: &[crate::lexer::Token]) -> Vec<Closing> {
     closings
 }
 
+/// The surface style [`Formatter`] projects the tree into.
+///
+/// Both styles parse to the same AST: the formatter only changes how an
+/// assignment, a return and the symbolic operators are spelled. The default is
+/// [`FormatStyle::English`], which keeps `rb format` byte-for-byte compatible
+/// with the canonical output existing tools depend on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FormatStyle {
+    /// Canonical plain-English keywords (`set ... to`, `give back`, `is`).
+    #[default]
+    English,
+    /// Compact aliases (`let ... =`, `ret`, `==`, `!=`, `!`).
+    Terse,
+}
+
+/// Compatibility alias for [`FormatStyle`] used by callers that name the style
+/// a format style rather than a format enum.
+pub type Style = FormatStyle;
+
+impl FormatStyle {
+    /// Every `--style` spelling [`FormatStyle::parse`] accepts, in the order
+    /// diagnostics and help text list them.
+    pub const ACCEPTED: [&'static str; 4] = ["english", "canonical", "terse", "compact"];
+
+    /// The accepted spellings separated by `|`, for `--style=...` usage text.
+    pub fn accepted_alternatives() -> String {
+        Self::ACCEPTED.join("|")
+    }
+
+    /// The accepted spellings separated by `, `, for diagnostics.
+    pub fn accepted_spellings() -> String {
+        Self::ACCEPTED.join(", ")
+    }
+
+    /// Parses the value of `--style=...`, accepting the documented names plus
+    /// the roadmap's `compact` and `canonical` synonyms.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "english" | "canonical" => Some(Self::English),
+            "terse" | "compact" => Some(Self::Terse),
+            _ => None,
+        }
+    }
+
+    /// The canonical lowercase name printed in diagnostics and help.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::English => "english",
+            Self::Terse => "terse",
+        }
+    }
+}
+
 pub struct Formatter {
     indent: usize,
     output: String,
@@ -170,10 +264,17 @@ pub struct Formatter {
     closing_lines: Vec<Closing>,
     next_closing: usize,
     last_line: usize,
+    style: FormatStyle,
 }
 
 impl Formatter {
     pub fn new() -> Self {
+        Self::with_style(FormatStyle::English)
+    }
+
+    /// A formatter that writes `style` on every call until [`Formatter::set_style`]
+    /// changes it.
+    pub fn with_style(style: FormatStyle) -> Self {
         Self {
             indent: 0,
             output: String::new(),
@@ -182,7 +283,18 @@ impl Formatter {
             closing_lines: Vec::new(),
             next_closing: 0,
             last_line: 0,
+            style,
         }
+    }
+
+    /// The style this formatter writes.
+    pub fn style(&self) -> FormatStyle {
+        self.style
+    }
+
+    /// Changes the style used by later [`Formatter::format`] calls.
+    pub fn set_style(&mut self, style: FormatStyle) {
+        self.style = style;
     }
 
     /// Formats `source`, replacing whatever a previous call left behind: a
@@ -235,6 +347,27 @@ impl Formatter {
         }
     }
 
+    /// Writes `ret [expr]` for either return statement in the terse style.
+    ///
+    /// `ret at[0]` would re-parse as an index on a variable called `ret`, so a
+    /// return that begins with `at` keeps parentheses.
+    fn write_terse_return(&mut self, expr: &Option<Expr>) {
+        match expr {
+            None => self.write("ret"),
+            Some(e) => {
+                self.write("ret ");
+                let parenthesise = terse_return_needs_parentheses(e);
+                if parenthesise {
+                    self.write("(");
+                }
+                self.format_expression(e);
+                if parenthesise {
+                    self.write(")");
+                }
+            }
+        }
+    }
+
     /// Writes one statement's own text, without the comments that precede it —
     /// [`Formatter::format_statements`] has already written those, and the
     /// indentation with them.
@@ -249,20 +382,33 @@ impl Formatter {
                 self.format_expression(expr);
             }
             Statement::Set { name, value } => {
-                self.write("set ");
-                self.write(name);
-                self.write(" to ");
+                if self.style == FormatStyle::Terse {
+                    self.write("let ");
+                    self.write(name);
+                    self.write(" = ");
+                } else {
+                    self.write("set ");
+                    self.write(name);
+                    self.write(" to ");
+                }
                 self.format_expression(value);
             }
             Statement::SetMultiple { names, values } => {
-                self.write("set ");
+                // `this` is accepted as a target by `set this, b to …`, but
+                // the terse parser refuses `let this, … =` because `this` is
+                // only a single-target terse target. Printing the terse form
+                // for this tree would therefore emit a file its own parser
+                // rejects, so keep the English spelling for this one shape.
+                let terse =
+                    self.style == FormatStyle::Terse && !names.iter().any(|name| name == "this");
+                self.write(if terse { "let " } else { "set " });
                 for (i, name) in names.iter().enumerate() {
                     if i > 0 {
                         self.write(", ");
                     }
                     self.write(name);
                 }
-                self.write(" to ");
+                self.write(if terse { " = " } else { " to " });
                 for (i, value) in values.iter().enumerate() {
                     if i > 0 {
                         self.write(", ");
@@ -281,11 +427,19 @@ impl Formatter {
                 property,
                 value,
             } => {
-                self.write("set ");
+                self.write(if self.style == FormatStyle::Terse {
+                    "let "
+                } else {
+                    "set "
+                });
                 self.write(object);
                 self.write(".");
                 self.write(property);
-                self.write(" to ");
+                self.write(if self.style == FormatStyle::Terse {
+                    " = "
+                } else {
+                    " to "
+                });
                 self.format_expression(value);
             }
             Statement::If {
@@ -377,16 +531,26 @@ impl Formatter {
                 self.write("skip");
             }
             Statement::Return(expr) => {
-                self.write("return");
-                if let Some(e) = expr {
-                    self.write(" ");
-                    self.format_expression(e);
+                if self.style == FormatStyle::Terse {
+                    self.write_terse_return(expr);
+                } else {
+                    self.write("return");
+                    if let Some(e) = expr {
+                        self.write(" ");
+                        self.format_expression(e);
+                    }
                 }
             }
-            Statement::GiveBack(None) => self.write("give back"),
-            Statement::GiveBack(Some(e)) => {
-                self.write("give back ");
-                self.format_expression(e);
+            Statement::GiveBack(expr) => {
+                if self.style == FormatStyle::Terse {
+                    self.write_terse_return(expr);
+                } else {
+                    self.write("give back");
+                    if let Some(e) = expr {
+                        self.write(" ");
+                        self.format_expression(e);
+                    }
+                }
             }
             Statement::Function {
                 name,
@@ -779,10 +943,18 @@ impl Formatter {
             }
             Expr::Unary { op, expr: operand } => {
                 self.format_unary_op(op);
-                // `- 1` and `-1` read the same, and the tight form is what a
-                // person would have written.
-                if !matches!(operand.as_ref(), Expr::Number(_)) {
-                    self.write(" ");
+                // English `- 1` and `-1` read the same, so the tight form stays
+                // for a negative number; `not` needs its space for every operand
+                // because `not1` is one identifier. Terse `!x` and `-x` are
+                // punctuation and bind without a space.
+                if self.style == FormatStyle::English {
+                    match op {
+                        UnaryOp::Not => self.write(" "),
+                        UnaryOp::Neg if !matches!(operand.as_ref(), Expr::Number(_)) => {
+                            self.write(" ")
+                        }
+                        UnaryOp::Neg => {}
+                    }
                 }
                 self.format_expression_at(operand, PRECEDENCE_UNARY);
             }
@@ -935,7 +1107,9 @@ impl Formatter {
             BinaryOp::Mul => "*",
             BinaryOp::Div => "/",
             BinaryOp::Mod => "%",
+            BinaryOp::Equal if self.style == FormatStyle::Terse => "==",
             BinaryOp::Equal => "is",
+            BinaryOp::NotEqual if self.style == FormatStyle::Terse => "!=",
             BinaryOp::NotEqual => "is not",
             BinaryOp::Less => "<",
             BinaryOp::LessEqual => "<=",
@@ -954,6 +1128,7 @@ impl Formatter {
     fn format_unary_op(&mut self, op: &UnaryOp) {
         match op {
             UnaryOp::Neg => self.write("-"),
+            UnaryOp::Not if self.style == FormatStyle::Terse => self.write("!"),
             UnaryOp::Not => self.write("not"),
         }
     }
@@ -1063,6 +1238,18 @@ pub fn needs_reformat(source: &str, formatted: &str) -> bool {
 }
 
 pub fn format(source: &str) -> Result<String, String> {
-    let mut formatter = Formatter::new();
+    format_with_style(source, FormatStyle::English)
+}
+
+/// Formats `source` in `style`. The output parses back to the same tree as the
+/// source; only the surface spelling of aliases and operators differs.
+pub fn format_with_style(source: &str, style: FormatStyle) -> Result<String, String> {
+    let mut formatter = Formatter::with_style(style);
     formatter.format(source)
+}
+
+/// Alias for [`format_with_style`] for callers that name the style explicitly
+/// in the function.
+pub fn format_style(source: &str, style: FormatStyle) -> Result<String, String> {
+    format_with_style(source, style)
 }
