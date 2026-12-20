@@ -8,7 +8,7 @@
 //! rank, and mode answers every tied value in ascending order.
 
 use crate::error::{Error, Result, Span};
-use crate::value::{Value, ValueKind, ValueKindOption};
+use crate::value::{finite_number, Value, ValueKind, ValueKindOption};
 
 /// Answers the statistics builtins, or `None` when `name` is not one of them.
 pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> {
@@ -116,7 +116,7 @@ fn numbers_from(span: Span, name: &str, items: &[Value]) -> Result<Vec<f64>> {
         .iter()
         .enumerate()
         .map(|(index, item)| match (item).kind() {
-            ValueKind::Number(number) => Ok(*number),
+            ValueKind::Number(number) => finite_number(*number, span),
             other => Err(Error::Runtime(
                 format!(
                     "{name} requires a list of numbers, but item {index} is {}",
@@ -197,12 +197,39 @@ fn median_of(span: Span, name: &str, numbers: &mut [f64]) -> Result<f64> {
     numbers.sort_by(f64::total_cmp);
     let middle = numbers.len() / 2;
     Ok(if numbers.len().is_multiple_of(2) {
-        // Halves first so two values near `f64::MAX` cannot overflow to
-        // infinity on the way to their mean.
-        numbers[middle - 1] / 2.0 + numbers[middle] / 2.0
+        // Subnormals first: averaging them as two halves underflows to zero.
+        interpolate(numbers[middle - 1], numbers[middle], 0.5)
     } else {
         numbers[middle]
     })
+}
+
+/// The point `weight` of the way from `low` to `high`.
+///
+/// `low * (1 - weight) + high * weight` rounds each product on its own, so
+/// two subnormal inputs both round to zero: the midpoint of `[5e-324, 5e-324]`
+/// came back as `0`. Subtracting first keeps that case exact, and fusing the
+/// scale into the addition (`(high - low).mul_add(weight, low)`) keeps the
+/// span from underflowing before it meets `low`: the midpoint of two adjacent
+/// subnormals is 1.5 ULPs, which ties to even and answers the upper neighbour
+/// rather than `low`. A pair that straddles zero can overflow that difference
+/// (`[-MAX, MAX]`), so only an infinite span falls back to a fused scaled sum.
+/// A finite opposite-sign span still uses the exact difference, which also
+/// makes the exact midpoint of `[-5e-324, 5e-324]` positive zero instead of
+/// the `-0.0` a rounded negative product would produce.
+fn interpolate(low: f64, high: f64, weight: f64) -> f64 {
+    if weight == 0.0 {
+        return low;
+    }
+    if weight == 1.0 {
+        return high;
+    }
+    let span = high - low;
+    if span.is_finite() {
+        span.mul_add(weight, low)
+    } else {
+        low.mul_add(1.0 - weight, high * weight)
+    }
 }
 
 fn modes_of(span: Span, name: &str, numbers: &[f64]) -> Result<Vec<f64>> {
@@ -260,7 +287,7 @@ fn percentile_of(span: Span, numbers: &[f64], rank: f64) -> Result<f64> {
     let lower = position.floor() as usize;
     let upper = position.ceil() as usize;
     let weight = position - lower as f64;
-    Ok(sorted[lower] * (1.0 - weight) + sorted[upper] * weight)
+    Ok(interpolate(sorted[lower], sorted[upper], weight))
 }
 
 fn correlation_of(span: Span, left: &[f64], right: &[f64]) -> Result<f64> {
@@ -403,6 +430,150 @@ mod tests {
     }
 
     #[test]
+    fn edge_median_and_percentile_keep_a_subnormal_midpoint_alive() {
+        // 5e-324 is the smallest positive `f64`, and halving it rounds to zero.
+        // Averaging the two central values as `a / 2 + b / 2` therefore answered
+        // 0 for a median that is 5e-324, one bit off the bottom of the range.
+        let tiny = f64::from_bits(1);
+        assert_eq!(tiny, 5e-324);
+        assert_eq!(
+            run("mean", &[list(&[tiny, tiny])]).unwrap(),
+            Value::Number(tiny),
+            "the mean already keeps the subnormal value"
+        );
+        assert_eq!(
+            run("median", &[list(&[tiny, tiny])]).unwrap(),
+            Value::Number(tiny),
+            "the median of two equal subnormals must not underflow to zero"
+        );
+        assert_eq!(
+            run("percentile", &[list(&[tiny, tiny]), Value::Number(50.0)]).unwrap(),
+            Value::Number(tiny),
+            "percentile interpolation must not underflow to zero"
+        );
+        // Two adjacent subnormals: their exact midpoint is 1.5 ULPs, which
+        // ties to even and answers the upper neighbour, `next`. Fusing the
+        // scale into the addition keeps the one-ULP span from underflowing
+        // before it meets `tiny`, so the answer is `next`, not `tiny`.
+        let next = f64::from_bits(2);
+        assert_eq!(next, 1e-323);
+        assert_eq!(
+            run("median", &[list(&[tiny, next])]).unwrap(),
+            Value::Number(next),
+            "the adjacent-subnormal median rounds the 1.5-ULP midpoint to even"
+        );
+        assert_eq!(
+            run("percentile", &[list(&[tiny, next]), Value::Number(50.0)]).unwrap(),
+            Value::Number(next),
+            "the adjacent-subnormal percentile rounds the 1.5-ULP midpoint to even"
+        );
+        // The exact midpoint of opposite-sign subnormals is zero, and it is
+        // positive zero: the exact difference keeps the sign from collapsing
+        // to `-0.0` through a rounded negative product.
+        let midpoint = run("median", &[list(&[-tiny, tiny])]).unwrap();
+        let ValueKind::Number(midpoint) = midpoint.kind() else {
+            panic!("median should answer a number, got {midpoint:?}");
+        };
+        assert_eq!(*midpoint, 0.0);
+        assert!(
+            midpoint.is_sign_positive(),
+            "the midpoint of opposite-sign subnormals should be +0.0, got {midpoint:?}"
+        );
+    }
+
+    #[test]
+    fn edge_median_and_percentile_stay_finite_at_the_extremes() {
+        // An even median near `f64::MAX` must not overflow to infinity, and a
+        // pair that straddles zero must cancel rather than overflow.
+        assert_eq!(
+            run("median", &[list(&[f64::MAX, f64::MAX])]).unwrap(),
+            Value::Number(f64::MAX)
+        );
+        assert_eq!(
+            run("median", &[list(&[f64::MIN, f64::MIN])]).unwrap(),
+            Value::Number(f64::MIN)
+        );
+        assert_eq!(
+            run("median", &[list(&[f64::MIN, f64::MAX])]).unwrap(),
+            Value::Number(0.0)
+        );
+        // Percentile interpolation on the same extremes stays finite and pins
+        // both endpoints.
+        for (rank, expected) in [(0.0, f64::MAX), (50.0, f64::MAX), (100.0, f64::MAX)] {
+            assert_eq!(
+                run(
+                    "percentile",
+                    &[list(&[f64::MAX, f64::MAX]), Value::Number(rank)]
+                )
+                .unwrap(),
+                Value::Number(expected),
+                "percentile at rank {rank} of the largest values"
+            );
+        }
+        assert_eq!(
+            run(
+                "percentile",
+                &[list(&[f64::MIN, f64::MAX]), Value::Number(50.0)]
+            )
+            .unwrap(),
+            Value::Number(0.0),
+            "the midpoint between the two extremes is zero"
+        );
+        let quarter = run(
+            "percentile",
+            &[list(&[f64::MIN, f64::MAX]), Value::Number(25.0)],
+        )
+        .unwrap();
+        let ValueKind::Number(quarter) = quarter.kind() else {
+            panic!("percentile should answer a number, got {quarter:?}");
+        };
+        assert!(quarter.is_finite(), "the quarter rank was {quarter}");
+        // The exact quarter rank is -MAX/2; the literal is the reference value
+        // independent of how the interpolation is written.
+        assert_eq!(*quarter, -8.988465674311579e307);
+    }
+
+    #[test]
+    fn edge_statistics_refuse_a_non_finite_value_that_reaches_them() {
+        // A program cannot make a `NaN` through arithmetic, but a value that
+        // carries one must still be refused by the builtin rather than stored.
+        for (bad, label) in [
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "infinity"),
+            (f64::NEG_INFINITY, "-infinity"),
+        ] {
+            let expected = format!("{label} is not a finite number");
+            let items = list(&[1.0, bad]);
+            for name in ["mean", "median", "mode", "variance", "standard_deviation"] {
+                let error = run(name, std::slice::from_ref(&items))
+                    .expect_err(&format!("{name} should refuse {bad}"));
+                assert_eq!(error.message(), expected, "{name} on {bad}");
+            }
+            // Odd-length median selects a middle element; the input check must
+            // still refuse the non-finite value instead of sorting it last and
+            // answering the middle finite value.
+            let error = run("median", &[list(&[1.0, 2.0, bad])])
+                .expect_err("odd-length median should refuse a non-finite value");
+            assert_eq!(error.message(), expected);
+            let error = run("percentile", &[list(&[bad, bad]), Value::Number(50.0)])
+                .expect_err("percentile should refuse a non-finite value");
+            assert_eq!(error.message(), expected);
+            let error = run(
+                "percentile",
+                &[list(&[1.0, bad, 2.0]), Value::Number(100.0)],
+            )
+            .expect_err("percentile should refuse a non-finite value");
+            assert_eq!(error.message(), expected);
+            let error = run("correlation", &[items, list(&[1.0, 2.0])])
+                .expect_err("correlation should refuse a non-finite value");
+            assert_eq!(error.message(), expected);
+            let error = run("correlation", &[list(&[1.0, 2.0]), list(&[1.0, bad])])
+                .expect_err("correlation should refuse a non-finite right list");
+            assert_eq!(error.message(), expected);
+        }
+    }
+
+    #[test]
     fn variance_and_deviation_are_the_population_forms() {
         let values = numbers(&["2", "4", "4", "4", "5", "5", "7", "9"]);
         assert_eq!(
@@ -435,9 +606,15 @@ mod tests {
     #[test]
     fn edge_percentile_refuses_a_rank_outside_zero_to_one_hundred() {
         let values = numbers(&["1", "2"]);
-        assert!(run("percentile", &[list(&values), Value::Number(-1.0)]).is_err());
-        assert!(run("percentile", &[list(&values), Value::Number(101.0)]).is_err());
-        assert!(run("percentile", &[list(&values), Value::Number(f64::NAN)]).is_err());
+        for rank in [-1.0, 101.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = run("percentile", &[list(&values), Value::Number(rank)])
+                .expect_err(&format!("percentile should refuse rank {rank}"));
+            assert!(
+                error.message().contains("0 to 100"),
+                "rank {rank} should be refused by range, got: {}",
+                error.message()
+            );
+        }
     }
 
     #[test]

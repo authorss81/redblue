@@ -571,6 +571,55 @@ fn bytecode_outcome(source: &str) -> Result<Value, String> {
 }
 
 #[test]
+fn edge_subnormal_and_extreme_statistics_agree_across_both_engines() {
+    // 5e-324 is the smallest positive `f64`; halving it underflows to zero, so
+    // a median or percentile averaging two halves reported 0 here while the
+    // mean reported 5e-324.
+    let tiny = f64::from_bits(1);
+    assert_eq!(tiny, 5e-324);
+    for source in [
+        "median([5e-324, 5e-324])",
+        "percentile([5e-324, 5e-324], 50)",
+        "median([5e-324, 1e-323])",
+        "percentile([5e-324, 1e-323], 50)",
+        "mean([5e-324, 5e-324])",
+        "median([-5e-324, 5e-324])",
+        "median([1.7976931348623157e308, 1.7976931348623157e308])",
+        "median([-1.7976931348623157e308, 1.7976931348623157e308])",
+        "percentile([1.7976931348623157e308, 1.7976931348623157e308], 50)",
+        "variance([1e308, -1e308])",
+        "decimal.to_number(decimal.from_text(\"0.3\"))",
+    ] {
+        let tree = tree_outcome(source);
+        let bytecode = bytecode_outcome(source);
+        assert_eq!(tree, bytecode, "the two engines disagree about `{source}`");
+    }
+    assert_eq!(
+        tree_outcome("median([5e-324, 5e-324])"),
+        Ok(Value::Number(tiny))
+    );
+    assert_eq!(
+        tree_outcome("percentile([5e-324, 5e-324], 50)"),
+        Ok(Value::Number(tiny))
+    );
+    assert_eq!(
+        tree_outcome("mean([5e-324, 5e-324])"),
+        Ok(Value::Number(tiny))
+    );
+    assert_eq!(
+        tree_outcome("median([1.7976931348623157e308, 1.7976931348623157e308])"),
+        Ok(Value::Number(f64::MAX))
+    );
+    assert_eq!(
+        tree_outcome("median([-1.7976931348623157e308, 1.7976931348623157e308])"),
+        Ok(Value::Number(0.0))
+    );
+    // A non-finite variance is a failure on both engines, not an infinity.
+    assert!(tree_outcome("variance([1e308, -1e308])").is_err());
+    assert!(bytecode_outcome("variance([1e308, -1e308])").is_err());
+}
+
+#[test]
 fn tree_walker_and_bytecode_vm_agree_on_statistics_and_decimals() {
     for source in [
         "mean([1, 2, 3, 4])",
