@@ -51,6 +51,33 @@ fn bytecode(source: &str) -> Outcome {
     }
 }
 
+/// [`tree_walk`] with both resource limits brought down.
+fn tree_walk_bounded(source: &str, max_iterations: usize, max_steps: usize) -> Outcome {
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    redblue::analyzer::analyze(&ast).expect("source should analyze");
+    let mut vm = redblue::Vm::with_limits(max_iterations, max_steps);
+    let result = vm.run(&ast);
+    let output = vm.take_output();
+    Outcome {
+        output,
+        value: result.map_err(|error: Error| error.message().to_string()),
+    }
+}
+
+/// [`bytecode`] with both resource limits brought down.
+fn bytecode_bounded(source: &str, max_iterations: usize, max_steps: usize) -> Outcome {
+    let chunk = compile_source(source).expect("source should compile");
+    let mut vm = BytecodeVm::with_limits(max_iterations, max_steps);
+    vm.set_echo(false);
+    let result = vm.run(&chunk);
+    let output = vm.take_output();
+    Outcome {
+        output,
+        value: result.map_err(|error| error.message().to_string()),
+    }
+}
+
 /// Runs `source` on both engines and asserts they printed `lines` and agreed.
 #[track_caller]
 fn both_print(source: &str, lines: &[&str]) {
@@ -226,4 +253,124 @@ fn edge_try_nesting_past_the_parser_limit_is_a_clean_error() {
         "expected the block-depth message, got {:?}",
         error.message()
     );
+}
+
+/// A `might fail` guard is the only thing that takes a failure when no `try` is
+/// installed at all. The floor that stops an enclosing handler from taking a
+/// `catch` body's failure must not stop the guard too: a call that fails inside
+/// a guarded expression still answers `nothing`.
+#[test]
+fn edge_might_fail_still_takes_a_failure_with_no_try_installed() {
+    let source = "to divide(a, b)\n\
+         \x20   if b is equal to 0 then\n\
+         \x20       give back 1 / 0\n\
+         \x20   end\n\
+         \x20   give back a / b\n\
+         end\n\
+         set failed to might fail divide(1, 0)\n\
+         set ok to might fail divide(6, 3)\n\
+         say failed is nothing\n\
+         say ok\n";
+    both_print(source, &["yes", "2"]);
+}
+
+/// A guard written *outside* a `try` still takes the failure its `catch` body
+/// raises, but only after the sibling `finally` has run — the cleanup is owed
+/// before the failure leaves the region, whichever guard or handler takes it.
+#[test]
+fn edge_might_fail_outside_a_try_waits_for_the_finally() {
+    let source = "set log to \"\"\n\
+         to f()\n\
+         \x20   try\n\
+         \x20       set bad to 1 + \"one\"\n\
+         \x20   catch error\n\
+         \x20       set log to log + \"c\"\n\
+         \x20       set bad to 1 / 0\n\
+         \x20   finally\n\
+         \x20       set log to log + \"f\"\n\
+         \x20   end\n\
+         \x20   give back \"finished\"\n\
+         end\n\
+         set r to might fail f()\n\
+         say log\n\
+         say r is nothing\n";
+    both_print(source, &["cf", "yes"]);
+}
+
+/// A guard written *inside* the `catch` body is above the floor, so it takes
+/// its own failure immediately and the sibling `finally` still runs afterwards.
+#[test]
+fn edge_might_fail_inside_a_catch_body_takes_its_own_failure() {
+    let source = "to boom()\n\
+         \x20   give back 1 / 0\n\
+         end\n\
+         try\n\
+         \x20   set bad to 1 + \"one\"\n\
+         catch error\n\
+         \x20   set inner to might fail boom()\n\
+         \x20   say inner is nothing\n\
+         finally\n\
+         \x20   say \"cleanup\"\n\
+         end\n";
+    both_print(source, &["yes", "cleanup"]);
+}
+
+/// A guard written inside a failing `catch` body belongs to that body, not to
+/// the sibling `finally`. When the guard declines a resource limit that stops
+/// the catch body, a failure raised in `finally` must replace the limit rather
+/// than be swallowed by the stale guard from the `catch` frame.
+#[test]
+fn edge_a_declining_guard_in_a_failing_catch_does_not_swallow_a_finally_failure() {
+    let source = "to spin()\n\
+         \x20   repeat 100 times\n\
+         \x20       set n to 1\n\
+         \x20   end\n\
+         \x20   give back n\n\
+         end\n\
+         try\n\
+         \x20   try\n\
+         \x20       set bad to 1 + \"one\"\n\
+         \x20   catch error\n\
+         \x20       set reached to might fail spin()\n\
+         \x20   finally\n\
+         \x20       set boom to 1 + \"two\"\n\
+         \x20   end\n\
+         catch error of Runtime problem\n\
+         \x20   say problem.message\n\
+         end\n";
+    let tree = tree_walk_bounded(source, 2, 1_000_000);
+    let byte = bytecode_bounded(source, 2, 1_000_000);
+    assert_eq!(
+        tree.output,
+        vec!["Cannot add non-numbers".to_string()],
+        "the cleanup failure must replace the declined limit\nsource:\n{source}"
+    );
+    assert!(
+        tree.agrees_with(&byte),
+        "the engines disagreed\ntree-walking: {:?} / {:?}\nbytecode: {:?} / {:?}\nsource:\n{source}",
+        tree.output,
+        tree.value,
+        byte.output,
+        byte.value
+    );
+}
+
+/// A typed handler that declines a failure does not run its body, and its
+/// sibling `finally` is still owed. When that cleanup itself fails, the cleanup
+/// failure replaces the declined one and is offered to the enclosing handler.
+#[test]
+fn edge_declined_typed_handler_whose_finally_fails_re_offers_the_cleanup_failure() {
+    let source = "try\n\
+         \x20   try\n\
+         \x20       set bad to 1 + \"one\"\n\
+         \x20   catch error of Io problem\n\
+         \x20       say \"declined handler ran\"\n\
+         \x20   finally\n\
+         \x20       set boom to 1 / 0\n\
+         \x20   end\n\
+         catch error of Runtime problem\n\
+         \x20   say problem.message\n\
+         end\n\
+         say \"done\"\n";
+    both_print(source, &["Division by zero", "done"]);
 }

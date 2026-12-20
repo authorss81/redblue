@@ -4845,9 +4845,6 @@ impl BytecodeVm {
         // handler, so the search cannot run for ever — it ends when nothing is
         // left to ask.
         loop {
-            if self.handlers.len() <= self.handler_floor {
-                return Ok(false);
-            }
             // The guard is asked at the top of every turn rather than once before
             // the loop: a handler below may be asked first and pass the failure on
             // without handling it, and a guard written inside that handler is then
@@ -4874,6 +4871,15 @@ impl BytecodeVm {
                 // Asking the same guard again on a later turn is harmless: a turn
                 // is only reached by a handler having been popped, so the search
                 // still makes progress towards its answer.
+            }
+            // A handler below the floor is outside the `try` whose `catch` or
+            // `finally` body is running, so it must not take the body's failure
+            // before that body's own cleanup finishes. Guards are not excluded
+            // here: they carry their own floor, and a `might fail` written
+            // around a call is the only thing that takes a failure when no
+            // `try` is installed at all.
+            if self.handlers.len() <= self.handler_floor {
+                return Ok(false);
             }
             // The handler is the innermost frame's only when the failure happened in
             // the frame that installed it. A failure inside a call made by the
@@ -4952,11 +4958,24 @@ impl BytecodeVm {
                     // abrupt exit from it drops the handler's failure; a cleanup
                     // that finishes normally leaves the handler's failure to the
                     // enclosing handlers.
-                    Err(catch_failure) => match self.run_finally(&handler) {
-                        Ok(Exit::Finished) => Err(catch_failure),
-                        Ok(left) => Ok(left),
-                        Err(cleanup) => Err(cleanup),
-                    },
+                    //
+                    // The failing body leaves its frame and any `might fail`
+                    // guards it installed behind on the stacks. They belonged to
+                    // the `catch` body, not to the sibling `finally`, so unwind
+                    // them before cleanup runs: a guard that declined the body's
+                    // failure would otherwise still be above the floor and could
+                    // take a failure raised by `finally`, swallowing it instead
+                    // of letting it replace the catch body's failure.
+                    Err(catch_failure) => {
+                        self.discard_frames_above(frame);
+                        self.guards.truncate(self.guard_floor);
+                        self.stack.truncate(handler.stack_base);
+                        match self.run_finally(&handler) {
+                            Ok(Exit::Finished) => Err(catch_failure),
+                            Ok(left) => Ok(left),
+                            Err(cleanup) => Err(cleanup),
+                        }
+                    }
                 }
             };
             self.handling_failure = enclosing;
@@ -5947,6 +5966,36 @@ mod cycle_collector_tests {
         assert!(
             collected_mid_run,
             "a cycle dropped inside a run must be reclaimed by the mid-run cadence, not only at return"
+        );
+    }
+}
+
+#[cfg(test)]
+mod failing_handler_stack_tests {
+    use super::*;
+
+    /// A failing `catch` body leaves the operand it was building behind. The
+    /// sibling `finally` runs with the handler's own base, so those operands
+    /// must be gone before it starts: they belong to the body that failed, not
+    /// to the cleanup, and a cleanup that fails must not carry them out of the
+    /// region as if they were its own.
+    #[test]
+    fn edge_a_failing_catch_body_leaves_no_operand_for_the_finally() {
+        let chunk = crate::bytecode::compile_source(
+            "to boom()\n    give back 1 / 0\nend\n\
+             try\n    set bad to 1 + \"one\"\n\
+             catch error\n    set also to 1 + boom()\n\
+             finally\n    set boom to 1 / 0\nend\n",
+        )
+        .expect("source should compile");
+        let mut vm = BytecodeVm::new();
+        vm.set_echo(false);
+        vm.run(&chunk)
+            .expect_err("the cleanup fails and nothing catches it");
+        assert!(
+            vm.stack.is_empty(),
+            "the failing catch body's operand must not survive into the finally: {:?}",
+            vm.stack
         );
     }
 }
