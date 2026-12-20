@@ -6117,35 +6117,65 @@ pub(crate) fn json_escape_text(text: &str) -> String {
     result
 }
 
+/// Returns the byte index just past the closing quote of the JSON string that
+/// starts at `start`, or `None` when the string is unterminated.
+///
+/// This is the one place that decides where a quoted JSON string ends. Both
+/// object-member splitters use it, so an escape rule can never drift between
+/// them again: a `:` or `,` is data while this scanner is inside a string.
+fn scan_json_string(content: &str, start: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut index = start + 1;
+    let mut escaped = false;
+    while let Some(&byte) = bytes.get(index) {
+        if escaped {
+            // The previous backslash consumed this byte, so a quote here
+            // closes the string even when it follows a literal `\\`.
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            return Some(index + 1);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Returns the next `(byte_index, char)` in `content` that is outside a quoted
+/// JSON string, starting the search at `from`.
+fn next_json_structural(content: &str, from: usize) -> Option<(usize, char)> {
+    let mut index = from;
+    while index < content.len() {
+        let c = content[index..].chars().next()?;
+        if c == '"' {
+            index = scan_json_string(content, index)?;
+            continue;
+        }
+        return Some((index, c));
+    }
+    None
+}
+
 fn split_json_pairs(content: &str) -> Vec<&str> {
     let mut pairs = Vec::new();
     let mut depth = 0;
     let mut start = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, c) in content.char_indices() {
-        if in_string {
-            if escaped {
-                // The previous backslash consumed this character, so a quote
-                // here closes the string even when it follows a literal `\\`.
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
+    let mut index = 0;
+    while let Some((i, c)) = next_json_structural(content, index) {
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                pairs.push(&content[start..i]);
+                start = i + c.len_utf8();
             }
-            continue;
+            _ => {}
         }
-        if c == '"' {
-            in_string = true;
-        } else if c == '{' || c == '[' {
-            depth += 1;
-        } else if c == '}' || c == ']' {
-            depth -= 1;
-        } else if c == ',' && depth == 0 {
-            pairs.push(&content[start..i]);
-            start = i + c.len_utf8();
-        }
+        index = i + c.len_utf8();
     }
     if start < content.len() {
         pairs.push(&content[start..]);
@@ -6160,24 +6190,12 @@ fn split_json_pairs(content: &str) -> Vec<&str> {
 /// JSON string, so every `:` inside it is data; only the first colon after the
 /// closing quote separates the key from its value.
 fn split_json_pair(pair: &str) -> Option<(&str, &str)> {
-    let mut in_string = false;
-    let mut escaped = false;
-    for (index, c) in pair.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-            continue;
+    let mut index = 0;
+    while let Some((i, c)) = next_json_structural(pair, index) {
+        if c == ':' {
+            return Some((&pair[..i], &pair[i + 1..]));
         }
-        match c {
-            '"' => in_string = true,
-            ':' => return Some((&pair[..index], &pair[index + 1..])),
-            _ => {}
-        }
+        index = i + c.len_utf8();
     }
     None
 }

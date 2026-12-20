@@ -1,5 +1,6 @@
-//! Phase 173: Unicode scalar slicing, list bounds, collection equality and
-//! copy-on-write list mutation parity between the tree-walker and bytecode VM.
+//! Phase 173: Unicode scalar slicing, list bounds, collection equality,
+//! copy-on-write list mutation and JSON object-member parsing parity between
+//! the tree-walker and bytecode VM.
 //!
 //! Redblue measures text in Unicode scalar values (`length`, `text.slice`,
 //! `text.index_of`, `text.last_index_of`, `text.count`), and both engines must
@@ -93,6 +94,56 @@ keys(r)"#,
 values(r)"#,
     );
     assert_eq!(values.to_string(), "[1, x:y]");
+}
+
+#[test]
+fn edge_json_pair_scanner_respects_escaped_quotes_and_backslashes() {
+    // A colon that follows an escaped quote is still inside the quoted key, so
+    // the pair scanner must consume `\"` as one escaped quote instead of
+    // closing the key early. Likewise `\\` is one literal backslash and does
+    // not escape the colon that follows it. Both keys round-trip unchanged.
+    let parsed = both(
+        r#"set r to json.parse("{\"a\\\"b:c\": 1, \"a\\\\:b\": 2}")
+json.stringify(r)"#,
+    );
+    assert_eq!(parsed, text(r#"{"a\"b:c": 1, "a\\:b": 2}"#));
+
+    let keys = both(
+        r#"set r to json.parse("{\"a\\\"b:c\": 1, \"a\\\\:b\": 2}")
+keys(r)"#,
+    );
+    assert_eq!(keys.to_string(), "[a\"b:c, a\\:b]");
+}
+
+#[test]
+fn edge_json_member_without_outside_colon_is_refused() {
+    // `split_json_pair` returns `None` when a member has no colon outside its
+    // quoted key. That is malformed input and must be refused with the named
+    // error, never silently dropped from the parsed record.
+    // The braces are assembled by concatenation so the source literal is not
+    // mistaken for a `{expr}` interpolation before `json.parse` sees it.
+    both_refuse(r#"json.parse("{" + "\"a\"" + "}")"#, "Invalid JSON object");
+    both_refuse(r#"json.parse("{\"a\": 1, \"b\"}")"#, "Invalid JSON object");
+    // A colon that lives inside the key is not a separator on its own.
+    both_refuse(
+        r#"json.parse("{" + "\"a:b\"" + "}")"#,
+        "Invalid JSON object",
+    );
+}
+
+#[test]
+fn edge_json_unterminated_string_is_refused() {
+    // The shared string scanner returns `None` when a quoted run never closes,
+    // so a key whose closing quote is escaped or a value without a closing
+    // quote is refused with the named error, never split at a colon that the
+    // scanner still considers string data.
+    let unterminated_key = r#"json.parse("{" + "\"a\\\": 1}")"#;
+    assert!(
+        run_source_value(unterminated_key).is_err(),
+        "an unterminated quoted key must be refused"
+    );
+    both_refuse(unterminated_key, "Invalid JSON object");
+    both_refuse(r#"json.parse("{" + "\"a\": \"b}")"#, "Invalid JSON string");
 }
 
 #[test]
