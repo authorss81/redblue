@@ -433,9 +433,13 @@ text.slice("a1b22c", 1, 2)  // "1b"; a start and a length, both in characters
 text.index_of("a1b22c", "b")  // 2; nothing when the needle is absent
 text.last_index_of("a1b22c", "b")  // 2; nothing when the needle is absent
 text.count("banana", "a")  // 3 non-overlapping occurrences; 0 when absent
+text.graphemes("e\u0301")  // ["e\u0301"]; extended grapheme clusters, not scalars
+text.grapheme_count("e\u0301")  // 1; a flag or ZWJ emoji cluster counts as one
 // slice, index_of, last_index_of and count count Unicode characters, not bytes,
 // so text.slice("héllo", 1, 2) is "él". An empty needle is a catchable error.
-// These four are module members only, like wrap; a bare `slice` is not a builtin.
+// These six are module members only, like wrap; a bare `slice` is not a builtin.
+// length and text.slice still count scalars; graphemes and grapheme_count count
+// extended grapheme clusters, so the two measurements stay separate.
 // uppercase, lowercase, trim, split, join, contains, starts_with, ends_with,
 // replace and length are also spelled flat.
 ```
