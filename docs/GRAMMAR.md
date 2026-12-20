@@ -59,6 +59,11 @@ keywords = 'set' | 'constant' | 'to' | 'is' | 'nothing' | 'yes' | 'no'
          | 'object' | 'has' | 'can' | 'this' | 'extends'
 ```
 
+`let` and `ret` are **not** keywords and are not in this table: they are
+positional statement aliases (§4.2, §4.4). Outside the statement shapes
+`let <target> =` and `ret [expression]` they remain ordinary identifiers, so a
+program may still name a variable or function `let` or `ret`.
+
 A word is listed here only while the parser has a rule that reads it. A reserved
 word the parser cannot read is not a feature: it cannot be an identifier either,
 and the rejection names an internal token kind rather than the word the writer
@@ -259,6 +264,17 @@ when it is called.
 assignment       = identifier 'to' expression
                  | identifier '.' identifier 'to' expression
                  | identifier '[' expression ']' 'to' expression
+
+// Terse assignment aliases. `let` is not a reserved word (§1.3): it is an
+// ordinary identifier everywhere except at the start of these statement
+// shapes, where `let <target> =` builds the same statement as `set ... to`.
+// `let a, b = x, y` mirrors the multiple assignment in §4.1 and
+// `let obj.field = value` / `let this.field = value` mirror property writes.
+// Mixing the two spellings (`let x to 1`, `set x = 1`) is a parser error.
+terse_assignment = 'let' identifier '=' expression
+                 | 'let' identifier { ',' identifier } '=' expression { ',' expression }
+                 | 'let' identifier '.' identifier '=' expression
+                 | 'let' 'this' '.' identifier '=' expression
 ```
 
 ### 4.3 Control Flow Statements
@@ -326,6 +342,9 @@ break_statement  = 'break'
 skip_statement   = 'skip'
 return_statement = 'return' [ expression ]
                  | 'give back' [ expression ]
+                 // Terse alias; `ret` is not a reserved word (§1.3) and stays
+                 // an ordinary identifier outside this statement shape.
+                 | 'ret' [ expression ]
 ```
 
 Neither `break` nor `skip` takes an operand: both act on the innermost loop the

@@ -58,6 +58,7 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | **F-074-01** | `phase-074/FINDINGS.md` §1 | `bootstrap/compiler.rb:795` | `parse_statements` is recursive; flat sources with $\ge 1,000$ sequential statements hit call-depth limit of 1000. | **Phase 129** | `[OPEN]` |
 | **F-022-04** | `phase-022/FINDINGS.md` §4 | `bootstrap/compiler.rb:2644` | Linear symbol interning was $O(N^2)$; resolved by Phase 074 hash interning (+52.4% speedup). | **Phase 074** | `[RESOLVED]` |
 | **F-037-02** | `phase-037/FINDINGS.md` §2 | `bootstrap/compiler.rb` | Stage 2 compiler emits unoptimized duplicate jump targets on nested `else if` ladders. | **Phase 174** | `[OPEN]` |
+| **F-163-01** | `phase-163/FINDINGS.md` §1 | `bootstrap/compiler.rb:690-691`, `bootstrap/compiler.rb:892-905` | `[BLOCKED_BY_CORE]` Stage-2 compiler has no `let`/`ret` statement arms (its keyword table lacks both and `parse_statement` only dispatches `set`/`constant`), so terse output from `rb format --style=terse` is accepted by the Rust parser (`src/parser.rs:657-662`) but not compiled as `Set`/`GiveBack` by the Redblue-written compiler. Mirroring the lookahead also requires token columns the bootstrap lexer does not record (`bootstrap/compiler.rb:585`, `:654`, `:680`). | **Phase 173** | `[OPEN]` |
 
 ### C. Numeric & Temporal Precision (Assigned to Phase 172)
 
