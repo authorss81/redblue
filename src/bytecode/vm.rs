@@ -1042,6 +1042,16 @@ pub struct BytecodeVm {
     /// bound, because the turn the `break` stopped has not ended yet. See
     /// [`BytecodeVm::put_back_binding`].
     handling_failure: bool,
+    /// The handler stack depth below which an enclosing `try` must not take a
+    /// failure while a `catch` or `finally` body is running.
+    ///
+    /// The body's own `finally` is owed before the failure reaches a handler
+    /// outside this `try`, so the search starts at this floor. A `try` written
+    /// inside the body pushes above it and still handles its own failures.
+    handler_floor: usize,
+    /// The guard stack depth below which an enclosing `might fail` must not take
+    /// a failure while a handler body is running, for the same reason.
+    guard_floor: usize,
     /// Loop-variable bindings waiting for the failure handling that owes them —
     /// see [`BytecodeVm::put_back_binding`].
     deferred_bindings: Vec<LoopVariable>,
@@ -1159,6 +1169,8 @@ impl BytecodeVm {
             active_cleanups: Vec::new(),
             aborted_cleanups: Vec::new(),
             handling_failure: false,
+            handler_floor: 0,
+            guard_floor: 0,
             deferred_bindings: Vec::new(),
             deferred_scopes: Vec::new(),
             pending_stores: Vec::new(),
@@ -1374,6 +1386,8 @@ impl BytecodeVm {
         self.abrupt_exit = false;
         self.pending_return = None;
         self.return_target = None;
+        self.handler_floor = 0;
+        self.guard_floor = 0;
         self.active_cleanups.clear();
         self.aborted_cleanups.clear();
 
@@ -4672,7 +4686,10 @@ impl BytecodeVm {
     fn inner_most_guard(&self) -> Option<usize> {
         self.guards
             .iter()
-            .rposition(|guard| guard.frame < self.frames.len())
+            .enumerate()
+            .skip(self.guard_floor)
+            .rfind(|(_, guard)| guard.frame < self.frames.len())
+            .map(|(index, _)| index)
     }
 
     /// Whether the guard at `index` is written inside the innermost handler, and
@@ -4687,6 +4704,9 @@ impl BytecodeVm {
         let Some(guard) = self.guards.get(index) else {
             return false;
         };
+        if self.handlers.len() <= self.handler_floor {
+            return true;
+        }
         match self.handlers.last() {
             Some(handler) => (guard.frame, guard.start) > (handler.frame, handler.start),
             None => true,
@@ -4825,6 +4845,9 @@ impl BytecodeVm {
         // handler, so the search cannot run for ever — it ends when nothing is
         // left to ask.
         loop {
+            if self.handlers.len() <= self.handler_floor {
+                return Ok(false);
+            }
             // The guard is asked at the top of every turn rather than once before
             // the loop: a handler below may be asked first and pass the failure on
             // without handling it, and a guard written inside that handler is then
@@ -4886,7 +4909,16 @@ impl BytecodeVm {
             // loop's variable is still the turn's own. The enclosing value is put
             // back below, once both bodies are done. Saved and restored rather than
             // set, because a failure inside either body is handled in its own right.
+            //
+            // A failure in the body is not offered to a handler or guard outside
+            // this `try` until both bodies finish: the `finally` is owed first,
+            // and only then does the failure (or the cleanup's own) leave. Inner
+            // handlers and guards written in the body sit above these floors.
             let enclosing = std::mem::replace(&mut self.handling_failure, true);
+            let enclosing_handler_floor = self.handler_floor;
+            let enclosing_guard_floor = self.guard_floor;
+            self.handler_floor = enclosing_handlers;
+            self.guard_floor = self.guards.len();
             // A typed handler that does not match is not a handler: its body
             // does not run at all, and the failure belongs to whatever is
             // written around it — the same road a `try` with no `catch` hands
@@ -4902,26 +4934,54 @@ impl BytecodeVm {
             let bodies = if declined {
                 self.run_finally(&handler)
             } else {
-                match self.run_catch(&handler, error)? {
-                    Exit::Finished => self.run_finally(&handler),
+                match self.run_catch(&handler, error) {
+                    Ok(Exit::Finished) => self.run_finally(&handler),
                     // A return out of the `catch` still owes the `finally`, and
                     // a return out of the `finally` is the one leaving. Either
                     // way the region is left with the return pending. A cleanup
                     // that leaves abruptly — `break`, `skip` or `return` — is
                     // the exit that leaves now, replacing the one the `catch`
                     // raised.
-                    caught => match self.run_finally(&handler)? {
-                        Exit::Finished => Ok(caught),
-                        left => Ok(left),
+                    Ok(caught) => match self.run_finally(&handler) {
+                        Ok(Exit::Finished) => Ok(caught),
+                        Ok(left) => Ok(left),
+                        Err(cleanup) => Err(cleanup),
+                    },
+                    // A failure inside the `catch` body still owes the sibling
+                    // `finally`. Its own failure replaces the handler's, and an
+                    // abrupt exit from it drops the handler's failure; a cleanup
+                    // that finishes normally leaves the handler's failure to the
+                    // enclosing handlers.
+                    Err(catch_failure) => match self.run_finally(&handler) {
+                        Ok(Exit::Finished) => Err(catch_failure),
+                        Ok(left) => Ok(left),
+                        Err(cleanup) => Err(cleanup),
                     },
                 }
             };
             self.handling_failure = enclosing;
+            self.handler_floor = enclosing_handler_floor;
+            self.guard_floor = enclosing_guard_floor;
             self.restore_deferred_bindings();
+            // A failure from the `catch` or `finally` body replaces the one this
+            // handler was handling, and is now offered to the enclosing handlers
+            // (whose floors are back in place). Returning it here would make it
+            // leave the program instead of reaching a `try` written around this
+            // one.
+            let bodies = match bodies {
+                Ok(exit) => exit,
+                Err(new_error) => {
+                    return if self.handle_failure(&new_error)? {
+                        Ok(true)
+                    } else {
+                        Err(new_error)
+                    };
+                }
+            };
             // The `finally` is owed whether the `catch` handled the failure or not,
             // and whether or not the `catch` left the region: an abrupt exit out of a
             // `catch` body is not a failure either, and the cleanup is still owed.
-            if bodies? != Exit::Finished {
+            if bodies != Exit::Finished {
                 // A `break`, `skip`, `give back` or `return` in the `catch` or the
                 // `finally` has already told the program where to go — or taken the
                 // target frame away — so the instruction pointer is not put back

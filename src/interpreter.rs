@@ -3033,7 +3033,20 @@ impl Vm {
                         }
                         return Ok(Value::Nothing());
                     }
-                    self.run_catch_body(*catch_kind, catch_var.as_deref(), &failure, catch_body)?;
+                    if let Err(catch_failure) =
+                        self.run_catch_body(*catch_kind, catch_var.as_deref(), &failure, catch_body)
+                    {
+                        // The handler is part of the `try`, so its `finally` is
+                        // owed when the handler itself fails too. The cleanup
+                        // runs first; its own failure replaces the handler's,
+                        // and an abrupt exit from it drops the handler's failure
+                        // the same way it drops the protected region's.
+                        self.run_finally_body(finally_body)?;
+                        if self.loop_control.is_none() && self.return_value.is_none() {
+                            return Err(catch_failure);
+                        }
+                        return Ok(Value::Nothing());
+                    }
                 }
 
                 self.run_finally_body(finally_body)?;
