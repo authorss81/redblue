@@ -28,6 +28,7 @@ pub mod repl;
 mod runtime;
 pub mod statistics;
 pub mod stdlib;
+mod stream;
 pub mod suggest;
 pub mod testing;
 pub mod tui;

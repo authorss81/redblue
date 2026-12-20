@@ -34,6 +34,58 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub use std::fs::{copy, read_to_string, remove_file, rename, write};
 
+/// One line from `reader`, split the way `str::lines` splits a whole text.
+///
+/// `read_until(b'\n')` holds at most the line being read, so a caller walking
+/// a file through this holds one line rather than the whole file — which is
+/// the reason `files.open_lines` exists beside `files.lines`. The line ending
+/// is `\n`, or `\r\n` when a `\r` comes right before it; a lone `\r` that is
+/// not followed by `\n` is part of the line, and the last line has no ending
+/// if the file does not end in one. Those are `str::lines`' own rules, so the
+/// streaming reader and `files.lines` answer the same lines for every file.
+///
+/// A line that is not valid UTF-8 is an `InvalidData` error with the wording
+/// `std::fs::read_to_string` uses, so a program reading the message reads the
+/// same sentence in the native and in-memory builds.
+fn next_streamed_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    buffer.clear();
+    if reader.read_until(b'\n', buffer)? == 0 {
+        return Ok(None);
+    }
+    if buffer.last() == Some(&b'\n') {
+        buffer.pop();
+        if buffer.last() == Some(&b'\r') {
+            buffer.pop();
+        }
+    }
+    match std::str::from_utf8(buffer) {
+        Ok(line) => Ok(Some(line.to_string())),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )),
+    }
+}
+
+/// Every line of `path`, read through the streaming reader.
+///
+/// `files.lines` and `files.open_lines` therefore split lines in exactly one
+/// place: a file walked with the handle answers the same lines as the list
+/// `files.lines` builds from it. This still holds the whole list, because that
+/// is what a list is; the streaming handle is the spelling for a caller that
+/// cannot hold the file.
+pub fn read_lines(path: &str) -> std::io::Result<Vec<String>> {
+    let mut reader = open_lines(path)?;
+    let mut lines = Vec::new();
+    while let Some(line) = reader.next_line()? {
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::io::{self, Write};
@@ -156,12 +208,42 @@ mod native {
         names.sort();
         Ok(names)
     }
+
+    /// A streaming line reader: one line at a time, over a buffered handle.
+    ///
+    /// Dropping it closes the file. [`LineReader::next_line`] reads through a
+    /// `BufReader` with `read_until`, so the buffer holds one line and the
+    /// handle holds no more than a fixed-size chunk of the file, whatever the
+    /// file's size.
+    pub struct LineReader {
+        reader: io::BufReader<std::fs::File>,
+        buffer: Vec<u8>,
+    }
+
+    impl LineReader {
+        /// The next line of the file, or `None` at end of file.
+        pub fn next_line(&mut self) -> io::Result<Option<String>> {
+            super::next_streamed_line(&mut self.reader, &mut self.buffer)
+        }
+    }
+
+    /// Opens `path` for streaming line reads.
+    ///
+    /// Nothing is decoded here: the file is opened and buffered, so a line
+    /// that is not valid UTF-8 fails at the line that holds it rather than at
+    /// the open, and a caller that stops early never reads the rest.
+    pub fn open_lines(path: &str) -> io::Result<LineReader> {
+        Ok(LineReader {
+            reader: io::BufReader::new(std::fs::File::open(path)?),
+            buffer: Vec::new(),
+        })
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    append, create_exclusive, exists, is_file, read_bytes, read_bytes_bounded, read_dir,
-    write_bytes,
+    append, create_exclusive, exists, is_file, open_lines, read_bytes, read_bytes_bounded,
+    read_dir, write_bytes, LineReader,
 };
 
 /// The path `relative` names inside `root`, as the one string a read takes.
@@ -236,6 +318,34 @@ pub mod memory {
                 io::ErrorKind::InvalidData,
                 "stream did not contain valid UTF-8",
             )
+        })
+    }
+
+    /// The in-memory twin of the native streaming reader.
+    ///
+    /// The map already holds the file's bytes, so "streaming" here means the
+    /// reader decodes one line at a time through a cursor rather than holding
+    /// the decoded text: a file that is not valid UTF-8 fails at the line that
+    /// holds the bad byte, exactly as the native reader does.
+    pub struct LineReader {
+        cursor: io::Cursor<Vec<u8>>,
+        buffer: Vec<u8>,
+    }
+
+    impl LineReader {
+        /// The next line of the file, or `None` at end of file.
+        pub fn next_line(&mut self) -> io::Result<Option<String>> {
+            super::next_streamed_line(&mut self.cursor, &mut self.buffer)
+        }
+    }
+
+    /// Opens `path` for streaming line reads; a path nobody wrote is `NotFound`.
+    pub fn open_lines(path: &str) -> io::Result<LineReader> {
+        let key = file_key(path)?;
+        let bytes = lock().get(&key).cloned().ok_or_else(not_found)?;
+        Ok(LineReader {
+            cursor: io::Cursor::new(bytes),
+            buffer: Vec::new(),
         })
     }
 
@@ -630,6 +740,6 @@ pub mod memory {
 
 #[cfg(target_arch = "wasm32")]
 pub use memory::{
-    append, copy, create_exclusive, exists, is_file, read_bytes, read_bytes_bounded, read_dir,
-    read_to_string, remove_file, rename, write, write_bytes,
+    append, copy, create_exclusive, exists, is_file, open_lines, read_bytes, read_bytes_bounded,
+    read_dir, read_to_string, remove_file, rename, write, write_bytes, LineReader,
 };

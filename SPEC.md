@@ -1647,6 +1647,9 @@ set content to files.read("data.rb")
 might fail files.write("output.rb", content)
 might fail files.append("log.rb", "new line")
 set lines to files.lines("data.rb")  // one entry per line
+set reader to files.open_lines("data.rb")   // a streaming handle, one line at a time
+set first to files.next_line(reader)        // the next line, or nothing at end of file
+files.close(reader)
 files.copy("data.rb", "copy.rb")
 files.rename("copy.rb", "moved.rb")
 files.delete("moved.rb")
@@ -1702,6 +1705,18 @@ whose source is not there, or a rename onto a path that cannot be written, is an
 `IoError` naming the path. `files.rename` moves as well as renames, so a copy
 written to a temporary path and then renamed is one file at the end rather than
 two.
+
+`files.open_lines` opens a file for reading one line at a time and answers a
+handle for it. `files.next_line(handle)` answers the next line, or `nothing` at
+end of file, and `files.close(handle)` releases the reader. The lines are the
+same lines `files.lines` answers — CRLF stripped, a blank line kept, and a last
+line with no newline still a line — but the reader holds one line rather than
+the whole file, so a file larger than memory can be walked with a `while`
+loop. A reader that reaches end of file, meets a line that is not valid UTF-8,
+or is closed releases its file handle; `next_line` on a finished reader keeps
+answering `nothing`, closing a finished reader succeeds, and using a closed or
+forged handle is a catchable error. A path that is not there is an `IoError`
+naming the path, as `files.read` gives.
 
 ### list
 

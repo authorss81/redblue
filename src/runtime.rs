@@ -4414,14 +4414,18 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
                     ))
                 }
             };
-            let content = crate::vfs::read_to_string(path)
+            let lines = crate::vfs::read_lines(path)
                 .map_err(|e| Error::Io(format!("Failed to read '{}': {}", path, e)))?;
-            let lines: Vec<Value> = content
-                .lines()
-                .map(|l| Value::Text(l.to_string()))
-                .collect();
-            Ok(Some(Value::list(lines)))
+            Ok(Some(Value::list(
+                lines.into_iter().map(Value::Text).collect(),
+            )))
         }
+        // The streaming reader: `files.open_lines` answers a handle whose lines
+        // are read one at a time, held by `crate::stream`, so a file larger
+        // than the host has room for can be walked without reading it whole.
+        "files_open_lines" => crate::stream::open(args, span).map(Some),
+        "files_next_line" => crate::stream::next_line(args, span).map(Some),
+        "files_close" => crate::stream::close(args, span).map(Some),
         "files_delete" => {
             let path = match args.first().and_then(crate::path::text_of) {
                 Some(p) => p,
