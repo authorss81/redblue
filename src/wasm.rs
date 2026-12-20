@@ -122,6 +122,7 @@ pub(crate) fn capture_member() -> bool {
 /// The program does not run on the thread that called [`begin_capture`], so
 /// without this the interpreter thread would write its records and output to
 /// the real stream instead of the capture.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn join_capture(member: bool) {
     IN_CAPTURE.with(|flag| flag.set(member));
 }

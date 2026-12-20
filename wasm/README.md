@@ -165,7 +165,10 @@ it is use-after-free or a torn read rather than a wrong answer:
 The module also imports five `wasm-bindgen` shims, from `chrono`'s and
 `reqwest`'s own wasm targets. Nothing a Redblue program can reach uses them;
 `Redblue.load` stubs them, and the stubs that throw would only fire if the
-interpreter had called out to the browser.
+interpreter had called out to the browser. Its one program-reachable import is
+`redblue_host.random_fill`, which `Redblue.load` fills from the host's
+`crypto.getRandomValues` so reader-handle serials and `uuid.generate()` are
+unguessable in the playground as well as natively.
 
 ## Files
 

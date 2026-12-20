@@ -5423,7 +5423,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         }
         "uuid_generate" => {
             let mut bytes = [0u8; 16];
-            getrandom::fill(&mut bytes).map_err(|error| {
+            crate::random::fill(&mut bytes).map_err(|error| {
                 Error::Runtime(
                     format!("uuid.generate: could not read random bytes: {error}"),
                     span,
@@ -5601,6 +5601,7 @@ pub const NETWORK_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// is chosen by the other end, not by the program. Eight mebibytes is the same
 /// order as the largest file the archive readers accept, and it is far past
 /// anything an English-like `network.get` call is asked to fetch.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub const NETWORK_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Reads a response body, holding at most `limit + 1` bytes of it.
@@ -5615,6 +5616,7 @@ pub const NETWORK_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// `network` builtins so the boundary can be tested without a network: the
 /// limit is the interesting part, and a test that needs a server to reach it is
 /// a test that runs only sometimes.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn read_body_bounded<R: std::io::Read>(reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 

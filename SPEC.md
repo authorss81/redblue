@@ -1712,11 +1712,25 @@ end of file, and `files.close(handle)` releases the reader. The lines are the
 same lines `files.lines` answers — CRLF stripped, a blank line kept, and a last
 line with no newline still a line — but the reader holds one line rather than
 the whole file, so a file larger than memory can be walked with a `while`
-loop. A reader that reaches end of file, meets a line that is not valid UTF-8,
-or is closed releases its file handle; `next_line` on a finished reader keeps
-answering `nothing`, closing a finished reader succeeds, and using a closed or
-forged handle is a catchable error. A path that is not there is an `IoError`
-naming the path, as `files.read` gives.
+loop. An open reader follows the file it opened, as a file descriptor does:
+rewriting or appending to the path before the reader has buffered it is seen at
+the reader's current offset, and deleting or renaming the path leaves it
+reading the bytes it opened. A reader that reaches end of file, meets a line that is not
+valid UTF-8, or is closed releases its file handle. `next_line` on a finished
+reader keeps answering `nothing`, closing a finished reader succeeds, and using
+a closed or forged handle is a catchable error. A handle carries the reader's
+id and a serial drawn from the host's random source: the id is never reused and
+the serial cannot be derived from the id, so a record built without the serial
+`files.open_lines` answered cannot name a live reader. The handle is an
+ordinary record, so its printed and serialised forms include the random serial
+and differ between runs and builds; printed text is a debugging view, not a
+stable identifier. A program holds at most 64 readers open at once and
+remembers the most recent 1,024 finished readers: opening one more while every
+slot is open is a catchable error, and a handle whose reader finished longer
+ago than that is treated as closed. The reader table belongs to the running
+program; a program that ends releases every reader it left open, and the REPL
+releases them on `:reset`. A path that is not there is an `IoError` naming the
+path, as `files.read` gives.
 
 ### list
 

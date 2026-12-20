@@ -1014,6 +1014,9 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
 
 impl Repl {
     pub fn new() -> Self {
+        // A new session starts with no readers: any handle an earlier session
+        // on this thread opened is not a reader this session can name.
+        crate::stream::reset();
         Self {
             vm: Vm::new(),
             engine: Engine::Walker,
@@ -2603,6 +2606,10 @@ impl Repl {
     /// part of what it was.
     fn reset_session(&mut self) {
         self.vm = Vm::new();
+        // Readers the old session opened are OS handles in this thread's
+        // table: a reset releases them, so a session that opened readers and
+        // never closed them does not fill the 64-slot table for the next one.
+        crate::stream::reset();
         self.engine = Engine::Walker;
         self.last_engine = Engine::Walker;
         self.engine_named_in_prompt = false;
@@ -5796,7 +5803,7 @@ mod tests {
         let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp/repl-load");
         std::fs::create_dir_all(&dir).expect("scratch directory should be creatable");
-        let path = dir.join(format!("{}-{}.rb", name, serial));
+        let path = dir.join(format!("{}-{}-{}.rb", name, std::process::id(), serial));
         std::fs::write(&path, source).expect("the file should be writable");
         path
     }
@@ -5807,7 +5814,13 @@ mod tests {
         let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp/repl-session");
         std::fs::create_dir_all(&dir).expect("scratch directory should be creatable");
-        let path = dir.join(format!("{}-{}.{}", name, serial, extension));
+        let path = dir.join(format!(
+            "{}-{}-{}.{}",
+            name,
+            std::process::id(),
+            serial,
+            extension
+        ));
         std::fs::write(&path, "").expect("the file should be creatable");
         path
     }
@@ -5823,7 +5836,7 @@ mod tests {
         let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp/repl-debug-watch");
         std::fs::create_dir_all(&dir).expect("scratch directory should be creatable");
-        let path = dir.join(format!("{}-{}.txt", name, serial));
+        let path = dir.join(format!("{}-{}-{}.txt", name, std::process::id(), serial));
         let _ = std::fs::remove_file(&path);
         path
     }
@@ -5834,7 +5847,7 @@ mod tests {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/tmp/repl-debug-dirs");
-        let dir = base.join(format!("{}-{}", name, serial));
+        let dir = base.join(format!("{}-{}-{}", name, std::process::id(), serial));
         std::fs::create_dir_all(&dir).expect("scratch directory should be creatable");
         dir
     }
@@ -7797,6 +7810,47 @@ mod tests {
             !repl.complete("count").contains(&"counter".to_string()),
             "reset drops the bindings, so they cannot still be completed"
         );
+    }
+
+    /// A reset releases the streaming readers the old session had opened.
+    ///
+    /// A reader is a live OS handle in the session thread's table; without the
+    /// reset, a session that opened readers and never closed them keeps every
+    /// slot, and a later line that needs one is refused with "already holds 64
+    /// open file readers" that it has no handle left to close.
+    #[test]
+    fn edge_reset_releases_the_file_readers_the_session_held() {
+        let dir = scratch_dir("reset-readers");
+        let path = dir.join("data.txt");
+        std::fs::write(&path, "one\ntwo\n").expect("fixture written");
+        let path_text = path
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+
+        let mut repl = Repl::new();
+        // One reader the session opens and leaves open, with no handle it can
+        // close afterwards: the reset is the only thing that releases it.
+        repl.execute_code(&format!("set handle to files.open_lines(\"{path_text}\")"))
+            .expect("opening a reader is a line that runs");
+
+        assert!(repl.handle_command(":reset"));
+
+        // Sixty-four more fit only if the reset dropped the old session's
+        // reader: one live reader plus 64 would refuse the sixty-fourth open.
+        let value = repl
+            .execute_code(&format!(
+                "set path to \"{path_text}\"\n\
+                 set held to []\n\
+                 repeat 64 times\n\
+                     append(\"held\", files.open_lines(path))\n\
+                 end\n\
+                 length(held)"
+            ))
+            .expect("the session's 64 reader slots are free after a reset");
+        assert_eq!(value.to_string(), "64");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A reset session is a session at a prompt. It used to replace the VM and
@@ -12925,7 +12979,7 @@ mod tests {
             let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
             let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("target/tmp/repl-onboarding")
-                .join(format!("{name}-{serial}"));
+                .join(format!("{name}-{}-{serial}", std::process::id()));
             if dir.exists() {
                 fs::remove_dir_all(&dir).expect("a leftover scratch directory should be removable");
             }
@@ -12982,6 +13036,35 @@ mod tests {
                 "no copy of the block is left in {}: {left:?}",
                 dir.display()
             );
+        }
+
+        /// A scratch directory is named for the process that made it, not only
+        /// for the test and the serial within this binary.
+        ///
+        /// `cargo test` is not the only run in a checkout: the gate's fast
+        /// suites and a second `cargo test` share `target/tmp`, and their
+        /// counters both start at zero, so the same test in two processes asked
+        /// for the same path. One of them removes that path before it starts —
+        /// that is what keeps a leftover out of the test — and it removed the
+        /// directory the other was editing in, which failed the edit half-way
+        /// through with no edit at fault. The process id is what makes two runs
+        /// of the same test two directories.
+        #[test]
+        fn edge_a_scratch_directory_is_named_for_the_process_that_made_it() {
+            let dir = scratch_dir("edit-process-isolation");
+            let name = dir
+                .file_name()
+                .expect("a scratch directory has a name")
+                .to_string_lossy()
+                .into_owned();
+            let pid = std::process::id().to_string();
+            assert!(
+                name.split('-').any(|part| part == pid),
+                "the scratch directory {name} does not name the process ({pid}) \
+                 that made it, so a concurrent run of this suite would use the \
+                 same path and remove it"
+            );
+            assert!(dir.is_dir(), "and it is a directory that exists");
         }
 
         /// The tour is a numbered set of steps, and its last step is the way to

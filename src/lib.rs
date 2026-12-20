@@ -24,6 +24,7 @@ mod matrix;
 pub mod parser;
 pub mod path;
 pub mod project;
+mod random;
 pub mod repl;
 mod runtime;
 pub mod statistics;
