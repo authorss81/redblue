@@ -1550,9 +1550,9 @@ impl<T> CycleCell<T> {
 /// written. Dropping the guard is what publishes it to a later collection, and
 /// a guard that published a cycle-capable node also arms the next end-of-run
 /// pass. A write can close a cycle on the node it just installed, and that
-/// cycle may then lose its last outside binding through a path that never calls
-/// [`note_released_value`] (a whole scope or global map dropped at once, or a
-/// non-binding handle dropped). Marking the candidate here, on the same write
+/// cycle may then lose its last outside binding through a path that never notes
+/// the release (a whole scope or global map dropped at once, or a non-binding
+/// handle dropped). Marking the candidate here, on the same write
 /// that could close the cycle, means those paths cannot hide a cycle behind the
 /// allocation-free staging slot.
 pub struct KindMut<'a> {
@@ -1582,7 +1582,7 @@ impl Drop for KindMut<'_> {
         register_cycle_node(&self.value.0);
         if cycle_capable {
             // A write can close a cycle, and the cycle can then be torn down
-            // without any `note_released_value` call. Arm the end-of-run pass
+            // without any release hook call. Arm the end-of-run pass
             // from the write itself so that shape is still collected.
             mark_cycle_candidate();
         }
@@ -1739,6 +1739,22 @@ static CYCLE_REGISTRIES: Mutex<Vec<Arc<RegistrySlot>>> = Mutex::new(Vec::new());
 struct ThreadCycleRegistry {
     pending: Option<Weak<CycleCell<ValueKind>>>,
     full: Option<Arc<RegistrySlot>>,
+}
+
+/// Serialises every test that can arm or consume the process-wide cycle
+/// candidate flag or run a collection.
+///
+/// The candidate flag is process-wide while collection passes and test
+/// assertions are per-thread, so two tests on different threads can otherwise
+/// consume each other's flag between arming and measuring. Tests in
+/// `interpreter` and the bytecode VM that exercise collection take this lock
+/// too; every holder clears the flag only while holding it.
+#[cfg(test)]
+pub(crate) fn cycle_test_lock() -> MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl Drop for ThreadCycleRegistry {
@@ -1941,7 +1957,7 @@ fn is_cycle_node(kind: &ValueKind) -> bool {
 /// second one promotes it into the full registry. A write that can close a
 /// cycle arms the next end-of-run pass (and promotes the staged node) through
 /// [`mark_cycle_candidate`]; see [`KindMut::drop`]. That is what keeps a cycle
-/// closed by a write visible even when no `note_released_value` call follows.
+/// closed by a write visible even when no release hook follows.
 fn register_cycle_node(node: &Arc<CycleCell<ValueKind>>) {
     if !is_cycle_node(unsafe { &*node.get() }) {
         return;
@@ -1970,8 +1986,11 @@ fn register_cycle_node(node: &Arc<CycleCell<ValueKind>>) {
 /// promotes this thread's staged first node, so it becomes visible to a
 /// collector on any thread.
 fn mark_cycle_candidate() {
-    CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
+    // Promote before arming: a collector on another thread that takes the flag
+    // must already be able to see the staged node, or it scans without it and
+    // consumes the only wake-up this release gets.
     let _ = with_thread_registry(promote_thread_registry);
+    CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
 }
 
 /// Takes the pending candidate flag, resetting it.
@@ -1995,6 +2014,7 @@ fn take_cycle_candidates() -> bool {
 /// (O(n²) across the loop). The flag is consumed once per run, so the
 /// conservative mark merely lets the single O(live) end-of-run pass run
 /// instead of paying a per-release traversal.
+#[cfg(test)]
 pub(crate) fn note_released_value(value: &Value) {
     if is_cycle_node(value.kind()) {
         mark_cycle_candidate();
@@ -2004,7 +2024,35 @@ pub(crate) fn note_released_value(value: &Value) {
 /// Notes an optional value being released from a binding.
 pub(crate) fn note_released_optional(value: Option<Value>) {
     if let Some(value) = value {
-        note_released_value(&value);
+        let candidate = is_cycle_node(value.kind());
+        // Drop the last handle before arming: a collector on another thread
+        // that takes the flag scans a moment later, and if this handle were
+        // still held it would count as an outside root, keep the cycle, and
+        // leave this release with no pending wake-up.
+        drop(value);
+        if candidate {
+            mark_cycle_candidate();
+        }
+    }
+}
+
+/// Releases a whole scope, arming the next collection only after the last
+/// handle the scope held is gone.
+///
+/// Marking before the scope's values dropped let a collector on another thread
+/// take the flag and scan while the scope was still an outside root, so the
+/// cycle survived and the release that actually freed it had already spent its
+/// only flag.
+pub(crate) fn note_released_scope(scope: CapturedScope) {
+    let mut candidate = false;
+    for (_, value) in scope {
+        if is_cycle_node(value.kind()) {
+            candidate = true;
+        }
+        drop(value);
+    }
+    if candidate {
+        mark_cycle_candidate();
     }
 }
 
@@ -2551,7 +2599,11 @@ fn collect_cycles_locked() {
 /// location. The value is held by the caller across the collection, so it is an
 /// outside reference and stays live.
 pub(crate) fn collect_then<T>(value: T) -> T {
-    if take_cycle_candidates() {
+    // Only peek here; the flag is cleared inside the collection critical
+    // section, just before the snapshot. Clearing it before acquiring the lock
+    // let a release that landed while this thread waited for a pass be consumed
+    // by a snapshot that had already been taken, leaving no pending wake-up.
+    if CYCLE_CANDIDATES.load(Ordering::SeqCst) {
         collect_cycles();
     }
     value
@@ -2750,7 +2802,8 @@ mod cycle_registry_tests {
 
     use super::*;
 
-    /// Serialises the tests in this module.
+    /// Serialises the tests in this module and the other cycle-collection
+    /// tests in the crate.
     ///
     /// `#[test]` functions in one binary run in parallel, and the cycle
     /// candidate flag is process-wide while the pass counter is thread-local.
@@ -2759,12 +2812,8 @@ mod cycle_registry_tests {
     /// "a pass did not run" assertion could see a pass (or the reverse). Every
     /// test that can touch the flag or run a collection holds this lock, and
     /// clears the flag while holding it.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     fn test_lock() -> MutexGuard<'static, ()> {
-        TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        super::cycle_test_lock()
     }
 
     #[test]
