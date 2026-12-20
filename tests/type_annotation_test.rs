@@ -6,13 +6,14 @@
 //! The type system has two halves and the documents have to tell them apart:
 //!
 //! 1. the colon annotation over the small vocabulary (`number`, `text`,
-//!    `yes/no`, `nothing`, `anything`, `A or B`, `list of <type>`) parses and
-//!    the analyzer checks a contradiction it can see as a spanned
-//!    `AnalyzerError`; a bare declaration and a program with no annotations
-//!    keep the dynamic behaviour they always had;
-//! 2. `record of`, `object`, `function`, generic `name of …`, `needs`/`gives`,
-//!    the `as` spelling and the `identifier of type` parameter spelling are
-//!    still refused, and §2.1 / §4.5 / §4.6 carry the notes that say so.
+//!    `yes/no`, `nothing`, `anything`, `A or B`, `list of <type>`,
+//!    `name of <type>`) parses and the analyzer checks a contradiction it can
+//!    see as a spanned `AnalyzerError`; a bare declaration and a program with no
+//!    annotations keep the dynamic behaviour they always had;
+//! 2. `record of`, `object`, `function`, `needs`/`gives`, the `as` spelling and
+//!    the `identifier of type` parameter spelling are still refused, and §2.1 /
+//!    §4.5 / §4.6 carry the notes that say so. The generic instantiation is
+//!    covered by `tests/generic_type_annotation_test.rs`.
 //!
 //! This file runs both halves: the annotations that now work, the malformed
 //! and doubled annotations that must still be refused with a readable
@@ -322,10 +323,6 @@ fn every_unimplemented_type_declaration_is_still_refused() {
             "set x : function to number to 1\n",
             "function type annotation",
         ),
-        (
-            "set x : box of number and text to 1\n",
-            "generic type annotation",
-        ),
         ("set x : banana to 1\n", "unknown type name"),
         ("set x to 10 as number\n", "`as` annotation spelling"),
     ] {
@@ -448,7 +445,6 @@ fn every_unimplemented_type_declaration_is_marked_not_implemented() {
         "type_field       =",
         "object_type      =",
         "function_type    =",
-        "generic_type     =",
     ] {
         let index = grammar_line(anchor);
         assert!(
@@ -469,6 +465,7 @@ fn every_implemented_type_expression_carries_no_not_implemented_note() {
         "union_type       =",
         "primitive_type   =",
         "list_type        =",
+        "generic_type     =",
     ] {
         let index = grammar_line(anchor);
         assert!(
@@ -491,7 +488,6 @@ fn every_word_a_marked_production_spells_as_a_literal_is_reserved_or_named_in_it
         (grammar_line("type_field       ="), false),
         (grammar_line("object_type      ="), false),
         (grammar_line("function_type    ="), false),
-        (grammar_line("generic_type     ="), false),
         (grammar_line("function_decl    ="), false),
         (grammar_line("parameter        ="), false),
     ];

@@ -152,18 +152,21 @@ to_op        = 'to'
 ### 2.1 Type Expressions
 
 Gradual annotations are implemented for a small vocabulary: `number`, `text`,
-`yes/no`, `nothing`, `anything`, a union `A or B`, and `list of <type>`. They are
-optional everywhere they are written, and a program that writes none is
-unchecked. None of the words is reserved — a type is read only after a colon has
-already said a type follows, so `set number to 1` still binds an ordinary name.
+`yes/no`, `nothing`, `anything`, a union `A or B`, `list of <type>`, and a
+generic instantiation `name of <type>` (`stack of number`, `pair of text and
+number`). They are optional everywhere they are written, and a program that
+writes none is unchecked. None of the words is reserved — a type is read only
+after a colon has already said a type follows, so `set number to 1` still binds
+an ordinary name.
 
 The five productions that read a `type_expression` back — §4.1's annotated
 `declaration`, §4.5's `function_decl` and `parameter`, §4.6's `property_decl` —
 are implemented: each parses, and the analyzer reports a contradiction it can
 see as a spanned `AnalyzerError`. `tests/type_annotation_test.rs` runs each form
-and requires the refusals the notes below still claim. The richer type
-expressions in the second half of the block (`record of`, `object`, `function`,
-generic `name of …`) are still Not Implemented.
+and requires the refusals the notes below still claim, and
+`tests/generic_type_annotation_test.rs` pins the generic instantiations. The
+richer type expressions in the second half of the block (`record of`, `object`,
+`function`) are still Not Implemented.
 
 ```
 // Implemented. `anything` is the gradual unknown — a value whose type the
@@ -171,8 +174,15 @@ generic `name of …`) are still Not Implemented.
 // `A or B` is how an optional value is written.
 type_expression  = union_type
 union_type       = primitive_type { 'or' primitive_type }
-primitive_type   = 'number' | 'text' | 'yes/no' | 'nothing' | 'anything' | list_type
+primitive_type   = 'number' | 'text' | 'yes/no' | 'nothing' | 'anything'
+                 | list_type | generic_type
 list_type        = 'list of' primitive_type
+// Implemented. A generic instantiation names the type and its arguments, which
+// the analyzer checks pairwise: `stack of number` is not a `stack of text`, and
+// `pair of number` is not a `pair of number and text`. Each argument is a
+// primary type, so `stack of number or nothing` is an optional stack, the same
+// reading `list of` has.
+generic_type     = identifier 'of' primitive_type { 'and' primitive_type }
 
 // NOT IMPLEMENTED. The `record of { … }` type is still refused: the parser
 // reads no record type, so it is kept here as the shape a future implementation
@@ -185,8 +195,6 @@ object_type      = 'object' identifier [ 'extends' identifier ]
 // NOT IMPLEMENTED: `function` and `to` are not read as a type.
 function_type    = 'function' [ type_expression ] 'to' [ type_expression ]
                  | 'function' '(' [ type_expression { ',' type_expression } ] ')' 'to' [ type_expression ]
-// NOT IMPLEMENTED: a generic `name of A and B` is not read.
-generic_type     = identifier 'of' type_expression { 'and' type_expression }
 ```
 
 ---
