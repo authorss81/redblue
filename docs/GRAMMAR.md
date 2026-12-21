@@ -59,10 +59,11 @@ keywords = 'set' | 'constant' | 'to' | 'is' | 'nothing' | 'yes' | 'no'
          | 'object' | 'has' | 'can' | 'this' | 'extends'
 ```
 
-`let` and `ret` are **not** keywords and are not in this table: they are
-positional statement aliases (§4.2, §4.4). Outside the statement shapes
-`let <target> =` and `ret [expression]` they remain ordinary identifiers, so a
-program may still name a variable or function `let` or `ret`.
+`let`, `fn` and `ret` are **not** keywords and are not in this table: they are
+positional statement aliases (§4.2, §4.4, §4.5). Outside the statement shapes
+`let <target> =`, `fn <name>` and `ret [expression]` they remain ordinary
+identifiers, so a program may still name a variable or function `let`, `fn` or
+`ret`.
 
 A word is listed here only while the parser has a rule that reads it. A reserved
 word the parser cannot read is not a feature: it cannot be an identifier either,
@@ -414,6 +415,14 @@ function_decl    = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
 // refused, so `to f(x)` and `to f(x : number)` are what parse today.
 parameter        = identifier [ ':' type_expression ]
                  | identifier 'of' type_expression
+
+// Terse function declaration alias. `fn` is not a reserved word (§1.3): it is
+// an ordinary identifier everywhere except at the start of `fn name(...)`,
+// where it builds the same Function declaration as `to name(...)`.
+terse_function_decl = 'fn' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
+                      [ ':' type_expression ]
+                      { statement }
+                      'end'
 ```
 
 ### 4.6 Object Declaration

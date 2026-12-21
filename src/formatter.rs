@@ -627,7 +627,12 @@ impl Formatter {
                 if let Some(capacity) = cache {
                     self.write(&format!("lru_cache({capacity}) "));
                 }
-                self.write_signature("to ", name, params, stmt.span);
+                let keyword = if cache.is_none() && self.style == FormatStyle::Terse {
+                    "fn "
+                } else {
+                    "to "
+                };
+                self.write_signature(keyword, name, params, stmt.span);
                 self.open_line(stmt.span.line);
                 self.format_block(body);
                 self.write_keyword_line("end");

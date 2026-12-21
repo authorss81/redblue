@@ -1513,6 +1513,17 @@ mod grammar_conformance {
         ],
         refused: &["to f(x of number)\n    give back x\nend\n"],
     },
+    // §4.5 Terse function declaration alias.
+    Spec {
+        name: "terse_function_decl",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "fn f()\n    say \"a\"\nend\n",
+            "fn f(a : number, b) : number\n    ret a\nend\n",
+        ],
+        refused: &[],
+    },
     // §4.6 Object Declaration
     Spec {
         name: "object_decl",
@@ -3414,7 +3425,7 @@ mod grammar_conformance {
         ("4.2", 2),
         ("4.3", 8),
         ("4.4", 3),
-        ("4.5", 2),
+        ("4.5", 3),
         ("4.6", 4),
         ("4.7", 2),
         ("4.8", 3),
