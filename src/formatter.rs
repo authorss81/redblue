@@ -267,6 +267,10 @@ pub struct Formatter {
     closing_lines: Vec<Closing>,
     next_closing: usize,
     last_line: usize,
+    /// The source line of each contract clause head, in the order the parser
+    /// read them, so comments around a clause stay attached to its line.
+    clause_lines: Vec<usize>,
+    next_clause: usize,
     /// The program's gradual type annotations, so a formatted program keeps the
     /// annotations it wrote — an annotation dropped by the formatter would
     /// silently stop the analyzer from checking the program.
@@ -290,6 +294,8 @@ impl Formatter {
             closing_lines: Vec::new(),
             next_closing: 0,
             last_line: 0,
+            clause_lines: Vec::new(),
+            next_clause: 0,
             annotations: Vec::new(),
             style,
         }
@@ -319,11 +325,13 @@ impl Formatter {
         let program = parser.parse().map_err(|e| format!("Parser error: {}", e))?;
 
         self.annotations = program.annotations.clone();
+        self.clause_lines = parser.contract_clause_lines().to_vec();
         self.indent = 0;
         self.output = String::new();
         self.comments = collect_comments(source);
         self.next_comment = 0;
         self.next_closing = 0;
+        self.next_clause = 0;
         self.last_line = 0;
 
         self.format_program(&program);
@@ -623,13 +631,15 @@ impl Formatter {
                 params,
                 body,
                 cache,
+                needs,
+                guarantees,
             } => {
                 if let Some(capacity) = cache {
                     self.write(&format!("lru_cache({capacity}) "));
                 }
                 self.write_signature("to ", name, params, stmt.span);
                 self.open_line(stmt.span.line);
-                self.format_block(body);
+                self.format_contract_body(body, needs, guarantees);
                 self.write_keyword_line("end");
             }
             Statement::Method {
@@ -638,6 +648,8 @@ impl Formatter {
                 body,
                 cache,
                 has_can,
+                needs,
+                guarantees,
             } => {
                 if let Some(capacity) = cache {
                     self.write(&format!("lru_cache({capacity}) "));
@@ -645,7 +657,7 @@ impl Formatter {
                 let keyword = if *has_can { "to can " } else { "to " };
                 self.write_signature(keyword, name, params, stmt.span);
                 self.open_line(stmt.span.line);
-                self.format_block(body);
+                self.format_contract_body(body, needs, guarantees);
                 self.write_keyword_line("end");
             }
             Statement::Has { name, default } => {
@@ -882,6 +894,51 @@ impl Formatter {
         let keyword = self.emit_block_tail();
         self.dedent();
         keyword
+    }
+
+    /// Writes a callable's contract clauses around its body, indented one
+    /// level like the body itself.
+    fn format_contract_body(&mut self, body: &[Stmt], needs: &[Expr], guarantees: &[Expr]) {
+        self.indent();
+        for condition in needs {
+            let line = self.next_clause_line();
+            self.emit_comments(line);
+            self.last_line = self.last_line.max(line);
+            self.write_indent();
+            self.write("needs ");
+            self.format_expression(condition);
+            self.write_trailing_comment(line);
+            self.newline();
+        }
+        self.format_statements(body);
+        for condition in guarantees {
+            let line = self.next_clause_line();
+            self.emit_comments(line);
+            self.last_line = self.last_line.max(line);
+            self.write_indent();
+            self.write("guarantees ");
+            self.format_expression(condition);
+            self.write_trailing_comment(line);
+            self.newline();
+        }
+        let _ = self.emit_block_tail();
+        self.dedent();
+    }
+
+    /// The source line of the next contract clause head. The parser recorded
+    /// them in the same order this formatter writes them; if a program was
+    /// built without the parser's record, fall back to the last written line
+    /// rather than panic.
+    fn next_clause_line(&mut self) -> usize {
+        let line = self
+            .clause_lines
+            .get(self.next_clause)
+            .copied()
+            .unwrap_or(self.last_line);
+        if self.next_clause < self.clause_lines.len() {
+            self.next_clause += 1;
+        }
+        line
     }
 
     /// Writes the comments between the block just formatted and the keyword that

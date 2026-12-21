@@ -234,6 +234,9 @@ pub enum Statement {
         /// The capacity an `lru_cache(n) to ...` decorator gave this
         /// declaration, or `None` for an ordinary function.
         cache: Option<usize>,
+        /// And `guarantees <cond>` postconditions written in the declaration.
+        needs: Vec<Expr>,
+        guarantees: Vec<Expr>,
     },
 
     // to can method(args) ... end, or a bare `to method(...)` inside an object
@@ -248,6 +251,8 @@ pub enum Statement {
         /// bare `to name(...)` inside an object body, and tooling such as the
         /// formatter and `rb doc` must render the spelling that was written.
         has_can: bool,
+        needs: Vec<Expr>,
+        guarantees: Vec<Expr>,
     },
 
     // has name [default <expr>] — a field declaration, only inside an object
@@ -807,6 +812,10 @@ enum BlockStarter {
     LruCache,
 }
 
+/// A parsed callable: name, parameters, `needs` clauses, `guarantees`
+/// clauses, and body.
+type ParsedCallable = (String, Vec<String>, Vec<Expr>, Vec<Expr>, Vec<Stmt>);
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -834,6 +843,9 @@ pub struct Parser {
     /// variables named `ret` and `let`. This is the parser's own record of the
     /// lookahead it already made.
     terse_alias_lines: Vec<usize>,
+    /// The source line of each `needs`/`guarantees` clause head, in the order
+    /// the parser read them.
+    contract_clause_lines: Vec<usize>,
 }
 
 impl Parser {
@@ -846,6 +858,7 @@ impl Parser {
             interp_depth: Rc::new(Cell::new(0)),
             annotations: Vec::new(),
             terse_alias_lines: Vec::new(),
+            contract_clause_lines: Vec::new(),
         }
     }
 
@@ -2817,12 +2830,14 @@ impl Parser {
         let span = self.span();
         self.advance(); // consume 'to'
 
-        let (name, params, body) = self.parse_callable(Some(span))?;
+        let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
         Ok(Some(Statement::Function {
             name,
             params,
             body,
             cache: None,
+            needs,
+            guarantees,
         }))
     }
 
@@ -2928,7 +2943,7 @@ impl Parser {
         if is_method {
             self.advance(); // consume 'can'
         }
-        let (name, params, body) = self.parse_callable(Some(span))?;
+        let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
         let statement = if is_method {
             Statement::Method {
                 name,
@@ -2936,6 +2951,8 @@ impl Parser {
                 body,
                 cache: Some(capacity),
                 has_can: true,
+                needs,
+                guarantees,
             }
         } else {
             Statement::Function {
@@ -2943,6 +2960,8 @@ impl Parser {
                 params,
                 body,
                 cache: Some(capacity),
+                needs,
+                guarantees,
             }
         };
         Ok(statement)
@@ -2960,7 +2979,7 @@ impl Parser {
             self.advance();
         }
 
-        let (name, params, body) = self.parse_callable(Some(span))?;
+        let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
         Ok(Some(Stmt {
             span,
             statement: Statement::Method {
@@ -2969,6 +2988,8 @@ impl Parser {
                 body,
                 cache: None,
                 has_can,
+                needs,
+                guarantees,
             },
         }))
     }
@@ -3132,9 +3153,77 @@ impl Parser {
             .unwrap_or(0)
     }
 
+    /// The `needs <cond>` / `guarantees <cond>` clauses that begin a callable
+    /// declaration. The clause keyword is contextual rather than a lexer
+    /// keyword, so it is matched by name at a statement position.
+    fn parse_contract_clauses(&mut self, keyword: &str) -> Result<Vec<Expr>> {
+        let mut clauses = Vec::new();
+        self.skip_newlines();
+        while self.contract_clause_ahead(keyword) {
+            let line = self.span().line;
+            self.contract_clause_lines.push(line);
+            self.advance();
+            clauses.push(self.parse_expression()?);
+            self.skip_newlines();
+        }
+        Ok(clauses)
+    }
+
+    /// The line of each contract clause head in source order, for tooling that
+    /// needs to keep comments and diagnostics attached to the clause line.
+    pub fn contract_clause_lines(&self) -> &[usize] {
+        &self.contract_clause_lines
+    }
+
+    /// Whether the next token is the contract word `keyword` written as a clause
+    /// head rather than as a name.
+    ///
+    /// `needs` and `guarantees` are contextual, not reserved: they are ordinary
+    /// identifiers everywhere else, so `to guarantees(x)` declares a function
+    /// called `guarantees` and a body statement `guarantees(1)` calls it. A
+    /// clause is the word followed by its condition, and a condition written
+    /// with a leading `(` is indistinguishable from an argument list on the same
+    /// line — so `guarantees(1)` stays the call it looks like instead of being
+    /// silently rewritten into a postcondition, and a clause that has to
+    /// parenthesise writes the bracket inside the condition (`guarantees not
+    /// (x)`) or names the value first. For the same reason a word followed by
+    /// `.` or `[` is a property/index expression on a value named `guarantees`,
+    /// not a postcondition.
+    fn contract_clause_ahead(&self, keyword: &str) -> bool {
+        self.is_word_ahead(0, keyword)
+            && !matches!(
+                self.tokens.get(self.pos + 1).map(|token| &token.kind),
+                Some(TokenKind::LeftParen | TokenKind::Dot | TokenKind::LeftBracket)
+            )
+    }
+
+    /// Parses a callable body, stopping before the trailing `guarantees`
+    /// clauses so [`Parser::parse_callable`] can lift them out of the body.
+    ///
+    /// The body is parsed as statements, so it claims the same block budget as
+    /// every other `... end` form: [`Parser::parse_statement`] enters the block
+    /// for the `to` keyword itself — see [`Parser::opens_block`], which lists
+    /// `to` — and that is what bounds nesting at [`MAX_BLOCK_DEPTH`]. This
+    /// function does not enter one of its own, exactly as
+    /// [`Parser::parse_block_body`] does not.
+    fn parse_contract_body(&mut self) -> Result<Vec<Stmt>> {
+        self.skip_newlines();
+        let mut body = Vec::new();
+        while self.current().map(|t| &t.kind) != Some(&TokenKind::End)
+            && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
+            && !self.contract_clause_ahead("guarantees")
+        {
+            if let Some(stmt) = self.parse_statement()? {
+                body.push(stmt);
+            }
+            self.skip_newlines();
+        }
+        Ok(body)
+    }
+
     /// Parses the shared tail of `to name(...)` and `to can name(...)`: the
     /// name, the parameter list, the body, and the closing `end`.
-    fn parse_callable(&mut self, owner: Option<Span>) -> Result<(String, Vec<String>, Vec<Stmt>)> {
+    fn parse_callable(&mut self, owner: Option<Span>) -> Result<ParsedCallable> {
         let name = match self.current() {
             Some(Token {
                 kind: TokenKind::Identifier(name),
@@ -3166,11 +3255,12 @@ impl Parser {
             }
         }
 
-        let body = self.parse_block_body()?;
-
+        let needs = self.parse_contract_clauses("needs")?;
+        let body = self.parse_contract_body()?;
+        let guarantees = self.parse_contract_clauses("guarantees")?;
         self.expect(&TokenKind::End)?;
 
-        Ok((name, params, body))
+        Ok((name, params, needs, guarantees, body))
     }
 
     /// The `(a, b)` of a callable, when it has one: the parameter list is
@@ -5402,6 +5492,88 @@ fn lru_cache_decorator_ahead(tokens: &[Token], start: usize) -> bool {
         }
     }
     false
+}
+
+/// Renders an expression as text, for diagnostics such as a failed function
+/// contract that has to name the condition it checked.
+pub fn describe_expr(expr: &Expr) -> String {
+    let describe_args = |args: &[Expr]| {
+        args.iter()
+            .map(describe_expr)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match expr {
+        Expr::Number(value) => value.to_string(),
+        Expr::Text(text) => format!("{text:?}"),
+        Expr::YesNo(value) => {
+            if *value {
+                "yes".to_string()
+            } else {
+                "no".to_string()
+            }
+        }
+        Expr::Nothing => "nothing".to_string(),
+        Expr::Variable(name, _) => name.clone(),
+        Expr::Binary { op, left, right } => {
+            let symbol = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
+                BinaryOp::Mod => "%",
+                BinaryOp::Equal => "is",
+                BinaryOp::NotEqual => "is not",
+                BinaryOp::Less => "<",
+                BinaryOp::LessEqual => "<=",
+                BinaryOp::Greater => ">",
+                BinaryOp::GreaterEqual => ">=",
+                BinaryOp::And => "and",
+                BinaryOp::Or => "or",
+                BinaryOp::In => "is in",
+            };
+            format!("{} {symbol} {}", describe_expr(left), describe_expr(right))
+        }
+        Expr::Unary { op, expr } => match op {
+            UnaryOp::Neg => format!("-{}", describe_expr(expr)),
+            UnaryOp::Not => format!("not {}", describe_expr(expr)),
+        },
+        Expr::Call { name, args } => format!("{name}({})", describe_args(args)),
+        Expr::Property { object, property } => {
+            format!("{}.{property}", describe_expr(object))
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => format!(
+            "{}.{method}({})",
+            describe_expr(receiver),
+            describe_args(args)
+        ),
+        Expr::Index { object, index } => {
+            format!("{}[{}]", describe_expr(object), describe_expr(index))
+        }
+        Expr::InterpolatedText(_) => "\"...\"".to_string(),
+        Expr::List(items) => format!("[{}]", describe_args(items)),
+        Expr::Record(fields) => {
+            let parts = fields
+                .iter()
+                .map(|(key, value)| format!("{key}: {}", describe_expr(value)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{{{parts}}}")
+        }
+        Expr::FunctionLiteral { params, .. } => {
+            format!("to ({}) ... end", params.join(", "))
+        }
+        Expr::Expect { actual, expected } => format!(
+            "expect {} to be {}",
+            describe_expr(actual),
+            describe_expr(expected)
+        ),
+        Expr::MightFail(inner) => format!("might fail {}", describe_expr(inner)),
+    }
 }
 
 #[cfg(test)]

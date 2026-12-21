@@ -1488,8 +1488,9 @@ mod grammar_conformance {
         ],
         refused: &[],
     },
-    // §4.5 Function Declaration — the colon return annotation parses; the
-    // `needs` and `gives` clauses do not.
+    // §4.5 Function Declaration — the colon return annotation and the
+    // `needs` / `guarantees` contract clauses parse; `gives` is still not a
+    // clause keyword.
     Spec {
         name: "function_decl",
         rhs_contains: "",
@@ -1497,9 +1498,11 @@ mod grammar_conformance {
         accepted: &[
             "to f()\n    say \"a\"\nend\n",
             "to f(a : number) : number\n    give back a\nend\n",
+            "to f(a)\n    needs a > 0\n    give back a\nend\n",
+            "to f(a)\n    give back a\n    guarantees result > 0\nend\n",
         ],
         refused: &[
-            "to f(a) needs number\n    give back a\nend\n",
+            "to f(a)\n    needs\n    give back a\nend\n",
             "to f(a) gives number\n    give back a\nend\n",
         ],
     },
@@ -1542,6 +1545,7 @@ mod grammar_conformance {
         accepted: &[
             "object Counter\n    has count\n    to bump()\n        set this.count to 1\n    end\nend\n",
             "object Counter\n    has count\n    to bump() : number\n        give back 1\n    end\nend\n",
+            "object Counter\n    has count\n    to bump()\n        needs this.count >= 0\n        give back this.count\n        guarantees result >= 0\n    end\nend\n",
         ],
         refused: &[],
     },
@@ -1552,6 +1556,7 @@ mod grammar_conformance {
         accepted: &[
             "object Counter\n    has count\n    to can bump()\n        set this.count to 1\n    end\nend\n",
             "object Counter\n    has count\n    to can bump() : text\n        give back \"x\"\n    end\nend\n",
+            "object Counter\n    has count\n    to can bump(by)\n        needs by > 0\n        give back by\n        guarantees result > 0\n    end\nend\n",
         ],
         refused: &[],
     },
