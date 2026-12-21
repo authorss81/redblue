@@ -1180,7 +1180,10 @@ fn print_version() {
     println!("{}", version_heading());
 }
 
-pub use value::collect_cycles;
+pub use value::{
+    collect_cycles, collect_cycles_step, purple_roots_buffered, try_collect_cycles_step,
+    CycleSweepError, PurpleSweepReport, PURPLE_SWEEP_BUDGET, PURPLE_SWEEP_NODE_BUDGET,
+};
 
 #[cfg(test)]
 mod version_tests {
