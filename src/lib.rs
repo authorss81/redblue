@@ -9,6 +9,7 @@ pub mod debug_cli;
 pub mod debugger;
 pub mod decimal;
 pub mod doc;
+pub mod doc_server;
 mod error;
 pub mod failure;
 pub mod ffi;
@@ -89,6 +90,62 @@ pub fn run_file_with_profile(path: &str, profile: stdlib::StdlibProfile) -> Resu
     let source = fs::read_to_string(path).map_err(|e| Error::Io(e.to_string()))?;
 
     run_source_in_with_profile(&source, root_of(path), profile)
+}
+
+/// `rb doc --serve [--root <dir>] [--port <n>]` — serves the generated
+/// documentation over HTTP until the process is interrupted.
+///
+/// `--port 0` asks the operating system for a free port and the chosen one is
+/// printed, which is what lets a caller run several servers or a test bind an
+/// ephemeral port instead of guessing one.
+fn doc_serve_args(args: &[String]) -> std::result::Result<(), String> {
+    let mut root = std::path::PathBuf::from(".");
+    let mut port = 8000u16;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--root" => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    "`rb doc --serve --root` needs a directory, as in `--root docs`".to_string()
+                })?;
+                root = std::path::PathBuf::from(value);
+                index += 2;
+            }
+            "--port" => {
+                let value = args.get(index + 1).ok_or_else(|| {
+                    "`rb doc --serve --port` needs a port number, as in `--port 0`".to_string()
+                })?;
+                port = value.parse::<u16>().map_err(|_| {
+                    format!("`--port {value}` is not a port number between 0 and 65535")
+                })?;
+                index += 2;
+            }
+            other => {
+                return Err(format!(
+                    "`rb doc --serve` does not understand `{other}`; \
+                     use `--root <dir>` and `--port <n>`"
+                ));
+            }
+        }
+    }
+
+    let server = doc_server::DocServer::start(&root, port).map_err(|error| error.to_string())?;
+    println!(
+        "Serving Redblue documentation for {} at {}",
+        root.display(),
+        server.url()
+    );
+    println!("Press Ctrl-C to stop.");
+    // SIGINT's default action ends the process; polling keeps `main` from
+    // returning and dropping the server while a browser is still reading it,
+    // and reports an accept loop that died instead of parking forever on a
+    // listener that no longer answers.
+    loop {
+        if let Some(error) = server.failure() {
+            return Err(format!("the documentation server stopped: {error}"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 /// The directory a program at `path` resolves its dependencies from: the one
@@ -587,6 +644,16 @@ pub fn run_cli() {
         // arm in the `2` match above.
         3 if args[1] == "bootstrap" => {
             if let Err(message) = bootstrap_args(&args[2..]) {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        }
+        // `rb doc --serve [--root <dir>] [--port <n>]` — the local
+        // documentation server. It is matched before the `3` arm, which would
+        // otherwise read `--serve` as the name of a file to document and fail
+        // with an Io error about a file that does not exist.
+        n if n >= 3 && args[1] == "doc" && args[2] == "--serve" => {
+            if let Err(message) = doc_serve_args(&args[3..]) {
                 eprintln!("Error: {}", message);
                 process::exit(1);
             }
@@ -1144,6 +1211,9 @@ fn print_help() {
     println!("  rb test        Run the current project's tests");
     println!("  rb test <file> Run specific test file");
     println!("  rb doc <file>  Generate Markdown API reference from /// doc-comments");
+    println!(
+        "  rb doc --serve [--root <dir>] [--port <n>]  Serve generated documentation over HTTP"
+    );
     println!("  rb format <file>  Format a Redblue file");
     println!("  rb format --check <file>  Check if file needs formatting");
     println!("  rb lint <file>  Lint a Redblue file");
