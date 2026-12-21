@@ -78,10 +78,10 @@ HANDOUT.md:140
 HANDOUT.md:150
 HANDOUT.md:157
 HANDOUT.md:251
-docs/GRAMMAR.md:651
-docs/GRAMMAR.md:698
-docs/GRAMMAR.md:703
-docs/GRAMMAR.md:719
-docs/GRAMMAR.md:726
+docs/GRAMMAR.md:688
 docs/GRAMMAR.md:735
-docs/GRAMMAR.md:750
+docs/GRAMMAR.md:740
+docs/GRAMMAR.md:756
+docs/GRAMMAR.md:763
+docs/GRAMMAR.md:772
+docs/GRAMMAR.md:787

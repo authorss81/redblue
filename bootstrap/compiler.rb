@@ -420,6 +420,43 @@ to byte_at(src, i)
     give back byte_at_value
 end
 
+// The column of the position after the token that began at `start` in column
+// `col`: a token with no line break advances by the bytes it consumed, and a
+// token that holds one resumes at the first column of its last line. Tracking
+// the column as the lexer advances costs one subtraction per token; asking a
+// `column_at` helper instead scanned back over the whole line prefix for every
+// token, which made lexing a long single-line program quadratic — a single-line
+// list or JSON literal in a generated program made stage 2 do billions of
+// steps. Token columns are only compared for adjacency (`ret -1` vs `ret - 1`),
+// so byte offsets answer exactly as stage 1's character columns do for every
+// token boundary these checks ask about.
+to column_after(src, start, next_pos, newlines, col)
+    set column_after_col to 0
+    set column_after_i to 0
+    set column_after_b to 0
+    set column_after_stop to 0
+    set column_after_col to col + next_pos - start
+    if newlines > 0 then
+        set column_after_col to 1
+        set column_after_i to next_pos - 1
+        set column_after_stop to no
+        while column_after_stop is no
+            if column_after_i < start then
+                set column_after_stop to yes
+            else
+                set column_after_b to src[column_after_i]
+                if column_after_b is 10 or column_after_b is 13 then
+                    set column_after_col to next_pos - column_after_i
+                    set column_after_stop to yes
+                else
+                    set column_after_i to column_after_i - 1
+                end
+            end
+        end
+    end
+    give back column_after_col
+end
+
 // How many bytes the UTF-8 character beginning with `b` occupies: 1 for ASCII,
 // then 2, 3 or 4 from the leading byte. A byte that cannot begin a character is
 // 1, so a malformed file is copied rather than guessed at.
@@ -441,6 +478,7 @@ end
 to lex(src)
     set lex_pos to 0
     set lex_line to 0
+    set lex_col to 0
     set lex_c to 0
     set lex_r to 0
     // The token list grows by `append` rather than by `set ... to push(...)`.
@@ -451,6 +489,7 @@ to lex(src)
     set G_TOKENS to []
     set lex_pos to 0
     set lex_line to 1
+    set lex_col to 1
     while lex_pos < length(src)
         set lex_c to src[lex_pos]
         if lex_c is 239 and byte_at(src, lex_pos + 1) is 187 and byte_at(src, lex_pos + 2) is 191 then
@@ -458,8 +497,10 @@ to lex(src)
             // some editors write it at the start of a file and some on every
             // lex_line. Stage 1 skips it wherever it finds it.
             set lex_pos to lex_pos + 3
+            set lex_col to lex_col + 3
         else
-            set lex_r to lex_one(src, lex_pos, lex_line)
+            set lex_r to lex_one(src, lex_pos, lex_line, lex_col)
+            set lex_col to column_after(src, lex_pos, lex_r[1], lex_r[2], lex_col)
             set lex_pos to lex_r[1]
             set lex_line to lex_line + lex_r[2]
             if lex_r[0] is not "skip" then
@@ -467,13 +508,15 @@ to lex(src)
             end
         end
     end
-    append("G_TOKENS", {k: "eof", l: lex_line})
+    append("G_TOKENS", {k: "eof", l: lex_line, c: 1})
     give back G_TOKENS
 end
 
 // One step of the loop: returns `[token, next position, newlines]`, or
-// `["skip", next position, 0]` for whitespace and for a comment.
-to lex_one(src, pos, line)
+// `["skip", next position, 0]` for whitespace and for a comment. `col` is the
+// 1-based byte column of `pos`, carried by `lex` so every token records its
+// column without rescanning the line.
+to lex_one(src, pos, line, col)
     set lex_one_c to 0
     set lex_one_result to 0
     set lex_one_c to src[pos]
@@ -487,7 +530,7 @@ to lex_one(src, pos, line)
             if lex_one_c is 13 and byte_at(src, pos + 1) is 10 then
                 set lex_one_p to pos + 2
             end
-            set lex_one_result to [{k: "nl", l: line}, lex_one_p, 1]
+            set lex_one_result to [{k: "nl", l: line, c: col}, lex_one_p, 1]
         end
     end
     if type_of(lex_one_result) is "nothing" then
@@ -514,21 +557,21 @@ to lex_one(src, pos, line)
     end
     if type_of(lex_one_result) is "nothing" then
         if is_digit(lex_one_c) or (lex_one_c is 46 and is_digit(byte_at(src, pos + 1))) then
-            set lex_one_result to lex_number(src, pos, line)
+            set lex_one_result to lex_number(src, pos, line, col)
         end
     end
     if type_of(lex_one_result) is "nothing" then
         if lex_one_c is 34 then
-            set lex_one_result to lex_text(src, pos, line)
+            set lex_one_result to lex_text(src, pos, line, col)
         end
     end
     if type_of(lex_one_result) is "nothing" then
         if is_alpha(lex_one_c) then
-            set lex_one_result to lex_word(src, pos, line)
+            set lex_one_result to lex_word(src, pos, line, col)
         end
     end
     if type_of(lex_one_result) is "nothing" then
-        set lex_one_result to lex_operator(src, pos, line)
+        set lex_one_result to lex_operator(src, pos, line, col)
     end
     give back lex_one_result
 end
@@ -537,7 +580,7 @@ end
 // `Lexer::read_number` accepts, with the same rule that a `+` or `-` is the
 // operator that follows the number rather than part of it, so `5-2` is five
 // minus two.
-to lex_number(src, pos, line)
+to lex_number(src, pos, line, col)
     set lex_number_text to 0
     set lex_number_has_exponent to 0
     set lex_number_after_exponent to 0
@@ -591,12 +634,12 @@ to lex_number(src, pos, line)
     if lex_number_ok is no then
         refuse(line, "invalid number '" + lex_number_literal + "'")
     end
-    give back [{k: "num", l: line, v: lex_number_value}, lex_number_p, 0]
+    give back [{k: "num", l: line, c: col, v: lex_number_value}, lex_number_p, 0]
 end
 
 // The body of a text literal, as bytes: the escapes `Lexer::read_text`
 // translates, and every other byte as itself.
-to lex_text(src, pos, line)
+to lex_text(src, pos, line, col)
     set lex_text_out to 0
     set lex_text_p to 0
     set lex_text_lines to 0
@@ -660,12 +703,12 @@ to lex_text(src, pos, line)
             end
         end
     end
-    give back [{k: "text", l: line, b: lex_text_out}, lex_text_p, lex_text_lines]
+    give back [{k: "text", l: line, c: col, b: lex_text_out}, lex_text_p, lex_text_lines]
 end
 
 // An identifier or a keyword. The bytes are kept beside the kind, because the
 // kind alone is not enough: the constant pool holds names as bytes.
-to lex_word(src, pos, line)
+to lex_word(src, pos, line, col)
     set lex_word_p to 0
     set lex_word_p to pos
     set lex_word_at_end to no
@@ -686,7 +729,7 @@ to lex_word(src, pos, line)
         set lex_word_raw to push(lex_word_raw, src[lex_word_i])
         set lex_word_i to lex_word_i + 1
     end
-    give back [{k: keyword_of(bytes.text(lex_word_raw)), l: line, b: lex_word_raw}, lex_word_p, 0]
+    give back [{k: keyword_of(bytes.text(lex_word_raw)), l: line, c: col, b: lex_word_raw}, lex_word_p, 0]
 end
 
 // The keyword table of `src/lexer.rs`, in the same order, as two parallel
@@ -711,7 +754,7 @@ end
 
 // The operators, longest match first: `<=`, `>=`, `==`, `!=` and a bare `!`,
 // which stage 1 reads as a prefix for the parser to bind.
-to lex_operator(src, pos, line)
+to lex_operator(src, pos, line, col)
     set lex_operator_codes to 0
     set lex_operator_kinds to 0
     set lex_operator_c to 0
@@ -745,6 +788,10 @@ to lex_operator(src, pos, line)
         set lex_operator_p to pos + 2
     end
     if lex_operator_kind is "eq" and lex_operator_next is 61 then
+        // `==` is a distinct kind from `=` so the terse `let x = 1` parser can
+        // refuse `let x == 1` exactly as stage 1's token width check does; the
+        // expression parser reads both as equality.
+        set lex_operator_kind to "eqeq"
         set lex_operator_p to pos + 2
     end
     if lex_operator_kind is "not" and lex_operator_next is 61 then
@@ -754,7 +801,7 @@ to lex_operator(src, pos, line)
     if lex_operator_kind is "unknown" then
         refuse(line, "unexpected character " + to_text(lex_operator_c))
     end
-    give back [{k: lex_operator_kind, l: line}, lex_operator_p, 0]
+    give back [{k: lex_operator_kind, l: line, c: col}, lex_operator_p, 0]
 end
 
 // ---------------------------------------------------------------------------
@@ -785,6 +832,19 @@ to token_line(tokens, pos)
         end
     end
     give back token_line_line
+end
+
+// The 1-based byte column of the token at `pos`, recorded by the lexer so the
+// terse-alias lookahead can tell `ret -1` from `ret - 1` and `ret(3)` from
+// `ret (3)` exactly as stage 1 does.
+to token_column(tokens, pos)
+    set token_column_column to 0
+    if pos >= 0 then
+        if pos < length(tokens) then
+            set token_column_column to tokens[pos].c
+        end
+    end
+    give back token_column_column
 end
 
 // The word at `pos`, or `""` when the token is not an identifier. The comparison
@@ -891,12 +951,362 @@ to parse_statements(tokens, pos, depth, body)
     give back [body, pos]
 end
 
+// `Parser::terse_let_ahead`: whether the statement at `pos` is the terse
+// `let <name> = ...` alias rather than an expression on a variable named
+// `let`. Mirrors the Rust lookahead, including the `at` disambiguation.
+to terse_let_alias_ahead(tokens, pos)
+    set terse_let_alias_ahead_yes to no
+    set terse_let_alias_ahead_next to token_kind(tokens, pos + 1)
+    if terse_let_alias_ahead_next is not "eof" then
+        if token_line(tokens, pos + 1) is token_line(tokens, pos) then
+            if terse_let_alias_ahead_next is "id" then
+                if word_at(tokens, pos + 1) is "at" then
+                    set terse_let_alias_ahead_after to token_kind(tokens, pos + 2)
+                    set terse_let_alias_ahead_index to no
+                    if terse_let_alias_ahead_after is not "eof" then
+                        if token_line(tokens, pos + 2) is token_line(tokens, pos + 1) then
+                            if is_operand_start(tokens, pos + 2) then
+                                if terse_let_alias_ahead_after is not "to" then
+                                    set terse_let_alias_ahead_index to yes
+                                end
+                            end
+                        end
+                    end
+                    if terse_let_alias_ahead_index is no then
+                        set terse_let_alias_ahead_yes to yes
+                    end
+                else
+                    set terse_let_alias_ahead_yes to yes
+                end
+            end
+            if terse_let_alias_ahead_next is "this" then
+                set terse_let_alias_ahead_yes to yes
+            end
+        end
+    end
+    give back terse_let_alias_ahead_yes
+end
+
+// `Parser::terse_ret_ahead`: whether the statement at `pos` is the terse
+// `ret [expr]` return rather than an expression on a variable named `ret`.
+// Token columns decide the adjacency cases (`ret -1` vs `ret - 1`,
+// `ret(3)` vs `ret (3)`), as they do in stage 1.
+to terse_ret_alias_ahead(tokens, pos)
+    set terse_ret_alias_ahead_yes to no
+    set terse_ret_alias_ahead_next to token_kind(tokens, pos + 1)
+    if terse_ret_alias_ahead_next is "eof" then
+        set terse_ret_alias_ahead_yes to yes
+    end
+    if terse_ret_alias_ahead_next is not "eof" then
+        if token_line(tokens, pos + 1) is not token_line(tokens, pos) then
+            set terse_ret_alias_ahead_yes to yes
+        end
+        if token_line(tokens, pos + 1) is token_line(tokens, pos) then
+            set terse_ret_alias_ahead_yes to yes
+            if terse_ret_alias_ahead_next is "eq" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "eqeq" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "ne" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "dot" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "lt" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "le" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "gt" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "ge" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "plus" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "star" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "slash" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "mod" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "and" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "or" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "is" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "in" then
+                set terse_ret_alias_ahead_yes to no
+            end
+            if terse_ret_alias_ahead_next is "minus" then
+                set terse_ret_alias_ahead_yes to no
+                set terse_ret_alias_ahead_first_end to token_column(tokens, pos) + 3
+                set terse_ret_alias_ahead_next_end to token_column(tokens, pos + 1) + 1
+                if token_column(tokens, pos + 1) > terse_ret_alias_ahead_first_end then
+                    if token_kind(tokens, pos + 2) is not "eof" then
+                        if token_line(tokens, pos + 2) is token_line(tokens, pos + 1) then
+                            if token_column(tokens, pos + 2) is terse_ret_alias_ahead_next_end then
+                                set terse_ret_alias_ahead_yes to yes
+                            end
+                        end
+                    end
+                end
+            end
+            if terse_ret_alias_ahead_next is "lparen" or terse_ret_alias_ahead_next is "lbrack" then
+                if token_column(tokens, pos + 1) is not (token_column(tokens, pos) + 3) then
+                    set terse_ret_alias_ahead_yes to yes
+                else
+                    set terse_ret_alias_ahead_yes to no
+                end
+            end
+            if terse_ret_alias_ahead_next is "id" then
+                if word_at(tokens, pos + 1) is "at" then
+                    set terse_ret_alias_ahead_yes to yes
+                    set terse_ret_alias_ahead_after to token_kind(tokens, pos + 2)
+                    if terse_ret_alias_ahead_after is not "eof" then
+                        if token_line(tokens, pos + 2) is token_line(tokens, pos + 1) then
+                            if is_operand_start(tokens, pos + 2) then
+                                if terse_ret_alias_ahead_after is not "to" then
+                                    set terse_ret_alias_ahead_yes to no
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    give back terse_ret_alias_ahead_yes
+end
+
+// The spelling of the token at `pos` in a diagnostic, matching the words stage
+// 1's `token_spelling` reports for the tokens the terse assignment can meet.
+to token_spelling(tokens, pos)
+    set token_spelling_k to token_kind(tokens, pos)
+    set token_spelling_word to token_spelling_k
+    if token_spelling_k is "id" then
+        set token_spelling_word to bytes.text(tokens[pos].b)
+    end
+    if token_spelling_k is "eq" then
+        set token_spelling_word to "="
+    end
+    if token_spelling_k is "eqeq" then
+        set token_spelling_word to "=="
+    end
+    if token_spelling_k is "ne" then
+        set token_spelling_word to "!="
+    end
+    if token_spelling_k is "lt" then
+        set token_spelling_word to "<"
+    end
+    if token_spelling_k is "le" then
+        set token_spelling_word to "<="
+    end
+    if token_spelling_k is "gt" then
+        set token_spelling_word to ">"
+    end
+    if token_spelling_k is "ge" then
+        set token_spelling_word to ">="
+    end
+    give back "'" + token_spelling_word + "'"
+end
+
+// `Parser::expect_terse_equal`: the single `=` that separates the target of a
+// terse `let` assignment from its value. `==` is refused (it compares), and a
+// worded delimiter (`to`, `is`) or `!=` is named as the mixed spelling it is.
+to expect_terse_equal(tokens, pos, line)
+    set expect_terse_equal_k to token_kind(tokens, pos)
+    set expect_terse_equal_p to pos
+    if expect_terse_equal_k is "eq" then
+        set expect_terse_equal_p to pos + 1
+    end
+    if expect_terse_equal_k is "eqeq" then
+        refuse(token_line(tokens, pos), "A `let` assignment uses one '='; '==' compares for equality")
+    end
+    if expect_terse_equal_k is "to" or expect_terse_equal_k is "is" or expect_terse_equal_k is "ne" then
+        refuse(token_line(tokens, pos), "A `let` assignment uses '=' not " + token_spelling(tokens, pos) + "; `set ... to` is the English form, and the two styles cannot be mixed")
+    end
+    if expect_terse_equal_k is not "eq" then
+        refuse(token_line(tokens, pos), "Expected '=' after the name in a `let` assignment, found " + token_spelling(tokens, pos))
+    end
+    give back expect_terse_equal_p
+end
+
+// `Parser::parse_terse_set`: `let NAME = value`, `let NAME.field = value`,
+// `let A, B = x, y` and `let this = value`, building the same `set`,
+// `setproperty` and `setmultiple` nodes `parse_set` builds for `set ... to`.
+to parse_terse_set(tokens, pos, line)
+    set parse_terse_set_out to nothing
+    set parse_terse_set_name_pos to pos + 1
+    set parse_terse_set_k to token_kind(tokens, parse_terse_set_name_pos)
+    set parse_terse_set_is_this to no
+    if parse_terse_set_k is "this" then
+        set parse_terse_set_is_this to yes
+    end
+    if parse_terse_set_k is not "id" then
+        if parse_terse_set_k is not "this" then
+            refuse(token_line(tokens, parse_terse_set_name_pos), "expected a variable name")
+        end
+    end
+    set parse_terse_set_name to tokens[parse_terse_set_name_pos].b
+    set parse_terse_set_name_line to token_line(tokens, parse_terse_set_name_pos)
+    set parse_terse_set_after to parse_terse_set_name_pos + 1
+
+    if token_kind(tokens, parse_terse_set_after) is "dot" then
+        set parse_terse_set_prop_pos to parse_terse_set_after + 1
+        if token_kind(tokens, parse_terse_set_prop_pos) is not "id" then
+            refuse(token_line(tokens, parse_terse_set_prop_pos), "expected a property name")
+        end
+        set parse_terse_set_eq to expect_terse_equal(tokens, parse_terse_set_prop_pos + 1, line)
+        set parse_terse_set_r to parse_expression(tokens, parse_terse_set_eq, 0, 0)
+        set parse_terse_set_out to [{s: "setproperty", l: line, o: parse_terse_set_name, p: tokens[parse_terse_set_prop_pos].b, e: parse_terse_set_r[0]}, parse_terse_set_r[1]]
+    end
+
+    if token_kind(tokens, parse_terse_set_after) is "comma" then
+        if parse_terse_set_is_this is yes then
+            refuse(parse_terse_set_name_line, "`let this` cannot be one of several targets; `let this = value` takes a single value")
+        end
+        set parse_terse_set_names to [parse_terse_set_name]
+        set parse_terse_set_name_lines to [parse_terse_set_name_line]
+        set parse_terse_set_names_pos to parse_terse_set_after
+        set parse_terse_set_last_comma_line to token_line(tokens, parse_terse_set_names_pos)
+        while token_kind(tokens, parse_terse_set_names_pos) is "comma"
+            set parse_terse_set_last_comma_line to token_line(tokens, parse_terse_set_names_pos)
+            if token_kind(tokens, parse_terse_set_names_pos + 1) is not "id" then
+                refuse(token_line(tokens, parse_terse_set_names_pos + 1), "expected a variable name")
+            end
+            set parse_terse_set_names to push(parse_terse_set_names, tokens[parse_terse_set_names_pos + 1].b)
+            set parse_terse_set_name_lines to push(parse_terse_set_name_lines, token_line(tokens, parse_terse_set_names_pos + 1))
+            set parse_terse_set_names_pos to parse_terse_set_names_pos + 2
+        end
+        set parse_terse_set_values_pos to expect_terse_equal(tokens, parse_terse_set_names_pos, line)
+        set parse_terse_set_values to []
+        set parse_terse_set_value_r to parse_expression(tokens, parse_terse_set_values_pos, 0, 0)
+        set parse_terse_set_values to push(parse_terse_set_values, parse_terse_set_value_r[0])
+        set parse_terse_set_values_pos to parse_terse_set_value_r[1]
+        while token_kind(tokens, parse_terse_set_values_pos) is "comma"
+            set parse_terse_set_last_comma_line to token_line(tokens, parse_terse_set_values_pos)
+            set parse_terse_set_value_r to parse_expression(tokens, parse_terse_set_values_pos + 1, 0, 0)
+            set parse_terse_set_values to push(parse_terse_set_values, parse_terse_set_value_r[0])
+            set parse_terse_set_values_pos to parse_terse_set_value_r[1]
+        end
+        if length(parse_terse_set_names) is not length(parse_terse_set_values) then
+            refuse(parse_terse_set_last_comma_line, "Multiple assignment has " + to_text(length(parse_terse_set_names)) + " names but " + to_text(length(parse_terse_set_values)) + " values")
+        end
+        set parse_terse_set_seen to []
+        set parse_terse_set_i to 0
+        while parse_terse_set_i < length(parse_terse_set_names)
+            if contains(parse_terse_set_seen, parse_terse_set_names[parse_terse_set_i]) then
+                refuse(parse_terse_set_name_lines[parse_terse_set_i], "Multiple assignment declares '" + bytes.text(parse_terse_set_names[parse_terse_set_i]) + "' more than once")
+            end
+            set parse_terse_set_seen to push(parse_terse_set_seen, parse_terse_set_names[parse_terse_set_i])
+            set parse_terse_set_i to parse_terse_set_i + 1
+        end
+        set parse_terse_set_out to [{s: "setmultiple", l: line, ns: parse_terse_set_names, vs: parse_terse_set_values}, parse_terse_set_values_pos]
+    end
+
+    if type_of(parse_terse_set_out) is "nothing" then
+        set parse_terse_set_eq to expect_terse_equal(tokens, parse_terse_set_after, line)
+        set parse_terse_set_r to parse_expression(tokens, parse_terse_set_eq, 0, 0)
+        set parse_terse_set_end to parse_terse_set_r[1]
+        if token_kind(tokens, parse_terse_set_end) is "comma" then
+            set parse_terse_set_value_count to 1
+            set parse_terse_set_last_comma_line to token_line(tokens, parse_terse_set_end)
+            while token_kind(tokens, parse_terse_set_end) is "comma"
+                set parse_terse_set_last_comma_line to token_line(tokens, parse_terse_set_end)
+                set parse_terse_set_extra to parse_expression(tokens, parse_terse_set_end + 1, 0, 0)
+                set parse_terse_set_end to parse_terse_set_extra[1]
+                set parse_terse_set_value_count to parse_terse_set_value_count + 1
+            end
+            refuse(parse_terse_set_last_comma_line, "A let with 1 name cannot take " + to_text(parse_terse_set_value_count) + " values")
+        end
+        set parse_terse_set_out to [{s: "set", l: line, n: parse_terse_set_name, e: parse_terse_set_r[0]}, parse_terse_set_end]
+    end
+    give back parse_terse_set_out
+end
+
+// `Parser::parse_terse_ret`: `ret [expr]` builds the same `return` node
+// `parse_return` builds for `give back [expr]`. The operand must start on the
+// same line as `ret`, so a bare `ret` leaves the next line its own statement.
+to parse_terse_ret(tokens, pos, line)
+    set parse_terse_ret_out to nothing
+    set parse_terse_ret_operand to pos + 1
+    if token_line(tokens, parse_terse_ret_operand) is line then
+        if is_expression_start(tokens, parse_terse_ret_operand) then
+            set parse_terse_ret_r to parse_expression(tokens, parse_terse_ret_operand, 0, 0)
+            set parse_terse_ret_out to [{s: "return", l: line, e: parse_terse_ret_r[0]}, parse_terse_ret_r[1]]
+        end
+    end
+    if type_of(parse_terse_ret_out) is "nothing" then
+        set parse_terse_ret_out to [{s: "return", l: line, e: nothing}, pos + 1]
+    end
+    give back parse_terse_ret_out
+end
+
+// Whether the statement at `pos` is an expression rather than one of the
+// keyword or terse-alias statements `parse_statement` handles. A pure function
+// of the token stream, re-read after a nested parse for the reason
+// `is_statement_keyword` is.
+to is_expression_statement(tokens, pos)
+    set is_expression_statement_yes to no
+    if is_statement_keyword(tokens, pos) is no then
+        set is_expression_statement_yes to yes
+    end
+    if token_kind(tokens, pos) is "id" then
+        if word_at(tokens, pos) is "let" then
+            if terse_let_alias_ahead(tokens, pos) is yes then
+                set is_expression_statement_yes to no
+            end
+        end
+        if word_at(tokens, pos) is "ret" then
+            if terse_ret_alias_ahead(tokens, pos) is yes then
+                set is_expression_statement_yes to no
+            end
+        end
+    end
+    give back is_expression_statement_yes
+end
+
 // The statement dispatch of `Parser::parse_statement_inner`, one flat branch per
 // keyword so that no branch nests inside another. `line` is a parameter because
 // the line is needed after the branch's own parse has run.
 to parse_statement(tokens, pos, depth, line)
     set parse_statement_stmt to nothing
     set parse_statement_pos to pos
+
+    // The terse positional aliases phase 163 added to the Rust parser, using
+    // the same lookahead as `Parser::terse_let_ahead` / `terse_ret_ahead`.
+    // Outside those statement shapes `let` and `ret` stay ordinary names, so
+    // they fall through to the expression parser like any other identifier.
+    if token_kind(tokens, pos) is "id" then
+        if word_at(tokens, pos) is "let" then
+            if terse_let_alias_ahead(tokens, pos) is yes then
+                set parse_statement_r to parse_terse_set(tokens, pos, line)
+                set parse_statement_stmt to parse_statement_r[0]
+                set parse_statement_pos to parse_statement_r[1]
+            end
+        end
+        if word_at(tokens, pos) is "ret" then
+            if terse_ret_alias_ahead(tokens, pos) is yes then
+                set parse_statement_r to parse_terse_ret(tokens, pos, line)
+                set parse_statement_stmt to parse_statement_r[0]
+                set parse_statement_pos to parse_statement_r[1]
+            end
+        end
+    end
 
     if token_kind(tokens, pos) is "say" then
         set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
@@ -1002,7 +1412,7 @@ to parse_statement(tokens, pos, depth, line)
     // Whether any branch above ran, decided by re-reading the token rather than
     // by a flag: a nested `parse_statement` would have overwritten the flag,
     // because a name a Redblue function assigns is one program-wide name.
-    if is_statement_keyword(tokens, pos) is no then
+    if is_expression_statement(tokens, pos) is yes then
         set parse_statement_r to parse_expression(tokens, pos, 0, 0)
         set parse_statement_stmt to {s: "expr", l: line, e: parse_statement_r[0]}
         set parse_statement_pos to parse_statement_r[1]
@@ -1171,6 +1581,11 @@ to is_expression_start(tokens, pos)
         set is_expression_start_starts to yes
     end
     if is_expression_start_k is "mightfail" then
+        set is_expression_start_starts to yes
+    end
+    // `expect … to be …` is an expression: `give back expect …` and the terse
+    // formatter's `ret expect …` return one.
+    if is_expression_start_k is "expect" then
         set is_expression_start_starts to yes
     end
     give back is_expression_start_starts
@@ -2030,6 +2445,10 @@ to read_operator(tokens, pos, level)
                 set read_operator_op to "eq"
                 set read_operator_width to 1
             end
+            if read_operator_k is "eqeq" then
+                set read_operator_op to "eq"
+                set read_operator_width to 1
+            end
             if read_operator_k is "ne" then
                 set read_operator_op to "ne"
                 set read_operator_width to 1
@@ -2122,6 +2541,10 @@ to read_is_operator(tokens, pos)
     end
     if read_is_operator_result is "" then
         if read_is_operator_k is "eq" then
+            set read_is_operator_result to "eq"
+            set read_is_operator_width to 2
+        end
+        if read_is_operator_k is "eqeq" then
             set read_is_operator_result to "eq"
             set read_is_operator_width to 2
         end
@@ -2408,6 +2831,15 @@ to parse_primary(tokens, pos, depth)
     if type_of(parse_primary_out) is "nothing" then
         if token_kind(tokens, pos) is "mightfail" then
             refuse(token_line(tokens, pos), "'might fail <call>' is not compiled yet; run programs that use one with 'rb run'")
+        end
+    end
+    // `expect … to be …` is an expression as well as a statement: a returned
+    // expectation (`give back expect …`) is one `expect` node, and both VMs
+    // give it the value `nothing` when the comparison holds.
+    if type_of(parse_primary_out) is "nothing" then
+        if token_kind(tokens, pos) is "expect" then
+            set parse_primary_expect to parse_expect(tokens, pos + 1)
+            set parse_primary_out to [{k: "expect", a: parse_primary_expect[0][0], b: parse_primary_expect[0][1]}, parse_primary_expect[1]]
         end
     end
     if type_of(parse_primary_out) is "nothing" then
@@ -3217,13 +3649,11 @@ to compile_statement(stmt, depth, reads_value, body_kind)
     if stmt.s is "expr" then
         compile_expr(stmt.e, stmt.l)
         // A block nobody reads the value of is a statement, and a statement
-        // consumes what it produced. An `expect` is the one expression that
-        // pushes nothing — it compares both operands itself — so a `POP` after
-        // one would underflow rather than discard.
+        // consumes what it produced. Every expression leaves one value — an
+        // `expect` answers `nothing` on both VMs — so the discard is emitted
+        // for each of them.
         if reads_value is no then
-            if stmt.e.k is not "expect" then
-                emit(2, 0, 0, stmt.l)
-            end
+            emit(2, 0, 0, stmt.l)
         end
     end
     if stmt.s is "set" then

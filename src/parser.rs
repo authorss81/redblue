@@ -773,6 +773,40 @@ pub const MAX_BLOCK_DEPTH: usize = 64;
 /// same bound to a pattern it reads out of a file.
 pub const MAX_PATTERN_DEPTH: usize = 64;
 
+/// A statement form that parses its body by calling back into
+/// [`Parser::parse_statement`], and so is one level of parser recursion.
+///
+/// This is the single table behind both questions the parser asks about a
+/// block: "does this statement open one?" ([`Parser::opens_block`], which
+/// spends the [`MAX_BLOCK_DEPTH`] budget) and "which one is it?"
+/// ([`Parser::parse_block_statement_inner`], which dispatches to the small
+/// frame that parses it). Keeping two hand-written lists is how `module` was
+/// first counted for the budget but not dispatched, and how `when` was later
+/// dispatched but never counted — a block form in one table and not the other
+/// either overflows the stack with no budget or spends a budget no parser arm
+/// uses. Adding a block form here is the only place it can be added.
+///
+/// `Using`, `When` and `LruCache` are contextual rather than reserved words, so
+/// they are recognised by shape in [`Parser::using_statement_ahead`],
+/// [`Parser::when_statement_ahead`] and
+/// [`Parser::lru_cache_declaration_ahead`] rather than by a [`TokenKind`] arm.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlockStarter {
+    If,
+    Unless,
+    For,
+    Repeat,
+    While,
+    To,
+    Object,
+    Try,
+    Test,
+    Module,
+    Using,
+    When,
+    LruCache,
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -788,6 +822,18 @@ pub struct Parser {
     interp_depth: Rc<Cell<usize>>,
     /// The gradual type annotations read so far, in source order.
     annotations: Vec<Annotation>,
+    /// The source lines on which the statement dispatcher took the terse
+    /// `let`/`ret` alias arm.
+    ///
+    /// The AST is deliberately spelling-blind: `let x = 1` and `set x to 1`
+    /// build the same [`Statement::Set`], so nothing downstream can tell which
+    /// spelling the writer used. The self-hosted compiler (ladder stage S2)
+    /// compiles both spellings, but its corpus guard still has to know exactly
+    /// where a source uses one instead of guessing from the first word of a
+    /// line — `ret at 0` and `let + 1` are ordinary English statements about
+    /// variables named `ret` and `let`. This is the parser's own record of the
+    /// lookahead it already made.
+    terse_alias_lines: Vec<usize>,
 }
 
 impl Parser {
@@ -799,6 +845,7 @@ impl Parser {
             block_depth: 0,
             interp_depth: Rc::new(Cell::new(0)),
             annotations: Vec::new(),
+            terse_alias_lines: Vec::new(),
         }
     }
 
@@ -904,6 +951,40 @@ impl Parser {
         Ok(())
     }
 
+    /// Classifies the upcoming statement as one of the `... end` block forms, or
+    /// `None` if it is not a block.
+    ///
+    /// The one table [`Parser::opens_block`] and
+    /// [`Parser::parse_block_statement_inner`] both consult, so a block form
+    /// cannot be counted for the depth budget and left without a parser arm (or
+    /// the reverse). `using`, `when` and the `lru_cache` decorator are
+    /// contextual — ordinary names outside these statement shapes — so they are
+    /// classified by lookahead rather than by a [`TokenKind`] arm.
+    fn block_starter(&self) -> Option<BlockStarter> {
+        if self.using_statement_ahead() {
+            return Some(BlockStarter::Using);
+        }
+        if self.when_statement_ahead() {
+            return Some(BlockStarter::When);
+        }
+        if self.lru_cache_declaration_ahead() {
+            return Some(BlockStarter::LruCache);
+        }
+        match self.current().map(|token| &token.kind) {
+            Some(TokenKind::If) => Some(BlockStarter::If),
+            Some(TokenKind::Unless) => Some(BlockStarter::Unless),
+            Some(TokenKind::For) => Some(BlockStarter::For),
+            Some(TokenKind::Repeat) => Some(BlockStarter::Repeat),
+            Some(TokenKind::While) => Some(BlockStarter::While),
+            Some(TokenKind::To) => Some(BlockStarter::To),
+            Some(TokenKind::Object) => Some(BlockStarter::Object),
+            Some(TokenKind::Try) => Some(BlockStarter::Try),
+            Some(TokenKind::Test) => Some(BlockStarter::Test),
+            Some(TokenKind::Module) => Some(BlockStarter::Module),
+            _ => None,
+        }
+    }
+
     /// Whether the upcoming statement opens a `... end` block, and so parses its
     /// body by calling back into [`Parser::parse_statement`].
     ///
@@ -914,20 +995,9 @@ impl Parser {
     /// budget at all, so a file of them recursed until the stack overflowed and
     /// aborted the process — rather than being the
     /// `Blocks nest more than 64 levels deep` every other block form gets.
+    /// `when` was missing here for the same reason and had the same failure mode.
     fn opens_block(&self) -> bool {
-        matches!(
-            self.current().map(|token| &token.kind),
-            Some(TokenKind::If)
-                | Some(TokenKind::Unless)
-                | Some(TokenKind::For)
-                | Some(TokenKind::Repeat)
-                | Some(TokenKind::While)
-                | Some(TokenKind::To)
-                | Some(TokenKind::Object)
-                | Some(TokenKind::Try)
-                | Some(TokenKind::Test)
-                | Some(TokenKind::Module)
-        ) || self.using_statement_ahead()
+        self.block_starter().is_some()
     }
 
     /// Accounts for one more level of block nesting.
@@ -1004,13 +1074,28 @@ impl Parser {
         })
     }
 
+    /// The source lines on which the statement dispatcher read a terse
+    /// `let`/`ret` statement alias, in the order it read them.
+    ///
+    /// The AST cannot answer this — `let x = 1` and `set x to 1` build the same
+    /// node — so the terse arms record the line as they take it. The stage-2
+    /// corpus guard uses this to classify a source by its statement shape
+    /// rather than the first word of a line.
+    pub fn terse_alias_lines(&self) -> &[usize] {
+        &self.terse_alias_lines
+    }
+
     fn parse_statement(&mut self) -> Result<Option<Stmt>> {
         let opened_block = self.opens_block();
+        let starter = self.block_starter();
         if opened_block {
             self.enter_block()?;
         }
 
-        let result = self.parse_statement_inner();
+        let result = match starter {
+            Some(starter) => self.parse_block_statement_inner(starter),
+            None => self.parse_statement_inner(),
+        };
 
         // Expression nesting is counted per statement, so one long expression
         // cannot spend the budget of the next one.
@@ -1023,6 +1108,52 @@ impl Parser {
         result
     }
 
+    /// Dispatches a statement that opens a `... end` block.
+    ///
+    /// A block body is parsed by calling back into [`Parser::parse_statement`],
+    /// so each nested block is one frame of parser stack. `parse_statement_inner`
+    /// carries the temporaries of every statement arm and is large in an
+    /// unoptimised build; routing block starters through this small dispatcher
+    /// keeps the recursive path off that frame, so a chain at
+    /// [`MAX_BLOCK_DEPTH`] stays inside a 2 MiB test thread stack instead of
+    /// overflowing it before the depth check can report the limit.
+    fn parse_block_statement_inner(&mut self, starter: BlockStarter) -> Result<Option<Stmt>> {
+        let span = self.span();
+        let stmt = match starter {
+            BlockStarter::If => self.parse_if()?,
+            BlockStarter::Unless => self.parse_unless()?,
+            BlockStarter::For => self.parse_for()?,
+            BlockStarter::Repeat => self.parse_repeat()?,
+            BlockStarter::While => self.parse_while()?,
+            BlockStarter::To => self.parse_function()?,
+            BlockStarter::Object => self.parse_object()?,
+            BlockStarter::Try => self.parse_try()?,
+            BlockStarter::Test => self.parse_test()?,
+            BlockStarter::Module => self.parse_module()?,
+            BlockStarter::Using => Some(self.parse_using()?),
+            BlockStarter::When => Some(self.parse_when()?),
+            BlockStarter::LruCache => Some(self.parse_cached_function()?),
+        };
+        Ok(self.wrap_statement(span, stmt))
+    }
+
+    /// Wraps a parsed statement in its source span, extending the span over a
+    /// `module` declaration's closing `end`.
+    fn wrap_statement(&self, span: Span, stmt: Option<Statement>) -> Option<Stmt> {
+        let span = match &stmt {
+            Some(Statement::Module { .. }) => match self
+                .pos
+                .checked_sub(1)
+                .and_then(|index| self.tokens.get(index))
+            {
+                Some(last) => Span::between(span.line, span.column, last.end_line, last.end_column),
+                None => span,
+            },
+            _ => span,
+        };
+        stmt.map(|statement| Stmt { span, statement })
+    }
+
     fn parse_statement_inner(&mut self) -> Result<Option<Stmt>> {
         let span = self.span();
         let token = match self.current() {
@@ -1030,30 +1161,27 @@ impl Parser {
             None => return Ok(None),
         };
 
-        if self.lru_cache_declaration_ahead() {
-            return self.parse_cached_function();
-        }
-
-        // `when` is not a reserved word: it is read as the head of a `when`
-        // statement only where a statement may begin and only when an
-        // expression follows it. `when + 1` and `set when to 5` therefore keep
-        // reading `when` as the ordinary name it has always been.
-        if self.when_statement_ahead() {
-            let statement = self.parse_when()?;
-            return Ok(Some(Stmt { span, statement }));
-        }
-
-        // `using` is contextual for the same reason: `set using to 5` and
-        // `say using` keep reading the ordinary name. It opens a block only
-        // when a statement begins with `using`, the expression before `as` is
-        // on the statement's line, and `as` is written at the top level of
-        // that expression.
-        if self.using_statement_ahead() {
-            let statement = self.parse_using()?;
-            return Ok(Some(Stmt { span, statement }));
-        }
-
+        // The block-opening forms — `if`, `unless`, `for`, `repeat`, `while`,
+        // `to`, `object`, `try`, `test`, `module`, the contextual `using` and
+        // `when`, and the contextual `lru_cache` decorator — are dispatched by
+        // `parse_block_statement_inner` after `opens_block` (`block_starter`)
+        // has counted the nesting level. They are deliberately absent here so
+        // the block dispatcher is the only arm table for them.
         let stmt: Option<Statement> = match &token.kind {
+            // Terse aliases are read positionally rather than reserved in
+            // `KEYWORDS`. `let` and `ret` are ordinary identifiers everywhere
+            // else, so an existing program that names a variable `let` or
+            // `ret` keeps working; only the statement shapes `let name = …`
+            // and `ret [expr]` are the compact spelling. The English forms
+            // (`set … to`, `give back`) are untouched.
+            TokenKind::Identifier(word) if word == "let" && self.terse_let_ahead() => {
+                self.terse_alias_lines.push(token.line);
+                self.parse_terse_set()?
+            }
+            TokenKind::Identifier(word) if word == "ret" && self.terse_ret_ahead() => {
+                self.terse_alias_lines.push(token.line);
+                self.parse_terse_ret()?
+            }
             TokenKind::Say => {
                 self.advance();
                 let expr = self.parse_expression()?;
@@ -1066,13 +1194,7 @@ impl Parser {
             }
             TokenKind::Set => self.parse_set()?,
             TokenKind::Constant => self.parse_constant()?,
-            TokenKind::Module => self.parse_module()?,
             TokenKind::Export => self.parse_export()?,
-            TokenKind::If => self.parse_if()?,
-            TokenKind::Unless => self.parse_unless()?,
-            TokenKind::For => self.parse_for()?,
-            TokenKind::Repeat => self.parse_repeat()?,
-            TokenKind::While => self.parse_while()?,
             TokenKind::Break => {
                 self.advance();
                 Some(Statement::Break)
@@ -1126,10 +1248,6 @@ impl Parser {
                 };
                 Some(Statement::GiveBack(expr))
             }
-            TokenKind::To => self.parse_function()?,
-            TokenKind::Object => self.parse_object()?,
-            TokenKind::Try => self.parse_try()?,
-            TokenKind::Test => self.parse_test()?,
             TokenKind::Expect => self.parse_expect()?,
             TokenKind::Import => {
                 self.advance();
@@ -1219,19 +1337,393 @@ impl Parser {
         // A module declaration spans from its `module` keyword to the `end`
         // that closes it. The bundler needs that closing line to place an
         // import after the declaration, once it has run, rather than before it.
-        let span = match &stmt {
-            Some(Statement::Module { .. }) => match self
-                .pos
-                .checked_sub(1)
-                .and_then(|index| self.tokens.get(index))
+        Ok(self.wrap_statement(span, stmt))
+    }
+
+    /// Whether the statement at the cursor is the terse assignment
+    /// `let <name> = <value>` (or its field/multiple-target forms).
+    ///
+    /// `let` is not a reserved word: a program may still name a variable
+    /// `let`. Only `let` followed on the same line by a target name is the
+    /// alias, which is also the shape whose mixed spelling (`let x to 1`) has
+    /// to be reported rather than silently split into two statements.
+    ///
+    /// The word `at` is the one target name that is also an operator, so it
+    /// needs the same disambiguation [`Parser::terse_ret_ahead`] gives it:
+    /// `let at 0` and `let at at` are the index expression on the variable
+    /// `let` (the exact mirror of `ret at 0`), while `let at = 5` — whose `at`
+    /// has no operand after it — is still the assignment to the variable `at`.
+    /// Reading `let at 0` as an assignment rejected previously-accepted input
+    /// with `Expected '=' after the name in a \`let\` assignment`.
+    fn terse_let_ahead(&self) -> bool {
+        if !self.is_word_ahead(0, "let") {
+            return false;
+        }
+        let Some(first) = self.current() else {
+            return false;
+        };
+        let Some(next) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        if next.line != first.line {
+            return false;
+        }
+        match &next.kind {
+            TokenKind::Identifier(word) if word == "at" => {
+                let after = self.tokens.get(self.pos + 2);
+                !after.is_some_and(|operand| {
+                    operand.line == next.line
+                        && Self::kind_starts_operand(&operand.kind)
+                        // `to` is in the operand table for function literals
+                        // and ranges, but after `let at` it can only be the
+                        // mixed spelling `let at to 1`, which must keep its
+                        // "cannot be mixed" diagnostic rather than be read as
+                        // an index operand.
+                        && operand.kind != TokenKind::To
+                })
+            }
+            TokenKind::Identifier(_) | TokenKind::This => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the statement at the cursor is the terse return `ret [expr]`.
+    ///
+    /// A `ret` that continues as a property read, a call/index, an `at` index
+    /// or a binary expression (`ret.x`, `ret(1)`, `ret[0]`, `ret at 0`,
+    /// `ret - 1`, `ret = 1`, `ret is 5`, `ret + 1`) is still the ordinary
+    /// variable or function named `ret`, so those shapes are left to the
+    /// expression parser. Everything else at a statement start is the compact
+    /// `give back` spelling. Unary `-` and `!`/`not` are return operands: a
+    /// negative result is the shape `ret -1` a terse writer reaches for most.
+    fn terse_ret_ahead(&self) -> bool {
+        if !self.is_word_ahead(0, "ret") {
+            return false;
+        }
+        let Some(first) = self.current() else {
+            return false;
+        };
+        let Some(next) = self.tokens.get(self.pos + 1) else {
+            return true;
+        };
+        if next.line != first.line {
+            return true;
+        }
+        match &next.kind {
+            TokenKind::Equal
+            | TokenKind::NotEqual
+            | TokenKind::Dot
+            | TokenKind::Less
+            | TokenKind::LessEqual
+            | TokenKind::Greater
+            | TokenKind::GreaterEqual
+            | TokenKind::Plus
+            | TokenKind::Star
+            | TokenKind::Slash
+            | TokenKind::Mod
+            | TokenKind::And
+            | TokenKind::Or
+            | TokenKind::Is
+            | TokenKind::In => false,
+            // `ret -1` / `ret -x` is a unary negative return when the `-` is
+            // separated from `ret` and attached to its operand; `ret - 1` and
+            // `ret-1` keep parsing as subtraction from the variable `ret`.
+            TokenKind::Minus => {
+                let separate_before = next.column > first.end_column;
+                let attached_after = self.tokens.get(self.pos + 2).is_some_and(|operand| {
+                    operand.line == next.line && operand.column == next.end_column
+                });
+                separate_before && attached_after
+            }
+            // A call or bracket index written tight against `ret` is a
+            // postfix expression on the variable; separated, `(expr)` and
+            // `[items]` are the returned expression and list literal.
+            TokenKind::LeftParen | TokenKind::LeftBracket => next.column != first.end_column,
+            TokenKind::Identifier(word) if word == "at" => {
+                // `ret at 0` is indexing the variable `ret`; without an
+                // operand on the same line, `ret at` returns the variable `at`.
+                // `to` is in the operand table for function literals and
+                // ranges, but after `ret at` it is not an index operand, the
+                // same exclusion the mirrored `let` guard makes for `let at
+                // to 1`.
+                !self.tokens.get(self.pos + 2).is_some_and(|operand| {
+                    operand.line == next.line
+                        && Self::kind_starts_operand(&operand.kind)
+                        && operand.kind != TokenKind::To
+                })
+            }
+            _ => true,
+        }
+    }
+
+    /// Consumes the single `=` separator of a terse assignment.
+    ///
+    /// `==` is a single `TokenKind::Equal` token too, so its width is what
+    /// tells the assignment `=` from the equality spelling: accepting `==`
+    /// here would turn `let x == 1` into an assignment to 1. A `to` separator
+    /// is refused with the mixed-form diagnostic rather than parsed as a
+    /// second statement.
+    fn expect_terse_equal(&mut self) -> Result<()> {
+        let Some(token) = self.current().cloned() else {
+            return Err(Error::Parser(
+                "Expected '=' after the name in a `let` assignment".to_string(),
+                self.span(),
+            ));
+        };
+        match token.kind {
+            TokenKind::Equal
+                if token.line == token.end_line
+                    && token.end_column.saturating_sub(token.column) < 2 =>
             {
-                Some(last) => Span::between(span.line, span.column, last.end_line, last.end_column),
-                None => span,
-            },
-            _ => span,
+                self.advance();
+                Ok(())
+            }
+            TokenKind::Equal => Err(Error::Parser(
+                "A `let` assignment uses one '='; '==' compares for equality".to_string(),
+                token.span(),
+            )),
+            TokenKind::To | TokenKind::Is | TokenKind::NotEqual => Err(Error::Parser(
+                format!(
+                    "A `let` assignment uses '=' not {}; `set ... to` is the English form, \
+                     and the two styles cannot be mixed",
+                    token_spelling(&token)
+                ),
+                token.span(),
+            )),
+            _ => Err(Error::Parser(
+                format!(
+                    "Expected '=' after the name in a `let` assignment, found {}",
+                    token_spelling(&token)
+                ),
+                token.span(),
+            )),
+        }
+    }
+
+    /// Consumes the English `to` of `set ... to` / `constant ... to`, naming
+    /// a terse delimiter written in its place as the mixed-style mistake it is.
+    fn expect_english_assignment_to(&mut self, head: &str) -> Result<()> {
+        if let Some(token) = self.current() {
+            if matches!(
+                token.kind,
+                TokenKind::Equal | TokenKind::NotEqual | TokenKind::Is
+            ) {
+                return Err(Error::Parser(
+                    format!(
+                        "`{head} ... to` uses 'to', not {}; `let ... =` is the terse form, \
+                         and the two styles cannot be mixed",
+                        token_spelling(token)
+                    ),
+                    token.span(),
+                ));
+            }
+        }
+        self.expect(&TokenKind::To)?;
+        Ok(())
+    }
+
+    /// Parses `let x = value`, `let a, b = x, y` and `let obj.field = value`
+    /// into the same statements `set ... to` builds.
+    fn parse_terse_set(&mut self) -> Result<Option<Statement>> {
+        self.advance(); // consume 'let'
+
+        let name_span = self.span();
+        let name_is_this = matches!(
+            self.current(),
+            Some(Token {
+                kind: TokenKind::This,
+                ..
+            })
+        );
+        let name = match self.current() {
+            Some(Token {
+                kind: TokenKind::Identifier(name),
+                ..
+            }) => {
+                let n = name.clone();
+                self.advance();
+                n
+            }
+            Some(Token {
+                kind: TokenKind::This,
+                ..
+            }) => {
+                self.advance();
+                "this".to_string()
+            }
+            _ => {
+                return Err(Error::Parser(
+                    expected_name("variable name", self.current()),
+                    self.span(),
+                ))
+            }
         };
 
-        Ok(stmt.map(|statement| Stmt { span, statement }))
+        if let Some(Token {
+            kind: TokenKind::Dot,
+            ..
+        }) = self.current()
+        {
+            self.advance();
+            let property = match self.current() {
+                Some(Token {
+                    kind: TokenKind::Identifier(prop),
+                    ..
+                }) => {
+                    let p = prop.clone();
+                    self.advance();
+                    p
+                }
+                _ => {
+                    return Err(Error::Parser(
+                        expected_name("property name", self.current()),
+                        self.span(),
+                    ))
+                }
+            };
+            self.expect_terse_equal()?;
+            let value = self.parse_expression()?;
+            return Ok(Some(Statement::SetProperty {
+                object: name,
+                property,
+                value,
+            }));
+        }
+
+        if let Some(Token {
+            kind: TokenKind::Comma,
+            ..
+        }) = self.current()
+        {
+            if name_is_this {
+                return Err(Error::Parser(
+                    "`let this` cannot be one of several targets; \
+                     `let this = value` takes a single value"
+                        .to_string(),
+                    name_span,
+                ));
+            }
+            let mut names = vec![name];
+            let mut name_spans = vec![name_span];
+            let mut last_comma = self.span();
+            while let Some(Token {
+                kind: TokenKind::Comma,
+                ..
+            }) = self.current()
+            {
+                last_comma = self.span();
+                self.advance();
+                match self.current() {
+                    Some(Token {
+                        kind: TokenKind::Identifier(name),
+                        ..
+                    }) => {
+                        let n = name.clone();
+                        let span = self.span();
+                        self.advance();
+                        names.push(n);
+                        name_spans.push(span);
+                    }
+                    _ => {
+                        return Err(Error::Parser(
+                            expected_name("variable name", self.current()),
+                            self.span(),
+                        ))
+                    }
+                }
+            }
+
+            self.expect_terse_equal()?;
+            let mut values = vec![self.parse_expression()?];
+            while let Some(Token {
+                kind: TokenKind::Comma,
+                ..
+            }) = self.current()
+            {
+                last_comma = self.span();
+                self.advance();
+                values.push(self.parse_expression()?);
+            }
+
+            if names.len() != values.len() {
+                return Err(Error::Parser(
+                    format!(
+                        "Multiple assignment has {} names but {} values",
+                        names.len(),
+                        values.len()
+                    ),
+                    last_comma,
+                ));
+            }
+
+            let mut seen = std::collections::HashSet::new();
+            for (name, span) in names.iter().zip(&name_spans) {
+                if !seen.insert(name) {
+                    return Err(Error::Parser(
+                        format!("Multiple assignment declares '{}' more than once", name),
+                        *span,
+                    ));
+                }
+            }
+
+            return Ok(Some(Statement::SetMultiple { names, values }));
+        }
+
+        self.expect_terse_equal()?;
+        let value = self.parse_expression()?;
+
+        if let Some(Token {
+            kind: TokenKind::Comma,
+            ..
+        }) = self.current()
+        {
+            let mut values = 1;
+            let mut last_comma = self.span();
+            while let Some(Token {
+                kind: TokenKind::Comma,
+                ..
+            }) = self.current()
+            {
+                last_comma = self.span();
+                self.advance();
+                self.parse_expression()?;
+                values += 1;
+            }
+            return Err(Error::Parser(
+                format!("A let with 1 name cannot take {values} values"),
+                last_comma,
+            ));
+        }
+
+        Ok(Some(Statement::Set { name, value }))
+    }
+
+    /// Parses `ret [expr]` into the same [`Statement::GiveBack`] that
+    /// `give back [expr]` builds.
+    ///
+    /// The operand must start on the same line as `ret`, mirroring the
+    /// decision [`Parser::terse_ret_ahead`] already made: a `ret` whose next
+    /// token is on a later line is the bare return, so the next line stays its
+    /// own statement. The lexer's `Newline` tokens keep a real file's lines
+    /// apart on their own, but the lookahead's answer and this parser's must
+    /// not be two different rules: the terse formatter writes
+    /// `GiveBack(None)` as `ret` and `Set` as `let … = …`, and `let` is an
+    /// ordinary identifier that a return would otherwise take as its operand.
+    fn parse_terse_ret(&mut self) -> Result<Option<Statement>> {
+        let ret_line = self.current().map(|token| token.line);
+        self.advance(); // consume 'ret'
+        let starts_operand = match (ret_line, self.current()) {
+            (Some(line), Some(token)) => {
+                token.line == line && Self::kind_starts_expression(&token.kind)
+            }
+            _ => false,
+        };
+        let expr = if starts_operand {
+            Some(self.parse_expression()?)
+        } else {
+            None
+        };
+        Ok(Some(Statement::GiveBack(expr)))
     }
 
     fn parse_set(&mut self) -> Result<Option<Statement>> {
@@ -1298,7 +1790,7 @@ impl Parser {
                 }
             };
 
-            self.expect(&TokenKind::To)?;
+            self.expect_english_assignment_to("set")?;
             let value = self.parse_expression()?;
 
             return Ok(Some(Statement::SetProperty {
@@ -1349,7 +1841,7 @@ impl Parser {
                 }
             }
 
-            self.expect(&TokenKind::To)?;
+            self.expect_english_assignment_to("set")?;
             let mut values = vec![self.parse_expression()?];
             while let Some(Token {
                 kind: TokenKind::Comma,
@@ -1395,7 +1887,7 @@ impl Parser {
             });
         }
 
-        self.expect(&TokenKind::To)?;
+        self.expect_english_assignment_to("set")?;
         let value = self.parse_expression()?;
 
         // A comma here means more right-hand sides were written than the one
@@ -1461,7 +1953,7 @@ impl Parser {
             });
         }
 
-        self.expect(&TokenKind::To)?;
+        self.expect_english_assignment_to("constant")?;
         let value = self.parse_expression()?;
 
         Ok(Some(Statement::Constant { name, value }))
@@ -2377,7 +2869,11 @@ impl Parser {
     /// recognised. The capacity is a positive whole number; a cache of zero
     /// can never answer from memory, so it is refused rather than accepted as
     /// a decorator that silently does nothing.
-    fn parse_cached_function(&mut self) -> Result<Option<Stmt>> {
+    ///
+    /// `parse_statement` has already spent one level of the block budget for
+    /// this statement through [`Parser::block_starter`], just as it does for
+    /// `to`; the decorator must not spend a second one.
+    fn parse_cached_function(&mut self) -> Result<Statement> {
         let span = self.span();
         self.advance(); // consume 'lru_cache'
 
@@ -2425,7 +2921,6 @@ impl Parser {
         };
 
         self.expect(&TokenKind::To)?;
-        self.enter_block()?;
         let is_method = matches!(
             self.current().map(|token| &token.kind),
             Some(TokenKind::Can)
@@ -2433,9 +2928,7 @@ impl Parser {
         if is_method {
             self.advance(); // consume 'can'
         }
-        let parsed = self.parse_callable(Some(span));
-        self.leave_block();
-        let (name, params, body) = parsed?;
+        let (name, params, body) = self.parse_callable(Some(span))?;
         let statement = if is_method {
             Statement::Method {
                 name,
@@ -2452,7 +2945,7 @@ impl Parser {
                 cache: Some(capacity),
             }
         };
-        Ok(Some(Stmt { span, statement }))
+        Ok(statement)
     }
 
     /// Parses a method declaration inside an `object` body: either the
@@ -3297,7 +3790,21 @@ impl Parser {
     /// expect `<actual>` to be `<expected>`
     /// expect `<actual>` to `<expected>`
     fn parse_expect(&mut self) -> Result<Option<Statement>> {
+        Ok(Some(Statement::Expr(self.parse_expect_expression()?)))
+    }
+
+    /// Reads one `expect … to [be] …` expression.
+    ///
+    /// `expect` is an expression as well as a statement shape: `give back
+    /// expect …` and the terse formatter's `ret expect …` both return the
+    /// comparison, and a program can use the value it answers (`nothing` when
+    /// the assertion holds). It fails the run on a mismatch, like the statement
+    /// spelling. The nesting budget covers the recursive operand reads so a
+    /// pathological `expect expect …` is a diagnostic rather than a stack
+    /// overflow.
+    fn parse_expect_expression(&mut self) -> Result<Expr> {
         self.advance(); // consume 'expect'
+        self.enter_nesting()?;
 
         let actual = self.parse_expression()?;
         self.expect(&TokenKind::To)?;
@@ -3313,11 +3820,12 @@ impl Parser {
         }
 
         let expected = self.parse_expression()?;
+        self.leave_nesting(1);
 
-        Ok(Some(Statement::Expr(Expr::Expect {
+        Ok(Expr::Expect {
             actual: Box::new(actual),
             expected: Box::new(expected),
-        })))
+        })
     }
 
     fn is_expression_start(&self) -> bool {
@@ -3352,6 +3860,10 @@ impl Parser {
             // below exists to prevent.
             | TokenKind::This
             | TokenKind::To => true,
+            // `expect … to be …` is an expression in its own right, so a
+            // returned expression may begin with one (`give back expect 1 to be
+            // 2`, the terse formatter's `ret expect …`) and a statement may too.
+            TokenKind::Expect => true,
             // `might fail f()` is an expression in its own right, so a
             // statement may begin with one and an argument list may hold one.
             TokenKind::MightFail => true,
@@ -4181,6 +4693,11 @@ impl Parser {
                 self.advance();
                 Ok(Expr::Nothing)
             }
+            // `expect … to be …` returns `nothing` on success and fails the
+            // run on a mismatch. It is a primary so a returned expectation
+            // (`give back expect …`, `ret expect …`) parses as one expression
+            // rather than a valueless return followed by a separate assertion.
+            TokenKind::Expect => self.parse_expect_expression(),
             TokenKind::Identifier(name) => {
                 // `length of x` — SPEC.md § List Operations writes it as the
                 // length form, and it did not work: `of` is an ordinary
@@ -4581,6 +5098,31 @@ fn written_word(token: &Token) -> Option<&str> {
     }
 }
 
+/// How to name a token in a diagnostic about a delimiter: its written word
+/// when it came from one, and its symbol spelling otherwise.
+fn token_spelling(token: &Token) -> String {
+    match written_word(token) {
+        Some(word) => format!("'{}'", word),
+        None => match token.kind {
+            TokenKind::Equal => {
+                if token.end_line == token.line
+                    && token.end_column.saturating_sub(token.column) == 2
+                {
+                    "'=='".to_string()
+                } else {
+                    "'='".to_string()
+                }
+            }
+            TokenKind::NotEqual => "'!='".to_string(),
+            TokenKind::Less => "'<'".to_string(),
+            TokenKind::LessEqual => "'<='".to_string(),
+            TokenKind::Greater => "'>'".to_string(),
+            TokenKind::GreaterEqual => "'>='".to_string(),
+            _ => format!("{:?}", token.kind),
+        },
+    }
+}
+
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     let mut parser = Parser::new(tokens);
     parser.parse()
@@ -4640,9 +5182,11 @@ pub(crate) fn unmatched_opens(chars: &[char]) -> Vec<bool> {
 /// statement is — `to` opens a function body there and is a range bound in
 /// `for each i from 1 to 10`. Counting from the token stream alone has no such
 /// context, so it is only right where a statement can begin; see
-/// [`open_block_depth`]. Both tables answer the same question for every other
-/// block form, `module` included: it is a block wherever it can begin a
-/// statement.
+/// [`open_block_depth`]. Both tables answer the same question for every
+/// keyword block form, `module` included: it is a block wherever it can begin a
+/// statement. The contextual block forms (`using`, `when` and the `lru_cache`
+/// decorator) are recognised in [`open_block_depth`] by their own lookahead
+/// arms, mirroring the parser's shape checks.
 fn opens_block_at_statement_start(kind: &TokenKind) -> bool {
     matches!(
         kind,
@@ -4723,6 +5267,13 @@ pub fn open_block_depth(tokens: &[Token]) -> i32 {
                 depth += 1;
                 at_statement_start = false;
             }
+            // `when` is contextual too: a statement starting with `when` and
+            // followed by an expression opens a `when ... matches` block waiting
+            // for its `end`, matching `Parser::when_statement_ahead`.
+            _ if at_statement_start && when_statement_ahead_at(tokens, index) => {
+                depth += 1;
+                at_statement_start = false;
+            }
             kind if at_statement_start && opens_block_at_statement_start(kind) => {
                 let arm_of_else =
                     preceded_by_else == Some(tokens[index].line) && matches!(kind, TokenKind::If);
@@ -4777,6 +5328,24 @@ fn using_statement_ahead_at(tokens: &[Token], start: usize) -> bool {
         index += 1;
     }
     false
+}
+
+/// Whether the tokens from `start` open a `when <value> matches ...` block.
+///
+/// The token-stream counterpart of [`Parser::when_statement_ahead`], used by
+/// [`open_block_depth`] to recognise a contextual `when` statement: the word at
+/// a statement start followed by a token that can begin an expression.
+fn when_statement_ahead_at(tokens: &[Token], start: usize) -> bool {
+    if !matches!(
+        tokens.get(start).map(|token| &token.kind),
+        Some(TokenKind::Identifier(word)) if word == "when"
+    ) {
+        return false;
+    }
+    matches!(
+        tokens.get(start + 1).map(|token| &token.kind),
+        Some(kind) if Parser::kind_starts_expression(kind)
+    )
 }
 
 /// Whether the tokens from `start` are the `lru_cache` decorator of a `to`
@@ -4885,6 +5454,8 @@ mod tests {
             "try",
             "test \"a name\"",
             "module Math",
+            "using x as y then",
+            "when 1 matches x then",
         ];
 
         for opener in openers {
@@ -4956,6 +5527,33 @@ mod tests {
         assert_eq!(depth_of("if x then\nelse\nif y then\nend\nend"), 0);
     }
 
+    /// `when` is contextual, but at a statement start it opens a block just
+    /// like `if`, and every `matches`/`otherwise` arm shares its one `end`.
+    #[test]
+    fn edge_open_block_depth_counts_a_when_block_once_for_all_its_arms() {
+        assert_eq!(depth_of("when 1 matches x then"), 1);
+        assert_eq!(
+            depth_of("when 1 matches x then\n  say x\n  matches 2 then\n  say 2\n  end"),
+            0,
+            "the arms share the one block and its one end"
+        );
+        assert_eq!(
+            depth_of("when 1 matches x then\n  say x"),
+            1,
+            "a when whose end has not been typed yet is still open"
+        );
+        assert_eq!(
+            depth_of("set when to 1"),
+            0,
+            "a variable named when opens nothing"
+        );
+        assert_eq!(
+            depth_of("when + 1"),
+            0,
+            "when followed by an operator is the ordinary variable, not a block"
+        );
+    }
+
     #[test]
     fn open_block_depth_counts_nested_blocks() {
         assert_eq!(
@@ -5023,6 +5621,9 @@ mod tests {
             "try",
             "test \"a name\"",
             "module Math",
+            "using x as y then",
+            "when 1 matches x then",
+            "lru_cache(1) to cached()",
         ] {
             let mut source = String::new();
             for index in 0..past_budget {
@@ -5514,6 +6115,57 @@ mod tests {
                 Statement::GiveBack(Some(_))
             ),
             "`back 5` is a valued return of its own"
+        );
+    }
+
+    /// The terse return reads its operand only from the line the `ret` is on.
+    ///
+    /// [`Parser::terse_ret_ahead`] makes that decision, and
+    /// [`Parser::parse_terse_ret`] has to reach the same one. The lexer puts a
+    /// `Newline` token between the lines, so a real file cannot show the
+    /// difference; a token stream with the newlines removed leaves only the
+    /// line numbers to say that `x` on the next line is a separate statement.
+    /// A `ret` that read across that boundary swallowed the statement, and
+    /// `ret` followed by `let x = 1` — the shape the terse formatter writes —
+    /// lost the assignment to a return of the variable `let`.
+    #[test]
+    fn edge_terse_ret_reads_an_operand_only_from_its_own_line() {
+        let stream = |tokens: Vec<Token>| {
+            let mut parser = Parser::new(tokens);
+            parser.parse().expect("the synthetic stream should parse")
+        };
+
+        let across_lines = stream(vec![
+            Token::new(TokenKind::Identifier("ret".to_string()), 1, 1),
+            Token::new(TokenKind::Identifier("x".to_string()), 2, 1),
+            Token::new(TokenKind::Eof, 3, 1),
+        ]);
+        assert_eq!(
+            across_lines.statements.len(),
+            2,
+            "a `ret` whose operand is on the next line is a bare return plus a \
+             separate statement"
+        );
+        assert!(
+            matches!(
+                &across_lines.statements[0].statement,
+                Statement::GiveBack(None)
+            ),
+            "`ret` on its own line returns nothing"
+        );
+
+        let same_line = stream(vec![
+            Token::new(TokenKind::Identifier("ret".to_string()), 1, 1),
+            Token::new(TokenKind::Number(5.0), 1, 5),
+            Token::new(TokenKind::Eof, 2, 1),
+        ]);
+        assert_eq!(same_line.statements.len(), 1, "`ret 5` is one statement");
+        assert!(
+            matches!(
+                &same_line.statements[0].statement,
+                Statement::GiveBack(Some(_))
+            ),
+            "an operand on the `ret` line is the returned expression"
         );
     }
 
