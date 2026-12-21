@@ -207,8 +207,21 @@ fn both_refuse(source: &str, needle: &str) {
     }
 }
 
+/// Serialises the tests in this binary.
+///
+/// The cycle collector is process-global: every collection walks the live
+/// registry of every thread. When several tests in this binary hold 20,000-deep
+/// value graphs at once, each collection scans all of them and the run becomes
+/// quadratic (over eight minutes instead of under two seconds). The lock does
+/// not change what any test asserts; it keeps one large graph alive at a time.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn edge_identical_self_cycles_compare_equal() {
+    let _serial = serial();
     let left = self_cycle_holding(Value::Number(1.0));
     let right = self_cycle_holding(Value::Number(1.0));
 
@@ -224,6 +237,7 @@ fn edge_identical_self_cycles_compare_equal() {
 
 #[test]
 fn edge_differing_cycles_compare_unequal() {
+    let _serial = serial();
     let one = self_cycle_holding(Value::Number(1.0));
     let two = self_cycle_holding(Value::Number(2.0));
     assert!(
@@ -243,6 +257,7 @@ fn edge_differing_cycles_compare_unequal() {
 
 #[test]
 fn edge_direct_record_cycle_compares_without_overflow() {
+    let _serial = serial();
     let left = direct_cycle_holding(Value::Number(1.0));
     let same = direct_cycle_holding(Value::Number(1.0));
     let different = direct_cycle_holding(Value::Number(2.0));
@@ -263,6 +278,7 @@ fn edge_direct_record_cycle_compares_without_overflow() {
 
 #[test]
 fn edge_cyclic_object_and_list_compare_without_overflow() {
+    let _serial = serial();
     let object = cyclic_object_holding(Value::Number(1.0));
     let same_object = cyclic_object_holding(Value::Number(1.0));
     let different_object = cyclic_object_holding(Value::Number(2.0));
@@ -298,6 +314,7 @@ fn edge_cyclic_object_and_list_compare_without_overflow() {
 
 #[test]
 fn edge_deeply_nested_lists_compare_without_stack_overflow() {
+    let _serial = serial();
     let depth = 20_000;
     let left = nested_lists(depth, Value::Number(1.0));
     let right = nested_lists(depth, Value::Number(1.0));
@@ -321,6 +338,7 @@ fn edge_deeply_nested_lists_compare_without_stack_overflow() {
 
 #[test]
 fn edge_deep_lists_compare_through_is_and_in_on_both_engines() {
+    let _serial = serial();
     let depth = 20_000;
     // The loop builds both chains; `is` and `is in` run while they are live,
     // then reassigning each binding to `nothing` lets the language drop the
@@ -363,6 +381,7 @@ set y to nothing
 
 #[test]
 fn edge_record_field_order_does_not_affect_equality() {
+    let _serial = serial();
     let mut first = Value::record(Fields::new());
     assert!(first.set_field("a", Value::Number(1.0)));
     assert!(first.set_field("b", Value::Number(2.0)));
@@ -379,6 +398,7 @@ fn edge_record_field_order_does_not_affect_equality() {
 
 #[test]
 fn edge_non_finite_numbers_are_refused_on_both_engines() {
+    let _serial = serial();
     assert!(
         Value::number(f64::NAN, Span::new(1, 1)).is_err(),
         "a NaN must not be constructible as a value"
@@ -400,6 +420,7 @@ fn edge_non_finite_numbers_are_refused_on_both_engines() {
 
 #[test]
 fn edge_negative_zero_equals_positive_zero() {
+    let _serial = serial();
     let negative = Value::number(-0.0, Span::new(1, 1)).expect("-0.0 is finite");
     let positive = Value::number(0.0, Span::new(1, 1)).expect("0.0 is finite");
     assert!(
@@ -419,6 +440,7 @@ fn edge_negative_zero_equals_positive_zero() {
 /// subset equal to its superset.
 #[test]
 fn edge_function_capture_scope_length_decides_equality() {
+    let _serial = serial();
     let mut one = Fields::new();
     one.insert("a".to_string(), Value::Number(1.0));
     let mut two = Fields::new();
@@ -448,6 +470,7 @@ fn edge_function_capture_scope_length_decides_equality() {
 /// different sizes answer `no` to `is` on both engines.
 #[test]
 fn edge_same_named_closures_over_different_scope_sizes_are_unequal() {
+    let _serial = serial();
     let source = "\
 to build(flag)
     if flag then
@@ -487,6 +510,7 @@ f is g
 /// scalar comparison allocates no work buffers either.
 #[test]
 fn edge_identity_comparisons_allocate_no_work_buffers() {
+    let _serial = serial();
     let record = Value::record(Fields::new());
     let same_record = record.clone();
     let list = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
@@ -520,6 +544,7 @@ fn edge_identity_comparisons_allocate_no_work_buffers() {
 /// through one recursive `Drop` frame per level.
 #[test]
 fn edge_deep_chains_drop_without_stack_overflow() {
+    let _serial = serial();
     drop(nested_lists(50_000, Value::Number(1.0)));
 
     // Lists longer than the inline capacity route through the heap `Vec`
@@ -549,6 +574,7 @@ fn edge_deep_chains_drop_without_stack_overflow() {
 /// the drop run rather than dismantling the chain by walking down it.
 #[test]
 fn edge_language_drops_a_deep_chain_when_the_binding_is_reassigned() {
+    let _serial = serial();
     let depth = 20_000;
     let source = format!(
         "\
@@ -572,4 +598,95 @@ x is nothing
             "{engine} must finish after the binding releases the deep chain"
         );
     }
+}
+
+/// A cycle around `nothing` has no scalar leaf to differ on, so its equality is
+/// decided by the container structure alone: identical empty cycles compare
+/// equal, and an empty cycle is not equal to one holding a value.
+#[test]
+fn edge_identical_empty_cycles_compare_equal() {
+    let _serial = serial();
+    let empty_record = direct_cycle_holding(Value::Nothing());
+    let record_twin = direct_cycle_holding(Value::Nothing());
+    assert!(
+        empty_record == empty_record,
+        "a record cycle around nothing must equal itself"
+    );
+    assert!(
+        empty_record == record_twin,
+        "two separately built record cycles around nothing must be equal"
+    );
+
+    let empty_object = cyclic_object_holding(Value::Nothing());
+    let object_twin = cyclic_object_holding(Value::Nothing());
+    assert!(
+        empty_object == empty_object,
+        "an object cycle around nothing must equal itself"
+    );
+    assert!(
+        empty_object == object_twin,
+        "two separately built object cycles around nothing must be equal"
+    );
+
+    let filled = cyclic_object_holding(Value::Number(1.0));
+    assert!(
+        !(empty_object == filled),
+        "a cyclic object holding nothing must differ from one holding a number"
+    );
+}
+
+/// Cycles are only equal to cycles of the same container kind; a record cycle,
+/// an object cycle and a list cycle holding the same scalar are three different
+/// values.
+#[test]
+fn edge_cycles_of_different_kinds_compare_unequal() {
+    let _serial = serial();
+    let record = direct_cycle_holding(Value::Number(1.0));
+    let object = cyclic_object_holding(Value::Number(1.0));
+    let list = cyclic_list_holding(Value::Number(1.0));
+
+    assert!(
+        !(record == object),
+        "a record cycle must not equal an object cycle"
+    );
+    assert!(
+        !(record == list),
+        "a record cycle must not equal a list cycle"
+    );
+    assert!(
+        !(object == list),
+        "an object cycle must not equal a list cycle"
+    );
+
+    let other_record = direct_cycle_holding(Value::Number(2.0));
+    assert!(
+        !(record == other_record),
+        "same-kind cycles that differ at the leaf must be unequal"
+    );
+}
+
+/// `is` still refuses a mixed date/number pair after the scan has descended a
+/// deep chain on both sides; the failure is a clean error, not a stack overflow
+/// or a silent `no`.
+#[test]
+fn edge_deep_mixed_kind_equality_is_refused_on_both_engines() {
+    let _serial = serial();
+    let source = "\
+set left to time.date(2024, 1, 1)
+repeat 50 times
+    set left to [left]
+end
+set right to 5
+repeat 50 times
+    set right to [right]
+end
+set same to left is right
+same
+";
+    let result = run_source_value(source);
+    assert!(
+        result.is_err(),
+        "the tree-walker must refuse a mixed date/number pair below a deep chain"
+    );
+    both_refuse(source, "date");
 }

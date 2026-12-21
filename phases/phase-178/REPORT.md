@@ -26,11 +26,11 @@ through `Drop` until the stack was gone.
 
 | File | Lines | What |
 |---|---|---|
-| src/value.rs | +367 −38 | `PartialEq for Value` delegates to `structural_eq`, an explicit-work-list (iterative) structural comparison with a visited set of container pairs. The `Function` arm now checks each captured scope's field count through `queue_scope`, so a strict-subset scope can no longer compare equal to its superset. Shared/identical handles (inline list owner, heap list storage, `Shared::ptr_eq` fields, matching `Arc<captured>`) short-circuit before walking, and the visited set is created lazily only on the first container entry. `Value` now implements an iterative `Drop`: a last strong handle harvests its children (`SmallList` inline/heap, record/object `Fields`, function captured scopes and `LruCache` entries) onto an explicit work list, so a 20,000-deep chain is released without one recursive `Drop` frame per level. |
+| src/value.rs | +414 −46 | `PartialEq for Value` delegates to `structural_eq`, an explicit-work-list (iterative) structural comparison with a visited set of container pairs. The `Function` arm now checks each captured scope's field count through `queue_scope`, so a strict-subset scope can no longer compare equal to its superset. Shared/identical handles (inline list owner, heap list storage, `Shared::ptr_eq` fields, matching `Arc<captured>`) short-circuit before walking, and the visited set is created lazily only on the first container entry. `Value` now implements an iterative `Drop`: a last strong handle harvests its children (`SmallList` inline/heap, record/object `Fields`, function captured scopes and `LruCache` entries) onto an explicit work list, so a 20,000-deep chain is released without one recursive `Drop` frame per level. Five `src/value.rs` internal tests updated to the `ManuallyDrop` handle constructor when the work was resumed onto `main`. |
 | src/intrusive.rs | +34 −0 | `Shared::into_inner` moves the payload out when a compare-exchange claims the last strong count, leaving the header alive for any outstanding `SharedWeak` and making the iterative child harvest sound. |
-| src/runtime.rs | +648 −135 | `find_mixed_kinds` is an explicit work-list walk over list/record/object children with a visited-pair set, replacing the recursive helpers. Mismatched-length lists no longer queue every cross pair: repeated scalar kinds collapse to one representative per kind and container pairs are capped by a 2,000,000-pair budget that reports a clean `Runtime` error. `group_value_hash` is an explicit task/result-stack walk preserving exact previous hash values. `LruCache::into_entries` supports the iterative function-drop path. Internal tests cover cyclic mixed-kind refusal, 20,000-deep hash/equality agreement, a 1,000 vs 200,001 scalar tail, and the container scan limit. |
-| tests/phase_178_structural_equality_test.rs | +575 −0 | Host-built self-cycle, direct record cycle, cyclic object/list equality tests; 20,000-deep `Value` equality and both-engine `is`/`is in` tests; captured-scope length tests on host and both engines; identity-comparison allocation counter test (0 allocations); natural 20,000/50,000-deep drop tests and a language-level reassignment drop test; non-finite refusal and signed-zero tests. |
-| phases/phase-178/FINDINGS.md | updated | Records remaining cyclic hashing (`group_value_hash` still has no cycle guard), direct `PartialEq` on `FunctionValue`/`SmallList`, and other recursive walkers. Removes the deep-drop gap now fixed here. |
+| src/runtime.rs | +798 −162 | `find_mixed_kinds` is an explicit work-list walk over list/record/object children with a visited-pair set, replacing the recursive helpers. Mismatched-length lists no longer queue every cross pair: repeated scalar kinds collapse to one representative per kind, tail containers are all scanned against compatible containers of the other list, and the 2,000,000-candidate-pair budget bounds the scan, reporting a clean `Runtime` error. `group_value_hash` is an explicit task/result-stack walk preserving exact previous hash values, with an active-path cycle guard returning `HASH_CYCLE_LIMIT`. `LruCache::into_entries` supports the iterative function-drop path. Internal tests cover cyclic mixed-kind refusal, 20,000-deep hash/equality agreement, a 1,000 vs 200,001 scalar tail, the container scan limit, and same-kind tail containers with different nested mixes. |
+| tests/phase_178_structural_equality_test.rs | +692 −0 | Host-built self-cycle, direct record cycle, cyclic object/list equality tests; 20,000-deep `Value` equality and both-engine `is`/`is in` tests; captured-scope length tests on host and both engines; identity-comparison allocation counter test (0 allocations); natural 20,000/50,000-deep drop tests and a language-level reassignment drop test; non-finite refusal and signed-zero tests. A `serial()` guard keeps one large value graph alive at a time inside this binary: the process-global cycle collector walks every thread's registry, so concurrent 20,000-deep graphs made the binary take over eight minutes instead of under two seconds. |
+| phases/phase-178/FINDINGS.md | updated | Records the missing canonical cyclic hash (`group_value_hash` refuses cycles via `HASH_CYCLE_LIMIT`), direct `PartialEq` on `FunctionValue`/`SmallList`, and other recursive walkers. Removes the deep-drop gap now fixed here. |
 
 ## Tests added
 
@@ -50,11 +50,15 @@ through `Drop` until the stack was gone.
 | tests/phase_178_structural_equality_test.rs `edge_record_field_order_does_not_affect_equality` | duplicate_missing_keys: `{a:1,b:2} == {b:2,a:1}` keeps `IndexMap`'s order-insensitive rule |
 | tests/phase_178_structural_equality_test.rs `edge_non_finite_numbers_are_refused_on_both_engines` | numeric_boundary, malformed_input (asserts a failure): `Value::number` refuses `NaN`/`±infinity`; `0 / 0` and `1 / 0` are refused with an error mentioning "zero" by both engines |
 | tests/phase_178_structural_equality_test.rs `edge_negative_zero_equals_positive_zero` | numeric_boundary, empty/zero: `-0.0 == 0.0`, `0.0 == -0.0`, and `-0.0 == -0.0` |
+| tests/phase_178_structural_equality_test.rs `edge_identical_empty_cycles_compare_equal` | empty, nesting_recursion: record and object cycles around `nothing` equal themselves and twins; an empty cycle differs from one holding a number |
+| tests/phase_178_structural_equality_test.rs `edge_cycles_of_different_kinds_compare_unequal` | type_mismatch, nesting_recursion: record, object and list cycles holding the same scalar are pairwise unequal; same-kind cycles differing at the leaf are unequal |
+| tests/phase_178_structural_equality_test.rs `edge_deep_mixed_kind_equality_is_refused_on_both_engines` | type_mismatch, nesting_recursion, malformed_input (asserts a failure): `is` between 50-deep chains around a date and a number is refused with a clean error on both engines |
 | src/runtime.rs `runtime::tests::edge_mixed_kind_scan_terminates_on_a_cyclic_record` | nesting_recursion, type_mismatch (asserts a failure): scan crosses the back-edge and still finds the date/number refusal; equal cyclic records answer `yes` |
 | src/runtime.rs `runtime::tests::edge_mixed_kind_scan_terminates_on_cyclic_object_and_list` | nesting_recursion, type_mismatch (asserts a failure): decimal/number mixes below a cycle in objects and lists are refused naming both kinds |
 | src/runtime.rs `runtime::tests::edge_deep_equal_lists_hash_the_same` | resource_limit, boundary: two 20,000-deep list chains compare equal and hash the same; a differing leaf compares unequal and hashes differently; chains drop naturally |
 | src/runtime.rs `runtime::tests::edge_unequal_large_scalar_lists_find_a_mixed_tail_in_linear_time` | resource_limit, out_of_bounds (length): 1,000-element vs 200,001-element list tail finds the decimal/number mix without queueing the cross product |
-| src/runtime.rs `runtime::tests::edge_unpaired_container_scan_reports_a_clean_limit_error` | resource_limit, malformed_input (asserts a failure): a 1,000 vs 3,000 unpaired container cross product past the pair budget returns a clean `Runtime` error naming the scan limit |
+| src/runtime.rs `runtime::tests::edge_unpaired_container_scan_reports_a_clean_limit_error` | resource_limit, malformed_input (asserts a failure): a 1,000 vs 4,000 list of distinct-named objects exceeds the 2,000,000 examined-pair budget and returns a clean `Runtime` error naming the scan limit; repeated same-kind containers within the budget are answered |
+| src/runtime.rs `runtime::tests::edge_same_kind_tail_containers_are_all_scanned_for_mixed_fields` | type_mismatch, nesting_recursion (asserts a failure): list and record tails whose later same-kind container holds a decimal still report the decimal/number refusal instead of collapsing the container away |
 
 ## Gates
 
@@ -62,8 +66,8 @@ through `Drop` until the stack was gone.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass (`Finished dev profile`) |
-| cargo test --lib | 885 passed, 0 failed, 0 ignored |
-| cargo test --test phase_178_structural_equality_test | 14 passed, 0 failed, 0 ignored |
+| cargo test --lib | 928 passed, 0 failed, 0 ignored (10.63s) |
+| cargo test --test phase_178_structural_equality_test | 17 passed, 0 failed, 0 ignored (1.79s) |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh phase-178 | PREFLIGHT CLEAN |
 
 ## Edge-case matrix
@@ -90,15 +94,16 @@ through `Drop` until the stack was gone.
 
 ## Known gaps / follow-ups
 
-- `group_value_hash` is iterative for depth but still has no cycle guard, so
-  hashing a *cyclic* value (only constructible by a host/FFI embedding; the
-  language copies on write and cannot build one) expands without bound. A
-  canonical hash consistent with coinductive equality for cycles of different
-  periods is not addressed here; recorded in `FINDINGS.md`.
+- `group_value_hash` is iterative for depth and refuses a cyclic value (only
+  constructible by a host/FFI embedding; the language copies on write and cannot
+  build one) with `HASH_CYCLE_LIMIT` instead of expanding forever. A canonical
+  hash consistent with coinductive equality for cycles of different periods is
+  not addressed here; recorded in `FINDINGS.md`.
 - `PartialEq for FunctionValue` and `PartialEq for SmallList` are no longer on
   `Value`'s equality path; a host comparing those types directly still
   recurses. Recorded in `FINDINGS.md`.
 - The mixed-kind scan's unpaired container cross product is capped at
-  2,000,000 queued pairs and reports a clean `Runtime` error rather than
-  allocating without bound; scalar tails are collapsed so ordinary large
-  unequal scalar lists stay linear.
+  2,000,000 examined candidate pairs and reports a clean `Runtime` error rather
+  than spinning; repeated scalar kinds collapse, so ordinary large unequal
+  scalar lists stay linear, while tail containers are all scanned because the
+  recursive arm descends into their fields.

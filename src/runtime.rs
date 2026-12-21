@@ -856,15 +856,18 @@ fn direct_decimal_mixed_kinds(left: &Value, right: &Value) -> Option<(&'static s
     }
 }
 
-/// The most container pairs one mixed-kind scan will queue for the unpaired
+/// The most candidate pairs one mixed-kind scan will examine for the unpaired
 /// tail of two lists of different lengths.
 ///
 /// The index-aligned prefix is linear in the shorter list and is queued
-/// directly, and the unpaired tail collapses repeated kinds to one
-/// representative per kind (containers per kind and object name), so a mismatch
-/// of ordinary lists stays linear. A cross product of many distinct container
-/// names can still be quadratic in memory; past this many pairs the scan
-/// reports a clean `Runtime` error instead of exhausting the heap.
+/// directly, and the unpaired tail collapses repeated scalar kinds to one
+/// representative per kind, so a mismatch of ordinary scalar lists stays
+/// linear. Tail containers are never collapsed because the recursive arm
+/// descends into their fields, so every container in the tail is compared
+/// against compatible containers of the other list. That cross product is
+/// quadratic in time; the budget counts every candidate pair examined,
+/// compatible or not, and reports a clean `Runtime` error past the limit
+/// instead of spinning.
 const MAX_MIXED_KIND_PAIRS: usize = 2_000_000;
 
 /// The message reported when a mixed-kind scan exceeds its pair budget.
@@ -873,8 +876,9 @@ const MIXED_KIND_SCAN_LIMIT: &str =
 
 /// A tag naming a value's top-level kind.
 ///
-/// Used to collapse repeated kinds in the unpaired part of a list scan: both
-/// mixed-kind checks depend on the top-level kind alone.
+/// Used to classify values in the unpaired part of a list scan: repeated
+/// scalar kinds collapse because both mixed-kind checks depend on the
+/// top-level kind alone.
 fn mixed_kind_tag(value: &Value) -> u8 {
     match value.kind() {
         ValueKind::Nothing => 0,
@@ -899,19 +903,6 @@ fn is_scalar_tag(tag: u8) -> bool {
     matches!(tag, 0 | 1 | 2 | 3 | 8 | 9 | 10 | 11 | 12)
 }
 
-/// The object name of a container value for the tail collapse, or `None` when
-/// the value is not a container the recursive match arm descends into.
-///
-/// Lists and records have no name, which is the inner `None`; an object's name
-/// is what makes two objects of the same kind compatible.
-fn container_name(value: &Value) -> Option<Option<&str>> {
-    match value.kind() {
-        ValueKind::List(_) | ValueKind::Record(_) => Some(None),
-        ValueKind::Object(object) => Some(Some(object.name.as_str())),
-        _ => None,
-    }
-}
-
 /// Queues one pair while accounting against the scan's pair budget.
 fn push_mixed_pair<'a>(
     work: &mut Vec<(&'a Value, &'a Value)>,
@@ -927,7 +918,7 @@ fn push_mixed_pair<'a>(
 }
 
 /// Queues the comparisons between the unpaired tail of one list and the other
-/// list, keeping the walk linear for repeated kinds.
+/// list, keeping repeated scalar scans linear.
 ///
 /// The recursive walk paired every unpaired element with every element of the
 /// other list, which is quadratic when one list is far longer than the other.
@@ -936,12 +927,12 @@ fn push_mixed_pair<'a>(
 /// versus container of the same recursive family (`List`/`List`,
 /// `Record`/`Record`, and `Object`/`Object` with the same name).
 ///
-/// Repeated kinds are collapsed to their first occurrence, preserving the
-/// original left-to-right order: scalars by top-level kind, and containers by
-/// kind and object name — the two facts the recursive match arm keys on. A
-/// mismatch of `[record] * 1_000` with `[record] * 3_000` therefore queues one
-/// representative against the shorter list instead of two million cross pairs.
-/// The pair budget still bounds a cross product of many distinct names.
+/// Repeated scalar kinds are collapsed to their first occurrence, preserving
+/// the original left-to-right order, because the direct check keys only on the
+/// top-level kinds. Containers are never collapsed: the recursive arm descends
+/// into their fields, so two tail containers of the same kind can hold
+/// different mixed-kind content and every one of them must be scanned against
+/// the other list. The pair budget bounds that cross product.
 fn queue_unpaired<'a>(
     tail_source: &'a [Value],
     common: usize,
@@ -952,13 +943,10 @@ fn queue_unpaired<'a>(
 ) -> std::result::Result<(), &'static str> {
     let mut kept: Vec<&'a Value> = Vec::new();
     let mut seen_scalar = [false; 13];
-    let mut seen_container: HashSet<(u8, Option<&'a str>)> = HashSet::new();
     for item in &tail_source[common..] {
         let tag = mixed_kind_tag(item);
-        if let Some(name) = container_name(item) {
-            if seen_container.insert((tag, name)) {
-                kept.push(item);
-            }
+        if matches!(tag, 4..=6) {
+            kept.push(item);
         } else if is_scalar_tag(tag) && !seen_scalar[tag as usize] {
             seen_scalar[tag as usize] = true;
             kept.push(item);
@@ -986,6 +974,10 @@ fn queue_unpaired<'a>(
         match mixed_kind_tag(item) {
             tag @ 4..=6 => {
                 for mate in other.iter().rev() {
+                    if *budget == 0 {
+                        return Err(MIXED_KIND_SCAN_LIMIT);
+                    }
+                    *budget -= 1;
                     let compatible = match (tag, item.kind(), mate.kind()) {
                         (4, ValueKind::List(_), ValueKind::List(_)) => true,
                         (5, ValueKind::Record(_), ValueKind::Record(_)) => true,
@@ -995,7 +987,7 @@ fn queue_unpaired<'a>(
                         _ => false,
                     };
                     if compatible {
-                        push_mixed_pair(work, ordered(item, mate), budget)?;
+                        work.push(ordered(item, mate));
                     }
                 }
             }
@@ -8446,20 +8438,26 @@ mod tests {
         );
     }
 
-    /// The unpaired container cross product is still quadratic in the worst
-    /// case; past the scan's pair budget it must return a clean `Runtime`
-    /// error instead of allocating until the process dies.
+    /// A tail with many *distinct* container names compares each tail container
+    /// against every compatible element of the other list, which is quadratic
+    /// in time; past the scan's pair budget it must return a clean `Runtime`
+    /// error instead of spinning. Repeated same-kind containers within the
+    /// budget are still answered rather than refused.
     #[test]
     fn edge_unpaired_container_scan_reports_a_clean_limit_error() {
         let make = |count: usize| {
             Value::list(
                 (0..count)
-                    .map(|_| Value::list(vec![Value::Number(1.0)]))
+                    .map(|index| {
+                        let mut fields = Fields::new();
+                        fields.insert("id".to_string(), Value::Number(index as f64));
+                        Value::object(format!("o{index}"), fields)
+                    })
                     .collect(),
             )
         };
         let short = make(1_000);
-        let long = make(3_000);
+        let long = make(4_000);
 
         let error = equality(Span::new(1, 1), long, short, false)
             .expect_err("an unpaired container cross product past the budget must fail");
@@ -8471,6 +8469,69 @@ mod tests {
             message.contains("too many unpaired elements"),
             "the refusal must name the scan limit, got `{message}`"
         );
+
+        // Repeated same-kind containers stay within the pair budget, so the
+        // same shape with fewer unpaired elements is answered, not refused.
+        let repeated = |count: usize| {
+            Value::list(
+                (0..count)
+                    .map(|_| Value::list(vec![Value::Number(1.0)]))
+                    .collect(),
+            )
+        };
+        let answer = equality(Span::new(1, 1), repeated(1_500), repeated(1_000), false)
+            .expect("repeated container kinds within the budget must not hit the limit");
+        assert_eq!(answer, Value::YesNo(false));
+    }
+
+    /// Two same-kind containers in the unpaired tail are not interchangeable:
+    /// the recursive arm descends into their fields, so dropping a repeated-kind
+    /// tail container can hide a mixed kind nested inside it. Both a list and a
+    /// record tail place the mix in a later same-kind container whose earlier
+    /// siblings would have collapsed it away.
+    #[test]
+    fn edge_same_kind_tail_containers_are_all_scanned_for_mixed_fields() {
+        let decimal = || {
+            Value::Decimal(Box::new(
+                crate::decimal::Decimal::parse("1.5").expect("a real decimal must parse"),
+            ))
+        };
+        let number = || Value::Number(2.0);
+        let record = |value: Value| {
+            let mut fields = Fields::new();
+            fields.insert("a".to_string(), value);
+            Value::record(fields)
+        };
+
+        let list_tail = Value::list(vec![
+            Value::list(vec![Value::Number(1.0)]),
+            Value::list(vec![Value::Number(1.0)]),
+            Value::list(vec![decimal()]),
+        ]);
+        let list_other = Value::list(vec![Value::list(vec![number()])]);
+        let record_tail = Value::list(vec![
+            record(Value::Number(1.0)),
+            record(Value::Number(1.0)),
+            record(decimal()),
+        ]);
+        let record_other = Value::list(vec![record(number())]);
+
+        for (shape, left, right) in [
+            ("list", list_tail, list_other),
+            ("record", record_tail, record_other),
+        ] {
+            let error = equality(Span::new(1, 1), left, right, false).expect_err(&format!(
+                "a decimal inside a same-kind tail {shape} must still be refused"
+            ));
+            let message = match error {
+                Error::Runtime(message, _) => message,
+                other => panic!("expected a Runtime error for {shape}, got {other:?}"),
+            };
+            assert!(
+                message.contains("decimal") && message.contains("number"),
+                "{shape} refusal must name both kinds, got `{message}`"
+            );
+        }
     }
 
     /// A cyclic value must not make the collection hash expand forever: the

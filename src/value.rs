@@ -5098,7 +5098,8 @@ mod cycle_registry_tests {
                     let node = Arc::clone(&write.value.0);
                     match &mut *write {
                         ValueKind::Record(fields) => {
-                            Shared::make_mut(fields).insert("self".to_string(), Value(node));
+                            Shared::make_mut(fields)
+                                .insert("self".to_string(), Value(ManuallyDrop::new(node)));
                         }
                         other => panic!("expected a record, got {other:?}"),
                     }
@@ -5503,7 +5504,8 @@ mod cycle_registry_tests {
             let node = Arc::clone(&write.value.0);
             match &mut *write {
                 ValueKind::Record(fields) => {
-                    Shared::make_mut(fields).insert("self".to_string(), Value(node));
+                    Shared::make_mut(fields)
+                        .insert("self".to_string(), Value(ManuallyDrop::new(node)));
                 }
                 other => panic!("expected a record, got {other:?}"),
             }
@@ -5624,7 +5626,8 @@ mod cycle_registry_tests {
             let node = Arc::clone(&write.value.0);
             match &mut *write {
                 ValueKind::Record(fields) => {
-                    Shared::make_mut(fields).insert("self".to_string(), Value(node));
+                    Shared::make_mut(fields)
+                        .insert("self".to_string(), Value(ManuallyDrop::new(node)));
                 }
                 other => panic!("expected a record, got {other:?}"),
             }
@@ -5807,7 +5810,7 @@ mod cycle_registry_tests {
         // is gone and B now has an outside handle held by a live record, so
         // B's strong count is unchanged although its outside reference count
         // went from zero to one. The parked snapshot still expects P's edge.
-        let p_value = Value(p_watch.upgrade().expect("P is alive"));
+        let p_value = Value(ManuallyDrop::new(p_watch.upgrade().expect("P is alive")));
         let removed = force_remove_record(&p_value, "next");
         assert!(
             removed.is_some(),
@@ -5815,7 +5818,7 @@ mod cycle_registry_tests {
         );
         note_released_optional(removed);
 
-        let b_value = Value(b_watch.upgrade().expect("B is alive"));
+        let b_value = Value(ManuallyDrop::new(b_watch.upgrade().expect("B is alive")));
         let mut keeper = Value::record(Fields::new());
         assert!(
             keeper.set_field("b", b_value),
