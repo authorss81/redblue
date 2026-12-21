@@ -1504,6 +1504,48 @@ pub fn builtin_for_with_user_binding(
     // A module member is answered under its bare builtin name, so `text.uppercase`
     // and `uppercase` are one function rather than two.
     let name = resolve(name);
+    resolve_builtin(span, name, args)
+}
+
+/// [`builtin_for_with_user_binding`] for a caller that owns its arguments.
+///
+/// A bytecode `CALL` pops its arguments into an owned vector, so it can hand
+/// the handles over instead of lending them. That is what lets a list
+/// transformation rewrite the buffer it was given when the handle is its only
+/// owner: a caller that keeps a borrow through the call always shares the list
+/// with it, so the transformation would have to copy. The profile rule is the
+/// same one [`builtin_for_with_user_binding`] applies, and every name the
+/// owned path does not answer is answered by the shared dispatch, which is the
+/// single definition of each builtin.
+pub fn builtin_for_owned(
+    profile: StdlibProfile,
+    span: crate::error::Span,
+    name: &str,
+    args: &mut Vec<Value>,
+    user_binds_name: bool,
+) -> crate::error::Result<Option<Value>> {
+    if let Some(module) = builtin_module(name) {
+        if let Some(message) = profile_module_error(profile, module) {
+            if user_binds_name {
+                return Ok(None);
+            }
+            return Err(crate::error::Error::Runtime(message, span));
+        }
+    }
+    let name = resolve(name);
+    if let Some(value) = crate::runtime::builtin_owned(span, name, args)? {
+        return Ok(Some(value));
+    }
+    resolve_builtin(span, name, args)
+}
+
+/// The builtin dispatch below the profile check, shared by the borrowing and
+/// the owning entry points.
+fn resolve_builtin(
+    span: crate::error::Span,
+    name: &str,
+    args: &[Value],
+) -> crate::error::Result<Option<Value>> {
     if let Some(value) = crate::runtime::builtin(span, name, args)? {
         return Ok(Some(value));
     }

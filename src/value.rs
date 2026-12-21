@@ -1217,6 +1217,101 @@ impl SmallList {
         };
         self.repr = Self::heap_repr(Shared::new_typed(grown, TYPE_LIST));
     }
+
+    /// The heap item buffer, when this list is backed by one and this handle is
+    /// the only owner of it.
+    ///
+    /// This is the Perceus uniqueness query a transformation asks before it
+    /// rewrites an item: one header load answers whether the buffer may be
+    /// written in place or has to be copied for another binding first. An
+    /// inline list answers `None`; its slots are the list's own storage, so a
+    /// transformation rewrites them without a buffer to hand out.
+    fn unique_buffer(&mut self) -> Option<&mut Vec<Value>> {
+        if !self.is_heap() {
+            return None;
+        }
+        let items: &mut Shared<Vec<Value>> = unsafe { &mut self.repr.heap };
+        if !items.is_unique() {
+            return None;
+        }
+        Shared::get_mut(items)
+    }
+
+    /// Appends `value`, reusing the buffer when this handle is its only owner.
+    ///
+    /// This is the consuming form of [`SmallList::push`]: the caller owns the
+    /// list, so a buffer nobody else holds is grown in place and a shared one
+    /// is copied by [`Shared::make_mut`] before the write.
+    pub fn into_pushed(mut self, value: Value) -> Self {
+        self.push(value);
+        self
+    }
+
+    /// Reverses the items, reusing the buffer when this handle is its only
+    /// owner.
+    ///
+    /// A shared list copies first, so the order another binding sees is its
+    /// own. An inline list reverses its slots through a fresh inline list —
+    /// there is no heap buffer to allocate either way.
+    pub fn into_reversed(mut self) -> Self {
+        let rewritten = match self.unique_buffer() {
+            Some(items) => {
+                items.reverse();
+                true
+            }
+            None => false,
+        };
+        if rewritten {
+            return self;
+        }
+        Self::from_values(self.as_slice().iter().rev().cloned())
+    }
+
+    /// Keeps the first `count` items, reusing the buffer when this handle is
+    /// its only owner.
+    ///
+    /// A count at or past the length answers the list unchanged, so a unique
+    /// buffer is handed back without being touched. A shared list copies its
+    /// kept prefix, leaving the other binding's items where they are.
+    pub fn into_taken(mut self, count: usize) -> Self {
+        if count >= self.len() {
+            return self;
+        }
+        let rewritten = match self.unique_buffer() {
+            Some(items) => {
+                items.truncate(count);
+                true
+            }
+            None => false,
+        };
+        if rewritten {
+            return self;
+        }
+        Self::from_values(self.as_slice().iter().take(count).cloned())
+    }
+
+    /// Drops the first `count` items, reusing the buffer when this handle is
+    /// its only owner.
+    ///
+    /// A count of zero answers the list unchanged. A shared list copies the
+    /// items it keeps, so the other binding still holds the ones dropped here.
+    pub fn into_skipped(mut self, count: usize) -> Self {
+        if count == 0 {
+            return self;
+        }
+        let rewritten = match self.unique_buffer() {
+            Some(items) => {
+                let drop = count.min(items.len());
+                items.drain(..drop).for_each(std::mem::drop);
+                true
+            }
+            None => false,
+        };
+        if rewritten {
+            return self;
+        }
+        Self::from_values(self.as_slice().iter().skip(count).cloned())
+    }
 }
 
 impl Clone for SmallList {
@@ -1476,6 +1571,20 @@ impl Value {
             name,
             fields: Shared::new_typed(fields, TYPE_RECORD),
         }))
+    }
+
+    /// The items of this list, moved out of the handle.
+    ///
+    /// When this value holds the only handle to its variant the items move
+    /// without copying, so a caller that consumed a list — a transformation
+    /// the VM owns the only handle to — reaches the buffer without allocating.
+    /// When another binding still shares it the items are cloned, which is the
+    /// copy-on-write rule.
+    pub fn into_list(self) -> Option<SmallList> {
+        match self.into_kind() {
+            ValueKind::List(items) => Some(items),
+            _ => None,
+        }
     }
 
     /// Appends `value` to this list if it is a list, growing the storage in
