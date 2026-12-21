@@ -1112,6 +1112,45 @@ say files.lines("{}")"#,
             "[a, b]\n".into(),
         ),
         (
+            "files_open_lines",
+            format!(
+                r#"files.write("{}", "a\nb")
+set handle to files.open_lines("{}")
+say files.next_line(handle)
+files.close(handle)"#,
+                path("rows_open_lines.txt"),
+                path("rows_open_lines.txt")
+            ),
+            "a\n".into(),
+        ),
+        (
+            "files_next_line",
+            format!(
+                r#"files.write("{}", "a\nb")
+set handle to files.open_lines("{}")
+say files.next_line(handle)
+say files.next_line(handle)
+say files.next_line(handle) is nothing
+files.close(handle)"#,
+                path("rows_next_line.txt"),
+                path("rows_next_line.txt")
+            ),
+            "a\nb\nyes\n".into(),
+        ),
+        (
+            "files_close",
+            format!(
+                r#"files.write("{}", "a")
+set handle to files.open_lines("{}")
+set line to files.next_line(handle)
+files.close(handle)
+say line"#,
+                path("rows_close.txt"),
+                path("rows_close.txt")
+            ),
+            "a\n".into(),
+        ),
+        (
             "files_delete",
             format!(
                 r#"files.write("{}", "a")

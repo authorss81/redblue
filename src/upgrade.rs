@@ -383,6 +383,7 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 fn read_cache(path: &Path) -> Option<UpdateCache> {
     let text = fs::read_to_string(path).ok()?;
     UpdateCache::parse(&text).ok()

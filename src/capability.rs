@@ -603,6 +603,7 @@ enum Need {
 const NEEDS: &[(&str, Need)] = &[
     ("files_read", Need::Read(0)),
     ("files_lines", Need::Read(0)),
+    ("files_open_lines", Need::Read(0)),
     ("files_exists", Need::Read(0)),
     ("zip_read", Need::Read(0)),
     ("tar_read", Need::Read(0)),
@@ -785,6 +786,13 @@ mod tests {
             "time_now",
             "time_sleep",
             "input",
+            // A reader's path was checked when `files.open_lines` opened it, so
+            // reading the next line and closing the handle have no new path to
+            // check: they are the authority that open already had. Both are
+            // still effectful — one advances the file position, the other
+            // releases the descriptor.
+            "files_next_line",
+            "files_close",
             "console_log",
             "console_error",
             "console_clear",

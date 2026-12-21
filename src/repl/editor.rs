@@ -760,7 +760,7 @@ mod tests {
     fn scratch_name(prefix: &str) -> String {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
-        format!("{}-{}", prefix, serial)
+        format!("{}-{}-{}", prefix, std::process::id(), serial)
     }
 
     /// A history file path under test, inside the project checkout rather than a

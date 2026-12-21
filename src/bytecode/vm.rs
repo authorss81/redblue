@@ -1100,12 +1100,24 @@ impl Default for BytecodeVm {
 }
 
 impl BytecodeVm {
-    /// Builds a session VM rooted at the working directory.
+    /// Builds a program VM rooted at the working directory.
+    ///
+    /// It starts with an empty streaming reader table: readers a previous
+    /// program on this thread leaked are released before this program's first
+    /// statement. This is not the constructor for a session: the REPL builds a
+    /// session VM per line with `new_session_in` and its handles live across
+    /// lines, so the REPL owns the reset (`Repl::reset_session`).
     ///
     /// Its imports still resolve from `.`, but the `redblue.manifest` there may
     /// belong to an unrelated project, so its language range is not inherited by
     /// the line. A program found in a directory uses [`BytecodeVm::new_in`].
     pub fn new() -> Self {
+        // A program VM starts with an empty reader table: readers a previous
+        // program on this thread leaked are released before this program's
+        // first statement. `new_session_in` is deliberately not this: the REPL
+        // builds a session VM per line and its handles live across lines, so
+        // the REPL owns the reset (`Repl::reset_session`).
+        crate::stream::reset();
         Self::new_session_in(std::path::Path::new("."))
     }
 
@@ -1126,6 +1138,8 @@ impl BytecodeVm {
     /// analyzer checked, for every program not run from its own directory, and
     /// only one of the two would be wrong in a way a test could see.
     pub fn new_in(root: &std::path::Path) -> Self {
+        // A program VM starts from an empty reader table — see `BytecodeVm::new`.
+        crate::stream::reset();
         Self::in_dir(root)
     }
 
@@ -1134,6 +1148,8 @@ impl BytecodeVm {
         root: &std::path::Path,
         profile: crate::stdlib::StdlibProfile,
     ) -> Self {
+        // A program VM starts from an empty reader table — see `BytecodeVm::new`.
+        crate::stream::reset();
         let mut vm = Self::in_dir(root);
         vm.profile = profile;
         vm.globals = stdlib::builtins_for(profile);

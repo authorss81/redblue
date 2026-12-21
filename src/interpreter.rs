@@ -278,7 +278,7 @@ fn run_isolated_with_depth_in_hook_coverage(
                 // actually uses.
                 crate::logging::reset();
                 crate::wasm::join_capture(capture_member);
-                let mut vm = Vm::new_in_with_profile(&root, profile);
+                let mut vm = Vm::new_program_in_with_profile(&root, profile);
                 vm.set_debug_hook(hook);
                 if coverage {
                     vm.start_coverage();
@@ -335,9 +335,12 @@ fn run_without_a_sized_thread(
     {
         let _ = limit;
         // The inline run is the program's thread, so it resets the configuration
-        // here just as the spawned path does.
+        // here just as the spawned path does. The program-boundary VM
+        // constructor below empties the streaming reader table: the spawned path
+        // gets a fresh thread and a fresh table with it, while this one reuses
+        // the caller's.
         crate::logging::reset();
-        let mut vm = Vm::new_in_with_profile(&root, profile);
+        let mut vm = Vm::new_program_in_with_profile(&root, profile);
         vm.set_debug_hook(hook);
         if coverage {
             vm.start_coverage();
@@ -929,13 +932,19 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
 }
 
 impl Vm {
-    /// A VM for a session rooted at the working directory: a REPL line or an
-    /// editor buffer.
+    /// A program VM rooted at the working directory.
+    ///
+    /// It starts with an empty streaming reader table, so a host that builds one
+    /// `Vm` per program on one thread does not inherit the readers the previous
+    /// program left open. It is **not** the constructor for a session: a REPL
+    /// line or an editor buffer keeps reader handles across lines, is built with
+    /// `new_session_in`, and the REPL owns the reset (`Repl::reset_session`).
     ///
     /// Its imports still resolve from `.`, but the `redblue.manifest` there may
     /// belong to an unrelated project, so its language range is not inherited by
-    /// the line. A program found in a directory uses [`Vm::new_in`].
+    /// the line. A program found in a directory uses [`Vm::new_program_in`].
     pub fn new() -> Self {
+        crate::stream::reset();
         Self::new_session_in(std::path::Path::new("."))
     }
 
@@ -947,7 +956,34 @@ impl Vm {
         vm
     }
 
-    /// A VM that resolves its imports against `root`.
+    /// A program VM that resolves its imports against `root`.
+    ///
+    /// This is the constructor for a host running a program found in a
+    /// directory: it empties the streaming reader table at the program boundary,
+    /// exactly as [`Vm::new`] does for a program in the working directory.
+    /// [`Vm::new_in`] is the same VM without that reset, for a session or a
+    /// scratch VM that must keep the handles the running program already holds.
+    pub fn new_program_in(root: &std::path::Path) -> Self {
+        crate::stream::reset();
+        Self::new_in(root)
+    }
+
+    /// A program VM that resolves its imports against `root` and binds `profile`.
+    pub fn new_program_in_with_profile(
+        root: &std::path::Path,
+        profile: stdlib::StdlibProfile,
+    ) -> Self {
+        crate::stream::reset();
+        Self::new_in_with_profile(root, profile)
+    }
+
+    /// A VM that resolves its imports against `root` without touching the
+    /// streaming reader table.
+    ///
+    /// A host that is starting a program uses [`Vm::new_program_in`] instead.
+    /// This constructor is for a session, a [`Vm::fork`], or the debugger's
+    /// scratch VM: each shares the running program's thread, so resetting here
+    /// would close the readers that program still holds.
     ///
     /// The manifest in `root` is the one that decides which version of a module
     /// an `import` binds, and it is the manifest
@@ -4193,6 +4229,105 @@ mod tests {
              observe_bindings replaced that stack, so the base has to be \
              restarted with it"
         );
+    }
+
+    /// A program VM starts with an empty reader table.
+    ///
+    /// A host that builds a `Vm` per program on one thread — the API the REPL
+    /// itself drives — must not inherit the streaming readers the previous
+    /// program left open. The table is thread-scoped, so without a reset when
+    /// the VM is built, a program that leaked all 64 slots makes the next
+    /// program's first `files.open_lines` fail even though the leaky program
+    /// has ended.
+    #[test]
+    fn edge_a_fresh_vm_releases_the_readers_the_previous_program_leaked() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/tmp/p177-vm-reset")
+            .join(format!("vm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch directory");
+        let path = dir.join("two.txt");
+        std::fs::write(&path, "one\ntwo\n").expect("fixture written");
+        let path_text = path
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+
+        let leaky = crate::lexer::Lexer::tokenize(&format!(
+            "set path to \"{path_text}\"\n\
+             set held to []\n\
+             repeat 64 times\n\
+                 set handle to files.open_lines(path)\n\
+                 append(\"held\", handle)\n\
+                 set line to files.next_line(handle)\n\
+             end\n\
+             set message to \"\"\n\
+             try\n\
+                 set extra to files.open_lines(path)\n\
+             catch error of Runtime failure\n\
+                 set message to failure.message\n\
+             end\n\
+             contains(message, \"open file readers\")"
+        ))
+        .and_then(crate::parser::parse)
+        .expect("the leaky fixture is a valid program");
+        let next = crate::lexer::Lexer::tokenize(&format!(
+            "set handle to files.open_lines(\"{path_text}\")\n\
+             set line to files.next_line(handle)\n\
+             files.close(handle)\n\
+             line"
+        ))
+        .and_then(crate::parser::parse)
+        .expect("the second fixture is a valid program");
+
+        // Both programs run on this test's one thread, each through the
+        // program-VM constructor a host would use. The first leaves all 64
+        // readers open and every handle unreachable when it ends.
+        let mut first = Vm::new();
+        let leaked = first.run(&leaky).expect("the leaky program runs");
+        assert_eq!(
+            leaked.to_string(),
+            "yes",
+            "the leaky program must fill the table and be refused one more"
+        );
+
+        let mut second = Vm::new();
+        let line = second.run(&next).expect(
+            "the next program on this thread must start with every reader slot free, \
+             not inherit the readers the leaky program left open",
+        );
+        assert_eq!(line.to_string(), "one");
+
+        // The leaky program again, then check the two directory-rooted
+        // constructors. `new_in` is the session/scratch constructor: it shares
+        // the running program's thread and must leave its live readers alone.
+        let mut third = Vm::new();
+        let leaked = third.run(&leaky).expect("the leaky program runs again");
+        assert_eq!(
+            leaked.to_string(),
+            "yes",
+            "the leaky program must fill the table and be refused one more"
+        );
+        let mut scratch = Vm::new_in(&dir);
+        let refused = scratch.run(&next).expect_err(
+            "a non-program VM must not reset the reader table and release the \
+             running program's readers",
+        );
+        assert!(
+            format!("{refused}").contains("open file readers"),
+            "expected the 64-reader limit to hold, got: {refused}"
+        );
+
+        // A host starting a program found in a directory uses the
+        // program-boundary constructor, which does release the readers the
+        // previous program left open.
+        let mut fourth = Vm::new_program_in(&dir);
+        let line = fourth.run(&next).expect(
+            "a program VM in a directory must start with every reader slot free, \
+             not inherit the readers the previous program left open",
+        );
+        assert_eq!(line.to_string(), "one");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A user function's body is not part of the block being profiled, so its

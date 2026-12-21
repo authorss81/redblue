@@ -5390,14 +5390,18 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            let content = crate::vfs::read_to_string(path)
+            let lines = crate::vfs::read_lines(path)
                 .map_err(|e| Error::Io(format!("Failed to read '{}': {}", path, e)))?;
-            let lines: Vec<Value> = content
-                .lines()
-                .map(|l| Value::Text(l.to_string()))
-                .collect();
-            Ok(Some(Value::list(lines)))
+            Ok(Some(Value::list(
+                lines.into_iter().map(Value::Text).collect(),
+            )))
         }
+        // The streaming reader: `files.open_lines` answers a handle whose lines
+        // are read one at a time, held by `crate::stream`, so a file larger
+        // than the host has room for can be walked without reading it whole.
+        "files_open_lines" => crate::stream::open(args, span).map(Some),
+        "files_next_line" => crate::stream::next_line(args, span).map(Some),
+        "files_close" => crate::stream::close(args, span).map(Some),
         "files_delete" => {
             let path = match args.first().and_then(crate::path::text_of) {
                 Some(p) => p,
@@ -6395,7 +6399,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
         }
         "uuid_generate" => {
             let mut bytes = [0u8; 16];
-            getrandom::fill(&mut bytes).map_err(|error| {
+            crate::random::fill(&mut bytes).map_err(|error| {
                 Error::Runtime(
                     format!("uuid.generate: could not read random bytes: {error}"),
                     span,
@@ -6573,6 +6577,7 @@ pub const NETWORK_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// is chosen by the other end, not by the program. Eight mebibytes is the same
 /// order as the largest file the archive readers accept, and it is far past
 /// anything an English-like `network.get` call is asked to fetch.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub const NETWORK_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Reads a response body, holding at most `limit + 1` bytes of it.
@@ -6587,6 +6592,7 @@ pub const NETWORK_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// `network` builtins so the boundary can be tested without a network: the
 /// limit is the interesting part, and a test that needs a server to reach it is
 /// a test that runs only sometimes.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub fn read_body_bounded<R: std::io::Read>(reader: R, limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 

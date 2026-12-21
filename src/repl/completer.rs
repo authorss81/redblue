@@ -756,7 +756,7 @@ mod tests {
         let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target/tmp/repl-completer")
-            .join(format!("{name}-{serial}"));
+            .join(format!("{name}-{}-{serial}", std::process::id()));
         if dir.exists() {
             fs::remove_dir_all(&dir).expect("a leftover scratch directory should be removable");
         }

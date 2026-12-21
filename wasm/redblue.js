@@ -20,9 +20,33 @@
 //   result.error       // '' when it succeeded
 //
 // `load` is the only async part. After it resolves, `run` is synchronous: the
-// module has no imports and does no I/O of its own.
+// module reaches out only for random bytes (`redblue_host.random_fill`, which
+// the default imports fill from `crypto.getRandomValues`) and does no I/O of
+// its own.
 
 const WASM_PATH = "../target/wasm32-unknown-unknown/release/redblue.wasm";
+
+/** Instantiate the module with the host's random source wired in. */
+function fillRandom(host, ptr, len) {
+  if (len === 0) return 0;
+  const memory = host.memory;
+  const crypto = globalThis.crypto;
+  if (!memory || !crypto || typeof crypto.getRandomValues !== "function") {
+    return 1;
+  }
+  try {
+    const view = new Uint8Array(memory.buffer, ptr, len);
+    // `crypto.getRandomValues` fills at most 65,536 bytes per call.
+    for (let offset = 0; offset < view.length; offset += 65536) {
+      crypto.getRandomValues(
+        view.subarray(offset, Math.min(offset + 65536, view.length))
+      );
+    }
+    return 0;
+  } catch {
+    return 1;
+  }
+}
 
 export class Redblue {
   /**
@@ -30,16 +54,20 @@ export class Redblue {
    * file's contents.
    *
    * `importObject` is optional and only needed if the host wants to override
-   * the stubs below — the module's own imports are `wasm-bindgen` shims that
-   * `chrono`'s and `reqwest`'s wasm targets pull in, and none of them is
-   * reachable from a Redblue program. See `stubImports` for what they are and
-   * why they are safe to stub.
+   * the default imports below — the `wasm-bindgen` shims `chrono` and `reqwest`
+   * pull in, plus `redblue_host.random_fill`, which the default import fills
+   * from `crypto.getRandomValues` so reader handles and `uuid.generate()` stay
+   * unguessable in the playground as well as natively.
    */
   static async load(bytes, importObject = null) {
     const module = await WebAssembly.compile(bytes);
-    return new Redblue(
-      await WebAssembly.instantiate(module, importObject ?? (await stubImports(module)))
-    );
+    if (importObject !== null) {
+      return new Redblue(await WebAssembly.instantiate(module, importObject));
+    }
+    const host = {};
+    const instance = await WebAssembly.instantiate(module, stubImports(module, host));
+    host.memory = instance.exports.memory;
+    return new Redblue(instance);
   }
 
   /** Reads the `.wasm` over HTTP and instantiates it. Browser convenience. */
@@ -159,26 +187,30 @@ Redblue.prototype.keywords = function keywords() {
 /**
  * Builds the import object the module needs.
  *
- * The interpreter itself imports nothing — it reads files, prints and parses in
- * Rust. What does import something is `chrono`, which reaches for `js-sys` on
- * this target, and `reqwest`, which reaches for `wasm-bindgen-futures` and
- * `web-sys`; those crates compile their JS-facing shims in whether or not the
- * program ever calls them. So the module has five imports named
- * `__wbindgen_placeholder__` / `__wbindgen_externref_xform__` and nothing a
- * Redblue program can reach.
+ * `chrono` and `reqwest` reach for `js-sys` / `wasm-bindgen-futures` /
+ * `web-sys` on this target, so the module has five `wasm-bindgen` imports
+ * named `__wbindgen_placeholder__` / `__wbindgen_externref_xform__` that no
+ * Redblue program can reach. They are stubbed rather than linked: a stub that
+ * throws is the honest answer, because reaching one would mean the interpreter
+ * had called out to the browser, and `network.get` is refused at the language
+ * boundary long before that. The two table helpers are the exception —
+ * `wasm-bindgen` calls them while building an externref table it never then
+ * uses, so they are given the behaviour they are named for instead of a throw.
  *
- * They are stubbed rather than linked: a stub that throws is the honest answer,
- * because reaching one would mean the interpreter had called out to the browser,
- * and `network.get` is refused at the language boundary long before that. The
- * two table helpers are the exception — `wasm-bindgen` calls them while
- * building an externref table it never then uses, so they are given the
- * behaviour they are named for instead of a throw.
+ * The one import a Redblue program can reach is `redblue_host.random_fill`,
+ * the source of random bytes on a target with no OS entropy source. It fills
+ * the slice at `(ptr, len)` from the host's `crypto.getRandomValues` and
+ * answers `0`, or `1` when the host has no such source (which the interpreter
+ * reports as a catchable runtime error rather than an unguessable constant).
  */
-async function stubImports(module) {
+function stubImports(module, host) {
   const imports = {};
   for (const { module: moduleName, name, kind } of WebAssembly.Module.imports(module)) {
     imports[moduleName] ??= {};
-    imports[moduleName][name] = stubFor(name);
+    imports[moduleName][name] =
+      moduleName === "redblue_host" && name === "random_fill"
+        ? (ptr, len) => fillRandom(host, ptr, len)
+        : stubFor(name);
   }
   return imports;
 }

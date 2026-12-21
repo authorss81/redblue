@@ -34,6 +34,58 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub use std::fs::{copy, read_to_string, remove_file, rename, write};
 
+/// One line from `reader`, split the way `str::lines` splits a whole text.
+///
+/// `read_until(b'\n')` holds at most the line being read, so a caller walking
+/// a file through this holds one line rather than the whole file — which is
+/// the reason `files.open_lines` exists beside `files.lines`. The line ending
+/// is `\n`, or `\r\n` when a `\r` comes right before it; a lone `\r` that is
+/// not followed by `\n` is part of the line, and the last line has no ending
+/// if the file does not end in one. Those are `str::lines`' own rules, so the
+/// streaming reader and `files.lines` answer the same lines for every file.
+///
+/// A line that is not valid UTF-8 is an `InvalidData` error with the wording
+/// `std::fs::read_to_string` uses, so a program reading the message reads the
+/// same sentence in the native and in-memory builds.
+fn next_streamed_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    buffer.clear();
+    if reader.read_until(b'\n', buffer)? == 0 {
+        return Ok(None);
+    }
+    if buffer.last() == Some(&b'\n') {
+        buffer.pop();
+        if buffer.last() == Some(&b'\r') {
+            buffer.pop();
+        }
+    }
+    match std::str::from_utf8(buffer) {
+        Ok(line) => Ok(Some(line.to_string())),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )),
+    }
+}
+
+/// Every line of `path`, read through the streaming reader.
+///
+/// `files.lines` and `files.open_lines` therefore split lines in exactly one
+/// place: a file walked with the handle answers the same lines as the list
+/// `files.lines` builds from it. This still holds the whole list, because that
+/// is what a list is; the streaming handle is the spelling for a caller that
+/// cannot hold the file.
+pub fn read_lines(path: &str) -> std::io::Result<Vec<String>> {
+    let mut reader = open_lines(path)?;
+    let mut lines = Vec::new();
+    while let Some(line) = reader.next_line()? {
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::io::{self, Write};
@@ -156,12 +208,42 @@ mod native {
         names.sort();
         Ok(names)
     }
+
+    /// A streaming line reader: one line at a time, over a buffered handle.
+    ///
+    /// Dropping it closes the file. [`LineReader::next_line`] reads through a
+    /// `BufReader` with `read_until`, so the buffer holds one line and the
+    /// handle holds no more than a fixed-size chunk of the file, whatever the
+    /// file's size.
+    pub struct LineReader {
+        reader: io::BufReader<std::fs::File>,
+        buffer: Vec<u8>,
+    }
+
+    impl LineReader {
+        /// The next line of the file, or `None` at end of file.
+        pub fn next_line(&mut self) -> io::Result<Option<String>> {
+            super::next_streamed_line(&mut self.reader, &mut self.buffer)
+        }
+    }
+
+    /// Opens `path` for streaming line reads.
+    ///
+    /// Nothing is decoded here: the file is opened and buffered, so a line
+    /// that is not valid UTF-8 fails at the line that holds it rather than at
+    /// the open, and a caller that stops early never reads the rest.
+    pub fn open_lines(path: &str) -> io::Result<LineReader> {
+        Ok(LineReader {
+            reader: io::BufReader::new(std::fs::File::open(path)?),
+            buffer: Vec::new(),
+        })
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    append, create_exclusive, exists, is_file, read_bytes, read_bytes_bounded, read_dir,
-    write_bytes,
+    append, create_exclusive, exists, is_file, open_lines, read_bytes, read_bytes_bounded,
+    read_dir, write_bytes, LineReader,
 };
 
 /// The path `relative` names inside `root`, as the one string a read takes.
@@ -202,16 +284,17 @@ pub fn rooted(root: &std::path::Path, relative: &str) -> String {
 pub mod memory {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-    /// One instance per module. `wasm32-unknown-unknown` is single-threaded, but
-    /// a `Mutex` rather than a `RefCell` so this module has one shape on every
-    /// target and a `static` that needs no const initialiser.
+    /// One stored file, shared by the map and every open streaming reader.
     ///
-    /// Bytes rather than text, because `bytes.write` puts bytes here that are
-    /// not text at all; `read_to_string` is the one entry point that has to
-    /// answer for a file that does not decode.
-    type Store = BTreeMap<String, Vec<u8>>;
+    /// Bytes live behind an `Arc<Mutex<Vec<u8>>>` rather than a snapshot so a
+    /// reader walks the file it opened, as an OS file descriptor does: a
+    /// rewrite or append to the path is seen by an already-open reader at its
+    /// current offset, and deleting the path drops only the map's handle while
+    /// the reader keeps reading the bytes it opened.
+    type File = Arc<Mutex<Vec<u8>>>;
+    type Store = BTreeMap<String, File>;
 
     fn store() -> &'static Mutex<Store> {
         static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
@@ -224,10 +307,17 @@ pub mod memory {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Locks one stored file's bytes, recovering from a poisoned lock the same
+    /// way [`lock`] recovers the map.
+    fn lock_file(file: &File) -> MutexGuard<'_, Vec<u8>> {
+        file.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn read_to_string(path: &str) -> io::Result<String> {
         let key = file_key(path)?;
-        let bytes = lock().get(&key).cloned().ok_or_else(not_found)?;
-        String::from_utf8(bytes).map_err(|_| {
+        let file = lock().get(&key).cloned().ok_or_else(not_found)?;
+        let bytes = lock_file(&file);
+        String::from_utf8(bytes.clone()).map_err(|_| {
             // Exactly the sentence `std::fs` gives, with nothing added. The
             // caller in `runtime.rs` prefixes the path itself, so a path in
             // here as well would print it twice in the playground and once
@@ -239,16 +329,75 @@ pub mod memory {
         })
     }
 
-    pub fn write(path: &str, content: &str) -> io::Result<()> {
+    /// The in-memory twin of the native streaming reader.
+    ///
+    /// The map holds one shared byte buffer per file, so "streaming" here means
+    /// the reader shares that live buffer and decodes one line at a time
+    /// through a byte position rather than holding the decoded text or a
+    /// second copy of the file: a file that is not valid UTF-8 fails at the
+    /// line that holds the bad byte, exactly as the native reader does.
+    pub struct LineReader {
+        bytes: File,
+        position: usize,
+        buffer: Vec<u8>,
+    }
+
+    impl LineReader {
+        /// The next line of the file, or `None` at end of file.
+        pub fn next_line(&mut self) -> io::Result<Option<String>> {
+            let bytes = lock_file(&self.bytes);
+            if self.position >= bytes.len() {
+                return Ok(None);
+            }
+            let mut cursor = io::Cursor::new(&bytes[self.position..]);
+            let line = super::next_streamed_line(&mut cursor, &mut self.buffer);
+            self.position = self.position.saturating_add(cursor.position() as usize);
+            line
+        }
+    }
+
+    /// Opens `path` for streaming line reads; a path nobody wrote is `NotFound`.
+    pub fn open_lines(path: &str) -> io::Result<LineReader> {
         let key = file_key(path)?;
-        lock().insert(key, content.as_bytes().to_vec());
+        let bytes = lock().get(&key).cloned().ok_or_else(not_found)?;
+        Ok(LineReader {
+            bytes,
+            position: 0,
+            buffer: Vec::new(),
+        })
+    }
+
+    /// Writes `content` into `path`'s existing file in place, or creates it.
+    ///
+    /// Rewriting a file on disk truncates and reuses the same inode, so an
+    /// already-open reader sees the new bytes from its current offset; mutating
+    /// the shared buffer gives that same behaviour here.
+    pub fn write(path: &str, content: impl AsRef<[u8]>) -> io::Result<()> {
+        let key = file_key(path)?;
+        write_bytes_locked(&key, content.as_ref())
+    }
+
+    fn write_bytes_locked(key: &str, content: &[u8]) -> io::Result<()> {
+        let mut files = lock();
+        match files.get(key) {
+            Some(file) => {
+                let mut bytes = lock_file(file);
+                bytes.clear();
+                bytes.extend_from_slice(content);
+            }
+            None => {
+                files.insert(key.to_string(), Arc::new(Mutex::new(content.to_vec())));
+            }
+        }
         Ok(())
     }
 
     /// A binary read from the same map, with no UTF-8 conversion.
     pub fn read_bytes(path: &str) -> io::Result<Vec<u8>> {
         let key = file_key(path)?;
-        lock().get(&key).cloned().ok_or_else(not_found)
+        let file = lock().get(&key).cloned().ok_or_else(not_found)?;
+        let bytes = lock_file(&file).clone();
+        Ok(bytes)
     }
 
     /// The in-memory twin of the native bounded read: at most `limit + 1`
@@ -256,9 +405,9 @@ pub mod memory {
     /// signal here as it does against a disk.
     pub fn read_bytes_bounded(path: &str, limit: usize) -> io::Result<Vec<u8>> {
         let key = file_key(path)?;
-        let files = lock();
-        let stored = files.get(&key).ok_or_else(not_found)?;
-        Ok(stored
+        let file = lock().get(&key).cloned().ok_or_else(not_found)?;
+        let bytes = lock_file(&file);
+        Ok(bytes
             .iter()
             .copied()
             .take(limit.saturating_add(1))
@@ -270,8 +419,7 @@ pub mod memory {
     /// somewhere `files.read` cannot see.
     pub fn write_bytes(path: &str, content: &[u8]) -> io::Result<()> {
         let key = file_key(path)?;
-        lock().insert(key, content.to_vec());
-        Ok(())
+        write_bytes_locked(&key, content)
     }
 
     /// The in-memory `O_EXCL` open: insert only when no key holds the path and
@@ -286,7 +434,7 @@ pub mod memory {
         if files.contains_key(&key) || has_children {
             return Ok(false);
         }
-        files.insert(key, content.to_vec());
+        files.insert(key, Arc::new(Mutex::new(content.to_vec())));
         Ok(true)
     }
 
@@ -296,13 +444,13 @@ pub mod memory {
     pub fn append(path: &str, content: &str) -> io::Result<()> {
         let key = file_key(path)?;
         let mut files = lock();
-        match files.get_mut(&key) {
-            Some(entry) => {
-                entry.extend_from_slice(content.as_bytes());
+        match files.get(&key) {
+            Some(file) => {
+                lock_file(file).extend_from_slice(content.as_bytes());
                 Ok(())
             }
             None => {
-                files.insert(key, content.as_bytes().to_vec());
+                files.insert(key, Arc::new(Mutex::new(content.as_bytes().to_vec())));
                 Ok(())
             }
         }
@@ -368,9 +516,25 @@ pub mod memory {
         let from = file_key(from)?;
         let to = file_key(to)?;
         let mut files = lock();
-        let content = files.get(&from).ok_or_else(not_found)?.clone();
+        let source = files.get(&from).cloned().ok_or_else(not_found)?;
+        // A copy is its own inode: writing to the source afterwards must not
+        // rewrite the copy. The bytes are cloned out of the shared buffer
+        // rather than sharing its `Arc`. Overwriting an existing destination
+        // mutates its buffer in place, as `std::fs::copy` truncates the same
+        // inode, so a reader that already has that destination open sees the
+        // replacement from its current offset.
+        let content = lock_file(&source).clone();
         let length = content.len() as u64;
-        files.insert(to, content);
+        match files.get(&to).cloned() {
+            Some(target) => {
+                let mut bytes = lock_file(&target);
+                bytes.clear();
+                bytes.extend_from_slice(&content);
+            }
+            None => {
+                files.insert(to, Arc::new(Mutex::new(content)));
+            }
+        }
         Ok(length)
     }
 
@@ -630,6 +794,6 @@ pub mod memory {
 
 #[cfg(target_arch = "wasm32")]
 pub use memory::{
-    append, copy, create_exclusive, exists, is_file, read_bytes, read_bytes_bounded, read_dir,
-    read_to_string, remove_file, rename, write, write_bytes,
+    append, copy, create_exclusive, exists, is_file, open_lines, read_bytes, read_bytes_bounded,
+    read_dir, read_to_string, remove_file, rename, write, write_bytes, LineReader,
 };
