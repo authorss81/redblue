@@ -4087,11 +4087,13 @@ fn bytes_write(
 /// the list is shared with it and every transformation has to copy. A bytecode
 /// `CALL` pops its arguments into an owned vector, so it can hand the handles
 /// over. Only the four names whose answer is the transformed list are answered
-/// here; the capability guard and the module sub-dispatchers run first, just
-/// as they do in [`builtin`], and every argument shape the four names refuse —
-/// a wrong arity, a non-list, a count that is not a number of items — falls
-/// back to [`builtin`] with its arguments intact, so the refusal wording is
-/// the one definition the borrowed path gives.
+/// here; the capability guard and the module sub-dispatchers run first, and
+/// exactly once — [`builtin_dispatched`] is the fallback rather than
+/// [`builtin`], so a refused shape does not pass the sandbox and all four
+/// sub-dispatchers a second time — and every argument shape the four names
+/// refuse — a wrong arity, a non-list, a count that is not a number of items —
+/// falls through to that shared dispatch with its arguments intact, so the
+/// refusal wording is the one definition the borrowed path gives.
 pub fn builtin_owned(span: Span, name: &str, args: &mut Vec<Value>) -> Result<Option<Value>> {
     if !matches!(name, "push" | "reverse" | "take" | "skip") {
         return Ok(None);
@@ -4119,29 +4121,21 @@ pub fn builtin_owned(span: Span, name: &str, args: &mut Vec<Value>) -> Result<Op
                 // Taking the handles out of the vector rather than replacing
                 // them with a placeholder is what keeps the reuse allocation
                 // free: a placeholder `Value` is a fresh node of its own. The
-                // kind was checked first, so `into_list` cannot fail; if it
-                // somehow did, report the refusal directly rather than fall
-                // back to `builtin` with a drained argument vector.
+                // kind was checked above, so `into_list` cannot answer `None`.
                 let list = args.remove(0);
                 let value = args.remove(0);
-                let Some(items) = list.into_list() else {
-                    return Err(Error::Runtime(
-                        "push requires a list and a value".to_string(),
-                        span,
-                    ));
-                };
+                let items = list
+                    .into_list()
+                    .expect("push checked that its first argument is a list");
                 return Ok(Some(Value::List(items.into_pushed(value))));
             }
         }
         "reverse" => {
             if args.len() == 1 && matches!(args[0].kind(), ValueKind::List(_)) {
                 let list = args.remove(0);
-                let Some(items) = list.into_list() else {
-                    return Err(Error::Runtime(
-                        "reverse requires one list".to_string(),
-                        span,
-                    ));
-                };
+                let items = list
+                    .into_list()
+                    .expect("reverse checked that its argument is a list");
                 return Ok(Some(Value::List(items.into_reversed())));
             }
         }
@@ -4149,15 +4143,12 @@ pub fn builtin_owned(span: Span, name: &str, args: &mut Vec<Value>) -> Result<Op
             if let [ValueKind::List(_), ValueKind::Number(count)] = Value::kinds(args).as_slice() {
                 // The count is validated before the list is taken, so a refused
                 // count leaves the arguments as they were for the refusal
-                // [`builtin`] gives below.
+                // [`builtin_dispatched`] gives below.
                 let count = iteration_count(name, *count, span)?;
                 let list = args.remove(0);
-                let Some(items) = list.into_list() else {
-                    return Err(Error::Runtime(
-                        format!("{name} requires a list and a number"),
-                        span,
-                    ));
-                };
+                let items = list
+                    .into_list()
+                    .expect("take and skip checked that their first argument is a list");
                 let items = if name == "take" {
                     items.into_taken(count)
                 } else {
@@ -4167,7 +4158,7 @@ pub fn builtin_owned(span: Span, name: &str, args: &mut Vec<Value>) -> Result<Op
             }
         }
     }
-    builtin(span, name, args)
+    builtin_dispatched(span, name, args)
 }
 
 /// Every function that is not a user-defined one, in the one place both VMs
@@ -4194,6 +4185,20 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
     if let Some(value) = crate::matrix::builtin(span, name, args)? {
         return Ok(Some(value));
     }
+    builtin_dispatched(span, name, args)
+}
+
+/// [`builtin`] after the capability guard and the module sub-dispatchers.
+///
+/// The guard and the four sub-dispatchers run exactly once per call — in
+/// [`builtin`], or in [`builtin_owned`] — and both entry points then answer
+/// from this one definition of every builtin. Splitting the dispatch out is
+/// what lets the owned path take its four fast paths *after* the guard instead
+/// of calling the whole borrowed entry point again for every shape it
+/// declines: a refusal would otherwise pass the sandbox and all four
+/// sub-dispatchers twice, which would double any observable effect the guard
+/// has.
+fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> {
     match name {
         "say" => {
             if let Some(arg) = args.first() {

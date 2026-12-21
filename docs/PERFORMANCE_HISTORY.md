@@ -422,8 +422,10 @@ When executing any optimization phase, the agent must adhere to the following pr
   observes a transformation. The tree-walking VM's `call` owns its evaluated
   argument vector too and asks the same entry point, so the two engines cannot
   drift. Every argument shape the owned path refuses (wrong arity, a non-list, a
-  count that is not a number of items) falls back to `runtime::builtin` so the
-  worded refusal is the one definition the borrowed path gives.
+  count that is not a number of items) falls through to the shared
+  `runtime::builtin_dispatched`, the one definition of every builtin after the
+  capability guard and module sub-dispatchers, so the refusal wording is one
+  definition and the guard/sub-dispatchers run once per call.
 * **Hardware**: AMD EPYC 9V74 (4 vCPU visible), Linux 7.0.0-1024-azure, x86_64,
   `rustc 1.100.1`, debug test build (the measurement is a count, not a clock).
 * **Allocation invariant (same machine, same binary)**: a thread-local
@@ -451,11 +453,13 @@ When executing any optimization phase, the agent must adhere to the following pr
   inline temporaries; the canonical bound `set x to push(x, 4)` form still
   copies until a codegen last-use move lands (`phases/phase-157/FINDINGS.md`).
 * **Bytecode invariant**: the emitted bytecode is unchanged — no opcode, no
-  operand, no format version moved — so `rb compile` of `bootstrap/compiler.rb`
-  is byte-identical to the previous commit and S3's fixed point is untouched.
-  The reuse is a runtime uniqueness query, verified by the branch run above.
+  operand, no format version moved. This phase touched only the runtime
+  transformation path (`src/value.rs`, `src/runtime.rs`, `src/stdlib.rs`,
+  `src/bytecode/vm.rs` call plumbing and `src/interpreter.rs` call plumbing);
+  no codegen or bytecode format file was modified, so emitted bytecode is
+  identical by construction and S3's fixed point is untouched.
 * **Semantic invariant**: `cargo test --lib` (886 passed), the phase test
-  (22 passed) and `bytecode_vm_test`, `bytecode_test`, `list_push_test`,
+  (29 passed) and `bytecode_vm_test`, `bytecode_test`, `list_push_test`,
   `list_append_test`, `memory_model_test`, `phase_152_small_value_test`,
   `phase_155_intrusive_rc_test` and `phase_156_drop_insertion_test` stay green;
   every program's printed output is compared against the tree-walking VM in the

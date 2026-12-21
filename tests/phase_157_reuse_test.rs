@@ -182,9 +182,29 @@ fn edge_a_program_that_transforms_a_fresh_list_allocates_less_than_a_shared_one(
     // Warm up once-in-process lazy tables before measuring so neither arm pays
     // a first-run initialisation cost the other arm does not.
     let _ = run_bytecode_allocations("say 0\n");
+    // A collection pass triggered inside a measured run allocates its snapshot
+    // and is counted. The candidate mark it reads (`CYCLE_CANDIDATES`) is
+    // process-wide, so a test running on a parallel thread arming it mid-run
+    // adds that snapshot to whichever arm is being counted at that instant.
+    // The noise is additive and rare, so each arm is measured `MEASUREMENTS`
+    // times and the cheapest run is its steady-state count: a program cannot
+    // allocate fewer than its own allocations.
+    const MEASUREMENTS: usize = 5;
     for (fresh_source, bound_source, expected) in cases {
-        let (fresh_output, fresh_allocations) = run_bytecode_allocations(fresh_source);
-        let (bound_output, bound_allocations) = run_bytecode_allocations(bound_source);
+        let mut fresh = (Vec::new(), usize::MAX);
+        let mut bound = (Vec::new(), usize::MAX);
+        for _ in 0..MEASUREMENTS {
+            let measured = run_bytecode_allocations(fresh_source);
+            if measured.1 < fresh.1 {
+                fresh = measured;
+            }
+            let measured = run_bytecode_allocations(bound_source);
+            if measured.1 < bound.1 {
+                bound = measured;
+            }
+        }
+        let (fresh_output, fresh_allocations) = fresh;
+        let (bound_output, bound_allocations) = bound;
         assert_eq!(
             fresh_output,
             expected
@@ -213,6 +233,12 @@ fn run_bytecode_allocations(source: &str) -> (Vec<String>, usize) {
     let chunk: Chunk = compile_source(source).expect("the program should compile");
     let mut vm = BytecodeVm::new();
     vm.set_echo(false);
+    // The cycle candidate mark is process-wide: another test releasing a
+    // shared value on its own thread arms it, and this thread's end-of-run
+    // collection pass then runs inside `count_allocations` and pays for its
+    // snapshot. An uncounted pass here consumes any pending mark first, so a
+    // measured run counts the program and not another test's collector.
+    redblue::collect_cycles();
     let (result, allocations) = count_allocations(|| {
         vm.run(&chunk)
             .map(|_| ())
@@ -460,6 +486,63 @@ fn edge_take_of_a_whole_list_answers_the_same_buffer() {
 }
 
 #[test]
+fn edge_skip_past_the_end_empties_a_unique_buffer() {
+    let list = heap_list();
+    let before = list_identity(&list);
+    let skipped = owned("skip", vec![list, Value::Number(9.0)])
+        .expect("skip should answer")
+        .expect("skip is a builtin");
+    assert_eq!(
+        list_identity(&skipped),
+        before,
+        "a skip past the end drains the unique buffer it was handed"
+    );
+    assert!(
+        numbers(&skipped).is_empty(),
+        "skipping more items than the list holds keeps none"
+    );
+
+    let list = heap_list_of_four();
+    let before = list_identity(&list);
+    let skipped = owned("skip", vec![list, Value::Number(999.0)])
+        .expect("skip should answer")
+        .expect("skip is a builtin");
+    assert_eq!(
+        list_identity(&skipped),
+        before,
+        "a four-item unique buffer is reused when the count is far past its length"
+    );
+    assert!(
+        numbers(&skipped).is_empty(),
+        "a count far past the length still keeps nothing"
+    );
+}
+
+#[test]
+fn edge_skip_past_the_end_leaves_a_shared_alias_intact() {
+    let list = heap_list();
+    let alias = list.clone();
+    let before = list_identity(&list);
+    let skipped = owned("skip", vec![list, Value::Number(999.0)])
+        .expect("skip should answer")
+        .expect("skip is a builtin");
+    assert_ne!(
+        list_identity(&skipped),
+        before,
+        "a shared list copies its empty answer instead of draining the alias"
+    );
+    assert!(
+        numbers(&skipped).is_empty(),
+        "skipping past the end keeps none from a shared list too"
+    );
+    assert_eq!(
+        numbers(&alias),
+        vec![1, 2, 3],
+        "the shared alias keeps its items"
+    );
+}
+
+#[test]
 fn edge_a_unique_record_field_write_reuses_its_storage() {
     let mut fields = Fields::new();
     fields.insert("a".to_string(), Value::Number(1.0));
@@ -625,6 +708,127 @@ fn edge_a_declared_push_wins_over_the_reuse_path() {
         output,
         vec!["mine".to_string(), "nothing".to_string()],
         "a function the program declared is the meaning of the name"
+    );
+    let (tree_output, tree_result) = run_tree(source);
+    tree_result.expect("the tree VM should run the same program");
+    assert_eq!(tree_output, output, "the two engines agree");
+}
+
+#[test]
+fn edge_a_negative_count_is_treated_as_zero_on_a_unique_buffer() {
+    let list = heap_list();
+    let before = list_identity(&list);
+    let taken = owned("take", vec![list, Value::Number(-1.0)])
+        .expect("take should answer")
+        .expect("take is a builtin");
+    assert_eq!(
+        list_identity(&taken),
+        before,
+        "a negative take keeps the buffer and truncates it in place"
+    );
+    assert!(
+        numbers(&taken).is_empty(),
+        "a negative count keeps no items"
+    );
+
+    let list = heap_list();
+    let before = list_identity(&list);
+    let skipped = owned("skip", vec![list, Value::Number(-2.0)])
+        .expect("skip should answer")
+        .expect("skip is a builtin");
+    assert_eq!(
+        list_identity(&skipped),
+        before,
+        "a negative skip leaves the unique buffer untouched"
+    );
+    assert_eq!(
+        numbers(&skipped),
+        vec![1, 2, 3],
+        "dropping a negative number of items drops nothing"
+    );
+}
+
+#[test]
+fn edge_a_non_finite_count_is_refused_and_keeps_its_arguments() {
+    let mut args = vec![heap_list(), Value::Number(f64::NAN)];
+    let before = list_identity(&args[0]);
+    let error = builtin_for_owned(
+        StdlibProfile::Full,
+        Span::unknown(),
+        "take",
+        &mut args,
+        false,
+    )
+    .expect_err("NaN is not a finite count");
+    assert!(
+        error.to_string().contains("finite number of items"),
+        "the refusal explains that the count must be finite: {error}"
+    );
+    assert_eq!(args.len(), 2, "the refused count leaves both arguments");
+    assert_eq!(
+        list_identity(&args[0]),
+        before,
+        "the list handle was not consumed by a refused count"
+    );
+
+    let mut args = vec![heap_list(), Value::Number(f64::INFINITY)];
+    let error = builtin_for_owned(
+        StdlibProfile::Full,
+        Span::unknown(),
+        "skip",
+        &mut args,
+        false,
+    )
+    .expect_err("infinity is not a finite count");
+    assert!(
+        error.to_string().contains("finite number of items"),
+        "the refusal covers infinity as well: {error}"
+    );
+    assert_eq!(args.len(), 2, "the refused count leaves both arguments");
+}
+
+#[test]
+fn edge_reverse_with_extra_arguments_is_refused_by_the_owned_path() {
+    let error = owned("reverse", vec![heap_list(), Value::Number(1.0)])
+        .expect_err("reverse takes exactly one list");
+    assert_eq!(
+        error.to_string(),
+        "RuntimeError: reverse requires one list",
+        "the wrong-arity refusal keeps the borrowed path's wording"
+    );
+}
+
+#[test]
+fn edge_skip_of_a_non_list_is_refused_by_the_owned_path() {
+    let mut args = vec![Value::Text("not a list"), Value::Number(1.0)];
+    let error = builtin_for_owned(
+        StdlibProfile::Full,
+        Span::unknown(),
+        "skip",
+        &mut args,
+        false,
+    )
+    .expect_err("a text cannot be skipped");
+    assert_eq!(
+        error.to_string(),
+        "RuntimeError: skip requires a list and a number",
+        "the type-mismatch refusal names the shape skip needs"
+    );
+    assert_eq!(args.len(), 2, "the refusal leaves the arguments intact");
+}
+
+#[test]
+fn edge_a_list_reached_through_a_record_field_copies_before_it_transforms() {
+    let source = "set holder to {items: [1, 2, 3, 4]}\n\
+                  say reverse(holder.items)\n\
+                  say holder.items\n";
+    let (output, result) = run_bytecode(source);
+    result.expect("the program should run");
+    assert_eq!(
+        output,
+        vec!["[4, 3, 2, 1]".to_string(), "[1, 2, 3, 4]".to_string()],
+        "the uniqueness query answers shared for a field's list, so reverse copies \
+         and the record keeps its own order"
     );
     let (tree_output, tree_result) = run_tree(source);
     tree_result.expect("the tree VM should run the same program");
