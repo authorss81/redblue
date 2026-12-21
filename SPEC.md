@@ -900,48 +900,6 @@ module MathUtils
 end
 ```
 
-### Member visibility (`public` / `private`)
-
-A `to` declaration in a module may carry `private` or `public`. A declaration
-with no modifier is `public`, so a module written before the modifier keeps the
-surface it always had.
-
-```redblue
-module PaymentProcessor
-    private to secret_rounding(amount)
-        give back amount
-    end
-
-    public to process_payment(amount)
-        give back secret_rounding(amount)
-    end
-
-    export all
-end
-
-import PaymentProcessor
-set ok to PaymentProcessor.process_payment(10)
-// PaymentProcessor.secret_rounding(10)  -> AnalyzerError:
-// Module 'PaymentProcessor' member 'secret_rounding' is private
-```
-
-The rules:
-
-- A `private` declaration is the module's own: its other functions call it by
-  its bare name, and no importer reaches it.
-- `export all` publishes only the declarations not marked `private`. An
-  `export` list naming a `private` declaration is refused with
-  `Module 'M' exports 'x', which is private`.
-- Calling a `private` member of an imported module file from outside is refused
-  by the analyzer and, if the program is run without the analyzer, by both VMs,
-  as `Module 'M' member 'x' is private`. A `private` member of a `module … end`
-  declaration is never published: a dotted call to it is refused by the
-  analyzer as `Module 'M' member 'x' is private` and, if the program is run
-  without the analyzer, by both VMs as `Module 'M' has no function 'x'`.
-- The modifier marks a `to` declaration only. `private set`, `private constant`
-  and two modifiers on one declaration (`public private to f()`) are
-  `ParserError`s naming the offending word.
-
 ### Import
 
 ```redblue
@@ -2873,3 +2831,45 @@ theme only chooses colours when colour is enabled.
 - **`.rbl`** (canonical): Recommended extension for all new Redblue source files, packages, applications, OS modules, and test suites. Avoids OS/editor/GitHub Linguist collisions with Ruby (`.rb`).
 - **`.redblue`** (explicit): Supported unambiguous extension for standalone scripts and configurations.
 - **`.rb`** (legacy compatibility): Continues to be accepted by `rb` (`run`, `compile`, `disasm`, `test`, `bundle`, and module resolution) for backwards compatibility with existing corpora and scripts.
+
+### Member visibility (`public` / `private`)
+
+A `to` declaration in a module may carry `private` or `public`. A declaration
+with no modifier is `public`, so a module written before the modifier keeps the
+surface it always had.
+
+```redblue
+module PaymentProcessor
+    private to secret_rounding(amount)
+        give back amount
+    end
+
+    public to process_payment(amount)
+        give back secret_rounding(amount)
+    end
+
+    export all
+end
+
+import PaymentProcessor
+set ok to PaymentProcessor.process_payment(10)
+// PaymentProcessor.secret_rounding(10)  -> AnalyzerError:
+// Module 'PaymentProcessor' member 'secret_rounding' is private
+```
+
+The rules:
+
+- A `private` declaration is the module's own: its other functions call it by
+  its bare name, and no importer reaches it.
+- `export all` publishes only the declarations not marked `private`. An
+  `export` list naming a `private` declaration is refused with
+  `Module 'M' exports 'x', which is private`.
+- Calling a `private` member of an imported module file from outside is refused
+  by the analyzer and, if the program is run without the analyzer, by both VMs,
+  as `Module 'M' member 'x' is private`. A `private` member of a `module … end`
+  declaration is never published: a dotted call to it is refused by the
+  analyzer as `Module 'M' member 'x' is private` and, if the program is run
+  without the analyzer, by both VMs as `Module 'M' has no function 'x'`.
+- The modifier marks a `to` declaration only. `private set`, `private constant`
+  and two modifiers on one declaration (`public private to f()`) are
+  `ParserError`s naming the offending word.

@@ -1200,6 +1200,88 @@ mod visibility {
             "Module 'Shop' member 'margin' is private",
         );
     }
+
+    /// `public` and `private` are keywords now, so neither can name a variable
+    /// or a declaration: the parser must refuse them rather than let a module
+    /// spell a binding that looks like a visibility marker.
+    #[test]
+    fn edge_visibility_keywords_are_reserved_from_identifier_positions() {
+        let parse = |source: &str| {
+            let tokens = redblue::lexer::Lexer::tokenize(source)
+                .unwrap_or_else(|error| panic!("`{source}` should lex: {error}"));
+            redblue::parser::parse(tokens)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| panic!("`{}` should be a parser error", source.trim()))
+        };
+
+        let tokens = redblue::lexer::Lexer::tokenize("set public to 1\n")
+            .expect("the reserved word should still lex");
+        let parsed = redblue::parser::parse(tokens);
+        assert!(
+            parsed.is_err(),
+            "a declaration named `public` must be refused by the parser"
+        );
+        let assignment = parsed.expect_err("checked above").to_string();
+        assert!(
+            assignment.contains("public") && assignment.contains("reserved word"),
+            "a declaration named `public` should name the reserved word, got: {assignment}"
+        );
+        let declaration = parse("to private()\n    give back 1\nend\n");
+        assert!(
+            declaration.contains("private") && declaration.contains("reserved word"),
+            "a declaration named `private` should name the reserved word, got: {declaration}"
+        );
+    }
+
+    /// A bare module file — no `module ... end` wrapper — still honours a
+    /// `private` helper, keeping it callable inside the file and hiding it
+    /// from importers exactly like a wrapped module.
+    #[test]
+    fn edge_bare_module_file_honors_private_modifier() {
+        let root = module_root(
+            "bare-private",
+            "BareHidden.rb",
+            "private to hidden(n)\n\
+                 give back n + 10\n\
+             end\n\
+             to open(n)\n\
+                 give back hidden(n) + 1\n\
+             end\n",
+        );
+        assert_eq!(
+            both_engines("import BareHidden as B\nB.open(1)", &root)
+                .expect("the bare module's public wrapper should run"),
+            number("12"),
+            "a bare module file should reach its own private helper by bare name"
+        );
+        analysis_refusal(
+            "import BareHidden as B\nB.hidden(1)",
+            &root,
+            "Module 'BareHidden' member 'hidden' is private",
+        );
+        runtime_refusal(
+            "import BareHidden as B\nB.hidden(1)",
+            &root,
+            "Module 'BareHidden' member 'hidden' is private",
+        );
+    }
+
+    /// An explicit export list that mixes public and private names is refused
+    /// for the private member; the public name beside it does not excuse it.
+    #[test]
+    fn edge_export_list_mixing_public_and_private_refuses_the_private_name() {
+        let source = "module M\n\
+                          private to hidden()\n\
+                              give back 1\n\
+                          end\n\
+                          to open()\n\
+                              give back 2\n\
+                          end\n\
+                          export open, hidden\n\
+                      end";
+        assert_runtime_error(source, "Module 'M' exports 'hidden', which is private");
+    }
 }
 
 /// Declared command-line flags: `sys.parse` and the `Cli` module.

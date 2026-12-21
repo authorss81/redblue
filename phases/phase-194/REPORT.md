@@ -7,12 +7,12 @@
 | src/parser.rs | +119 / −3 | `Visibility` enum on `Statement::Function` (default `Public`); `public to` / `private to` parsing as a block starter, rejection of duplicate/misplaced modifiers; `module_public_names` and `module_private_names` helpers shared by both VMs and the analyzer; preserves `main`'s terse `fn` declarations. |
 | src/interpreter.rs | +70 / −3 | `load_module` publishes only public members; `declare_module` excludes private members from `export all` and refuses exporting a private name; `call_method` reports `Module 'M' member 'x' is private`; `module_private_names_in` reads a module file's private declarations for the analyzer. |
 | src/analyzer.rs | +94 | Tracks module aliases, private member sets and the scope depth each module spelling was bound at; refuses `M.member` when `member` is private, including transitive calls through a facade and dotted self/nested calls; skips the check when a nearer binding shadows the receiver so a local of that name reaches its own member. |
-| SPEC.md, docs/GRAMMAR.md | ± | Documents member visibility, the grammar production, and the keyword count (47 → 49); qualifies the distinct analyzer and runtime refusals for a declared module's private member. |
-| tests/doc_blocks_*.txt | ± | Re-keyed documentation blocks after the SPEC.md/GRAMMAR.md insertions; new visibility block classified as a running program, later SPEC block anchors shifted after the visibility rule prose. |
+| SPEC.md, docs/GRAMMAR.md | ± | Documents member visibility, the grammar production, and the keyword count (47 → 49); qualifies the distinct analyzer and runtime refusals for a declared module's private member. The SPEC.md section sits at the end so the pre-existing `SPEC.md:1145` documentation anchor stays on the `finally` block. |
+| tests/doc_blocks_*.txt | ± | Re-keys documentation blocks after the docs/GRAMMAR.md insertions and classifies the new visibility block at `SPEC.md:2841` as a running program. |
 | src/bytecode/codegen.rs | +38 / −6 | Emits only public names for `export all`, refuses exporting a private member at compile time, and marks explicit missing names `NO_CONST`. |
 | src/bytecode/vm.rs | +97 / −51 | Module-file loader keeps private functions in the sibling captured scope but never publishes them; declared modules capture sibling functions including private helpers before filtering exports; `call_method` reports the same private-boundary error as the walker. |
 | src/formatter.rs | +4 | Preserves an explicit `private ` modifier when formatting a `to` declaration. |
-| tests/module_system_test.rs | +545 | Eleven visibility tests covering private refusal on both engines, internal calls, legacy modules, declared modules, transitive re-exports, shadowed aliases, nested-module boundaries, explicit export refusal, duplicate/misplaced modifiers, and formatter round-trip. |
+| tests/module_system_test.rs | +546 / +96 | Fourteen visibility tests covering private refusal on both engines, internal calls, legacy modules, declared modules, transitive re-exports, shadowed aliases, nested-module boundaries, explicit export refusal, duplicate/misplaced modifiers, formatter round-trip, reserved-word identifier refusal, bare file modules, and mixed public/private export lists. |
 | tests/keyword_reservation_test.rs | +10 | Reachability samples for `public` and `private`; existing keyword/doc sync tests now pass with 49 keywords. |
 | tests/formatter_test.rs | +3 / −1 | AST equality compares `visibility` on function declarations. |
 | tests/bytecode_test.rs | +1 | Constructs a function declaration with explicit `Visibility::Public`. |
@@ -32,6 +32,9 @@
 | edge_public_marker_publishes_the_declaration | boundary: explicit `public` published while sibling private helper stays hidden |
 | edge_a_shadowed_module_alias_is_the_local_not_the_module | scope shadowing: a local spelling an imported alias reaches its own member and the analyzer accepts it |
 | edge_a_nested_module_cannot_reach_the_enclosing_modules_private_member | nesting/boundary: nested module and dotted self-call are refused by analyzer and both VMs |
+| edge_visibility_keywords_are_reserved_from_identifier_positions | asserts failure: `public` and `private` cannot name a variable or declaration |
+| edge_bare_module_file_honors_private_modifier | boundary: a bare module file hides its private helper while keeping internal calls |
+| edge_export_list_mixing_public_and_private_refuses_the_private_name | asserts failure: an explicit export list naming a private member is refused |
 
 ## Test matrix
 | Row | Status |
@@ -53,8 +56,9 @@
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
+| cargo test | 3699 passed, 0 failed |
 | cargo test --lib | 928 passed, 0 failed |
-| cargo test --test module_system_test | 58 passed, 0 failed |
+| cargo test --test module_system_test | 61 passed, 0 failed |
 | cargo test --test keyword_reservation_test | 50 passed, 0 failed |
 | cargo test --test formatter_test | 77 passed, 0 failed |
 | cargo test --test tooling_grammar_test | 185 passed, 0 failed |
