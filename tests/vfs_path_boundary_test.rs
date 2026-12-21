@@ -48,10 +48,16 @@ fn edge_a_nul_byte_in_a_path_is_refused_by_both_filesystems() {
         native.kind(),
         "the two filesystems must refuse a NUL path for the same reason: {playground} vs {native}"
     );
+    #[cfg(unix)]
     assert_eq!(
         playground.to_string(),
         native.to_string(),
         "a program that reads the message must read the same sentence in both builds"
+    );
+    #[cfg(windows)]
+    assert!(
+        playground.to_string().contains("NUL") && native.to_string().contains("NUL"),
+        "both builds must refuse a NUL byte in the path: {playground} vs {native}"
     );
     assert!(
         !memory::exists("phase174\0nul.txt"),

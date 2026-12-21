@@ -1,4 +1,4 @@
 #label ParserError
 #position 1:8
 #value nothing
-#message Expected 'to' but got Equal
+#message `set ... to` uses 'to', not '='; `let ... =` is the terse form, and the two styles cannot be mixed
