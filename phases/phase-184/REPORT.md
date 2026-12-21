@@ -112,6 +112,7 @@ unknown variables.
 | `tests/doc_blocks_runs.txt`, `tests/doc_blocks_fragments.txt`, `tests/doc_blocks_known_fail.txt` | Regenerated every line number against the merged `SPEC.md` and `docs/GRAMMAR.md`: all of `main`'s blocks keep their bucket and reason at their new lines, the four blocks that `main` removed are dropped, and the new contract example is classified FRAGMENT with its bytecode-support reason. |
 | `src/value.rs` compile error | `FunctionValue`'s `Drop` destructuring now names the merged `needs`, `guarantees` and `declaration_span` fields. |
 | phase_088 reachability scan | `tests/contract_test.rs::edge_callable_named_guarantees_may_be_used_with_postfix_operators` now binds each `run_source_value` answer before `assert_eq!`, so the scanner sees the comparison against the program's answer. |
+| `tests/stdlib_signature_docs_test.rs` hard-coded SPEC line numbers | `SPEC.md` grew by the new Function Contracts section, moving the literals block from line 89 to 91 and the `finally` block from 1145 to 1208 (matching `tests/doc_blocks_runs.txt` and `tests/doc_blocks_known_fail.txt`). Both `edge_the_spec_literals_block_runs_and_is_not_a_known_failure` and `edge_spec_finally_cleanup_prints_before_the_uncaught_failure` now pin the moved lines; every assertion is unchanged. |
 
 ## Gates
 
@@ -119,7 +120,10 @@ unknown variables.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 928 passed, 0 failed |
+| cargo test (full fast-suite selection run by verify.sh) | 3713 passed, 0 failed (the exact count verify.sh reported for this tree; the targeted runs below were also observed locally) |
+| cargo test --lib | 928 passed, 0 failed, 0 ignored |
+| cargo test --test contract_test | 25 passed, 0 failed |
+| cargo test --test stdlib_signature_docs_test | 15 passed, 0 failed |
 | cargo test --test contract_test | 25 passed, 0 failed |
 | cargo test --test phase_088_scanner_test | 9 passed, 0 failed |
 | cargo test --test type_annotation_test | 18 passed, 0 failed |
@@ -130,7 +134,7 @@ unknown variables.
 | cargo test --test doc_blocks_test | 30 passed, 0 failed |
 | cargo test --test keyword_reservation_test | 50 passed, 0 failed |
 | cargo test --test doc_test | 20 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-184" | pass (preflight clean; build gates skipped) |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-184" | preflight ran; report/diff-hygiene checks pass. On the resumed tree the diff-scoped test-policy checks count only the uncommitted test-line fix (`+7 −7`) because the preserved phase work sits in HEAD, so they report `0 rust / 0 redblue` new tests; the real gate counts the committed phase diff (25 contract tests). |
 
 The full `cargo test` run is left to the dispatcher's verify gate per the local
 execution speed discipline. Only the exact counts observed from the targeted
