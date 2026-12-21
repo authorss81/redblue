@@ -4079,6 +4079,97 @@ fn bytes_write(
     Ok(Value::list(items))
 }
 
+/// [`builtin`] for a caller that owns its arguments, so a list transformation
+/// can rewrite the buffer it was handed instead of copying it first.
+///
+/// [`builtin`] takes a `&[Value]`, and a borrow is exactly what makes Perceus
+/// reuse impossible: the caller keeps a handle for the length of the call, so
+/// the list is shared with it and every transformation has to copy. A bytecode
+/// `CALL` pops its arguments into an owned vector, so it can hand the handles
+/// over. Only the four names whose answer is the transformed list are answered
+/// here; the capability guard and the module sub-dispatchers run first, just
+/// as they do in [`builtin`], and every argument shape the four names refuse —
+/// a wrong arity, a non-list, a count that is not a number of items — falls
+/// back to [`builtin`] with its arguments intact, so the refusal wording is
+/// the one definition the borrowed path gives.
+pub fn builtin_owned(span: Span, name: &str, args: &mut Vec<Value>) -> Result<Option<Value>> {
+    if !matches!(name, "push" | "reverse" | "take" | "skip") {
+        return Ok(None);
+    }
+    // The capability sandbox and the module sub-dispatchers run before the
+    // four fast-path answers, exactly as they do in [`builtin`]. Otherwise a
+    // sandboxed call or a future `matrix.reverse` / `statistics.take` could be
+    // shadowed by the owned path without the guard noticing.
+    crate::capability::guard(name, args.as_slice(), span)?;
+    if let Some(value) = crate::statistics::builtin(span, name, args.as_slice())? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = decimal_builtin(span, name, args.as_slice())? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = bigint_builtin(span, name, args.as_slice())? {
+        return Ok(Some(value));
+    }
+    if let Some(value) = crate::matrix::builtin(span, name, args.as_slice())? {
+        return Ok(Some(value));
+    }
+    match name {
+        "push" => {
+            if args.len() >= 2 && matches!(args[0].kind(), ValueKind::List(_)) {
+                // Taking the handles out of the vector rather than replacing
+                // them with a placeholder is what keeps the reuse allocation
+                // free: a placeholder `Value` is a fresh node of its own. The
+                // kind was checked first, so `into_list` cannot fail; if it
+                // somehow did, report the refusal directly rather than fall
+                // back to `builtin` with a drained argument vector.
+                let list = args.remove(0);
+                let value = args.remove(0);
+                let Some(items) = list.into_list() else {
+                    return Err(Error::Runtime(
+                        "push requires a list and a value".to_string(),
+                        span,
+                    ));
+                };
+                return Ok(Some(Value::List(items.into_pushed(value))));
+            }
+        }
+        "reverse" => {
+            if args.len() == 1 && matches!(args[0].kind(), ValueKind::List(_)) {
+                let list = args.remove(0);
+                let Some(items) = list.into_list() else {
+                    return Err(Error::Runtime(
+                        "reverse requires one list".to_string(),
+                        span,
+                    ));
+                };
+                return Ok(Some(Value::List(items.into_reversed())));
+            }
+        }
+        _ => {
+            if let [ValueKind::List(_), ValueKind::Number(count)] = Value::kinds(args).as_slice() {
+                // The count is validated before the list is taken, so a refused
+                // count leaves the arguments as they were for the refusal
+                // [`builtin`] gives below.
+                let count = iteration_count(name, *count, span)?;
+                let list = args.remove(0);
+                let Some(items) = list.into_list() else {
+                    return Err(Error::Runtime(
+                        format!("{name} requires a list and a number"),
+                        span,
+                    ));
+                };
+                let items = if name == "take" {
+                    items.into_taken(count)
+                } else {
+                    items.into_skipped(count)
+                };
+                return Ok(Some(Value::List(items)));
+            }
+        }
+    }
+    builtin(span, name, args)
+}
+
 /// Every function that is not a user-defined one, in the one place both VMs
 /// reach for.
 ///

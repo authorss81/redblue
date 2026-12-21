@@ -3314,7 +3314,7 @@ impl Vm {
             }
             ValueKind::Builtin(name) => {
                 let name = name.clone();
-                self.call(&name, &[], false)
+                self.call(&name, Vec::new(), false)
             }
             _ => unreachable!("resource_close returned a non-callable value"),
         }
@@ -3414,7 +3414,7 @@ impl Vm {
             Expr::Call { name, args } => {
                 let arg_values: Result<Vec<Value>> =
                     args.iter().map(|a| self.evaluate(a)).collect();
-                self.call(name, &arg_values?, false)
+                self.call(name, arg_values?, false)
             }
             Expr::MethodCall {
                 receiver,
@@ -3530,13 +3530,13 @@ impl Vm {
         runtime::unary_op(self.span(), op, value)
     }
 
-    fn call(&mut self, name: &str, args: &[Value], from_module: bool) -> Result<Value> {
+    fn call(&mut self, name: &str, mut args: Vec<Value>, from_module: bool) -> Result<Value> {
         // A function the program declared in a live scope is the meaning of
         // this name, exactly as it is for a read of it. Asking the builtins
         // first would let a standard-library function answer a call the
         // program wrote — see [`Vm::local_function`].
         if let Some(function) = self.local_function(name) {
-            return self.call_user_function(name, &function, args);
+            return self.call_user_function(name, &function, &args);
         }
         if !from_module && stdlib::is_module_only_builtin(name) {
             // The internal module-only name is not part of the flat surface, but
@@ -3545,7 +3545,7 @@ impl Vm {
             // as it did before the utilities were stored under this name; only a
             // call with nothing declared behind it is refused.
             if let Some(ValueKind::Function(function)) = (self.get_var(name)).kind() {
-                return self.call_user_function(name, &function, args);
+                return self.call_user_function(name, &function, &args);
             }
             return Err(Error::Runtime(
                 format!("Unknown function '{}'", name),
@@ -3571,7 +3571,7 @@ impl Vm {
         // `runtime::builtin` does not have; every other builtin is asked first.
         if name == "append" {
             let span = self.span();
-            let target = runtime::append_target(span, args)?;
+            let target = runtime::append_target(span, &args)?;
             runtime::append_through(span, target, self.get_var_mut(target), args[1].clone())?;
             return Ok(Value::Nothing());
         }
@@ -3586,9 +3586,9 @@ impl Vm {
         // Asking the resolver first would turn a working call into a refusal.
         if let Some(operation) = stdlib::list_operation(name) {
             return match operation {
-                "map" => self.map_builtin(args),
-                "filter" => self.filter_builtin(args),
-                "reduce" => self.reduce_builtin(args),
+                "map" => self.map_builtin(&args),
+                "filter" => self.filter_builtin(&args),
+                "reduce" => self.reduce_builtin(&args),
                 _ => Err(Error::Runtime(
                     format!("Unknown function '{}'", name),
                     self.span(),
@@ -3596,17 +3596,30 @@ impl Vm {
             };
         }
 
+        // The arguments were evaluated into a vector this call owns, so the
+        // owning entry point can hand their handles over and a list
+        // transformation can rewrite its buffer in place when this call holds
+        // the only handle to it. See [`crate::stdlib::builtin_for_owned`].
+        if let Some(value) = stdlib::builtin_for_owned(
+            self.profile,
+            self.span(),
+            stdlib::resolve(name),
+            &mut args,
+            self.get_var(name).is_some(),
+        )? {
+            return Ok(value);
+        }
         if let Some(value) = stdlib::builtin_for_with_user_binding(
             self.profile,
             self.span(),
             stdlib::resolve(name),
-            args,
+            &args,
             self.get_var(name).is_some(),
         )? {
             return Ok(value);
         }
         match (self.get_var(name)).kind() {
-            Some(ValueKind::Function(function)) => self.call_user_function(name, &function, args),
+            Some(ValueKind::Function(function)) => self.call_user_function(name, &function, &args),
             _ => Err(Error::Runtime(
                 format!("Unknown function '{}'", name),
                 self.span(),
@@ -3875,7 +3888,7 @@ impl Vm {
                         self.span(),
                     ));
                 }
-                return self.call(&qualified, &args, true);
+                return self.call(&qualified, args, true);
             }
         };
 

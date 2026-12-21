@@ -405,3 +405,58 @@ When executing any optimization phase, the agent must adhere to the following pr
   still triggered for a cycle whose only outside root is an unshared list
   (`edge_cycle_rooted_only_in_an_unshared_list_is_collected_at_run_end`), and the
   full Phase 153 suite stays green.
+
+### Phase 157: Perceus In-Place Value Reuse (FBIP)
+* **Finding**: the four list transformations answered by `runtime::builtin`
+  (`push`, `reverse`, `take`, `skip`) built a fresh heap buffer every time —
+  `push` cloned the `SmallList` handle *before* `Shared::make_mut` asked
+  whether it was the only owner, so the query always saw two handles and copied.
+  Even a literal `push([1, 2, 3], 4)` paid for a replacement buffer.
+* **Fix**: a bytecode `CALL` pops its arguments into an owned vector, so the
+  VM now hands the handles to `stdlib::builtin_for_owned` /
+  `runtime::builtin_owned` instead of lending them as a `&[Value]` slice. The
+  four transformations take the list handle (`Vec::remove`), ask
+  `SmallList::unique_buffer` — the intrusive header's own uniqueness query —
+  and rewrite the buffer in place when this handle is its only owner. A shared
+  list is still copied by `Shared::make_mut` before any write, so an alias never
+  observes a transformation. The tree-walking VM's `call` owns its evaluated
+  argument vector too and asks the same entry point, so the two engines cannot
+  drift. Every argument shape the owned path refuses (wrong arity, a non-list, a
+  count that is not a number of items) falls back to `runtime::builtin` so the
+  worded refusal is the one definition the borrowed path gives.
+* **Hardware**: AMD EPYC 9V74 (4 vCPU visible), Linux 7.0.0-1024-azure, x86_64,
+  `rustc 1.100.1`, debug test build (the measurement is a count, not a clock).
+* **Allocation invariant (same machine, same binary)**: a thread-local
+  `GlobalAlloc` counter (`tests/phase_157_reuse_test.rs`) counts the
+  allocations one transformation makes on a 4-item heap list, against the same
+  transformation on the same list with one alias alive:
+
+  | Transformation | Unique handle | Shared handle | Saved |
+  | :--- | ---: | ---: | ---: |
+  | `push(list, 9)` | 2 | 4 | 2 |
+  | `reverse(list)` | 1 | 3 | 2 |
+  | `take(list, 3)` | 2 | 4 | 2 |
+  | `skip(list, 1)` | 2 | 4 | 2 |
+
+  The two saved allocations are the replacement `Vec` buffer and the intrusive
+  header block beside it — the reuse this phase exists to get. The remaining
+  allocations are the answer's own `Value` handle (and, for `push`, the `Vec`
+  growth from a capacity of four; for `take`/`skip`, the `Value::kinds`
+  borrow vector).
+* **Program-level invariant**: the same counter now measures whole bytecode
+  programs (`edge_a_program_that_transforms_a_fresh_list_allocates_less_than_a_shared_one`):
+  `say reverse/push/take/skip([1, 2, 3, 4], ...)` allocates at least the two
+  replacement buffer + header allocations fewer than the bound-list spelling
+  `set xs to [1, 2, 3, 4]` followed by the same call. This pins the saving for
+  inline temporaries; the canonical bound `set x to push(x, 4)` form still
+  copies until a codegen last-use move lands (`phases/phase-157/FINDINGS.md`).
+* **Bytecode invariant**: the emitted bytecode is unchanged — no opcode, no
+  operand, no format version moved — so `rb compile` of `bootstrap/compiler.rb`
+  is byte-identical to the previous commit and S3's fixed point is untouched.
+  The reuse is a runtime uniqueness query, verified by the branch run above.
+* **Semantic invariant**: `cargo test --lib` (886 passed), the phase test
+  (22 passed) and `bytecode_vm_test`, `bytecode_test`, `list_push_test`,
+  `list_append_test`, `memory_model_test`, `phase_152_small_value_test`,
+  `phase_155_intrusive_rc_test` and `phase_156_drop_insertion_test` stay green;
+  every program's printed output is compared against the tree-walking VM in the
+  phase test.
