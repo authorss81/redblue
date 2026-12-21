@@ -123,12 +123,14 @@ of the unguarded spelling.
 | File | Lines | What |
 |---|---|---|
 | src/parser.rs | +530 −6 | Positional terse statement aliases: `let x = value`, `let a, b = x, y`, `let obj.field = value`, `let this = value` and `let this.field = value` build the same `Set`, `SetMultiple` and `SetProperty` nodes as `set ... to`, and `ret [expr]` builds the same `GiveBack` node as `give back [expr]`. `let`/`ret` stay ordinary identifiers outside those statement shapes. A newline after bare `ret` starts a separate statement, and `let this` refuses a comma-separated multi-target. `expect … to be …` is now also a primary expression (`Expr::Expect`) so `give back expect …` / terse `ret expect …` parses as one returned expectation (under the nesting budget). Mixed delimiters (`let x to 1`, `let x == 1`, `set x = 1`, `set x == 1`, `set x != 1`, `set x is 1`, `constant x = 1`) are clean `Error::Parser` diagnostics naming the conflicting spelling, and malformed arity/duplicate targets/empty values fail in the parser. The lookahead preserves `ret` as a function/array variable (`ret(3)`, `ret[0]`, `ret at 0`, `ret - 1`) while `ret -1`, `ret -x`, `ret !no`, spaced `ret (expr)`, `ret [items]` and bare `ret` are the terse return. The same `at` guard applies to `let`: `let at 0` and `let at at` are index expressions on the variable `let`, while `let at = 5` assigns to the variable `at`. Both `at` guards exclude `TokenKind::To` so `let at to 1` keeps its mixed-delimiter diagnostic and `ret at to 5` is not read as an index on `ret`. `Parser` also records the lines on which `parse_statement_inner` took the terse `let`/`ret` arm and exposes them as `Parser::terse_alias_lines`, so the S2 corpus guard asks the parser's own lookahead instead of guessing from the first word of a line. |
+| src/parser.rs (resume stack fix) | +127 −56 | Split the block-opening statement dispatch into `parse_block_statement_inner`: `parse_statement` routes `if`/`unless`/`for`/`repeat`/`while`/`to`/`object`/`try`/`test`/`module`/`using`/`when` through this small dispatcher and only non-block statements through the giant `parse_statement_inner` frame, after one shared `BlockStarter` table (`block_starter`) both counts the nesting level and selects the arm. A recursive block body previously kept the large `parse_statement_inner` debug frame on the stack at every nesting level (about 31 KiB/level), so a 64-arm `else if` chain with `n is N` conditions overflowed a 2 MiB test-thread stack before the block-budget error could be returned; nested `when` chains had the same failure with no budget at all. The dead block arms were removed from `parse_statement_inner`. Shared `wrap_statement` preserves the `module` closing-span extension. |
 | bootstrap/compiler.rb | +247 −23 | Stage-2 compiler parity for returned expectations: `expect` is an expression-start in `is_expression_start`, `parse_primary` parses one as an `expect` node, and `compile_statement` emits the value-discard `POP` for every expression statement because `expect` now leaves one value (`nothing`) on both VMs. Also records a 1-based token column (`c`) on every token, tracked incrementally by `column_after` (`lex` advances the column by the bytes each token consumed instead of rescanning the line prefix per token), and refuses terse `let`/`ret` statements by name using the same lookahead as stage 1 (FINDINGS.md F-163-01); `let`/`ret` statement arms remain unimplemented there. |
 | src/bytecode/codegen.rs | +4 −9 | `expect` is an expression that leaves one value, so every valueless expression statement emits `POP` unconditionally, matching the tree-walking VM. |
 | src/bytecode/vm.rs | +5 −0 | A passing `expect` comparison pushes `Value::Nothing` on the bytecode stack (mirroring the tree-walking VM), so the emitted `POP` discards a value instead of underflowing. |
 | docs/GRAMMAR.md | +37 −0 | Spec updated for the new surface: §4.2 adds the terse `let … =` assignment productions (with the equal name/value count constraint and the `let this = value` target), §4.4 adds `'ret' [ expression ]` plus the same-line adjacency rules for `ret (` / `ret [`, `ret -1` / `ret - 1`, `ret at …` and the expression operators that keep `ret` a variable, and §1.3 notes that `let`/`ret` are positional aliases, not reserved keywords. |
 | src/formatter.rs | +207 −20 | Added `FormatStyle::{English, Terse}` with `Default = English`, `FormatStyle::parse` accepting `english`/`canonical` and `terse`/`compact` with `FormatStyle::ACCEPTED` driving diagnostics/help, `Formatter::with_style`/`style`/`set_style`, `format_with_style` and the `format_style`/`Style` aliases. Terse output projects assignments to `let ... =`, both return spellings (`return` and `give back`) to `ret`, equality/inequality to `==`/`!=`, and unary negation/not to `-x`/`!x`, preserving comments and idempotence. A binding annotation (`set x : number to 1`) has no terse spelling, so terse mode keeps the English form for that shape rather than dropping the annotation. One English output fix is intentional and is **not** byte-identical to the old formatter: English `not` on a numeric literal now writes `not 1` instead of the old `not1` (`not1` lexes as a single identifier, so the old output did not re-parse to the same program). Every other English spelling is unchanged. Terse returns whose expression begins with the name `at` keep parentheses (`ret (at[0])`, `ret (at(0))`, `ret (at - 1)`) for both `Return` and `GiveBack`: the parser reads a bare `ret at <operand>` as an index on the variable `ret`, so without the guard the terse output silently changed the AST of a valid English program. |
 | src/lib.rs | +110 −49 | Replaced the fixed-arity `rb format` arms with `format_args`, accepting `rb format [--style=english\|canonical\|terse\|compact] [--check] [--] <file>` in any flag/file order, accepting a bare `--` before a dash-prefixed filename, rejecting unknown styles/flags and missing values cleanly, deriving the diagnostic/help style list from `FormatStyle::ACCEPTED`, and comparing `--check` against the selected style. |
+| tests/parser_hardening_test.rs | +110 −0 | Added `edge_deep_nested_if_with_conditions_fits_the_test_thread_stack` (parse at the 64-block budget on a 2 MiB test thread plus a clean past-budget depth error), `block_dispatcher_keeps_every_block_form_parseable` (all twelve block starters, including `for`, `using` and `when`, reachable through the new dispatcher), `edge_missing_end_for_every_block_starter_is_a_spanned_parser_error` (missing `end` is a spanned `Error::Parser` for every block starter), and `edge_when_chain_is_dispatched_through_the_block_depth_budget` (a `when` chain at the budget parses and one past it is a spanned depth error naming the block limit). |
 | tests/terse_style_test.rs | +1591 −0 | 31 new Rust tests covering AST/bytecode/output equivalence, both formatting directions, idempotence, comments, identifier collisions, `let at …` index forms, `at`-rooted terse returns, `return` and returned-`expect` projection, the `at` guard, bare `ret` followed by a newline, CRLF/tab adjacency and failure assertions, `not <number>` spacing, `this` multi-target English fallback and refusal, annotated-assignment English fallback, `let`-followed-by-literal identifier usage, mixed/malformed input refusals, grammar-production pinning, `--` filenames, alias-listing diagnostics/help and real CLI invocations. |
 | tests/bootstrap_selfhost_test.rs | +163 −0 | Pins the S2 corpus exclusion recursively over `corpus/`, `examples/`, `modules/` and `bootstrap/` for `.rb`/`.rbl`/`.redblue` sources, using the parser's recorded terse-alias lines (so `ret at 0` / `let + 1` are not false positives), and stage 2's clean refusal of terse `let` and `ret` programs, writing no `.rbc`; also confirms stage 1 accepts the reproduction and pins the guard's statement-shape boundary (FINDINGS.md F-163-01). |
 | docs/PERFORMANCE_HISTORY.md | +29 −0 | Records the stage-2 lexer column fix with same-machine before/after stage-2 timings (43.1/44.5 s → 33.2/32.7 s on a 1,205-byte single-line list) and the byte-identical `.rbc` control. |
@@ -178,6 +180,10 @@ of the unguarded spelling.
 | edge_let_followed_by_a_literal_stays_an_ordinary_identifier | `let` followed by `5`/text/`yes`/`nothing` stays an expression on the variable `let` and runs on both VMs |
 | edge_terse_alias_sources_are_excluded_from_the_stage2_corpus_and_refused | Stage-2 corpus/examples/modules/bootstrap (recursive, `.rb`/`.rbl`/`.redblue`) have no terse-alias statements by the parser's own lookahead record; stage 2 refuses terse `let` and `ret` programs by name and writes no `.rbc` |
 | edge_terse_alias_guard_reads_the_statement_shape_not_the_bare_word | False-positive boundary of the corpus guard: English statements about variables named `let`/`ret` (`ret at 0`, `let + 1`, `ret - 1`, `let at 0`) are not aliases, while `let x = 5` / `ret x` are |
+| edge_deep_nested_if_with_conditions_fits_the_test_thread_stack | Resource/nesting boundary: blocks at `MAX_BLOCK_DEPTH` with expression conditions parse on a 2 MiB test thread; one past is a clean spanned parser error naming the depth limit |
+| block_dispatcher_keeps_every_block_form_parseable | Every block starter (`if`, `unless`, `for`, `while`, `repeat`, `to`, `object`, `try`, `test`, `module`, `using`, `when`) still parses through the stack-safe block dispatcher |
+| edge_missing_end_for_every_block_starter_is_a_spanned_parser_error | Failure assertion: every block starter (including `for`, `using` and `when`) without its closing `end` returns a spanned `Error::Parser` instead of a panic or silent accept |
+| edge_when_chain_is_dispatched_through_the_block_depth_budget | Resource/nesting boundary: a `when` chain at `MAX_BLOCK_DEPTH` parses on a 2 MiB test thread; one past is a clean spanned parser error naming the depth limit |
 
 ### Edge-case matrix coverage
 
@@ -190,10 +196,10 @@ of the unguarded spelling.
 | type_mismatch | N/A | The aliases construct the existing AST statement variants unchanged; analyzer/VM type rules are not modified or bypassed. |
 | numeric_boundary | N/A | No numeric representation, arithmetic, comparison or formatting rule changed. Negative unary operands (`-1`) and comparison symbols are exercised behaviorally, but no new numeric boundary exists. |
 | unicode | N/A | Lexer token text/literal handling is unchanged; the new parser checks identifiers and delimiters using existing tokens and the formatter writes existing string handling untouched. |
-| nesting_recursion | covered / N/A for depth | New paths are constant-token lookahead and existing statement nodes; nested block depth/limits are unchanged. Comment/nested-branch formatting is exercised in `dual_style_formatter_round_trips_ast_bytecode_and_is_idempotent`. |
+| nesting_recursion | covered | Deep nested `if` with expression conditions at the 64-block budget parses on a 2 MiB test thread and one past is a spanned depth error (`edge_deep_nested_if_with_conditions_fits_the_test_thread_stack`); the 70-arm `else if` chain in `else_if_test` exercises the same recursive block path. Comment/nested-branch formatting is exercised in `dual_style_formatter_round_trips_ast_bytecode_and_is_idempotent`. |
 | duplicate_missing_keys | covered | Duplicate LHS targets and missing RHS values are rejected in `edge_malformed_terse_assignment_forms_are_rejected`; record key behavior is untouched. |
 | malformed_input | covered | Mixed delimiters, missing/extra values, invalid targets, invalid styles/flags and malformed source are covered by three failure-asserting edge tests. |
-| resource_limit | N/A | Lookahead inspects at most three tokens and formatter state is reset per call; existing parser/VM resource limits are unchanged. |
+| resource_limit | covered | The 64-level block budget is exercised on a 2 MiB test thread for both configuration and refusal (`edge_deep_nested_if_with_conditions_fits_the_test_thread_stack`); the block dispatcher keeps the recursive path out of the large statement frame so the budget is reached without a stack overflow. Lookahead inspects at most three tokens and formatter state is reset per call. |
 
 ## Gates
 
@@ -201,7 +207,11 @@ of the unguarded spelling.
 |---|---|
 | cargo fmt --all -- --check | pass (exit 0) |
 | cargo clippy --all-targets -- -D warnings | pass (finished, zero warnings) |
+| cargo test | 1721 passed, 0 failed |
 | cargo test --lib | 910 passed, 0 failed |
+| cargo test --test parser_hardening_test | 28 passed, 0 failed |
+| cargo test --test else_if_test | 18 passed, 0 failed |
+| cargo test --test formatter_test | 77 passed, 0 failed |
 | cargo test --test terse_style_test | 31 passed, 0 failed |
 | cargo test --test bootstrap_selfhost_test terse | 2 passed, 0 failed (51 filtered out) |
 | cargo test --test keyword_reservation_test | 50 passed, 0 failed |
@@ -244,6 +254,32 @@ round-4 return-`expect` parity work (`src/parser.rs`, `src/bytecode/codegen.rs`,
 `src/bytecode/vm.rs`, `bootstrap/compiler.rb`, `tests/index_words_test.rs`) and
 its three tests, all green in the suites above. Exact observed counts are in the
 table.
+
+Resume round 6 (stack overflow in `else_if_test`): the gate failed
+`cargo test` with `fatal runtime error: stack overflow, aborting` in
+`edge_a_chain_deeper_than_the_block_budget_is_a_spanned_parser_error`.
+Reproduced with a direct parse of the same 70-arm chain inside a 2 MiB test
+thread; a 63-arm chain also overflowed while the identical-depth nested `if`
+from `parser_hardening_test` passed. The recursive block path held
+`parse_statement_inner` — a large unoptimised frame carrying every statement
+arm's temporaries, measured at about 31 KiB per nesting level — on the stack.
+Routed block starters through the new small `parse_block_statement_inner`
+dispatcher and shared `wrap_statement` (keeping the `module` closing-span
+extension). `cargo test --test else_if_test` now passes 18/18 and
+`parser_hardening_test` 28/28.
+
+Review round fix (`when` block budget and one block table): `when ... matches`
+is a `... end` block whose arm bodies recurse through `parse_statement`, but it
+was missing from `opens_block()` and the dispatcher, so nested `when` chains
+recursed through the large `parse_statement_inner` frame with no limit. Both
+the depth question and the arm dispatch now come from the single `BlockStarter`
+table (`block_starter`), which includes `using` and `when` alongside the ten
+`TokenKind` forms, and the now-dead block arms were removed from
+`parse_statement_inner`. Added `for each`, `using` and `when` to both
+`parser_hardening_test` block lists plus
+`edge_when_chain_is_dispatched_through_the_block_depth_budget`. Single observed
+suite counts after the fix: `cargo test --lib` 910 passed / 0 failed,
+`cargo test --test parser_hardening_test` 28 passed / 0 failed.
 
 ## Invariants touched
 

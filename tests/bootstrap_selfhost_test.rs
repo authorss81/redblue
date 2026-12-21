@@ -739,6 +739,29 @@ fn source_files(directory: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Whether `relative` (from the repository root) is a source the frontend is
+/// expected to refuse to lex or parse: a `corpus/malformed-*` fixture, or one
+/// of the known malformed corpus members in another family (`nesting-0015.rb`
+/// uses a mixed assignment delimiter and `text-ops-0006.rb` has an unterminated
+/// string, both listed in `phases/phase-021/FINDINGS.md` section 2).
+///
+/// Any other source that fails to lex or parse is a regression in the
+/// frontend, not a fixture: the stage-2 corpus guard must report it rather than
+/// skip it as "stage 2 refuses it whole".
+fn is_known_frontend_refused_source(relative: &Path) -> bool {
+    let name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if relative.parent() == Some(Path::new("corpus")) && name.starts_with("malformed-") {
+        return true;
+    }
+    matches!(
+        relative.to_str(),
+        Some("corpus/nesting-0015.rb" | "corpus/text-ops-0006.rb")
+    )
+}
+
 /// The lines of `source` the parser read through the terse `let`/`ret` arms, or
 /// `None` when the frontend refuses the program.
 ///
@@ -755,23 +778,22 @@ fn terse_alias_lines(source: &str) -> Option<Vec<usize>> {
     Some(parser.terse_alias_lines().to_vec())
 }
 
-/// Terse statement aliases are deliberately excluded from the stage-2 corpus.
+/// Terse `let … =` and `ret` programs compile identically in stage 1 and stage 2.
 ///
-/// The Rust frontend accepts `let … =` and `ret` (phase 163), but the
-/// self-hosted compiler has no statement arms for either. Its lexer records
-/// token columns and its parser mirrors the adjacency lookahead only to refuse
-/// a terse statement by name (F-163-01) — it cannot compile one. Until a
-/// follow-up phase adds the arms, no stage-2 source (corpus, examples, modules
-/// or `bootstrap/` itself) may use those aliases, and stage 2 refuses a terse
-/// program cleanly rather than writing bytes from a half-parsed program. This
-/// test pins both halves of that exclusion.
+/// The Rust frontend accepts the terse aliases (phase 163) and the
+/// self-hosted compiler has the same statement arms, building the same
+/// `Set`/`SetMultiple`/`SetProperty`/`GiveBack` nodes and the same bytecode.
+/// The property pinned here is byte-identity between the two engines on every
+/// terse shape, plus clean refusal of the malformed forms the Rust parser
+/// refuses (mixed delimiters, `==`, arity mismatch, duplicate targets).
 #[test]
-fn edge_terse_alias_sources_are_excluded_from_the_stage2_corpus_and_refused() {
+fn edge_terse_alias_programs_compile_identically_in_stage2() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // `bootstrap/` is a stage-2 input itself: a terse alias in
-    // `bootstrap/compiler.rb` is a terse alias in the program the fixed-point
-    // gate compiles, so it is guarded like the corpus.
+    // Every non-malformed stage-2 source (corpus, examples, modules and
+    // `bootstrap/` itself) must still parse; the walk also guards the corpus
+    // count so a broken read cannot quietly check nothing.
     let mut checked = 0usize;
+    let mut skipped: Vec<PathBuf> = Vec::new();
     for directory in ["corpus", "examples", "modules", "bootstrap"] {
         let files = source_files(&root.join(directory));
         assert!(
@@ -781,65 +803,119 @@ fn edge_terse_alias_sources_are_excluded_from_the_stage2_corpus_and_refused() {
         for path in files {
             let source = fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("{} is readable: {e}", path.display()));
-            let Some(lines) = terse_alias_lines(&source) else {
+            if terse_alias_lines(&source).is_none() {
+                skipped.push(path);
                 continue;
-            };
-            assert!(
-                lines.is_empty(),
-                "{}:{} uses a terse `let`/`ret` statement alias, which stage 2 \
-                 cannot compile (F-163-01); keep the stage-2 corpus English-only",
-                path.display(),
-                lines[0]
-            );
+            }
             checked += 1;
         }
     }
+    for path in &skipped {
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        assert!(
+            is_known_frontend_refused_source(relative),
+            "{} is refused by the frontend but is not a known malformed fixture; \
+             a valid stage-2 source must not stop parsing (skipped: {:?})",
+            relative.display(),
+            skipped
+                .iter()
+                .map(|path| path.strip_prefix(root).unwrap_or(path))
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        skipped.len(),
+        45,
+        "the guard skipped {} stage-2 sources as frontend-refused; only the 43 \
+         malformed lexer/parser fixtures and the 2 known refused corpus programs \
+         may be skipped (skipped: {:?})",
+        skipped.len(),
+        skipped
+            .iter()
+            .map(|path| path.strip_prefix(root).unwrap_or(path))
+            .collect::<Vec<_>>()
+    );
     assert!(
         checked > 300,
         "the guard checked only {checked} stage-2 sources, so the walk missed the corpus"
     );
 
-    let source = "to answer()\n    let x = 5\n    ret x\nend\nsay answer()\n";
-    assert!(
-        redblue::compile_source(source).is_ok(),
-        "stage 1 must accept the terse aliases this test excludes from stage 2"
-    );
-    let run = stage2("edge_terse_alias_source_is_refused", source);
-    assert!(
-        !run.succeeded,
-        "stage 2 compiled the terse aliases it has no statement arms for"
-    );
-    assert!(
-        run.bytes.is_empty(),
-        "stage 2 left a {} byte .rbc for the terse source it refused",
-        run.bytes.len()
-    );
-    assert!(
-        run.stderr.contains("Error") && run.stderr.contains("terse `let"),
-        "stage 2 must refuse the terse assignment by name, got:\n{}",
-        run.stderr
-    );
+    let terse_programs = [
+        (
+            "terse_let_and_ret",
+            "to answer()\n    let x = 5\n    ret x\nend\nsay answer()\n",
+        ),
+        (
+            "terse_bare_ret",
+            "to answer()\n    ret\nend\nsay answer()\n",
+        ),
+        (
+            "terse_negative_ret",
+            "to f()\n    ret -1\nend\nsay f()\n",
+        ),
+        (
+            "terse_ret_of_at_guarded",
+            "to f()\n    let at = [5]\n    ret (at[0])\nend\nsay f()\n",
+        ),
+        (
+            "terse_ret_of_expect",
+            "to f()\n    ret expect 1 to be 1\nend\nsay f()\n",
+        ),
+        (
+            "terse_multi_let",
+            "let a, b = 1, 2\nsay a + b\n",
+        ),
+        (
+            "terse_property_let",
+            "set r to { a: 1 }\nlet r.b = 7\nsay r.a + r.b\n",
+        ),
+        (
+            "terse_this_let",
+            "object Box\n    has x default 0\n    to can set_x()\n        let this.x = 9\n        ret this.x\n    end\nend\nsay Box.set_x()\n",
+        ),
+        (
+            "terse_english_variable_names",
+            "to f()\n    set ret to 3\n    set let to 4\n    give back ret - 1 + let\nend\nsay f()\n",
+        ),
+    ];
+    for (name, source) in terse_programs {
+        assert!(
+            redblue::compile_source(source).is_ok(),
+            "stage 1 must accept {name}:\n{source}"
+        );
+        assert_identical(name, source);
+    }
 
-    let ret_only = "to answer()\n    ret 5\nend\nsay answer()\n";
-    assert!(
-        redblue::compile_source(ret_only).is_ok(),
-        "stage 1 must accept the terse `ret` this test excludes from stage 2"
-    );
-    let run = stage2("edge_terse_ret_alias_source_is_refused", ret_only);
-    assert!(
-        !run.succeeded,
-        "stage 2 compiled the terse `ret` return it has no statement arm for"
-    );
-    assert!(
-        run.bytes.is_empty(),
-        "stage 2 left a {} byte .rbc for the terse return it refused",
-        run.bytes.len()
-    );
-    assert!(
-        run.stderr.contains("Error") && run.stderr.contains("terse `ret"),
-        "stage 2 must refuse the terse return by name, got:\n{}",
-        run.stderr
-    );
+    let malformed = [
+        ("terse_double_equal", "let x == 1\nsay x\n"),
+        ("terse_mixed_to", "let x to 1\nsay x\n"),
+        ("terse_english_equals", "set x = 1\nsay x\n"),
+        ("terse_this_multi", "let this, b = 1, 2\n"),
+        ("terse_arity_mismatch", "let a, b = 1\n"),
+        ("terse_extra_value", "let x = 1, 2\n"),
+        ("terse_missing_value", "let x =\n"),
+    ];
+    for (name, source) in malformed {
+        assert!(
+            redblue::compile_source(source).is_err(),
+            "stage 1 must refuse {name}, so it is not a test:\n{source}"
+        );
+        let run = stage2(&format!("edge_{name}"), source);
+        assert!(
+            !run.succeeded,
+            "stage 2 accepted malformed {name}:\n{source}"
+        );
+        assert!(
+            run.bytes.is_empty(),
+            "stage 2 left a {} byte .rbc for the refused {name}",
+            run.bytes.len()
+        );
+        assert!(
+            run.stderr.contains("Error"),
+            "stage 2 failed on {name} without saying so:\n{}",
+            run.stderr
+        );
+    }
 }
 
 /// The stage-2 corpus guard must read the parser's lookahead, not the first

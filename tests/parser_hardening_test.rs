@@ -421,6 +421,162 @@ fn edge_100k_token_flat_input_scales_sub_quadratically() {
     );
 }
 
+// --- deep block dispatch stack safety ---------------------------------------
+
+#[test]
+fn edge_deep_nested_if_with_conditions_fits_the_test_thread_stack() {
+    // A block body recurses back into `parse_statement`. The recursive path
+    // must not carry the large statement-dispatch frame, or a chain at
+    // `MAX_BLOCK_DEPTH` overflows a 2 MiB test thread before the budget check
+    // can answer — the failure `else_if_test` saw on an `else if` chain.
+    let at_limit = format!(
+        "{}say 1\n{}",
+        "if n is 0 then\n".repeat(MAX_BLOCK_DEPTH),
+        "end\n".repeat(MAX_BLOCK_DEPTH)
+    );
+    let program = lex_and_parse(&at_limit).expect("blocks at the budget must parse");
+    assert_eq!(program.statements.len(), 1);
+
+    let past_limit = format!(
+        "{}say 1\n{}",
+        "if n is 0 then\n".repeat(MAX_BLOCK_DEPTH + 1),
+        "end\n".repeat(MAX_BLOCK_DEPTH + 1)
+    );
+    let error = lex_and_parse(&past_limit).expect_err("one block past the budget must be refused");
+    match &error {
+        Error::Parser(message, span) => {
+            assert!(span.is_known(), "the depth error must carry a span");
+            assert!(
+                message.contains("nest more than"),
+                "the past-budget error must name the block depth limit, got {message:?}"
+            );
+        }
+        other => panic!("expected a Parser error, got {other:?}"),
+    }
+}
+
+#[test]
+fn block_dispatcher_keeps_every_block_form_parseable() {
+    for open in [
+        "if yes then",
+        "unless no then",
+        "for each x in [1]",
+        "while no",
+        "repeat 1 times",
+        "to deep()",
+        "object Deep",
+        "try",
+        "test \"deep\"",
+        "module Deep",
+        "using x as y then",
+        "when 1 matches x then",
+        "lru_cache(1) to cached()",
+    ] {
+        let source = nested_blocks(open, 1);
+        let program = lex_and_parse(&source).unwrap_or_else(|error| {
+            panic!("{open:?} must still parse via the block dispatcher: {error:?}")
+        });
+        assert_eq!(
+            program.statements.len(),
+            1,
+            "{open:?} must produce one statement"
+        );
+    }
+}
+
+#[test]
+fn edge_missing_end_for_every_block_starter_is_a_spanned_parser_error() {
+    for open in [
+        "if yes then",
+        "unless no then",
+        "for each x in [1]",
+        "while no",
+        "repeat 1 times",
+        "to deep()",
+        "object Deep",
+        "try",
+        "test \"deep\"",
+        "module Deep",
+        "using x as y then",
+        "when 1 matches x then",
+        "lru_cache(1) to cached()",
+    ] {
+        let source = format!("{open}\n    say 1\n");
+        let error = lex_and_parse(&source)
+            .expect_err("a block without its closing `end` must be refused by the parser");
+        assert_spanned_parser_error(&error);
+    }
+}
+
+#[test]
+fn edge_deep_nested_lru_cache_functions_fit_a_2_mib_thread_stack() {
+    // A `lru_cache`-decorated function is a block-opening statement: its body
+    // recurses back into `parse_statement`. It must be dispatched through the
+    // small block frame and spend the block budget, not keep the large
+    // `parse_statement_inner` frame live at every nesting level until a 2 MiB
+    // thread overflows its stack.
+    let at_limit = format!(
+        "{}say 1\n{}",
+        "lru_cache(1) to cached()\n".repeat(MAX_BLOCK_DEPTH),
+        "end\n".repeat(MAX_BLOCK_DEPTH)
+    );
+    let past_limit = format!(
+        "{}say 1\n{}",
+        "lru_cache(1) to cached()\n".repeat(MAX_BLOCK_DEPTH + 1),
+        "end\n".repeat(MAX_BLOCK_DEPTH + 1)
+    );
+    let worker = std::thread::Builder::new()
+        .name("lru-cache-block-depth".to_string())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let program =
+                lex_and_parse(&at_limit).expect("lru_cache functions at the budget must parse");
+            assert_eq!(program.statements.len(), 1);
+
+            let error = lex_and_parse(&past_limit)
+                .expect_err("one lru_cache function past the budget must be refused");
+            match &error {
+                Error::Parser(message, span) => {
+                    assert!(span.is_known(), "the depth error must carry a span");
+                    assert!(
+                        message.contains("nest more than"),
+                        "the past-budget error must name the block depth limit, got {message:?}"
+                    );
+                }
+                other => panic!("expected a Parser error, got {other:?}"),
+            }
+        })
+        .expect("spawn the 2 MiB parser thread");
+    worker
+        .join()
+        .expect("the 2 MiB parser thread must report the budget instead of overflowing");
+}
+
+#[test]
+fn edge_when_chain_is_dispatched_through_the_block_depth_budget() {
+    // `when` is a `... end` block whose arm bodies recurse through
+    // `parse_statement`. It must be dispatched through the small block frame
+    // and spend the block budget, not recurse on the large statement frame with
+    // no limit.
+    let at_limit = nested_blocks("when 1 matches x then", MAX_BLOCK_DEPTH);
+    let program = lex_and_parse(&at_limit).expect("a when chain at the budget must parse");
+    assert_eq!(program.statements.len(), 1);
+
+    let over_limit = nested_blocks("when 1 matches x then", MAX_BLOCK_DEPTH + 1);
+    let error =
+        lex_and_parse(&over_limit).expect_err("a when chain one past the budget must be refused");
+    match &error {
+        Error::Parser(message, span) => {
+            assert!(span.is_known(), "the depth error must carry a span");
+            assert!(
+                message.contains("nest more than"),
+                "the past-budget error must name the block depth limit, got {message:?}"
+            );
+        }
+        other => panic!("expected a Parser error, got {other:?}"),
+    }
+}
+
 // --- singleton / unicode -----------------------------------------------------
 
 #[test]

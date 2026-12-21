@@ -773,6 +773,40 @@ pub const MAX_BLOCK_DEPTH: usize = 64;
 /// same bound to a pattern it reads out of a file.
 pub const MAX_PATTERN_DEPTH: usize = 64;
 
+/// A statement form that parses its body by calling back into
+/// [`Parser::parse_statement`], and so is one level of parser recursion.
+///
+/// This is the single table behind both questions the parser asks about a
+/// block: "does this statement open one?" ([`Parser::opens_block`], which
+/// spends the [`MAX_BLOCK_DEPTH`] budget) and "which one is it?"
+/// ([`Parser::parse_block_statement_inner`], which dispatches to the small
+/// frame that parses it). Keeping two hand-written lists is how `module` was
+/// first counted for the budget but not dispatched, and how `when` was later
+/// dispatched but never counted — a block form in one table and not the other
+/// either overflows the stack with no budget or spends a budget no parser arm
+/// uses. Adding a block form here is the only place it can be added.
+///
+/// `Using`, `When` and `LruCache` are contextual rather than reserved words, so
+/// they are recognised by shape in [`Parser::using_statement_ahead`],
+/// [`Parser::when_statement_ahead`] and
+/// [`Parser::lru_cache_declaration_ahead`] rather than by a [`TokenKind`] arm.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BlockStarter {
+    If,
+    Unless,
+    For,
+    Repeat,
+    While,
+    To,
+    Object,
+    Try,
+    Test,
+    Module,
+    Using,
+    When,
+    LruCache,
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
@@ -793,12 +827,12 @@ pub struct Parser {
     ///
     /// The AST is deliberately spelling-blind: `let x = 1` and `set x to 1`
     /// build the same [`Statement::Set`], so nothing downstream can tell which
-    /// spelling the writer used. The self-hosted compiler (ladder stage S2) has
-    /// no arms for the terse aliases yet (F-163-01), and its corpus guard has to
-    /// know exactly where a source uses one instead of guessing from the first
-    /// word of a line — `ret at 0` and `let + 1` are ordinary English
-    /// statements about variables named `ret` and `let`. This is the parser's
-    /// own record of the lookahead it already made.
+    /// spelling the writer used. The self-hosted compiler (ladder stage S2)
+    /// compiles both spellings, but its corpus guard still has to know exactly
+    /// where a source uses one instead of guessing from the first word of a
+    /// line — `ret at 0` and `let + 1` are ordinary English statements about
+    /// variables named `ret` and `let`. This is the parser's own record of the
+    /// lookahead it already made.
     terse_alias_lines: Vec<usize>,
 }
 
@@ -917,6 +951,40 @@ impl Parser {
         Ok(())
     }
 
+    /// Classifies the upcoming statement as one of the `... end` block forms, or
+    /// `None` if it is not a block.
+    ///
+    /// The one table [`Parser::opens_block`] and
+    /// [`Parser::parse_block_statement_inner`] both consult, so a block form
+    /// cannot be counted for the depth budget and left without a parser arm (or
+    /// the reverse). `using`, `when` and the `lru_cache` decorator are
+    /// contextual — ordinary names outside these statement shapes — so they are
+    /// classified by lookahead rather than by a [`TokenKind`] arm.
+    fn block_starter(&self) -> Option<BlockStarter> {
+        if self.using_statement_ahead() {
+            return Some(BlockStarter::Using);
+        }
+        if self.when_statement_ahead() {
+            return Some(BlockStarter::When);
+        }
+        if self.lru_cache_declaration_ahead() {
+            return Some(BlockStarter::LruCache);
+        }
+        match self.current().map(|token| &token.kind) {
+            Some(TokenKind::If) => Some(BlockStarter::If),
+            Some(TokenKind::Unless) => Some(BlockStarter::Unless),
+            Some(TokenKind::For) => Some(BlockStarter::For),
+            Some(TokenKind::Repeat) => Some(BlockStarter::Repeat),
+            Some(TokenKind::While) => Some(BlockStarter::While),
+            Some(TokenKind::To) => Some(BlockStarter::To),
+            Some(TokenKind::Object) => Some(BlockStarter::Object),
+            Some(TokenKind::Try) => Some(BlockStarter::Try),
+            Some(TokenKind::Test) => Some(BlockStarter::Test),
+            Some(TokenKind::Module) => Some(BlockStarter::Module),
+            _ => None,
+        }
+    }
+
     /// Whether the upcoming statement opens a `... end` block, and so parses its
     /// body by calling back into [`Parser::parse_statement`].
     ///
@@ -927,20 +995,9 @@ impl Parser {
     /// budget at all, so a file of them recursed until the stack overflowed and
     /// aborted the process — rather than being the
     /// `Blocks nest more than 64 levels deep` every other block form gets.
+    /// `when` was missing here for the same reason and had the same failure mode.
     fn opens_block(&self) -> bool {
-        matches!(
-            self.current().map(|token| &token.kind),
-            Some(TokenKind::If)
-                | Some(TokenKind::Unless)
-                | Some(TokenKind::For)
-                | Some(TokenKind::Repeat)
-                | Some(TokenKind::While)
-                | Some(TokenKind::To)
-                | Some(TokenKind::Object)
-                | Some(TokenKind::Try)
-                | Some(TokenKind::Test)
-                | Some(TokenKind::Module)
-        ) || self.using_statement_ahead()
+        self.block_starter().is_some()
     }
 
     /// Accounts for one more level of block nesting.
@@ -1022,19 +1079,23 @@ impl Parser {
     ///
     /// The AST cannot answer this — `let x = 1` and `set x to 1` build the same
     /// node — so the terse arms record the line as they take it. The stage-2
-    /// corpus guard uses this to keep a spelling the self-hosted compiler has no
-    /// arms for out of the fixed-point corpus (F-163-01).
+    /// corpus guard uses this to classify a source by its statement shape
+    /// rather than the first word of a line.
     pub fn terse_alias_lines(&self) -> &[usize] {
         &self.terse_alias_lines
     }
 
     fn parse_statement(&mut self) -> Result<Option<Stmt>> {
         let opened_block = self.opens_block();
+        let starter = self.block_starter();
         if opened_block {
             self.enter_block()?;
         }
 
-        let result = self.parse_statement_inner();
+        let result = match starter {
+            Some(starter) => self.parse_block_statement_inner(starter),
+            None => self.parse_statement_inner(),
+        };
 
         // Expression nesting is counted per statement, so one long expression
         // cannot spend the budget of the next one.
@@ -1047,6 +1108,52 @@ impl Parser {
         result
     }
 
+    /// Dispatches a statement that opens a `... end` block.
+    ///
+    /// A block body is parsed by calling back into [`Parser::parse_statement`],
+    /// so each nested block is one frame of parser stack. `parse_statement_inner`
+    /// carries the temporaries of every statement arm and is large in an
+    /// unoptimised build; routing block starters through this small dispatcher
+    /// keeps the recursive path off that frame, so a chain at
+    /// [`MAX_BLOCK_DEPTH`] stays inside a 2 MiB test thread stack instead of
+    /// overflowing it before the depth check can report the limit.
+    fn parse_block_statement_inner(&mut self, starter: BlockStarter) -> Result<Option<Stmt>> {
+        let span = self.span();
+        let stmt = match starter {
+            BlockStarter::If => self.parse_if()?,
+            BlockStarter::Unless => self.parse_unless()?,
+            BlockStarter::For => self.parse_for()?,
+            BlockStarter::Repeat => self.parse_repeat()?,
+            BlockStarter::While => self.parse_while()?,
+            BlockStarter::To => self.parse_function()?,
+            BlockStarter::Object => self.parse_object()?,
+            BlockStarter::Try => self.parse_try()?,
+            BlockStarter::Test => self.parse_test()?,
+            BlockStarter::Module => self.parse_module()?,
+            BlockStarter::Using => Some(self.parse_using()?),
+            BlockStarter::When => Some(self.parse_when()?),
+            BlockStarter::LruCache => Some(self.parse_cached_function()?),
+        };
+        Ok(self.wrap_statement(span, stmt))
+    }
+
+    /// Wraps a parsed statement in its source span, extending the span over a
+    /// `module` declaration's closing `end`.
+    fn wrap_statement(&self, span: Span, stmt: Option<Statement>) -> Option<Stmt> {
+        let span = match &stmt {
+            Some(Statement::Module { .. }) => match self
+                .pos
+                .checked_sub(1)
+                .and_then(|index| self.tokens.get(index))
+            {
+                Some(last) => Span::between(span.line, span.column, last.end_line, last.end_column),
+                None => span,
+            },
+            _ => span,
+        };
+        stmt.map(|statement| Stmt { span, statement })
+    }
+
     fn parse_statement_inner(&mut self) -> Result<Option<Stmt>> {
         let span = self.span();
         let token = match self.current() {
@@ -1054,29 +1161,12 @@ impl Parser {
             None => return Ok(None),
         };
 
-        if self.lru_cache_declaration_ahead() {
-            return self.parse_cached_function();
-        }
-
-        // `when` is not a reserved word: it is read as the head of a `when`
-        // statement only where a statement may begin and only when an
-        // expression follows it. `when + 1` and `set when to 5` therefore keep
-        // reading `when` as the ordinary name it has always been.
-        if self.when_statement_ahead() {
-            let statement = self.parse_when()?;
-            return Ok(Some(Stmt { span, statement }));
-        }
-
-        // `using` is contextual for the same reason: `set using to 5` and
-        // `say using` keep reading the ordinary name. It opens a block only
-        // when a statement begins with `using`, the expression before `as` is
-        // on the statement's line, and `as` is written at the top level of
-        // that expression.
-        if self.using_statement_ahead() {
-            let statement = self.parse_using()?;
-            return Ok(Some(Stmt { span, statement }));
-        }
-
+        // The block-opening forms — `if`, `unless`, `for`, `repeat`, `while`,
+        // `to`, `object`, `try`, `test`, `module`, the contextual `using` and
+        // `when`, and the contextual `lru_cache` decorator — are dispatched by
+        // `parse_block_statement_inner` after `opens_block` (`block_starter`)
+        // has counted the nesting level. They are deliberately absent here so
+        // the block dispatcher is the only arm table for them.
         let stmt: Option<Statement> = match &token.kind {
             // Terse aliases are read positionally rather than reserved in
             // `KEYWORDS`. `let` and `ret` are ordinary identifiers everywhere
@@ -1104,13 +1194,7 @@ impl Parser {
             }
             TokenKind::Set => self.parse_set()?,
             TokenKind::Constant => self.parse_constant()?,
-            TokenKind::Module => self.parse_module()?,
             TokenKind::Export => self.parse_export()?,
-            TokenKind::If => self.parse_if()?,
-            TokenKind::Unless => self.parse_unless()?,
-            TokenKind::For => self.parse_for()?,
-            TokenKind::Repeat => self.parse_repeat()?,
-            TokenKind::While => self.parse_while()?,
             TokenKind::Break => {
                 self.advance();
                 Some(Statement::Break)
@@ -1164,10 +1248,6 @@ impl Parser {
                 };
                 Some(Statement::GiveBack(expr))
             }
-            TokenKind::To => self.parse_function()?,
-            TokenKind::Object => self.parse_object()?,
-            TokenKind::Try => self.parse_try()?,
-            TokenKind::Test => self.parse_test()?,
             TokenKind::Expect => self.parse_expect()?,
             TokenKind::Import => {
                 self.advance();
@@ -1257,19 +1337,7 @@ impl Parser {
         // A module declaration spans from its `module` keyword to the `end`
         // that closes it. The bundler needs that closing line to place an
         // import after the declaration, once it has run, rather than before it.
-        let span = match &stmt {
-            Some(Statement::Module { .. }) => match self
-                .pos
-                .checked_sub(1)
-                .and_then(|index| self.tokens.get(index))
-            {
-                Some(last) => Span::between(span.line, span.column, last.end_line, last.end_column),
-                None => span,
-            },
-            _ => span,
-        };
-
-        Ok(stmt.map(|statement| Stmt { span, statement }))
+        Ok(self.wrap_statement(span, stmt))
     }
 
     /// Whether the statement at the cursor is the terse assignment
@@ -2801,7 +2869,11 @@ impl Parser {
     /// recognised. The capacity is a positive whole number; a cache of zero
     /// can never answer from memory, so it is refused rather than accepted as
     /// a decorator that silently does nothing.
-    fn parse_cached_function(&mut self) -> Result<Option<Stmt>> {
+    ///
+    /// `parse_statement` has already spent one level of the block budget for
+    /// this statement through [`Parser::block_starter`], just as it does for
+    /// `to`; the decorator must not spend a second one.
+    fn parse_cached_function(&mut self) -> Result<Statement> {
         let span = self.span();
         self.advance(); // consume 'lru_cache'
 
@@ -2849,7 +2921,6 @@ impl Parser {
         };
 
         self.expect(&TokenKind::To)?;
-        self.enter_block()?;
         let is_method = matches!(
             self.current().map(|token| &token.kind),
             Some(TokenKind::Can)
@@ -2857,9 +2928,7 @@ impl Parser {
         if is_method {
             self.advance(); // consume 'can'
         }
-        let parsed = self.parse_callable(Some(span));
-        self.leave_block();
-        let (name, params, body) = parsed?;
+        let (name, params, body) = self.parse_callable(Some(span))?;
         let statement = if is_method {
             Statement::Method {
                 name,
@@ -2876,7 +2945,7 @@ impl Parser {
                 cache: Some(capacity),
             }
         };
-        Ok(Some(Stmt { span, statement }))
+        Ok(statement)
     }
 
     /// Parses a method declaration inside an `object` body: either the
@@ -5113,9 +5182,11 @@ pub(crate) fn unmatched_opens(chars: &[char]) -> Vec<bool> {
 /// statement is — `to` opens a function body there and is a range bound in
 /// `for each i from 1 to 10`. Counting from the token stream alone has no such
 /// context, so it is only right where a statement can begin; see
-/// [`open_block_depth`]. Both tables answer the same question for every other
-/// block form, `module` included: it is a block wherever it can begin a
-/// statement.
+/// [`open_block_depth`]. Both tables answer the same question for every
+/// keyword block form, `module` included: it is a block wherever it can begin a
+/// statement. The contextual block forms (`using`, `when` and the `lru_cache`
+/// decorator) are recognised in [`open_block_depth`] by their own lookahead
+/// arms, mirroring the parser's shape checks.
 fn opens_block_at_statement_start(kind: &TokenKind) -> bool {
     matches!(
         kind,
@@ -5196,6 +5267,13 @@ pub fn open_block_depth(tokens: &[Token]) -> i32 {
                 depth += 1;
                 at_statement_start = false;
             }
+            // `when` is contextual too: a statement starting with `when` and
+            // followed by an expression opens a `when ... matches` block waiting
+            // for its `end`, matching `Parser::when_statement_ahead`.
+            _ if at_statement_start && when_statement_ahead_at(tokens, index) => {
+                depth += 1;
+                at_statement_start = false;
+            }
             kind if at_statement_start && opens_block_at_statement_start(kind) => {
                 let arm_of_else =
                     preceded_by_else == Some(tokens[index].line) && matches!(kind, TokenKind::If);
@@ -5250,6 +5328,24 @@ fn using_statement_ahead_at(tokens: &[Token], start: usize) -> bool {
         index += 1;
     }
     false
+}
+
+/// Whether the tokens from `start` open a `when <value> matches ...` block.
+///
+/// The token-stream counterpart of [`Parser::when_statement_ahead`], used by
+/// [`open_block_depth`] to recognise a contextual `when` statement: the word at
+/// a statement start followed by a token that can begin an expression.
+fn when_statement_ahead_at(tokens: &[Token], start: usize) -> bool {
+    if !matches!(
+        tokens.get(start).map(|token| &token.kind),
+        Some(TokenKind::Identifier(word)) if word == "when"
+    ) {
+        return false;
+    }
+    matches!(
+        tokens.get(start + 1).map(|token| &token.kind),
+        Some(kind) if Parser::kind_starts_expression(kind)
+    )
 }
 
 /// Whether the tokens from `start` are the `lru_cache` decorator of a `to`
@@ -5358,6 +5454,8 @@ mod tests {
             "try",
             "test \"a name\"",
             "module Math",
+            "using x as y then",
+            "when 1 matches x then",
         ];
 
         for opener in openers {
@@ -5429,6 +5527,33 @@ mod tests {
         assert_eq!(depth_of("if x then\nelse\nif y then\nend\nend"), 0);
     }
 
+    /// `when` is contextual, but at a statement start it opens a block just
+    /// like `if`, and every `matches`/`otherwise` arm shares its one `end`.
+    #[test]
+    fn edge_open_block_depth_counts_a_when_block_once_for_all_its_arms() {
+        assert_eq!(depth_of("when 1 matches x then"), 1);
+        assert_eq!(
+            depth_of("when 1 matches x then\n  say x\n  matches 2 then\n  say 2\n  end"),
+            0,
+            "the arms share the one block and its one end"
+        );
+        assert_eq!(
+            depth_of("when 1 matches x then\n  say x"),
+            1,
+            "a when whose end has not been typed yet is still open"
+        );
+        assert_eq!(
+            depth_of("set when to 1"),
+            0,
+            "a variable named when opens nothing"
+        );
+        assert_eq!(
+            depth_of("when + 1"),
+            0,
+            "when followed by an operator is the ordinary variable, not a block"
+        );
+    }
+
     #[test]
     fn open_block_depth_counts_nested_blocks() {
         assert_eq!(
@@ -5496,6 +5621,9 @@ mod tests {
             "try",
             "test \"a name\"",
             "module Math",
+            "using x as y then",
+            "when 1 matches x then",
+            "lru_cache(1) to cached()",
         ] {
             let mut source = String::new();
             for index in 0..past_budget {
