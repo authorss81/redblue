@@ -280,14 +280,16 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
                 params: p1,
                 body: b1,
                 cache: c1,
+                visibility: v1,
             },
             Statement::Function {
                 name: n2,
                 params: p2,
                 body: b2,
                 cache: c2,
+                visibility: v2,
             },
-        ) => n1 == n2 && p1 == p2 && c1 == c2 && same_stmts(b1, b2),
+        ) => n1 == n2 && p1 == p2 && c1 == c2 && v1 == v2 && same_stmts(b1, b2),
         (
             Statement::Method {
                 name: n1,
