@@ -825,7 +825,7 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
             f"In {elapsed_str} ({prev_ts} -> {cur_ts}): "
             f"+{pkg_new_cnt} packages ({new_pkgs_per_hr}/hr), "
             f"+{total_hardened_delta} slices hardened (pkg +{pkg_hardened_delta}, app +{app_hardened_delta}; {slices_hardened_per_hr}/hr), "
-            f"+{rbops_delta} rbops phases (total {len(cur_rbops)}), "
+            f"+{rbops_delta} rbops phases completed ({len(cur_rbops)} done), "
             f"+{app_new_cnt} apps, +{lean_new_cnt} lean proofs, +{pkg_delta} pkg phases{tr_suffix}"
         ),
         "slices_hardened_this_window": {
