@@ -1033,19 +1033,33 @@ fn edge_terse_alias_guard_reads_the_statement_shape_not_the_bare_word() {
         "to f()\n    set let to 1\n    give back let + 1\nend\nsay f()\n",
         "to f()\n    set ret to 3\n    give back ret - 1\nend\nsay f()\n",
         "to f()\n    let at 0\nend\n",
+        "to f()\n    set fn to [5]\n    fn at 0\n    give back fn at 0\nend\nsay f()\n",
+        "to f()\n    set fn to 1\n    give back fn + 1\nend\nsay f()\n",
+        "to f()\n    set fn to [5]\n    give back fn at (0)\nend\nsay f()\n",
+        "to fn(x)\n    give back x * 2\nend\nfn(3)\n",
     ];
     for source in english {
         assert_eq!(
             terse_alias_lines(source),
             Some(Vec::new()),
-            "an English statement about a variable named `let`/`ret` is not a terse \
-             alias:\n{source}"
+            "an English statement about a variable named `let`/`ret`/`fn` is not a \
+             terse alias:\n{source}"
         );
     }
     assert_eq!(
         terse_alias_lines("to f()\n    let x = 5\n    ret x\nend\nsay f()\n"),
         Some(vec![2, 3]),
         "the terse `let` and `ret` statements are what this guard exists to find"
+    );
+    assert_eq!(
+        terse_alias_lines("fn add(a)\n    give back a + 1\nend\nsay add(1)\n"),
+        Some(vec![1]),
+        "a terse `fn` declaration records its line"
+    );
+    assert_eq!(
+        terse_alias_lines("fn at(x)\n    ret x + 1\nend\nsay at(4)\n"),
+        Some(vec![1, 2]),
+        "a terse `fn` declaration named `at` records its line alongside its `ret`"
     );
     // A refused program is skipped rather than reported: stage 2 refuses it
     // whole, so it cannot reach the fixed-point corpus.

@@ -241,6 +241,7 @@ fn edge_deeply_nested_blocks_are_a_clean_error_not_a_stack_overflow() {
         "test \"deep\"",
         "module Deep",
         "to deep()",
+        "fn deep()",
     ] {
         let source = nested_blocks(open, MAX_BLOCK_DEPTH + 1);
         match lex_and_parse(&source) {
@@ -252,14 +253,20 @@ fn edge_deeply_nested_blocks_are_a_clean_error_not_a_stack_overflow() {
 
 #[test]
 fn edge_deeply_nested_functions_are_a_clean_error_not_a_stack_overflow() {
-    let source = format!(
-        "{}say 1\n{}",
-        "to f()\n".repeat(MAX_BLOCK_DEPTH + 1),
-        "end\n".repeat(MAX_BLOCK_DEPTH + 1)
-    );
-    match lex_and_parse(&source) {
-        Ok(_) => panic!("nested functions past the block depth limit should not parse"),
-        Err(error) => assert_spanned_parser_error(&error),
+    // Both function-declaration spellings open a block and parse their body by
+    // recursing, so both must spend the same budget. `fn` is a contextual
+    // opener classified by lookahead, and nothing but this pins that it stays
+    // in the recursion guard if `block_starter` is refactored.
+    for open in ["to f()", "fn f()"] {
+        let source = format!(
+            "{}say 1\n{}",
+            format!("{open}\n").repeat(MAX_BLOCK_DEPTH + 1),
+            "end\n".repeat(MAX_BLOCK_DEPTH + 1)
+        );
+        match lex_and_parse(&source) {
+            Ok(_) => panic!("nested {open:?} past the block depth limit should not parse"),
+            Err(error) => assert_spanned_parser_error(&error),
+        }
     }
 }
 

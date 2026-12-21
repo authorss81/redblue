@@ -259,6 +259,54 @@ say probe()
 }
 
 #[test]
+fn edge_fn_at_tight_parameter_list_is_a_declaration_but_spaced_at_is_an_index() {
+    // The parameter list tight against `at` is the declaration named `at`;
+    // a spaced `fn at (x)` or `fn at 0` is still an index on the variable `fn`.
+    let english = "\
+to at(x)
+    give back x + 1
+end
+say at(4)
+";
+    let terse = "\
+fn at(x)
+    ret x + 1
+end
+say at(4)
+";
+    assert_same_behavior(english, terse, "function declaration named `at`");
+    assert_eq!(
+        run_output(terse).expect("`fn at(x)` declaration should run"),
+        vec!["5".to_string()]
+    );
+
+    let spaced_index = "\
+to probe()
+    set fn to [10, 20]
+    set x to 1
+    give back fn at (x)
+end
+say probe()
+";
+    assert_eq!(
+        run_output(spaced_index).expect("`fn at (x)` should parse as an index expression"),
+        vec!["20".to_string()]
+    );
+
+    let worded_index = "\
+to probe()
+    set fn to [10, 20]
+    give back fn at 0
+end
+say probe()
+";
+    assert_eq!(
+        run_output(worded_index).expect("`fn at 0` should parse as an index expression"),
+        vec!["10".to_string()]
+    );
+}
+
+#[test]
 fn edge_fn_malformed_headers_fail_cleanly_with_parser_errors() {
     let unclosed = "fn add(a,\nend\n";
     let unclosed_error = parse_error(unclosed);
@@ -343,4 +391,75 @@ fn edge_fn_malformed_headers_match_verbose_to_diagnostics() {
             verbose_error
         );
     }
+}
+
+#[test]
+fn edge_terse_keywords_mix_with_english_and_empty_bodies() {
+    let english = "\
+to noop()
+end
+to combine(a, b)
+    set total to a + b
+    if total is greater than 10 then
+        give back total
+    end
+    give back 0
+end
+say combine(4, 9)
+";
+    let mixed = "\
+fn noop()
+end
+to combine(a, b)
+    let total = a + b
+    if total is greater than 10 then
+        ret total
+    end
+    ret 0
+end
+say combine(4, 9)
+";
+    assert_same_behavior(english, mixed, "mixed terse and English keywords");
+    assert_eq!(
+        run_output(mixed).expect("mixed terse and English program should run"),
+        vec!["13".to_string()]
+    );
+}
+
+#[test]
+fn edge_terse_malformed_let_fn_ret_headers_report_parser_errors() {
+    let cases = [
+        "let x to 5\n",
+        "let value =\n",
+        "fn add(a,\n",
+        "fn 5()\nend\n",
+        "ret (1\n",
+    ];
+    for source in cases {
+        let tokens = Lexer::tokenize(source).expect("malformed source should still lex");
+        let result = parser::parse(tokens);
+        assert!(
+            result.is_err(),
+            "malformed terse header {source:?} must be refused by the parser"
+        );
+        assert!(compile_source(source).is_err());
+    }
+}
+
+#[test]
+fn edge_terse_keywords_are_ordinary_identifiers_together() {
+    let source = "\
+to probe()
+    set let to 2
+    set ret to 3
+    set fn to 4
+    set fn to fn + 1
+    give back let + ret + fn
+end
+say probe()
+";
+    assert_eq!(
+        run_output(source).expect("variables named let, ret and fn should run"),
+        vec!["10".to_string()]
+    );
 }

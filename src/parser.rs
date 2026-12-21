@@ -2867,48 +2867,7 @@ impl Parser {
     /// it is taken as a malformed header that the callable parser rejects with
     /// a clear diagnostic.
     fn terse_function_ahead(&self) -> bool {
-        if !self.is_word_ahead(0, "fn") {
-            return false;
-        }
-        let Some(first) = self.current() else {
-            return false;
-        };
-        let Some(next) = self.tokens.get(self.pos + 1) else {
-            return false;
-        };
-        if next.line != first.line {
-            return false;
-        }
-        match &next.kind {
-            TokenKind::Identifier(word) if word == "at" => {
-                let after = self.tokens.get(self.pos + 2);
-                // `fn at(x)` writes the parameter list tight against the name
-                // `at`, so it is the declaration; `fn at 0`, `fn at[...]` and
-                // a spaced `fn at (x)` stay index expressions on `fn`.
-                if after.is_some_and(|operand| {
-                    operand.kind == TokenKind::LeftParen
-                        && operand.line == next.line
-                        && operand.column == next.end_column
-                }) {
-                    return true;
-                }
-                !after.is_some_and(|operand| {
-                    operand.line == next.line
-                        && Self::kind_starts_operand(&operand.kind)
-                        && operand.kind != TokenKind::To
-                })
-            }
-            TokenKind::Identifier(_)
-            | TokenKind::Number(_)
-            | TokenKind::Text(_)
-            | TokenKind::YesNo(_)
-            | TokenKind::Nothing
-            | TokenKind::LeftBrace
-            | TokenKind::This
-            | TokenKind::Not
-            | TokenKind::Expect => true,
-            _ => false,
-        }
+        terse_function_ahead_in(self.tokens.get(self.pos..).unwrap_or_default())
     }
 
     /// The capacity an `lru_cache` decorator gets when it names none.
@@ -5288,9 +5247,10 @@ pub(crate) fn unmatched_opens(chars: &[char]) -> Vec<bool> {
 /// context, so it is only right where a statement can begin; see
 /// [`open_block_depth`]. Both tables answer the same question for every
 /// keyword block form, `module` included: it is a block wherever it can begin a
-/// statement. The contextual block forms (`using`, `when` and the `lru_cache`
-/// decorator) are recognised in [`open_block_depth`] by their own lookahead
-/// arms, mirroring the parser's shape checks.
+/// statement. The contextual block forms (`using`, `when`, the `lru_cache`
+/// decorator and the terse `fn` declaration) are recognised in
+/// [`open_block_depth`] by their own lookahead arms, mirroring the parser's
+/// shape checks.
 fn opens_block_at_statement_start(kind: &TokenKind) -> bool {
     matches!(
         kind,
@@ -5378,6 +5338,14 @@ pub fn open_block_depth(tokens: &[Token]) -> i32 {
                 depth += 1;
                 at_statement_start = false;
             }
+            // `fn` is contextual like `let` and `ret`: a terse `fn name(...)`
+            // declaration opens a block, while a call/index/arithmetic use of
+            // the ordinary identifier `fn` does not. Without this arm a REPL
+            // running `fn add(a)` as a finished program reports a missing `end`.
+            _ if at_statement_start && terse_function_ahead_in(&tokens[index..]) => {
+                depth += 1;
+                at_statement_start = false;
+            }
             kind if at_statement_start && opens_block_at_statement_start(kind) => {
                 let arm_of_else =
                     preceded_by_else == Some(tokens[index].line) && matches!(kind, TokenKind::If);
@@ -5432,6 +5400,60 @@ fn using_statement_ahead_at(tokens: &[Token], start: usize) -> bool {
         index += 1;
     }
     false
+}
+
+/// Whether the token slice beginning at its first token opens a terse
+/// `fn <name>(...)` declaration rather than an expression on a variable named
+/// `fn`.
+///
+/// Shared by [`Parser::terse_function_ahead`] and [`open_block_depth`] so the
+/// parser and the REPL's token-stream counter cannot disagree about which `fn`
+/// lines open a block: drift there shows up only as a REPL waiting for an `end`
+/// that never comes, or refusing a finished program. `fn` stays an ordinary
+/// identifier, so a call `fn(3)`, an index `fn at 0` or a variable statement
+/// `set fn to ...` must not count as a block. `fn at(x)` writes the parameter
+/// list tight against the name `at`, so it is the declaration; `fn at 0`,
+/// `fn at[...]` and a spaced `fn at (x)` stay index expressions on `fn`.
+fn terse_function_ahead_in(tokens: &[Token]) -> bool {
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    if !matches!(&first.kind, TokenKind::Identifier(word) if word == "fn") {
+        return false;
+    }
+    let Some(next) = tokens.get(1) else {
+        return false;
+    };
+    if next.line != first.line {
+        return false;
+    }
+    match &next.kind {
+        TokenKind::Identifier(word) if word == "at" => {
+            let after = tokens.get(2);
+            if after.is_some_and(|operand| {
+                operand.kind == TokenKind::LeftParen
+                    && operand.line == next.line
+                    && operand.column == next.end_column
+            }) {
+                return true;
+            }
+            !after.is_some_and(|operand| {
+                operand.line == next.line
+                    && Parser::kind_starts_operand(&operand.kind)
+                    && operand.kind != TokenKind::To
+            })
+        }
+        TokenKind::Identifier(_)
+        | TokenKind::Number(_)
+        | TokenKind::Text(_)
+        | TokenKind::YesNo(_)
+        | TokenKind::Nothing
+        | TokenKind::LeftBrace
+        | TokenKind::This
+        | TokenKind::Not
+        | TokenKind::Expect => true,
+        _ => false,
+    }
 }
 
 /// Whether the tokens from `start` open a `when <value> matches ...` block.
@@ -5560,6 +5582,8 @@ mod tests {
             "module Math",
             "using x as y then",
             "when 1 matches x then",
+            "fn greet(name)",
+            "fn at(x)",
         ];
 
         for opener in openers {
@@ -5569,6 +5593,17 @@ mod tests {
                 0,
                 "{:?} is closed by one 'end'",
                 opener
+            );
+        }
+
+        // `fn` is contextual: these ordinary identifier shapes open no block,
+        // so a REPL must run them instead of waiting for an `end`.
+        for expression in ["fn(3)", "fn at 0", "fn at (x)", "set fn to 1"] {
+            assert_eq!(
+                depth_of(expression),
+                0,
+                "{:?} is not a terse declaration",
+                expression
             );
         }
     }

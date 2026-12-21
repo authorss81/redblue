@@ -1522,7 +1522,7 @@ mod grammar_conformance {
             "fn f()\n    say \"a\"\nend\n",
             "fn f(a : number, b) : number\n    ret a\nend\n",
         ],
-        refused: &[],
+        refused: &["fn f(x of number)\n    ret x\nend\n"],
     },
     // §4.6 Object Declaration
     Spec {
