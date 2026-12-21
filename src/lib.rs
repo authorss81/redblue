@@ -574,6 +574,38 @@ pub fn run_cli() {
                 process::exit(1);
             }
         }
+        // `rb format [--style=english|terse] [--check] <file>` — one parser
+        // for every flag combination, so `--style=terse --check` works in any
+        // order. Matched before the `3` and `4` arms, which could only spell
+        // one fixed argument list each.
+        n if n >= 3 && args[1] == "format" => match format_args(&args[2..]) {
+            Ok((path, style, check)) => match fs::read_to_string(&path) {
+                Ok(source) => match formatter::format_with_style(&source, style) {
+                    Ok(formatted) => {
+                        if check {
+                            if formatter::needs_reformat(&source, &formatted) {
+                                println!("File would be reformatted");
+                                process::exit(1);
+                            }
+                        } else {
+                            print!("{}", formatted);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Format error: {}", e);
+                        process::exit(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("Error reading file: {}", e);
+                    process::exit(1);
+                }
+            },
+            Err(message) => {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        },
         // `rb test --coverage` — the project suite with coverage collection.
         // Matched before the `3` arm, which would otherwise read `--coverage`
         // as the name of a file to run.
@@ -653,19 +685,6 @@ pub fn run_cli() {
                         process::exit(1);
                     }
                 },
-                "format" => match fs::read_to_string(path) {
-                    Ok(source) => match formatter::format(&source) {
-                        Ok(formatted) => print!("{}", formatted),
-                        Err(e) => {
-                            eprintln!("Format error: {}", e);
-                            process::exit(1);
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("Error reading file: {}", e);
-                        process::exit(1);
-                    }
-                },
                 "lint" => match fs::read_to_string(path) {
                     Ok(source) => {
                         let (errors, warnings) = linter::lint_in(&source, root_of(path));
@@ -720,13 +739,11 @@ pub fn run_cli() {
         }
         // `rb bootstrap [out-dir] [--compiler <file>] [--rollback]` — matched
         // on the command name alone rather than on an argument count, because
-        // its flags make the count arbitrary: the `4` arm below claims every
-        // four-argument invocation for `format --check` and prints the help
-        // text for the rest, so `rb bootstrap out --rollback` exited 1 having
-        // said nothing at all, and `rb bootstrap out --compiler f.rb` fell
-        // through to the usage arm. Both failures are silent — the help text
-        // goes to stdout — which is the worst way for a release command to
-        // fail.
+        // its flags make the count arbitrary. A fixed `4` arm used to claim
+        // four-argument invocations for `format --check` and print help for
+        // the rest, so `rb bootstrap out --rollback` exited 1 having said
+        // nothing useful. Both failures were silent — the help text goes to
+        // stdout — which is the worst way for a release command to fail.
         n if n >= 3 && args[1] == "bootstrap" => {
             if let Err(message) = bootstrap_args(&args[2..]) {
                 eprintln!("Error: {}", message);
@@ -788,33 +805,6 @@ pub fn run_cli() {
                 process::exit(1);
             }
         }
-        4 => {
-            let cmd = &args[1];
-            if cmd == "format" && args[2] == "--check" {
-                let path = &args[3];
-                match fs::read_to_string(path) {
-                    Ok(source) => match formatter::format(&source) {
-                        Ok(formatted) => {
-                            if formatter::needs_reformat(&source, &formatted) {
-                                println!("File would be reformatted");
-                                process::exit(1);
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("Format error: {}", e);
-                            process::exit(1);
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("Error reading file: {}", e);
-                        process::exit(1);
-                    }
-                }
-            } else {
-                print_help();
-                process::exit(1);
-            }
-        }
         // Reaching here is a usage error — a command with arguments no arm
         // claimed — and it exits non-zero. It used to return normally, so the
         // help text was printed and the shell was told the command succeeded.
@@ -823,6 +813,71 @@ pub fn run_cli() {
             process::exit(1);
         }
     }
+}
+
+/// `rb format [--style=<alternatives>] [--check] [--] <file>` — parses the
+/// format flags in any order, defaulting to the canonical English style.
+fn format_args(rest: &[String]) -> Result<(String, formatter::FormatStyle, bool), String> {
+    let mut path: Option<String> = None;
+    let mut style = formatter::FormatStyle::English;
+    let mut check = false;
+    let mut index = 0;
+    let mut options_ended = false;
+
+    while index < rest.len() {
+        let argument = &rest[index];
+        if !options_ended && argument == "--" {
+            options_ended = true;
+        } else if !options_ended && argument == "--check" {
+            check = true;
+        } else if !options_ended {
+            if let Some(value) = argument.strip_prefix("--style=") {
+                style = parse_format_style(value)?;
+            } else if argument == "--style" {
+                let value = rest.get(index + 1).ok_or_else(|| {
+                    format!(
+                        "--style needs a value: {}",
+                        formatter::FormatStyle::accepted_alternatives()
+                    )
+                })?;
+                style = parse_format_style(value)?;
+                index += 1;
+            } else if argument.starts_with('-') && argument != "-" {
+                return Err(format!("rb format does not take {argument}"));
+            } else if path.is_some() {
+                return Err(format!(
+                    "rb format takes one file, and {argument} is a second"
+                ));
+            } else {
+                path = Some(argument.clone());
+            }
+        } else if path.is_some() {
+            return Err(format!(
+                "rb format takes one file, and {argument} is a second"
+            ));
+        } else {
+            path = Some(argument.clone());
+        }
+        index += 1;
+    }
+
+    let path = path.ok_or_else(|| {
+        format!(
+            "rb format needs a file, as in `rb format [--style={}] file.rb`",
+            formatter::FormatStyle::accepted_alternatives()
+        )
+    })?;
+    Ok((path, style, check))
+}
+
+fn parse_format_style(value: &str) -> Result<formatter::FormatStyle, String> {
+    formatter::FormatStyle::parse(value).ok_or_else(|| {
+        format!(
+            "Unknown format style '{}'; expected one of: {}",
+            value,
+            formatter::FormatStyle::accepted_spellings()
+        )
+    })
 }
 
 /// `rb debug <file> [--break <line>]...` — the file to debug and the
@@ -1145,8 +1200,14 @@ fn print_help() {
     println!("  rb test        Run the current project's tests");
     println!("  rb test <file> Run specific test file");
     println!("  rb doc <file>  Generate Markdown API reference from /// doc-comments");
-    println!("  rb format <file>  Format a Redblue file");
-    println!("  rb format --check <file>  Check if file needs formatting");
+    println!(
+        "  rb format [--style={}] <file>  Format a Redblue file",
+        formatter::FormatStyle::accepted_alternatives()
+    );
+    println!(
+        "  rb format [--style={}] --check <file>  Check formatting",
+        formatter::FormatStyle::accepted_alternatives()
+    );
     println!("  rb lint <file>  Lint a Redblue file");
     println!(
         "  rb debug <file> [--break <line>] [-b <line>] [--break=<line>]  Debug a Redblue file"

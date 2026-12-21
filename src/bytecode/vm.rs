@@ -2871,6 +2871,11 @@ impl BytecodeVm {
                 let actual = self.pop()?;
                 match crate::testing::assertions::assert_values_equal(&expected, &actual) {
                     Ok(()) => {
+                        // `expect` is an expression: a passing comparison
+                        // answers `nothing`, exactly as the tree-walking VM
+                        // evaluates it. A statement position discards that
+                        // value with the `POP` the compiler emits.
+                        self.push(Value::Nothing());
                         self.advance(frame);
                         Ok(())
                     }

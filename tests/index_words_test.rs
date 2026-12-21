@@ -1281,6 +1281,7 @@ fn expression_kinds_from_parser() -> std::collections::BTreeSet<String> {
             "Minus" => "minus",
             "To" => "to",
             "This" => "this",
+            "Expect" => "expect",
             "MightFail" => "mightfail",
             other => panic!("the expression table names an unmapped kind `{other}`"),
         };

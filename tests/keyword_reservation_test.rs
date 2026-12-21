@@ -1375,6 +1375,26 @@ mod grammar_conformance {
             "set xs to [1]\nxs[0] to 2\n",
         ],
     },
+    // §4.2 Assignment Statements — the terse `let ... =` aliases.
+    Spec {
+        name: "terse_assignment",
+        rhs_contains: "",
+        kind: Kind::Parses,
+        accepted: &[
+            "let x = 1\n",
+            "let this = 1\n",
+            "let a, b = 1, 2\n",
+            "let r.x = 1\n",
+            "let this.x = 1\n",
+        ],
+        refused: &[
+            "let x to 1\n",
+            "let x = \n",
+            "let a, b = 1\n",
+            "let a = 1, 2\n",
+            "let this, b = 1, 2\n",
+        ],
+    },
     // §4.3 Control Flow Statements
     Spec {
         name: "if_statement",
@@ -3024,6 +3044,113 @@ mod grammar_conformance {
     }
 
     #[test]
+    fn edge_terse_assignment_production_matches_its_conformance_entry() {
+        // The terse `let ... =` production in §4.2 is a parsed surface, so every
+        // documented alternative must be exercised by an accepted sample and the
+        // entry must agree with the front end.
+        for source in [
+            "let x = 1\n",
+            "let this = 1\n",
+            "let a, b = 1, 2\n",
+            "let r.x = 1\n",
+            "let this.x = 1\n",
+        ] {
+            assert!(
+                parses(source).is_ok(),
+                "the documented terse assignment form must parse: {:?}",
+                source
+            );
+        }
+
+        // Mixing the two spellings is refused, so the entry cannot be satisfied
+        // by a sample that only looks terse. `this` is a single-target form.
+        for source in ["let x to 1\n", "set x = 1\n", "let this, b = 1, 2\n"] {
+            assert!(
+                parses(source).is_err(),
+                "a mixed assignment delimiter must be refused: {:?}",
+                source
+            );
+        }
+
+        // A documented literal no sample exercises must be reported: rewriting
+        // `=` as `is` in the production leaves the accepted samples silent.
+        let doctored = GRAMMAR.replace(
+            "terse_assignment = 'let' identifier '=' expression",
+            "terse_assignment = 'let' identifier 'is' expression",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the terse_assignment production the negative case edits must still be in the document"
+        );
+
+        let problems = problems(&doctored, SPECS);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("terse_assignment") && problem.contains("'is'")),
+            "a terse_assignment literal no accepted sample exercises must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_terse_assignment_removed_from_the_document_is_reported() {
+        // Renaming the production out of the document leaves the new `Spec`
+        // naming nothing; that orphan entry must be reported.
+        let doctored = GRAMMAR.replace(
+            "terse_assignment = 'let' identifier '=' expression",
+            "wibble = 'let' identifier '=' expression",
+        );
+        assert_ne!(
+            doctored, GRAMMAR,
+            "the terse_assignment production the negative case renames must still be in the document"
+        );
+
+        let problems = problems(&doctored, SPECS);
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.contains("terse_assignment")
+                    && problem.contains("names no production")),
+            "an entry whose production is gone must be reported, got: {:?}",
+            problems
+        );
+    }
+
+    #[test]
+    fn edge_terse_assignment_refusals_hold_through_the_analyzer() {
+        // The accepted forms must survive the full front end, not just the
+        // parser, so the conformance samples are not parser-only shapes.
+        for source in [
+            "let x = 1\n",
+            "let a, b = 1, 2\n",
+            "set r to {a: 1}\nlet r.x = 1\n",
+        ] {
+            assert!(
+                refused(source).is_ok(),
+                "a documented terse assignment form must survive the analyzer: {:?}",
+                source
+            );
+        }
+
+        // Malformed and mixed forms are refused by the same front end.
+        for source in [
+            "let x to 1\n",
+            "let x = \n",
+            "let = 1\n",
+            "let a, = 1\n",
+            "let this, b = 1, 2\n",
+            "set x = 1\n",
+        ] {
+            assert!(
+                refused(source).is_err(),
+                "a malformed or mixed terse assignment must be refused: {:?}",
+                source
+            );
+        }
+    }
+
+    #[test]
     fn edge_a_not_implemented_marker_on_a_production_that_parses_is_reported() {
         let doctored = GRAMMAR.replace(
             "// Arithmetic\nadd_op       = '+'",
@@ -3284,7 +3411,7 @@ mod grammar_conformance {
         ("3.1", 3),
         ("3.2", 1),
         ("4.1", 3),
-        ("4.2", 1),
+        ("4.2", 2),
         ("4.3", 8),
         ("4.4", 3),
         ("4.5", 2),
