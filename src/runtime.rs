@@ -15,10 +15,12 @@
 //! The tree-walker is the reference: what is here is what it already did,
 //! moved rather than rewritten, so `rb run` behaves exactly as before.
 
+use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
@@ -2250,6 +2252,540 @@ impl LruCache {
             self.entries.remove(0);
         }
         self.entries.push((args.to_vec(), value));
+    }
+}
+
+/// A bounded regional bump arena for one fiber's short-lived allocations.
+///
+/// The arena reserves a fixed byte budget when it is created and hands out
+/// aligned slices by advancing a single cursor. An allocation never asks the
+/// global allocator for memory, so two fibers with their own arenas never
+/// contend on a heap lock. [`ArenaScope`] records the cursor when a scoped task
+/// begins and rewinds it in O(1) when the task leaves — whether it returns,
+/// fails, or unwinds — so the whole region is reclaimed at once and the same
+/// bytes are ready for the next task.
+///
+/// The budget is allocated once, with a base address aligned to
+/// [`RegionArena::MAX_SUPPORTED_ALIGNMENT`], so every slice whose offset is a
+/// multiple of `alignment` is also aligned in memory. The allocation is zeroed
+/// by the allocator, which on the usual platforms maps fresh zero pages lazily:
+/// creating an arena does not fault the whole budget in, and every byte a slice
+/// can read is initialised.
+///
+/// Every scope is a *generation*. The arena remembers which generations are
+/// still open and stamps each handle with the generation that allocated it, so
+/// a handle stops naming live bytes the moment its region is rewound or reset —
+/// even when a later allocation is handed the very same offset. An offset check
+/// alone cannot do that: bytes reclaimed from one task are routinely reissued to
+/// the next one, and a stale handle that passed a bare bounds check would
+/// silently read its successor's data.
+pub struct RegionArena {
+    /// Process-wide identity, so a handle minted by one arena is never accepted
+    /// by another even when both start at the same offset and generation.
+    id: u64,
+    /// The over-aligned, zero-initialised byte budget. Allocated once in
+    /// [`RegionArena::try_new`] and released in `Drop`; it never grows and never
+    /// falls back to the heap.
+    storage: NonNull<u8>,
+    /// The exact layout `storage` was allocated with, so `Drop` deallocates
+    /// with the same size and alignment and `capacity` reads the budget.
+    layout: Layout,
+    cursor: usize,
+    allocations: usize,
+    /// The generations that are still open, outermost first. The first entry is
+    /// the arena's own generation, which only [`RegionArena::reset`] retires.
+    generations: Vec<u64>,
+    /// The next generation to hand out. Generations are never reissued, so a
+    /// retired handle can never come back to life.
+    next_generation: u64,
+}
+
+// SAFETY: `RegionArena` uniquely owns its buffer. Moving the arena to another
+// thread moves that ownership, and no other handle can alias the bytes.
+unsafe impl Send for RegionArena {}
+// SAFETY: `&RegionArena` only exposes `&[u8]` reads through `slice`; every
+// mutation requires `&mut self`, which the borrow checker already serialises.
+unsafe impl Sync for RegionArena {}
+
+impl Drop for RegionArena {
+    fn drop(&mut self) {
+        if self.layout.size() == 0 {
+            return;
+        }
+        // SAFETY: `storage` was allocated in `try_new` with exactly this
+        // layout, is still live, and is uniquely owned by `self` here.
+        unsafe { dealloc(self.storage.as_ptr(), self.layout) };
+    }
+}
+
+/// Source of unique arena identities for the lifetime of the process.
+static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
+
+impl RegionArena {
+    /// How many nested scopes the arena can track before its generation stack
+    /// has to grow. Reserving the common depth up front keeps opening a scope
+    /// allocation-free, like the bump allocations it wraps. The reservation is
+    /// comfortably deeper than the fiber-task nesting the arena is built for.
+    const OPEN_GENERATIONS_RESERVED: usize = 64;
+}
+
+/// An aligned byte range handed out by a [`RegionArena`].
+///
+/// The handle is an offset, a length, the generation of the region that
+/// produced it, and the identity of the arena it belongs to rather than a
+/// borrow, so a task can allocate several regions before reading any of them. A
+/// handle only names live bytes while its arena matches and its generation is
+/// still open; [`RegionArena::slice`] refuses one from a rewound scope, a reset
+/// arena, or a different arena with a `RuntimeError` instead of reading bytes a
+/// later allocation or another task now owns.
+/// A handle from one arena can never be used against another, and a handle
+/// whose scope was rewound or whose arena was reset is refused even when the
+/// same offset is later reissued.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ArenaSlice {
+    arena: u64,
+    offset: usize,
+    len: usize,
+    generation: u64,
+}
+
+impl std::fmt::Debug for ArenaSlice {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ArenaSlice")
+            .field("offset", &self.offset)
+            .field("len", &self.len)
+            .field("generation", &self.generation)
+            .finish()
+    }
+}
+
+impl ArenaSlice {
+    /// Where this slice starts inside the arena's byte budget.
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// How many bytes this slice holds.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether this slice holds no bytes at all.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The region generation that handed out this slice.
+    ///
+    /// Two handles with the same offset and length but different generations
+    /// name different allocations: the older one is stale.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl RegionArena {
+    /// The largest byte budget an arena accepts: 1 GiB.
+    ///
+    /// The budget is allocated once at construction, so an unbounded request
+    /// would either fault the whole range in (a page-fault loop) or be killed by
+    /// the OOM killer after an overcommitted reservation succeeds. This ceiling
+    /// turns such a request into a clean [`Error::Runtime`] instead. Fibers
+    /// allocate KiB-sized regions, so 1 GiB is far above any real budget.
+    pub const MAX_CAPACITY: usize = 1024 * 1024 * 1024;
+
+    /// The strictest alignment an allocation may request: 16 bytes.
+    ///
+    /// The buffer's base address is aligned to this value, so an offset that is
+    /// a multiple of any power-of-two alignment up to 16 is also aligned in
+    /// memory. A larger request is refused cleanly rather than silently
+    /// returning a pointer that is not aligned as promised.
+    pub const MAX_SUPPORTED_ALIGNMENT: usize = 16;
+
+    /// Creates an arena with a fixed budget of `capacity` bytes.
+    ///
+    /// The budget is the arena's entire bound: no allocation can grow it or
+    /// fall back to the heap, so exhausting it is always a clean failure. A
+    /// budget that cannot be reserved at all is reported as a `RuntimeError`;
+    /// use [`RegionArena::new`] when a panic is acceptable instead.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Error::Runtime` if `capacity` exceeds
+    /// [`RegionArena::MAX_CAPACITY`] or the allocation cannot be reserved.
+    pub fn try_new(capacity: usize) -> Result<Self> {
+        if capacity > Self::MAX_CAPACITY {
+            return Err(Error::Runtime(
+                format!(
+                    "arena capacity {capacity} exceeds the maximum arena capacity {}",
+                    Self::MAX_CAPACITY
+                ),
+                Span::new(1, 1),
+            ));
+        }
+        let layout =
+            Layout::from_size_align(capacity, Self::MAX_SUPPORTED_ALIGNMENT).map_err(|_| {
+                Error::Runtime(
+                    format!("arena cannot lay out its {capacity}-byte budget"),
+                    Span::new(1, 1),
+                )
+            })?;
+        let storage = if capacity == 0 {
+            NonNull::dangling()
+        } else {
+            // `alloc_zeroed` asks the allocator for zeroed storage, so every
+            // byte a slice can read is initialised without an eager memset over
+            // the whole budget in this module.
+            // SAFETY: `layout` has a non-zero size, and the returned pointer is
+            // checked for null before it is stored.
+            let pointer = unsafe { alloc_zeroed(layout) };
+            NonNull::new(pointer).ok_or_else(|| {
+                Error::Runtime(
+                    format!("arena cannot reserve its {capacity}-byte budget"),
+                    Span::new(1, 1),
+                )
+            })?
+        };
+        let mut generations = Vec::with_capacity(Self::OPEN_GENERATIONS_RESERVED);
+        generations.push(0);
+        Ok(Self {
+            id: NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed),
+            storage,
+            layout,
+            cursor: 0,
+            allocations: 0,
+            generations,
+            next_generation: 1,
+        })
+    }
+
+    /// Creates an arena with a fixed budget of `capacity` bytes.
+    ///
+    /// The budget is the arena's entire bound: no allocation can grow it or
+    /// fall back to the heap, so exhausting it is always a clean failure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capacity` exceeds [`RegionArena::MAX_CAPACITY`] or cannot be
+    /// reserved. Use [`RegionArena::try_new`] to receive that failure as a
+    /// clean `RuntimeError`.
+    pub fn new(capacity: usize) -> Self {
+        Self::try_new(capacity).expect("arena capacity must be within the ceiling and reservable")
+    }
+
+    /// The total byte budget this arena may hand out.
+    pub fn capacity(&self) -> usize {
+        self.layout.size()
+    }
+
+    /// How many bytes the live region currently holds.
+    pub fn used(&self) -> usize {
+        self.cursor
+    }
+
+    /// How many bytes remain before the budget is exhausted.
+    pub fn remaining(&self) -> usize {
+        self.capacity() - self.cursor
+    }
+
+    /// How many non-empty slices are currently live in the enclosing region.
+    ///
+    /// A scope drop restores the count that was live when it opened, so the
+    /// counter tracks live allocations rather than a cumulative total since
+    /// the arena was created.
+    pub fn allocations(&self) -> usize {
+        self.allocations
+    }
+
+    /// Opens a scoped task region at the current cursor.
+    ///
+    /// Everything allocated through the returned [`ArenaScope`] is reclaimed in
+    /// O(1) when it is dropped, on success and on failure alike, and the
+    /// generation it opened is retired so no handle from it can be read again.
+    /// Scopes nest: an inner scope rewinds only to where it began.
+    pub fn scope(&mut self) -> ArenaScope<'_> {
+        let start = self.cursor;
+        let start_allocations = self.allocations;
+        let generation = self.open_generation();
+        ArenaScope {
+            arena: self,
+            start,
+            start_allocations,
+            generation,
+        }
+    }
+
+    /// Reclaims every byte in the arena in O(1) and retires every handle it has
+    /// handed out so far, including the handles of scopes still open.
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+        self.allocations = 0;
+        self.generations.clear();
+        let generation = self.mint_generation();
+        self.generations.push(generation);
+    }
+
+    /// Mints a generation that has never been open before.
+    fn mint_generation(&mut self) -> u64 {
+        let generation = self.next_generation;
+        // A 64-bit generation counter is never exhausted in practice; saturating
+        // keeps the arena panic-free, and even a saturated reuse stays
+        // memory-safe because liveness also requires the bytes to be inside the
+        // live region.
+        self.next_generation = self.next_generation.saturating_add(1);
+        generation
+    }
+
+    /// Opens a generation that stays live until its scope drops.
+    fn open_generation(&mut self) -> u64 {
+        let generation = self.mint_generation();
+        self.generations.push(generation);
+        generation
+    }
+
+    /// Retires `generation` for good: its bytes are live no more.
+    fn close_generation(&mut self, generation: u64) {
+        // Scopes nest, so the scope being dropped always owns the top entry and
+        // popping keeps teardown O(1). The scan is a defensive fallback for a
+        // future caller that retires out of order.
+        if self.generations.last() == Some(&generation) {
+            self.generations.pop();
+        } else {
+            self.generations.retain(|open| *open != generation);
+        }
+    }
+
+    /// The generation new allocations are stamped with.
+    fn current_generation(&self) -> u64 {
+        // The arena's own generation is always present, so this never falls
+        // back in practice; if it somehow did, stamping 0 (a retired
+        // generation) makes the handle unreadable rather than unsafe.
+        self.generations.last().copied().unwrap_or(0)
+    }
+
+    /// Reserves an aligned byte range of `size` bytes.
+    ///
+    /// `alignment` must be a non-zero power of two no larger than
+    /// [`RegionArena::MAX_SUPPORTED_ALIGNMENT`], so the returned range is
+    /// aligned both in offset and in memory. A request that would pass the
+    /// arena's budget leaves the cursor untouched and returns a catchable
+    /// [`Error::Runtime`] naming the arena rather than aborting.
+    pub fn alloc(&mut self, span: Span, size: usize, alignment: usize) -> Result<ArenaSlice> {
+        if alignment == 0 || !alignment.is_power_of_two() {
+            return Err(Error::Runtime(
+                format!(
+                    "arena allocation alignment must be a non-zero power of two, got {alignment}"
+                ),
+                span,
+            ));
+        }
+        if alignment > Self::MAX_SUPPORTED_ALIGNMENT {
+            return Err(Error::Runtime(
+                format!(
+                    "arena allocation alignment {alignment} exceeds the maximum supported alignment {}",
+                    Self::MAX_SUPPORTED_ALIGNMENT
+                ),
+                span,
+            ));
+        }
+        if size == 0 {
+            return Ok(ArenaSlice {
+                arena: self.id,
+                offset: self.cursor,
+                len: 0,
+                generation: self.current_generation(),
+            });
+        }
+
+        let aligned = self
+            .cursor
+            .checked_add(alignment - 1)
+            .map(|cursor| cursor & !(alignment - 1))
+            .filter(|aligned| *aligned >= self.cursor)
+            .ok_or_else(|| self.exhausted(span, size, alignment))?;
+        let end = aligned
+            .checked_add(size)
+            .filter(|end| *end <= self.capacity())
+            .ok_or_else(|| self.exhausted(span, size, alignment))?;
+
+        self.cursor = end;
+        self.allocations = self.allocations.saturating_add(1);
+        Ok(ArenaSlice {
+            arena: self.id,
+            offset: aligned,
+            len: size,
+            generation: self.current_generation(),
+        })
+    }
+
+    /// Copies `bytes` into a newly reserved aligned range and returns its handle.
+    pub fn alloc_bytes(
+        &mut self,
+        span: Span,
+        bytes: &[u8],
+        alignment: usize,
+    ) -> Result<ArenaSlice> {
+        let slice = self.alloc(span, bytes.len(), alignment)?;
+        // SAFETY: `slice` names a live range inside the zero-initialised
+        // budget and is not aliased during this copy.
+        let target = unsafe {
+            std::slice::from_raw_parts_mut(self.storage.as_ptr().add(slice.offset), slice.len)
+        };
+        target.copy_from_slice(bytes);
+        Ok(slice)
+    }
+
+    /// Reads a live slice allocated from this arena.
+    ///
+    /// A handle whose scope has been rewound or whose arena has been reset is
+    /// refused with a `RuntimeError` at `span` instead of reading reclaimed
+    /// bytes. The range check behind the generation test is a defensive
+    /// assertion: every minted handle ends at the cursor of its own live
+    /// generation, so the generation check is the reachable refusal.
+    pub fn slice(&self, span: Span, slice: ArenaSlice) -> Result<&[u8]> {
+        let end = self
+            .live_end(slice)
+            .map_err(|refusal| self.refuse_slice(span, refusal))?;
+        let len = end - slice.offset;
+        // SAFETY: `live_end` proved `offset..offset + len` lies inside the
+        // allocated budget, which was zero-initialised at construction.
+        Ok(unsafe { std::slice::from_raw_parts(self.storage.as_ptr().add(slice.offset), len) })
+    }
+
+    /// Mutably reads a live slice allocated from this arena.
+    pub fn slice_mut(&mut self, span: Span, slice: ArenaSlice) -> Result<&mut [u8]> {
+        let end = self
+            .live_end(slice)
+            .map_err(|refusal| self.refuse_slice(span, refusal))?;
+        let len = end - slice.offset;
+        // SAFETY: `live_end` proved the range is inside the budget, and
+        // `&mut self` guarantees exclusive access for the borrow's lifetime.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.storage.as_ptr().add(slice.offset), len) })
+    }
+
+    /// Where `slice` ends when the handle still names live bytes.
+    ///
+    /// The generation check is what makes a reused offset safe: the bytes must
+    /// still belong to the region that allocated them, not merely sit inside the
+    /// live cursor. The bounds check is a defensive guard: handles are minted
+    /// at the cursor and the cursor only shrinks when a generation retires, so
+    /// it does not independently reject a reachable handle.
+    fn live_end(&self, slice: ArenaSlice) -> std::result::Result<usize, SliceRefusal> {
+        if slice.arena != self.id {
+            return Err(SliceRefusal::ForeignArena);
+        }
+        if !self.generations.contains(&slice.generation) {
+            return Err(SliceRefusal::RetiredGeneration);
+        }
+        slice
+            .offset
+            .checked_add(slice.len)
+            .filter(|end| *end <= self.cursor)
+            .ok_or(SliceRefusal::RetiredGeneration)
+    }
+
+    fn exhausted(&self, span: Span, size: usize, alignment: usize) -> Error {
+        Error::Runtime(
+            format!(
+                "arena out of memory: requested {size} bytes aligned to {alignment} with {} of \
+                 {} bytes remaining",
+                self.remaining(),
+                self.capacity()
+            ),
+            span,
+        )
+    }
+
+    fn refuse_slice(&self, span: Span, refusal: SliceRefusal) -> Error {
+        let message = match refusal {
+            SliceRefusal::ForeignArena => "arena slice belongs to a different arena",
+            SliceRefusal::RetiredGeneration => {
+                "arena slice is stale: its scope was rewound or the arena was reset"
+            }
+        };
+        Error::Runtime(message.to_string(), span)
+    }
+}
+
+/// Why a handle could not be resolved inside an arena.
+enum SliceRefusal {
+    ForeignArena,
+    RetiredGeneration,
+}
+
+/// A scoped task region inside a [`RegionArena`].
+///
+/// Dropping the scope rewinds the arena to the cursor it had when the scope
+/// opened, in O(1), whether the task returned normally, returned an error, or
+/// unwound from a panic, and retires the generation it opened so its handles
+/// stay refused even after the same offsets are reissued. Nested scopes rewind
+/// only their own allocations.
+pub struct ArenaScope<'a> {
+    arena: &'a mut RegionArena,
+    start: usize,
+    start_allocations: usize,
+    /// The generation this scope opened; retired when the scope drops.
+    generation: u64,
+}
+
+impl ArenaScope<'_> {
+    /// The total byte budget of the arena this scope belongs to.
+    pub fn capacity(&self) -> usize {
+        self.arena.capacity()
+    }
+
+    /// How many bytes are live in the arena, including bytes from outer scopes.
+    pub fn used(&self) -> usize {
+        self.arena.used()
+    }
+
+    /// How many bytes remain in the arena's budget.
+    pub fn remaining(&self) -> usize {
+        self.arena.remaining()
+    }
+
+    /// How many non-empty slices are live in the arena.
+    pub fn allocations(&self) -> usize {
+        self.arena.allocations()
+    }
+
+    /// Opens a nested scope at the current cursor.
+    pub fn scope(&mut self) -> ArenaScope<'_> {
+        self.arena.scope()
+    }
+
+    /// Reserves an aligned byte range, failing cleanly past the arena budget.
+    pub fn alloc(&mut self, span: Span, size: usize, alignment: usize) -> Result<ArenaSlice> {
+        self.arena.alloc(span, size, alignment)
+    }
+
+    /// Copies `bytes` into a newly reserved aligned range.
+    pub fn alloc_bytes(
+        &mut self,
+        span: Span,
+        bytes: &[u8],
+        alignment: usize,
+    ) -> Result<ArenaSlice> {
+        self.arena.alloc_bytes(span, bytes, alignment)
+    }
+
+    /// Reads a live slice allocated through this scope or an enclosing one.
+    pub fn slice(&self, span: Span, slice: ArenaSlice) -> Result<&[u8]> {
+        self.arena.slice(span, slice)
+    }
+
+    /// Mutably reads a live slice allocated through this scope or an enclosing one.
+    pub fn slice_mut(&mut self, span: Span, slice: ArenaSlice) -> Result<&mut [u8]> {
+        self.arena.slice_mut(span, slice)
+    }
+}
+
+impl Drop for ArenaScope<'_> {
+    fn drop(&mut self) {
+        self.arena.cursor = self.start;
+        self.arena.allocations = self.start_allocations;
+        self.arena.close_generation(self.generation);
     }
 }
 
