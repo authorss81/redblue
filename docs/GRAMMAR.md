@@ -398,15 +398,25 @@ it, so a `break` in one is refused too. See SPEC.md, "Break and Skip".
 ```
 // The return annotation is the `':' type_expression` bracket: `to f(a) : number`
 // declares what the function gives back, and `to f(a)` is unchecked.
-// NOT IMPLEMENTED (partial) in the `needs` and `gives` clauses. `needs` and
-// `gives` are not reserved words: they are ordinary identifiers, so
-// `to f(a) needs number` parses as two expressions in a row and is refused by
-// the analyzer with `Unknown variable 'needs'`.
+//
+// `needs` and `guarantees` are contract clauses, checked at run time — see
+// SPEC.md, "Function Contracts". `needs` is written at the head of the body,
+// after the parameter list, and `guarantees` at the tail, before `end`; each
+// takes one expression and a declaration may write as many of each as it likes.
+//
+// Both words are contextual, not reserved: they are clause keywords only at
+// those two positions and only when the word is not the name of a call, so
+// `to guarantees(x)` declares a function and a body statement `guarantees(1)`
+// calls it. A condition may therefore not begin with `(`.
+//
+// NOT IMPLEMENTED (partial) in the `gives` clause: `gives` is not a clause
+// keyword — it is an ordinary identifier, so `to f(a) gives number` is refused
+// by the analyzer.
 function_decl    = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
                    [ ':' type_expression ]
-                   [ 'needs' type_expression { ',' type_expression } ]
-                   [ 'gives' type_expression ]
+                   { 'needs' expression }
                    { statement }
+                   { 'guarantees' expression }
                    'end'
 
 // The `:` annotation is implemented: `to f(x : number)` declares the parameter's
@@ -434,14 +444,22 @@ property_decl    = 'has' identifier [ ':' type_expression ] [ 'default' expressi
 // unannotated method is unchecked. A parameter annotation is checked at a call
 // whose receiver names the object itself (`Box.add(..)`) or `this`; any other
 // receiver is the gradual unknown, as SPEC.md "Type Annotations" says.
+//
+// `needs` and `guarantees` are the same contract clauses a function declares —
+// see §4.5 and SPEC.md, "Function Contracts" — checked in the method's frame,
+// where `this` is also in scope.
 method_decl      = 'to' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
                     [ ':' type_expression ]
+                    { 'needs' expression }
                     { statement }
+                    { 'guarantees' expression }
                     'end'
 
 method_decl      = 'to' 'can' identifier [ '(' [ parameter { ',' parameter } ] ')' ]
                     [ ':' type_expression ]
+                    { 'needs' expression }
                     { statement }
+                    { 'guarantees' expression }
                     'end'
 ```
 

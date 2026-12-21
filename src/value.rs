@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 
 use crate::bytecode::Chunk;
 use crate::error::{Error, Result, Span};
-use crate::parser::Stmt;
+use crate::parser::{Expr, Stmt};
 use crate::runtime::LruCache;
 
 /// Field storage for records and objects.
@@ -118,6 +118,14 @@ pub struct FunctionValue {
     /// keep every turn's cache alive for the rest of the run even though no
     /// value could reach it.
     cache: Arc<OnceLock<Mutex<LruCache>>>,
+    /// The `needs` preconditions and `guarantees` postconditions the
+    /// declaration wrote, checked on every call.
+    needs: Arc<Vec<Expr>>,
+    guarantees: Arc<Vec<Expr>>,
+    /// Where the declaration that carries these clauses was written, so a
+    /// clause failure points at the callable rather than at whatever body
+    /// statement happened to run last.
+    declaration_span: Span,
 }
 
 /// The next identity [`FunctionValue::new`] hands out.
@@ -143,7 +151,40 @@ impl FunctionValue {
             body,
             captured,
             cache: Arc::new(OnceLock::new()),
+            needs: Arc::new(Vec::new()),
+            guarantees: Arc::new(Vec::new()),
+            declaration_span: Span::unknown(),
         }
+    }
+
+    /// Attaches the declaration's contract clauses to this function value.
+    pub fn with_contracts(self, needs: Vec<Expr>, guarantees: Vec<Expr>) -> Self {
+        Self {
+            needs: Arc::new(needs),
+            guarantees: Arc::new(guarantees),
+            ..self
+        }
+    }
+
+    /// Records where the declaration carrying the contract clauses was written.
+    pub fn with_contract_span(mut self, span: Span) -> Self {
+        self.declaration_span = span;
+        self
+    }
+
+    /// The span of the declaration that carries these contract clauses.
+    pub fn declaration_span(&self) -> Span {
+        self.declaration_span
+    }
+
+    /// The `needs` preconditions, in the order they were written.
+    pub fn needs(&self) -> &[Expr] {
+        &self.needs
+    }
+
+    /// The `guarantees` postconditions, in the order they were written.
+    pub fn guarantees(&self) -> &[Expr] {
+        &self.guarantees
     }
 
     /// Gives this function a memory of `capacity` entries, if it has none yet.
@@ -589,6 +630,9 @@ fn dismantle(handle: Arc<CycleCell>) {
                     body: _,
                     captured,
                     cache,
+                    needs: _,
+                    guarantees: _,
+                    declaration_span: _,
                 } = *function;
                 match Arc::try_unwrap(captured) {
                     Ok(scopes) => {

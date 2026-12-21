@@ -1696,6 +1696,8 @@ fn edge_a_program_nested_past_the_block_limit_is_refused() {
                 params: Vec::new(),
                 body: statements,
                 cache: None,
+                needs: Vec::new(),
+                guarantees: Vec::new(),
             },
         }];
     }
