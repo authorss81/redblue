@@ -250,6 +250,16 @@ pub enum Opcode {
     /// belongs to reached the end of its arms with none taken and has no
     /// `otherwise` to fall back on.
     MatchFail,
+    /// Releases the local binding named `constants[arg]`.
+    ///
+    /// A binding that is a local — a function parameter, a loop's per-turn
+    /// variable, or a catch variable — keeps its value alive until its scope is
+    /// torn down. The compiler places this instruction after the binding's last
+    /// use, so the value is released at that point instead of whenever the
+    /// enclosing frame or loop turn ends. A name no local scope holds (a global)
+    /// is left alone: dropping a global would be a language change, not a
+    /// reclamation.
+    Drop,
 }
 
 impl Opcode {
@@ -310,6 +320,7 @@ impl Opcode {
         Opcode::Match,
         Opcode::EndMatch,
         Opcode::MatchFail,
+        Opcode::Drop,
     ];
 
     /// The opcode a byte stands for, or `None` when the byte is not assigned.
@@ -379,6 +390,7 @@ impl Opcode {
             Opcode::Match => "MATCH",
             Opcode::EndMatch => "END_MATCH",
             Opcode::MatchFail => "MATCH_FAIL",
+            Opcode::Drop => "DROP",
         }
     }
 
@@ -462,6 +474,7 @@ impl Opcode {
                 | Opcode::Import
                 | Opcode::DeclareConst
                 | Opcode::Match
+                | Opcode::Drop
         )
     }
 

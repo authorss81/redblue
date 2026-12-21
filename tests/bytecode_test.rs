@@ -224,6 +224,13 @@ fn edge_unknown_opcode_byte_is_rejected() {
         error.message().contains("opcode") || error.message().contains("255"),
         "the error should name the unknown opcode, got: {error}"
     );
+    assert!(
+        error
+            .message()
+            .contains(&format!("bytecode format version {FORMAT_VERSION}")),
+        "the error should name the bytecode format version so a too-new file is \
+         diagnosable, got: {error}"
+    );
 }
 
 /// Byte offset of the first instruction record in an encoded chunk: header,
@@ -440,6 +447,7 @@ fn loops_and_branches_produce_jumps_inside_their_own_block() {
             "JUMP_IF_FALSE",
             "NOP",
             "LOAD",
+            "DROP",
             "SAY",
             "JUMP",
             "NOP",
@@ -812,7 +820,7 @@ say Thing.size
     assert_eq!(methods.len(), 1, "the method body is a block of its own");
     assert_eq!(
         names(methods[0]),
-        vec!["NOP", "LOAD", "SAY"],
+        vec!["NOP", "LOAD", "DROP", "SAY"],
         "a method's *body* is an ordinary statement list, so its statements are marked"
     );
 }
@@ -1118,8 +1126,13 @@ fn edge_the_module_instructions_take_bytes_no_earlier_version_used() {
         "MATCH_FAIL took the byte after END_MATCH"
     );
     assert_eq!(
+        Opcode::Drop.to_byte(),
+        53,
+        "DROP took the byte after MATCH_FAIL"
+    );
+    assert_eq!(
         Opcode::ALL.len(),
-        Opcode::MatchFail.to_byte() as usize + 1,
+        Opcode::Drop.to_byte() as usize + 1,
         "the table is indexed by byte value, so it ends at the last instruction"
     );
     for opcode in Opcode::ALL {

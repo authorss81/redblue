@@ -1,6 +1,6 @@
 # The Redblue bytecode format (`.rbc`)
 
-**Format version: 7.** This document is the normative description of the file
+**Format version: 8.** This document is the normative description of the file
 `rb compile` writes and `rb dis` reads. The encoder and decoder that implement
 it are `src/bytecode/format.rs`; the instruction set is
 `src/bytecode/opcode.rs`.
@@ -22,9 +22,14 @@ Two rules govern every change to this format:
 1. **A byte value already written into a file never changes.** An opcode, a
    block kind and a constant tag keep their numbers forever. A retired one is
    reserved, not reused.
-2. **Any change that would make an older file decode differently bumps
-   `FORMAT_VERSION`.** A reader refuses a version it does not know rather than
-   guessing.
+2. **Any change an earlier reader would refuse, or would decode differently,
+   bumps `FORMAT_VERSION`.** That includes an instruction added at a byte value
+   no earlier version used: every earlier file still means what it meant, but a
+   reader older than the addition has no instruction for the new byte and
+   refuses the file, so the file must say a version that reader does not know
+   rather than one it claims to support. A reader refuses a version it does not
+   know rather than guessing. Versions 3, 4, 6 and 7 all bumped the version for
+   an added instruction.
 
 ## File layout
 
@@ -53,17 +58,18 @@ A file that does not begin with the magic is refused with
 
 ### Format version
 
-A `u16`. This build reads and writes `7`. Any other value is refused with
-`unknown bytecode format version <n>: this build reads version 7`.
+A `u16`. This build reads and writes `8`. Any other value is refused with
+`unknown bytecode format version <n>: this build reads version 8`.
 
 #### What each version changed
 
 Versions 1 and 2 changed no byte value and no record layout — only what an
-operand means, and one refusal. Versions 3, 4, 6 and 7 each added instructions,
-constant tags or record fields at byte values no earlier version used, so the
-numbers written into a file still mean what they meant. Version 5 changed no
-byte value: it gave the `NOP` a second marker operand, which is an operand a
-`NOP` had no use for.
+operand means, and one refusal. Versions 3, 4, 6, 7 and 8 each added
+instructions, constant tags or record fields at byte values no earlier version
+used, so the numbers written into a file still mean what they meant; the
+version word moved with each addition, under rule 2. Version 5 changed no byte
+value: it gave the `NOP` a second marker operand, which is an operand a `NOP`
+had no use for.
 
 | Version | Change |
 |---|---|
@@ -74,6 +80,7 @@ byte value: it gave the `NOP` a second marker operand, which is an operand a
 | 5 | Every statement a program *runs* begins with a `NOP` whose operand is `STATEMENT_MARKER`, and that marker is where the step budget is charged. A version-4 file has no marker, so a VM read it would charge that program nothing at all and the budget would silently not apply to it. A version-4 file is refused rather than run unbounded. |
 | 6 | Added `MIGHT_FAIL` at byte 49, which is what `might fail <call>` compiles to, and gave the `NOP` a third marker operand, `MIGHT_FAIL_END_MARKER`, which is where that guard is taken away again on the path where nothing failed. |
 | 7 | Added `MATCH`, `END_MATCH` and `MATCH_FAIL` at bytes 50–52, which `when … matches` compiles to, and added constant tag 4 `Pattern`, which `MATCH` reads. A version-6 file is refused rather than half-read as a program with pattern instructions it cannot run or pattern constants it cannot decode. |
+| 8 | Added `DROP` at byte 53, which releases a local binding after its last use: a loop turn, a parameter path or a catch body gives its value back then rather than waiting for teardown. No earlier version assigned byte 53, so every earlier file still means what it meant; a version-7 build, though, has no instruction for that byte, and the version word moves with the addition so a reader older than it refuses the version rather than reaching an instruction it cannot read. A version-7 file is refused by this build for the same reason: one version word names one instruction set. |
 
 An earlier file is refused rather than half-read: the same bytes would mean
 two different things, and rule 2 above is what makes that a new version rather
@@ -251,6 +258,7 @@ always `0`.
 | 50 | `MATCH` | pattern constant index | — | peeks at the top (leaves the subject); opens a scope, binds the pattern's names there, pushes `yes`/`no` |
 | 51 | `END_MATCH` | — | — | closes the scope `MATCH` opened |
 | 52 | `MATCH_FAIL` | — | — | raises the runtime failure `when statement matched no pattern and has no otherwise` |
+| 53 | `DROP` | name index | — | releases the named local binding: the last use is over, so its value may be reclaimed now; a global of the same name is left alone |
 
 A recovery target names an instruction, so an offset of `len` or more — the block's
 own length, one past its last instruction — is a malformed file and is reported
@@ -332,7 +340,7 @@ its back edge lands *after* the marker. What a turn costs is charged at the turn
 on both engines in the same places.
 
 An opcode byte this table does not assign is refused with
-`unknown opcode byte <n>`.
+`unknown opcode byte <n> in bytecode format version <v>`.
 
 ### Stack discipline
 
@@ -531,7 +539,7 @@ stack and an unknown variable are refused on the same terms.
 ## What `rb dis` prints
 
 ```
-; redblue bytecode v7
+; redblue bytecode v8
 ; constants: 2
 ;   [0] 1
 ;   [1] n

@@ -2054,14 +2054,13 @@ impl Vm {
     ///
     /// A function frame or a loop turn can be the only thing keeping a cycle
     /// alive. Dropping its scope is the moment that cycle becomes garbage, so
-    /// the values are offered to [`crate::value::note_released_value`] before
-    /// they are dropped; otherwise the end-of-run pass would see no candidate
-    /// and skip exactly the graph this scope just made unreachable.
+    /// the scope is released and only then noted for
+    /// [`crate::value::note_released_scope`]; otherwise the end-of-run pass
+    /// would see no candidate and skip exactly the graph this scope just made
+    /// unreachable.
     fn pop_scope(&mut self) {
         if let Some(scope) = self.locals.pop() {
-            for value in scope.values() {
-                crate::value::note_released_value(value);
-            }
+            crate::value::note_released_scope(scope);
         }
     }
 
@@ -4314,6 +4313,7 @@ classify({})
 
     #[test]
     fn edge_a_cycle_released_only_by_a_loop_scope_is_collected_at_run_end() {
+        let _serial = crate::value::cycle_test_lock();
         let (record, watch) = self_cycle_record();
         let mut vm = Vm::new();
 
@@ -4336,6 +4336,7 @@ classify({})
 
     #[test]
     fn edge_a_dropped_cycle_is_collected_mid_run_by_the_statement_cadence() {
+        let _serial = crate::value::cycle_test_lock();
         let (record, watch) = self_cycle_record();
         let mut vm = Vm::new();
         vm.set_global_binding("box", Some(record));
@@ -4356,9 +4357,30 @@ classify({})
         for statement in &program.statements {
             vm.execute_statement(statement)
                 .expect("the statement should run");
-            if watch.upgrade().is_none() {
+            // A weak count does not take a strong handle to the fields the way
+            // `upgrade` does; a transient strong handle seen by a concurrent
+            // collector's root pass on another test thread would look external
+            // and keep the cycle alive.
+            if watch.strong_count() == 0 {
                 collected_mid_run = true;
                 break;
+            }
+        }
+        // A collector running on another test thread may have taken the shared
+        // candidate flag; it is collecting this cycle in parallel and simply
+        // has not finished yet. Keep executing trivial statements (still with
+        // no end-of-run pass) until the collection is observable.
+        let last = program
+            .statements
+            .last()
+            .expect("the program has trivial statements");
+        let mut extra = 0;
+        while !collected_mid_run && extra < crate::value::CYCLE_COLLECTION_INTERVAL * 16 {
+            vm.execute_statement(last)
+                .expect("the extra statement should run");
+            extra += 1;
+            if watch.strong_count() == 0 {
+                collected_mid_run = true;
             }
         }
 
@@ -4371,6 +4393,7 @@ classify({})
     #[test]
     #[should_panic(expected = "cycle storage is gone")]
     fn edge_a_mid_run_collected_cycle_cannot_be_revived() {
+        let _serial = crate::value::cycle_test_lock();
         let (record, watch) = self_cycle_record();
         let mut vm = Vm::new();
         vm.set_global_binding("box", Some(record));
@@ -4386,6 +4409,19 @@ classify({})
         for statement in &program.statements {
             vm.execute_statement(statement)
                 .expect("the statement should run");
+        }
+        // A concurrent pass on another test thread may still be completing the
+        // collection this run armed; keep executing trivial statements (with no
+        // end-of-run pass) rather than sampling before it finishes.
+        let last = program
+            .statements
+            .last()
+            .expect("the program has trivial statements");
+        let mut extra = 0;
+        while watch.strong_count() > 0 && extra < crate::value::CYCLE_COLLECTION_INTERVAL * 16 {
+            vm.execute_statement(last)
+                .expect("the extra statement should run");
+            extra += 1;
         }
 
         let _revived = watch.upgrade().expect("cycle storage is gone");

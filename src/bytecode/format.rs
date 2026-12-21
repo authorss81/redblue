@@ -85,7 +85,13 @@ pub const MAGIC: [u8; 4] = *b"RED\x1a";
 /// the same and the new bytes are simply unknown to them, but the version word
 /// is bumped so a version-6 reader refuses this file by its version rather than
 /// by the first instruction it does not recognise.
-pub const FORMAT_VERSION: u16 = 7;
+///
+/// Version 8 added `DROP`, at byte 53, which no earlier version used, for the
+/// compiler's deterministic reclamation of a local binding after its last
+/// use. A version-7 build has no instruction for that byte, and the version
+/// word moves with the addition, as for every instruction added since version
+/// 3, so a refusal names the version read rather than only the byte.
+pub const FORMAT_VERSION: u16 = 8;
 
 /// The operand that says "there is no block here".
 ///
@@ -760,7 +766,9 @@ impl<'a> Reader<'a> {
         let opcode_byte = self.u8()?;
         let opcode = Opcode::from_byte(opcode_byte).ok_or_else(|| {
             Error::Parser(
-                format!("unknown opcode byte {opcode_byte}"),
+                format!(
+                    "unknown opcode byte {opcode_byte} in bytecode format version {FORMAT_VERSION}"
+                ),
                 Span::unknown(),
             )
         })?;
@@ -1082,8 +1090,8 @@ The concrete trigger for reversing the deferral is in
         );
     }
 
-    /// A minimal version-7 file whose one constant is a pattern with the given
-    /// bytes, followed by an empty `main` block.
+    /// A minimal file at the current format version whose one constant is a
+    /// pattern with the given bytes, followed by an empty `main` block.
     fn raw_chunk_with_pattern(pattern_bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
