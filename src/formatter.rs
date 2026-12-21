@@ -347,6 +347,16 @@ impl Formatter {
                 self.format_block(body);
                 self.write_keyword_line("end");
             }
+            Statement::Using { resource, name, body } => {
+                self.write("using ");
+                self.format_expression(resource);
+                self.write(" as ");
+                self.write(name);
+                self.write(" then");
+                self.open_line(stmt.span.line);
+                self.format_block(body);
+                self.write_keyword_line("end");
+            }
             Statement::ForEach {
                 variable,
                 iterable,

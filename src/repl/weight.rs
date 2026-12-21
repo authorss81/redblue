@@ -155,6 +155,15 @@ pub fn value_bytes(value: &Value) -> usize {
                             pending.extend(body.iter().map(Pending::Statement));
                         }
                     }
+                    Statement::Using {
+                        resource,
+                        name,
+                        body,
+                    } => {
+                        bytes += name.len();
+                        pending.push(Pending::Expression(resource));
+                        pending.extend(body.iter().map(Pending::Statement));
+                    }
                     Statement::ForEach {
                         variable,
                         iterable,

@@ -911,6 +911,21 @@ impl Analyzer {
                     self.pop_scope();
                 }
             }
+            Statement::Using {
+                resource,
+                name,
+                body,
+            } => {
+                // The resource is read in the enclosing scope; the name is
+                // bound only for the body and shadowing an enclosing name is
+                // the block's own binding, as it is in every other block form.
+                self.analyze_expr(resource, &span);
+                self.refuse_last_value_target(name, span);
+                self.push_scope();
+                self.declare(name);
+                self.analyze_conditional_body(body);
+                self.pop_scope();
+            }
             Statement::ForEach {
                 variable,
                 iterable,
@@ -1493,7 +1508,8 @@ pub(crate) fn program_has_import(statements: &[Stmt]) -> bool {
         | Statement::Method { body, .. }
         | Statement::Object { body, .. }
         | Statement::Module { body, .. }
-        | Statement::Test { body, .. } => program_has_import(body),
+        | Statement::Test { body, .. }
+        | Statement::Using { body, .. } => program_has_import(body),
         Statement::Try {
             body,
             catch_body,
@@ -1573,7 +1589,8 @@ fn collect_later_names(
             | Statement::Method { body, .. }
             | Statement::Object { body, .. }
             | Statement::Module { body, .. }
-            | Statement::Test { body, .. } => collect_later_names(body, root, pins, out),
+            | Statement::Test { body, .. }
+            | Statement::Using { body, .. } => collect_later_names(body, root, pins, out),
             Statement::Try {
                 body,
                 catch_body,

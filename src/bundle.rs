@@ -231,6 +231,9 @@ fn collect_module_names(statements: &[crate::parser::Stmt], names: &mut Vec<Stri
             Statement::Unless { body, .. } | Statement::Test { body, .. } => {
                 collect_module_names(body, names);
             }
+            Statement::Using { body, .. } => {
+                collect_module_names(body, names);
+            }
             Statement::ForEach { body, .. }
             | Statement::ForRange { body, .. }
             | Statement::Repeat { body, .. }
@@ -776,6 +779,9 @@ impl Bundler<'_> {
                 self.state = outer_state;
             }
             Statement::Unless { body, .. } | Statement::Test { body, .. } => {
+                self.walk_conditional_block(body, edits)?;
+            }
+            Statement::Using { body, .. } => {
                 self.walk_conditional_block(body, edits)?;
             }
             Statement::ForEach { body, .. }
