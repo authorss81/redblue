@@ -265,6 +265,16 @@ impl Linter {
                     self.analyze_body(body);
                 }
             }
+            Statement::Using {
+                resource,
+                name,
+                body,
+            } => {
+                self.analyze_expr(resource);
+                self.scopes.push(HashSet::new());
+                self.declare(name, span);
+                self.analyze_body_in_current_scope(body);
+            }
             Statement::ForEach {
                 variable,
                 iterable,

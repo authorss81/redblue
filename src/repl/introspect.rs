@@ -443,6 +443,7 @@ fn statement_keyword(statement: &Statement) -> &'static str {
         Statement::If { .. } => "if",
         Statement::Unless { .. } => "unless",
         Statement::When { .. } => "when",
+        Statement::Using { .. } => "using",
         Statement::ForEach { .. } | Statement::ForRange { .. } => "for each",
         Statement::Repeat { .. } | Statement::RepeatUntil { .. } => "repeat",
         Statement::While { .. } => "while",
@@ -650,6 +651,10 @@ fn push_body<'a>(body: &'a [Stmt], _calls: &mut Vec<Call>, pending: &mut Vec<Pen
             | Statement::GiveBack(Some(value)) => pending.push(Pending::Expr(value)),
             Statement::SetMultiple { values, .. } => {
                 pending.extend(values.iter().rev().map(Pending::Expr));
+            }
+            Statement::Using { resource, body, .. } => {
+                pending.push(Pending::Body(body));
+                pending.push(Pending::Expr(resource));
             }
             Statement::ForEach { iterable, body, .. } => {
                 pending.push(Pending::Body(body));

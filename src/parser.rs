@@ -279,6 +279,19 @@ pub enum Statement {
         finally_body: Vec<Stmt>,
     },
 
+    // using <resource> as <name> then ... end
+    //
+    // `using` is contextually a statement at the start of a statement, the
+    // same way `when` is: it is an ordinary identifier everywhere else. The
+    // resource is evaluated once in the enclosing scope, bound to `name` in a
+    // block of its own, and its zero-argument `close` function runs on every
+    // way out of that block.
+    Using {
+        resource: Expr,
+        name: String,
+        body: Vec<Stmt>,
+    },
+
     // import module
     Import(Vec<ImportItem>),
 
@@ -914,7 +927,7 @@ impl Parser {
                 | Some(TokenKind::Try)
                 | Some(TokenKind::Test)
                 | Some(TokenKind::Module)
-        )
+        ) || self.using_statement_ahead()
     }
 
     /// Accounts for one more level of block nesting.
@@ -1027,6 +1040,16 @@ impl Parser {
         // reading `when` as the ordinary name it has always been.
         if self.when_statement_ahead() {
             let statement = self.parse_when()?;
+            return Ok(Some(Stmt { span, statement }));
+        }
+
+        // `using` is contextual for the same reason: `set using to 5` and
+        // `say using` keep reading the ordinary name. It opens a block only
+        // when a statement begins with `using`, the expression before `as` is
+        // on the statement's line, and `as` is written at the top level of
+        // that expression.
+        if self.using_statement_ahead() {
+            let statement = self.parse_using()?;
             return Ok(Some(Stmt { span, statement }));
         }
 
@@ -1563,6 +1586,100 @@ impl Parser {
                 self.current_at(1),
                 Some(kind) if Self::kind_starts_expression(kind)
             )
+    }
+
+    /// Whether the cursor is the `using` of a
+    /// `using <resource> as <name> then ... end` statement.
+    ///
+    /// `using` is an ordinary identifier, so the statement is recognised by
+    /// shape: the word at the start of a statement, followed by an expression
+    /// and a top-level `as` before the line ends. A variable named `using`, and
+    /// a call or arithmetic expression that merely reads it, have no such `as`
+    /// and are left to the expression parser.
+    fn using_statement_ahead(&self) -> bool {
+        if !self.is_word_ahead(0, "using") {
+            return false;
+        }
+        let mut depth = 0i32;
+        let mut offset = 1;
+        loop {
+            let Some(token) = self.tokens.get(self.pos + offset) else {
+                return false;
+            };
+            match &token.kind {
+                TokenKind::Eof => return false,
+                TokenKind::Newline if depth == 0 => return false,
+                TokenKind::LeftParen | TokenKind::LeftBracket | TokenKind::LeftBrace => {
+                    depth += 1;
+                }
+                TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                TokenKind::As if depth == 0 => return true,
+                _ => {}
+            }
+            offset += 1;
+        }
+    }
+
+    /// Parses `using <resource> as <name> then ... end`.
+    ///
+    /// The resource expression is read with the ordinary expression parser,
+    /// which stops before the reserved word `as`. A missing `then` or `end` is
+    /// reported naming the token that was written instead (or that the input
+    /// ended where the keyword was owed).
+    fn parse_using(&mut self) -> Result<Statement> {
+        self.advance(); // consume 'using'
+        let resource = self.parse_expression()?;
+        self.skip_newlines();
+        self.expect_using_keyword(&TokenKind::As, "as")?;
+        let name = match self.current() {
+            Some(Token {
+                kind: TokenKind::Identifier(name),
+                ..
+            }) => {
+                let name = name.clone();
+                self.advance();
+                name
+            }
+            _ => {
+                return Err(Error::Parser(
+                    expected_name("resource name after 'as'", self.current()),
+                    self.span(),
+                ))
+            }
+        };
+        self.skip_newlines();
+        self.expect_using_keyword(&TokenKind::Then, "then")?;
+        self.skip_newlines();
+        let body = self.parse_block_body()?;
+        self.expect_using_keyword(&TokenKind::End, "end")?;
+        Ok(Statement::Using {
+            resource,
+            name,
+            body,
+        })
+    }
+
+    /// `expect` for a keyword that closes or divides a `using` statement.
+    ///
+    /// At the end of the input `expect` says only "Unexpected end of input",
+    /// which does not say which keyword was owed. Naming it here keeps the
+    /// missing-`then` and missing-`end` diagnostics explicit.
+    fn expect_using_keyword(&mut self, kind: &TokenKind, expected: &str) -> Result<Token> {
+        if matches!(
+            self.current().map(|token| &token.kind),
+            None | Some(TokenKind::Eof)
+        ) {
+            return Err(Error::Parser(
+                format!("Expected '{expected}' in 'using' statement but reached end of input"),
+                self.span(),
+            ));
+        }
+        self.expect(kind)
     }
 
     /// Parses `when <value> matches <pattern> [if <guard>] then ... end`.
@@ -4586,6 +4703,13 @@ pub fn open_block_depth(tokens: &[Token]) -> i32 {
                 depth += 1;
                 at_statement_start = false;
             }
+            // `using` is contextual, like `when`, so the token stream alone
+            // has to recognise its `using <expr> as <name>` shape at a statement
+            // start to know it opens a block waiting for `end`.
+            _ if at_statement_start && using_statement_ahead_at(tokens, index) => {
+                depth += 1;
+                at_statement_start = false;
+            }
             kind if at_statement_start && opens_block_at_statement_start(kind) => {
                 let arm_of_else =
                     preceded_by_else == Some(tokens[index].line) && matches!(kind, TokenKind::If);
@@ -4600,6 +4724,39 @@ pub fn open_block_depth(tokens: &[Token]) -> i32 {
     }
 
     depth
+}
+
+/// Whether the tokens from `start` open a `using <resource> as <name>` block.
+///
+/// The token-stream counterpart of [`Parser::using_statement_ahead`], used by
+/// [`open_block_depth`] to recognise a contextual `using` statement the way it
+/// recognises keyword openers.
+fn using_statement_ahead_at(tokens: &[Token], start: usize) -> bool {
+    if !matches!(
+        tokens.get(start).map(|token| &token.kind),
+        Some(TokenKind::Identifier(word)) if word == "using"
+    ) {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut index = start + 1;
+    while let Some(token) = tokens.get(index) {
+        match &token.kind {
+            TokenKind::Eof => return false,
+            TokenKind::Newline if depth == 0 => return false,
+            TokenKind::LeftParen | TokenKind::LeftBracket | TokenKind::LeftBrace => depth += 1,
+            TokenKind::RightParen | TokenKind::RightBracket | TokenKind::RightBrace => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            TokenKind::As if depth == 0 => return true,
+            _ => {}
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Whether the tokens from `start` are the `lru_cache` decorator of a `to`
