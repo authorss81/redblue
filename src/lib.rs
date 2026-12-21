@@ -25,6 +25,7 @@ mod matrix;
 pub mod parser;
 pub mod path;
 mod pattern;
+pub mod pkg;
 pub mod project;
 pub mod repl;
 mod runtime;
@@ -458,8 +459,36 @@ pub fn run_cli() {
 
     match args.len() {
         1 => run_repl(),
-        n if n >= 2 && (args[1] == "upgrade" || args[1] == "update") => {
+        n if n >= 2 && args[1] == "upgrade" => {
             if let Err(message) = upgrade::run(&args[2..]) {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        }
+        // Bare `rb update` stays the self-update command shipped in Phase 202;
+        // package updates are explicit via `rb pkg update` or
+        // `rb update --packages`.
+        n if n >= 2 && args[1] == "update" && update_means_upgrade(&args[2..]) => {
+            if let Err(message) = upgrade::run(&args[2..]) {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        }
+        n if n >= 2 && pkg::is_command(&args[1]) => {
+            let command = &args[1];
+            if let Err(message) = run_package_command(command, &args[2..]) {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        }
+        n if n >= 2 && args[1] == "pkg" => {
+            let Some(command) = args.get(2) else {
+                eprintln!("Error: `rb pkg` needs a package command, as in `rb pkg install Foo`");
+                process::exit(1);
+            };
+            if command == "--help" || command == "-h" {
+                println!("{}", pkg::help_text());
+            } else if let Err(message) = run_package_command(command, &args[3..]) {
                 eprintln!("Error: {}", message);
                 process::exit(1);
             }
@@ -824,6 +853,31 @@ pub fn run_cli() {
     }
 }
 
+/// Whether an `rb update` invocation is the self-update command.
+///
+/// Bare `rb update` and the upgrade flags keep the alias shipped in Phase 202;
+/// package updates opt in explicitly with `--packages` (or `rb pkg update`).
+fn update_means_upgrade(rest: &[String]) -> bool {
+    !rest.iter().any(|argument| argument == "--packages")
+}
+
+/// Runs one package subcommand and prints its successful output.
+fn run_package_command(command: &str, args: &[String]) -> std::result::Result<(), String> {
+    let args: Vec<String> = if command == "update" {
+        args.iter()
+            .filter(|argument| argument.as_str() != "--packages")
+            .cloned()
+            .collect()
+    } else {
+        args.to_vec()
+    };
+    let message = pkg::run(command, &args)?;
+    if !message.is_empty() {
+        println!("{}", message);
+    }
+    Ok(())
+}
+
 /// `rb debug <file> [--break <line>]...` — the file to debug and the
 /// breakpoints to set before it starts.
 ///
@@ -1162,7 +1216,16 @@ fn print_help() {
     println!("  rb grammar  Print the TextMate grammar for .rbl/.rb files");
     println!("  rb keywords  Print the keyword list");
     println!("  rb features  Print the Wave 1 ecosystem features this build supports");
-    println!("  rb upgrade [--check] [--version <tag>]  Update rb from GitHub Releases (alias: rb update)");
+    println!("  rb install <name>  Install a package and add it to redblue.manifest");
+    println!("  rb add <name>[@version]  Add a dependency and update redblue.lock");
+    println!("  rb remove <name>  Remove a dependency and update redblue.lock");
+    println!("  rb update [--check|--version <tag>|--help]  Self-update rb from GitHub Releases (alias for rb upgrade)");
+    println!("  rb update --packages  Re-resolve package dependencies and rewrite redblue.lock");
+    println!("  rb search <term>  Search the local package registry");
+    println!("  rb tree  Print the resolved dependency tree");
+    println!("  rb publish  Publish the current package to the local registry");
+    println!("  rb pkg <command>  Package lifecycle commands (alias for install/add/remove/update/search/tree/publish)");
+    println!("  rb upgrade [--check] [--version <tag>]  Update rb from GitHub Releases");
     println!("  rb help        Show this help");
     println!("  rb version     Show version");
     println!();
@@ -1500,6 +1563,35 @@ mod doc_link_tests {
             outcome.is_ok(),
             "rustdoc should accept a document with no links, but it failed:\n{}",
             outcome.unwrap_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod update_routing_tests {
+    use super::*;
+
+    #[test]
+    fn edge_bare_update_still_self_updates() {
+        assert!(
+            update_means_upgrade(&[]),
+            "bare `rb update` must route to the self-update command"
+        );
+        assert!(
+            update_means_upgrade(&["--check".to_string()]),
+            "`rb update --check` must keep the upgrade alias working"
+        );
+        assert!(
+            update_means_upgrade(&["--help".to_string()]),
+            "`rb update --help` must keep the upgrade alias working"
+        );
+        assert!(
+            update_means_upgrade(&["--version".to_string(), "v0.1.0".to_string()]),
+            "`rb update --version` must keep the upgrade alias working"
+        );
+        assert!(
+            !update_means_upgrade(&["--packages".to_string()]),
+            "`rb update --packages` must route to the package update command"
         );
     }
 }
