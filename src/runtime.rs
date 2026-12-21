@@ -28,6 +28,7 @@ use base64::engine::DecodePaddingMode;
 use base64::Engine as _;
 use chrono::format::{Item, StrftimeItems};
 use chrono::{Datelike, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
+use indexmap::IndexMap;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::{Error, Result, Span};
@@ -3472,7 +3473,7 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
 
 /// Queues one field value and its name combination, in reverse so the task
 /// stack pops them in the map's insertion order.
-fn queue_hash_field_tasks(fields: &Fields, tasks: &mut Vec<HashTask>) {
+fn queue_hash_field_tasks(fields: &IndexMap<String, Value>, tasks: &mut Vec<HashTask>) {
     for (name, value) in fields.iter().rev() {
         tasks.push(HashTask::CombineFieldName(name.clone()));
         tasks.push(HashTask::Visit(value.clone()));

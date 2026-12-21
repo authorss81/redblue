@@ -39,7 +39,7 @@ fn fields_of(value: &Value) -> &Shared<Fields> {
 }
 
 /// A function value that closes over one scope.
-fn closure_capturing(name: &str, captured: Fields) -> Value {
+fn closure_capturing(name: &str, captured: indexmap::IndexMap<String, Value>) -> Value {
     let body = Arc::new(Vec::<Stmt>::new());
     let scopes = Arc::new(vec![captured]);
     Value::Function(Box::new(FunctionValue::new(
@@ -62,7 +62,7 @@ fn self_cycle() -> (Value, SharedWeak<Fields>) {
     let record = Value::record(Fields::new());
     let watch = Shared::downgrade(fields_of(&record));
 
-    let mut captured = Fields::new();
+    let mut captured = indexmap::IndexMap::new();
     captured.insert("record".to_string(), record.clone());
     let closure = closure_capturing("self_cycle", captured);
     force_insert(&record, "self", closure);
@@ -73,7 +73,7 @@ fn self_cycle() -> (Value, SharedWeak<Fields>) {
 /// Adds a `name` field holding a closure that captures `record`, closing a
 /// self-cycle through the record's already-owned field map.
 fn add_self_capture(record: &mut Value, name: &str) {
-    let mut captured = Fields::new();
+    let mut captured = indexmap::IndexMap::new();
     captured.insert("record".to_string(), record.clone());
     let closure = closure_capturing(name, captured);
     force_insert(record, name, closure);

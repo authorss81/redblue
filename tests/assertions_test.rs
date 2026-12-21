@@ -10,7 +10,7 @@ use redblue::testing::assertions::{
     assert_throws, assert_value_is_list, assert_value_is_number, assert_value_is_record,
     assert_value_is_text, assert_value_is_yes_no, assert_values_equal,
 };
-use redblue::{Value, ValueKind};
+use redblue::{Fields, Value, ValueKind};
 
 const ASSERTION_SOURCE: &str = include_str!("../src/testing/assertions.rs");
 
@@ -56,7 +56,7 @@ fn list(items: Vec<Value>) -> Value {
 }
 
 fn record() -> Value {
-    let mut fields = indexmap::IndexMap::new();
+    let mut fields = Fields::new();
     fields.insert("a".to_string(), number(1.0));
     Value::record(fields)
 }

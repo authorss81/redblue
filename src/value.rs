@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::mem::{ManuallyDrop, MaybeUninit};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::{NaiveDateTime, TimeDelta};
@@ -22,7 +22,153 @@ use crate::runtime::LruCache;
 /// the fields were inserted in. A `HashMap` iterates in an arbitrary, per-map
 /// random order, which made `say` and `json.stringify` emit the same record
 /// differently on every run.
-pub type Fields = IndexMap<String, Value>;
+///
+/// The map carries a cached [`ShapeId`](crate::shape::ShapeId): the shared,
+/// immutable descriptor of its field layout. Two records whose fields were
+/// inserted in the same order therefore answer the same shape id, and a write
+/// through [`std::ops::DerefMut`] marks the cached id stale so the next read re-interns
+/// the layout rather than serving an offset that no longer exists.
+pub struct Fields {
+    map: IndexMap<String, Value>,
+    /// The interned shape, or [`SHAPE_UNKNOWN`] after a mutable borrow.
+    shape: AtomicU32,
+}
+
+/// The cache value meaning "the map changed, re-intern before answering".
+const SHAPE_UNKNOWN: u32 = u32::MAX;
+
+impl Fields {
+    /// An empty field map, which always has [`crate::shape::ShapeId::EMPTY`].
+    pub fn new() -> Self {
+        Fields {
+            map: IndexMap::new(),
+            shape: AtomicU32::new(crate::shape::ShapeId::EMPTY.get()),
+        }
+    }
+
+    /// The shared shape descriptor for this field layout.
+    ///
+    /// The answer is cached until the next mutable borrow. Interning walks the
+    /// key sequence through the shape transition table, so a record that grew
+    /// field by field shares the same descriptor as one built in a single
+    /// literal with that order.
+    pub fn shape_id(&self) -> crate::shape::ShapeId {
+        let cached = self.shape.load(Ordering::Relaxed);
+        if cached != SHAPE_UNKNOWN {
+            return crate::shape::ShapeId(cached);
+        }
+        let id = crate::shape::intern_iter(self.map.keys().map(String::as_str));
+        self.shape.store(id.get(), Ordering::Relaxed);
+        id
+    }
+
+    /// Inserts `key` into the field map, keeping the cached shape valid when
+    /// this is an overwrite and advancing it by one transition when the key is
+    /// new.
+    ///
+    /// The blanket [`std::ops::DerefMut`] invalidation remains for arbitrary
+    /// mutations, but the hot field-write path goes through here so a loop that
+    /// writes an existing field does not re-intern the whole layout on the next
+    /// read.
+    pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+        let cached = self.shape.load(Ordering::Relaxed);
+        let is_new = !self.map.contains_key(key.as_str());
+        if is_new && cached != SHAPE_UNKNOWN {
+            let next = crate::shape::transition_new(crate::shape::ShapeId(cached), &key);
+            self.shape.store(next.get(), Ordering::Relaxed);
+        }
+        self.map.insert(key, value)
+    }
+}
+
+impl Default for Fields {
+    fn default() -> Self {
+        Fields::new()
+    }
+}
+
+impl Clone for Fields {
+    fn clone(&self) -> Self {
+        Fields {
+            map: self.map.clone(),
+            shape: AtomicU32::new(self.shape.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl std::ops::Deref for Fields {
+    type Target = IndexMap<String, Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for Fields {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.shape.store(SHAPE_UNKNOWN, Ordering::Relaxed);
+        &mut self.map
+    }
+}
+
+impl PartialEq for Fields {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl Eq for Fields {}
+
+impl std::fmt::Debug for Fields {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.map, formatter)
+    }
+}
+
+impl<const N: usize> From<[(String, Value); N]> for Fields {
+    fn from(entries: [(String, Value); N]) -> Self {
+        Fields {
+            map: IndexMap::from(entries),
+            shape: AtomicU32::new(SHAPE_UNKNOWN),
+        }
+    }
+}
+
+impl From<IndexMap<String, Value>> for Fields {
+    fn from(map: IndexMap<String, Value>) -> Self {
+        Fields {
+            map,
+            shape: AtomicU32::new(SHAPE_UNKNOWN),
+        }
+    }
+}
+
+impl FromIterator<(String, Value)> for Fields {
+    fn from_iter<I: IntoIterator<Item = (String, Value)>>(iter: I) -> Self {
+        Fields {
+            map: iter.into_iter().collect(),
+            shape: AtomicU32::new(SHAPE_UNKNOWN),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Fields {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = indexmap::map::Iter<'a, String, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl IntoIterator for Fields {
+    type Item = (String, Value);
+    type IntoIter = indexmap::map::IntoIter<String, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.into_iter()
+    }
+}
 
 /// One lexical scope's bindings, captured when a function value was declared.
 ///
@@ -915,7 +1061,14 @@ fn enter_pair(
 /// the other is a different scope and must not compare equal (the `Record` and
 /// `Object` callers check this first, and the `Function` arm relies on this
 /// check for each captured scope pair).
-fn queue_scope(left: &Fields, right: &Fields, work: &mut Vec<EqTask>) -> bool {
+///
+/// The parameter is the underlying `IndexMap` so both a record's [`Fields`] and
+/// a function's captured [`CapturedScope`] compare through the same walk.
+fn queue_scope(
+    left: &IndexMap<String, Value>,
+    right: &IndexMap<String, Value>,
+    work: &mut Vec<EqTask>,
+) -> bool {
     if left.len() != right.len() {
         return false;
     }
