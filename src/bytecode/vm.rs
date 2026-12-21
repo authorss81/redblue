@@ -3975,14 +3975,20 @@ impl BytecodeVm {
     fn call(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
         let name = self.constant_text(instruction.arg)?;
         let args = self.pop_n(instruction.aux)?;
-        self.call_named(&name, &args, frame, false)
+        self.call_owned(&name, args, frame, false)
     }
 
     /// Calls `name`, which is either a builtin or a declared function.
-    fn call_named(
+    ///
+    /// The arguments are owned: a `CALL` popped them off the stack, so no
+    /// caller keeps a handle to them. A list transformation can therefore take
+    /// the handle it was given and rewrite the buffer in place when it is the
+    /// only owner. See [`crate::stdlib::builtin_for_owned`] for the entry
+    /// point that does it.
+    fn call_owned(
         &mut self,
         name: &str,
-        args: &[Value],
+        mut args: Vec<Value>,
         frame: usize,
         from_module: bool,
     ) -> Result<()> {
@@ -3993,7 +3999,7 @@ impl BytecodeVm {
             .local_function(name)
             .or_else(|| self.global_function(name))
         {
-            self.call_function(name, &function, args, None)?;
+            self.call_function(name, &function, &args, None)?;
             self.advance(frame);
             return Ok(());
         }
@@ -4002,7 +4008,7 @@ impl BytecodeVm {
         // live in `runtime::resource_close`, so the tree-walking VM reports the
         // same failure for a resource with no callable `close`.
         if name == crate::stdlib::USING_CLOSE {
-            let [resource] = args else {
+            let [resource] = args.as_slice() else {
                 return Err(Error::Runtime(
                     "using close requires one resource".to_string(),
                     self.span(),
@@ -4018,7 +4024,7 @@ impl BytecodeVm {
                 }
                 ValueKind::Builtin(builtin) => {
                     let builtin = builtin.clone();
-                    return self.call_named(&builtin, &[], frame, false);
+                    return self.call_owned(&builtin, Vec::new(), frame, false);
                 }
                 _ => {
                     return Err(Error::Runtime(
@@ -4035,7 +4041,7 @@ impl BytecodeVm {
             // as it did before the utilities were stored under this name; only a
             // call with nothing declared behind it is refused.
             if let Some(ValueKind::Function(function)) = (self.get_var(name)).kind() {
-                self.call_function(name, &function, args, None)?;
+                self.call_function(name, &function, &args, None)?;
                 self.advance(frame);
                 return Ok(());
             }
@@ -4050,7 +4056,7 @@ impl BytecodeVm {
         // refused the same way and in the same place.
         if name == "append" {
             let span = self.span();
-            let target = runtime::append_target(span, args)?;
+            let target = runtime::append_target(span, &args)?;
             if self.module_depth == 0 {
                 self.refuse_constant_rebind(target)?;
             }
@@ -4063,7 +4069,7 @@ impl BytecodeVm {
         // not language names, so they are answered here rather than registered
         // as builtins a program could call.
         if name == crate::stdlib::LRU_CACHE_DECLARE {
-            let kinds = Value::kinds(args);
+            let kinds = Value::kinds(&args);
             let [ValueKind::Text(declared), ValueKind::Number(capacity)] = kinds.as_slice() else {
                 return Err(Error::Runtime(
                     "lru_cache declaration requires a name and a capacity".to_string(),
@@ -4109,7 +4115,7 @@ impl BytecodeVm {
         // type rather than bound to a name, so this carries the object and the
         // method as well as the capacity.
         if name == crate::stdlib::LRU_CACHE_DECLARE_METHOD {
-            let kinds = Value::kinds(args);
+            let kinds = Value::kinds(&args);
             let [ValueKind::Text(object), ValueKind::Text(method), ValueKind::Number(capacity)] =
                 kinds.as_slice()
             else {
@@ -4161,7 +4167,7 @@ impl BytecodeVm {
         // VM asks the same `stdlib::list_operation` before its own call into
         // `stdlib::builtin`; see [`crate::interpreter::Vm::call`].
         if let Some(operation) = crate::stdlib::list_operation(name) {
-            let [first, rest @ ..] = args else {
+            let [first, rest @ ..] = args.as_slice() else {
                 return Err(Error::Runtime(
                     format!("{operation} requires a list and a function"),
                     self.span(),
@@ -4203,11 +4209,28 @@ impl BytecodeVm {
         }
         // The same single resolver the tree-walker uses, so the two engines
         // cannot disagree about which names exist. See `stdlib::builtin`.
+        //
+        // Its owning form is asked first: a `CALL` handed over the arguments it
+        // popped, so a list transformation can reuse the buffer when this call
+        // holds the only handle to it instead of copying it for a borrowed
+        // argument that the caller still owns. Every other name falls through to
+        // the resolver unchanged.
+        if let Some(value) = crate::stdlib::builtin_for_owned(
+            self.profile,
+            self.span(),
+            name,
+            &mut args,
+            self.get_var(name).is_some(),
+        )? {
+            self.push(value);
+            self.advance(frame);
+            return Ok(());
+        }
         if let Some(value) = crate::stdlib::builtin_for_with_user_binding(
             self.profile,
             self.span(),
             name,
-            args,
+            &args,
             self.get_var(name).is_some(),
         )? {
             self.push(value);
@@ -4216,7 +4239,7 @@ impl BytecodeVm {
         }
         match (self.get_var(name)).kind() {
             Some(ValueKind::Function(function)) => {
-                self.call_function(name, &function, args, None)?;
+                self.call_function(name, &function, &args, None)?;
                 self.advance(frame);
                 Ok(())
             }
@@ -4373,7 +4396,7 @@ impl BytecodeVm {
                     self.span(),
                 ));
             }
-            return self.call_named(&qualified, &args, frame, true);
+            return self.call_owned(&qualified, args, frame, true);
         };
         let Some(ValueKind::Function(function)) = (object.methods.get(method).cloned()).kind()
         else {
