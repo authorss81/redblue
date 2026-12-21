@@ -1,6 +1,7 @@
 pub mod analyzer;
 pub mod bigint;
 pub mod bootstrap;
+pub mod build;
 pub mod bundle;
 pub mod bytecode;
 pub mod capability;
@@ -448,6 +449,16 @@ fn print_coverage(reports: &[testing::CoverageReport]) {
 pub fn run_cli() {
     let args: Vec<String> = env::args().collect();
 
+    // A `rb build --target <host>` executable is this binary with a compiled
+    // program appended to it. Running it must run that program rather than the
+    // CLI, so the trailer is checked before any command dispatch.
+    if let Some(outcome) = build::run_embedded_program() {
+        if let Err(rendered) = outcome {
+            report(&rendered);
+        }
+        return;
+    }
+
     // Only a bare interactive start (the REPL) checks for a newer release,
     // at most once per TTL. `rb run file.rb`, `rb test` and every other
     // subcommand stay silent so a script or CI job never pays the network
@@ -518,6 +529,15 @@ pub fn run_cli() {
                         process::exit(1);
                     }
                 }
+                // `rb build` with no source. Without this arm the name falls
+                // through to the file-runner and reports an Io error about a
+                // file literally named `build`.
+                "build" => {
+                    if let Err(message) = build::build_command(&[]) {
+                        eprintln!("Error: {}", message);
+                        process::exit(1);
+                    }
+                }
                 // `rb bundle` with no entry. Without this arm the name falls
                 // through to the file-runner and tries to run a file literally
                 // named `bundle`, reporting an Io error instead of the usage.
@@ -569,6 +589,16 @@ pub fn run_cli() {
         // the entry as the file to run.
         n if n >= 3 && args[1] == "bundle" => {
             if let Err(message) = bundle_args(&args[2..]) {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        }
+        // `rb build [--target <triple>] [-o <out>] <source.rb>` — matched on
+        // the command name alone rather than on an argument count, because its
+        // flags make the count arbitrary. It comes before the `3` arm, which
+        // would otherwise read `--target` as the name of a file to run.
+        n if n >= 3 && args[1] == "build" => {
+            if let Err(message) = build::build_command(&args[2..]) {
                 eprintln!("Error: {}", message);
                 process::exit(1);
             }
@@ -1151,6 +1181,9 @@ fn print_help() {
         "  rb debug <file> [--break <line>] [-b <line>] [--break=<line>]  Debug a Redblue file"
     );
     println!("  rb compile <file> [-o out.rbc]  Compile to bytecode");
+    println!(
+        "  rb build [--target <triple>] [-o <out>] <file>  Build a runnable artifact (default target: bytecode; `--target host` builds a native executable)"
+    );
     println!("  rb dis <file.rbc>  Disassemble bytecode");
     println!("  rb disasm <file.rb|file.rbc>  Annotated disassembly with labeled jumps");
     println!("  rb vm <file.rbc>  Run bytecode");

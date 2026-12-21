@@ -116,6 +116,12 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **F-149-01** | `phase-149/ACCEPTANCE_STATUS.md` | `src/value.rs` | **OPEN — goal not delivered.** The 8-byte acceptance is met by a one-word handle, `pub struct Value(Arc<ValueKind>)`, with lossless float/int/bool/nil/heap-tag roundtrips pinned by an equality test. But this is not NaN boxing: every scalar, including `Number`/`YesNo`/`Nothing`, still allocates an `Arc<ValueKind>` on construction and is read through a pointer. The original "eliminates pointer dereferences for primitives" benefit is therefore absent. The phase was re-scoped to layout compression only; the inline quiet-NaN `struct Value(u64)` (or another allocation-free scalar representation) remains deferred as Phase 149b. `tests/phase_149_allocation_test.rs` pins both the allocation-free read and the allocation that construction still performs. | **Phase 149b** | `[OPEN]` |
 
+### I. Build & Cross-Compilation Backends
+
+| Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **F-197-01** | `phase-197/FINDINGS.md` §1 | `src/build.rs` (`resolve_target_for`, `encode_host_artifact`) | No code generator from Redblue bytecode to native machine code (Cranelift/ELF/Mach-O/PE) or WebAssembly/WASI exists. `rb build` therefore emits only runnable artifacts — `.rbc` bytecode and a host self-extracting native executable (`RBLDEXE1` trailer) — and refuses foreign host triples and `wasm32-*` with an explicit error instead of writing an inert container. The roadmap's Phase 197 Cranelift/musl backend and a WASI emitter remain unimplemented. | **Phase 197 follow-up (Cranelift / WASI backend)** | `[OPEN]` |
+
 ---
 
 ## 4. Complete Remediation Workflow (Phases 172–180)
