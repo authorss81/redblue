@@ -1617,3 +1617,67 @@ fn edge_terse_format_keeps_annotated_assignment_english() {
         "terse formatting must be idempotent for the English fallback"
     );
 }
+
+#[test]
+fn edge_give_back_expect_operands_are_analyzed() {
+    let invalid = [
+        "to f()\n    give back expect undefined_name to be 1\nend\n",
+        "to f()\n    give back expect 1 to be undefined_name\nend\n",
+    ];
+    for source in invalid {
+        let tokens = Lexer::tokenize(source).expect("the source must lex");
+        let ast = parser::parse(tokens).expect("the source must parse");
+        let error = analyzer::analyze(&ast)
+            .expect_err("an undefined name in either expect operand must fail analysis");
+        assert!(
+            error
+                .message()
+                .contains("Unknown variable 'undefined_name'"),
+            "the analyzer must reject the undefined operand by name:\n{source}\ngot: {}",
+            error.message()
+        );
+    }
+}
+
+#[test]
+fn edge_terse_ret_expect_operands_are_analyzed() {
+    let invalid = [
+        "to f()\n    ret expect undefined_name to be 1\nend\n",
+        "to f()\n    ret expect 1 to be undefined_name\nend\n",
+    ];
+    for source in invalid {
+        let tokens = Lexer::tokenize(source).expect("the source must lex");
+        let ast = parser::parse(tokens).expect("the source must parse");
+        let error = analyzer::analyze(&ast)
+            .expect_err("an undefined name in either expect operand must fail analysis");
+        assert!(
+            error
+                .message()
+                .contains("Unknown variable 'undefined_name'"),
+            "the analyzer must reject the undefined operand by name:\n{source}\ngot: {}",
+            error.message()
+        );
+    }
+}
+
+#[test]
+fn edge_expect_operands_of_assigned_and_bound_values_agree() {
+    let invalid =
+        "to f()\n    set result to expect undefined_name to be 1\n    give back result\nend\n";
+    let tokens = Lexer::tokenize(invalid).expect("the source must lex");
+    let ast = parser::parse(tokens).expect("the source must parse");
+    let error = analyzer::analyze(&ast)
+        .expect_err("an undefined name in an assigned expect operand must fail analysis");
+    assert!(
+        error
+            .message()
+            .contains("Unknown variable 'undefined_name'"),
+        "the analyzer must reject the undefined operand by name, got: {}",
+        error.message()
+    );
+
+    let valid = "to f(x)\n    give back expect x to be 1\nend\nsay f(1)\n";
+    let tokens = Lexer::tokenize(valid).expect("the valid source must lex");
+    let ast = parser::parse(tokens).expect("the valid source must parse");
+    analyzer::analyze(&ast).expect("a returned expectation over bound names must analyze");
+}

@@ -1092,34 +1092,104 @@ to terse_ret_alias_ahead(tokens, pos)
     give back terse_ret_alias_ahead_yes
 end
 
-// The spelling of the token at `pos` in a diagnostic, matching the words stage
-// 1's `token_spelling` reports for the tokens the terse assignment can meet.
+// The spelling of the token at `pos` in a diagnostic, matching stage 1's
+// `token_spelling`. Words (identifiers and keywords) keep the bytes the
+// lexer read, and symbols use their source punctuation, so an error names what
+// the writer typed rather than the lexer's internal kind (`plus`, `comma`,
+// `lparen`, `eof`, …).
 to token_spelling(tokens, pos)
     set token_spelling_k to token_kind(tokens, pos)
     set token_spelling_word to token_spelling_k
-    if token_spelling_k is "id" then
-        set token_spelling_word to bytes.text(tokens[pos].b)
+    set token_spelling_has_word to no
+    if token_spelling_k is "text" then
+        set token_spelling_word to "text"
+    else
+        if token_spelling_k is "num" then
+            set token_spelling_word to "number"
+        else
+            if pos >= 0 then
+                if pos < length(tokens) then
+                    if type_of(tokens[pos].b) is not "nothing" then
+                        set token_spelling_word to bytes.text(tokens[pos].b)
+                        set token_spelling_has_word to yes
+                    end
+                end
+            end
+        end
     end
-    if token_spelling_k is "eq" then
-        set token_spelling_word to "="
-    end
-    if token_spelling_k is "eqeq" then
-        set token_spelling_word to "=="
-    end
-    if token_spelling_k is "ne" then
-        set token_spelling_word to "!="
-    end
-    if token_spelling_k is "lt" then
-        set token_spelling_word to "<"
-    end
-    if token_spelling_k is "le" then
-        set token_spelling_word to "<="
-    end
-    if token_spelling_k is "gt" then
-        set token_spelling_word to ">"
-    end
-    if token_spelling_k is "ge" then
-        set token_spelling_word to ">="
+    if token_spelling_has_word is no then
+        if token_spelling_k is "eq" then
+            set token_spelling_word to "="
+        end
+        if token_spelling_k is "eqeq" then
+            set token_spelling_word to "=="
+        end
+        if token_spelling_k is "ne" then
+            set token_spelling_word to "!="
+        end
+        if token_spelling_k is "lt" then
+            set token_spelling_word to "<"
+        end
+        if token_spelling_k is "le" then
+            set token_spelling_word to "<="
+        end
+        if token_spelling_k is "gt" then
+            set token_spelling_word to ">"
+        end
+        if token_spelling_k is "ge" then
+            set token_spelling_word to ">="
+        end
+        if token_spelling_k is "plus" then
+            set token_spelling_word to "+"
+        end
+        if token_spelling_k is "minus" then
+            set token_spelling_word to "-"
+        end
+        if token_spelling_k is "star" then
+            set token_spelling_word to "*"
+        end
+        if token_spelling_k is "slash" then
+            set token_spelling_word to "/"
+        end
+        if token_spelling_k is "mod" then
+            set token_spelling_word to "%"
+        end
+        if token_spelling_k is "not" then
+            set token_spelling_word to "!"
+        end
+        if token_spelling_k is "lparen" then
+            set token_spelling_word to "("
+        end
+        if token_spelling_k is "rparen" then
+            set token_spelling_word to ")"
+        end
+        if token_spelling_k is "lbrack" then
+            set token_spelling_word to "["
+        end
+        if token_spelling_k is "rbrack" then
+            set token_spelling_word to "]"
+        end
+        if token_spelling_k is "lbrace" then
+            set token_spelling_word to "{"
+        end
+        if token_spelling_k is "rbrace" then
+            set token_spelling_word to "}"
+        end
+        if token_spelling_k is "comma" then
+            set token_spelling_word to ","
+        end
+        if token_spelling_k is "dot" then
+            set token_spelling_word to "."
+        end
+        if token_spelling_k is "colon" then
+            set token_spelling_word to ":"
+        end
+        if token_spelling_k is "nl" then
+            set token_spelling_word to "newline"
+        end
+        if token_spelling_k is "eof" then
+            set token_spelling_word to "end of input"
+        end
     end
     give back "'" + token_spelling_word + "'"
 end

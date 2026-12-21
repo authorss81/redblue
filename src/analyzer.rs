@@ -1430,7 +1430,10 @@ impl Analyzer {
                 self.pop_scope();
             }
             Expr::MightFail(inner) => self.analyze_expr(inner, span),
-            Expr::Expect { .. } => {}
+            Expr::Expect { actual, expected } => {
+                self.analyze_expr(actual, span);
+                self.analyze_expr(expected, span);
+            }
         }
     }
 

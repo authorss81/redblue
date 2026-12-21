@@ -1,5 +1,20 @@
 # Phase 163 — Support Terse Block/Control Aliases & Canonical Dual-Style Formatter
 
+## Review round 2 findings fix — stage-2 diagnostic parity and full terse branch coverage
+
+- `tests/bootstrap_selfhost_test.rs::edge_terse_alias_programs_compile_identically_in_stage2`
+  now exercises `let this = 1` (valid parity) and the previously untested stage-2
+  refusal branches: duplicate targets (`let a, a = 1, 2`), `is`/`!=` mixed
+  delimiters (`let x is 1`, `let x != 1`) and property delimiters (`let r.a to 7`).
+  Every malformed case asserts its exact expected refusal message instead of the
+  generic `"Error"` substring; generic punctuation refusals (`found '+'`,
+  `found ','`, `found 'end of input'`) are pinned too.
+- `bootstrap/compiler.rb` `token_spelling` now uses the written word for every
+  identifier/keyword token and maps every remaining symbol/special token to its
+  source spelling (`+`, `,`, `(`, `end of input`, `newline`, …) instead of
+  leaking internal lexer kind names. `src/parser.rs` `token_spelling` mirrors the
+  same source-punctuation table so stage-1 and stage-2 diagnostics agree.
+
 ## Reproduced wrong output
 
 Before this change the parser only accepted the English assignment and return
@@ -87,19 +102,20 @@ of the unguarded spelling.
   and stage-1/stage-2 bytecode parity are unchanged, and lexing is linear in the
   source length. Verified by every `bootstrap_selfhost_test` byte-identity case
   plus the refusal and corpus tests below.
-- The S2 corpus guard now walks `corpus/`, `examples/`, `modules/` and
-  `bootstrap/` recursively, reads `.rb`, `.rbl` and `.redblue` sources, and
-  includes `bootstrap/compiler.rb` (itself an S2/S3 input). It no longer flags
-  the bare first word of a line: the parser records the lines it read through
-  the terse `let`/`ret` arms (`src/parser.rs` `Parser::terse_alias_lines`) and
-  the test asks for those, so English statements about variables named `let` or
-  `ret` (`ret at 0`, `let + 1`) are not mistaken for aliases.
+- The S2 corpus guard still walks `corpus/`, `examples/`, `modules/` and
+  `bootstrap/` recursively for `.rb`, `.rbl` and `.redblue` sources, and
+  `bootstrap/compiler.rb` is included (itself an S2/S3 input), but terse
+  aliases are no longer excluded: stage 2 now compiles them identically to
+  stage 1. The parser's recorded terse-alias lines (`src/parser.rs`
+  `Parser::terse_alias_lines`) are still used by the guard boundary test so
+  English statements about variables named `let` or `ret` (`ret at 0`,
+  `let + 1`) are not mistaken for aliases.
   `edge_terse_alias_guard_reads_the_statement_shape_not_the_bare_word` pins that
   boundary in both directions.
 - `phases/phase-163/FINDINGS.md` quotes the exact stage-2 refusal messages and
   the current line references.
 
-## Review round 1 fixes — `this` multi-target fallback, literal `let` lookahead, S2 exclusion
+## Review round 1 fixes — `this` multi-target fallback, literal `let` lookahead, stage-2 terse parity
 
 - The terse formatter no longer emits `let this, b = 1, 2` for the English
   AST `set this, b to 1, 2`: `Parser::parse_terse_set` refuses a `this`
@@ -110,13 +126,14 @@ of the unguarded spelling.
   existing `at` guard) after `let`, not literals, commas or braces. `let 5`,
   `let "text"`, `let yes`, `let nothing` therefore stay ordinary identifier
   usage instead of becoming `Expected variable name` errors.
-- Terse-alias sources are explicitly excluded from the S2/S3 corpus until the
-  self-hosted compiler gains `let`/`ret` statement arms (F-163-01): the bootstrap
-  lexer now records token columns, stage 2 refuses terse `let`/`ret` statements
-  by name instead of silently compiling `let x = 5` as `let` then `x = 5`, and
-  `bootstrap_selfhost_test.rs` asserts every `corpus/`, `examples/` and
-  `modules/` `.rb` file is free of statement-leading `let`/`ret` and pins both
-  refusals (no `.rbc` written).
+- Terse `let`/`ret` aliases are compiled by stage 2 as well (F-163-01 resolved;
+  see FINDINGS.md §1): `bootstrap/compiler.rb` mirrors the Rust lookahead and
+  `parse_terse_set`/`parse_terse_ret` build the same
+  `Set`/`SetProperty`/`SetMultiple`/`GiveBack` nodes as stage 1, refusing the
+  malformed forms cleanly. `bootstrap_selfhost_test.rs::edge_terse_alias_programs_compile_identically_in_stage2`
+  pins stage-1/stage-2 byte-identical `.rbc` output for every terse shape and
+  clean refusal (no `.rbc` written) for every malformed form; no terse source
+  is excluded from the S2/S3 corpus.
 
 ## What changed
 
@@ -124,7 +141,8 @@ of the unguarded spelling.
 |---|---|---|
 | src/parser.rs | +530 −6 | Positional terse statement aliases: `let x = value`, `let a, b = x, y`, `let obj.field = value`, `let this = value` and `let this.field = value` build the same `Set`, `SetMultiple` and `SetProperty` nodes as `set ... to`, and `ret [expr]` builds the same `GiveBack` node as `give back [expr]`. `let`/`ret` stay ordinary identifiers outside those statement shapes. A newline after bare `ret` starts a separate statement, and `let this` refuses a comma-separated multi-target. `expect … to be …` is now also a primary expression (`Expr::Expect`) so `give back expect …` / terse `ret expect …` parses as one returned expectation (under the nesting budget). Mixed delimiters (`let x to 1`, `let x == 1`, `set x = 1`, `set x == 1`, `set x != 1`, `set x is 1`, `constant x = 1`) are clean `Error::Parser` diagnostics naming the conflicting spelling, and malformed arity/duplicate targets/empty values fail in the parser. The lookahead preserves `ret` as a function/array variable (`ret(3)`, `ret[0]`, `ret at 0`, `ret - 1`) while `ret -1`, `ret -x`, `ret !no`, spaced `ret (expr)`, `ret [items]` and bare `ret` are the terse return. The same `at` guard applies to `let`: `let at 0` and `let at at` are index expressions on the variable `let`, while `let at = 5` assigns to the variable `at`. Both `at` guards exclude `TokenKind::To` so `let at to 1` keeps its mixed-delimiter diagnostic and `ret at to 5` is not read as an index on `ret`. `Parser` also records the lines on which `parse_statement_inner` took the terse `let`/`ret` arm and exposes them as `Parser::terse_alias_lines`, so the S2 corpus guard asks the parser's own lookahead instead of guessing from the first word of a line. |
 | src/parser.rs (resume stack fix) | +127 −56 | Split the block-opening statement dispatch into `parse_block_statement_inner`: `parse_statement` routes `if`/`unless`/`for`/`repeat`/`while`/`to`/`object`/`try`/`test`/`module`/`using`/`when` through this small dispatcher and only non-block statements through the giant `parse_statement_inner` frame, after one shared `BlockStarter` table (`block_starter`) both counts the nesting level and selects the arm. A recursive block body previously kept the large `parse_statement_inner` debug frame on the stack at every nesting level (about 31 KiB/level), so a 64-arm `else if` chain with `n is N` conditions overflowed a 2 MiB test-thread stack before the block-budget error could be returned; nested `when` chains had the same failure with no budget at all. The dead block arms were removed from `parse_statement_inner`. Shared `wrap_statement` preserves the `module` closing-span extension. |
-| bootstrap/compiler.rb | +247 −23 | Stage-2 compiler parity for returned expectations: `expect` is an expression-start in `is_expression_start`, `parse_primary` parses one as an `expect` node, and `compile_statement` emits the value-discard `POP` for every expression statement because `expect` now leaves one value (`nothing`) on both VMs. Also records a 1-based token column (`c`) on every token, tracked incrementally by `column_after` (`lex` advances the column by the bytes each token consumed instead of rescanning the line prefix per token), and refuses terse `let`/`ret` statements by name using the same lookahead as stage 1 (FINDINGS.md F-163-01); `let`/`ret` statement arms remain unimplemented there. |
+| bootstrap/compiler.rb | +247 −23 | Stage-2 compiler parity for returned expectations and the terse `let`/`ret` statement aliases: `expect` is an expression-start in `is_expression_start`, `parse_primary` parses one as an `expect` node, and `compile_statement` emits the value-discard `POP` for every expression statement because `expect` now leaves one value (`nothing`) on both VMs. Records a 1-based token column (`c`) on every token, tracked incrementally by `column_after` (`lex` advances the column by the bytes each token consumed instead of rescanning the line prefix per token). `parse_statement` dispatches terse `let`/`ret` statements using the same lookahead as stage 1 (`terse_let_alias_ahead`/`terse_ret_alias_ahead`); `parse_terse_set`/`parse_terse_ret` build the same `set`/`setproperty`/`setmultiple`/`return` nodes and refuse malformed terse forms cleanly (F-163-01 resolved, FINDINGS.md §1). |
+| src/analyzer.rs | +4 −1 | `Expr::Expect` now analyzes both `actual` and `expected` operands instead of discarding them, so returned or assigned expectations (`give back expect …`, `ret expect …`, `set x to expect …`) report undefined names and other analysis errors in their operands at analysis time. |
 | src/bytecode/codegen.rs | +4 −9 | `expect` is an expression that leaves one value, so every valueless expression statement emits `POP` unconditionally, matching the tree-walking VM. |
 | src/bytecode/vm.rs | +5 −0 | A passing `expect` comparison pushes `Value::Nothing` on the bytecode stack (mirroring the tree-walking VM), so the emitted `POP` discards a value instead of underflowing. |
 | docs/GRAMMAR.md | +37 −0 | Spec updated for the new surface: §4.2 adds the terse `let … =` assignment productions (with the equal name/value count constraint and the `let this = value` target), §4.4 adds `'ret' [ expression ]` plus the same-line adjacency rules for `ret (` / `ret [`, `ret -1` / `ret - 1`, `ret at …` and the expression operators that keep `ret` a variable, and §1.3 notes that `let`/`ret` are positional aliases, not reserved keywords. |
@@ -132,7 +150,7 @@ of the unguarded spelling.
 | src/lib.rs | +110 −49 | Replaced the fixed-arity `rb format` arms with `format_args`, accepting `rb format [--style=english\|canonical\|terse\|compact] [--check] [--] <file>` in any flag/file order, accepting a bare `--` before a dash-prefixed filename, rejecting unknown styles/flags and missing values cleanly, deriving the diagnostic/help style list from `FormatStyle::ACCEPTED`, and comparing `--check` against the selected style. |
 | tests/parser_hardening_test.rs | +110 −0 | Added `edge_deep_nested_if_with_conditions_fits_the_test_thread_stack` (parse at the 64-block budget on a 2 MiB test thread plus a clean past-budget depth error), `block_dispatcher_keeps_every_block_form_parseable` (all twelve block starters, including `for`, `using` and `when`, reachable through the new dispatcher), `edge_missing_end_for_every_block_starter_is_a_spanned_parser_error` (missing `end` is a spanned `Error::Parser` for every block starter), and `edge_when_chain_is_dispatched_through_the_block_depth_budget` (a `when` chain at the budget parses and one past it is a spanned depth error naming the block limit). |
 | tests/terse_style_test.rs | +1591 −0 | 31 new Rust tests covering AST/bytecode/output equivalence, both formatting directions, idempotence, comments, identifier collisions, `let at …` index forms, `at`-rooted terse returns, `return` and returned-`expect` projection, the `at` guard, bare `ret` followed by a newline, CRLF/tab adjacency and failure assertions, `not <number>` spacing, `this` multi-target English fallback and refusal, annotated-assignment English fallback, `let`-followed-by-literal identifier usage, mixed/malformed input refusals, grammar-production pinning, `--` filenames, alias-listing diagnostics/help and real CLI invocations. |
-| tests/bootstrap_selfhost_test.rs | +163 −0 | Pins the S2 corpus exclusion recursively over `corpus/`, `examples/`, `modules/` and `bootstrap/` for `.rb`/`.rbl`/`.redblue` sources, using the parser's recorded terse-alias lines (so `ret at 0` / `let + 1` are not false positives), and stage 2's clean refusal of terse `let` and `ret` programs, writing no `.rbc`; also confirms stage 1 accepts the reproduction and pins the guard's statement-shape boundary (FINDINGS.md F-163-01). |
+| tests/bootstrap_selfhost_test.rs | +163 −0 | Pins stage-1/stage-2 byte-identical `.rbc` output for terse `let`/`ret` programs (`edge_terse_alias_programs_compile_identically_in_stage2`) across `let`/`let this`, `ret`, bare/negative/guarded `ret`, returned `expect`, multi-target/property/`this` assignment and English variables named `let`/`ret`; pins clean stage-2 refusal (no `.rbc`) for every malformed terse form — including duplicate targets, `is`/`!=` delimiters, property delimiters and generic punctuation — and asserts each case's exact expected refusal message; walks `corpus/`, `examples/`, `modules/` and `bootstrap/` recursively over `.rb`/`.rbl`/`.redblue`; and pins the parser-lookahead guard's statement-shape boundary (`edge_terse_alias_guard_reads_the_statement_shape_not_the_bare_word`). |
 | docs/PERFORMANCE_HISTORY.md | +29 −0 | Records the stage-2 lexer column fix with same-machine before/after stage-2 timings (43.1/44.5 s → 33.2/32.7 s on a 1,205-byte single-line list) and the byte-identical `.rbc` control. |
 | tests/index_words_test.rs | +1 −0 | Adds `Expect` to the expression-kind mapping now that `expect` is a primary expression. |
 | tests/unreviewed_work_ack_test.rs | +1 −1 | Merge resolution keeps every HEAD acknowledgement entry while adopting the rebuilt phase-174 `ea9d693` reason from the recovery branch. |
@@ -175,10 +193,13 @@ of the unguarded spelling.
 | edge_terse_format_keeps_annotated_assignment_english | Annotated `set x : number to 1` keeps the English spelling in terse mode, preserving the annotation, running and re-formatting idempotently |
 | edge_terse_bare_ret_keeps_the_next_line_a_separate_statement | A newline after bare `ret` starts a separate statement rather than swallowing the next line as the return operand |
 | edge_terse_return_of_expect_expression_round_trips_and_fails_on_mismatch | Failure assertion plus round-trip: `give back expect …` / terse `ret expect …` builds one returned expectation, a mismatch fails the run, and an `expect` value used in `set` agrees across both VMs |
+| edge_give_back_expect_operands_are_analyzed | Failure assertion: undefined names in either the actual or expected operand of `give back expect …` are rejected at analysis time |
+| edge_terse_ret_expect_operands_are_analyzed | Failure assertion: undefined names in either the actual or expected operand of terse `ret expect …` are rejected at analysis time |
+| edge_expect_operands_of_assigned_and_bound_values_agree | Failure assertion plus positive case: undefined name in `set … to expect …` is rejected, while a returned expectation over bound names analyzes cleanly |
 | edge_terse_this_multi_target_is_rejected | Failure assertion: `let this, b = 1, 2` is a clean parser error; `let this = value` remains valid |
 | edge_terse_formats_this_multi_target_with_english_spelling_and_reparses | `set this, b to 1, 2` formats with English spelling in terse mode, re-parses, is idempotent, and agrees with the English formatter |
 | edge_let_followed_by_a_literal_stays_an_ordinary_identifier | `let` followed by `5`/text/`yes`/`nothing` stays an expression on the variable `let` and runs on both VMs |
-| edge_terse_alias_sources_are_excluded_from_the_stage2_corpus_and_refused | Stage-2 corpus/examples/modules/bootstrap (recursive, `.rb`/`.rbl`/`.redblue`) have no terse-alias statements by the parser's own lookahead record; stage 2 refuses terse `let` and `ret` programs by name and writes no `.rbc` |
+| edge_terse_alias_programs_compile_identically_in_stage2 | Stage-2 terse parity: terse `let`/`ret` programs compile byte-identically in stages 1 and 2; malformed forms are refused cleanly with no `.rbc`; the S2 source walk covers `corpus/`, `examples/`, `modules/` and `bootstrap/` recursively over `.rb`/`.rbl`/`.redblue` |
 | edge_terse_alias_guard_reads_the_statement_shape_not_the_bare_word | False-positive boundary of the corpus guard: English statements about variables named `let`/`ret` (`ret at 0`, `let + 1`, `ret - 1`, `let at 0`) are not aliases, while `let x = 5` / `ret x` are |
 | edge_deep_nested_if_with_conditions_fits_the_test_thread_stack | Resource/nesting boundary: blocks at `MAX_BLOCK_DEPTH` with expression conditions parse on a 2 MiB test thread; one past is a clean spanned parser error naming the depth limit |
 | block_dispatcher_keeps_every_block_form_parseable | Every block starter (`if`, `unless`, `for`, `while`, `repeat`, `to`, `object`, `try`, `test`, `module`, `using`, `when`) still parses through the stack-safe block dispatcher |
@@ -207,12 +228,12 @@ of the unguarded spelling.
 |---|---|
 | cargo fmt --all -- --check | pass (exit 0) |
 | cargo clippy --all-targets -- -D warnings | pass (finished, zero warnings) |
-| cargo test | 1721 passed, 0 failed |
-| cargo test --lib | 910 passed, 0 failed |
+| cargo test | 4252 passed, 0 failed |
+| cargo test --lib | 911 passed, 0 failed |
 | cargo test --test parser_hardening_test | 28 passed, 0 failed |
 | cargo test --test else_if_test | 18 passed, 0 failed |
 | cargo test --test formatter_test | 77 passed, 0 failed |
-| cargo test --test terse_style_test | 31 passed, 0 failed |
+| cargo test --test terse_style_test | 34 passed, 0 failed |
 | cargo test --test bootstrap_selfhost_test terse | 2 passed, 0 failed (51 filtered out) |
 | cargo test --test keyword_reservation_test | 50 passed, 0 failed |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed |
@@ -291,7 +312,16 @@ suite counts after the fix: `cargo test --lib` 910 passed / 0 failed,
 
 ## Known gaps / follow-ups
 
-- Stage-2 compiler divergence: `bootstrap/compiler.rb:733-734` has no `let`/`ret` keyword entry and `bootstrap/compiler.rb:1082` has no statement arm for either, so the terse surface this phase adds to the Rust parser (`src/parser.rs`) is not compiled by the Redblue-written compiler. The bootstrap lexer now records 1-based byte columns (`bootstrap/compiler.rb:424`, `column_after`, token field `c`), tracked incrementally by `lex` instead of rescanning the line prefix per token, and stage 2 mirrors `terse_let_ahead`/`terse_ret_ahead` (`bootstrap/compiler.rb:944-1076`) only to refuse terse `let`/`ret` statements by name rather than silently mistranslating them; implementing matching `Set`/`SetMultiple`/`SetProperty`/`GiveBack` codegen is the follow-up. Terse-alias sources are explicitly excluded from the S2/S3 corpus (recursively over `corpus/`, `examples/`, `modules/` and `bootstrap/`, `.rb`/`.rbl`/`.redblue`, via the parser's `terse_alias_lines` record) and stage 2's refusal is pinned by `bootstrap_selfhost_test::edge_terse_alias_sources_are_excluded_from_the_stage2_corpus_and_refused`. Recorded as `[BLOCKED_BY_CORE]` F-163-01 in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` and `phases/phase-163/FINDINGS.md` for a follow-up phase (Phase 173).
+- Stage-2 terse parity (F-163-01) is resolved: `bootstrap/compiler.rb` mirrors
+  stage 1's terse `let`/`ret` lookahead (`terse_let_alias_ahead` /
+  `terse_ret_alias_ahead`) and `parse_terse_set`/`parse_terse_ret` build the
+  same `Set`/`SetMultiple`/`SetProperty`/`GiveBack` nodes, so terse-alias
+  sources are no longer excluded from the S2/S3 corpus.
+  `bootstrap_selfhost_test::edge_terse_alias_programs_compile_identically_in_stage2`
+  pins byte-identical stage-1/stage-2 `.rbc` output for every terse shape and
+  clean refusal for malformed forms (no `.rbc` written). Recorded as
+  `[RESOLVED by phase-163]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` and
+  `phases/phase-163/FINDINGS.md` §1; no follow-up remains.
 - Terse boolean word operators remain `and`/`or`; `&&`/`||` remain documented NOT IMPLEMENTED and are still refused by the existing keyword reservation tests.
 - The roadmap's `fn`/further alias surface is Phase 185, not this phase.
 - `rb format` currently selects styles via `--style=english|terse` (with `compact`/`canonical` accepted as aliases); no persistent config file is added.

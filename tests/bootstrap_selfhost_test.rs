@@ -874,6 +874,10 @@ fn edge_terse_alias_programs_compile_identically_in_stage2() {
             "object Box\n    has x default 0\n    to can set_x()\n        let this.x = 9\n        ret this.x\n    end\nend\nsay Box.set_x()\n",
         ),
         (
+            "terse_this_plain_let",
+            "let this = 1\nsay this\n",
+        ),
+        (
             "terse_english_variable_names",
             "to f()\n    set ret to 3\n    set let to 4\n    give back ret - 1 + let\nend\nsay f()\n",
         ),
@@ -887,15 +891,78 @@ fn edge_terse_alias_programs_compile_identically_in_stage2() {
     }
 
     let malformed = [
-        ("terse_double_equal", "let x == 1\nsay x\n"),
-        ("terse_mixed_to", "let x to 1\nsay x\n"),
-        ("terse_english_equals", "set x = 1\nsay x\n"),
-        ("terse_this_multi", "let this, b = 1, 2\n"),
-        ("terse_arity_mismatch", "let a, b = 1\n"),
-        ("terse_extra_value", "let x = 1, 2\n"),
-        ("terse_missing_value", "let x =\n"),
+        (
+            "terse_double_equal",
+            "let x == 1\nsay x\n",
+            "A `let` assignment uses one '='; '==' compares for equality",
+        ),
+        (
+            "terse_mixed_to",
+            "let x to 1\nsay x\n",
+            "A `let` assignment uses '=' not 'to'; `set ... to` is the English form, \
+             and the two styles cannot be mixed",
+        ),
+        (
+            "terse_english_equals",
+            "set x = 1\nsay x\n",
+            "expected to but got eq",
+        ),
+        (
+            "terse_this_multi",
+            "let this, b = 1, 2\n",
+            "`let this` cannot be one of several targets; `let this = value` takes a single value",
+        ),
+        (
+            "terse_duplicate_target",
+            "let a, a = 1, 2\n",
+            "Multiple assignment declares 'a' more than once",
+        ),
+        (
+            "terse_is_delimiter",
+            "let x is 1\nsay x\n",
+            "A `let` assignment uses '=' not 'is'; `set ... to` is the English form, \
+             and the two styles cannot be mixed",
+        ),
+        (
+            "terse_ne_delimiter",
+            "let x != 1\nsay x\n",
+            "A `let` assignment uses '=' not '!='; `set ... to` is the English form, \
+             and the two styles cannot be mixed",
+        ),
+        (
+            "terse_property_mixed_to",
+            "let r.a to 7\n",
+            "A `let` assignment uses '=' not 'to'; `set ... to` is the English form, \
+             and the two styles cannot be mixed",
+        ),
+        (
+            "terse_generic_punctuation",
+            "let x + 1\nsay x\n",
+            "Expected '=' after the name in a `let` assignment, found '+'",
+        ),
+        (
+            "terse_generic_comma",
+            "let r.a, 1\n",
+            "Expected '=' after the name in a `let` assignment, found ','",
+        ),
+        (
+            "terse_generic_end_of_input",
+            "let x",
+            "Expected '=' after the name in a `let` assignment, found 'end of input'",
+        ),
+        (
+            "terse_arity_mismatch",
+            "let a, b = 1\n",
+            "Multiple assignment has 2 names but 1 values",
+        ),
+        (
+            "terse_extra_value",
+            "let x = 1, 2\n",
+            "A let with 1 name cannot take 2 values",
+        ),
+        ("terse_missing_value", "let x =\n", "unexpected token nl"),
     ];
-    for (name, source) in malformed {
+    for (name, source, expected) in malformed {
         assert!(
             redblue::compile_source(source).is_err(),
             "stage 1 must refuse {name}, so it is not a test:\n{source}"
@@ -911,8 +978,8 @@ fn edge_terse_alias_programs_compile_identically_in_stage2() {
             run.bytes.len()
         );
         assert!(
-            run.stderr.contains("Error"),
-            "stage 2 failed on {name} without saying so:\n{}",
+            run.stderr.contains(expected),
+            "stage 2 failed on {name} without the expected refusal {expected:?}:\n{}",
             run.stderr
         );
     }
