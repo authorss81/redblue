@@ -202,7 +202,7 @@ const ACKNOWLEDGED: &[(&str, &str)] = &[
     ("fe06fa1d613746a718b8459611e8e005aabf2951", "resume phase-181: adopt preserved work. Carries unreviewed code (+275/-3, 9 files, +221/-3 under src/). Deliberately not rewritten; kept so HEAD's ancestry stays intact. Pinned by SHA now that phase-181 is no longer the phase under review, so the pipeline's in-flight subject rule does not cover its delivery commit."),
     ("79d8fdceed803bdaa9d00df10334e182f11638b4", "resume phase-157: adopt preserved work. Carries unreviewed code (+1088/-30, 10 files, +304/-26 under src/). Deliberately not rewritten; kept so HEAD's ancestry stays intact. Pinned by SHA now that phase-157 is no longer the phase under review, so the pipeline's in-flight subject rule does not cover its delivery commit."),
     ("4ebb05864f82ebd8dde47a887f202f0d6c2c3bae", "resume phase-163: adopt preserved work. Carries unreviewed code (+4105/-186, 19 files, +1061/-152 under src/). Deliberately not rewritten; kept so HEAD's ancestry stays intact. Pinned by SHA now that phase-163 is no longer the phase under review, so the pipeline's in-flight subject rule does not cover its delivery commit."),
-    ("d7d52baebb7a963a6f47f764de3cee292fb5a7e3", "resume phase-178: adopt preserved work. Carries unreviewed code (+1932/-203, 6 files, +1212/-203 under src/). Deliberately not rewritten; kept so HEAD's ancestry stays intact. Pinned by SHA now that phase-178 is no longer the phase under review, so the pipeline's in-flight subject rule does not cover its delivery commit."),
+    ("163c9a744ee5bd27f15a018af7506e9c132253ee", "resume phase-178: adopt preserved work. Carries unreviewed code (+1932/-203, 6 files, +1212/-203 under src/). Re-created on top of the follow-up test/corpus fix (fd8feae) from d7d52ba, whose SHA left HEAD when the delivery was rebuilt; `git show --numstat 163c9a7` confirms this commit carries exactly the same unreviewed code (+1932/-203, 6 files, +1212/-203 under src/), and the rebuild diff equals the parent diff (only the test/corpus fix moved). The evidence and rationale are recorded in phases/phase-180/FINDINGS.md, and edge_a_rebuilt_delivery_carries_exactly_the_delivery_it_replaced re-runs the equivalence at gate time. The replaced object is pinned by the annotated tag `archive/phase-178-delivery` on origin (and the history-repair fetch includes tags), so pruning any rbops-wip/DELETE_* branch no longer drops it; any future history repair must re-point this pair before moving that tag, or the audit's `git cat-file -e` check goes red. Deliberately not rewritten; kept so HEAD's ancestry stays intact. Pinned by SHA now that phase-178 is no longer the phase under review, so the pipeline's in-flight subject rule does not cover its delivery commit."),
     // The two below are invisible to a shallow `git log`, which is how phase-083
     // undercounted this shape as thirteen. Recorded so the count cannot drift.
     ("e26659d49097210a2d1ab8abecc97d61698afebe", "resume phase-048: adopt preserved work. Carries unreviewed code (+1223/-16, 8 files, +120 lines under src/). Deliberately not rewritten. Visible only on a complete history: a shallow `git log main` does not reach it."),
@@ -284,22 +284,40 @@ struct RebuiltDelivery {
     files: usize,
     src_added: usize,
     src_deleted: usize,
+    /// The annotated archive tag that keeps `replaced` reachable independently
+    /// of any `rbops-wip/DELETE_*` branch, if one pins this replacement.
+    archive_tag: Option<&'static str>,
 }
 
 /// The rebuilt deliveries this history contains.
 ///
-/// One entry, because one delivery was rebuilt here: phase-148's work was
-/// re-created on the v0.8.1 release bump, and the release bump is the only
-/// difference the audit permits between the two commits.
-const REBUILT_DELIVERIES: &[RebuiltDelivery] = &[RebuiltDelivery {
-    current: "3de03f86101ef6087d6123cdfd631bc0431d252d",
-    replaced: "e7988ef0f7c51b1aa727bb355d5080f6fb0b6a32",
-    added: 3356,
-    deleted: 26,
-    files: 12,
-    src_added: 1569,
-    src_deleted: 24,
-}];
+/// Two deliveries were rebuilt here: phase-148's work was re-created on the
+/// v0.8.1 release bump, and phase-178's work was re-created on top of a
+/// follow-up test/corpus fix. In both cases the re-created commit carries the
+/// same delta as the delivery it replaced, and differs from it only where its
+/// parent moved.
+const REBUILT_DELIVERIES: &[RebuiltDelivery] = &[
+    RebuiltDelivery {
+        current: "3de03f86101ef6087d6123cdfd631bc0431d252d",
+        replaced: "e7988ef0f7c51b1aa727bb355d5080f6fb0b6a32",
+        added: 3356,
+        deleted: 26,
+        files: 12,
+        src_added: 1569,
+        src_deleted: 24,
+        archive_tag: None,
+    },
+    RebuiltDelivery {
+        current: "163c9a744ee5bd27f15a018af7506e9c132253ee",
+        replaced: "d7d52baebb7a963a6f47f764de3cee292fb5a7e3",
+        added: 1932,
+        deleted: 203,
+        files: 6,
+        src_added: 1212,
+        src_deleted: 203,
+        archive_tag: Some("archive/phase-178-delivery"),
+    },
+];
 
 /// The subject prefixes that identify the delivery commits of the phases whose
 /// work is in flight.
@@ -761,6 +779,7 @@ fn repair_shallow_clone() -> Result<(), String> {
         "--quiet",
         "origin",
         "+refs/heads/*:refs/remotes/origin/*",
+        "+refs/tags/*:refs/tags/*",
     ])
     .map(|_| ())
 }
@@ -1360,6 +1379,22 @@ fn edge_a_rebuilt_delivery_carries_exactly_the_delivery_it_replaced() {
             delivery.current
         );
 
+        if let Some(tag) = delivery.archive_tag {
+            let tagged = git(&["rev-parse", "--verify", &format!("{tag}^{{commit}}")])
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "the archive tag {tag} must pin the replaced delivery {}: {e}",
+                        delivery.replaced
+                    )
+                });
+            assert_eq!(
+                tagged.trim(),
+                delivery.replaced,
+                "the archive tag {tag} must keep pointing at the delivery {} replaced",
+                delivery.replaced
+            );
+        }
+
         let present = git(&[
             "cat-file",
             "-e",
@@ -1390,30 +1425,30 @@ fn edge_a_rebuilt_delivery_carries_exactly_the_delivery_it_replaced() {
             delivery.current
         );
 
-        let diff_names = git(&["diff", "--name-only", delivery.replaced, delivery.current])
-            .expect("the delivery rebuild diff must be readable");
-        let mut changed: Vec<&str> = diff_names.lines().filter(|line| !line.is_empty()).collect();
-        changed.sort_unstable();
+        let replaced_numstat = git(&["show", "--numstat", "--format=", delivery.replaced])
+            .expect("the replaced delivery's numstat must be readable");
+        let replaced_totals =
+            numstat_totals(&replaced_numstat).expect("`git show --numstat` must be parseable");
         assert_eq!(
-            changed,
-            vec!["Cargo.lock", "Cargo.toml"],
-            "a rebuilt delivery may differ from the one it replaced only in the release bump's \
-             manifests, or it may carry code no reviewer saw: {} -> {}",
-            delivery.replaced,
-            delivery.current
+            totals, replaced_totals,
+            "{} must carry the same delta as the delivery it replaced ({})",
+            delivery.current, delivery.replaced
         );
 
-        let diff = git(&["diff", "--unified=0", delivery.replaced, delivery.current])
+        let rebuild_diff = git(&["diff", delivery.replaced, delivery.current])
             .expect("the delivery rebuild diff must be readable");
-        for line in diff.lines() {
-            let changed_line = (line.starts_with('+') && !line.starts_with("+++"))
-                || (line.starts_with('-') && !line.starts_with("---"));
-            assert!(
-                !changed_line || line.contains("version = "),
-                "the only lines a rebuilt delivery may change are version lines, and this one \
-                 is not: {line:?}"
-            );
-        }
+        let parent_diff = git(&[
+            "diff",
+            &format!("{}^", delivery.replaced),
+            &format!("{}^", delivery.current),
+        ])
+        .expect("the parents' diff must be readable");
+        assert_eq!(
+            rebuild_diff, parent_diff,
+            "a rebuilt delivery may differ from the one it replaced only as its parent moved, \
+             or it may carry code no reviewer saw: {} -> {}",
+            delivery.replaced, delivery.current
+        );
     }
 }
 

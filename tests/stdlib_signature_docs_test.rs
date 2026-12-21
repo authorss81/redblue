@@ -52,9 +52,11 @@ const DOCS: &[(&str, &str)] = &[
 ///
 /// A member must be followed by optional spaces or tabs and then `(`, so a name
 /// mentioned in prose (`files.read`, the path function) is not mistaken for a
-/// signature; only a call spelling counts. The scanner works on bytes and only
-/// ever indexes ASCII identifier characters, so a multi-byte character in the
-/// prose cannot split a name.
+/// signature; only a call spelling counts. The scanner works on bytes, and a
+/// name only counts as a receiver when it begins a whole identifier run: a
+/// byte preceded by an identifier character or a UTF-8 continuation byte is
+/// the tail of a longer name (`caféfiles`, `文件files`), never a module the
+/// document wrote on its own.
 fn documented_stdlib_calls(text: &str) -> Vec<(String, String)> {
     let bytes = text.as_bytes();
     let is_ident = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
@@ -63,9 +65,19 @@ fn documented_stdlib_calls(text: &str) -> Vec<(String, String)> {
 
     while index < bytes.len() {
         if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+            // An identifier run only starts here when the byte before it is
+            // neither part of an identifier nor the continuation byte of a
+            // multi-byte character. Otherwise the ASCII tail of a non-ASCII
+            // name (`caféfiles`, `文件files`) must not be read as a receiver:
+            // advancing past it keeps `files` from becoming a stdlib module.
+            let at_run_start =
+                index == 0 || !(is_ident(bytes[index - 1]) || (bytes[index - 1] & 0xC0) == 0x80);
             let module_start = index;
             while index < bytes.len() && is_ident(bytes[index]) {
                 index += 1;
+            }
+            if !at_run_start {
+                continue;
             }
             if index < bytes.len() && bytes[index] == b'.' {
                 let dot = index;
@@ -291,6 +303,86 @@ fn edge_a_document_missing_a_member_signature_is_rejected() {
         missing.len() > 150,
         "the whole table should be reported missing, got {} problems",
         missing.len()
+    );
+}
+
+/// The scanner reads bytes, not characters: a non-ASCII receiver in prose must
+/// not be split into an ASCII suffix that happens to look like a stdlib module.
+///
+/// The suffix cases matter most: `caféfiles.read("a")` and `文件files.read("a")`
+/// end in the exact spelling of `files.read`, and a byte scanner that starts a
+/// new identifier run after any non-ASCII byte would read them as calls on
+/// `files` that the document never wrote.
+#[test]
+fn edge_non_ascii_receiver_is_not_mistaken_for_a_stdlib_module() {
+    let text = "café.map(f) and 文件.read(\"a\") and naïve.map(g)";
+    assert!(
+        documented_stdlib_calls(text).is_empty(),
+        "non-ASCII receivers are values, not stdlib modules, got: {:?}",
+        documented_stdlib_calls(text)
+    );
+    for sample in [
+        "caféfiles.read(\"a\")",
+        "文件files.read(\"a\")",
+        "naïvefiles.write(\"a\", \"b\")",
+    ] {
+        assert!(
+            documented_stdlib_calls(sample).is_empty(),
+            "an ASCII suffix of a non-ASCII receiver is not a stdlib module, \
+             `{sample}` got: {:?}",
+            documented_stdlib_calls(sample)
+        );
+    }
+    assert_eq!(
+        documented_stdlib_calls("files.read(\"a\")"),
+        vec![("files".to_string(), "read".to_string())],
+        "the scanner still reads an ASCII stdlib call beside non-ASCII prose"
+    );
+}
+
+/// Spaces or tabs between a member name and `(` are still a call spelling, and
+/// a ghost member written that way is refused rather than skipped.
+#[test]
+fn edge_whitespace_before_parenthesis_is_still_checked() {
+    let calls = documented_stdlib_calls("files.open (\"data.rb\")");
+    assert_eq!(
+        calls,
+        vec![("files".to_string(), "open".to_string())],
+        "whitespace before `(` must not hide a documented call"
+    );
+    let result = check_documented_members(&[("synthetic.md", "files.open (\"data.rb\")")]);
+    assert!(
+        result.is_err(),
+        "a ghost member followed by whitespace and `(` must be refused"
+    );
+    let problems = result.unwrap_err();
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("files.open")),
+        "the refusal should name `files.open`, got: {problems:?}"
+    );
+}
+
+/// Member names are case-sensitive: an upper-case spelling is not the builtin
+/// and must be refused by name, while a non-stdlib module receiver is ignored.
+#[test]
+fn edge_case_drift_in_a_member_name_is_refused() {
+    assert!(
+        documented_stdlib_calls("Files.read(\"data.rb\")").is_empty(),
+        "a capitalised module name is not a stdlib module"
+    );
+    let result = check_documented_members(&[("synthetic.md", "files.READ(\"data.rb\")")]);
+    assert!(
+        result.is_err(),
+        "an upper-case member spelling must not silently resolve to a builtin"
+    );
+    let problems = result.unwrap_err();
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("files.READ")),
+        "the refusal should name `files.READ`, got: {problems:?}"
     );
 }
 
@@ -552,6 +644,56 @@ fn edge_documented_parameter_order_is_target_then_pattern() {
             documented.source
         );
     }
+}
+
+/// `call_arguments` splits only top-level arguments: commas inside nested
+/// lists, records or calls stay in their argument, and a leading `by ` keyword
+/// is removed while quoted text is left alone.
+#[test]
+fn edge_call_arguments_keep_nested_arguments_and_strip_leading_by() {
+    assert_eq!(
+        call_arguments(r#"list.map([1, 2, {name: "a,b", values: [3, 4]}], to (x) give back x)"#),
+        vec![
+            r#"[1, 2, {name: "a,b", values: [3, 4]}]"#.to_string(),
+            "to (x) give back x".to_string(),
+        ],
+        "nested list/record arguments must stay whole with their commas intact"
+    );
+    assert_eq!(
+        call_arguments(r#"group(items, by "key")"#),
+        vec!["items".to_string(), r#""key""#.to_string()],
+        "a `by ` prefix must be stripped from an argument"
+    );
+    assert_eq!(
+        call_arguments(r#"f("by value", by "by key")"#),
+        vec![r#""by value""#.to_string(), r#""by key""#.to_string()],
+        "only a leading unquoted `by ` prefix is stripped"
+    );
+}
+
+/// `documented_call` ignores parentheses inside quoted strings, honours
+/// backslash-escaped quotes, and refuses an unterminated quoted argument
+/// instead of inventing a closing parenthesis.
+#[test]
+fn edge_documented_call_handles_escaped_quotes_and_refuses_unterminated_strings() {
+    let doc = "Use `text.replace(\"a\\\"b\", \"b\", \"c\")` // \"a\\\"c\"\n";
+    let documented = documented_call(doc, "text", "replace")
+        .expect("an escaped quote inside a documented string must not end the scan early");
+    assert_eq!(
+        documented.source, r#"text.replace("a\"b", "b", "c")"#,
+        "the scan must stop at the closing parenthesis after the quoted arguments"
+    );
+    assert_eq!(
+        documented.result.as_deref(),
+        Some(r#""a\"c""#),
+        "the result comment on the call's line must be read"
+    );
+
+    let unterminated = "Use `text.replace(\"a)b, b` with no closing quote\n";
+    assert!(
+        documented_call(unterminated, "text", "replace").is_none(),
+        "an unterminated quoted argument must not be read as a complete call"
+    );
 }
 
 /// A documented call given an argument of the wrong kind is refused, by name,

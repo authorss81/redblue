@@ -1139,7 +1139,7 @@ The `finally` needs no `catch` beside it, and it is owed however its region is
 left. In the block above, `might fail` catches the failure and leaves `nothing`
 in `file`; if the read had succeeded, the region would continue, and the
 `finally` is owed in both cases — after a caught failure and after an uncaught
-one, which the next example shows. Its cleanup names what it closes, so the
+one, which the next example shows. Its cleanup reports what it was doing, so the
 side effect is visible even when the region's own work does not finish:
 
 ```redblue
