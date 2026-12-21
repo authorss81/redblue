@@ -798,6 +798,7 @@ enum BlockStarter {
     Repeat,
     While,
     To,
+    Fn,
     Object,
     Try,
     Test,
@@ -822,8 +823,8 @@ pub struct Parser {
     interp_depth: Rc<Cell<usize>>,
     /// The gradual type annotations read so far, in source order.
     annotations: Vec<Annotation>,
-    /// The source lines on which the statement dispatcher took the terse
-    /// `let`/`ret` alias arm.
+    /// The source lines on which the statement dispatcher took a terse
+    /// `let`/`fn`/`ret` alias arm.
     ///
     /// The AST is deliberately spelling-blind: `let x = 1` and `set x to 1`
     /// build the same [`Statement::Set`], so nothing downstream can tell which
@@ -970,6 +971,9 @@ impl Parser {
         if self.lru_cache_declaration_ahead() {
             return Some(BlockStarter::LruCache);
         }
+        if self.terse_function_ahead() {
+            return Some(BlockStarter::Fn);
+        }
         match self.current().map(|token| &token.kind) {
             Some(TokenKind::If) => Some(BlockStarter::If),
             Some(TokenKind::Unless) => Some(BlockStarter::Unless),
@@ -1075,7 +1079,7 @@ impl Parser {
     }
 
     /// The source lines on which the statement dispatcher read a terse
-    /// `let`/`ret` statement alias, in the order it read them.
+    /// `let`/`fn`/`ret` statement alias, in the order it read them.
     ///
     /// The AST cannot answer this — `let x = 1` and `set x to 1` build the same
     /// node — so the terse arms record the line as they take it. The stage-2
@@ -1126,6 +1130,7 @@ impl Parser {
             BlockStarter::Repeat => self.parse_repeat()?,
             BlockStarter::While => self.parse_while()?,
             BlockStarter::To => self.parse_function()?,
+            BlockStarter::Fn => self.parse_terse_function()?,
             BlockStarter::Object => self.parse_object()?,
             BlockStarter::Try => self.parse_try()?,
             BlockStarter::Test => self.parse_test()?,
@@ -2824,6 +2829,86 @@ impl Parser {
             body,
             cache: None,
         }))
+    }
+
+    /// Parses the terse `fn name(...) ... end` spelling into the same
+    /// [`Statement::Function`] that `to name(...) ... end` builds.
+    ///
+    /// `fn` is not a reserved word, so [`Parser::terse_function_ahead`] only
+    /// takes it when a function-name-shaped token follows on the same line.
+    /// A malformed header with a literal in the name position is also taken so
+    /// it fails in the parser naming the missing name instead of splitting into
+    /// two expressions.
+    fn parse_terse_function(&mut self) -> Result<Option<Statement>> {
+        let span = self.span();
+        if let Some(token) = self.current() {
+            self.terse_alias_lines.push(token.line);
+        }
+        self.advance(); // consume 'fn'
+
+        let (name, params, body) = self.parse_callable(Some(span))?;
+        Ok(Some(Statement::Function {
+            name,
+            params,
+            body,
+            cache: None,
+        }))
+    }
+
+    /// Whether the statement at the cursor is the terse `fn name(...)` function
+    /// declaration rather than an expression on a variable named `fn`.
+    ///
+    /// `fn` stays an ordinary identifier like `let` and `ret`: `fn(3)`,
+    /// `fn[0]`, `fn.field`, `fn at 0`, `fn + 1` and a bare `fn` remain
+    /// expressions. A same-line identifier after `fn` is the declaration's
+    /// name; `at` is guarded exactly as in [`Parser::terse_let_ahead`] because
+    /// `fn at 0` is an index on the variable `fn`. A same-line literal in the
+    /// name slot (`fn 5`, `fn "x"`) cannot continue an expression on `fn`, so
+    /// it is taken as a malformed header that the callable parser rejects with
+    /// a clear diagnostic.
+    fn terse_function_ahead(&self) -> bool {
+        if !self.is_word_ahead(0, "fn") {
+            return false;
+        }
+        let Some(first) = self.current() else {
+            return false;
+        };
+        let Some(next) = self.tokens.get(self.pos + 1) else {
+            return false;
+        };
+        if next.line != first.line {
+            return false;
+        }
+        match &next.kind {
+            TokenKind::Identifier(word) if word == "at" => {
+                let after = self.tokens.get(self.pos + 2);
+                // `fn at(x)` writes the parameter list tight against the name
+                // `at`, so it is the declaration; `fn at 0`, `fn at[...]` and
+                // a spaced `fn at (x)` stay index expressions on `fn`.
+                if after.is_some_and(|operand| {
+                    operand.kind == TokenKind::LeftParen
+                        && operand.line == next.line
+                        && operand.column == next.end_column
+                }) {
+                    return true;
+                }
+                !after.is_some_and(|operand| {
+                    operand.line == next.line
+                        && Self::kind_starts_operand(&operand.kind)
+                        && operand.kind != TokenKind::To
+                })
+            }
+            TokenKind::Identifier(_)
+            | TokenKind::Number(_)
+            | TokenKind::Text(_)
+            | TokenKind::YesNo(_)
+            | TokenKind::Nothing
+            | TokenKind::LeftBrace
+            | TokenKind::This
+            | TokenKind::Not
+            | TokenKind::Expect => true,
+            _ => false,
+        }
     }
 
     /// The capacity an `lru_cache` decorator gets when it names none.

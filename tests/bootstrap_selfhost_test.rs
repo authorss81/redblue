@@ -881,6 +881,22 @@ fn edge_terse_alias_programs_compile_identically_in_stage2() {
             "terse_english_variable_names",
             "to f()\n    set ret to 3\n    set let to 4\n    give back ret - 1 + let\nend\nsay f()\n",
         ),
+        (
+            "terse_fn_declaration",
+            "fn add(a, b)\n    let total = a + b\n    ret total\nend\nsay add(2, 3)\n",
+        ),
+        (
+            "terse_fn_zero_params_and_recursion",
+            "fn zero()\n    ret 0\nend\nfn fact(n)\n    if n <= 1 then\n        ret 1\n    end\n    ret n * fact(n - 1)\nend\nsay zero()\nsay fact(5)\n",
+        ),
+        (
+            "terse_fn_nested_declaration",
+            "fn outer()\n    fn inner(x)\n        ret x + 1\n    end\n    ret inner(4)\nend\nsay outer()\n",
+        ),
+        (
+            "terse_fn_identifier_usage",
+            "to probe()\n    set fn to [10, 20]\n    set first to fn at 0\n    set second to fn[1]\n    give back first + second\nend\nsay probe()\n",
+        ),
     ];
     for (name, source) in terse_programs {
         assert!(
@@ -961,6 +977,21 @@ fn edge_terse_alias_programs_compile_identically_in_stage2() {
             "A let with 1 name cannot take 2 values",
         ),
         ("terse_missing_value", "let x =\n", "unexpected token nl"),
+        (
+            "terse_fn_unclosed_header",
+            "fn add(a, 1)\nend\n",
+            "expected rparen but got num",
+        ),
+        (
+            "terse_fn_missing_end",
+            "fn add(a)\n    ret a\n",
+            "expected end but got eof",
+        ),
+        (
+            "terse_fn_literal_name",
+            "fn 5()\nend\n",
+            "expected a function name",
+        ),
     ];
     for (name, source, expected) in malformed {
         assert!(

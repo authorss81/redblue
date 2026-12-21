@@ -987,6 +987,81 @@ to terse_let_alias_ahead(tokens, pos)
     give back terse_let_alias_ahead_yes
 end
 
+// `Parser::terse_fn_ahead`: whether the statement at `pos` is the terse
+// `fn <name>(...)` declaration rather than an expression on a variable named
+// `fn`. Mirrors the Rust lookahead, including the `at` disambiguation and the
+// malformed-header literal shapes.
+to terse_fn_alias_ahead(tokens, pos)
+    set terse_fn_alias_ahead_yes to no
+    if token_kind(tokens, pos) is "id" then
+        if word_at(tokens, pos) is "fn" then
+            set terse_fn_alias_ahead_next to token_kind(tokens, pos + 1)
+            if terse_fn_alias_ahead_next is not "eof" then
+                if token_line(tokens, pos + 1) is token_line(tokens, pos) then
+                    if terse_fn_alias_ahead_next is "id" then
+                        if word_at(tokens, pos + 1) is "at" then
+                            set terse_fn_alias_ahead_after to token_kind(tokens, pos + 2)
+                            set terse_fn_alias_ahead_index to no
+                            // `fn at(x)` writes the parameter list tight against
+                            // the name `at`, so it is the declaration.
+                            if terse_fn_alias_ahead_after is "lparen" then
+                                if token_line(tokens, pos + 2) is token_line(tokens, pos + 1) then
+                                    if token_column(tokens, pos + 2) is token_column(tokens, pos + 1) + 2 then
+                                        set terse_fn_alias_ahead_index to no
+                                        set terse_fn_alias_ahead_yes to yes
+                                    end
+                                end
+                            end
+                            if terse_fn_alias_ahead_after is not "eof" then
+                                if token_line(tokens, pos + 2) is token_line(tokens, pos + 1) then
+                                    if is_operand_start(tokens, pos + 2) then
+                                        if terse_fn_alias_ahead_after is not "to" then
+                                            set terse_fn_alias_ahead_index to yes
+                                        end
+                                    end
+                                end
+                            end
+                            if terse_fn_alias_ahead_index is no then
+                                set terse_fn_alias_ahead_yes to yes
+                            end
+                        else
+                            set terse_fn_alias_ahead_yes to yes
+                        end
+                    end
+                    if terse_fn_alias_ahead_next is "num" then
+                        set terse_fn_alias_ahead_yes to yes
+                    end
+                    if terse_fn_alias_ahead_next is "text" then
+                        set terse_fn_alias_ahead_yes to yes
+                    end
+                    if terse_fn_alias_ahead_next is "yes" then
+                        set terse_fn_alias_ahead_yes to yes
+                    end
+                    if terse_fn_alias_ahead_next is "no" then
+                        set terse_fn_alias_ahead_yes to yes
+                    end
+                    if terse_fn_alias_ahead_next is "nothing" then
+                        set terse_fn_alias_ahead_yes to yes
+                    end
+                    if terse_fn_alias_ahead_next is "lbrace" then
+                        set terse_fn_alias_ahead_yes to yes
+                    end
+                    if terse_fn_alias_ahead_next is "this" then
+                        set terse_fn_alias_ahead_yes to yes
+                    end
+                    if terse_fn_alias_ahead_next is "not" then
+                        set terse_fn_alias_ahead_yes to yes
+                    end
+                    if terse_fn_alias_ahead_next is "expect" then
+                        set terse_fn_alias_ahead_yes to yes
+                    end
+                end
+            end
+        end
+    end
+    give back terse_fn_alias_ahead_yes
+end
+
 // `Parser::terse_ret_ahead`: whether the statement at `pos` is the terse
 // `ret [expr]` return rather than an expression on a variable named `ret`.
 // Token columns decide the adjacency cases (`ret -1` vs `ret - 1`,
@@ -1346,6 +1421,11 @@ to is_expression_statement(tokens, pos)
                 set is_expression_statement_yes to no
             end
         end
+        if word_at(tokens, pos) is "fn" then
+            if terse_fn_alias_ahead(tokens, pos) is yes then
+                set is_expression_statement_yes to no
+            end
+        end
     end
     give back is_expression_statement_yes
 end
@@ -1372,6 +1452,13 @@ to parse_statement(tokens, pos, depth, line)
         if word_at(tokens, pos) is "ret" then
             if terse_ret_alias_ahead(tokens, pos) is yes then
                 set parse_statement_r to parse_terse_ret(tokens, pos, line)
+                set parse_statement_stmt to parse_statement_r[0]
+                set parse_statement_pos to parse_statement_r[1]
+            end
+        end
+        if word_at(tokens, pos) is "fn" then
+            if terse_fn_alias_ahead(tokens, pos) is yes then
+                set parse_statement_r to parse_function(tokens, pos, depth, line)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
             end
