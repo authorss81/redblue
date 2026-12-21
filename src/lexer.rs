@@ -1,5 +1,6 @@
 use std::sync::OnceLock;
 
+use crate::dialect::Dialect;
 use crate::error::{Error, Result, Span};
 
 /// The byte-order mark some editors write at the start of a UTF-8 file.
@@ -247,15 +248,26 @@ pub struct Lexer {
     pos: usize,
     line: usize,
     column: usize,
+    /// The keyword dialect [`Lexer::keyword`] reads besides canonical English.
+    /// Canonical words always win, so a dialect can never re-spell a keyword
+    /// the language already has; English is the default and reads nothing else.
+    dialect: Dialect,
 }
 
 impl Lexer {
     pub fn new(source: &str) -> Self {
+        Self::with_dialect(source, Dialect::English)
+    }
+
+    /// A lexer that also recognises `dialect`'s keyword spellings, mapping each
+    /// back to the canonical word and kind so the parser sees one grammar.
+    pub fn with_dialect(source: &str, dialect: Dialect) -> Self {
         Self {
             source: source.chars().collect(),
             pos: 0,
             line: 1,
             column: 1,
+            dialect,
         }
     }
 
@@ -446,6 +458,10 @@ impl Lexer {
             .iter()
             .find(|(word, _)| *word == ident)
             .map(|(word, kind)| (*word, kind.clone()))
+            // Canonical English wins over every dialect spelling, and the
+            // dialect table answers with the canonical word so the parser,
+            // diagnostics and the formatter all see the one keyword.
+            .or_else(|| crate::dialect::keyword(ident, self.dialect))
     }
 
     /// The words this lexer recognises as keywords, sorted and deduplicated,
@@ -499,7 +515,13 @@ impl Lexer {
     }
 
     pub fn tokenize(source: &str) -> Result<Vec<Token>> {
-        let mut lexer = Lexer::new(source);
+        Self::tokenize_in(source, Dialect::English)
+    }
+
+    /// Tokenizes `source` recognising `dialect`'s keyword spellings as the
+    /// canonical kinds they name.
+    pub fn tokenize_in(source: &str, dialect: Dialect) -> Result<Vec<Token>> {
+        let mut lexer = Lexer::with_dialect(source, dialect);
         let mut tokens = Vec::new();
 
         loop {

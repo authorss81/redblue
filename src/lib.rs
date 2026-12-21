@@ -9,6 +9,7 @@ pub mod cli;
 pub mod debug_cli;
 pub mod debugger;
 pub mod decimal;
+pub mod dialect;
 pub mod doc;
 mod error;
 pub mod failure;
@@ -934,23 +935,26 @@ pub fn run_cli() {
         // order. Matched before the `3` and `4` arms, which could only spell
         // one fixed argument list each.
         n if n >= 3 && args[1] == "format" => match format_args(&args[2..]) {
-            Ok((path, style, check)) => match fs::read_to_string(&path) {
-                Ok(source) => match formatter::format_with_style(&source, style) {
-                    Ok(formatted) => {
-                        if check {
-                            if formatter::needs_reformat(&source, &formatted) {
-                                println!("File would be reformatted");
-                                process::exit(1);
+            Ok(options) => match fs::read_to_string(&options.path) {
+                Ok(source) => {
+                    let formatted = format_command(&source, &options);
+                    match formatted {
+                        Ok(formatted) => {
+                            if options.check {
+                                if formatter::needs_reformat(&source, &formatted) {
+                                    println!("File would be reformatted");
+                                    process::exit(1);
+                                }
+                            } else {
+                                print!("{}", formatted);
                             }
-                        } else {
-                            print!("{}", formatted);
+                        }
+                        Err(e) => {
+                            eprintln!("Format error: {}", e);
+                            process::exit(1);
                         }
                     }
-                    Err(e) => {
-                        eprintln!("Format error: {}", e);
-                        process::exit(1);
-                    }
-                },
+                }
                 Err(e) => {
                     eprintln!("Error reading file: {}", e);
                     process::exit(1);
@@ -1180,11 +1184,27 @@ pub fn run_cli() {
     }
 }
 
-/// `rb format [--style=<alternatives>] [--check] [--] <file>` — parses the
-/// format flags in any order, defaulting to the canonical English style.
-fn format_args(rest: &[String]) -> Result<(String, formatter::FormatStyle, bool), String> {
+/// The parsed arguments of `rb format`.
+struct FormatOptions {
+    path: String,
+    style: formatter::FormatStyle,
+    /// The dialect the formatted output is written in.
+    to: dialect::Dialect,
+    /// The dialect the input file is written in, when the writer gave one.
+    /// Without it the input's dialect is detected: canonical English first,
+    /// then each supported dialect in a fixed order.
+    from: Option<dialect::Dialect>,
+    check: bool,
+}
+
+/// `rb format [--style=<alternatives>] [--to=<dialect>] [--from=<dialect>] [--check] [--] <file>`
+/// — parses the format flags in any order, defaulting to the canonical English
+/// style and dialect.
+fn format_args(rest: &[String]) -> Result<FormatOptions, String> {
     let mut path: Option<String> = None;
     let mut style = formatter::FormatStyle::English;
+    let mut to = dialect::Dialect::English;
+    let mut from: Option<dialect::Dialect> = None;
     let mut check = false;
     let mut index = 0;
     let mut options_ended = false;
@@ -1207,6 +1227,28 @@ fn format_args(rest: &[String]) -> Result<(String, formatter::FormatStyle, bool)
                 })?;
                 style = parse_format_style(value)?;
                 index += 1;
+            } else if let Some(value) = argument.strip_prefix("--to=") {
+                to = parse_dialect(value)?;
+            } else if argument == "--to" {
+                let value = rest.get(index + 1).ok_or_else(|| {
+                    format!(
+                        "--to needs a value: {}",
+                        dialect::Dialect::accepted_alternatives()
+                    )
+                })?;
+                to = parse_dialect(value)?;
+                index += 1;
+            } else if let Some(value) = argument.strip_prefix("--from=") {
+                from = Some(parse_dialect(value)?);
+            } else if argument == "--from" {
+                let value = rest.get(index + 1).ok_or_else(|| {
+                    format!(
+                        "--from needs a value: {}",
+                        dialect::Dialect::accepted_alternatives()
+                    )
+                })?;
+                from = Some(parse_dialect(value)?);
+                index += 1;
             } else if argument.starts_with('-') && argument != "-" {
                 return Err(format!("rb format does not take {argument}"));
             } else if path.is_some() {
@@ -1228,11 +1270,41 @@ fn format_args(rest: &[String]) -> Result<(String, formatter::FormatStyle, bool)
 
     let path = path.ok_or_else(|| {
         format!(
-            "rb format needs a file, as in `rb format [--style={}] file.rb`",
-            formatter::FormatStyle::accepted_alternatives()
+            "rb format needs a file, as in `rb format [--style={}] [--to={}] file.rb`",
+            formatter::FormatStyle::accepted_alternatives(),
+            dialect::Dialect::accepted_alternatives()
         )
     })?;
-    Ok((path, style, check))
+    Ok(FormatOptions {
+        path,
+        style,
+        to,
+        from,
+        check,
+    })
+}
+
+/// Formats `source` under the parsed `options`.
+///
+/// The input dialect is the one `--from` named, or else the dialect
+/// [`dialect::detect`] finds. When nothing detects, canonical English is used
+/// so the failure is the interpreter's own lex/parse error.
+fn format_command(source: &str, options: &FormatOptions) -> Result<String, String> {
+    let from = match options.from {
+        Some(from) => from,
+        None => dialect::detect(source).unwrap_or(dialect::Dialect::English),
+    };
+    dialect::translate(source, from, options.to, options.style)
+}
+
+fn parse_dialect(value: &str) -> Result<dialect::Dialect, String> {
+    dialect::Dialect::parse(value).ok_or_else(|| {
+        format!(
+            "Unknown dialect '{}'; expected one of: {}",
+            value,
+            dialect::Dialect::accepted_spellings()
+        )
+    })
 }
 
 fn parse_format_style(value: &str) -> Result<formatter::FormatStyle, String> {
@@ -1569,11 +1641,11 @@ fn print_help() {
     println!("  rb test <file> Run specific test file");
     println!("  rb doc <file>  Generate Markdown API reference from /// doc-comments");
     println!(
-        "  rb format [--style={}] <file>  Format a Redblue file",
+        "  rb format [--style={}] [--to=<dialect>] [--from=<dialect>] <file>  Format a Redblue file",
         formatter::FormatStyle::accepted_alternatives()
     );
     println!(
-        "  rb format [--style={}] --check <file>  Check formatting",
+        "  rb format [--style={}] [--to=<dialect>] [--from=<dialect>] --check <file>  Check formatting",
         formatter::FormatStyle::accepted_alternatives()
     );
     println!("  rb lint <file>  Lint a Redblue file");

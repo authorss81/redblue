@@ -1,3 +1,4 @@
+use crate::dialect::Dialect;
 use crate::error::Span;
 use crate::lexer::{Lexer, TokenKind};
 use crate::parser::{
@@ -272,6 +273,10 @@ pub struct Formatter {
     /// silently stop the analyzer from checking the program.
     annotations: Vec<Annotation>,
     style: FormatStyle,
+    /// The keyword dialect the source being formatted is written in. The
+    /// output is always canonical English; dialect projection happens after
+    /// formatting, on the keyword tokens of the result.
+    input_dialect: Dialect,
 }
 
 impl Formatter {
@@ -292,7 +297,17 @@ impl Formatter {
             last_line: 0,
             annotations: Vec::new(),
             style,
+            input_dialect: Dialect::English,
         }
+    }
+
+    /// A formatter that reads source written in `dialect`.
+    ///
+    /// The tree it builds is the canonical one, so formatting dialect source
+    /// produces canonical English output.
+    pub fn with_input_dialect(mut self, dialect: Dialect) -> Self {
+        self.input_dialect = dialect;
+        self
     }
 
     /// The style this formatter writes.
@@ -308,7 +323,8 @@ impl Formatter {
     /// Formats `source`, replacing whatever a previous call left behind: a
     /// formatter is reusable, and one source must never inherit another's text.
     pub fn format(&mut self, source: &str) -> Result<String, String> {
-        let tokens = Lexer::tokenize(source).map_err(|e| format!("Lexer error: {}", e))?;
+        let tokens = Lexer::tokenize_in(source, self.input_dialect)
+            .map_err(|e| format!("Lexer error: {}", e))?;
 
         // Read before the parser takes the tokens: the line of the `else`,
         // `catch`, `finally` or `end` that closes a block is what tells the
