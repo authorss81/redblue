@@ -11,6 +11,7 @@ use crate::failure::{value_of as failure_value, FailureKind};
 use crate::lexer::Lexer;
 use crate::parser as redblue_parser;
 use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
+use crate::profiler::{ProfileReport, Profiler};
 use crate::runtime;
 use crate::stdlib;
 use crate::testing::coverage::Coverage;
@@ -183,6 +184,25 @@ pub fn run_isolated_in_with_profile(
         None,
         false,
         profile,
+        false,
+    )
+}
+
+/// [`run_isolated_in_with_profile`] with deterministic function profiling
+/// enabled on the VM before the program runs.
+pub fn run_isolated_in_with_profile_profiled(
+    program: &Program,
+    root: &std::path::Path,
+    profile: crate::stdlib::StdlibProfile,
+) -> (Vm, Result<Value>) {
+    run_isolated_with_depth_in_hook_coverage(
+        program,
+        resolve_max_call_depth(),
+        root,
+        None,
+        false,
+        profile,
+        true,
     )
 }
 
@@ -230,6 +250,7 @@ pub fn run_isolated_with_depth_in_hook(
         hook,
         false,
         crate::stdlib::StdlibProfile::Full,
+        false,
     )
 }
 
@@ -242,6 +263,7 @@ pub fn run_isolated_with_coverage(program: &Program) -> (Vm, Result<Value>) {
         None,
         true,
         crate::stdlib::StdlibProfile::Full,
+        false,
     )
 }
 
@@ -252,13 +274,14 @@ fn run_isolated_with_depth_in_hook_coverage(
     hook: Option<DebugHook>,
     coverage: bool,
     profile: crate::stdlib::StdlibProfile,
+    profiled: bool,
 ) -> (Vm, Result<Value>) {
     let limit = depth.max(1);
     let root = root.to_path_buf();
 
     #[cfg(target_arch = "wasm32")]
     {
-        return run_without_a_sized_thread(program, limit, root, hook, coverage, profile);
+        return run_without_a_sized_thread(program, limit, root, hook, coverage, profile, profiled);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -283,13 +306,18 @@ fn run_isolated_with_depth_in_hook_coverage(
                 if coverage {
                     vm.start_coverage();
                 }
+                if profiled {
+                    vm.start_profiler();
+                }
                 let result = vm.run(&threaded);
                 (vm, result)
             }
         }) {
             Ok(handle) => handle.join(),
             Err(_) => {
-                return run_without_a_sized_thread(program, limit, root, None, coverage, profile)
+                return run_without_a_sized_thread(
+                    program, limit, root, None, coverage, profile, profiled,
+                )
             }
         };
 
@@ -330,6 +358,7 @@ fn run_without_a_sized_thread(
     hook: Option<DebugHook>,
     coverage: bool,
     profile: crate::stdlib::StdlibProfile,
+    profiled: bool,
 ) -> (Vm, Result<Value>) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -342,12 +371,15 @@ fn run_without_a_sized_thread(
         if coverage {
             vm.start_coverage();
         }
+        if profiled {
+            vm.start_profiler();
+        }
         let result = vm.run(program);
         (vm, result)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (program, root, hook, coverage, profile);
+        let _ = (program, root, hook, coverage, profile, profiled);
         (
             Vm::new(),
             Err(Error::Limit(
@@ -671,6 +703,12 @@ pub struct Vm {
     /// `None` for every ordinary run, so the only cost a program pays for the
     /// coverage instrument is the branch in [`Vm::execute_statement`].
     coverage: Option<Coverage>,
+    /// Deterministic function call and statement-work profiling, while
+    /// `rb profile` is measuring.
+    ///
+    /// `None` for every ordinary run, so the profiler costs nothing when it is
+    /// not selected.
+    profiler: Option<Profiler>,
 }
 
 /// One statement's clock reading, while it is executing.
@@ -1000,6 +1038,7 @@ impl Vm {
             return_value: None,
             line_timer: None,
             coverage: None,
+            profiler: None,
         }
     }
 
@@ -2480,6 +2519,7 @@ impl Vm {
         self.debug_before(stmt.span.line);
         // Opened before the step charge and before the body, closed on every
         // path out, so a statement that fails still has its cost recorded.
+        self.profile_tick();
         let profile = self.profile_enter(stmt.span.line);
         let result = self
             .charge_step()
@@ -2525,6 +2565,65 @@ impl Vm {
     /// Stops collecting and answers what was collected.
     pub fn take_coverage(&mut self) -> Option<Coverage> {
         self.coverage.take()
+    }
+
+    /// Starts deterministic function profiling for the next run.
+    pub fn start_profiler(&mut self) {
+        self.profiler = Some(Profiler::new());
+    }
+
+    /// Stops profiling and answers the finished report, if one was started.
+    pub fn take_profile_report(&mut self) -> Option<ProfileReport> {
+        self.profiler.take().map(Profiler::report)
+    }
+
+    /// Charges one statement to the active profiler, if any.
+    fn profile_tick(&mut self) {
+        if let Some(profiler) = self.profiler.as_mut() {
+            profiler.tick();
+        }
+    }
+
+    fn profile_call_enter(&mut self, name: &str) {
+        if let Some(profiler) = self.profiler.as_mut() {
+            profiler.enter(name);
+        }
+    }
+
+    fn profile_call_exit(&mut self) {
+        if let Some(profiler) = self.profiler.as_mut() {
+            profiler.exit();
+        }
+    }
+
+    /// Charges one work unit to a builtin call that ran to completion.
+    ///
+    /// Builtins execute in Rust rather than as Redblue statements, so there is
+    /// no statement tick inside them and their work would otherwise be charged
+    /// entirely to the statement that called them. A leaf frame named after the
+    /// builtin gives a builtin-heavy program a hotspot row of its own. It is a
+    /// leaf because the only builtins that run Redblue code — `map`, `filter`
+    /// and `reduce` — are framed around their driver instead, so the functions
+    /// they apply nest under the builtin rather than beside it.
+    fn profile_builtin(&mut self, name: &str) {
+        self.profile_call_enter(name);
+        self.profile_tick();
+        self.profile_call_exit();
+    }
+
+    /// Runs `run` with a profiler frame open for the higher-order builtin
+    /// `name`, so the user functions it applies appear beneath it in the
+    /// hotspot table and in folded stacks.
+    fn profile_builtin_scope(
+        &mut self,
+        name: &str,
+        run: impl FnOnce(&mut Self) -> Result<Value>,
+    ) -> Result<Value> {
+        self.profile_call_enter(name);
+        self.profile_tick();
+        let outcome = run(self);
+        self.profile_call_exit();
+        outcome
     }
 
     /// Records that `line` executed, if coverage is being collected.
@@ -3510,10 +3609,12 @@ impl Vm {
         // `append` writes through a binding, so it needs the frame the free
         // `runtime::builtin` does not have; every other builtin is asked first.
         if name == "append" {
-            let span = self.span();
-            let target = runtime::append_target(span, args)?;
-            runtime::append_through(span, target, self.get_var_mut(target), args[1].clone())?;
-            return Ok(Value::Nothing());
+            return self.profile_builtin_scope("append", |vm| {
+                let span = vm.span();
+                let target = runtime::append_target(span, args)?;
+                runtime::append_through(span, target, vm.get_var_mut(target), args[1].clone())?;
+                Ok(Value::Nothing())
+            });
         }
         // `stdlib::builtin` is the one place a builtin name resolves, so a name
         // answered here cannot be missing from the bytecode VM. `runtime::builtin`
@@ -3525,15 +3626,15 @@ impl Vm {
         // to *call* a Redblue function, which the shared resolver cannot do.
         // Asking the resolver first would turn a working call into a refusal.
         if let Some(operation) = stdlib::list_operation(name) {
-            return match operation {
-                "map" => self.map_builtin(args),
-                "filter" => self.filter_builtin(args),
-                "reduce" => self.reduce_builtin(args),
+            return self.profile_builtin_scope(operation, |vm| match operation {
+                "map" => vm.map_builtin(args),
+                "filter" => vm.filter_builtin(args),
+                "reduce" => vm.reduce_builtin(args),
                 _ => Err(Error::Runtime(
                     format!("Unknown function '{}'", name),
-                    self.span(),
+                    vm.span(),
                 )),
-            };
+            });
         }
 
         if let Some(value) = stdlib::builtin_for_with_user_binding(
@@ -3543,6 +3644,7 @@ impl Vm {
             args,
             self.get_var(name).is_some(),
         )? {
+            self.profile_builtin(stdlib::resolve(name));
             return Ok(value);
         }
         match (self.get_var(name)).kind() {
@@ -3727,7 +3829,8 @@ impl Vm {
                     if let ValueKind::List(items) = this.kind() {
                         let function = stdlib::map_function(&args)
                             .map_err(|message| Error::Runtime(message, self.span()))?;
-                        return self.apply_map(items, function);
+                        return self
+                            .profile_builtin_scope("map", |vm| vm.apply_map(items, function));
                     }
                 }
                 return Err(Error::Runtime(
@@ -3807,7 +3910,8 @@ impl Vm {
                         if let Some(ValueKind::List(items)) = (self.get_var(&name)).kind() {
                             let function = stdlib::map_function(&args)
                                 .map_err(|message| Error::Runtime(message, self.span()))?;
-                            return self.apply_map(&items, function);
+                            return self
+                                .profile_builtin_scope("map", |vm| vm.apply_map(&items, function));
                         }
                     }
                     return Err(Error::Runtime(
@@ -3972,6 +4076,9 @@ impl Vm {
         // The lookup is by function identity, so two same-named declarations
         // never share a cache.
         if let Some(value) = function.cached(args) {
+            if let Some(profiler) = self.profiler.as_mut() {
+                profiler.record_cached_call(name);
+            }
             return Ok(value);
         }
         if self.call_depth >= self.max_call_depth {
@@ -4007,6 +4114,7 @@ impl Vm {
         // statement the body evaluates sees it, and the caller's statements
         // before the call and after the return do not. Both lists pop on every
         // path out of the call, including the failing one.
+        self.profile_call_enter(name);
         self.call_stack.push(name.to_string());
         self.frame_writes.push(HashSet::new());
         self.call_depth += 1;
@@ -4030,6 +4138,7 @@ impl Vm {
         // builds statements itself, so reaching this is a caller mixing the two
         // VMs rather than a program that did something.
         let FunctionBody::Statements(body) = &function.body else {
+            self.profile_call_exit();
             self.call_depth -= 1;
             self.loop_depth = caller_loop_depth;
             self.loop_control = caller_loop_control;
@@ -4047,6 +4156,7 @@ impl Vm {
             ));
         };
         let outcome = self.execute_statements(body);
+        self.profile_call_exit();
         let returned = self.return_value.take();
         self.call_depth -= 1;
         self.loop_depth = caller_loop_depth;

@@ -25,6 +25,7 @@ mod matrix;
 pub mod parser;
 pub mod path;
 mod pattern;
+pub mod profiler;
 pub mod project;
 pub mod repl;
 mod runtime;
@@ -193,6 +194,312 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
         file,
         arguments,
     })
+}
+
+/// `rb profile <file>`'s options.
+#[derive(Debug)]
+struct ProfileOptions {
+    file: String,
+    folded: bool,
+    sandbox: capability::Sandbox,
+    arguments: Vec<String>,
+    help: bool,
+}
+
+/// Parses `rb profile [--folded] [--allow-*...] <file> [args...]`.
+///
+/// Every flag has to come ahead of the file, exactly as `rb run` requires:
+/// once the path is reached the rest belongs to the program, and `sys.argv()`
+/// is how it reads it. `--folded` (or its alias `--flamegraph`) selects
+/// folded-stack export instead of the hotspot table, and the five capability
+/// flags are parsed into the same [`capability::Sandbox`] `rb run` builds, so a
+/// profiled program runs under exactly the authority it was granted. `--`
+/// introduces program arguments, and `-h` / `--help` ahead of the file asks for
+/// the CLI help rather than a profile.
+fn profile_args(rest: &[String]) -> std::result::Result<ProfileOptions, String> {
+    let mut folded = false;
+    let mut sandbox = capability::Sandbox::default();
+    let mut help = false;
+    let mut index = 0;
+    while index < rest.len() {
+        let token = &rest[index];
+        if token == "--" {
+            index += 1;
+            break;
+        }
+        if !token.starts_with('-') || token == "-" {
+            break;
+        }
+        if token == "-h" || token == "--help" {
+            help = true;
+            index += 1;
+            continue;
+        }
+        if token == "--folded" || token == "--flamegraph" {
+            folded = true;
+            index += 1;
+            continue;
+        }
+        if token.starts_with("--allow-") {
+            sandbox.grant(token)?;
+            index += 1;
+            continue;
+        }
+        return Err(format!("rb profile does not take {token}"));
+    }
+
+    // `--help` needs no file: it answers the same help every other command
+    // does instead of being refused as a flag `rb profile` does not take.
+    if help {
+        return Ok(ProfileOptions {
+            file: String::new(),
+            folded,
+            sandbox,
+            arguments: Vec::new(),
+            help,
+        });
+    }
+
+    if index >= rest.len() {
+        return Err("rb profile needs a file to profile".to_string());
+    }
+    let file = rest[index].clone();
+    let mut arguments: Vec<String> = rest[index + 1..].to_vec();
+    // A profile or capability flag written after the file is refused rather
+    // than silently handed to the program, exactly as `rb run` refuses
+    // `--profile` there. A program that really takes such an argument can
+    // still receive it after `--`.
+    let separator = arguments.iter().position(|argument| argument == "--");
+    let checked = separator.unwrap_or(arguments.len());
+    for argument in &arguments[..checked] {
+        if argument == "--folded" || argument == "--flamegraph" {
+            return Err("`--folded` must come before the file: \
+                 rb profile [--folded] <file> [args...]"
+                .to_string());
+        }
+        if let Some(flag) = capability_spelling(argument) {
+            return Err(format!(
+                "`{flag}` must come before the file: rb profile {flag} <file> [args...]"
+            ));
+        }
+    }
+    if let Some(position) = separator {
+        arguments.remove(position);
+    }
+    Ok(ProfileOptions {
+        file,
+        folded,
+        sandbox,
+        arguments,
+        help,
+    })
+}
+
+/// Renders the finished report in the requested format, or `None` when the
+/// profiler was never started.
+///
+/// A missing profiler is not a zero-work run: the two are distinct so a failed
+/// interpreter start cannot print a fabricated all-zero table in its place.
+fn render_profile(report: Option<&crate::profiler::ProfileReport>, folded: bool) -> Option<String> {
+    report.map(|report| {
+        if folded {
+            report.render_folded()
+        } else {
+            report.render_table()
+        }
+    })
+}
+
+/// Runs the program at `path` under deterministic profiling, always writes the
+/// requested profile output to stderr (even when the target fails part way), and
+/// returns the target's failure so the caller can report it and exit non-zero.
+///
+/// The report goes to stderr, never stdout. The profiled program owns stdout
+/// with its own `say` output, and a folded stack is only usable by a
+/// flamegraph tool if every line of the stream it is read from is
+/// `stack count` — mixing the program's text into that stream breaks the
+/// parser on any program that prints.
+fn profile_command(path: &str, folded: bool) -> std::result::Result<(), String> {
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(e) => return Err(Error::Io(e.to_string()).to_string()),
+    };
+
+    let root = root_of(path);
+    logging::reset();
+    let tokens = match Lexer::tokenize(&source) {
+        Ok(tokens) => tokens,
+        Err(e) => return Err(e.render(&source, Some(path))),
+    };
+    let program = match parser::parse(tokens) {
+        Ok(program) => program,
+        Err(e) => return Err(e.render(&source, Some(path))),
+    };
+    if let Err(e) = analyzer::analyze_in(&program, root) {
+        return Err(e.render(&source, Some(path)));
+    }
+
+    let (mut vm, result) = interpreter::run_isolated_in_with_profile_profiled(
+        &program,
+        root,
+        stdlib::StdlibProfile::Full,
+    );
+    // No profiler means the interpreter never started (the sized thread could
+    // not be reserved). Printing an all-zero report there would be a fabricated
+    // result indistinguishable from a genuine zero-work run, so say why the
+    // profile is missing instead.
+    match render_profile(vm.take_profile_report().as_ref(), folded) {
+        Some(text) => eprint!("{text}"),
+        None => eprintln!("Profiling unavailable: the interpreter did not start"),
+    }
+
+    match result {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.render(&source, Some(path))),
+    }
+}
+
+#[cfg(test)]
+mod profile_cli_tests {
+    use super::*;
+
+    #[test]
+    fn edge_profile_args_rejects_unknown_flag_and_missing_file() {
+        let unknown = vec!["--bogus".to_string(), "program.rb".to_string()];
+        let missing = Vec::new();
+        assert!(
+            profile_args(&unknown).is_err(),
+            "an unknown profile flag must be refused"
+        );
+        assert!(
+            profile_args(&missing).is_err(),
+            "rb profile without a file must be refused"
+        );
+    }
+
+    #[test]
+    fn profile_args_accepts_folded_before_the_file_and_refuses_it_after() {
+        let before = vec!["--folded".to_string(), "program.rb".to_string()];
+        let after = vec!["program.rb".to_string(), "--folded".to_string()];
+        let from_before = profile_args(&before).expect("folded before file should parse");
+        assert!(
+            from_before.folded,
+            "a leading --folded selects folded stacks"
+        );
+        assert_eq!(from_before.file, "program.rb");
+
+        let error = profile_args(&after)
+            .expect_err("a profile flag after the file must be refused, not read as an argument");
+        assert!(
+            error.contains("--folded") && error.contains("before the file"),
+            "the refusal must name the flag and where it belongs: {error}"
+        );
+    }
+
+    #[test]
+    fn edge_profile_args_parses_capability_flags_like_run() {
+        let tokens = vec![
+            "--allow-read".to_string(),
+            "--allow-write=data".to_string(),
+            "program.rb".to_string(),
+        ];
+        let options = profile_args(&tokens).expect("capability flags should parse");
+        assert!(
+            !options.sandbox.is_empty(),
+            "naming a capability must engage the sandbox"
+        );
+        assert_eq!(options.file, "program.rb");
+
+        let after = vec!["program.rb".to_string(), "--allow-read".to_string()];
+        let error =
+            profile_args(&after).expect_err("a capability flag after the file must be refused");
+        assert!(
+            error.contains("--allow-read") && error.contains("before the file"),
+            "the refusal must name the capability and where it belongs: {error}"
+        );
+    }
+
+    #[test]
+    fn edge_profile_args_keeps_help_after_the_file_for_the_program() {
+        for flag in ["--help", "-h"] {
+            let tokens = vec!["program.rb".to_string(), flag.to_string()];
+            let options = profile_args(&tokens)
+                .unwrap_or_else(|e| panic!("`program.rb {flag}` should parse, got {e}"));
+            assert!(
+                !options.help,
+                "a help flag after the file belongs to the program, not the CLI"
+            );
+            assert_eq!(
+                options.arguments,
+                vec![flag.to_string()],
+                "the program must receive {flag} in sys.argv()"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_args_accepts_the_flamegraph_alias() {
+        let alias = vec!["--flamegraph".to_string(), "program.rb".to_string()];
+        let options = profile_args(&alias).expect("the documented alias should parse");
+        assert!(options.folded, "--flamegraph must select folded stacks");
+        assert_eq!(options.file, "program.rb");
+    }
+
+    #[test]
+    fn edge_profile_args_passes_program_arguments_with_and_without_separator() {
+        let separated = vec![
+            "program.rb".to_string(),
+            "--".to_string(),
+            "a".to_string(),
+            "--b".to_string(),
+        ];
+        let positional = vec!["program.rb".to_string(), "a".to_string(), "b".to_string()];
+        let separated = profile_args(&separated).expect("`file -- a --b` should parse");
+        let positional = profile_args(&positional).expect("`file a b` should parse");
+
+        assert_eq!(separated.file, "program.rb");
+        assert_eq!(
+            separated.arguments,
+            vec!["a".to_string(), "--b".to_string()],
+            "every token after `--` goes to the program, even flag-shaped ones"
+        );
+        assert_eq!(positional.file, "program.rb");
+        assert_eq!(
+            positional.arguments,
+            vec!["a".to_string(), "b".to_string()],
+            "tokens after the file are program arguments too"
+        );
+    }
+
+    #[test]
+    fn edge_profile_args_help_needs_no_file_and_is_not_an_error() {
+        for flag in ["--help", "-h"] {
+            let options = profile_args(&[flag.to_string()])
+                .unwrap_or_else(|e| panic!("{flag} should be accepted, got {e}"));
+            assert!(options.help, "{flag} must ask for the help text");
+        }
+    }
+
+    #[test]
+    fn edge_render_profile_does_not_fabricate_a_report_when_absent() {
+        assert_eq!(
+            render_profile(None, false),
+            None,
+            "a missing profiler must not become an all-zero hotspot table"
+        );
+        assert_eq!(
+            render_profile(None, true),
+            None,
+            "a missing profiler must not become empty folded output"
+        );
+
+        let zero = crate::profiler::Profiler::new().report();
+        let table = render_profile(Some(&zero), false).expect("a real zero-work report renders");
+        assert!(
+            table.starts_with("Profile:"),
+            "a genuine zero-work run still prints its header:\n{table}"
+        );
+    }
 }
 
 /// The capability flag `argument` spells, if it is one `rb run` itself parses.
@@ -464,6 +771,32 @@ pub fn run_cli() {
                 process::exit(1);
             }
         }
+        n if n >= 2 && args[1] == "profile" => match profile_args(&args[2..]) {
+            Ok(options) => {
+                if options.help {
+                    print_help();
+                } else {
+                    runtime::set_program_args(options.arguments);
+                    // `rb profile` grants the same authority `rb run` does:
+                    // install the parsed sandbox before the program starts and
+                    // put back whatever was there afterwards, so profiling a
+                    // program that reads a file behaves exactly like running it.
+                    let previous = capability::take();
+                    if !options.sandbox.is_empty() {
+                        capability::install(options.sandbox);
+                    }
+                    let outcome = profile_command(&options.file, options.folded);
+                    capability::restore(previous);
+                    if let Err(rendered) = outcome {
+                        report(&rendered);
+                    }
+                }
+            }
+            Err(message) => {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        },
         2 => {
             let cmd = &args[1];
             match cmd.as_str() {
@@ -1139,6 +1472,9 @@ fn print_help() {
     println!("  rb run <file>  Run a Redblue file");
     println!(
         "  rb run --profile <core|full> <file> [args...]  Run with a standard library profile"
+    );
+    println!(
+        "  rb profile [--folded|--flamegraph] [--allow-*] <file> [args...]  Profile function calls (report on stderr)"
     );
     println!("  rb new <name>  Create a project with src/, tests/ and a manifest");
     println!("  rb test        Run the current project's tests");
