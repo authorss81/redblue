@@ -2750,6 +2750,11 @@ pub const LRU_CACHE_DECLARE: &str = "\u{0}lru_cache_declare";
 /// [`LRU_CACHE_DECLARE`] the leading NUL keeps any program from spelling it.
 pub const LRU_CACHE_DECLARE_METHOD: &str = "\u{0}lru_cache_declare_method";
 
+/// The internal call a compiled `using` block makes to run its resource's
+/// `close` function. Like the LRU declaration names the leading NUL keeps any
+/// program from spelling it, and it is not in [`BUILTIN_NAMES`].
+pub const USING_CLOSE: &str = "\u{0}using_close";
+
 /// Every name [`builtins`] registers.
 ///
 /// This is the list a registered-but-unreachable builtin shows up against, and

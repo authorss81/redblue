@@ -274,6 +274,26 @@ pub fn property(span: Span, object: Value, name: &str) -> Result<Value> {
     }
 }
 
+/// The zero-argument `close` function a `using` resource provides.
+///
+/// A `using` resource is a record, or an `object` value whose `has` fields
+/// include `close`, holding a function (or builtin) under that field; a missing
+/// or non-callable field is refused by name rather than surfacing later as a
+/// call to an unknown hidden binding. An `object` method named `close` is
+/// deliberately outside this field protocol: methods live on the type rather
+/// than in the value's fields, and a resource declares `has close default ...`
+/// (or uses a record) to be closed.
+pub fn resource_close(span: Span, resource: &Value) -> Result<Value> {
+    let close = property(span, resource.clone(), "close")?;
+    match close.kind() {
+        ValueKind::Function(_) | ValueKind::Builtin(_) => Ok(close),
+        _ => Err(Error::Runtime(
+            "Resource has no 'close' function".to_string(),
+            span,
+        )),
+    }
+}
+
 /// One named component of a date, or `nothing` for a name it does not have.
 ///
 /// A missing property answers `nothing` for the same reason a record does: a

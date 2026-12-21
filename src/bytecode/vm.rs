@@ -2544,9 +2544,10 @@ impl BytecodeVm {
                 };
                 let handler = handler.clone();
                 self.handlers.pop();
+                let region_end = self.frames[frame].ip;
                 let outcome = self.run_finally(&handler)?;
                 if outcome.is_left() {
-                    // A `break` or a `skip` in the `finally` has already moved
+                    // A `break` or `skip` in the `finally` has already moved
                     // this frame — or unwound it — so the instruction after the
                     // region is not where the program goes next.
                     return Ok(());
@@ -2557,7 +2558,18 @@ impl BytecodeVm {
                     // and the instruction loop finishes the frames on the way.
                     return Ok(());
                 }
-                self.advance(frame);
+                // The `finally` failed and an enclosing handler took the
+                // failure: that handler has already pointed this frame at the
+                // instruction after its own region, and advancing again here
+                // would skip it. Only step past the marker when this frame is
+                // still sitting on it.
+                if self
+                    .frames
+                    .get(frame)
+                    .is_some_and(|current| current.ip == region_end)
+                {
+                    self.advance(frame);
+                }
                 Ok(())
             }
             Opcode::PushConst => {
@@ -3984,6 +3996,37 @@ impl BytecodeVm {
             self.call_function(name, &function, args, None)?;
             self.advance(frame);
             return Ok(());
+        }
+        // The internal call a compiled `using` block makes to run its
+        // resource's zero-argument `close` function. The check and wording
+        // live in `runtime::resource_close`, so the tree-walking VM reports the
+        // same failure for a resource with no callable `close`.
+        if name == crate::stdlib::USING_CLOSE {
+            let [resource] = args else {
+                return Err(Error::Runtime(
+                    "using close requires one resource".to_string(),
+                    self.span(),
+                ));
+            };
+            let close = crate::runtime::resource_close(self.span(), resource)?;
+            match close.kind() {
+                ValueKind::Function(function) => {
+                    let function = (**function).clone();
+                    self.call_function("close", &function, &[], None)?;
+                    self.advance(frame);
+                    return Ok(());
+                }
+                ValueKind::Builtin(builtin) => {
+                    let builtin = builtin.clone();
+                    return self.call_named(&builtin, &[], frame, false);
+                }
+                _ => {
+                    return Err(Error::Runtime(
+                        "Resource has no 'close' function".to_string(),
+                        self.span(),
+                    ))
+                }
+            }
         }
         if !from_module && crate::stdlib::is_module_only_builtin(name) {
             // The internal module-only name is not part of the flat surface, but

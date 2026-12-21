@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 
 use crate::error::{Error, Result, Span};
 use crate::interpreter::ANONYMOUS_FUNCTION;
-use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
+use crate::parser::{BinaryOp, Expr, Pattern, Program, Statement, Stmt, UnaryOp};
 
 use crate::bytecode::format::{Block, BlockKind, Chunk, Constant, Instruction, MAX_BLOCK_DEPTH};
 use crate::bytecode::opcode::Opcode;
@@ -27,6 +27,14 @@ use crate::bytecode::{
 /// A Redblue identifier cannot contain `$`, so a name the compiler introduces
 /// cannot collide with one the program declared.
 const REPEAT_COUNTER: &str = "$counter";
+
+/// The private name the compiled `using` block snapshots its resource in.
+///
+/// Like [`REPEAT_COUNTER`], a program cannot spell this name. The cleanup runs
+/// in a `FinallyBody` block, so it reads the snapshot rather than the user's
+/// `as` binding: reassigning that binding inside the body must not change which
+/// resource is closed, and both engines evaluate and close the same value.
+const USING_RESOURCE: &str = "$using_resource";
 
 /// Compiles a program that has already passed the frontend.
 pub fn compile(program: &Program) -> Result<Chunk> {
@@ -402,6 +410,60 @@ impl Compiler {
             }
         }
         *code = rewritten;
+    }
+
+    /// Compiles a compiler-generated cleanup block for a `using` statement.
+    ///
+    /// The instructions are the same block shape as a `try ... finally`, but
+    /// its synthetic close is not charged to the step budget: the tree-walking
+    /// VM runs the close as part of the `using` statement itself.
+    ///
+    /// The private snapshot is loaded while its MATCH scope is still open, then
+    /// both MATCH scopes are closed *before* the fallible `USING_CLOSE` call so
+    /// a failing close cannot skip the pops and leak stale bindings. The loaded
+    /// value stays on the operand stack across the `END_MATCH` instructions.
+    fn nested_cleanup(
+        &mut self,
+        scope_closes: u32,
+        span: Span,
+        depth: usize,
+        blocks: &mut Vec<Block>,
+    ) -> Result<u32> {
+        if depth + 1 > MAX_BLOCK_DEPTH {
+            return Err(Error::Parser(
+                format!("program nests blocks more than {MAX_BLOCK_DEPTH} levels deep"),
+                span,
+            ));
+        }
+        let line = span.line as u32;
+        let mut code = Vec::new();
+        let inner = Vec::new();
+        let snapshot = self.text(USING_RESOURCE);
+        emit(&mut code, Opcode::Load, snapshot, 0, line);
+        // A `using` block closes the MATCH scopes it opened here, in the
+        // cleanup that runs on every exit — normal completion, return, loop
+        // exit and failure. They run before the fallible close call, so even a
+        // close that fails has already popped both scopes.
+        for _ in 0..scope_closes {
+            emit(&mut code, Opcode::EndMatch, 0, 0, line);
+        }
+        let close = self.text(crate::stdlib::USING_CLOSE);
+        emit(&mut code, Opcode::Call, close, 1, line);
+        // The cleanup's value is discarded: the statement's result is
+        // `nothing`, exactly as the tree-walking VM's `using` answers.
+        emit(&mut code, Opcode::Pop, 0, 0, line);
+        self.insert_drops(&mut code, BlockKind::FinallyBody, &[], "");
+        let block = Block {
+            name: String::new(),
+            kind: BlockKind::FinallyBody,
+            arity: 0,
+            params: Vec::new(),
+            code,
+            blocks: inner,
+        };
+        let index = blocks.len() as u32;
+        blocks.push(block);
+        Ok(index)
     }
 
     /// Compiles a nested declaration, adds it to `blocks` and returns its
@@ -931,6 +993,36 @@ impl Compiler {
                     emit(code, Opcode::Pop, 0, 0, line);
                 }
                 self.statements(&rest, code, blocks, depth, false, BodyKind::Statements)?;
+            }
+            Statement::Using {
+                resource,
+                name,
+                body,
+            } => {
+                // Read the resource once and bind it in two MATCH scopes: the
+                // outer one snapshots the value under a name the program cannot
+                // spell so the cleanup closes exactly what was opened even if
+                // the body reassigns `name`, and the inner one binds `name` for
+                // the body. Both scopes are closed by the `END_MATCH` pair in
+                // the cleanup, which runs on every exit path.
+                self.expr(resource, code, blocks, depth, line)?;
+                let snapshot =
+                    self.constant(Constant::Pattern(Pattern::Bind(USING_RESOURCE.to_string())));
+                emit(code, Opcode::Match, snapshot, 0, line);
+                // `MATCH` leaves the subject under its answer; drop the answer
+                // and match the same subject again for the user's binding.
+                emit(code, Opcode::Pop, 0, 0, line);
+                let pattern = self.constant(Constant::Pattern(Pattern::Bind(name.clone())));
+                emit(code, Opcode::Match, pattern, 0, line);
+                // Drop the second answer and the subject before the protected
+                // body, so the operand stack is empty when the cleanup frame is
+                // entered.
+                emit(code, Opcode::Pop, 0, 0, line);
+                emit(code, Opcode::Pop, 0, 0, line);
+                let finally = self.nested_cleanup(2, stmt.span, depth, blocks)?;
+                emit(code, Opcode::Try, NO_BLOCK, finally, line);
+                self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
+                emit(code, Opcode::Nop, END_TRY_MARKER, 0, line);
             }
             Statement::Try {
                 body,

@@ -3033,6 +3033,47 @@ impl Vm {
                 extends,
                 body,
             } => self.declare_object(name, extends.as_ref(), body),
+            Statement::Using {
+                resource,
+                name,
+                body,
+            } => {
+                // The resource is read once, in the enclosing scope, then bound
+                // to `name` in a scope of its own for the body.
+                let value = self.evaluate(resource)?;
+                let scope_base = self.locals.len();
+                self.push_scope();
+                self.declare(name);
+                self.set_var(name, value.clone())?;
+                let outcome = self.run_block(body);
+                // Hold whatever the body was unwinding while close runs, so a
+                // return or loop signal does not stop the cleanup and a signal
+                // raised inside close itself is distinguishable.
+                let pending_loop = self.loop_control.take();
+                let pending_return = self.return_value.take();
+                let close_outcome = self.call_resource_close(&value);
+                self.truncate_locals(scope_base);
+                match close_outcome {
+                    Err(error) => {
+                        // A failing close replaces whatever was unwinding.
+                        self.loop_control = None;
+                        self.return_value = None;
+                        Err(error)
+                    }
+                    Ok(_) => match outcome {
+                        Err(error) => {
+                            self.loop_control = None;
+                            self.return_value = None;
+                            Err(error)
+                        }
+                        Ok(_) => {
+                            self.loop_control = pending_loop;
+                            self.return_value = pending_return;
+                            Ok(Value::Nothing())
+                        }
+                    },
+                }
+            }
             Statement::Try {
                 body,
                 catch_var,
@@ -3259,6 +3300,26 @@ impl Vm {
     /// in it ends *it* — the statements after it in the same block — and names
     /// the loop the signal already named, which is then still that loop's to
     /// consume.
+    /// Calls the zero-argument `close` function held by a `using` resource.
+    ///
+    /// The resource protocol is a `close` field holding a function value, the
+    /// shape a record literal `{close: to () ... end}` names and the same field
+    /// the bytecode compiler reads in its generated cleanup block.
+    fn call_resource_close(&mut self, resource: &Value) -> Result<Value> {
+        let close = crate::runtime::resource_close(self.span(), resource)?;
+        match close.kind() {
+            ValueKind::Function(function) => {
+                let function = function.clone();
+                self.call_user_function("close", &function, &[])
+            }
+            ValueKind::Builtin(name) => {
+                let name = name.clone();
+                self.call(&name, &[], false)
+            }
+            _ => unreachable!("resource_close returned a non-callable value"),
+        }
+    }
+
     fn run_finally_body(&mut self, finally_body: &[Stmt]) -> Result<()> {
         let pending = self.loop_control.take();
         // A `return` unwinding out of the protected region is held while the

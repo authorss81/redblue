@@ -347,7 +347,11 @@ impl Formatter {
                 self.format_block(body);
                 self.write_keyword_line("end");
             }
-            Statement::Using { resource, name, body } => {
+            Statement::Using {
+                resource,
+                name,
+                body,
+            } => {
                 self.write("using ");
                 self.format_expression(resource);
                 self.write(" as ");

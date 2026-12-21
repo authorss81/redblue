@@ -1593,9 +1593,12 @@ impl Parser {
     ///
     /// `using` is an ordinary identifier, so the statement is recognised by
     /// shape: the word at the start of a statement, followed by an expression
-    /// and a top-level `as` before the line ends. A variable named `using`, and
-    /// a call or arithmetic expression that merely reads it, have no such `as`
-    /// and are left to the expression parser.
+    /// and a top-level `as` before the line ends. The missing-`as` shape
+    /// `using <expr> <name> then` is also recognised so `parse_using` can
+    /// report the missing keyword by name instead of leaving it to the
+    /// expression parser. A variable named `using`, and a call or arithmetic
+    /// expression that merely reads it, have neither shape and are left to the
+    /// expression parser.
     fn using_statement_ahead(&self) -> bool {
         if !self.is_word_ahead(0, "using") {
             return false;
@@ -1619,6 +1622,15 @@ impl Parser {
                     }
                 }
                 TokenKind::As if depth == 0 => return true,
+                TokenKind::Then if depth == 0 => {
+                    return offset > 1
+                        && matches!(
+                            self.tokens
+                                .get(self.pos + offset - 1)
+                                .map(|token| &token.kind),
+                            Some(TokenKind::Identifier(_))
+                        );
+                }
                 _ => {}
             }
             offset += 1;
@@ -1628,13 +1640,14 @@ impl Parser {
     /// Parses `using <resource> as <name> then ... end`.
     ///
     /// The resource expression is read with the ordinary expression parser,
-    /// which stops before the reserved word `as`. A missing `then` or `end` is
-    /// reported naming the token that was written instead (or that the input
-    /// ended where the keyword was owed).
+    /// which stops before the reserved word `as`. `as` must be on the same line
+    /// as the resource, which is what [`Parser::using_statement_ahead`] and
+    /// [`using_statement_ahead_at`] both require. A missing `as`, `then` or
+    /// `end` is reported naming the keyword and the token that was written
+    /// instead (or that the input ended where the keyword was owed).
     fn parse_using(&mut self) -> Result<Statement> {
         self.advance(); // consume 'using'
         let resource = self.parse_expression()?;
-        self.skip_newlines();
         self.expect_using_keyword(&TokenKind::As, "as")?;
         let name = match self.current() {
             Some(Token {
@@ -4752,6 +4765,13 @@ fn using_statement_ahead_at(tokens: &[Token], start: usize) -> bool {
                 }
             }
             TokenKind::As if depth == 0 => return true,
+            TokenKind::Then if depth == 0 => {
+                return index > start + 1
+                    && matches!(
+                        tokens.get(index - 1).map(|token| &token.kind),
+                        Some(TokenKind::Identifier(_))
+                    );
+            }
             _ => {}
         }
         index += 1;

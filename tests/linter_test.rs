@@ -494,6 +494,16 @@ fn edge_a_name_bound_in_a_nested_scope_only_is_still_reported() {
     assert_eq!(warnings(source), vec!["Unused variable: 'middle'"]);
 }
 
+#[test]
+fn using_resource_binding_does_not_leak_into_following_statements() {
+    let source = "using {close: to () say \"closed\" end} as r then\n    say r\nend\nfor each r in [1]\n    say r\nend\n";
+    assert_eq!(
+        every_message(source),
+        Vec::<String>::new(),
+        "the using binding is scoped to its body and must not shadow a later loop variable"
+    );
+}
+
 // --- the corpus ------------------------------------------------------------
 
 /// Every `.rb` file in `examples/`, `modules/` and `tests/` is the language's

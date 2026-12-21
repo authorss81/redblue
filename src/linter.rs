@@ -271,6 +271,9 @@ impl Linter {
                 body,
             } => {
                 self.analyze_expr(resource);
+                // `analyze_body_in_current_scope` pops this scope when the body
+                // is finished, the same way the `when` arm above balances its
+                // scope and `analyze_body` balances a plain block.
                 self.scopes.push(HashSet::new());
                 self.declare(name, span);
                 self.analyze_body_in_current_scope(body);
