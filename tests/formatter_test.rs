@@ -280,14 +280,25 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
                 params: p1,
                 body: b1,
                 cache: c1,
+                needs: n1s,
+                guarantees: g1s,
             },
             Statement::Function {
                 name: n2,
                 params: p2,
                 body: b2,
                 cache: c2,
+                needs: n2s,
+                guarantees: g2s,
             },
-        ) => n1 == n2 && p1 == p2 && c1 == c2 && same_stmts(b1, b2),
+        ) => {
+            n1 == n2
+                && p1 == p2
+                && c1 == c2
+                && same_stmts(b1, b2)
+                && same_exprs(n1s, n2s)
+                && same_exprs(g1s, g2s)
+        }
         (
             Statement::Method {
                 name: n1,
@@ -295,6 +306,8 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
                 body: b1,
                 cache: c1,
                 has_can: h1,
+                needs: n1s,
+                guarantees: g1s,
             },
             Statement::Method {
                 name: n2,
@@ -302,8 +315,18 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
                 body: b2,
                 cache: c2,
                 has_can: h2,
+                needs: n2s,
+                guarantees: g2s,
             },
-        ) => n1 == n2 && p1 == p2 && c1 == c2 && h1 == h2 && same_stmts(b1, b2),
+        ) => {
+            n1 == n2
+                && p1 == p2
+                && c1 == c2
+                && h1 == h2
+                && same_stmts(b1, b2)
+                && same_exprs(n1s, n2s)
+                && same_exprs(g1s, g2s)
+        }
         (
             Statement::Has {
                 name: n1,

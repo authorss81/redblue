@@ -442,6 +442,51 @@ say double(2)
 }
 
 #[test]
+fn edge_cached_contract_function_calls_are_counted_and_visible() {
+    let dir = scratch_dir("cached-contract");
+    let source = "\
+lru_cache(10) to bounded(n)
+    needs n >= 0
+    give back n * 2
+    guarantees result >= 0
+end
+say bounded(2)
+say bounded(2)
+";
+    let path = write_program(&dir, "cached_contract.rb", source);
+    let path = path.to_str().expect("path is UTF-8");
+
+    let table = run(&["profile", path]);
+    assert!(
+        table.status.success(),
+        "rb profile failed on a cached contract function: {}",
+        String::from_utf8_lossy(&table.stderr)
+    );
+    let out = String::from_utf8(table.stderr).expect("profile output is text");
+    let bounded = table_row(&out, "bounded").unwrap_or_else(|| panic!("no bounded row:\n{out}"));
+    assert_eq!(
+        bounded[1], "2",
+        "both the body run and the contract cache hit count as calls: {bounded:?}"
+    );
+    assert_eq!(
+        bounded[2], "2",
+        "the contract cache hit is charged one work unit instead of zero: {bounded:?}"
+    );
+    assert_eq!(
+        bounded[3], "2",
+        "the contract cache hit is a leaf with no callees: {bounded:?}"
+    );
+
+    let folded = run(&["profile", "--folded", path]);
+    assert!(folded.status.success());
+    let folded_out = String::from_utf8(folded.stderr).expect("folded output is text");
+    assert!(
+        folded_out.contains("(root);bounded 2\n"),
+        "contract cache-hit ticks must appear on the folded path, not vanish:\n{folded_out}"
+    );
+}
+
+#[test]
 fn profile_passes_arguments_to_the_program() {
     let dir = scratch_dir("args");
     let source = "say sys.argv()[0]\n";

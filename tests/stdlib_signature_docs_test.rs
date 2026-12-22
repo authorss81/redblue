@@ -749,15 +749,15 @@ fn edge_the_spec_literals_block_runs_and_is_not_a_known_failure() {
     let known_fail = include_str!("doc_blocks_known_fail.txt");
 
     assert!(
-        runs.lines().any(|line| line.trim() == "SPEC.md:89"),
-        "SPEC.md:89 is the literals block and now exits 0, so it must be listed \
+        runs.lines().any(|line| line.trim() == "SPEC.md:91"),
+        "SPEC.md:91 is the literals block and now exits 0, so it must be listed \
          in doc_blocks_runs.txt"
     );
     assert!(
         !known_fail
             .lines()
-            .any(|line| line.split('\t').next().map(str::trim) == Some("SPEC.md:89")),
-        "SPEC.md:89 must no longer be recorded as a known failure"
+            .any(|line| line.split('\t').next().map(str::trim) == Some("SPEC.md:91")),
+        "SPEC.md:91 must no longer be recorded as a known failure"
     );
     assert!(
         spec.contains("set person to { name: \"Alice\", age: 30 }"),
@@ -910,12 +910,12 @@ fn redblue_block_at(text: &str, line: usize) -> Option<String> {
 #[test]
 fn edge_spec_finally_cleanup_prints_before_the_uncaught_failure() {
     let spec = include_str!("../SPEC.md");
-    let block = redblue_block_at(spec, 1145)
-        .unwrap_or_else(|| panic!("SPEC.md:1145 must open a ```redblue block"));
+    let block = redblue_block_at(spec, 1208)
+        .unwrap_or_else(|| panic!("SPEC.md:1208 must open a ```redblue block"));
     assert_eq!(
         block,
         "try\n    set size to 1 + \"a\"\nfinally\n    print \"closing what was opened\\n\"\nend",
-        "SPEC.md:1145 is not the finally block this test executes"
+        "SPEC.md:1208 is not the finally block this test executes"
     );
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

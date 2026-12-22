@@ -82,7 +82,9 @@ Redblue reserves 47 words, each with a rule in the parser that reads it:
 `give back` and `might fail` are two words each, which is why 47 words make 45
 keyword forms. Every other word here is reserved on its own. A word that is not
 on this list is an ordinary identifier; see the appendix at the end for the ones
-that used to be listed and are not any more.
+that used to be listed and are not any more. `needs` and `guarantees` are not
+reserved either: they are contextual clause keywords of a callable body only,
+which is what "Function Contracts" describes.
 
 ### Literals
 
@@ -726,6 +728,68 @@ to add(a as number, b as number) as number
     give back a + b
 end
 ```
+
+### Function Contracts
+
+A callable may declare what must hold on entry — a `needs` clause — and what
+must hold on exit — a `guarantees` clause. Both are checked at run time and a
+violation raises a catchable `ContractError`:
+
+```redblue
+to withdraw(balance, amount)
+    needs amount > 0
+    needs amount <= balance
+    set remaining to balance - amount
+    give back remaining
+    guarantees remaining >= 0
+    guarantees result is less than balance
+end
+```
+
+`needs` clauses are written at the head of the body, immediately after the
+parameter list, and before the first body statement. `guarantees` clauses are
+written at the tail, immediately before `end`. Each clause holds one expression,
+and a declaration may write as many of each as it likes; they are checked in the
+order they are written, and the first that is false stops the call. Only named `to`/`fn` function and method declarations carry clauses; function literals do not accept them yet.
+
+A `needs` clause is checked in the callee's frame before the body runs — after
+the arguments are bound to the parameters, so it may name them, and before any
+body statement, so a violated precondition leaves the body untouched. A
+`guarantees` clause is checked in that same frame once the body has finished, on
+every exit path: `give back`, `return`, and falling off the end. Because the
+frame is still live, a postcondition may name the parameters, a local the body
+introduced, `this` inside a method, and `result`, which holds the value the call
+answers with.
+
+A violated clause fails with
+
+```
+ContractError: precondition of 'withdraw' failed: amount > 0
+ContractError: postcondition of 'withdraw' failed: remaining >= 0
+```
+
+which `try ... catch error` catches like any other runtime failure. A condition
+that itself fails — dividing by zero, calling a missing function — surfaces as
+that failure rather than as a `ContractError`.
+
+`needs` and `guarantees` are **contextual** keywords, not reserved words: they
+are read as clause keywords only at the head and the tail of a callable body,
+when the next token can start an expression and the word is not a name followed
+by `(`, `.`, `[`, `at` or `-`. A word followed by one of those is an expression
+statement: `guarantees(1)` is a call, `guarantees at 0` is a worded index, and
+`guarantees - 1` is a subtraction. In other words, a condition may not begin
+with `(`, `[`, `-`, or the word `at`, so write `guarantees not (x)` or
+`needs 0 - x < 5`. Everywhere else they are ordinary identifiers, so
+`set needs to 1` and `to guarantees(x) … end` keep their meanings.
+
+A contract belongs to the declaration, not to the call: an `lru_cache`
+decorated callable checks its `needs` and `guarantees` clauses on every call,
+cached or not, because a clause may read state outside the frame. A cache hit
+still answers from memory without rerunning the body, but it restores the frame
+locals recorded with the answer and checks the postcondition against them.
+
+Contracts are enforced by the interpreter (`rb run`). The bytecode compiler
+refuses a declaration that carries one rather than dropping the clause.
 
 ### First-Class Functions
 
@@ -2762,9 +2826,11 @@ reserved by the lexer with no rule anywhere in the parser to read them, which
 made them unusable as names as well as unimplemented; they are identifiers again
 and the four forms that used to be promised for them are not part of the
 language. `until` is reserved and belongs to the `while`/`repeat` forms above.
-`takes`, `needs`, `called`, `either`, `neither`, `every`, `error`, `number`,
+`takes`, `called`, `either`, `neither`, `every`, `error`, `number`,
 `text`, `list` and `record` have never been reserved and are ordinary
-identifiers too.
+identifiers too. `needs` and `guarantees` are contextual: they are read as
+function-contract clause keywords only at the head and the tail of a callable
+body, and are ordinary identifiers everywhere else — see "Function Contracts".
 
 ---
 
