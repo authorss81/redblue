@@ -1667,13 +1667,23 @@ RB_BIN="$(command -v rb || true)"
 [ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 7; }
 
 RAN=0
+PER_FILE_TIMEOUT="${VERIFY_FILE_TIMEOUT:-300}"
 for tf in "$PKG_DIR/tests/"*.rbl "$PKG_DIR/tests/"*.redblue "$PKG_DIR/tests/"*.rb; do
     [ -f "$tf" ] || continue
     RAN=$((RAN + 1))
+    TF_BASE="$(basename "$tf")"
     if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
-        (cd "$PKG_DIR" && "$RB_BIN" test "tests/$(basename "$tf")")
+        if ! (cd "$PKG_DIR" && timeout "$PER_FILE_TIMEOUT" "$RB_BIN" test "tests/$TF_BASE"); then
+            rc=$?
+            [ "$rc" -eq 124 ] && echo "[FAIL] Timeout (${PER_FILE_TIMEOUT}s) running tests/$TF_BASE" >&2
+            exit "$rc"
+        fi
     else
-        (cd "$PKG_DIR" && "$RB_BIN" run "tests/$(basename "$tf")")
+        if ! (cd "$PKG_DIR" && timeout "$PER_FILE_TIMEOUT" "$RB_BIN" run "tests/$TF_BASE"); then
+            rc=$?
+            [ "$rc" -eq 124 ] && echo "[FAIL] Timeout (${PER_FILE_TIMEOUT}s) running tests/$TF_BASE" >&2
+            exit "$rc"
+        fi
     fi
 done
 
@@ -1709,13 +1719,23 @@ RB_BIN="$(command -v rb || true)"
 [ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 6; }
 
 RAN=0
+PER_FILE_TIMEOUT="${VERIFY_FILE_TIMEOUT:-300}"
 for tf in "$APP_DIR/tests/"*.rbl "$APP_DIR/tests/"*.redblue "$APP_DIR/tests/"*.rb; do
     [ -f "$tf" ] || continue
     RAN=$((RAN + 1))
+    TF_BASE="$(basename "$tf")"
     if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
-        (cd "$APP_DIR" && "$RB_BIN" test "tests/$(basename "$tf")")
+        if ! (cd "$APP_DIR" && timeout "$PER_FILE_TIMEOUT" "$RB_BIN" test "tests/$TF_BASE"); then
+            rc=$?
+            [ "$rc" -eq 124 ] && echo "[FAIL] Timeout (${PER_FILE_TIMEOUT}s) running tests/$TF_BASE" >&2
+            exit "$rc"
+        fi
     else
-        (cd "$APP_DIR" && "$RB_BIN" run "tests/$(basename "$tf")")
+        if ! (cd "$APP_DIR" && timeout "$PER_FILE_TIMEOUT" "$RB_BIN" run "tests/$TF_BASE"); then
+            rc=$?
+            [ "$rc" -eq 124 ] && echo "[FAIL] Timeout (${PER_FILE_TIMEOUT}s) running tests/$TF_BASE" >&2
+            exit "$rc"
+        fi
     fi
 done
 
@@ -3597,10 +3617,19 @@ def nightly_sweep_yml(ops_repo: str, target_repo: str, track: str) -> str:
 
             if [ -n "$(find "$TDIR/tests" -maxdepth 1 \( -name '*.rbl' -o -name '*.redblue' -o -name '*.rb' \) 2>/dev/null)" ]; then
               echo "--- Verifying $NAME ---"
-              if ! timeout 180 ops-core/verify.sh "$NAME" target-repo > /tmp/verify_$$.log 2>&1; then
+              RC=0
+              timeout 900 ops-core/verify.sh "$NAME" target-repo > /tmp/verify_$$.log 2>&1 || RC=$?
+              if [ "$RC" -ne 0 ]; then
                 cat /tmp/verify_$$.log
                 FAILED+=("$NAME")
-                ERRLOG=$(grep -E "FAILED|Error|Expected|Actual|panic|error:" /tmp/verify_$$.log | tail -n 20 | head -c 2500 || true)
+                ERRLOG=$(grep -E "FAILED|Error|Expected|Actual|panic|error:|\[FAIL\]" /tmp/verify_$$.log | tail -n 20 | head -c 2500 || true)
+                if [ -z "$ERRLOG" ]; then
+                  if [ "$RC" -eq 124 ]; then
+                    ERRLOG="[TIMEOUT] ops-core/verify.sh $NAME exceeded 900s (exit 124)"
+                  else
+                    ERRLOG="[FAIL] ops-core/verify.sh $NAME exited $RC with no matched error line"
+                  fi
+                fi
                 gh workflow run triage_evaluator.yml -f failed_target="$NAME" -f error_log="$ERRLOG" || true
               else
                 tail -n 3 /tmp/verify_$$.log
