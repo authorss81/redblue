@@ -32,10 +32,11 @@
 //! next request. Every connection is bounded by a per-request deadline that is
 //! re-armed on each read, so a silent or slow-dripping client cannot hold its
 //! request thread past `REQUEST_TIMEOUT`, and [`DocServer::shutdown`] never
-//! waits for one. The walk is bounded by `MAX_DOC_FILES` and `MAX_DEPTH`, and
-//! every read by `MAX_DOC_BYTES` per file and `MAX_BRIDGE_BYTES` per bridge, so
-//! a large tree is a marked, truncated listing and a large file is a named
-//! error rather than an allocation that grows with the root.
+//! waits for one. The walk is bounded by `MAX_DOC_FILES`, `MAX_WALK_ENTRIES`
+//! and `MAX_DEPTH`, and every read by `MAX_DOC_BYTES` per file and
+//! `MAX_BRIDGE_BYTES` per bridge, so a large tree is a marked, truncated
+//! listing and a large file is a named error rather than an allocation that
+//! grows with the root.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -55,6 +56,17 @@ use crate::error::{Error, Result};
 /// unbounded directory walk would let a large tree turn every request into
 /// unbounded work. The cap is well above any hand-written module tree.
 pub const MAX_DOC_FILES: usize = 512;
+
+/// The most directory entries one walk will read from `read_dir`.
+///
+/// `MAX_DOC_FILES` bounds how many files are listed, but a directory can hold
+/// far more entries than it holds documentation: a million non-documentation
+/// files would otherwise all be materialized, sorted and stat'ed before the
+/// file cap ever fired. This budget covers every scanned entry across the
+/// whole tree — excluded names, non-documentation files and directories
+/// included — and a walk that exhausts it stops reading `read_dir` and marks
+/// the listing truncated.
+pub const MAX_WALK_ENTRIES: usize = MAX_DOC_FILES * 2;
 
 /// The most bytes one documented source file may hold.
 ///
@@ -81,6 +93,9 @@ pub const MAX_DEPTH: usize = 12;
 
 /// The longest request line or header line the server will read.
 const MAX_LINE: usize = 8 * 1024;
+
+/// The most header lines the server will drain for one request.
+const MAX_HEADERS: usize = 100;
 
 /// How long a single socket read or write may take.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
@@ -423,14 +438,36 @@ impl DeadlineRead for ConnectionReader {
     }
 }
 
+/// Keeps the lossy text of `bytes` in `line`, capped at `cap + 1` bytes on a
+/// character boundary.
+///
+/// The prefix is kept even when the read is refused (too long, invalid UTF-8
+/// or a deadline/transport error) so a caller can still read the method token
+/// and answer a `HEAD` request without a body. Invalid bytes expand to the
+/// three-byte U+FFFD replacement character, so the lossy text can be longer
+/// than the bounded byte slice; it is trimmed back on a character boundary.
+fn keep_line_prefix(line: &mut String, bytes: &[u8], cap: usize) {
+    *line = String::from_utf8_lossy(bytes).into_owned();
+    if line.len() > cap + 1 {
+        let mut end = cap + 1;
+        while end > 0 && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+    }
+}
+
 /// Reads one line into `line` without ever buffering more than `cap + 1`
 /// bytes, so a client that never sends a newline cannot grow memory without
 /// bound. A line longer than `cap` is reported as [`CappedLine::TooLong`].
 ///
-/// `deadline` bounds the whole line, not each read: a client that drips one
-/// byte just under the socket timeout still fails here once the request has
-/// taken longer than [`REQUEST_TIMEOUT`]. The source is armed before every
-/// read so the deadline can preempt a blocking read as well.
+/// `line` carries the lossy prefix of whatever bytes were read, including on
+/// a deadline or transport error, so a partially received `HEAD` request still
+/// answers without a body. `deadline` bounds the whole line, not each read: a
+/// client that drips one byte just under the socket timeout still fails here
+/// once the request has taken longer than [`REQUEST_TIMEOUT`]. The source is
+/// armed before every read so the deadline can preempt a blocking read as
+/// well.
 fn read_line_capped(
     reader: &mut impl DeadlineRead,
     cap: usize,
@@ -443,13 +480,23 @@ fn read_line_capped(
         // Checked here as well as in `arm`, so a source that cannot bound its
         // own read is still held to the deadline.
         if Instant::now() >= deadline {
+            keep_line_prefix(line, &bytes, cap);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "the request took longer than the per-request deadline",
             ));
         }
-        reader.arm(deadline)?;
-        let available = reader.fill_buf()?;
+        if let Err(error) = reader.arm(deadline) {
+            keep_line_prefix(line, &bytes, cap);
+            return Err(error);
+        }
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(error) => {
+                keep_line_prefix(line, &bytes, cap);
+                return Err(error);
+            }
+        };
         if available.is_empty() {
             break;
         }
@@ -469,21 +516,7 @@ fn read_line_capped(
     if bytes.is_empty() {
         return Ok(CappedLine::Eof);
     }
-    // The lossy text is kept even when the line is refused, so a caller can
-    // still see the method token of a line it will not parse and answer a
-    // `HEAD` request without a body.
-    *line = String::from_utf8_lossy(&bytes).into_owned();
-    if line.len() > cap + 1 {
-        // Each invalid byte expands to the three-byte U+FFFD replacement
-        // character, so the lossy text can be longer than the bounded byte
-        // slice. Trim back to the cap on a character boundary so the retained
-        // prefix stays bounded even for non-UTF-8 input.
-        let mut end = cap + 1;
-        while end > 0 && !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        line.truncate(end);
-    }
+    keep_line_prefix(line, &bytes, cap);
     if bytes.len() > cap {
         return Ok(CappedLine::TooLong);
     }
@@ -510,6 +543,10 @@ enum RequestHead {
     /// method token that could still be read, so the 414 stays body-less for
     /// `HEAD`.
     TooLong { head_only: bool },
+    /// A header line was longer than [`MAX_LINE`], or the header block had more
+    /// than `MAX_HEADERS` lines. The request is refused rather than served with
+    /// the rest of its header block still unread.
+    HeadersTooLarge { head_only: bool },
     /// The request line could not be read. The error decides the status and
     /// the flag carries the method token that could still be read.
     Unreadable { error: io::Error, head_only: bool },
@@ -539,9 +576,14 @@ fn read_request_head(reader: &mut impl DeadlineRead, deadline: Instant) -> Reque
         }
     }
     let mut header = String::new();
-    for _ in 0..100 {
+    for _ in 0..MAX_HEADERS {
         match read_line_capped(reader, MAX_LINE, &mut header, deadline) {
-            Ok(CappedLine::Eof | CappedLine::TooLong) => break,
+            Ok(CappedLine::Eof) => return RequestHead::Line(line),
+            Ok(CappedLine::TooLong) => {
+                return RequestHead::HeadersTooLarge {
+                    head_only: sniff_head(&line),
+                }
+            }
             Ok(CappedLine::Line) => {}
             Err(error) => {
                 return RequestHead::Unreadable {
@@ -551,10 +593,22 @@ fn read_request_head(reader: &mut impl DeadlineRead, deadline: Instant) -> Reque
             }
         }
         if header == "\r\n" || header == "\n" {
-            break;
+            return RequestHead::Line(line);
         }
     }
-    RequestHead::Line(line)
+    // The request has used the whole header-line budget, so the next line must
+    // be the blank terminator; one more header line is past the cap.
+    match read_line_capped(reader, MAX_LINE, &mut header, deadline) {
+        Ok(CappedLine::Eof) => RequestHead::Line(line),
+        Ok(CappedLine::Line) if header == "\r\n" || header == "\n" => RequestHead::Line(line),
+        Ok(CappedLine::Line | CappedLine::TooLong) => RequestHead::HeadersTooLarge {
+            head_only: sniff_head(&line),
+        },
+        Err(error) => RequestHead::Unreadable {
+            head_only: sniff_head(&line),
+            error,
+        },
+    }
 }
 
 /// Answers one HTTP request on `stream` and closes it.
@@ -577,6 +631,16 @@ fn handle_connection(stream: TcpStream, root: &Path) -> io::Result<()> {
                 "URI Too Long",
                 "text/plain",
                 "URI too long",
+                head_only,
+            );
+        }
+        RequestHead::HeadersTooLarge { head_only } => {
+            return respond(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                "text/plain; charset=utf-8",
+                "The request headers are too long or too numerous.",
                 head_only,
             );
         }
@@ -784,9 +848,10 @@ fn doc_files(root: &Path) -> Result<Vec<PathBuf>> {
 /// The documented files under a root, plus whether a bound cut the walk short.
 struct DocTree {
     files: Vec<PathBuf>,
-    /// `true` when [`MAX_DEPTH`] or [`MAX_DOC_FILES`] stopped the walk, so the
-    /// index can say the listing is short instead of presenting it as the whole
-    /// tree — the same argument that makes an unreadable directory an error.
+    /// `true` when [`MAX_DEPTH`], [`MAX_DOC_FILES`] or [`MAX_WALK_ENTRIES`]
+    /// stopped the walk, so the index can say the listing is short instead of
+    /// presenting it as the whole tree — the same argument that makes an
+    /// unreadable directory an error.
     truncated: bool,
 }
 
@@ -794,7 +859,16 @@ fn doc_tree(root: &Path) -> Result<DocTree> {
     let mut files = Vec::new();
     let mut truncated = false;
     let mut probe_budget = MAX_DOC_FILES;
-    walk(root, root, 0, &mut files, &mut truncated, &mut probe_budget)?;
+    let mut entry_budget = MAX_WALK_ENTRIES;
+    walk(
+        root,
+        root,
+        0,
+        &mut files,
+        &mut truncated,
+        &mut probe_budget,
+        &mut entry_budget,
+    )?;
     files.sort();
     Ok(DocTree { files, truncated })
 }
@@ -806,6 +880,7 @@ fn walk(
     found: &mut Vec<PathBuf>,
     truncated: &mut bool,
     probe_budget: &mut usize,
+    entry_budget: &mut usize,
 ) -> Result<()> {
     if depth > MAX_DEPTH {
         // The directory is past the depth bound, so it is not walked. Only
@@ -824,6 +899,13 @@ fn walk(
         *truncated = true;
         return Ok(());
     }
+    if *entry_budget == 0 {
+        // The walk already spent its entry-scan budget elsewhere, so this
+        // directory is not opened: it may still hold documentation, and saying
+        // so is safer than presenting a partial listing as complete.
+        *truncated = true;
+        return Ok(());
+    }
     let entries = fs::read_dir(directory).map_err(|error| {
         Error::Io(format!(
             "could not read the documentation directory {}: {error}",
@@ -832,6 +914,15 @@ fn walk(
     })?;
     let mut paths = Vec::new();
     for entry in entries {
+        if *entry_budget == 0 {
+            // Stop scanning a large directory instead of materializing every
+            // entry (and sorting and stat'ing them) before the file cap can
+            // stop anything. The one entry already fetched by the iterator is
+            // left unexamined, so the listing is marked truncated.
+            *truncated = true;
+            break;
+        }
+        *entry_budget -= 1;
         let entry = entry.map_err(|error| {
             Error::Io(format!(
                 "could not read an entry in {}: {error}",
@@ -879,8 +970,16 @@ fn walk(
             continue;
         }
         if metadata.is_dir() {
-            walk(&path, root, depth + 1, found, truncated, probe_budget)?;
-        } else if is_doc_file(&path) {
+            walk(
+                &path,
+                root,
+                depth + 1,
+                found,
+                truncated,
+                probe_budget,
+                entry_budget,
+            )?;
+        } else if metadata.is_file() && is_doc_file(&path) {
             let relative = path.strip_prefix(root).unwrap_or(&path);
             found.push(relative.to_path_buf());
         }
@@ -959,7 +1058,7 @@ fn skipped_directory_may_hold_docs(directory: &Path, budget: &mut usize) -> bool
             if skipped_directory_may_hold_docs(&path, budget) {
                 return true;
             }
-        } else if is_doc_file(&path) {
+        } else if metadata.is_file() && is_doc_file(&path) {
             return true;
         }
     }
@@ -1015,6 +1114,13 @@ fn doc_page(root: &Path, relative: &str) -> Result<Option<String>> {
     if !is_listed_doc_path(&relative) || !is_doc_file(&relative) {
         return Ok(None);
     }
+    // The walk never lists a symlink, so the routes must not follow one either:
+    // an in-root link could alias an excluded target or a path the index never
+    // advertises. Refusing every symlink component keeps the index and the
+    // routes in agreement even when the resolved target itself is listed.
+    if has_symlink_component(root, &relative)? {
+        return Ok(None);
+    }
     let path = root.join(&relative);
     let canonical_root = match root.canonicalize() {
         Ok(root) => root,
@@ -1036,12 +1142,18 @@ fn doc_page(root: &Path, relative: &str) -> Result<Option<String>> {
             )))
         }
     };
-    if !resolved.starts_with(&canonical_root) {
+    let Ok(canonical_relative) = resolved.strip_prefix(&canonical_root) else {
+        return Ok(None);
+    };
+    if !is_listed_doc_path(canonical_relative) || !is_doc_file(canonical_relative) {
         return Ok(None);
     }
-    let file = match fs::File::open(&resolved) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+    // Open with `O_NONBLOCK` and check the opened descriptor rather than the
+    // path: a FIFO, socket or device swapped in after any `stat` must not block
+    // `open` indefinitely, and only a regular file is a document route.
+    let file = match open_regular_file(&resolved) {
+        Ok(OpenedFile::Regular(file)) => file,
+        Ok(OpenedFile::NotFound | OpenedFile::NotRegular) => return Ok(None),
         Err(error) => {
             return Err(Error::Io(format!(
                 "could not read {}: {error}",
@@ -1062,13 +1174,128 @@ fn doc_page(root: &Path, relative: &str) -> Result<Option<String>> {
     )))
 }
 
+/// Whether any component of `relative` under `root` is a symlink.
+///
+/// Uses `symlink_metadata` on every prefix so an intermediate symlinked
+/// directory is refused before the walk descends through it. A missing path is
+/// not a symlink: the caller reports it as a 404 through its own lookup.
+fn has_symlink_component(root: &Path, relative: &Path) -> Result<bool> {
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Ok(true);
+        };
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Ok(true);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(Error::Io(format!(
+                    "could not inspect {}: {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The result of opening a documentation file with a non-blocking, descriptor-
+/// checked open.
+enum OpenedFile {
+    Regular(fs::File),
+    NotFound,
+    NotRegular,
+}
+
+/// Opens `path` read-only without blocking on a FIFO, then requires the opened
+/// descriptor itself to be a regular file.
+///
+/// The descriptor check closes the swap window between looking at a path and
+/// opening it: a non-regular file that replaced the path is rejected and its
+/// descriptor is dropped instead of being read from.
+fn open_regular_file(path: &Path) -> io::Result<OpenedFile> {
+    open_regular_file_with(path, open_nonblocking_read)
+}
+
+fn open_regular_file_with<Open>(path: &Path, open: Open) -> io::Result<OpenedFile>
+where
+    Open: FnOnce(&Path) -> io::Result<fs::File>,
+{
+    let file = match open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(OpenedFile::NotFound),
+        Err(error) => return Err(error),
+    };
+    if !descriptor_is_regular(&file)? {
+        return Ok(OpenedFile::NotRegular);
+    }
+    Ok(OpenedFile::Regular(file))
+}
+
+/// Opens a path non-blocking and close-on-exec.
+///
+/// `O_NONBLOCK` makes opening a FIFO return immediately when no writer exists
+/// rather than pinning the request thread; the descriptor check that follows
+/// then rejects it. `O_CLOEXEC` keeps the descriptor out of any child process
+/// the server might start.
+fn open_nonblocking_read(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    options.open(path)
+}
+
+/// Whether the opened descriptor is a regular file.
+#[cfg(unix)]
+fn descriptor_is_regular(file: &fs::File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the descriptor belongs to `file` for the whole call and `stat`
+    // points to a correctly sized, writable `libc::stat`.
+    let result = unsafe { libc::fstat(file.as_raw_fd(), stat.as_mut_ptr()) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fstat` returned 0, so it initialized the whole `stat`.
+    let stat = unsafe { stat.assume_init() };
+    Ok(stat.st_mode & libc::S_IFMT == libc::S_IFREG)
+}
+
+/// Whether the opened descriptor is a regular file.
+#[cfg(not(unix))]
+fn descriptor_is_regular(file: &fs::File) -> io::Result<bool> {
+    Ok(file.metadata()?.is_file())
+}
+
 /// Rejects anything but a plain relative path: no root, no `..`, no `.`
-/// segment, no prefix.
+/// segment, no prefix, and no control characters (including NUL).
+///
+/// A NUL byte passed through to `canonicalize`/`open` is rejected by the OS as
+/// an invalid argument, which would turn a malformed client request into a
+/// server-side `IoError` and a 500 page. Control bytes never name a legitimate
+/// documented source file, so rejecting them here turns the route into a 404
+/// before the filesystem is touched.
 fn safe_relative(target: &str) -> Option<PathBuf> {
     let mut relative = PathBuf::new();
     for component in Path::new(target).components() {
         match component {
-            Component::Normal(part) => relative.push(part),
+            Component::Normal(part) => {
+                let name = part.to_str()?;
+                if name.chars().any(char::is_control) {
+                    return None;
+                }
+                relative.push(part);
+            }
             Component::CurDir
             | Component::ParentDir
             | Component::RootDir
@@ -1100,12 +1327,7 @@ fn playground_json(root: &Path) -> Result<String> {
     let mut first = true;
     for file in doc_files(root)? {
         let path = root.join(&file);
-        let opened = fs::File::open(&path).map_err(|error| {
-            Error::Io(format!(
-                "could not read the example {}: {error}",
-                path.display()
-            ))
-        })?;
+        let opened = open_doc_example(&path)?;
         let source = read_doc_source(opened, &path, MAX_DOC_BYTES)?;
         // The bridge is one response built from every file, so the per-file cap
         // alone would still let 512 × `MAX_DOC_BYTES` be assembled here. The
@@ -1130,6 +1352,40 @@ fn playground_json(root: &Path) -> Result<String> {
     }
     bridge.push_str(suffix);
     Ok(bridge)
+}
+
+/// Opens one example listed for the playground bridge, refusing a path whose
+/// opened descriptor is not a regular file.
+///
+/// The walk skips FIFOs, sockets and devices, but a listed path can be swapped
+/// between the walk and this open. Opening with `O_NONBLOCK` and inspecting
+/// the opened descriptor means a non-regular file is a named `IoError` instead
+/// of a read that could block forever.
+fn open_doc_example(path: &Path) -> Result<fs::File> {
+    open_doc_example_with(path, open_nonblocking_read)
+}
+
+fn open_doc_example_with<Open>(path: &Path, open: Open) -> Result<fs::File>
+where
+    Open: FnOnce(&Path) -> io::Result<fs::File>,
+{
+    let opened = open_regular_file_with(path, open).map_err(|error| {
+        Error::Io(format!(
+            "could not read the example {}: {error}",
+            path.display()
+        ))
+    })?;
+    match opened {
+        OpenedFile::Regular(file) => Ok(file),
+        OpenedFile::NotFound => Err(Error::Io(format!(
+            "could not read the example {}: no such file",
+            path.display()
+        ))),
+        OpenedFile::NotRegular => Err(Error::Io(format!(
+            "the example {} is not a regular file",
+            path.display()
+        ))),
+    }
 }
 
 /// Reads one documented source file, refusing anything above `cap` bytes.
@@ -1314,12 +1570,52 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{BufRead, Cursor, Read};
 
     /// The in-memory test reader has no socket to re-arm: its reads cannot
     /// block, so arming is a no-op. The deadline itself is still enforced by
     /// `read_line_capped`.
     impl DeadlineRead for Cursor<Vec<u8>> {
+        fn arm(&mut self, _deadline: Instant) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A reader that yields one unterminated prefix, then fails with the
+    /// timeout a socket read past the deadline returns.
+    struct TimeoutAfterFirstRead {
+        prefix: Option<Vec<u8>>,
+    }
+
+    impl Read for TimeoutAfterFirstRead {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let available = self.fill_buf()?;
+            let take = available.len().min(buffer.len());
+            buffer[..take].copy_from_slice(&available[..take]);
+            self.consume(take);
+            Ok(take)
+        }
+    }
+
+    impl BufRead for TimeoutAfterFirstRead {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            match self.prefix.as_deref() {
+                Some(bytes) if !bytes.is_empty() => Ok(bytes),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the request took longer than the per-request deadline",
+                )),
+            }
+        }
+
+        fn consume(&mut self, amount: usize) {
+            if let Some(bytes) = self.prefix.as_mut() {
+                bytes.drain(..amount.min(bytes.len()));
+            }
+        }
+    }
+
+    impl DeadlineRead for TimeoutAfterFirstRead {
         fn arm(&mut self, _deadline: Instant) -> io::Result<()> {
             Ok(())
         }
@@ -1372,6 +1668,41 @@ mod tests {
     }
 
     #[test]
+    fn edge_read_line_capped_keeps_the_method_when_a_timeout_interrupts_the_line() {
+        let mut reader = TimeoutAfterFirstRead {
+            prefix: Some(b"HEAD / HTTP/1.1".to_vec()),
+        };
+        let mut line = String::new();
+        let error = read_line_capped(
+            &mut reader,
+            MAX_LINE,
+            &mut line,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .err()
+        .expect("a timeout mid-line must be refused");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            sniff_head(&line),
+            "a partially received HEAD line must keep its method on a timeout, got: {line:?}"
+        );
+
+        let mut reader = TimeoutAfterFirstRead {
+            prefix: Some(b"HEAD / HTTP/1.1".to_vec()),
+        };
+        match read_request_head(&mut reader, Instant::now() + Duration::from_secs(5)) {
+            RequestHead::Unreadable { error, head_only } => {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                assert!(
+                    head_only,
+                    "a timed-out partial HEAD request must be answered without a body"
+                );
+            }
+            _ => panic!("a read that times out mid-line must be an unreadable request"),
+        }
+    }
+
+    #[test]
     fn read_line_capped_accepts_a_line_before_the_deadline() {
         let mut reader = Cursor::new(b"GET / HTTP/1.1\r\n".to_vec());
         let mut line = String::new();
@@ -1411,6 +1742,151 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_doc_files_stops_at_the_entry_scan_budget() {
+        let root = scratch("walk_entry_cap");
+        // Far more non-documentation entries than the scan budget: an
+        // unbounded walk would read and sort every one of them and still
+        // report the tree complete.
+        for index in 0..MAX_WALK_ENTRIES * 2 {
+            fs::write(
+                root.join(format!("note{index:05}.txt")),
+                "not documentation\n",
+            )
+            .expect("write a non-documentation file");
+        }
+
+        let tree = doc_tree(&root).expect("the capped walk must still answer");
+        assert!(
+            tree.files.is_empty(),
+            "no documented file exists under the root, got: {:?}",
+            tree.files
+        );
+        assert!(
+            tree.truncated,
+            "a directory past MAX_WALK_ENTRIES must mark the listing truncated"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_open_doc_example_refuses_a_non_regular_file() {
+        let root = scratch("non_regular_example");
+        let example = root.join("example.rb");
+        fs::create_dir(&example).expect("create a non-regular fixture at the example path");
+        let error = open_doc_example(&example)
+            .expect_err("a non-regular example must be refused after its descriptor is inspected");
+        assert_eq!(
+            error.label(),
+            "IoError",
+            "a non-regular example is an Io failure, got: {error}"
+        );
+        assert!(
+            error.to_string().contains(&example.display().to_string()),
+            "the non-regular error must name the example path:\n{error}"
+        );
+        #[cfg(unix)]
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "the descriptor check must reject a directory opened as an example:\n{error}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edge_open_doc_example_rejects_a_fifo_swapped_after_the_walk() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = scratch("swapped_fifo_example");
+        let example = root.join("example.rb");
+        fs::write(&example, "constant A to 1\n").expect("write a listed example");
+        assert!(
+            doc_files(&root)
+                .expect("walk the root")
+                .contains(&PathBuf::from("example.rb")),
+            "the fixture must be listed before the swap"
+        );
+        fs::remove_file(&example).expect("remove the listed example");
+        let fifo_path = std::ffi::CString::new(example.as_os_str().as_bytes())
+            .expect("the FIFO path has no NUL");
+        // SAFETY: `fifo_path` is a valid NUL-terminated path and `mkfifo` only
+        // creates the named FIFO at the example's former path.
+        let created = unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600 as libc::mode_t) };
+        assert_eq!(
+            created,
+            0,
+            "the fixture must swap the example for a FIFO: {}",
+            io::Error::last_os_error()
+        );
+
+        let started = Instant::now();
+        let error = open_doc_example(&example)
+            .expect_err("a FIFO swapped in after the walk must be refused, not opened");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "opening a swapped-in FIFO must not block the request thread, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            error.label(),
+            "IoError",
+            "a swapped-in FIFO is an Io failure, got: {error}"
+        );
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "the descriptor check must name the non-regular failure:\n{error}"
+        );
+        assert!(
+            error.to_string().contains(&example.display().to_string()),
+            "the non-regular error must name the example path:\n{error}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn edge_read_request_head_refuses_an_overlong_header_line() {
+        let mut bytes = b"GET / HTTP/1.1\r\nX: ".to_vec();
+        bytes.extend(std::iter::repeat_n(b'a', MAX_LINE));
+        bytes.extend_from_slice(b"\r\nHost: localhost\r\n\r\n");
+        let mut reader = Cursor::new(bytes);
+        match read_request_head(&mut reader, Instant::now() + Duration::from_secs(5)) {
+            RequestHead::HeadersTooLarge { head_only } => {
+                assert!(!head_only, "a GET request is not answered body-less")
+            }
+            _ => panic!("an overlong header line must be refused, not served"),
+        }
+    }
+
+    #[test]
+    fn edge_read_request_head_refuses_more_headers_than_the_cap() {
+        let mut request = String::from("GET / HTTP/1.1\r\n");
+        for index in 0..=MAX_HEADERS {
+            request.push_str(&format!("X-{index}: value\r\n"));
+        }
+        request.push_str("\r\n");
+        let mut reader = Cursor::new(request.into_bytes());
+        match read_request_head(&mut reader, Instant::now() + Duration::from_secs(5)) {
+            RequestHead::HeadersTooLarge { .. } => {}
+            _ => panic!("more than MAX_HEADERS header lines must be refused"),
+        }
+
+        // Exactly MAX_HEADERS headers followed by the blank terminator is the
+        // boundary that must still be served.
+        let mut boundary = String::from("GET / HTTP/1.1\r\n");
+        for index in 0..MAX_HEADERS {
+            boundary.push_str(&format!("X-{index}: value\r\n"));
+        }
+        boundary.push_str("\r\n");
+        let mut reader = Cursor::new(boundary.into_bytes());
+        match read_request_head(&mut reader, Instant::now() + Duration::from_secs(5)) {
+            RequestHead::Line(line) => assert_eq!(line, "GET / HTTP/1.1\r\n"),
+            _ => panic!("exactly MAX_HEADERS header lines must still be accepted"),
+        }
     }
 
     #[test]

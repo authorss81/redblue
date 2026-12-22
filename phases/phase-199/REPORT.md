@@ -20,14 +20,15 @@ playground bridge export did not exist.
 
 | File | Lines | What |
 |---|---|---|
-| src/doc_server.rs | +1717 | new `DocServer`: binds `127.0.0.1:<port>` (0 = ephemeral), serves `/`, `/doc/<path>.html`, `/playground.json`, `/playground`, 404/405/400/408/414/500 responses, bounded line reader with a per-request deadline re-armed before every read, whole-request `DeadlineRead` socket deadline, percent decoding, named `IoError` for bad roots and unreadable directories/examples, canonical root containment and symlink skipping, polled non-blocking accept loop that records fatal listener failures for `shutdown()`/CLI reporting, per-connection request threads capped at `MAX_CONNECTIONS` (16) with a tested 503 refusal past the cap, idempotent `shutdown()` + `Drop` that does not wait for stalled requests, file/depth caps with the depth and file truncation marked in the index and a shared bounded probe past the depth limit (unreadable deep directories conservatively mark truncation), `MAX_DOC_BYTES` per-file and `MAX_BRIDGE_BYTES` per-bridge read caps (named `IoError`/500 instead of an unbounded allocation, measured over the JSON-escaped bridge bytes), non-UTF-8 file names skipped and excluded `target`/`node_modules`/hidden paths refused by `/doc/` so the index and the routes agree, `HEAD` body suppression on the 414 and read-error answers as well as the 200s, `Allow: GET, HEAD` on 405, 400/408 answers for unreadable request lines (naming the transport kind, not a spurious UTF-8 mistake) and timed-out reads, and unit tests for the line reader, the file cap, the unreadable directory, the deep probe budget, the excluded-path predicate, the escaped bridge budget and the body-less `HEAD` answers |
+| src/doc_server.rs | +1891 | new `DocServer`: binds `127.0.0.1:<port>` (0 = ephemeral), serves `/`, `/doc/<path>.html`, `/playground.json`, `/playground`, 404/405/400/408/414/431/500 responses, bounded line reader with a per-request deadline re-armed before every read, whole-request `DeadlineRead` socket deadline, percent decoding, named `IoError` for bad roots and unreadable directories/examples, canonical root containment with every `/doc/` symlink component refused and the canonical relative path re-checked against the excluded-path predicate so routes agree with the index's symlink-free walk, `O_NONBLOCK`/`O_CLOEXEC` opens with descriptor-level `fstat` `S_ISREG` checks for both `/doc/` pages and playground examples (a swapped-in FIFO/socket/device is rejected without blocking), polled non-blocking accept loop that records fatal listener failures for `shutdown()`/CLI reporting, per-connection request threads capped at `MAX_CONNECTIONS` (16) with a tested 503 refusal past the cap, idempotent `shutdown()` + `Drop` that does not wait for stalled requests, file/depth/entry-scan caps (`MAX_DOC_FILES`, `MAX_DEPTH`, `MAX_WALK_ENTRIES` shared across the whole walk, so a huge directory stops reading `read_dir` before materializing every entry) with truncation marked in the index and a shared bounded probe past the depth limit (unreadable deep directories conservatively mark truncation), control characters (including NUL) refused in `/doc/` paths before touching the filesystem so malformed requests are 404 rather than a 500 `IoError`, `MAX_DOC_BYTES` per-file and `MAX_BRIDGE_BYTES` per-bridge read caps (named `IoError`/500 instead of an unbounded allocation, measured over the JSON-escaped bridge bytes), non-UTF-8 file names skipped and excluded `target`/`node_modules`/hidden paths refused by `/doc/` so the index and the routes agree, overlong header lines and requests past the 100-header cap refused with 431 instead of serving with the rest of the header block unread, `HEAD` body suppression on the 414 and read-error answers as well as the 200s (the lossy line prefix is retained on timeout/transport errors too, so a partially received `HEAD` line keeps its method), `Allow: GET, HEAD` on 405, 400/408 answers for unreadable request lines (naming the transport kind, not a spurious UTF-8 mistake) and timed-out reads, and unit tests for the line reader, the file cap, the entry-scan cap, the unreadable directory, the non-regular example guard and swapped-in FIFO descriptor check, the header-line/header-count caps, the deep probe budget, the excluded-path predicate, the escaped bridge budget and the body-less `HEAD` answers |
 | src/lib.rs | +70 | `pub mod doc_server;`, `rb doc --serve [--root <dir>] [--port <n>]` arm + `doc_serve_args` parser before the `3` arm, CLI polls the accept loop failure instead of parking on a dead listener, `rb help` lists the server usage |
-| tests/doc_server_test.rs | +1289 | 34 integration tests (library API and CLI binary), including HTML escaping, nested subdirectory routing, the file cap, the depth truncation marker (and a doc-free deep directory that is not falsely marked truncated), the 503 connection cap and its recovery, `failed_requests()` on a client that disconnects mid-response, the per-file byte cap and the bridge byte budget on both raw and JSON-escaped sizes, excluded-path 404s, `HEAD` on 414/400, non-UTF-8 file names, silent-connection concurrency, raw invalid-UTF-8 request lines, unreadable bridge examples, and playground asset hygiene |
+| tests/doc_server_test.rs | +1375 | integration tests (library API and CLI binary), including HTML escaping, nested subdirectory routing, the file cap, the depth truncation marker (and a doc-free deep directory that is not falsely marked truncated), the 503 connection cap and its recovery, `failed_requests()` on a client that disconnects mid-response, the per-file byte cap and the bridge byte budget on both raw and JSON-escaped sizes, excluded-path 404s, internal-symlink 404s (including links to excluded targets and a symlinked directory), overlong-header/too-many-header 431s, `HEAD` on 414/400 and a timed-out partial `HEAD` line, non-regular FIFO 404s, non-UTF-8 file names, silent-connection concurrency, raw invalid-UTF-8 request lines, unreadable bridge examples, and playground asset hygiene |
 
 ## Tests added
 
-`tests/doc_server_test.rs` (`cargo test --test doc_server_test`: 34 passed, 0 failed)
-plus 15 unit tests in `src/doc_server.rs` (`cargo test --lib`: 981 passed, 0 failed):
+The new doc server tests live in `tests/doc_server_test.rs` (integration tests)
+and `src/doc_server.rs` (unit tests); the exact local gate counts are in the
+Gates table below.
 
 | Test | Edge class covered |
 |---|---|
@@ -42,6 +43,15 @@ plus 15 unit tests in `src/doc_server.rs` (`cargo test --lib`: 981 passed, 0 fai
 | edge_doc_server_serves_documented_file_in_subdirectory | nesting — `sub/mod.rb` is listed with its relative link and served at `/doc/sub/mod.rb.html` |
 | edge_doc_server_head_requests_omit_the_body | boundary — HEAD has same status and Content-Length but no body |
 | edge_doc_server_head_failures_omit_the_body | boundary — HEAD on a 414 overlong line and a 400 unreadable line carries no body |
+| edge_doc_server_head_timeout_omits_the_body | resource / boundary — a `HEAD / HTTP/1.1` line sent without a newline that hits the request deadline is answered 408 with no body |
+| edge_doc_server_non_regular_files_are_not_served | type/resource boundary — a FIFO named `pipe.rb` is not listed, `/doc/pipe.rb.html` is 404, and `/playground.json` does not open it |
+| edge_doc_server_internal_symlinks_are_404 | path containment / consistency — in-root links to listed, hidden, excluded and directory targets are not listed and their routes are 404 while genuine files still serve |
+| edge_doc_server_overlong_header_line_is_431 | malformed/resource input — >8KB header line is refused with 431 and the server still serves |
+| edge_doc_server_too_many_headers_is_431 | resource cap — more than 100 header lines is refused with 431 and the server still serves |
+| edge_open_doc_example_refuses_a_non_regular_file | type/failure channel — a directory at an example path is rejected by the descriptor check as a named `IoError` |
+| edge_open_doc_example_rejects_a_fifo_swapped_after_the_walk | swap-window / resource boundary — a listed regular example swapped for a FIFO opens non-blocking and is rejected by `fstat`, never blocking |
+| edge_read_request_head_refuses_an_overlong_header_line | malformed/resource input — an over-`MAX_LINE` header line returns `HeadersTooLarge`, not `Line` |
+| edge_read_request_head_refuses_more_headers_than_the_cap | resource cap — 101 headers return `HeadersTooLarge` while exactly 100 plus the blank terminator still returns `Line` |
 | edge_doc_server_overlong_request_line_is_414 | out_of_bounds / resource — >8KB request line bounded and answered 414 |
 | edge_doc_server_invalid_utf8_path_is_400 | malformed input — `%FF` path is 400 with a named error |
 | edge_doc_server_invalid_utf8_request_line_is_400 | malformed input — raw non-UTF-8 byte in the request line is answered 400 instead of dropped |
@@ -63,7 +73,11 @@ plus 15 unit tests in `src/doc_server.rs` (`cargo test --lib`: 981 passed, 0 fai
 | read_line_capped_accepts_a_line_before_the_deadline | boundary — a line within the deadline still reads normally |
 | edge_read_line_capped_keeps_the_method_of_an_overlong_line | boundary — the retained prefix of a `TooLong` line still names its method, bounded by `MAX_LINE + 1` (including after lossy U+FFFD expansion for invalid bytes) |
 | edge_read_line_capped_bounds_an_overlong_invalid_utf8_line | boundary — invalid bytes expand to U+FFFD but the retained prefix stays within `MAX_LINE + 1` on a character boundary |
+| edge_read_line_capped_keeps_the_method_when_a_timeout_interrupts_the_line | failure channel / boundary — a timeout after a partial `HEAD` line keeps the lossy prefix and marks the request body-less |
 | edge_doc_files_stops_at_the_file_cap | resource cap — `doc_files` returns exactly `MAX_DOC_FILES` of 513 sorted files, keeping the first ones |
+| edge_doc_files_stops_at_the_entry_scan_budget | resource cap — a directory with twice `MAX_WALK_ENTRIES` non-doc entries stops scanning and marks the tree truncated |
+| edge_doc_server_control_bytes_in_doc_path_are_404 | malformed input — `%00` and `%0A` in `/doc/` paths are a clean 404 before the filesystem is touched, with no leaked `IoError` or failed request |
+| edge_open_doc_example_refuses_a_non_regular_file | type/failure channel — a non-regular example path is rejected by the opened-descriptor check as a named `IoError` |
 | edge_doc_files_reports_an_unreadable_directory | permission-class error channel — an unreadable directory is a named `IoError`, not a silently shorter index |
 | edge_request_timeout_is_answered_with_a_408 | malformed/resource input — a timed-out read is answered 408, not dropped |
 | edge_unreadable_request_line_is_answered_with_a_400 | malformed input — an unreadable request line is answered 400, not dropped |
@@ -84,8 +98,10 @@ plus 15 unit tests in `src/doc_server.rs` (`cargo test --lib`: 981 passed, 0 fai
 Edge-case matrix rows:
 
 - **nesting_recursion** — directory nesting is walked with a depth bound
-  (`MAX_DEPTH = 12`) and a file cap (`MAX_DOC_FILES = 512`). Both bounds are
-  tested on both sides (`edge_doc_files_stops_at_the_file_cap`,
+  (`MAX_DEPTH = 12`), a file cap (`MAX_DOC_FILES = 512`) and a shared
+  entry-scan cap (`MAX_WALK_ENTRIES = 1024`). The bounds are tested
+  (`edge_doc_files_stops_at_the_file_cap`,
+  `edge_doc_files_stops_at_the_entry_scan_budget`,
   `edge_doc_server_file_cap_truncates`,
   `edge_doc_server_depth_limit_is_reported_in_the_index`).
 - **duplicate_missing_keys** — the server has no keyed collection; missing
@@ -111,9 +127,9 @@ Edge-case matrix rows:
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 981 passed, 0 failed |
 | cargo test --test doc_test | 20 passed, 0 failed |
-| cargo test --test doc_server_test | 34 passed, 0 failed |
+| cargo test --test doc_server_test | 40 passed, 0 failed |
+| cargo test --lib | 987 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-199" | PREFLIGHT CLEAN |
 
 `cargo test --all-targets` was not run locally per AGENTS.md section 9 (the
@@ -158,3 +174,11 @@ full suite runs in the gate).
 - Embedded Redblue execution inside the browser remains the existing `wasm/`
   target's responsibility; the bridge (`/playground.json`) exports the runtime
   name and example sources it consumes.
+- An unrelated REPL defect surfaced during the resumed gate: rustyline's
+  temporary process-wide umask can race with `EditSource::save` creating a
+  first-run history directory, leaving it mode `0600` so the history write
+  fails with `PermissionDenied`. The attempted `src/repl/editor.rs` workaround
+  was reverted to keep this phase within the doc-server scope; the defect and
+  its required remediation (including the pre-existing `0o500` directory
+  invariant test) are recorded in `phases/phase-199/FINDINGS.md` §1 and as
+  `F-199-01` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.

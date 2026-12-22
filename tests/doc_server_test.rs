@@ -389,6 +389,42 @@ fn edge_doc_server_invalid_utf8_path_is_400() {
     server.shutdown().expect("shut the server down");
 }
 
+#[test]
+fn edge_doc_server_control_bytes_in_doc_path_are_404() {
+    let _serial = server_lock();
+    let root = scratch("control_paths");
+    std::fs::write(root.join("hello.rb"), "constant H to 1\n")
+        .expect("write a documented source file");
+    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
+    let address = server.address();
+
+    for route in [
+        "/doc/%00.rb.html",
+        "/doc/hello%00.rb.html",
+        "/doc/hello%0A.rb.html",
+    ] {
+        let (status, _, body) = request(address, "GET", route);
+        assert_eq!(
+            status, 404,
+            "a control byte in {route} must be a 404, not a 500:\n{body}"
+        );
+        assert!(
+            !body.contains("Doc error"),
+            "a malformed path must not leak a filesystem error for {route}:\n{body}"
+        );
+    }
+    assert_eq!(
+        server.failed_requests(),
+        0,
+        "rejecting a malformed path is a clean 404, not a failed request"
+    );
+
+    let (status, _, _) = request(address, "GET", "/doc/hello.rb.html");
+    assert_eq!(status, 200, "an ordinary doc route must still be served");
+
+    server.shutdown().expect("shut the server down");
+}
+
 #[cfg(unix)]
 #[test]
 fn edge_doc_server_symlinks_outside_root_are_404() {
@@ -1066,6 +1102,92 @@ fn edge_doc_server_bridge_budget_is_bounded() {
     server.shutdown().expect("shut the server down");
 }
 
+#[cfg(unix)]
+#[test]
+fn edge_doc_server_non_regular_files_are_not_served() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let _serial = server_lock();
+    let root = scratch("fifo_root");
+    let fifo = root.join("pipe.rb");
+    let fifo_path =
+        std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("the FIFO path has no NUL");
+    // SAFETY: `fifo_path` is a valid NUL-terminated path and `mkfifo` only
+    // creates the named FIFO.
+    let created = unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600 as libc::mode_t) };
+    assert_eq!(
+        created,
+        0,
+        "the fixture must create a FIFO: {}",
+        std::io::Error::last_os_error()
+    );
+
+    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
+    let address = server.address();
+
+    let (status, _, index) = request(address, "GET", "/");
+    assert_eq!(status, 200, "the index must still be served");
+    assert!(
+        !index.contains("pipe.rb"),
+        "a FIFO must not be listed as documentation:\n{index}"
+    );
+
+    let (status, _, _) = request(address, "GET", "/doc/pipe.rb.html");
+    assert_eq!(
+        status, 404,
+        "a FIFO named like a source file must be a 404, not a blocked open"
+    );
+
+    let (status, _, bridge) = request(address, "GET", "/playground.json");
+    assert_eq!(status, 200, "the bridge must skip non-regular files");
+    assert!(
+        !bridge.contains("pipe.rb"),
+        "the bridge must not open a FIFO example:\n{bridge}"
+    );
+
+    server.shutdown().expect("shut the server down");
+    std::fs::remove_file(&fifo).expect("remove the FIFO fixture");
+}
+
+#[test]
+fn edge_doc_server_head_timeout_omits_the_body() {
+    let _serial = server_lock();
+    let root = scratch("head_timeout");
+    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
+    let address = server.address();
+
+    let mut stream = TcpStream::connect(address).expect("connect to the doc server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .expect("set the write timeout");
+    // No newline and no headers: the read blocks until the per-request deadline
+    // expires, after the method token has already arrived.
+    stream
+        .write_all(b"HEAD / HTTP/1.1")
+        .expect("write a partial HEAD request line");
+    stream.flush().expect("flush the partial HEAD request");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read the 408 response");
+    let (head, body) = response
+        .split_once("\r\n\r\n")
+        .expect("the 408 must have a header block");
+    assert!(
+        head.starts_with("HTTP/1.1 408"),
+        "a timed-out partial HEAD request must be a 408:\n{head}"
+    );
+    assert!(
+        body.is_empty(),
+        "a HEAD 408 must not carry a body, got: {body:?}"
+    );
+
+    server.shutdown().expect("shut the server down");
+}
+
 #[test]
 fn edge_doc_server_head_failures_omit_the_body() {
     let _serial = server_lock();
@@ -1246,6 +1368,143 @@ fn edge_doc_server_excluded_directories_are_not_served() {
         );
     }
 
+    server.shutdown().expect("shut the server down");
+}
+
+#[cfg(unix)]
+#[test]
+fn edge_doc_server_internal_symlinks_are_404() {
+    let _serial = server_lock();
+    let root = scratch("internal_symlinks");
+    std::fs::write(root.join("real.rb"), "/// Real.\nconstant R to 1\n")
+        .expect("write the real source file");
+    std::fs::write(root.join(".hidden.rb"), "constant H to 1\n")
+        .expect("write a hidden source file");
+    std::fs::create_dir_all(root.join("target")).expect("create the excluded directory");
+    std::fs::write(root.join("target/gen.rb"), "constant G to 1\n")
+        .expect("write a file inside the excluded directory");
+    std::fs::create_dir_all(root.join("sub")).expect("create the real subdirectory");
+    std::fs::write(root.join("sub/mod.rb"), "constant M to 1\n")
+        .expect("write a file in the real subdirectory");
+    std::os::unix::fs::symlink("real.rb", root.join("alias.rb"))
+        .expect("link a listed file from an unlisted name");
+    std::os::unix::fs::symlink(".hidden.rb", root.join("hidden_alias.rb"))
+        .expect("link an excluded hidden file");
+    std::os::unix::fs::symlink("target/gen.rb", root.join("target_alias.rb"))
+        .expect("link a file under an excluded directory");
+    std::os::unix::fs::symlink("sub", root.join("linked")).expect("link a real directory");
+
+    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
+    let address = server.address();
+
+    let (status, _, index_page) = request(address, "GET", "/");
+    assert_eq!(status, 200, "the index must still be served");
+    assert!(
+        index_page.contains("real.rb") && index_page.contains("sub/mod.rb"),
+        "genuine files must be listed:\n{index_page}"
+    );
+    for name in ["alias.rb", "hidden_alias.rb", "target_alias.rb", "linked"] {
+        assert!(
+            !index_page.contains(name),
+            "a symlink must not be listed as documentation: {name}\n{index_page}"
+        );
+    }
+
+    let (status, _, _) = request(address, "GET", "/doc/real.rb.html");
+    assert_eq!(status, 200, "the real file must still be served");
+
+    for path in [
+        "/doc/alias.rb.html",
+        "/doc/hidden_alias.rb.html",
+        "/doc/target_alias.rb.html",
+        "/doc/linked/mod.rb.html",
+    ] {
+        let (status, _, _) = request(address, "GET", path);
+        assert_eq!(
+            status, 404,
+            "a symlink route the index never lists must not be served at {path}"
+        );
+    }
+
+    server.shutdown().expect("shut the server down");
+}
+
+#[test]
+fn edge_doc_server_overlong_header_line_is_431() {
+    let _serial = server_lock();
+    let root = scratch("long_header");
+    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
+    let address = server.address();
+
+    let mut stream = TcpStream::connect(address).expect("connect to the doc server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .expect("set the write timeout");
+    let raw_request = format!(
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Big: {}\r\nConnection: close\r\n\r\n",
+        "a".repeat(9 * 1024)
+    );
+    let _ = stream.write_all(raw_request.as_bytes());
+    stream.flush().expect("flush the overlong header");
+
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read the 431 response");
+    assert!(
+        response.starts_with("HTTP/1.1 431"),
+        "an overlong header line must be refused with 431, not served:\n{response}"
+    );
+
+    let (status, _, _) = request(address, "GET", "/");
+    assert_eq!(
+        status, 200,
+        "an overlong header must not stop the server from serving again"
+    );
+    server.shutdown().expect("shut the server down");
+}
+
+#[test]
+fn edge_doc_server_too_many_headers_is_431() {
+    let _serial = server_lock();
+    let root = scratch("many_headers");
+    let mut server = DocServer::start(&root, 0).expect("start the documentation server");
+    let address = server.address();
+
+    let mut stream = TcpStream::connect(address).expect("connect to the doc server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("set the read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .expect("set the write timeout");
+    let mut flood = String::from("GET / HTTP/1.1\r\n");
+    for index in 0..=100 {
+        flood.push_str(&format!("X-{index}: value\r\n"));
+    }
+    flood.push_str("Connection: close\r\n\r\n");
+    stream
+        .write_all(flood.as_bytes())
+        .expect("write the header flood");
+    stream.flush().expect("flush the header flood");
+
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("read the 431 response");
+    assert!(
+        response.starts_with("HTTP/1.1 431"),
+        "more than 100 header lines must be refused with 431, not served:\n{response}"
+    );
+
+    let (status, _, _) = request(address, "GET", "/");
+    assert_eq!(
+        status, 200,
+        "a header flood must not stop the server from serving again"
+    );
     server.shutdown().expect("shut the server down");
 }
 
