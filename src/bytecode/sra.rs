@@ -33,8 +33,9 @@ pub(crate) enum SraAction {
     /// A record literal's `BUILD_RECORD`: pop the field values straight into
     /// scalar slots and push no record.
     BuildRecord { candidate: u32 },
-    /// The `STORE` binding the literal to the candidate name: do nothing.
-    SkipStore,
+    /// The `STORE` binding the literal to the candidate name: mark the
+    /// candidate active and do nothing else.
+    SkipStore { candidate: u32 },
     /// A `LOAD` of the candidate used as the receiver of a field read.
     ReadLoad { candidate: u32 },
     /// The `LOAD_PROPERTY` paired with that read: push the slot value.
@@ -74,9 +75,12 @@ pub(crate) fn analyze(chunk: &Chunk, path: &[u32]) -> Option<Arc<SraPlan>> {
     if !block_allows_sra(current) {
         return None;
     }
+    // A block under a `module` has module-local binding semantics this plan's
+    // global materialisation does not model. Object methods are ordinary
+    // frames with global bindings and do participate.
     if ancestors
         .iter()
-        .any(|block| matches!(block.kind, BlockKind::Module | BlockKind::Object))
+        .any(|block| block.kind == BlockKind::Module)
     {
         return None;
     }
@@ -85,14 +89,20 @@ pub(crate) fn analyze(chunk: &Chunk, path: &[u32]) -> Option<Arc<SraPlan>> {
     }
 
     let code = &current.code;
-    let statement_starts = statement_starts(code);
+    // Most blocks have no record literal at all, and they are entered on every
+    // call. Do not allocate per-instruction analysis storage until there is
+    // something here worth analysing.
+    if !code
+        .iter()
+        .any(|instruction| instruction.opcode == Opcode::BuildRecord)
+    {
+        return None;
+    }
+    let mut starts_cache: Option<Vec<Option<usize>>> = None;
+    let loop_ranges = backward_jump_ranges(code);
 
     let mut candidates: Vec<SraCandidate> = Vec::new();
     let mut all_actions: Vec<Option<SraAction>> = Vec::new();
-    if all_actions.try_reserve(code.len()).is_err() {
-        return None;
-    }
-    all_actions.resize(code.len(), None);
 
     for build_idx in 0..code.len() {
         let instruction = code.get(build_idx)?;
@@ -106,13 +116,20 @@ pub(crate) fn analyze(chunk: &Chunk, path: &[u32]) -> Option<Arc<SraPlan>> {
         if store.opcode != Opcode::Store {
             continue;
         }
-        // A second consecutive `STORE` means this is one value of a multiple
-        // assignment, which has rollback semantics a scalar slot does not
-        // model; leave it on the heap.
-        if code
-            .get(store_idx + 1)
-            .is_some_and(|next| next.opcode == Opcode::Store)
-        {
+        // A `STORE` next to another `STORE` is part of a multiple assignment,
+        // whose rollback semantics a scalar slot does not model. Check both
+        // sides of the store even though a compiled literal always puts
+        // `BUILD_RECORD` before it: a malformed chunk or a future compiler can
+        // put a run entry there, and a multi-target literal must stay on the
+        // heap so a refused sibling store rolls it back.
+        let joins_store_run = store_idx
+            .checked_sub(1)
+            .and_then(|index| code.get(index))
+            .is_some_and(|previous| previous.opcode == Opcode::Store)
+            || code
+                .get(store_idx + 1)
+                .is_some_and(|next| next.opcode == Opcode::Store);
+        if joins_store_run {
             continue;
         }
         let Some(name) = constant_text(&chunk.constants, store.arg) else {
@@ -133,13 +150,6 @@ pub(crate) fn analyze(chunk: &Chunk, path: &[u32]) -> Option<Arc<SraPlan>> {
         else {
             continue;
         };
-        if pair_count == 0 {
-            // `record_literal` returns no keys for an empty literal; that is
-            // still a valid literal with an empty pair list.
-            if instruction.arg != 0 {
-                continue;
-            }
-        }
 
         // A jump into the literal's instructions would arrive without the
         // stack shape the plan assumes.
@@ -213,8 +223,13 @@ pub(crate) fn analyze(chunk: &Chunk, path: &[u32]) -> Option<Arc<SraPlan>> {
                 candidate: candidate_index,
             },
             &mut planned,
-        ) || !push_action(store_idx, SraAction::SkipStore, &mut planned)
-        {
+        ) || !push_action(
+            store_idx,
+            SraAction::SkipStore {
+                candidate: candidate_index,
+            },
+            &mut planned,
+        ) {
             continue;
         }
         let mut keys_valid = true;
@@ -254,7 +269,8 @@ pub(crate) fn analyze(chunk: &Chunk, path: &[u32]) -> Option<Arc<SraPlan>> {
                 sites_valid = false;
                 break;
             };
-            let Some(marker) = statement_starts.get(idx).copied().flatten() else {
+            let starts = starts_cache.get_or_insert_with(|| statement_starts(code));
+            let Some(marker) = starts.get(idx).copied().flatten() else {
                 sites_valid = false;
                 break;
             };
@@ -365,6 +381,28 @@ pub(crate) fn analyze(chunk: &Chunk, path: &[u32]) -> Option<Arc<SraPlan>> {
         if !sites_valid {
             continue;
         }
+        // A jump straight to any intercepted instruction (for example a
+        // `ReadProperty` without its paired `ReadLoad`) would enter with the
+        // wrong stack shape. Reject every planned action offset, not only the
+        // literal region checked above.
+        if has_jump_to_planned(code, &planned) {
+            continue;
+        }
+        // A property access inside a loop that does not also contain the
+        // literal is a hot field site on a record created outside that loop,
+        // not a per-turn temporary record. Intercepting it would save no
+        // allocation and would bypass the inline cache for the hot read, so
+        // leave the binding on the heap.
+        let crosses_loop_boundary = planned.iter().any(|(index, _)| {
+            loop_ranges.iter().any(|&(top, back_edge)| {
+                *index >= top
+                    && *index <= back_edge
+                    && !(build_idx >= top && build_idx <= back_edge)
+            })
+        });
+        if crosses_loop_boundary {
+            continue;
+        }
 
         // A name used anywhere in another block could be read from a closure or
         // another function. That includes a closure written inside a branch
@@ -395,6 +433,14 @@ pub(crate) fn analyze(chunk: &Chunk, path: &[u32]) -> Option<Arc<SraPlan>> {
 
         // Merge the candidate's actions; a conflict means the bytecode is not
         // something this analysis understands, so leave the whole block alone.
+        // Only allocate the per-instruction action table once a candidate has
+        // survived every eligibility check.
+        if all_actions.len() != code.len() {
+            if all_actions.try_reserve(code.len()).is_err() {
+                return None;
+            }
+            all_actions.resize(code.len(), None);
+        }
         if planned
             .iter()
             .any(|(index, _)| all_actions.get(*index).is_some_and(|slot| slot.is_some()))
@@ -585,13 +631,36 @@ fn expression_delta(instruction: Instruction, constants: &[Constant]) -> Option<
     Some(delta)
 }
 
+/// The instruction ranges of the loops in a block, as `(top, back_edge)` pairs.
+fn backward_jump_ranges(code: &[Instruction]) -> Vec<(usize, usize)> {
+    code.iter()
+        .enumerate()
+        .filter_map(|(index, instruction)| {
+            if matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIfFalse)
+                && (instruction.arg as usize) < index
+            {
+                Some((instruction.arg as usize, index))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 fn has_jump_into(code: &[Instruction], start: usize, end: usize) -> bool {
     code.iter().any(|instruction| {
-        matches!(
-            instruction.opcode,
-            Opcode::Jump | Opcode::JumpIfFalse | Opcode::MightFail
-        ) && (instruction.arg as usize) >= start
+        matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIfFalse)
+            && (instruction.arg as usize) >= start
             && (instruction.arg as usize) <= end
+    })
+}
+
+fn has_jump_to_planned(code: &[Instruction], planned: &[(usize, SraAction)]) -> bool {
+    code.iter().any(|instruction| {
+        matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIfFalse)
+            && planned
+                .iter()
+                .any(|(index, _)| *index == instruction.arg as usize)
     })
 }
 

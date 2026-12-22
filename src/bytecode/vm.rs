@@ -40,7 +40,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::bytecode::format::{Block, Chunk, Constant, Instruction};
 use crate::bytecode::opcode::Opcode;
-use crate::bytecode::sra::{self, SraAction, SraPlan, DISCARD_FIELD};
+use crate::bytecode::sra::{self, SraAction, SraCandidate, SraPlan, DISCARD_FIELD};
 use crate::bytecode::{
     END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, STATEMENT_MARKER,
 };
@@ -575,11 +575,22 @@ struct SraFrame {
     states: Vec<SraState>,
 }
 
+/// A block's cached scalar-replacement plan. The chunk is held so its address
+/// cannot be reused by a different chunk while this cache entry is alive.
+struct CachedSraPlan {
+    chunk: Arc<Chunk>,
+    plan: Option<Arc<SraPlan>>,
+}
+
 /// One candidate record's scalar state inside a frame.
 struct SraState {
     /// Whether a literal has run and the scalar slots currently stand for the
     /// binding. Before that, any read uses the ordinary dynamic lookup.
     active: bool,
+    /// Where the active binding lives, resolved when its `STORE` ran. A
+    /// candidate is only activated when that target is a global; this records
+    /// the resolved target so materialisation writes back to the same table.
+    target: StoreTarget,
     /// The field values in the candidate's literal insertion order.
     slots: Vec<Option<Value>>,
 }
@@ -833,6 +844,7 @@ fn builtin_names(profile: stdlib::StdlibProfile) -> &'static HashSet<String> {
 
 /// Where a plain `STORE` lands, so a rolled-back multiple assignment can put
 /// the previous binding back where it came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum StoreTarget {
     Global,
     Local(usize),
@@ -1110,6 +1122,10 @@ pub struct BytecodeVm {
     inline_cache_hits: usize,
     /// How many property reads fell back to the dynamic lookup.
     inline_cache_misses: usize,
+    /// Scalar-replacement plans already analysed this run, cached by chunk
+    /// address and block path. A `None` plan is cached too, so a called block
+    /// without an eligible record literal is not rescanned on every call.
+    sra_plans: HashMap<usize, HashMap<Vec<u32>, CachedSraPlan>>,
 }
 
 impl Default for BytecodeVm {
@@ -1228,6 +1244,7 @@ impl BytecodeVm {
             property_caches: vec![None; INLINE_CACHE_SLOTS],
             inline_cache_hits: 0,
             inline_cache_misses: 0,
+            sra_plans: HashMap::new(),
         }
     }
 
@@ -1410,6 +1427,7 @@ impl BytecodeVm {
         // run used may be gone by now. Nothing learnt from another program is
         // valid here, so the caches start empty and the counters with them.
         self.property_caches.fill(None);
+        self.sra_plans.clear();
         self.inline_cache_hits = 0;
         self.inline_cache_misses = 0;
         self.truncate_locals(1);
@@ -1450,7 +1468,8 @@ impl BytecodeVm {
         self.pins.check_program_language_for(chunk.has_import())?;
 
         let chunk = Arc::new(chunk.clone());
-        self.frames.push(self.frame_for(&chunk, Vec::new()));
+        let frame = self.frame_for(&chunk, Vec::new());
+        self.frames.push(frame);
         // `Exit` is not read here: a `break` in the program's outermost block is
         // refused, so no loop is left for this body to have been written inside.
         let result = self.drive(0).map(|_| ());
@@ -1472,13 +1491,15 @@ impl BytecodeVm {
 
     /// How many `LOAD_PROPERTY` executions the inline caches served since the
     /// last [`BytecodeVm::run`] began, for a caller that wants to see a
-    /// repeated field read hit.
+    /// repeated field read hit. Scalar-replaced property reads come from scalar
+    /// slots rather than the inline cache and are not counted.
     pub fn inline_cache_hits(&self) -> usize {
         self.inline_cache_hits
     }
 
     /// How many `LOAD_PROPERTY` executions fell back to the dynamic field
-    /// lookup since the last [`BytecodeVm::run`] began.
+    /// lookup since the last [`BytecodeVm::run`] began. Scalar-replaced
+    /// property reads are not counted.
     pub fn inline_cache_misses(&self) -> usize {
         self.inline_cache_misses
     }
@@ -1525,7 +1546,7 @@ impl BytecodeVm {
 
     /// A frame for `path` of `chunk`, with this VM's current stack heights as
     /// its bases.
-    fn frame_for(&self, chunk: &Arc<Chunk>, path: Vec<u32>) -> Frame {
+    fn frame_for(&mut self, chunk: &Arc<Chunk>, path: Vec<u32>) -> Frame {
         let sites = block_at(chunk, &path).map(loop_sites).unwrap_or_default();
         let sra = self.frame_sra(chunk, &path);
         Frame {
@@ -1551,11 +1572,11 @@ impl BytecodeVm {
     }
 
     /// Builds the scalar-replacement plan and slots for a new frame.
-    fn frame_sra(&self, chunk: &Arc<Chunk>, path: &[u32]) -> Option<SraFrame> {
+    fn frame_sra(&mut self, chunk: &Arc<Chunk>, path: &[u32]) -> Option<SraFrame> {
         if self.module_depth > 0 {
             return None;
         }
-        let plan = sra::analyze(chunk, path)?;
+        let plan = self.sra_plan(chunk, path)?;
         for candidate in &plan.candidates {
             if self.constants.contains(&candidate.name)
                 || self
@@ -1571,10 +1592,35 @@ impl BytecodeVm {
             .iter()
             .map(|candidate| SraState {
                 active: false,
+                target: StoreTarget::None,
                 slots: vec![None; candidate.fields.len()],
             })
             .collect();
         Some(SraFrame { plan, states })
+    }
+
+    /// The scalar-replacement plan for a block, analysed once per run and
+    /// shared by every frame that runs the block.
+    fn sra_plan(&mut self, chunk: &Arc<Chunk>, path: &[u32]) -> Option<Arc<SraPlan>> {
+        let chunk_id = Arc::as_ptr(chunk) as usize;
+        if let Some(cached) = self
+            .sra_plans
+            .get(&chunk_id)
+            .and_then(|plans| plans.get(path))
+        {
+            if Arc::ptr_eq(&cached.chunk, chunk) {
+                return cached.plan.clone();
+            }
+        }
+        let plan = sra::analyze(chunk, path);
+        self.sra_plans.entry(chunk_id).or_default().insert(
+            path.to_vec(),
+            CachedSraPlan {
+                chunk: chunk.clone(),
+                plan: plan.clone(),
+            },
+        );
+        plan
     }
 
     /// `arg` as a chunk-and-path into the block the frame is running.
@@ -2590,8 +2636,7 @@ impl BytecodeVm {
             .and_then(|state| state.slots.get(field as usize));
         match slot {
             Some(Some(value)) => Ok(value.clone()),
-            Some(None) => Ok(Value::Nothing()),
-            None => Err(Error::Runtime(
+            Some(None) | None => Err(Error::Runtime(
                 "bytecode names a scalar-replaced field that does not exist".to_string(),
                 self.span(),
             )),
@@ -2629,9 +2674,75 @@ impl BytecodeVm {
         frame: usize,
     ) -> Result<()> {
         match action {
-            SraAction::SkipKey | SraAction::SkipStore => {
+            SraAction::SkipKey => {
                 self.advance(frame);
                 Ok(())
+            }
+            SraAction::SkipStore { candidate } => {
+                let span = self.span();
+                let plan = match self
+                    .frames
+                    .get(frame)
+                    .and_then(|current| current.sra.as_ref())
+                {
+                    Some(held) => held.plan.clone(),
+                    None => {
+                        return Err(Error::Runtime(
+                            "bytecode lost the scalar replacement for a record binding".to_string(),
+                            span,
+                        ))
+                    }
+                };
+                let Some(candidate_plan) = plan.candidates.get(candidate as usize) else {
+                    return Err(Error::Runtime(
+                        "bytecode names a scalar replacement that does not exist".to_string(),
+                        span,
+                    ));
+                };
+                let name = candidate_plan.name.as_str();
+                let target = self.store_target(frame, name);
+                if matches!(target, StoreTarget::Global) {
+                    let state = self
+                        .frames
+                        .get_mut(frame)
+                        .and_then(|current| current.sra.as_mut())
+                        .and_then(|held| held.states.get_mut(candidate as usize))
+                        .ok_or_else(|| {
+                            Error::Runtime(
+                                "bytecode lost the scalar replacement for a record binding"
+                                    .to_string(),
+                                span,
+                            )
+                        })?;
+                    state.active = true;
+                    state.target = target;
+                    self.advance(frame);
+                    Ok(())
+                } else {
+                    // A local binding created after frame entry (a `for each`
+                    // turn variable) shadows the name this candidate planned to
+                    // publish to globals. Materialise this literal into the
+                    // resolved local target and keep the candidate inactive so
+                    // later reads and writes follow the ordinary heap path.
+                    let record = {
+                        let state = self
+                            .frames
+                            .get_mut(frame)
+                            .and_then(|current| current.sra.as_mut())
+                            .and_then(|held| held.states.get_mut(candidate as usize))
+                            .ok_or_else(|| {
+                                Error::Runtime(
+                                    "bytecode lost the scalar replacement for a record binding"
+                                        .to_string(),
+                                    span,
+                                )
+                            })?;
+                        Self::take_sra_record(candidate_plan, state)
+                    };
+                    self.bind(frame, name, record);
+                    self.advance(frame);
+                    Ok(())
+                }
             }
             SraAction::ReadLoad { candidate } => {
                 if self.sra_is_active(frame, candidate) {
@@ -2720,6 +2831,12 @@ impl BytecodeVm {
                 {
                     self.refuse_constant_rebind(name)?;
                 }
+                // Activation only happens in the `SkipStore` branch when the
+                // resolved target is `Global`, so an active candidate's target
+                // is always `Global`; a literal that runs under a local
+                // iteration-scope shadow is materialised into that local and
+                // stays inactive. There is therefore no stale active binding to
+                // publish before the slots are overwritten.
                 for index in (0..candidate_plan.literal_slots.len()).rev() {
                     let value = self.pop()?;
                     let slot = candidate_plan.literal_slots[index];
@@ -2747,18 +2864,6 @@ impl BytecodeVm {
                     })?;
                     crate::value::note_released_optional(target.replace(value));
                 }
-                let state = self
-                    .frames
-                    .get_mut(frame)
-                    .and_then(|current| current.sra.as_mut())
-                    .and_then(|held| held.states.get_mut(candidate as usize))
-                    .ok_or_else(|| {
-                        Error::Runtime(
-                            "bytecode lost the scalar replacement for a record literal".to_string(),
-                            span,
-                        )
-                    })?;
-                state.active = true;
                 self.advance(frame);
                 Ok(())
             }
@@ -2766,24 +2871,49 @@ impl BytecodeVm {
     }
 
     /// Builds the final record for each active scalar replacement and binds it
-    /// to its global name before the frame's scalars are dropped.
+    /// to the target resolved when its store ran, before the frame's scalars are
+    /// dropped.
     fn materialize_sra(&mut self, frame: &mut Frame) {
         let Some(held) = frame.sra.as_mut() else {
             return;
         };
         let plan = held.plan.clone();
         for (candidate, state) in plan.candidates.iter().zip(held.states.iter_mut()) {
-            if !state.active {
-                continue;
+            self.materialize_sra_candidate(candidate, state);
+        }
+    }
+
+    fn materialize_sra_candidate(&mut self, candidate: &SraCandidate, state: &mut SraState) {
+        if !state.active {
+            return;
+        }
+        let target = state.target;
+        let record = Self::take_sra_record(candidate, state);
+        self.write_sra_record(target, &candidate.name, record);
+    }
+
+    /// Builds a record from a candidate's scalar slots and clears the candidate.
+    fn take_sra_record(candidate: &SraCandidate, state: &mut SraState) -> Value {
+        let mut fields = Fields::new();
+        for (field, slot) in candidate.fields.iter().zip(state.slots.iter_mut()) {
+            let value = slot.take().unwrap_or_else(Value::Nothing);
+            fields.insert(field.clone(), value);
+        }
+        state.active = false;
+        state.target = StoreTarget::None;
+        Value::record(fields)
+    }
+
+    /// Writes a materialised record back to the binding target resolved for it.
+    fn write_sra_record(&mut self, target: StoreTarget, name: &str, record: Value) {
+        match target {
+            StoreTarget::Global => self.set_global(name.to_string(), record),
+            StoreTarget::Local(index) => {
+                if let Some(scope) = self.locals.get_mut(index) {
+                    crate::value::note_released_optional(scope.insert(name.to_string(), record));
+                }
             }
-            let mut fields = Fields::new();
-            for (field, slot) in candidate.fields.iter().zip(state.slots.iter_mut()) {
-                let value = slot.take().unwrap_or_else(Value::Nothing);
-                fields.insert(field.clone(), value);
-            }
-            state.active = false;
-            let record = Value::record(fields);
-            self.set_global(candidate.name.clone(), record);
+            StoreTarget::None => {}
         }
     }
 
@@ -6435,7 +6565,8 @@ mod cycle_collector_tests {
         // until the collection is observable.
         while !collected_mid_run && rounds < 16 {
             rounds += 1;
-            vm.frames.push(vm.frame_for(&chunk, Vec::new()));
+            let frame = vm.frame_for(&chunk, Vec::new());
+            vm.frames.push(frame);
             while !vm.frames.is_empty() {
                 if vm.top_finished() {
                     vm.unwind_frame().expect("the frame should unwind");

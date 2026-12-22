@@ -556,7 +556,9 @@ When executing any optimization phase, the agent must adhere to the following pr
   of allocating a `Fields` map and record handle each time the literal runs.
   Escaping uses (return, list/alias storage, closure mention in any branch,
   unknown/added fields, calls/other blocks) disable the plan and fall back to
-  heap records. Active records are materialized into their global binding when
+  heap records. A property access inside a loop that does not also contain the
+  literal also stays on the heap, so long-lived records keep their inline-cache
+  fast path. Active records are materialized into their global binding when
   the frame finishes, fails, or is unwound.
 * **Hardware**: AMD EPYC 7763 (4 vCPU visible), Linux 7.0.0-1024-azure, x86_64,
   `rustc 1.100.1`, debug test binary.
@@ -571,7 +573,7 @@ When executing any optimization phase, the agent must adhere to the following pr
 * **Bytecode fixed point**: the analysis only plans over existing instructions
   and does not modify codegen or encoded `.rbc` bytes, so serialized bytecode
   and self-host byte-parity are unchanged.
-* **Semantic Invariant**: `tests/phase_187_escape_test.rs` (11 tests) and
+* **Semantic Invariant**: `tests/phase_187_escape_test.rs` (26 tests) and
   `cargo test --lib` (994 passed) are green; escaping records, duplicate keys,
-  field writes, materialization, unicode, nested records, and runtime failures
-  preserve existing record semantics.
+  allocation-counted field-write interception, materialization, unicode,
+  nested records, and runtime failures preserve existing record semantics.
