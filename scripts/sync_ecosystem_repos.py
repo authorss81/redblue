@@ -1034,6 +1034,7 @@ resume_wip_checkpoint() {
     fi
     if [ -n "$scoped_dir" ] && git -C "$TARGET_REPO" cat-file -e "FETCH_HEAD:$scoped_dir" >/dev/null 2>&1; then
         if git -C "$TARGET_REPO" checkout FETCH_HEAD -- "$scoped_dir" >/dev/null 2>&1; then
+            git -C "$TARGET_REPO" show "FETCH_HEAD:.rbops_wip_review_${phase_id}.state" > "$TARGET_REPO/.rbops_wip_review_${phase_id}.state" 2>/dev/null || rm -f "$TARGET_REPO/.rbops_wip_review_${phase_id}.state"
             git -C "$TARGET_REPO" reset -q >/dev/null 2>&1 || true
             log "RESUMED: Restored scoped WIP directory ($scoped_dir) from origin/wip/$phase_id"
             return 0
@@ -1489,34 +1490,57 @@ PY
     local review_clean=0
     local review_failed=0
     local last_rlog=""
+    local wip_review_file="$TARGET_REPO/.rbops_wip_review_${phase_id}.state"
     while [ "$round" -le "$((max_rounds + 1))" ]; do
-        log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
         local rlog="$LOG_DIR/$phase_id.review.$round.log"
         last_rlog="$rlog"
-        : > "$rlog"
-        local review_req="Be fast: inspect only the target's src/ and tests/, make at most 10 tool calls, and reply with findings immediately (no narration). Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): assume the architecture has flaws and act as an adversarial senior reviewer (think like a hacker trying to break it). Actively hunt for architectural loopholes and known historical pitfalls/CVEs from C, Rust, Python, JS, Go, and Ruby that could similarly affect .rbl — check path traversal, injection, DoS/unbounded loops/ReDoS, integer/float overflow & precision, UTF-8 vs byte indexing, module/builtin shadowing, malformed/empty/nil/NaN/unicode inputs, constant-time/crypto safety, aliasing/mutation, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
-        if toolchain_ok; then
-            if ! RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO"; then
-                log "REVIEW_FAILED: Review round $round failed across all models."
+        local used_saved_review=0
+        if [ -s "$wip_review_file" ]; then
+            local saved_round
+            saved_round="$(head -n 1 "$wip_review_file" | sed -n 's/^ROUND=//p' || true)"
+            if [ -n "$saved_round" ] && [ "$saved_round" -ge "$round" ] && [ "$saved_round" -le "$max_rounds" ]; then
+                round="$saved_round"
+                rlog="$LOG_DIR/$phase_id.review.$round.log"
+                last_rlog="$rlog"
+                tail -n +2 "$wip_review_file" > "$rlog"
+                used_saved_review=1
+                log "RESUMED: Using saved review findings from round $round — skipping redundant review and running fix directly!"
+            else
+                rm -f "$wip_review_file"
+            fi
+        fi
+        if [ "$used_saved_review" -eq 0 ]; then
+            log "[REVIEW/FIX ROUND $round/$max_rounds] Auditing $target_name..."
+            : > "$rlog"
+            local review_req="Be fast: inspect only the target's src/ and tests/, make at most 10 tool calls, and reply with findings immediately (no narration). Adversarial hacker/security & edge-case review round $round for '$target_name' ($phase_id): assume the architecture has flaws and act as an adversarial senior reviewer (think like a hacker trying to break it). Actively hunt for architectural loopholes and known historical pitfalls/CVEs from C, Rust, Python, JS, Go, and Ruby that could similarly affect .rbl — check path traversal, injection, DoS/unbounded loops/ReDoS, integer/float overflow & precision, UTF-8 vs byte indexing, module/builtin shadowing, malformed/empty/nil/NaN/unicode inputs, constant-time/crypto safety, aliasing/mutation, error paths, and fake tests. Cite exact file:line for every [BLOCKER]/[MAJOR] fix needed in src/ or tests/; only end with 'VERDICT: CLEAN' if truly production-ready with zero edge-case gaps. If after your audit this target still needs another dedicated hardening slice to reach world-class production quality (even at slice 3+), include a line 'NEEDS_MORE_SLICES: <concise goal for next slice>'."
+            if toolchain_ok; then
+                if ! RBOPS_AGENT_ROLE=review run_agent "$REVIEW_MODELS" "$rlog" "$review_req" --dir "$TARGET_REPO"; then
+                    log "REVIEW_FAILED: Review round $round failed across all models."
+                    review_failed=1
+                    break
+                fi
+            else
+                review_clean=1
+                break
+            fi
+            if grep -q "VERDICT: CLEAN" "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+                rm -f "$wip_review_file"
+                review_clean=1
+                break
+            fi
+            if ! grep -qE '\\[(BLOCKER|CRITICAL|MAJOR)\\]' "$rlog" 2>/dev/null; then
+                log "REVIEW_INVALID: Review round $round produced neither VERDICT: CLEAN nor [BLOCKER]/[CRITICAL]/[MAJOR] findings."
                 review_failed=1
                 break
             fi
-        else
-            review_clean=1
-            break
-        fi
-        if grep -q "VERDICT: CLEAN" "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
-            review_clean=1
-            break
-        fi
-        if ! grep -qE '\\[(BLOCKER|CRITICAL|MAJOR)\\]' "$rlog" 2>/dev/null; then
-            log "REVIEW_INVALID: Review round $round produced neither VERDICT: CLEAN nor [BLOCKER]/[CRITICAL]/[MAJOR] findings."
-            review_failed=1
-            break
-        fi
-        if [ "$round" -gt "$max_rounds" ]; then
-            log "REVIEW_MAX_ROUNDS: Verification-only round $((max_rounds + 1)) still found issues."
-            break
+            if [ "$round" -gt "$max_rounds" ]; then
+                log "REVIEW_MAX_ROUNDS: Verification-only round $((max_rounds + 1)) still found issues."
+                break
+            fi
+            {
+                echo "ROUND=$round"
+                tail -n 60 "$rlog" 2>/dev/null || true
+            } > "$wip_review_file"
         fi
         local before_fp after_fp
         before_fp="$(tree_fingerprint)"
@@ -1532,6 +1556,7 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
             log "REVIEW_NOOP: Fix round $round did not modify any files in $TARGET_REPO — refusing silent pass."
             break
         fi
+        rm -f "$wip_review_file"
         round=$((round + 1))
     done
 
@@ -2029,6 +2054,7 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
                   print(f"::warning::Repaired modules/ path stub from {source}: {entry}")
           PY
             # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
+            rm -f target-repo/.rbops_wip_review_*.state 2>/dev/null || true
             find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {} + 2>/dev/null || true
             git -C target-repo add -A
             if ! git -C target-repo diff --cached --quiet; then
@@ -2113,6 +2139,7 @@ WORKER_DRAIN = r"""      - name: Drain Phase Queue Until Time Budget
                   print(f"::warning::Repaired modules/ path stub from {source}: {entry}")
           PY
             # Force-add test fixtures (e.g. *.tmp, *.log, or files inside fixture .gitignore dirs) so local passing tests never break in clean nightly clones
+            rm -f target-repo/.rbops_wip_review_*.state 2>/dev/null || true
             find target-repo \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec git -C target-repo add -f -- {} + 2>/dev/null || true
             git -C target-repo add -A
             if ! git -C target-repo diff --cached --quiet; then
