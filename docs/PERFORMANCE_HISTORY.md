@@ -545,3 +545,33 @@ When executing any optimization phase, the agent must adhere to the following pr
   base-target/release/rb vm homogeneous3-base.rbc
   cur-target/release/rb  vm homogeneous3-cur.rbc
   ```
+
+### Phase 187: Escape Analysis & Scalar Replacement (SRA)
+* **Optimization Mechanism**: `src/bytecode/sra.rs` analyzes each bytecode block
+  at frame creation for a binding assigned one record literal whose only uses
+  are reads and writes of fields the literal initially has. It emits per-program
+  counter offsets, not new instructions: the VM intercepts the literal's key
+  pushes, `BUILD_RECORD`, `STORE`, and paired `LOAD`/`LOAD_PROPERTY` or
+  `SET_PROPERTY` sites, storing field values in per-frame scalar slots instead
+  of allocating a `Fields` map and record handle each time the literal runs.
+  Escaping uses (return, list/alias storage, closure mention in any branch,
+  unknown/added fields, calls/other blocks) disable the plan and fall back to
+  heap records. Active records are materialized into their global binding when
+  the frame finishes, fails, or is unwound.
+* **Hardware**: AMD EPYC 7763 (4 vCPU visible), Linux 7.0.0-1024-azure, x86_64,
+  `rustc 1.100.1`, debug test binary.
+* **Same-machine allocation control**: counting global allocator around
+  `BytecodeVm::run` for a 200-turn loop (`tests/phase_187_escape_test.rs`):
+  the plain loop allocated 2,839 times; the scalar-replaced record loop
+  allocated 2,868 times (delta +29, one-time frame plan/materialization).
+  Before the change the reproduction recorded 6,673 allocations for the same
+  record loop versus 2,837 for the plain loop (delta +3,836, about 19.2 per
+  turn). Per-turn record allocation overhead is removed; the remaining +29 is
+  a constant one-run setup cost over 200 turns.
+* **Bytecode fixed point**: the analysis only plans over existing instructions
+  and does not modify codegen or encoded `.rbc` bytes, so serialized bytecode
+  and self-host byte-parity are unchanged.
+* **Semantic Invariant**: `tests/phase_187_escape_test.rs` (11 tests) and
+  `cargo test --lib` (994 passed) are green; escaping records, duplicate keys,
+  field writes, materialization, unicode, nested records, and runtime failures
+  preserve existing record semantics.

@@ -40,6 +40,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::bytecode::format::{Block, Chunk, Constant, Instruction};
 use crate::bytecode::opcode::Opcode;
+use crate::bytecode::sra::{self, SraAction, SraPlan, DISCARD_FIELD};
 use crate::bytecode::{
     END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, STATEMENT_MARKER,
 };
@@ -563,6 +564,24 @@ struct Frame {
     /// that started a call and is then abandoned by a failure gives it up with
     /// itself; see [`BytecodeVm::start_list_call`].
     pending_list_call: Option<PendingListCall>,
+    /// Scalar replacement for non-escaping temporary records in this frame's
+    /// block, when the block has at least one eligible binding.
+    sra: Option<SraFrame>,
+}
+
+/// The scalar slots for one frame's scalar-replaced temporary records.
+struct SraFrame {
+    plan: Arc<SraPlan>,
+    states: Vec<SraState>,
+}
+
+/// One candidate record's scalar state inside a frame.
+struct SraState {
+    /// Whether a literal has run and the scalar slots currently stand for the
+    /// binding. Before that, any read uses the ordinary dynamic lookup.
+    active: bool,
+    /// The field values in the candidate's literal insertion order.
+    slots: Vec<Option<Value>>,
 }
 
 /// Which higher-order list call is in progress.
@@ -1508,6 +1527,7 @@ impl BytecodeVm {
     /// its bases.
     fn frame_for(&self, chunk: &Arc<Chunk>, path: Vec<u32>) -> Frame {
         let sites = block_at(chunk, &path).map(loop_sites).unwrap_or_default();
+        let sra = self.frame_sra(chunk, &path);
         Frame {
             chunk: chunk.clone(),
             path,
@@ -1526,7 +1546,35 @@ impl BytecodeVm {
             sites,
             cache: None,
             pending_list_call: None,
+            sra,
         }
+    }
+
+    /// Builds the scalar-replacement plan and slots for a new frame.
+    fn frame_sra(&self, chunk: &Arc<Chunk>, path: &[u32]) -> Option<SraFrame> {
+        if self.module_depth > 0 {
+            return None;
+        }
+        let plan = sra::analyze(chunk, path)?;
+        for candidate in &plan.candidates {
+            if self.constants.contains(&candidate.name)
+                || self
+                    .locals
+                    .iter()
+                    .any(|scope| scope.contains_key(&candidate.name))
+            {
+                return None;
+            }
+        }
+        let states = plan
+            .candidates
+            .iter()
+            .map(|candidate| SraState {
+                active: false,
+                slots: vec![None; candidate.fields.len()],
+            })
+            .collect();
+        Some(SraFrame { plan, states })
     }
 
     /// `arg` as a chunk-and-path into the block the frame is running.
@@ -2255,9 +2303,10 @@ impl BytecodeVm {
     /// program with many `test` blocks notices as a stack that is deeper than its
     /// frames can account for.
     fn unwind_frame(&mut self) -> Result<()> {
-        let Some(frame) = self.frames.pop() else {
+        let Some(mut frame) = self.frames.pop() else {
             return Ok(());
         };
+        self.materialize_sra(&mut frame);
         // A guard is installed and dropped inside one expression, so the frame
         // that installed one is its innermost frame: a guard left pointing at a
         // frame that has finished is unreachable and is dropped here rather than
@@ -2517,6 +2566,227 @@ impl BytecodeVm {
         outcome
     }
 
+    /// The scalar-replacement action at the current instruction, if any.
+    fn sra_action(&self, frame: usize) -> Option<SraAction> {
+        let current = self.frames.get(frame)?;
+        let held = current.sra.as_ref()?;
+        held.plan.actions.get(current.ip).copied().flatten()
+    }
+
+    fn sra_is_active(&self, frame: usize, candidate: u32) -> bool {
+        self.frames
+            .get(frame)
+            .and_then(|current| current.sra.as_ref())
+            .and_then(|held| held.states.get(candidate as usize))
+            .is_some_and(|state| state.active)
+    }
+
+    fn sra_slot(&self, frame: usize, candidate: u32, field: u32) -> Result<Value> {
+        let slot = self
+            .frames
+            .get(frame)
+            .and_then(|current| current.sra.as_ref())
+            .and_then(|held| held.states.get(candidate as usize))
+            .and_then(|state| state.slots.get(field as usize));
+        match slot {
+            Some(Some(value)) => Ok(value.clone()),
+            Some(None) => Ok(Value::Nothing()),
+            None => Err(Error::Runtime(
+                "bytecode names a scalar-replaced field that does not exist".to_string(),
+                self.span(),
+            )),
+        }
+    }
+
+    fn load_variable(&mut self, name: &str, frame: usize) -> Result<()> {
+        let value = self.get_var(name).ok_or_else(|| {
+            if name == "$_" {
+                Error::Runtime(
+                    "no last result yet; '$_' names the last successful value and no line has produced one.".to_string(),
+                    self.span(),
+                )
+            } else {
+                Error::Runtime(format!("Unknown variable '{}'", name), self.span())
+            }
+        })?;
+        self.push(value);
+        self.advance(frame);
+        Ok(())
+    }
+
+    /// Runs one instruction a scalar-replacement plan intercepts.
+    ///
+    /// A read or write before the literal has run falls back to the ordinary
+    /// dynamic operation, so a candidate whose literal sits in a branch that
+    /// has not been taken still reads or writes the real binding. Once the
+    /// literal has run its fields live in scalar slots until the frame ends,
+    /// at which point [`BytecodeVm::materialize_sra`] builds the one record the
+    /// final global binding holds.
+    fn execute_sra(
+        &mut self,
+        action: SraAction,
+        instruction: Instruction,
+        frame: usize,
+    ) -> Result<()> {
+        match action {
+            SraAction::SkipKey | SraAction::SkipStore => {
+                self.advance(frame);
+                Ok(())
+            }
+            SraAction::ReadLoad { candidate } => {
+                if self.sra_is_active(frame, candidate) {
+                    self.advance(frame);
+                    Ok(())
+                } else {
+                    let name = self.constant_text(instruction.arg)?;
+                    self.load_variable(&name, frame)
+                }
+            }
+            SraAction::ReadProperty { candidate, field } => {
+                if self.sra_is_active(frame, candidate) {
+                    let value = self.sra_slot(frame, candidate, field)?;
+                    self.push(value);
+                    self.advance(frame);
+                    Ok(())
+                } else {
+                    self.load_property(instruction, frame)
+                }
+            }
+            SraAction::WriteLoad { candidate } => {
+                if self.sra_is_active(frame, candidate) {
+                    self.advance(frame);
+                    Ok(())
+                } else {
+                    let name = self.constant_text(instruction.arg)?;
+                    self.load_variable(&name, frame)
+                }
+            }
+            SraAction::WriteProperty { candidate, field } => {
+                if self.sra_is_active(frame, candidate) {
+                    let value = self.pop()?;
+                    let span = self.span();
+                    let state = self
+                        .frames
+                        .get_mut(frame)
+                        .and_then(|current| current.sra.as_mut())
+                        .and_then(|held| held.states.get_mut(candidate as usize))
+                        .ok_or_else(|| {
+                            Error::Runtime(
+                                "bytecode lost the scalar replacement for a record binding"
+                                    .to_string(),
+                                span,
+                            )
+                        })?;
+                    let slot = state.slots.get_mut(field as usize).ok_or_else(|| {
+                        Error::Runtime(
+                            "bytecode names a scalar-replaced field that does not exist"
+                                .to_string(),
+                            span,
+                        )
+                    })?;
+                    crate::value::note_released_optional(slot.replace(value));
+                    self.advance(frame);
+                    Ok(())
+                } else {
+                    self.set_property(instruction, frame)
+                }
+            }
+            SraAction::BuildRecord { candidate } => {
+                let span = self.span();
+                let plan = match self
+                    .frames
+                    .get(frame)
+                    .and_then(|current| current.sra.as_ref())
+                {
+                    Some(held) => held.plan.clone(),
+                    None => {
+                        return Err(Error::Runtime(
+                            "bytecode lost the scalar replacement for a record literal".to_string(),
+                            span,
+                        ))
+                    }
+                };
+                let Some(candidate_plan) = plan.candidates.get(candidate as usize) else {
+                    return Err(Error::Runtime(
+                        "bytecode names a scalar replacement that does not exist".to_string(),
+                        span,
+                    ));
+                };
+                let name = candidate_plan.name.as_str();
+                let target = self.store_target(frame, name);
+                if self.module_depth == 0
+                    && matches!(&target, StoreTarget::Global)
+                    && !self.is_active_loop_variable(frame, name)
+                {
+                    self.refuse_constant_rebind(name)?;
+                }
+                for index in (0..candidate_plan.literal_slots.len()).rev() {
+                    let value = self.pop()?;
+                    let slot = candidate_plan.literal_slots[index];
+                    if slot == DISCARD_FIELD {
+                        continue;
+                    }
+                    let state = self
+                        .frames
+                        .get_mut(frame)
+                        .and_then(|current| current.sra.as_mut())
+                        .and_then(|held| held.states.get_mut(candidate as usize))
+                        .ok_or_else(|| {
+                            Error::Runtime(
+                                "bytecode lost the scalar replacement for a record literal"
+                                    .to_string(),
+                                span,
+                            )
+                        })?;
+                    let target = state.slots.get_mut(slot as usize).ok_or_else(|| {
+                        Error::Runtime(
+                            "bytecode names a scalar-replaced field that does not exist"
+                                .to_string(),
+                            span,
+                        )
+                    })?;
+                    crate::value::note_released_optional(target.replace(value));
+                }
+                let state = self
+                    .frames
+                    .get_mut(frame)
+                    .and_then(|current| current.sra.as_mut())
+                    .and_then(|held| held.states.get_mut(candidate as usize))
+                    .ok_or_else(|| {
+                        Error::Runtime(
+                            "bytecode lost the scalar replacement for a record literal".to_string(),
+                            span,
+                        )
+                    })?;
+                state.active = true;
+                self.advance(frame);
+                Ok(())
+            }
+        }
+    }
+
+    /// Builds the final record for each active scalar replacement and binds it
+    /// to its global name before the frame's scalars are dropped.
+    fn materialize_sra(&mut self, frame: &mut Frame) {
+        let Some(held) = frame.sra.as_mut() else {
+            return;
+        };
+        let plan = held.plan.clone();
+        for (candidate, state) in plan.candidates.iter().zip(held.states.iter_mut()) {
+            if !state.active {
+                continue;
+            }
+            let mut fields = Fields::new();
+            for (field, slot) in candidate.fields.iter().zip(state.slots.iter_mut()) {
+                let value = slot.take().unwrap_or_else(Value::Nothing);
+                fields.insert(field.clone(), value);
+            }
+            state.active = false;
+            let record = Value::record(fields);
+            self.set_global(candidate.name.clone(), record);
+        }
+    }
+
     fn execute(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
         let opcode = instruction.opcode;
         // A run of consecutive `STORE`s is one multiple assignment. The first
@@ -2524,6 +2794,9 @@ impl BytecodeVm {
         // keeps the bindings it wrote.
         if opcode != Opcode::Store {
             self.pending_stores.clear();
+        }
+        if let Some(action) = self.sra_action(frame) {
+            return self.execute_sra(action, instruction, frame);
         }
         match opcode {
             Opcode::Nop => {
@@ -2602,19 +2875,7 @@ impl BytecodeVm {
             }
             Opcode::Load => {
                 let name = self.constant_text(instruction.arg)?;
-                let value = self.get_var(&name).ok_or_else(|| {
-                    if name == "$_" {
-                        Error::Runtime(
-                            "no last result yet; '$_' names the last successful value and no line has produced one.".to_string(),
-                            self.span(),
-                        )
-                    } else {
-                        Error::Runtime(format!("Unknown variable '{}'", name), self.span())
-                    }
-                })?;
-                self.push(value);
-                self.advance(frame);
-                Ok(())
+                self.load_variable(&name, frame)
             }
             Opcode::Store => self.store(instruction, frame),
             Opcode::Drop => {
@@ -3674,9 +3935,10 @@ impl BytecodeVm {
     /// [`BytecodeVm::unwind_frames_above`] — split out because
     /// [`BytecodeVm::abandon_handlers`] stops between frames.
     fn finish_top_frame(&mut self) -> Result<()> {
-        let Some(frame) = self.frames.pop() else {
+        let Some(mut frame) = self.frames.pop() else {
             return Ok(());
         };
+        self.materialize_sra(&mut frame);
         if let Some(name) = frame.module_body.as_deref() {
             self.record_declared_module(name);
             self.declared_modules.remove(name);
@@ -5281,9 +5543,10 @@ impl BytecodeVm {
             self.guards.truncate(base);
         }
         while self.frames.len() > keep + 1 {
-            let Some(frame) = self.frames.pop() else {
+            let Some(mut frame) = self.frames.pop() else {
                 break;
             };
+            self.materialize_sra(&mut frame);
             if let Some(name) = frame.module_body.as_deref() {
                 // A module body that failed publishes nothing, so the module is
                 // not declared either: leaving it registered would answer a later
@@ -5564,6 +5827,7 @@ impl BytecodeVm {
                 let handlers_before = std::mem::take(&mut self.handlers);
                 let mut module_frame = self.frame_for(&chunk, Vec::new());
                 module_frame.globals_only = true;
+                module_frame.sra = None;
                 module_frame.stack_base = self.stack.len();
                 module_frame.locals_base = self.locals.len();
                 self.frames.push(module_frame);
