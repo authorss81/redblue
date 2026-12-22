@@ -33,6 +33,7 @@ pub mod project;
 mod random;
 pub mod repl;
 mod runtime;
+pub mod shape;
 pub mod statistics;
 pub mod stdlib;
 mod stream;
@@ -72,9 +73,10 @@ pub use interpreter::{
     NETWORK_TIMEOUT_SECS,
 };
 pub use runtime::{ArenaScope, ArenaSlice, RegionArena};
+pub use shape::ShapeId;
 pub use value::{
-    expect_repeat_count, Fields, FunctionBody, FunctionValue, Shared, Value, ValueKind,
-    ValueKindOption,
+    expect_repeat_count, CapturedScope, Fields, FunctionBody, FunctionValue, Shared, Value,
+    ValueKind, ValueKindOption,
 };
 
 /// Runs the program at `path`.

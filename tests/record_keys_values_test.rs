@@ -5,11 +5,9 @@
 //! with `json.parse` but could neither count it nor read its fields back except
 //! one at a time.
 
-use indexmap::IndexMap;
-
 use redblue::bytecode::compile_source;
 use redblue::bytecode::vm::BytecodeVm;
-use redblue::{Error, Value};
+use redblue::{Error, Fields, Value};
 
 /// Lexes and parses `source`.
 #[track_caller]
@@ -85,7 +83,7 @@ fn numbers(items: &[f64]) -> Value {
 }
 
 fn record(pairs: &[(&str, Value)]) -> Value {
-    let mut fields = IndexMap::new();
+    let mut fields = Fields::new();
     for (key, value) in pairs {
         fields.insert((*key).to_string(), value.clone());
     }

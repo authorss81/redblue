@@ -58,8 +58,8 @@ use crate::runtime;
 use crate::stdlib;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
-    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Shared, SmallList,
-    Value, ValueKind, ValueKindOption,
+    reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, SmallList, Value,
+    ValueKind, ValueKindOption,
 };
 
 /// The block at `path` of `chunk`, or `None` when a name a file wrote points past
@@ -420,9 +420,9 @@ const INLINE_CACHE_SLOTS: usize = 256;
 /// One cached field offset for one record shape at one property site.
 #[derive(Clone, Copy)]
 struct PropertyCacheEntry {
-    /// The identity of the record's field storage. A shape whose storage was
-    /// copied by `Arc::make_mut` has a new identity, so it misses and is
-    /// re-learned rather than being trusted.
+    /// The interned shape id of the record's layout. A record whose layout
+    /// changes answers a different shape and misses; a copied storage with the
+    /// same key order keeps the shape and hits.
     shape: usize,
     /// The index the field occupies in that storage at the time it was cached.
     index: usize,
@@ -3805,14 +3805,14 @@ impl BytecodeVm {
     /// non-object` failure and the date/duration property set unchanged.
     fn cached_property(&mut self, site: (usize, u32), object: Value, field: &str) -> Result<Value> {
         let (fields, shape) = match object.kind() {
-            ValueKind::Record(fields) => (fields, Shared::as_ptr(fields) as usize),
+            ValueKind::Record(fields) => (fields, fields.shape_id().get() as usize),
             ValueKind::Object(object_value) => {
                 if crate::path::object_text(&object_value.name, &object_value.fields).is_none() {
                     return runtime::property(self.span(), object, field);
                 }
                 (
                     &object_value.fields,
-                    Shared::as_ptr(&object_value.fields) as usize,
+                    object_value.fields.shape_id().get() as usize,
                 )
             }
             _ => return runtime::property(self.span(), object, field),
@@ -6065,6 +6065,7 @@ mod globals_only_loop_tests {
 #[cfg(test)]
 mod cycle_collector_tests {
     use super::*;
+    use crate::intrusive::Shared;
 
     /// A record whose `self` field holds a closure that captures the record
     /// again: the same leak the tree-walker test builds, in bytecode's terms.
@@ -6075,7 +6076,7 @@ mod cycle_collector_tests {
             other => panic!("expected a record, got {other:?}"),
         });
 
-        let mut captured = Fields::new();
+        let mut captured = CapturedScope::new();
         captured.insert("record".to_string(), record.clone());
         let body = Arc::new(Vec::<parser::Stmt>::new());
         let closure = Value::Function(Box::new(FunctionValue::new(

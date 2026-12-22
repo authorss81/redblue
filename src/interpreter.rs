@@ -4775,7 +4775,7 @@ classify({})
             ValueKind::Record(fields) => fields,
             other => panic!("expected a record, got {other:?}"),
         });
-        let mut captured = Fields::new();
+        let mut captured = CapturedScope::new();
         captured.insert("record".to_string(), record.clone());
         let closure = Value::Function(Box::new(FunctionValue::new(
             "self_cycle".to_string(),

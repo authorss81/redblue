@@ -58,7 +58,7 @@ fn edge_shared_closure_capture_keeps_the_container_shared() {
     let fields = Shared::new_typed(Fields::new(), TYPE_RECORD);
     let record = Value::Record(fields.clone());
 
-    let mut captured = Fields::new();
+    let mut captured = indexmap::IndexMap::new();
     captured.insert("record".to_string(), record.clone());
     let closure = Value::Function(Box::new(FunctionValue::new(
         "capture".to_string(),

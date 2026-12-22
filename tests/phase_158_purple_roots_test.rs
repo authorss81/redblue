@@ -17,8 +17,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use redblue::intrusive::SharedWeak;
 use redblue::parser::Stmt;
 use redblue::{
-    collect_cycles, collect_cycles_step, purple_roots_buffered, Fields, FunctionBody,
-    FunctionValue, Shared, Value, ValueKind, PURPLE_SWEEP_BUDGET, PURPLE_SWEEP_NODE_BUDGET,
+    collect_cycles, collect_cycles_step, purple_roots_buffered, CapturedScope, Fields,
+    FunctionBody, FunctionValue, Shared, Value, ValueKind, PURPLE_SWEEP_BUDGET,
+    PURPLE_SWEEP_NODE_BUDGET,
 };
 
 /// Serialises the tests in this file.
@@ -51,7 +52,7 @@ fn fields_of(value: &Value) -> &Shared<Fields> {
 }
 
 /// A function value that closes over one scope.
-fn closure_capturing(name: &str, captured: Fields) -> Value {
+fn closure_capturing(name: &str, captured: CapturedScope) -> Value {
     let body = Arc::new(Vec::<Stmt>::new());
     let scopes = Arc::new(vec![captured]);
     Value::Function(Box::new(FunctionValue::new(
@@ -95,7 +96,7 @@ fn self_cycle() -> (Value, SharedWeak<Fields>) {
     let record = Value::record(Fields::new());
     let watch = Shared::downgrade(fields_of(&record));
 
-    let mut captured = Fields::new();
+    let mut captured = CapturedScope::new();
     captured.insert("record".to_string(), record.clone());
     let closure = closure_capturing("self_cycle", captured);
     force_insert(&record, "self", closure);

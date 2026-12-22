@@ -19,7 +19,8 @@ use redblue::bytecode::compile_source;
 use redblue::bytecode::vm::BytecodeVm;
 use redblue::parser::Stmt;
 use redblue::{
-    run_source_value, Fields, FunctionBody, FunctionValue, Shared, Span, Value, ValueKind,
+    run_source_value, CapturedScope, Fields, FunctionBody, FunctionValue, Shared, Span, Value,
+    ValueKind,
 };
 
 /// Counts allocations made on the measuring thread while a closure runs.
@@ -69,12 +70,12 @@ fn fields_of(value: &Value) -> &Shared<Fields> {
 }
 
 /// A function value that closes over one scope.
-fn closure_capturing(name: &str, captured: Fields) -> Value {
+fn closure_capturing(name: &str, captured: CapturedScope) -> Value {
     closure_with_scopes(name, vec![captured])
 }
 
 /// A function value closing over the given scopes, in order.
-fn closure_with_scopes(name: &str, scopes: Vec<Fields>) -> Value {
+fn closure_with_scopes(name: &str, scopes: Vec<CapturedScope>) -> Value {
     let body = Arc::new(Vec::<Stmt>::new());
     Value::Function(Box::new(FunctionValue::new(
         name.to_string(),
@@ -124,7 +125,7 @@ fn self_cycle_holding(value: Value) -> Value {
     let mut record = Value::record(Fields::new());
     assert!(record.set_field("value", value), "the field must be new");
 
-    let mut captured = Fields::new();
+    let mut captured = CapturedScope::new();
     captured.insert("record".to_string(), record.clone());
     force_insert(&record, "self", closure_capturing("self_cycle", captured));
 
@@ -441,9 +442,9 @@ fn edge_negative_zero_equals_positive_zero() {
 #[test]
 fn edge_function_capture_scope_length_decides_equality() {
     let _serial = serial();
-    let mut one = Fields::new();
+    let mut one = CapturedScope::new();
     one.insert("a".to_string(), Value::Number(1.0));
-    let mut two = Fields::new();
+    let mut two = CapturedScope::new();
     two.insert("a".to_string(), Value::Number(1.0));
     two.insert("b".to_string(), Value::Number(2.0));
 
