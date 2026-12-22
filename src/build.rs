@@ -846,7 +846,7 @@ mod tests {
             .expect_err("an unknown triple is refused");
         assert!(error.contains("plan9-x86_64"), "{error}");
         assert!(error.contains("bytecode"), "{error}");
-        assert!(error.contains(LINUX_X64), "{error}");
+        assert!(error.contains(&host_triple()), "{error}");
     }
 
     #[test]
@@ -962,7 +962,7 @@ mod tests {
         ];
         for (source, expected) in cases {
             assert_eq!(
-                default_output_path(source, &bytecode),
+                default_output_path(source, &bytecode).replace('\\', "/"),
                 expected,
                 "source {source}"
             );
@@ -970,7 +970,7 @@ mod tests {
 
         let host = host_target(LINUX_X64);
         assert_eq!(
-            default_output_path("dir.with.dot/prog", &host),
+            default_output_path("dir.with.dot/prog", &host).replace('\\', "/"),
             "dir.with.dot/prog.rba"
         );
     }
