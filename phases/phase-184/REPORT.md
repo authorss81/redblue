@@ -19,20 +19,25 @@ unknown variables.
 
 | File | Lines | What |
 |---|---|---|
-| src/parser.rs | +138 −7 | `Statement::Function`/`Statement::Method` carry `needs` and `guarantees` clauses; `parse_callable` lifts leading `needs` and trailing `guarantees` out of the body; `contract_clause_ahead` keeps `guarantees(1)` a call; `describe_expr` renders a clause for diagnostics; the terse `fn` declaration path (`parse_terse_function`) now carries the clauses too |
-| src/value.rs | +26 −1 | `FunctionValue` stores the declaration's contract clauses (shared via `Arc`) with `with_contracts`, `needs` and `guarantees` accessors |
-| src/interpreter.rs | +90 −10 | `make_function_with_contracts`; `call_user_function` checks `needs` before the cache and the body, and `guarantees` (with `result` bound to the answered value) after every successful exit path, raising `ContractError: precondition/postcondition of '<fn>' failed: <condition>` |
-| src/analyzer.rs | +40 −6 | `needs` is analyzed before the body and `guarantees` after it (so a body local and `result` resolve), both in the callable's scope so parameters and captures resolve |
-| src/formatter.rs | +27 −2 | Formats `needs`/`guarantees` clauses around a callable body |
-| src/bytecode/codegen.rs | +18 −0 | Refuses contract clauses explicitly instead of silently dropping them (bytecode support is a follow-up) |
-| SPEC.md | +75 −6 | `## Functions` → `### Function Contracts`: clause position and ordering, frame visibility (`result`, body locals), error format, the contextual-keyword rule, `lru_cache` interaction; the keyword appendix now calls `needs`/`guarantees` contextual instead of ordinary identifiers |
-| docs/GRAMMAR.md | +36 −14 | §4.5 `function_decl` and §4.6 `method_decl` carry the clause productions; the stale "`needs` is an ordinary identifier" note is replaced by the contextual-keyword rule |
-| tests/keyword_reservation_test.rs | +12 −11 | The grammar-conformance table's `function_decl` and both `method_decl` entries follow the documented clauses: accepted samples exercise `needs` and `guarantees`, `to f(a) needs number` is no longer listed as refused because it now parses |
-| tests/doc_blocks_runs.txt / tests/doc_blocks_fragments.txt | ±93 entries | Every `SPEC.md` and `docs/GRAMMAR.md` block line re-pointed after the new section moved them; the new contract example is classified FRAGMENT with the reason that bytecode support for the clauses is not implemented |
+| src/parser.rs | +197 −8 | `Statement::Function`/`Statement::Method` carry `needs` and `guarantees` clauses; `parse_callable` lifts leading `needs` and trailing `guarantees` out of the body; `contract_clause_ahead` keeps `guarantees(1)` a call; `describe_expr` renders a clause for diagnostics; the terse `fn` declaration path (`parse_terse_function`) now carries the clauses too |
+| src/value.rs | +183 −23 | `FunctionValue` stores the declaration's contract clauses (shared via `Arc`) with `with_contracts`, `needs` and `guarantees` accessors, a declaration span for diagnostic reporting, and `LruCache` entries expose the cached frame snapshot |
+| src/interpreter.rs | +185 −20 | `make_function_with_contracts`; `call_user_function` checks `needs` before the cache and the body, and `guarantees` (with `result` bound to the answered value) after every successful exit path, raising `ContractError: precondition/postcondition of '<fn>' failed: <condition>`; cache hits restore the recorded body-local frame for postconditions |
+| src/analyzer.rs | +50 −2 | `needs` is analyzed before the body and `guarantees` after it (so a body local and `result` resolve), both in the callable's scope so parameters and captures resolve |
+| src/linter.rs | +38 −7 | `Linter::analyze_callable` walks `needs` before the body and `guarantees` after it inside the callable scope so names read only by clauses are not reported unused |
+| src/formatter.rs | +59 −2 | Formats `needs`/`guarantees` clauses around a callable body and preserves comments around the clauses |
+| src/bytecode/codegen.rs | +18 −0 | Refuses contract clauses explicitly instead of silently dropping them (bytecode support is a follow-up): functions return "function contracts are not supported by the bytecode compiler yet" and methods return "method contracts are not supported by the bytecode compiler yet" |
+| src/runtime.rs | +43 −20 | `LruCache` entries now hold a `CacheEntry { value, frame: CapturedScope }` (the remembered answer plus a snapshot of the callee frame's own scope taken when the answer was recorded); `get_entry`/`insert_entry` replace `get`/`insert` and `entries`/`into_entries` expose the snapshot to the cycle collector and iterative teardown. Contracts require this because a `guarantees` postcondition checked on an `lru_cache` hit runs in a fresh frame that never executed the body, so body locals it names are restored from the snapshot instead of re-running the body. Covered by `edge_cache_hit_restores_body_locals_for_a_guarantee`, `edge_cache_hit_restored_body_local_fails_postcondition`, `edge_guarantees_are_rechecked_on_a_cache_hit`, `edge_cache_frame_snapshot_deep_list_tears_down_iteratively`, `edge_cycle_through_cache_frame_snapshot_is_reclaimed`, and the updated `edge_lru_cache_keys_function_arguments_by_identity` in `src/runtime.rs` |
+| SPEC.md | +69 −3 | `## Functions` → `### Function Contracts`: clause position and ordering, frame visibility (`result`, body locals), error format, the contextual-keyword rule, `lru_cache` interaction; the keyword appendix now calls `needs`/`guarantees` contextual instead of ordinary identifiers |
+| docs/GRAMMAR.md | +24 −6 | §4.5 `function_decl` and §4.6 `method_decl` carry the clause productions; the stale "`needs` is an ordinary identifier" note is replaced by the contextual-keyword rule |
+| tests/keyword_reservation_test.rs | +8 −3 | The grammar-conformance table's `function_decl` and both `method_decl` entries follow the documented clauses: accepted samples exercise `needs` and `guarantees`, `to f(a) needs number` is no longer listed as refused because it now parses |
+| tests/doc_blocks_runs.txt / tests/doc_blocks_fragments.txt / tests/doc_blocks_known_fail.txt | +100 −99 | Every `SPEC.md` and `docs/GRAMMAR.md` block line re-pointed after the new section moved them; the new contract example is classified FRAGMENT with the reason that bytecode support for the clauses is not implemented |
 | tests/formatter_test.rs | +25 −2 | Existing AST comparison covers the new clause fields |
-| tests/bytecode_test.rs | +2 −0 | Existing `Statement::Function` constructor includes empty clause fields |
+| tests/bytecode_test.rs | +40 −0 | Existing `Statement::Function` constructor includes empty clause fields; `edge_bytecode_refuses_function_contracts` and `edge_bytecode_refuses_method_contracts` assert the compiler's refusal for `needs` and `guarantees` on functions and methods |
 | tests/type_annotation_test.rs | +9 −5 | `needs` is a contract clause now, so the test pins that `needs number` names the unknown condition variable `number` while `gives`, `list` and all binding names keep their identifier behaviour |
-| tests/contract_test.rs | +665 −0 | Precondition, postcondition, multi-clause, return-path, recursion, method, zero-arg, malformed-clause, failing-condition, analysis-refusal, cache+contract and formatter coverage |
+| tests/contract_test.rs | +1141 −0 | Precondition, postcondition, multi-clause, return-path, recursion, method, zero-arg, terse `fn`, malformed-clause, failing-condition, analysis-refusal, cache+contract and formatter coverage |
+| tests/linter_test.rs | +36 −0 | `edge_contract_clauses_mark_names_as_read` pins linter reads from both clause kinds |
+| tests/profile_cli_test.rs | +45 −0 | `edge_cached_contract_function_calls_are_counted_and_visible` pins profiling of a contract cache hit |
+| tests/stdlib_signature_docs_test.rs | +7 −7 | SPEC block line numbers updated after the new Function Contracts section |
 
 ## Review round 1
 
@@ -93,6 +98,16 @@ unknown variables.
 | 4 (MINOR) restored-local test only covered the passing side | Added `edge_cache_hit_restored_body_local_fails_postcondition`, which lowers an external limit and requires the second identical call to fail the restored body-local postcondition `y < limit`. |
 | 5 (MINOR) SPEC contextual-keyword prose omitted `at` and disagreed with GRAMMAR | Rewrote the SPEC paragraph so the exemption list (`(`, `.`, `[`, `at`, `-`) is stated once and the condition-start list matches `contract_clause_ahead`/GRAMMAR: a condition may not begin with `(`, `[`, `-`, or the word `at`. |
 
+## Review round 7
+
+| Finding | Fix |
+|---|---|
+| 1 (MAJOR) bytecode contract-refusal branch had no test | Added `edge_bytecode_refuses_function_contracts` and `edge_bytecode_refuses_method_contracts` in `tests/bytecode_test.rs`; each compiles both a `needs` and a `guarantees` declaration and asserts the compiler returns its refusal error naming the unsupported contracts. |
+| 2 (MAJOR) terse `fn` contract path untested | Added `edge_terse_fn_precondition_is_enforced` and `edge_terse_fn_postcondition_is_enforced` in `tests/contract_test.rs`; both use terse `fn` declarations and pin failing `needs` and `guarantees` errors naming the callable and condition. |
+| 3 (MAJOR) `src/runtime.rs` change undocumented | Added the `src/runtime.rs` row to "What changed": `LruCache` stores `CacheEntry { value, frame: CapturedScope }` through `get_entry`/`insert_entry` so a postcondition on an `lru_cache` hit restores the body-local frame snapshot; the row names the cache-hit, restored-local, teardown and cycle tests that cover it. Also added rows for the missing `src/linter.rs` and test-suite changes. |
+| 4 (MINOR) stale line counts | Recomputed every "What changed" line-count column from the final diff against the phase base. |
+
+
 ## Tests added
 
 | Test | Edge class covered |
@@ -134,6 +149,13 @@ unknown variables.
 | edge_cache_frame_snapshot_deep_list_tears_down_iteratively | resource; tearing down a cached frame-local 50,000-deep list does not recurse |
 | edge_cycle_through_cache_frame_snapshot_is_reclaimed | cycle collector; a cycle closed through a cache frame snapshot is reclaimed |
 | edge_cached_contract_function_calls_are_counted_and_visible | profiler; a contract cache hit is counted and charged one work unit like a plain cache hit |
+| edge_contract_empty_text_precondition_is_enforced | empty; an empty text argument fails the precondition with the condition text |
+| edge_contract_unicode_condition_is_reported_verbatim | unicode; a non-ASCII condition is reported unchanged in the ContractError |
+| edge_contract_guarantees_checks_a_nothing_return | boundary; a `nothing` postcondition holds on a `nothing` exit and fails on a value exit |
+| edge_terse_fn_precondition_is_enforced | failure assertion; a terse `fn` declaration enforces `needs` on entry |
+| edge_terse_fn_postcondition_is_enforced | failure assertion; a terse `fn` declaration enforces `guarantees` on return with `result` |
+| edge_bytecode_refuses_function_contracts | malformed/unsupported input; bytecode compilation refuses a function carrying `needs` or `guarantees` |
+| edge_bytecode_refuses_method_contracts | malformed/unsupported input; bytecode compilation refuses a method carrying `needs` or `guarantees` |
 
 ## Edge-case matrix
 
@@ -161,7 +183,8 @@ unknown variables.
 | `src/parser.rs` `parse_terse_function` compile error | `main`'s new terse `fn` path called the old 3-tuple `parse_callable`; updated it to bind `needs`/`guarantees` and populate `Statement::Function` like `parse_function`. |
 | `src/value.rs` compile error | `FunctionValue`'s `Drop` destructuring now names the merged `needs`, `guarantees` and `declaration_span` fields. |
 | phase_088 reachability scan | `tests/contract_test.rs::edge_callable_named_guarantees_may_be_used_with_postfix_operators` now binds each `run_source_value` answer before `assert_eq!`, so the scanner sees the comparison against the program's answer. |
-| `tests/stdlib_signature_docs_test.rs` hard-coded SPEC line numbers | `SPEC.md` grew by the new Function Contracts section, moving the literals block from line 89 to 91 and the `finally` block from 1145 to 1208 (matching `tests/doc_blocks_runs.txt` and `tests/doc_blocks_known_fail.txt`). Both `edge_the_spec_literals_block_runs_and_is_not_a_known_failure` and `edge_spec_finally_cleanup_prints_before_the_uncaught_failure` now pin the moved lines; every assertion is unchanged. |
+| `tests/stdlib_signature_docs_test.rs` hard-coded SPEC line numbers | `SPEC.md` grew by the new Function Contracts section, moving the literals block from line 89 to 91 and the `finally` block from 1145 to 1209 (matching `tests/doc_blocks_runs.txt` and `tests/doc_blocks_known_fail.txt`). Both `edge_the_spec_literals_block_runs_and_is_not_a_known_failure` and `edge_spec_finally_cleanup_prints_before_the_uncaught_failure` now pin the moved lines; every assertion is unchanged. |
+| Resumed gate failure — `doc_blocks_test` line drift | Re-mapped `tests/doc_blocks_runs.txt`, `tests/doc_blocks_fragments.txt` and `tests/doc_blocks_known_fail.txt` from the pre-contract document blocks by body match, preserving every bucket and reason; the only new block (`SPEC.md:738`, the contract example) is classified FRAGMENT because bytecode refuses contracts. `doc_blocks_test` is 30 passed, 0 failed. |
 
 ## Gates
 
@@ -169,8 +192,9 @@ unknown variables.
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
+| cargo test (fast suites) | 1842 passed, 0 failed |
 | cargo test --lib | 989 passed, 0 failed, 0 ignored |
-| cargo test --test contract_test | 33 passed, 0 failed |
+| cargo test --test contract_test | 38 passed, 0 failed |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed |
 | cargo test --test profile_cli_test | 17 passed, 0 failed |
 | cargo test --test stdlib_signature_docs_test | 15 passed, 0 failed |
@@ -179,7 +203,7 @@ unknown variables.
 | cargo test --test unreviewed_work_ack_test | 32 passed, 0 failed |
 | cargo test --test formatter_test | 77 passed, 0 failed |
 | cargo test --test keyword_reservation_test | 50 passed, 0 failed |
-| cargo test --test bytecode_test | 51 passed, 0 failed |
+| cargo test --test bytecode_test | 53 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-184" | pass — PREFLIGHT CLEAN (diff-based checks; no build run) |
 
 The full `cargo test` run is left to the dispatcher's verify gate per the local

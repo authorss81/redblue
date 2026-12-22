@@ -27,14 +27,14 @@ SPEC.md:624	excerpt - `names` and `record` are bound nowhere in the block
 SPEC.md:698	excerpt - placeholder body (`// parameters`) plus `default`, which the parser does not accept in a parameter list
 SPEC.md:726	excerpt - a type-annotated signature; `a as number` and `as number` are not forms the parser accepts
 SPEC.md:738	excerpt - a declaration-only illustration of the contract clauses; bytecode support for `needs`/`guarantees` is not implemented in this release, so `rb compile` refuses it and the block does not compile as a program. The behaviour is executed by tests/contract_test.rs
-SPEC.md:886	excerpt - `Employee extends Person` with no `Person` in the block; the parent is declared elsewhere
-SPEC.md:1055	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
-SPEC.md:1183	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
-SPEC.md:1192	excerpt - `process` is bound nowhere in the block
-SPEC.md:1282	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
-SPEC.md:1638	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
-SPEC.md:1970	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
-SPEC.md:2622	excerpt - `lock_path`, `records_path`, `link_path` and `status` are introduced by the prose about lock files and bound nowhere in the block. The behaviour is executed by tests/phase_203_sysmon_core_test.rs
+SPEC.md:887	excerpt - `Employee extends Person` with no `Person` in the block; the parent is declared elsewhere
+SPEC.md:1056	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
+SPEC.md:1184	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
+SPEC.md:1193	excerpt - `process` is bound nowhere in the block
+SPEC.md:1283	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
+SPEC.md:1639	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
+SPEC.md:1971	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
+SPEC.md:2623	excerpt - `lock_path`, `records_path`, `link_path` and `status` are introduced by the prose about lock files and bound nowhere in the block. The behaviour is executed by tests/phase_203_sysmon_core_test.rs
 PHILOSOPHY.md:9	excerpt - illustrative pseudo-English, not Redblue: `allow user to vote` and `user age` are not forms the parser accepts, and `user` is bound nowhere
 PHILOSOPHY.md:16	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: braces, `;` and `vote()` from another language
 PHILOSOPHY.md:142	excerpt - `temperature` is introduced by the prose about `else if` and bound nowhere in the block

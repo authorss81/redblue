@@ -995,3 +995,147 @@ fn edge_contract_body_respects_the_block_nesting_limit() {
         "the refusal must be the block-depth limit, got: {error}"
     );
 }
+
+/// An empty string violates a text precondition, and the failure is a
+/// catchable contract error that names the condition verbatim.
+#[test]
+fn edge_contract_empty_text_precondition_is_enforced() {
+    let result = run_source_value(
+        "\
+to shout(name)
+    needs name != \"\"
+    give back uppercase(name)
+end
+shout(\"\")
+",
+    );
+    assert!(
+        result.is_err(),
+        "an empty text argument must fail the precondition, got: {result:?}"
+    );
+    let message = match result {
+        Err(Error::Runtime(message, _)) => message,
+        other => panic!("expected a runtime ContractError, got {other:?}"),
+    };
+
+    assert!(
+        message.contains("ContractError"),
+        "an empty text argument must fail the precondition, got: {message}"
+    );
+    assert!(
+        message.contains("precondition"),
+        "the failure must say it is a precondition, got: {message}"
+    );
+    assert!(
+        message.contains("name is not \"\""),
+        "the failure must carry the empty-string condition text, got: {message}"
+    );
+}
+
+/// Non-ASCII condition text is reported unchanged in the contract error.
+#[test]
+fn edge_contract_unicode_condition_is_reported_verbatim() {
+    let message = contract_error(
+        "\
+to greet(name)
+    needs name != \"🚀\"
+    give back name
+end
+greet(\"🚀\")
+",
+    );
+
+    assert!(
+        message.contains("ContractError"),
+        "a violated unicode condition must be a ContractError, got: {message}"
+    );
+    assert!(
+        message.contains("name is not \"🚀\""),
+        "unicode condition text must be reported verbatim, got: {message}"
+    );
+}
+
+/// A postcondition that names `nothing` holds on a `nothing` return and fails
+/// when another exit path returns a value.
+#[test]
+fn edge_contract_guarantees_checks_a_nothing_return() {
+    let source = "\
+to clear(flag)
+    if flag then
+        give back 1
+    end
+    give back nothing
+    guarantees result is nothing
+end
+clear(no)
+";
+    run_source_value(source).expect("returning nothing must satisfy the postcondition");
+
+    let message = contract_error(&source.replace("clear(no)", "clear(yes)"));
+    assert!(
+        message.contains("ContractError"),
+        "returning a value must fail the nothing postcondition, got: {message}"
+    );
+    assert!(
+        message.contains("postcondition"),
+        "the failure must say it is a postcondition, got: {message}"
+    );
+    assert!(
+        message.contains("result is nothing"),
+        "the failure must carry the condition text, got: {message}"
+    );
+}
+
+/// The terse `fn` declaration path carries `needs` just like `to`; a failing
+/// precondition is enforced before the body runs and names the condition.
+#[test]
+fn edge_terse_fn_precondition_is_enforced() {
+    let message = contract_error(
+        "\
+fn positive(x)
+    needs x > 0
+    give back x
+end
+positive(-1)
+",
+    );
+    assert!(
+        message.contains("ContractError"),
+        "a terse fn precondition failure must name ContractError, got: {message}"
+    );
+    assert!(
+        message.contains("precondition"),
+        "a terse fn precondition failure must say precondition, got: {message}"
+    );
+    assert!(
+        message.contains("positive") && message.contains("x > 0"),
+        "a terse fn precondition failure must name the function and condition, got: {message}"
+    );
+}
+
+/// The terse `fn` declaration path carries `guarantees` just like `to`; a
+/// failing postcondition is enforced on return with `result` bound.
+#[test]
+fn edge_terse_fn_postcondition_is_enforced() {
+    let message = contract_error(
+        "\
+fn identity(x)
+    give back x
+    guarantees result > 0
+end
+identity(-1)
+",
+    );
+    assert!(
+        message.contains("ContractError"),
+        "a terse fn postcondition failure must name ContractError, got: {message}"
+    );
+    assert!(
+        message.contains("postcondition"),
+        "a terse fn postcondition failure must say postcondition, got: {message}"
+    );
+    assert!(
+        message.contains("identity") && message.contains("result > 0"),
+        "a terse fn postcondition failure must name the function and condition, got: {message}"
+    );
+}

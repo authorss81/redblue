@@ -2039,3 +2039,41 @@ fn edge_the_disassembler_reports_an_out_of_range_operand_instead_of_panicking() 
         "a jump past the block should be reported:\n{text}"
     );
 }
+
+/// A function carrying a `needs` or `guarantees` clause is refused by the
+/// bytecode compiler rather than compiled with the clause silently dropped.
+#[test]
+fn edge_bytecode_refuses_function_contracts() {
+    for source in [
+        "to positive(x)\n    needs x > 0\n    give back x\nend\n",
+        "to positive(x)\n    give back x\n    guarantees result > 0\nend\n",
+    ] {
+        let error = compile_source(source)
+            .expect_err("a contract-bearing function must not compile to bytecode");
+        assert!(
+            error
+                .message()
+                .contains("function contracts are not supported by the bytecode compiler yet"),
+            "the refusal must name function contracts, got: {error}"
+        );
+    }
+}
+
+/// A method carrying a `needs` or `guarantees` clause is refused by the
+/// bytecode compiler rather than compiled with the clause silently dropped.
+#[test]
+fn edge_bytecode_refuses_method_contracts() {
+    for source in [
+        "object Counter\n    has value default 0\n    to can add(amount)\n        set this.value to this.value + amount\n        give back this.value\n        guarantees result > 0\n    end\nend\n",
+        "object Counter\n    has value default 0\n    to can add(amount)\n        needs amount > 0\n        give back this.value\n    end\nend\n",
+    ] {
+        let error = compile_source(source)
+            .expect_err("a contract-bearing method must not compile to bytecode");
+        assert!(
+            error
+                .message()
+                .contains("method contracts are not supported by the bytecode compiler yet"),
+            "the refusal must name method contracts, got: {error}"
+        );
+    }
+}
