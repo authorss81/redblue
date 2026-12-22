@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 
 use crate::bytecode::Chunk;
 use crate::error::{Error, Result, Span};
-use crate::parser::Stmt;
+use crate::parser::{Expr, Stmt};
 use crate::runtime::LruCache;
 
 /// Field storage for records and objects.
@@ -118,6 +118,14 @@ pub struct FunctionValue {
     /// keep every turn's cache alive for the rest of the run even though no
     /// value could reach it.
     cache: Arc<OnceLock<Mutex<LruCache>>>,
+    /// The `needs` preconditions and `guarantees` postconditions the
+    /// declaration wrote, checked on every call.
+    needs: Arc<Vec<Expr>>,
+    guarantees: Arc<Vec<Expr>>,
+    /// Where the declaration that carries these clauses was written, so a
+    /// clause failure points at the callable rather than at whatever body
+    /// statement happened to run last.
+    declaration_span: Span,
 }
 
 /// The next identity [`FunctionValue::new`] hands out.
@@ -143,7 +151,40 @@ impl FunctionValue {
             body,
             captured,
             cache: Arc::new(OnceLock::new()),
+            needs: Arc::new(Vec::new()),
+            guarantees: Arc::new(Vec::new()),
+            declaration_span: Span::unknown(),
         }
+    }
+
+    /// Attaches the declaration's contract clauses to this function value.
+    pub fn with_contracts(self, needs: Vec<Expr>, guarantees: Vec<Expr>) -> Self {
+        Self {
+            needs: Arc::new(needs),
+            guarantees: Arc::new(guarantees),
+            ..self
+        }
+    }
+
+    /// Records where the declaration carrying the contract clauses was written.
+    pub fn with_contract_span(mut self, span: Span) -> Self {
+        self.declaration_span = span;
+        self
+    }
+
+    /// The span of the declaration that carries these contract clauses.
+    pub fn declaration_span(&self) -> Span {
+        self.declaration_span
+    }
+
+    /// The `needs` preconditions, in the order they were written.
+    pub fn needs(&self) -> &[Expr] {
+        &self.needs
+    }
+
+    /// The `guarantees` postconditions, in the order they were written.
+    pub fn guarantees(&self) -> &[Expr] {
+        &self.guarantees
     }
 
     /// Gives this function a memory of `capacity` entries, if it has none yet.
@@ -199,11 +240,19 @@ impl FunctionValue {
 
     /// The answer this function remembers for `args`, if any.
     pub fn cached(&self, args: &[Value]) -> Option<Value> {
+        self.cached_entry(args).map(|(value, _)| value)
+    }
+
+    /// The answer and callee frame snapshot this function remembers for `args`,
+    /// if any.
+    pub fn cached_entry(&self, args: &[Value]) -> Option<(Value, CapturedScope)> {
         let cache = self.cache.get()?;
         let mut cache = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache.get(args)
+        cache
+            .get_entry(args)
+            .map(|entry| (entry.value, entry.frame))
     }
 
     /// Records `value` as this function's answer for `args`.
@@ -211,10 +260,16 @@ impl FunctionValue {
     /// A remembered answer can point back at this function, so filling a cache
     /// marks a cycle candidate for the automatic end-of-run pass.
     pub fn remember(&self, args: &[Value], value: Value) {
+        self.remember_with_frame(args, value, CapturedScope::new());
+    }
+
+    /// Records `value` and the callee frame snapshot as this function's answer
+    /// for `args`.
+    pub fn remember_with_frame(&self, args: &[Value], value: Value, frame: CapturedScope) {
         let Some(cache) = self.cache.get() else {
             return;
         };
-        remember_cycle_answer(cache, args, value);
+        remember_cycle_answer(cache, args, value, frame);
     }
 }
 
@@ -589,6 +644,9 @@ fn dismantle(handle: Arc<CycleCell>) {
                     body: _,
                     captured,
                     cache,
+                    needs: _,
+                    guarantees: _,
+                    declaration_span: _,
                 } = *function;
                 match Arc::try_unwrap(captured) {
                     Ok(scopes) => {
@@ -607,11 +665,14 @@ fn dismantle(handle: Arc<CycleCell>) {
                     let cache = cache
                         .into_inner()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for (args, answer) in cache.into_entries() {
+                    for (args, entry) in cache.into_entries() {
                         for value in args {
                             work.push(take_handle(value));
                         }
-                        work.push(take_handle(answer));
+                        work.push(take_handle(entry.value));
+                        for (_, value) in entry.frame {
+                            work.push(take_handle(value));
+                        }
                     }
                 }
             }
@@ -2657,11 +2718,14 @@ fn note_dropped_node_edges(kind: &ValueKind) {
                     let cache = cache
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for (args, value) in cache.entries() {
+                    for (args, entry) in cache.entries() {
                         for arg in args {
                             note_dropped_edge(arg);
                         }
-                        note_dropped_edge(value);
+                        note_dropped_edge(&entry.value);
+                        for value in entry.frame.values() {
+                            note_dropped_edge(value);
+                        }
                     }
                 }
             }
@@ -2805,24 +2869,34 @@ pub(crate) fn note_released_scope(scope: CapturedScope) {
 /// Stores an `lru_cache` answer and marks the cycle candidate that filling a
 /// cache can create. Defined here, after the value model, so the helper does
 /// not move the documented source lines.
-fn remember_cycle_answer(cache: &Mutex<LruCache>, args: &[Value], value: Value) {
+fn remember_cycle_answer(
+    cache: &Mutex<LruCache>,
+    args: &[Value],
+    value: Value,
+    frame: CapturedScope,
+) {
     // Filling or updating a cache can add a new edge from a parked function
-    // node and evict an old one. Record the addresses of every answer and key
-    // the cache touches so a parked sweep can re-seed those nodes instead of
-    // dismissing the mutation set as unrelated.
+    // node and evict an old one. Record the addresses of every answer, key and
+    // frame local the cache touches so a parked sweep can re-seed those nodes
+    // instead of dismissing the mutation set as unrelated.
     let mut affected = Vec::new();
     {
         let cache = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for (remembered, answer) in cache.entries() {
+        for (remembered, entry) in cache.entries() {
             for arg in remembered {
                 if is_cycle_node(arg.kind()) {
                     affected.push(cycle_node_address(arg));
                 }
             }
-            if is_cycle_node(answer.kind()) {
-                affected.push(cycle_node_address(answer));
+            if is_cycle_node(entry.value.kind()) {
+                affected.push(cycle_node_address(&entry.value));
+            }
+            for held in entry.frame.values() {
+                if is_cycle_node(held.kind()) {
+                    affected.push(cycle_node_address(held));
+                }
             }
         }
     }
@@ -2834,6 +2908,11 @@ fn remember_cycle_answer(cache: &Mutex<LruCache>, args: &[Value], value: Value) 
     if is_cycle_node(value.kind()) {
         affected.push(cycle_node_address(&value));
     }
+    for held in frame.values() {
+        if is_cycle_node(held.kind()) {
+            affected.push(cycle_node_address(held));
+        }
+    }
     CYCLE_CANDIDATES.store(true, Ordering::SeqCst);
     for address in affected {
         note_graph_mutation_at(Some(address));
@@ -2842,7 +2921,7 @@ fn remember_cycle_answer(cache: &Mutex<LruCache>, args: &[Value], value: Value) 
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert(args, value);
+    cache.insert_entry(args, value, frame);
 }
 
 /// Whether some thread has a pending reason to run the cycle collector.
@@ -2943,17 +3022,20 @@ fn visit_cycle_edges(
                     // visiting. The lock is the one `remember_cycle_answer`
                     // takes, so holding it for the rest of the walk would stop a
                     // program thread calling this memoised function.
-                    let entries: Vec<(Vec<Value>, Value)> = {
+                    let entries = {
                         let cache = cache
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         cache.entries().to_vec()
                     };
-                    for (args, value) in &entries {
+                    for (args, entry) in &entries {
                         for arg in args {
                             visit(arg);
                         }
-                        visit(value);
+                        visit(&entry.value);
+                        for value in entry.frame.values() {
+                            visit(value);
+                        }
                     }
                 }
             }
@@ -3074,17 +3156,20 @@ fn visit_external_container_edges(
                     // Snapshot and release the cache lock before visiting, as
                     // `visit_cycle_edges` does, so a concurrent call into the
                     // memoised function is not blocked for the whole walk.
-                    let entries: Vec<(Vec<Value>, Value)> = {
+                    let entries = {
                         let cache = cache
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         cache.entries().to_vec()
                     };
-                    for (args, value) in &entries {
+                    for (args, entry) in &entries {
                         for arg in args {
                             visit(arg);
                         }
-                        visit(value);
+                        visit(&entry.value);
+                        for value in entry.frame.values() {
+                            visit(value);
+                        }
                     }
                 }
             }
@@ -3158,11 +3243,14 @@ fn clear_cycle_edges(kind: &mut ValueKind, index: &HashMap<usize, usize>, remain
                     let cache = cache
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for (args, value) in cache.entries() {
+                    for (args, entry) in cache.entries() {
                         for arg in args {
                             count_removed_edge(arg, index, remaining);
                         }
-                        count_removed_edge(value, index, remaining);
+                        count_removed_edge(&entry.value, index, remaining);
+                        for value in entry.frame.values() {
+                            count_removed_edge(value, index, remaining);
+                        }
                     }
                 }
                 function.cache = Arc::new(OnceLock::new());
@@ -4744,6 +4832,78 @@ mod cycle_registry_tests {
         }
         drop(answer);
         (function, watch)
+    }
+
+    #[test]
+    fn edge_cache_frame_snapshot_deep_list_tears_down_iteratively() {
+        let _serial = test_lock();
+        let _collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+
+        let mut deep = Value::Nothing();
+        for _ in 0..50_000 {
+            deep = Value::list(vec![deep]);
+        }
+        let watch = Arc::downgrade(&deep.0);
+        let function = Value::Function(Box::new(
+            FunctionValue::new(
+                "deep_memo".to_string(),
+                Vec::new(),
+                FunctionBody::Statements(Arc::new(Vec::new())),
+                Arc::new(Vec::new()),
+            )
+            .with_cache(4),
+        ));
+        let mut frame = CapturedScope::new();
+        frame.insert("local".to_string(), deep);
+        if let ValueKind::Function(inner) = function.kind() {
+            inner.remember_with_frame(&[], Value::Number(1.0), frame);
+        } else {
+            panic!("expected a function");
+        }
+
+        drop(function);
+        assert!(
+            watch.upgrade().is_none(),
+            "tearing a function down must release a deep list held only in a frame snapshot"
+        );
+    }
+
+    #[test]
+    fn edge_cycle_through_cache_frame_snapshot_is_reclaimed() {
+        let _serial = test_lock();
+        let _collection = lock_cycle_collection();
+        let _ = take_cycle_candidates();
+
+        let function = Value::Function(Box::new(
+            FunctionValue::new(
+                "frame_cycle".to_string(),
+                Vec::new(),
+                FunctionBody::Statements(Arc::new(Vec::new())),
+                Arc::new(Vec::new()),
+            )
+            .with_cache(4),
+        ));
+        let mut record = Value::record(Fields::new());
+        let watch = Shared::downgrade(match record.kind() {
+            ValueKind::Record(fields) => fields,
+            other => panic!("expected a record, got {other:?}"),
+        });
+        assert!(record.set_field("function", function.clone()));
+        let mut frame = CapturedScope::new();
+        frame.insert("local".to_string(), record);
+        if let ValueKind::Function(inner) = function.kind() {
+            inner.remember_with_frame(&[], Value::Number(1.0), frame);
+        } else {
+            panic!("expected a function");
+        }
+
+        drop(function);
+        collect_cycles_locked();
+        assert!(
+            watch.upgrade().is_none(),
+            "a cycle closed through a frame snapshot must be visible to the collector"
+        );
     }
 
     #[test]

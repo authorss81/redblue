@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256, Sha512};
 use crate::error::{Error, Result, Span};
 use crate::lexer::Lexer;
 use crate::parser::{BinaryOp, Expr, Program, Statement, UnaryOp};
-use crate::value::{Fields, Shared, Value, ValueKind, ValueKindOption};
+use crate::value::{CapturedScope, Fields, Shared, Value, ValueKind, ValueKindOption};
 
 /// Parses a module file into the program its top level declares.
 ///
@@ -2355,9 +2355,21 @@ fn read_line(_args: &[Value], span: Span) -> Result<String> {
 /// arguments are one entry, with function values matched by identity rather
 /// than by the language's structural equality; see [`cache_key_eq`].
 #[derive(Debug, Clone)]
+pub struct CacheEntry {
+    /// The answer the decorated callable gave for the key.
+    pub value: Value,
+    /// The callee frame's own scope when the answer was recorded.
+    ///
+    /// A postcondition checked on a cache hit runs in a fresh frame that did
+    /// not execute the body, so the body locals it may name are restored from
+    /// this snapshot instead of coming from a second run of the body.
+    pub frame: CapturedScope,
+}
+
+#[derive(Debug, Clone)]
 pub struct LruCache {
     capacity: usize,
-    entries: Vec<(Vec<Value>, Value)>,
+    entries: Vec<(Vec<Value>, CacheEntry)>,
 }
 
 impl LruCache {
@@ -2368,30 +2380,31 @@ impl LruCache {
         }
     }
 
-    /// The answer recorded for `args`, if one is remembered, made the most
-    /// recently used entry by the read.
-    pub fn get(&mut self, args: &[Value]) -> Option<Value> {
+    /// The whole entry recorded for `args`, including the frame snapshot, made
+    /// the most recently used entry by the read.
+    pub fn get_entry(&mut self, args: &[Value]) -> Option<CacheEntry> {
         let index = self
             .entries
             .iter()
             .position(|(remembered, _)| cache_key_eq(remembered, args))?;
         let entry = self.entries.remove(index);
-        let value = entry.1.clone();
+        let cached = entry.1.clone();
         self.entries.push(entry);
-        Some(value)
+        Some(cached)
     }
 
     /// The remembered entries, oldest first.
     ///
-    /// The cycle collector walks these as edges: both the argument key and the
-    /// remembered answer are strong references the cache owns.
-    pub(crate) fn entries(&self) -> &[(Vec<Value>, Value)] {
+    /// The cycle collector walks these as edges: the argument key, the
+    /// remembered answer and the frame snapshot are strong references the
+    /// cache owns.
+    pub(crate) fn entries(&self) -> &[(Vec<Value>, CacheEntry)] {
         &self.entries
     }
 
     /// Moves the remembered entries out, for iterative teardown of a function
     /// value whose cache holds deep structures.
-    pub(crate) fn into_entries(self) -> Vec<(Vec<Value>, Value)> {
+    pub(crate) fn into_entries(self) -> Vec<(Vec<Value>, CacheEntry)> {
         self.entries
     }
 
@@ -2400,9 +2413,9 @@ impl LruCache {
         self.entries.clear();
     }
 
-    /// Records `value` for `args`, evicting the least recently used entry when
-    /// the cache is already at its capacity.
-    pub fn insert(&mut self, args: &[Value], value: Value) {
+    /// Records `value` and its callee frame snapshot for `args`, evicting the
+    /// least recently used entry when the cache is already at its capacity.
+    pub fn insert_entry(&mut self, args: &[Value], value: Value, frame: CapturedScope) {
         if self.capacity == 0 {
             return;
         }
@@ -2416,7 +2429,8 @@ impl LruCache {
         while self.entries.len() >= self.capacity {
             self.entries.remove(0);
         }
-        self.entries.push((args.to_vec(), value));
+        self.entries
+            .push((args.to_vec(), CacheEntry { value, frame }));
     }
 }
 
@@ -7957,7 +7971,7 @@ mod tests {
     /// matched by identity, including when it is nested in a list.
     #[test]
     fn edge_lru_cache_keys_function_arguments_by_identity() {
-        use crate::value::{FunctionBody, FunctionValue};
+        use crate::value::{CapturedScope, FunctionBody, FunctionValue};
 
         let function = |name: &str| {
             Value::Function(Box::new(FunctionValue::new(
@@ -7975,19 +7989,28 @@ mod tests {
         );
 
         let mut cache = LruCache::new(4);
-        cache.insert(&[first.clone(), Value::Number(1.0)], Value::Number(2.0));
+        cache.insert_entry(
+            &[first.clone(), Value::Number(1.0)],
+            Value::Number(2.0),
+            CapturedScope::new(),
+        );
         assert_eq!(
-            cache.get(&[second.clone(), Value::Number(1.0)]),
+            cache
+                .get_entry(&[second.clone(), Value::Number(1.0)])
+                .map(|entry| entry.value),
             None,
             "a distinct function value must not answer from another's entry"
         );
 
-        cache.insert(
+        cache.insert_entry(
             &[Value::list(vec![first]), Value::Number(1.0)],
             Value::Number(3.0),
+            CapturedScope::new(),
         );
         assert_eq!(
-            cache.get(&[Value::list(vec![second]), Value::Number(1.0)]),
+            cache
+                .get_entry(&[Value::list(vec![second]), Value::Number(1.0)])
+                .map(|entry| entry.value),
             None,
             "a function nested in a list key is still matched by identity"
         );

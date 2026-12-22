@@ -188,12 +188,32 @@ impl Linter {
         self.scopes.pop();
     }
 
-    fn analyze_callable(&mut self, params: &[String], body: &[Stmt], span: Span) {
+    fn analyze_callable(
+        &mut self,
+        params: &[String],
+        body: &[Stmt],
+        needs: &[Expr],
+        guarantees: &[Expr],
+        span: Span,
+    ) {
         self.scopes.push(HashSet::new());
         for param in params {
             self.bind_signature(param, span);
         }
-        self.analyze_body_in_current_scope(body);
+        // A clause is executable code: a name read only there is read, whether
+        // it is a parameter, an outer variable, or a body local named by a
+        // postcondition, so the walk covers the clauses in the same scope as
+        // the body rather than stopping at the statements.
+        for condition in needs {
+            self.analyze_expr(condition);
+        }
+        for stmt in body {
+            self.analyze_statement(stmt);
+        }
+        for condition in guarantees {
+            self.analyze_expr(condition);
+        }
+        self.scopes.pop();
     }
 
     fn use_name(&mut self, name: &str) {
@@ -325,13 +345,24 @@ impl Linter {
                 }
             }
             Statement::Function {
-                name, params, body, ..
+                name,
+                params,
+                body,
+                needs,
+                guarantees,
+                ..
             } => {
                 self.defined_functions.insert(name.clone());
-                self.analyze_callable(params, body, span);
+                self.analyze_callable(params, body, needs, guarantees, span);
             }
-            Statement::Method { params, body, .. } => {
-                self.analyze_callable(params, body, span);
+            Statement::Method {
+                params,
+                body,
+                needs,
+                guarantees,
+                ..
+            } => {
+                self.analyze_callable(params, body, needs, guarantees, span);
             }
             Statement::Has { default, .. } => {
                 if let Some(expr) = default {
@@ -454,7 +485,7 @@ impl Linter {
             // A literal has no name to report as defined and no unused-variable
             // bookkeeping of its own; only the scope it opens is new.
             Expr::FunctionLiteral { params, body } => {
-                self.analyze_callable(params, body, Span::unknown());
+                self.analyze_callable(params, body, &[], &[], Span::unknown());
             }
         }
     }
