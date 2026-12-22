@@ -919,13 +919,13 @@ fn edge_a_typed_catch_changes_no_operand_shape_in_the_bytecode() {
     );
 
     // Typed catch added no operand to `TRY`; version 7 added pattern-matching
-    // instructions and version 8 added `DROP`, so a `.rbc` written today still
-    // decodes and names the kind the handler matches under the version it
-    // states.
+    // instructions, version 8 added `DROP`, and version 9 added the numeric
+    // fast-path opcodes, so a `.rbc` written today still decodes and names the
+    // kind the handler matches under the version it states.
     assert_eq!(
         redblue::bytecode::FORMAT_VERSION,
-        8,
-        "the format version moves with each added instruction (version 7 pattern matching, version 8 DROP)"
+        9,
+        "the format version moves with each added instruction (version 7 pattern matching, version 8 DROP, version 9 ADD_INT/ADD_NUM)"
     );
     let round_tripped =
         redblue::bytecode::Chunk::decode(&typed_chunk.encode()).expect("a .rbc decodes");

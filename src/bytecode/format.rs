@@ -91,7 +91,12 @@ pub const MAGIC: [u8; 4] = *b"RED\x1a";
 /// use. A version-7 build has no instruction for that byte, and the version
 /// word moves with the addition, as for every instruction added since version
 /// 3, so a refusal names the version read rather than only the byte.
-pub const FORMAT_VERSION: u16 = 8;
+///
+/// Version 9 added `ADD_INT` and `ADD_NUM`, at bytes 54 and 55, which no earlier
+/// version used. They are the type-specialized numeric addition fast paths the
+/// bytecode VM installs at monomorphic loop sites; each guards its own
+/// operands and falls back to `ADD` when the guard does not hold.
+pub const FORMAT_VERSION: u16 = 9;
 
 /// The operand that says "there is no block here".
 ///

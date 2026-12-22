@@ -1131,9 +1131,28 @@ fn edge_the_module_instructions_take_bytes_no_earlier_version_used() {
         "DROP took the byte after MATCH_FAIL"
     );
     assert_eq!(
+        Opcode::AddInt.to_byte(),
+        54,
+        "ADD_INT took the byte after DROP, which was the end of the table"
+    );
+    assert_eq!(
+        Opcode::AddNum.to_byte(),
+        55,
+        "ADD_NUM took the byte after ADD_INT"
+    );
+    assert_eq!(
         Opcode::ALL.len(),
-        Opcode::Drop.to_byte() as usize + 1,
+        Opcode::AddNum.to_byte() as usize + 1,
         "the table is indexed by byte value, so it ends at the last instruction"
+    );
+    assert!(
+        !Opcode::AddInt.has_operand()
+            && !Opcode::AddInt.has_aux()
+            && !Opcode::AddInt.takes_constant_index()
+            && !Opcode::AddNum.has_operand()
+            && !Opcode::AddNum.has_aux()
+            && !Opcode::AddNum.takes_constant_index(),
+        "the specialized numeric additions take their two operands from the stack and carry no operands"
     );
     for opcode in Opcode::ALL {
         assert_eq!(

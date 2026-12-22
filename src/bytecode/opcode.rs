@@ -260,6 +260,19 @@ pub enum Opcode {
     /// is left alone: dropping a global would be a language change, not a
     /// reclamation.
     Drop,
+    /// Adds two numbers through the integer fast path.
+    ///
+    /// Both operands must be exact whole numbers that fit an `i64`, and the
+    /// sum must not overflow it. Any other operand pair, or an overflow, falls
+    /// back to the generic `ADD` operation, so a dynamic type switch or a value
+    /// past the integer range keeps the exact result and error of `ADD`.
+    AddInt,
+    /// Adds two numbers through the guarded numeric fast path.
+    ///
+    /// Both operands must be numbers and the sum must be finite. A non-number
+    /// operand or a sum that is not finite falls back to the generic `ADD`
+    /// operation, preserving its exact result and error.
+    AddNum,
 }
 
 impl Opcode {
@@ -321,6 +334,8 @@ impl Opcode {
         Opcode::EndMatch,
         Opcode::MatchFail,
         Opcode::Drop,
+        Opcode::AddInt,
+        Opcode::AddNum,
     ];
 
     /// The opcode a byte stands for, or `None` when the byte is not assigned.
@@ -391,6 +406,8 @@ impl Opcode {
             Opcode::EndMatch => "END_MATCH",
             Opcode::MatchFail => "MATCH_FAIL",
             Opcode::Drop => "DROP",
+            Opcode::AddInt => "ADD_INT",
+            Opcode::AddNum => "ADD_NUM",
         }
     }
 
@@ -430,6 +447,8 @@ impl Opcode {
                 | Opcode::Expect
                 | Opcode::EndMatch
                 | Opcode::MatchFail
+                | Opcode::AddInt
+                | Opcode::AddNum
         )
     }
 }

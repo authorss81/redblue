@@ -1,6 +1,6 @@
 # The Redblue bytecode format (`.rbc`)
 
-**Format version: 8.** This document is the normative description of the file
+**Format version: 9.** This document is the normative description of the file
 `rb compile` writes and `rb dis` reads. The encoder and decoder that implement
 it are `src/bytecode/format.rs`; the instruction set is
 `src/bytecode/opcode.rs`.
@@ -28,8 +28,8 @@ Two rules govern every change to this format:
    reader older than the addition has no instruction for the new byte and
    refuses the file, so the file must say a version that reader does not know
    rather than one it claims to support. A reader refuses a version it does not
-   know rather than guessing. Versions 3, 4, 6 and 7 all bumped the version for
-   an added instruction.
+   know rather than guessing. Versions 3, 4, 6, 7, 8 and 9 all bumped the
+   version for an added instruction.
 
 ## File layout
 
@@ -58,13 +58,13 @@ A file that does not begin with the magic is refused with
 
 ### Format version
 
-A `u16`. This build reads and writes `8`. Any other value is refused with
-`unknown bytecode format version <n>: this build reads version 8`.
+A `u16`. This build reads and writes `9`. Any other value is refused with
+`unknown bytecode format version <n>: this build reads version 9`.
 
 #### What each version changed
 
 Versions 1 and 2 changed no byte value and no record layout — only what an
-operand means, and one refusal. Versions 3, 4, 6, 7 and 8 each added
+operand means, and one refusal. Versions 3, 4, 6, 7, 8 and 9 each added
 instructions, constant tags or record fields at byte values no earlier version
 used, so the numbers written into a file still mean what they meant; the
 version word moved with each addition, under rule 2. Version 5 changed no byte
@@ -81,6 +81,7 @@ had no use for.
 | 6 | Added `MIGHT_FAIL` at byte 49, which is what `might fail <call>` compiles to, and gave the `NOP` a third marker operand, `MIGHT_FAIL_END_MARKER`, which is where that guard is taken away again on the path where nothing failed. |
 | 7 | Added `MATCH`, `END_MATCH` and `MATCH_FAIL` at bytes 50–52, which `when … matches` compiles to, and added constant tag 4 `Pattern`, which `MATCH` reads. A version-6 file is refused rather than half-read as a program with pattern instructions it cannot run or pattern constants it cannot decode. |
 | 8 | Added `DROP` at byte 53, which releases a local binding after its last use: a loop turn, a parameter path or a catch body gives its value back then rather than waiting for teardown. No earlier version assigned byte 53, so every earlier file still means what it meant; a version-7 build, though, has no instruction for that byte, and the version word moves with the addition so a reader older than it refuses the version rather than reaching an instruction it cannot read. A version-7 file is refused by this build for the same reason: one version word names one instruction set. |
+| 9 | Added `ADD_INT` and `ADD_NUM` at bytes 54 and 55, the type-specialized numeric addition fast paths the VM installs at monomorphic loop sites. Each guards its own operands and falls back to `ADD` on a type switch or overflow, so they add no new result or failure of their own. No earlier version assigned bytes 54 or 55; a version-8 build has no instruction for them and the version word moves so it refuses the file rather than reaching an unknown byte. |
 
 An earlier file is refused rather than half-read: the same bytes would mean
 two different things, and rule 2 above is what makes that a new version rather
@@ -259,6 +260,8 @@ always `0`.
 | 51 | `END_MATCH` | — | — | closes the scope `MATCH` opened |
 | 52 | `MATCH_FAIL` | — | — | raises the runtime failure `when statement matched no pattern and has no otherwise` |
 | 53 | `DROP` | name index | — | releases the named local binding: the last use is over, so its value may be reclaimed now; a global of the same name is left alone |
+| 54 | `ADD_INT` | — | — | pops two, pushes their sum through the exact-`i64` fast path; a non-integer operand or `i64` overflow falls back to `ADD` |
+| 55 | `ADD_NUM` | — | — | pops two, pushes their sum through the finite-`f64` fast path; a non-number operand or non-finite sum falls back to `ADD` |
 
 A recovery target names an instruction, so an offset of `len` or more — the block's
 own length, one past its last instruction — is a malformed file and is reported
@@ -539,7 +542,7 @@ stack and an unknown variable are refused on the same terms.
 ## What `rb dis` prints
 
 ```
-; redblue bytecode v8
+; redblue bytecode v9
 ; constants: 2
 ;   [0] 1
 ;   [1] n

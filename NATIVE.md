@@ -34,13 +34,13 @@ components it would consume, with the reason each is or is not reusable.
 
 | Component | Where | Reusable for a native backend? |
 |---|---|---|
-| Lexer, parser, analyzer | `src/lib.rs:135` (`run_source_in`), `src/bytecode/format.rs:298` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
+| Lexer, parser, analyzer | `src/lib.rs:135` (`run_source_in`), `src/bytecode/format.rs:303` (`Chunk::compile`) | **Yes, unchanged.** A native backend can consume the same AST or the same checked program. |
 | AST-to-bytecode lowering | `src/bytecode/codegen.rs:32` (`compile`) | **Yes as the first IR**, with a caveat: it deliberately emits names, not slots (`src/bytecode/codegen.rs:7`). A backend needs a later name-resolution pass. |
-| Opcode set | `src/bytecode/opcode.rs:60` (`Opcode`), `src/bytecode/opcode.rs:294` (`from_byte`), `src/bytecode/opcode.rs:305` (`name`) | **Yes.** The opcode bytes are stable and documented; a backend can translate the same instruction stream. |
-| Chunk, block, instruction and constant types | `src/bytecode/format.rs:244` (`Chunk`), `src/bytecode/format.rs:222` (`Block`), `src/bytecode/format.rs:158` (`Instruction`), `src/bytecode/format.rs:111` (`Constant`) | **Yes.** This is the in-memory IR a backend would translate. |
-| Encoder and decoder | `src/bytecode/format.rs:313` (`encode`), `src/bytecode/format.rs:331` (`decode`), version at `src/bytecode/format.rs:94` | **Yes, but should be left alone for the first backend.** The decoder is strict about the version and refuses anything it does not know. |
+| Opcode set | `src/bytecode/opcode.rs:60` (`Opcode`), `src/bytecode/opcode.rs:342` (`from_byte`), `src/bytecode/opcode.rs:353` (`name`) | **Yes.** The opcode bytes are stable and documented; a backend can translate the same instruction stream. |
+| Chunk, block, instruction and constant types | `src/bytecode/format.rs:272` (`Chunk`), `src/bytecode/format.rs:250` (`Block`), `src/bytecode/format.rs:186` (`Instruction`), `src/bytecode/format.rs:129` (`Constant`) | **Yes.** This is the in-memory IR a backend would translate. |
+| Encoder and decoder | `src/bytecode/format.rs:318` (`encode`), `src/bytecode/format.rs:336` (`decode`), version at `src/bytecode/format.rs:99` | **Yes, but should be left alone for the first backend.** The decoder is strict about the version and refuses anything it does not know. |
 | Disassembler | `src/bytecode/disasm.rs:102` (`render`), `src/bytecode/disasm.rs:35` (`render_compact`) | **Yes.** It is a pure function of a chunk and is useful for differential testing the backend's input. |
-| Bytecode VM | `src/bytecode/vm.rs:853` (`BytecodeVm`), `src/bytecode/vm.rs:1336` (`run`), `src/bytecode/vm.rs:4371` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
+| Bytecode VM | `src/bytecode/vm.rs:1014` (`BytecodeVm`), `src/bytecode/vm.rs:1538` (`run`), `src/bytecode/vm.rs:4949` (`call_function`) | **Yes as the semantic oracle, not as the code generator.** The native backend must agree with it instruction for instruction and error for error. |
 | Tree-walking VM | `src/interpreter.rs:460` (`Vm`), `src/interpreter.rs:1931` (`run`), `src/interpreter.rs:2043` (captured locals) | **Yes as the second oracle.** It is the language's reference behaviour. |
 | Runtime operations | `src/runtime.rs:371` (`binary_op`), `src/runtime.rs:317` (`index`), `src/runtime.rs:256` (`property`), `src/runtime.rs:3442` (`builtin`) | **Partly.** Native code can call these through a runtime ABI, but calling one per operation is the slow path the backend is supposed to remove. |
 | Value model | `src/value.rs:421` (`Value`), `src/value.rs:23` (`Fields`), `src/value.rs:39` (`Captured`), `src/value.rs:50` (`FunctionBody`), `src/value.rs:87` (`FunctionValue`), `src/value.rs:583` (`Shared`) | **Only with a runtime contract.** Dynamic tags, `f64` numbers, shared lists/records, captured scope maps and function bodies all need a native representation or a call into Rust. |
@@ -58,7 +58,7 @@ lookups.
 
 A realistic first backend has this pipeline:
 
-1. **Read the existing IR.** Decode `.rbc` version 8 (`src/bytecode/format.rs:94`)
+1. **Read the existing IR.** Decode `.rbc` version 9 (`src/bytecode/format.rs:99`)
    or take a `Chunk` in memory.
 2. **Build a control-flow graph.** Bytecode jumps are block-local
    (`docs/BYTECODE.md` block section), but a function is still a block tree and a
@@ -67,7 +67,7 @@ A realistic first backend has this pipeline:
    and edges.
 3. **Lower the operand stack to SSA or virtual registers.** Every opcode has a
    documented stack effect; the existing VM interprets it with an operand stack
-   (`src/bytecode/vm.rs:1336`). A backend needs stack-to-SSA conversion and
+   (`src/bytecode/vm.rs:1538`). A backend needs stack-to-SSA conversion and
    liveness.
 4. **Resolve names, or accept hash lookups.** The compiler emits names on
    purpose (`src/bytecode/codegen.rs:7`). The VM resolves them against captured
@@ -81,7 +81,7 @@ A realistic first backend has this pipeline:
    same line number, same step-budget point, same catchability, same record order,
    same Unicode handling.
 7. **Add an execution command and a differential test.** The cheapest proof is
-   that the native path and `src/bytecode/vm.rs:1336` produce identical output
+   that the native path and `src/bytecode/vm.rs:1538` produce identical output
    and identical failures over `corpus/` (370 programs as of this study),
    `examples/` (7 programs), `modules/`, and `bootstrap/compiler.rb`.
 
@@ -124,7 +124,7 @@ language documents.
 ### 3. The IR is stack bytecode, not SSA, and jumps are block-local
 
 The VM is a stack machine with explicit frames, operand stacks, loop sites and
-handler stacks (`src/bytecode/vm.rs:853`, `src/bytecode/vm.rs:1336`). Bytecode instructions carry
+handler stacks (`src/bytecode/vm.rs:1014`, `src/bytecode/vm.rs:1538`). Bytecode instructions carry
 jump targets that are valid only inside their own block.
 
 **Cost:** the backend needs a real CFG builder, stack-height analysis, SSA
@@ -153,7 +153,7 @@ builtins. That is where the design effort goes, not into instruction selection.
 Redblue promises exact error kinds and messages, catchable runtime failures,
 `finally` ordering, `might fail`, record insertion order, deterministic
 disassembly, and resource limits. The bytecode VM already charges one step per
-statement (`src/bytecode/vm.rs:1569`) so both engines stop at the same point.
+statement (`src/bytecode/vm.rs:1781`) so both engines stop at the same point.
 The self-hosted fixed point is byte-for-byte (`docs/BOOTSTRAP.md:16`).
 
 **Cost:** the native backend must instrument statement boundaries or prove it
@@ -177,13 +177,13 @@ be written down and tested, not assumed.
 
 ### 7. The `.rbc` format is a compatibility contract
 
-`FORMAT_VERSION` is 8 (`src/bytecode/format.rs:94`). The decoder refuses any
-other version (`src/bytecode/format.rs:331`), and the format rules say a byte
+`FORMAT_VERSION` is 9 (`src/bytecode/format.rs:99`). The decoder refuses any
+other version (`src/bytecode/format.rs:336`), and the format rules say a byte
 value already written never changes while any change an earlier reader would
 refuse or decode differently bumps the version (`docs/BYTECODE.md:25`). `rb dis`
 prints the version in its banner (`src/bytecode/disasm.rs:107`).
 
-**Cost:** a first backend should consume version 8 unchanged. If it needs slot
+**Cost:** a first backend should consume version 9 unchanged. If it needs slot
 annotations, type feedback, a different closure layout, or new opcodes, that is
 a new format version, a decoder change, a `docs/BYTECODE.md` change, a
 disassembler change, and new tests that old files are still refused or still
@@ -239,14 +239,14 @@ optimisation ceiling is higher, but paying its system-toolchain cost before the
 IR has slot resolution and type feedback would be optimising the wrong layer.
 No crate is added by this phase, so none of these costs are incurred yet.
 
-## Effect on `.rbc` version 8 and `rb dis`
+## Effect on `.rbc` version 9 and `rb dis`
 
-A first backend should **read version 8 unchanged**. That has three consequences:
+A first backend should **read version 9 unchanged**. That has three consequences:
 
 1. **No format bump is required for execution.** The backend consumes the same
    `Chunk`, `Block`, `Instruction` and `Constant` values the VM consumes
-   (`src/bytecode/format.rs:267`, `src/bytecode/format.rs:245`, `src/bytecode/format.rs:181`, `src/bytecode/format.rs:124`). `FORMAT_VERSION`
-   stays 8 (`src/bytecode/format.rs:94`).
+   (`src/bytecode/format.rs:272`, `src/bytecode/format.rs:250`, `src/bytecode/format.rs:186`, `src/bytecode/format.rs:129`). `FORMAT_VERSION`
+   stays 9 (`src/bytecode/format.rs:99`).
 2. **`rb dis` is unaffected.** It is a pure function of a chunk and its banner
    prints the format version (`src/bytecode/disasm.rs:102`, `src/bytecode/disasm.rs:107`). If the
    backend adds no opcodes and no operand meanings, the disassembly of an
@@ -352,7 +352,7 @@ A future reader should check these conditions rather than re-derive the whole
 study. The deferral is wrong if any of them becomes true.
 
 1. **The cost of the missing layers collapses.** If a minimal Cranelift lowerer
-   for version 8 can be built in a few hundred lines, with a runtime ABI that is
+   for version 9 can be built in a few hundred lines, with a runtime ABI that is
    already stable, and gives at least 3x on the benchmark suite, then waiting for
    slot resolution and type feedback is unnecessary.
 2. **CI or self-hosting becomes the bottleneck.** If running the corpus and the
@@ -383,12 +383,13 @@ study. The deferral is wrong if any of them becomes true.
 
 - **Decision:** defer.
 - **First implementation if the trigger fires:** a Cranelift backend that consumes
-  `.rbc` version 8, preserves the existing runtime semantics, and is gated by
+  `.rbc` version 9, preserves the existing runtime semantics, and is gated by
   differential tests plus the byte-identical self-hosted fixed point.
 - **Not part of this phase:** any code generator, any new dependency, any
   format change, any OS or GPU work.
 - **Review note:** the opening line of `docs/BYTECODE.md` now states "Format
-  version: 8", matching `src/bytecode/format.rs:94` and `docs/BYTECODE.md:3`.
-  Phase 182 updated the statement after the format gained pattern matching, and
-  phase 156 did so again after `DROP` moved the format to version 8; phase 130
+  version: 9", matching `src/bytecode/format.rs:99` and `docs/BYTECODE.md:3`.
+  Phase 182 updated the statement after the format gained pattern matching,
+  phase 156 did so again after `DROP` moved the format to version 8, and phase
+  188 did so again after `ADD_INT`/`ADD_NUM` moved it to version 9; phase 130
   corrected the former version-4 sentence and added a guard test.

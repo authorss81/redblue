@@ -134,6 +134,50 @@ fn stated_format_version(document: &str) -> Result<u16, String> {
     Ok(first)
 }
 
+/// The version the document says "This build reads and writes `N`" for.
+///
+/// The opening marker is not the only place the version is stated: the prose
+/// under `### Format version` names it again, and a document that updates one
+/// while leaving the other stale tells a reader two different formats.
+fn reads_and_writes_version(document: &str) -> Result<u16, String> {
+    let marker = "reads and writes `";
+    let mut versions = Vec::new();
+    let mut rest = document;
+    while let Some(start) = rest.find(marker) {
+        let after = &rest[start + marker.len()..];
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        if digits.is_empty() {
+            return Err(format!(
+                "the `reads and writes` statement has no number: {:?}",
+                after.chars().take(24).collect::<String>()
+            ));
+        }
+        let suffix = &after[digits.len()..];
+        if !suffix.starts_with('`') {
+            return Err(format!(
+                "the `reads and writes` statement must close its number with a backtick: {:?}",
+                after.chars().take(24).collect::<String>()
+            ));
+        }
+        let version = digits.parse::<u16>().map_err(|error| {
+            format!("the `reads and writes` version {digits:?} is not a u16: {error}")
+        })?;
+        versions.push(version);
+        rest = &suffix[1..];
+    }
+    let Some(&first) = versions.first() else {
+        return Err(
+            "docs/BYTECODE.md no longer says `This build reads and writes `N``".to_string(),
+        );
+    };
+    if versions.iter().any(|version| *version != first) {
+        return Err(format!(
+            "docs/BYTECODE.md says `reads and writes` more than one version: {versions:?}"
+        ));
+    }
+    Ok(first)
+}
+
 /// Checks every drift the normative document must not have. Returns the
 /// version it stated so callers can see what was compared.
 fn validate(document: &str) -> Result<u16, String> {
@@ -146,6 +190,13 @@ fn validate(document: &str) -> Result<u16, String> {
     if stated != FORMAT_VERSION {
         return Err(format!(
             "docs/BYTECODE.md states format version {stated}, but \
+             src/bytecode/format.rs declares FORMAT_VERSION = {FORMAT_VERSION}"
+        ));
+    }
+    let writes = reads_and_writes_version(document)?;
+    if writes != FORMAT_VERSION {
+        return Err(format!(
+            "docs/BYTECODE.md says this build reads and writes `{writes}`, but \
              src/bytecode/format.rs declares FORMAT_VERSION = {FORMAT_VERSION}"
         ));
     }
@@ -192,6 +243,25 @@ fn edge_stale_documented_version_is_rejected() {
 }
 
 #[test]
+fn edge_stale_reads_and_writes_version_is_rejected() {
+    let original = document();
+    let current = format!("This build reads and writes `{FORMAT_VERSION}`.");
+    let stale = original.replacen(&current, "This build reads and writes `4`.", 1);
+    assert_ne!(
+        original, stale,
+        "the document should say this build reads and writes `{FORMAT_VERSION}`"
+    );
+
+    let error = validate(&stale)
+        .expect_err("a copy whose prose still says reads and writes `4` must be rejected");
+    assert!(
+        error.contains("reads and writes `4`")
+            && error.contains(&format!("FORMAT_VERSION = {FORMAT_VERSION}")),
+        "the rejection should name both versions, got: {error}"
+    );
+}
+
+#[test]
 fn edge_missing_or_malformed_version_is_rejected() {
     for malformed in [
         "",
@@ -232,8 +302,10 @@ fn edge_version_marker_without_closing_emphasis_is_rejected() {
 
 #[test]
 fn edge_version_marker_closer_allows_following_prose() {
-    let marked =
-        format!("**Format version: {FORMAT_VERSION}.** This document follows the marker.\n");
+    let marked = format!(
+        "**Format version: {FORMAT_VERSION}.** This document follows the marker.\n\
+         A `u16`. This build reads and writes `{FORMAT_VERSION}`.\n"
+    );
     assert_eq!(
         validate(&marked),
         Ok(FORMAT_VERSION),

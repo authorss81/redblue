@@ -552,6 +552,10 @@ struct Frame {
     globals_only: bool,
     /// The loops in this block, found once when the frame was pushed.
     sites: Vec<LoopSite>,
+    /// The block's slot in [`BytecodeVm::numeric_blocks`], resolved on the
+    /// first loop `ADD`. Shared by every frame that runs the same block, so
+    /// repeated calls keep what the loop has learned.
+    numeric_block: Option<usize>,
     /// The decorated function this frame's eventual value belongs to, and the
     /// arguments it was called with. `None` for a call that is not decorated.
     cache: Option<(FunctionValue, Vec<Value>)>,
@@ -588,6 +592,86 @@ struct PendingListCall {
     kind: PendingListKind,
     accumulator: Option<Value>,
     current: Option<Value>,
+}
+
+/// How many times a loop's `ADD` site must see the same numeric kind before
+/// the VM switches it to a specialized opcode.
+const NUMERIC_SPECIALIZATION_THRESHOLD: u32 = 8;
+
+/// The numeric representation a specialized `ADD` fast path was chosen for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NumericKind {
+    /// Both operands are exact whole numbers that fit an `i64`.
+    Int,
+    /// Both operands are numbers, at least one of them not an `i64` integer.
+    Float,
+}
+
+/// What the VM has learned about one `ADD` site inside a loop.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum NumericSpec {
+    /// Not enough evidence yet, or a guard failed and the site deoptimized.
+    #[default]
+    Unseen,
+    /// The site has seen `count` consecutive operations of one kind.
+    Monomorphic { kind: NumericKind, count: u32 },
+    /// The site runs the fast path for `kind` and guards every execution.
+    Specialized(NumericKind),
+}
+
+/// Numeric feedback for one code block's `ADD` sites, shared by every frame
+/// running that block.
+#[derive(Default)]
+struct NumericFeedback {
+    /// The `(ip, spec)` pairs actually seen, sorted by instruction offset.
+    /// Only touched sites are stored, so a block with no loop addition costs
+    /// nothing and a loop site costs one entry regardless of block length.
+    sites: Vec<(usize, NumericSpec)>,
+}
+
+impl NumericFeedback {
+    /// The feedback for the instruction at `ip`, `Unseen` when untouched.
+    fn get(&self, ip: usize) -> NumericSpec {
+        match self.sites.binary_search_by_key(&ip, |&(at, _)| at) {
+            Ok(index) => self.sites[index].1,
+            Err(_) => NumericSpec::Unseen,
+        }
+    }
+
+    /// Records `spec` for the instruction at `ip`, removing the entry again
+    /// when a guard reset returns it to `Unseen`.
+    fn set(&mut self, ip: usize, spec: NumericSpec) {
+        match self.sites.binary_search_by_key(&ip, |&(at, _)| at) {
+            Ok(index) => {
+                if spec == NumericSpec::Unseen {
+                    self.sites.remove(index);
+                } else {
+                    self.sites[index].1 = spec;
+                }
+            }
+            Err(index) => {
+                if spec != NumericSpec::Unseen {
+                    self.sites.insert(index, (ip, spec));
+                }
+            }
+        }
+    }
+}
+
+/// The key naming one block for shared numeric feedback: the chunk's address
+/// plus a hash of the block's path within it.
+///
+/// A collision can only make two sites share feedback, and every fast path
+/// guards its own operands, so it cannot change a result or a failure.
+fn numeric_block_key(chunk: &Arc<Chunk>, path: &[u32]) -> (usize, u64) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash ^= path.len() as u64;
+    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    for segment in path {
+        hash ^= u64::from(*segment);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (Arc::as_ptr(chunk) as usize, hash)
 }
 
 /// A loop in a block, located from its backward jump.
@@ -732,6 +816,64 @@ fn binary_operator(opcode: Opcode) -> &'static BinaryOp {
         Opcode::And => &AND,
         Opcode::Or => &OR,
         _ => &IN,
+    }
+}
+
+/// The exact `i64` a `number` holds, when it is a whole number in range.
+///
+/// Redblue numbers are `f64`, so only whole numbers inside `i64`'s range can
+/// take the integer fast path. Negative zero is excluded because adding it
+/// through `i64` would lose the sign bit that IEEE-754 addition preserves.
+fn exact_i64(value: &Value) -> Option<i64> {
+    let ValueKind::Number(number) = value.kind() else {
+        return None;
+    };
+    if !number.is_finite() || number.fract() != 0.0 {
+        return None;
+    }
+    if *number == 0.0 && number.is_sign_negative() {
+        return None;
+    }
+    // -2^63 is exactly representable and is `i64::MIN`; 2^63 is one past
+    // `i64::MAX`, so the upper bound is exclusive.
+    if *number < -9_223_372_036_854_775_808.0 || *number >= 9_223_372_036_854_775_808.0 {
+        return None;
+    }
+    Some(*number as i64)
+}
+
+/// The numeric kind an `ADD` site's operands are worth specializing for.
+fn numeric_kind(left: &Value, right: &Value) -> Option<NumericKind> {
+    match (left.kind(), right.kind()) {
+        (ValueKind::Number(_), ValueKind::Number(_)) => {
+            if exact_i64(left).is_some() && exact_i64(right).is_some() {
+                Some(NumericKind::Int)
+            } else {
+                Some(NumericKind::Float)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The result of `ADD_INT`, or `None` when the operands need the generic path.
+fn add_int_fast(left: &Value, right: &Value) -> Option<Value> {
+    let left = exact_i64(left)?;
+    let right = exact_i64(right)?;
+    let sum = left.checked_add(right)?;
+    Some(Value::Number(sum as f64))
+}
+
+/// The result of `ADD_NUM`, or `None` when the operands need the generic path.
+fn add_num_fast(left: &Value, right: &Value) -> Option<Value> {
+    let (ValueKind::Number(left), ValueKind::Number(right)) = (left.kind(), right.kind()) else {
+        return None;
+    };
+    let sum = *left + *right;
+    if sum.is_finite() {
+        Some(Value::Number(sum))
+    } else {
+        None
     }
 }
 
@@ -1091,6 +1233,15 @@ pub struct BytecodeVm {
     inline_cache_hits: usize,
     /// How many property reads fell back to the dynamic lookup.
     inline_cache_misses: usize,
+    /// Feedback for each block that has run a loop `ADD`, indexed by the
+    /// block's slot so frames of one block share what the loop has learned.
+    numeric_blocks: Vec<NumericFeedback>,
+    /// Each block's slot in `numeric_blocks`, by chunk address and path hash.
+    numeric_block_ids: HashMap<(usize, u64), usize>,
+    /// How many specialized numeric additions completed on a fast path.
+    numeric_fast_path_hits: usize,
+    /// How many specialized numeric additions fell back to the generic path.
+    numeric_fast_path_fallbacks: usize,
 }
 
 impl Default for BytecodeVm {
@@ -1209,6 +1360,10 @@ impl BytecodeVm {
             property_caches: vec![None; INLINE_CACHE_SLOTS],
             inline_cache_hits: 0,
             inline_cache_misses: 0,
+            numeric_blocks: Vec::new(),
+            numeric_block_ids: HashMap::new(),
+            numeric_fast_path_hits: 0,
+            numeric_fast_path_fallbacks: 0,
         }
     }
 
@@ -1393,6 +1548,10 @@ impl BytecodeVm {
         self.property_caches.fill(None);
         self.inline_cache_hits = 0;
         self.inline_cache_misses = 0;
+        self.numeric_blocks.clear();
+        self.numeric_block_ids.clear();
+        self.numeric_fast_path_hits = 0;
+        self.numeric_fast_path_fallbacks = 0;
         self.truncate_locals(1);
         for value in self.globals.values() {
             reset_caches(value);
@@ -1464,6 +1623,18 @@ impl BytecodeVm {
         self.inline_cache_misses
     }
 
+    /// How many numeric additions a specialized `ADD_INT` or `ADD_NUM` fast path
+    /// completed since the last [`BytecodeVm::run`] began.
+    pub fn numeric_fast_path_hits(&self) -> usize {
+        self.numeric_fast_path_hits
+    }
+
+    /// How many specialized numeric additions fell back to the generic `ADD`
+    /// operation since the last [`BytecodeVm::run`] began.
+    pub fn numeric_fast_path_fallbacks(&self) -> usize {
+        self.numeric_fast_path_fallbacks
+    }
+
     /// Charges `bytes` to the buffered `say` output, failing once one program's
     /// lines would need more than [`crate::wasm::MAX_OUTPUT_BYTES`].
     ///
@@ -1524,6 +1695,7 @@ impl BytecodeVm {
             loop_owner: None,
             globals_only: false,
             sites,
+            numeric_block: None,
             cache: None,
             pending_list_call: None,
         }
@@ -2711,8 +2883,10 @@ impl BytecodeVm {
                 self.advance(frame);
                 Ok(())
             }
-            Opcode::Add
-            | Opcode::Sub
+            Opcode::Add => self.add(frame),
+            Opcode::AddInt => self.add_specialized(frame, NumericKind::Int),
+            Opcode::AddNum => self.add_specialized(frame, NumericKind::Float),
+            Opcode::Sub
             | Opcode::Mul
             | Opcode::Div
             | Opcode::Mod
@@ -2921,6 +3095,138 @@ impl BytecodeVm {
     /// `JUMP`, which is a `while` loop's turn-over when it goes backwards.
     fn jump(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
         self.set_ip(frame, instruction.arg as usize);
+        Ok(())
+    }
+
+    // -- numeric specialization --------------------------------------------
+
+    /// The slot in `numeric_blocks` for the block `frame` is running,
+    /// entering it in the block table on first use.
+    fn numeric_feedback_index(&mut self, frame: usize) -> Option<usize> {
+        if let Some(index) = self.frames.get(frame)?.numeric_block {
+            return Some(index);
+        }
+        let key = {
+            let entry = self.frames.get(frame)?;
+            numeric_block_key(&entry.chunk, &entry.path)
+        };
+        let index = match self.numeric_block_ids.get(&key) {
+            Some(&index) => index,
+            None => {
+                let index = self.numeric_blocks.len();
+                self.numeric_blocks.push(NumericFeedback::default());
+                self.numeric_block_ids.insert(key, index);
+                index
+            }
+        };
+        if let Some(entry) = self.frames.get_mut(frame) {
+            entry.numeric_block = Some(index);
+        }
+        Some(index)
+    }
+
+    /// The feedback recorded for the instruction at `ip` in `frame`,
+    /// resolving the frame's shared block slot on first use.
+    fn numeric_spec_at(&mut self, frame: usize, ip: usize) -> NumericSpec {
+        let Some(index) = self.numeric_feedback_index(frame) else {
+            return NumericSpec::Unseen;
+        };
+        self.numeric_blocks
+            .get(index)
+            .map(|block| block.get(ip))
+            .unwrap_or_default()
+    }
+
+    /// Records `spec` for the instruction at `ip` in `frame`.
+    fn set_numeric_spec(&mut self, frame: usize, ip: usize, spec: NumericSpec) {
+        let Some(index) = self.numeric_feedback_index(frame) else {
+            return;
+        };
+        if let Some(block) = self.numeric_blocks.get_mut(index) {
+            block.set(ip, spec);
+        }
+    }
+
+    /// `ADD`: the generic operation, with a monomorphic loop site promoted to a
+    /// specialized fast path once it has seen enough same-kind numeric operands.
+    ///
+    /// Outside a loop there is no site to learn, so the generic operation runs
+    /// directly. Inside one the operands are observed before the generic call
+    /// consumes them; once the threshold is reached the next execution runs the
+    /// specialized fast path, and a guard failure there falls back to the
+    /// generic operation and resets the site to learn again.
+    fn add(&mut self, frame: usize) -> Result<()> {
+        let ip = self.frames[frame].ip;
+        let in_loop = self.loop_written_at(frame, ip as u32).is_some();
+        let right = self.pop()?;
+        let left = self.pop()?;
+        if !in_loop {
+            let value = runtime::binary_op(self.span(), binary_operator(Opcode::Add), left, right)?;
+            self.push(value);
+            self.advance(frame);
+            return Ok(());
+        }
+        match self.numeric_spec_at(frame, ip) {
+            NumericSpec::Specialized(kind) => {
+                let fast = match kind {
+                    NumericKind::Int => add_int_fast(&left, &right),
+                    NumericKind::Float => add_num_fast(&left, &right),
+                };
+                if let Some(value) = fast {
+                    self.numeric_fast_path_hits += 1;
+                    self.push(value);
+                    self.advance(frame);
+                    return Ok(());
+                }
+                self.numeric_fast_path_fallbacks += 1;
+                self.set_numeric_spec(frame, ip, NumericSpec::Unseen);
+            }
+            spec => {
+                let next = match (spec, numeric_kind(&left, &right)) {
+                    (_, None) => NumericSpec::Unseen,
+                    (NumericSpec::Monomorphic { kind, count }, Some(observed))
+                        if kind == observed =>
+                    {
+                        if count.saturating_add(1) >= NUMERIC_SPECIALIZATION_THRESHOLD {
+                            NumericSpec::Specialized(kind)
+                        } else {
+                            NumericSpec::Monomorphic {
+                                kind,
+                                count: count + 1,
+                            }
+                        }
+                    }
+                    (_, Some(kind)) => NumericSpec::Monomorphic { kind, count: 1 },
+                };
+                self.set_numeric_spec(frame, ip, next);
+            }
+        }
+        let value = runtime::binary_op(self.span(), binary_operator(Opcode::Add), left, right)?;
+        self.push(value);
+        self.advance(frame);
+        Ok(())
+    }
+
+    /// `ADD_INT` / `ADD_NUM`: runs the specialized fast path and guards its
+    /// operands, falling back to the generic `ADD` operation when the guard does
+    /// not hold.
+    fn add_specialized(&mut self, frame: usize, kind: NumericKind) -> Result<()> {
+        let right = self.pop()?;
+        let left = self.pop()?;
+        let fast = match kind {
+            NumericKind::Int => add_int_fast(&left, &right),
+            NumericKind::Float => add_num_fast(&left, &right),
+        };
+        if let Some(value) = fast {
+            self.numeric_fast_path_hits += 1;
+            self.push(value);
+            self.advance(frame);
+            return Ok(());
+        }
+        self.numeric_fast_path_fallbacks += 1;
+        let value = runtime::binary_op(self.span(), binary_operator(Opcode::Add), left, right)?;
+        self.push(value);
+        self.advance(frame);
         Ok(())
     }
 
