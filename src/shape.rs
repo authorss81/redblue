@@ -257,6 +257,22 @@ pub(crate) fn intern_iter<'a>(keys: impl IntoIterator<Item = &'a str>) -> ShapeI
     })
 }
 
+/// The shape for an iterator of keys already known to be unique.
+///
+/// A field map iterates its own unique keys starting from [`ShapeId::EMPTY`],
+/// so no key can already appear in the chain being built. Skipping the parent
+/// scan on that hot path avoids an `O(n²)` walk when a map with an unknown
+/// cached shape is first interned.
+pub(crate) fn intern_unique_iter<'a>(keys: impl IntoIterator<Item = &'a str>) -> ShapeId {
+    with_registry(|registry| {
+        let mut id = ShapeId::EMPTY;
+        for key in keys {
+            id = registry.transition_new(id, key);
+        }
+        id
+    })
+}
+
 /// The shape reached by adding `key` to `from`.
 ///
 /// Adding a field a shape already has is the same shape: overwriting a value
@@ -331,45 +347,72 @@ mod tests {
         parts.iter().map(|part| (*part).to_string()).collect()
     }
 
+    /// Interns `parts` in a fresh private registry so these unit tests never
+    /// depend on how many layouts other tests in the process have consumed.
+    fn intern_in(registry: &mut Registry, parts: &[&str]) -> ShapeId {
+        let mut id = ShapeId::EMPTY;
+        for part in parts {
+            id = registry.transition(id, part);
+        }
+        id
+    }
+
     #[test]
     fn test_same_key_sequence_interns_one_shape() {
-        let first = intern(&names(&["name", "age"]));
-        let second = intern(&names(&["name", "age"]));
+        let mut registry = Registry::new();
+        let first = intern_in(&mut registry, &["name", "age"]);
+        let second = intern_in(&mut registry, &["name", "age"]);
         assert_eq!(first, second);
-        assert_eq!(field_offset(first, "name"), Some(0));
-        assert_eq!(field_offset(first, "age"), Some(1));
+        assert_eq!(registry.field_offset(first, "name"), Some(0));
+        assert_eq!(registry.field_offset(first, "age"), Some(1));
     }
 
     #[test]
     fn edge_a_different_key_order_is_a_different_shape() {
-        let forward = intern(&names(&["name", "age"]));
-        let backward = intern(&names(&["age", "name"]));
+        let mut registry = Registry::new();
+        let forward = intern_in(&mut registry, &["name", "age"]);
+        let backward = intern_in(&mut registry, &["age", "name"]);
         assert_ne!(forward, backward);
-        assert_eq!(field_offset(backward, "age"), Some(0));
-        assert_eq!(field_offset(backward, "name"), Some(1));
+        assert_eq!(registry.field_offset(backward, "age"), Some(0));
+        assert_eq!(registry.field_offset(backward, "name"), Some(1));
     }
 
     #[test]
     fn edge_missing_field_has_no_offset() {
-        let shape = intern(&names(&["name"]));
-        assert_eq!(field_offset(shape, "age"), None);
-        assert_eq!(field_offset(shape, ""), None);
+        let mut registry = Registry::new();
+        let shape = intern_in(&mut registry, &["name"]);
+        assert_eq!(registry.field_offset(shape, "age"), None);
+        assert_eq!(registry.field_offset(shape, ""), None);
     }
 
     #[test]
     fn edge_transition_with_existing_key_is_identity() {
-        let shape = intern(&names(&["name"]));
-        assert_eq!(transition(shape, "name"), shape);
-        assert_eq!(len(shape), 1);
-        assert_eq!(keys(shape), names(&["name"]));
+        let mut registry = Registry::new();
+        let shape = intern_in(&mut registry, &["name"]);
+        assert_eq!(registry.transition(shape, "name"), shape);
+        assert_eq!(
+            registry
+                .shapes
+                .get(shape.0 as usize)
+                .map_or(0, |entry| entry.depth),
+            1
+        );
+        assert_eq!(registry.keys(shape), names(&["name"]));
     }
 
     #[test]
     fn edge_unknown_shape_id_falls_back_without_panicking() {
+        let mut registry = Registry::new();
         let unknown = ShapeId(999_999);
-        assert_eq!(field_offset(unknown, "name"), None);
-        assert_eq!(keys(unknown), Vec::<String>::new());
-        assert_eq!(len(unknown), 0);
-        assert_eq!(transition(unknown, "name"), ShapeId::EMPTY);
+        assert_eq!(registry.field_offset(unknown, "name"), None);
+        assert_eq!(registry.keys(unknown), Vec::<String>::new());
+        assert_eq!(
+            registry
+                .shapes
+                .get(unknown.0 as usize)
+                .map_or(0, |entry| entry.depth),
+            0
+        );
+        assert_eq!(registry.transition(unknown, "name"), ShapeId::EMPTY);
     }
 }

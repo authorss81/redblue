@@ -57,7 +57,7 @@ impl Fields {
         if cached != SHAPE_UNKNOWN {
             return crate::shape::ShapeId(cached);
         }
-        let id = crate::shape::intern_iter(self.map.keys().map(String::as_str));
+        let id = crate::shape::intern_unique_iter(self.map.keys().map(String::as_str));
         self.shape.store(id.get(), Ordering::Relaxed);
         id
     }

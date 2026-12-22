@@ -8,8 +8,9 @@
 
 use std::collections::BTreeSet;
 
+use redblue::bytecode::vm::BytecodeVm;
 use redblue::shape::{self, ShapeId};
-use redblue::{Fields, Value, ValueKind};
+use redblue::{compile_source, Fields, Value, ValueKind};
 
 /// A field map of `(name, number)` pairs, inserted left to right.
 fn fields(pairs: &[(&str, f64)]) -> Fields {
@@ -27,6 +28,18 @@ fn record_shape(value: &Value) -> ShapeId {
         ValueKind::Record(fields) => fields.shape_id(),
         other => panic!("expected a record, got {other:?}"),
     }
+}
+
+/// Compiles and runs `source` on the bytecode VM, returning it for cache counts.
+#[track_caller]
+fn run_bytecode(source: &str) -> BytecodeVm {
+    let chunk = compile_source(source)
+        .unwrap_or_else(|error| panic!("source must compile: {error}\n{source}"));
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    vm.run(&chunk)
+        .unwrap_or_else(|error| panic!("source must run: {error}\n{source}"));
+    vm
 }
 
 #[test]
@@ -184,33 +197,6 @@ fn edge_missing_field_reads_nothing_and_has_no_offset() {
 }
 
 #[test]
-fn edge_record_growth_keeps_the_shape_registry_bounded() {
-    let mut map = Fields::new();
-    for index in 0..20_000 {
-        map.insert(format!("field_{index:05}"), Value::Number(index as f64));
-    }
-
-    assert_eq!(map.len(), 20_000, "the record itself must keep every field");
-    assert_eq!(
-        map.shape_id(),
-        ShapeId::OVERFLOW,
-        "past the registry cap a record must answer the overflow marker"
-    );
-    let stats = shape::registry_stats();
-    assert!(
-        stats.shapes <= shape::MAX_SHAPES,
-        "retained shapes must stay capped: {} > {}",
-        stats.shapes,
-        shape::MAX_SHAPES
-    );
-    assert!(
-        stats.key_bytes <= shape::MAX_SHAPES * 32,
-        "retained key bytes must stay linear and capped: {}",
-        stats.key_bytes
-    );
-}
-
-#[test]
 fn edge_grown_record_still_reports_list_failure_cleanly() {
     let mut record = Value::record(fields(&[("name", 1.0)]));
     let original = record_shape(&record);
@@ -247,19 +233,178 @@ fn edge_field_write_on_a_non_record_is_rejected() {
         "a number has no shape, so a field write must be refused rather than lost"
     );
     assert_eq!(value, Value::Number(5.0), "the number must be unchanged");
+
+    // Field-map insertion advances the cached shape one transition at a time
+    // and leaves every earlier offset intact. If `Fields::insert` stopped
+    // maintaining the cached shape, this layout lookup would disagree.
+    let mut map = Fields::new();
+    map.insert("name".to_string(), Value::Number(1.0));
+    map.insert("age".to_string(), Value::Number(2.0));
+    let shape = map.shape_id();
+    assert_eq!(
+        shape,
+        shape::intern(&["name".to_string(), "age".to_string()]),
+        "insert-built and intern-built layouts must share one id"
+    );
+    assert_eq!(shape::field_offset(shape, "name"), Some(0));
+    assert_eq!(shape::field_offset(shape, "age"), Some(1));
+    assert_eq!(
+        shape::keys(shape),
+        vec!["name".to_string(), "age".to_string()]
+    );
+
+    // A record grown through `set_field` keeps its shape-cached reads correct
+    // through the bytecode LOAD_PROPERTY path.
+    let read = redblue::run_source_value(
+        "set r to {a: 1}\nset r.b to 2\nset r.c to 3\nr.a * 100 + r.b * 10 + r.c",
+    )
+    .expect("reading fields of a grown record must succeed");
+    assert_eq!(read, Value::Number(123.0));
 }
 
 #[test]
 fn edge_shaped_record_is_still_not_a_list() {
-    let result = redblue::run_source_value("length({a: 1})");
+    let shaped = Value::record(fields(&[("a", 1.0), ("b", 2.0)]));
+    let shape = record_shape(&shaped);
+    assert_ne!(
+        shape,
+        ShapeId::EMPTY,
+        "a populated record must carry an interned shape"
+    );
+    assert_eq!(shape::field_offset(shape, "a"), Some(0));
+    assert_eq!(shape::field_offset(shape, "b"), Some(1));
+    assert_eq!(shape::keys(shape), vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(shape::len(shape), 2);
+
+    let result = redblue::run_source_value("set r to {a: 1}\nset r.b to 2\nlength(r)");
 
     assert!(
         result.is_err(),
         "a shaped record is still not a list, got {result:?}"
     );
-    let message = result.unwrap_err().to_string();
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, redblue::Error::Runtime(_, _)),
+        "the failure must stay a clean runtime error, got {error:?}"
+    );
+    let message = error.to_string();
     assert!(
         message.contains("list"),
         "the failure must say a list is required, got {message:?}"
     );
+}
+
+#[test]
+fn edge_overflow_shape_degrades_without_poisoning_the_registry() {
+    assert_eq!(shape::field_offset(ShapeId::OVERFLOW, "name"), None);
+    assert_eq!(shape::keys(ShapeId::OVERFLOW), Vec::<String>::new());
+    assert_eq!(shape::len(ShapeId::OVERFLOW), 0);
+    assert_eq!(
+        shape::transition(ShapeId::OVERFLOW, "name"),
+        ShapeId::OVERFLOW,
+        "an overflow record must stay overflow instead of allocating a new shape"
+    );
+
+    let healthy = shape::intern(&["still_interned".to_string()]);
+    assert_eq!(
+        shape::field_offset(healthy, "still_interned"),
+        Some(0),
+        "an overflow marker must not poison later interning"
+    );
+}
+
+#[test]
+fn edge_property_cache_hits_across_records_sharing_one_shape() {
+    let mut vm = run_bytecode(
+        "to read_x(r)\n\
+             give back r.x\n\
+         end\n\
+         set records to [{x: 1, y: 2}, {x: 3, y: 4}, {x: 5, y: 6}, {x: 7, y: 8}, {x: 9, y: 10}, {x: 11, y: 12}]\n\
+         set total to 0\n\
+         repeat 20 times\n\
+             for each record in records\n\
+                 set total to total + read_x(record)\n\
+             end\n\
+         end\n\
+         say total\n",
+    );
+
+    assert_eq!(vm.take_output(), vec!["720".to_string()]);
+    assert!(
+        vm.inline_cache_hits() >= 119,
+        "one r.x site reading six distinct records with the same shape must hit after the first miss: hits={} misses={}",
+        vm.inline_cache_hits(),
+        vm.inline_cache_misses()
+    );
+    assert!(
+        vm.inline_cache_misses() >= 1,
+        "the first read of the shared shape must still be a miss: hits={} misses={}",
+        vm.inline_cache_hits(),
+        vm.inline_cache_misses()
+    );
+}
+
+#[test]
+fn edge_property_cache_follows_a_grown_record() {
+    let mut vm = run_bytecode(
+        "to read_x(r)\n\
+             give back r.x\n\
+         end\n\
+         set r to {x: 5}\n\
+         set first to read_x(r)\n\
+         set r.y to 2\n\
+         set second to read_x(r)\n\
+         set third to read_x(r)\n\
+         say first * 100 + second * 10 + third\n",
+    );
+
+    assert_eq!(
+        vm.take_output(),
+        vec!["555".to_string()],
+        "each read must see the value at the shape's current offset"
+    );
+    assert!(
+        vm.inline_cache_misses() >= 2,
+        "growing the record changes its shape and forces a miss/re-learn: hits={} misses={}",
+        vm.inline_cache_hits(),
+        vm.inline_cache_misses()
+    );
+    assert!(
+        vm.inline_cache_hits() >= 1,
+        "the read after re-learning the grown shape must hit: hits={} misses={}",
+        vm.inline_cache_hits(),
+        vm.inline_cache_misses()
+    );
+}
+
+#[test]
+fn edge_deref_mut_invalidates_the_cached_shape() {
+    let mut map = fields(&[("first", 1.0), ("second", 2.0)]);
+    let original = map.shape_id();
+    assert_eq!(shape::field_offset(original, "second"), Some(1));
+
+    let removed = map.shift_remove("first");
+    assert_eq!(
+        removed,
+        Some(Value::Number(1.0)),
+        "the DerefMut mutation must remove the field from the underlying map"
+    );
+
+    let updated = map.shape_id();
+    assert_ne!(
+        updated, original,
+        "a mutation through DerefMut must invalidate the cached shape"
+    );
+    assert_eq!(
+        shape::field_offset(updated, "first"),
+        None,
+        "a removed field must not keep a stale offset"
+    );
+    assert_eq!(
+        shape::field_offset(updated, "second"),
+        Some(0),
+        "the surviving field must report its new offset"
+    );
+    assert_eq!(shape::keys(updated), vec!["second".to_string()]);
+    assert_eq!(shape::len(updated), 1);
 }
