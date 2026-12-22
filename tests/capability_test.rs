@@ -114,6 +114,10 @@ fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn rbl_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "\\\\")
+}
+
 #[test]
 fn edge_default_compatibility_mode_keeps_files_and_imports_working() {
     let dir = scratch_dir("compat");
@@ -126,8 +130,8 @@ fn edge_default_compatibility_mode_keeps_files_and_imports_working() {
          files.write(\"{}\", \"hello\")\n\
          say files.read(\"{}\")\n\
          say VALUE\n",
-        path_text(&out),
-        path_text(&out)
+        rbl_path(&out),
+        rbl_path(&out)
     );
     let file = program(&dir, "main.rb", &source);
     let run = run_rb(&["run", &file]);
@@ -146,7 +150,7 @@ fn edge_allow_read_denies_files_write_and_names_the_capability() {
     let out = dir.join("forbidden.txt");
     let source = format!(
         "files.write(\"{}\", \"should not be written\")\nsay \"wrote\"\n",
-        path_text(&out)
+        rbl_path(&out)
     );
     let file = program(&dir, "main.rb", &source);
     let run = run_rb(&["run", "--allow-read", &file]);
@@ -177,7 +181,7 @@ fn edge_allow_write_denies_files_read() {
     let dir = scratch_dir("deny-read");
     let secret = dir.join("secret.txt");
     fs::write(&secret, "classified").expect("secret should be writable");
-    let source = format!("say files.read(\"{}\")\n", path_text(&secret));
+    let source = format!("say files.read(\"{}\")\n", rbl_path(&secret));
     let file = program(&dir, "main.rb", &source);
     let run = run_rb(&["run", "--allow-write", &file]);
     assert!(!run.success, "reading without --allow-read must fail");
@@ -207,7 +211,7 @@ fn edge_scoped_read_allows_inside_and_denies_outside() {
     let inside_allowed = dir.join("allowed/inside.txt");
     fs::write(&inside_allowed, "allowed").expect("allowed file should be writable");
 
-    let ok_source = format!("say files.read(\"{}\")\n", path_text(&inside_allowed));
+    let ok_source = format!("say files.read(\"{}\")\n", rbl_path(&inside_allowed));
     let ok_file = program(&dir, "ok.rb", &ok_source);
     let ok_run = run_rb(&["run", &scope, &ok_file]);
     assert!(
@@ -217,7 +221,7 @@ fn edge_scoped_read_allows_inside_and_denies_outside() {
     );
     assert_eq!(ok_run.stdout, "allowed\n");
 
-    let denied_source = format!("say files.read(\"{}\")\n", path_text(&outside));
+    let denied_source = format!("say files.read(\"{}\")\n", rbl_path(&outside));
     let denied_file = program(&dir, "denied.rb", &denied_source);
     let denied_run = run_rb(&["run", &scope, &denied_file]);
     assert!(
@@ -243,7 +247,7 @@ fn edge_scoped_read_rejects_a_parent_dir_escape() {
     let allowed = dir.join("allowed");
     fs::create_dir_all(&allowed).expect("allowed dir should be creatable");
     fs::write(dir.join("secret.txt"), "leaked").expect("secret should be writable");
-    let escaping = format!("{}/../secret.txt", path_text(&allowed));
+    let escaping = format!("{}/../secret.txt", rbl_path(&allowed));
     let source = format!("say files.read(\"{escaping}\")\n");
     let file = program(&dir, "main.rb", &source);
     let scope = format!("--allow-read={}", path_text(&allowed));
@@ -444,7 +448,7 @@ fn edge_profile_and_capability_flags_combine_in_either_order() {
     let dir = scratch_dir("combine");
     let data = dir.join("data.txt");
     fs::write(&data, "combined").expect("data should be writable");
-    let source = format!("say files.read(\"{}\")\n", path_text(&data));
+    let source = format!("say files.read(\"{}\")\n", rbl_path(&data));
     let file = program(&dir, "main.rb", &source);
     let scope = format!("--allow-read={}", path_text(&dir));
     for args in [
@@ -510,8 +514,8 @@ fn edge_allow_env_alone_denies_files() {
     let out = dir.join("out.txt");
     let source = format!(
         "files.write(\"{}\", \"should not be written\")\nsay files.read(\"{}\")\n",
-        path_text(&out),
-        path_text(&out)
+        rbl_path(&out),
+        rbl_path(&out)
     );
     let file = program(&dir, "main.rb", &source);
     let run = run_rb(&["run", "--allow-env", &file]);
@@ -539,7 +543,7 @@ fn edge_scoped_read_refuses_logging_destination_write() {
     let out = dir.join("leak.log");
     let source = format!(
         "logging.set_destination(\"{}\")\nlogging.error(\"leak\")\nsay \"after\"\n",
-        path_text(&out)
+        rbl_path(&out)
     );
     let file = program(&dir, "main.rb", &source);
     let run = run_rb(&["run", "--allow-read", &file]);
@@ -579,7 +583,7 @@ fn edge_scoped_symlink_escape_is_refused_for_read_and_write() {
     let link_dir = allowed.join("escape");
     symlink(&dir, &link_dir).expect("a directory symlink should be creatable");
     let via_dir = link_dir.join("secret.txt");
-    let read_source = format!("say files.read(\"{}\")\n", path_text(&via_dir));
+    let read_source = format!("say files.read(\"{}\")\n", rbl_path(&via_dir));
     let read_file = program(&dir, "read-main.rb", &read_source);
     let read_scope = format!("--allow-read={}", path_text(&allowed));
     let read_run = run_rb(&["run", &read_scope, &read_file]);
@@ -602,7 +606,7 @@ fn edge_scoped_symlink_escape_is_refused_for_read_and_write() {
 
     let link_file = allowed.join("leak.txt");
     symlink(&secret, &link_file).expect("a file symlink should be creatable");
-    let via_file = format!("say files.read(\"{}\")\n", path_text(&link_file));
+    let via_file = format!("say files.read(\"{}\")\n", rbl_path(&link_file));
     let file_run = run_rb(&[
         "run",
         &read_scope,
@@ -617,7 +621,7 @@ fn edge_scoped_symlink_escape_is_refused_for_read_and_write() {
     let dangling = allowed.join("dangling.txt");
     let escaped_out = dir.join("escaped.txt");
     symlink(&escaped_out, &dangling).expect("a dangling symlink should be creatable");
-    let write_source = format!("files.write(\"{}\", \"escaped\")\n", path_text(&dangling));
+    let write_source = format!("files.write(\"{}\", \"escaped\")\n", rbl_path(&dangling));
     let write_file = program(&dir, "write-main.rb", &write_source);
     let write_scope = format!("--allow-write={}", path_text(&allowed));
     let write_run = run_rb(&["run", &write_scope, &write_file]);
@@ -657,7 +661,7 @@ fn edge_archive_write_under_a_write_only_grant_never_reads_a_source_path() {
         let archive = allowed.join(format!("packed.{extension}"));
         let source = format!(
             "{module}.write(\"{}\", {{secret: \"packed-literal\"}})\nsay \"packed\"\n",
-            path_text(&archive)
+            rbl_path(&archive)
         );
         let file = program(&dir, &format!("{module}-main.rb"), &source);
         let run = run_rb_in(&dir, &["run", &scope, &file]);
