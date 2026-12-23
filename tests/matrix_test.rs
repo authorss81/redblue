@@ -1,5 +1,5 @@
 use redblue::bytecode::vm::BytecodeVm;
-use redblue::{Error, Value};
+use redblue::{Error, Value, ValueKind};
 
 #[track_caller]
 fn eval(source: &str) -> Value {
@@ -30,6 +30,50 @@ fn rows(values: &[&[f64]]) -> Value {
 
 fn numbers(values: &[f64]) -> Value {
     Value::list(values.iter().map(|n| Value::Number(*n)).collect())
+}
+
+fn matrix_rows(value: &Value) -> Vec<Vec<f64>> {
+    let ValueKind::List(rows) = value.kind() else {
+        panic!("matrix.to_lists must answer a list, got {value:?}");
+    };
+    rows.iter()
+        .map(|row| {
+            let ValueKind::List(items) = row.kind() else {
+                panic!("each matrix row must be a list, got {row:?}");
+            };
+            items
+                .iter()
+                .map(|item| match item.kind() {
+                    ValueKind::Number(number) => *number,
+                    other => panic!("a matrix row item must be a number, got {other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn assert_rows_close(actual: &[Vec<f64>], expected: &[&[f64]], context: &str) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: row count disagreed"
+    );
+    for (row_index, (actual_row, expected_row)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(
+            actual_row.len(),
+            expected_row.len(),
+            "{context}: row {row_index} width disagreed"
+        );
+        for (col_index, (actual_value, expected_value)) in
+            actual_row.iter().zip(expected_row.iter()).enumerate()
+        {
+            let difference = (actual_value - expected_value).abs();
+            assert!(
+                difference <= 1e-12 * expected_value.abs().max(1.0),
+                "{context}: cell [{row_index}, {col_index}] was {actual_value}, expected {expected_value}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -505,4 +549,153 @@ fn edge_matmul_with_a_large_inner_dimension_below_the_limit_runs() {
         Value::list(vec![numbers(&[1.0, 1.0]), Value::Number(1000.0)]),
         "a product with 1,000 inner steps is small work and must still run"
     );
+}
+
+#[test]
+fn edge_dense_matrix_kernels_match_scalar_baselines() {
+    let value = eval(
+        r#"
+set a to matrix.from_lists([[1.5, -2.0, 0.25], [4.0, 3.5, -1.0]])
+set b to matrix.from_lists([[2.0, 0.5], [-3.0, 1.25], [0.75, -2.5]])
+set c to matrix.from_lists([[0.5, 1.25, -2.0], [3.0, -0.75, 4.5]])
+set added to matrix.add(a, c)
+set subtracted to matrix.subtract(a, c)
+set multiplied to matrix.multiply(a, c)
+set divided to matrix.divide(a, c)
+set scaled to matrix.scale(a, -0.25)
+set product to matrix.matmul(a, b)
+[matrix.to_lists(added), matrix.to_lists(subtracted), matrix.to_lists(multiplied), matrix.to_lists(divided), matrix.to_lists(scaled), matrix.to_lists(product)]
+"#,
+    );
+    let ValueKind::List(parts) = value.kind() else {
+        panic!("the test program must answer six matrix row lists");
+    };
+    let added = matrix_rows(&parts[0]);
+    let subtracted = matrix_rows(&parts[1]);
+    let multiplied = matrix_rows(&parts[2]);
+    let divided = matrix_rows(&parts[3]);
+    let scaled = matrix_rows(&parts[4]);
+    let product = matrix_rows(&parts[5]);
+
+    let a = [[1.5, -2.0, 0.25], [4.0, 3.5, -1.0]];
+    let b = [[2.0, 0.5], [-3.0, 1.25], [0.75, -2.5]];
+    let c = [[0.5, 1.25, -2.0], [3.0, -0.75, 4.5]];
+
+    let add_expected: Vec<Vec<f64>> = (0..2)
+        .map(|row| (0..3).map(|col| a[row][col] + c[row][col]).collect())
+        .collect();
+    let add_refs: Vec<&[f64]> = add_expected.iter().map(Vec::as_slice).collect();
+    assert_rows_close(&added, &add_refs, "matrix.add");
+
+    let subtract_expected: Vec<Vec<f64>> = (0..2)
+        .map(|row| (0..3).map(|col| a[row][col] - c[row][col]).collect())
+        .collect();
+    let subtract_refs: Vec<&[f64]> = subtract_expected.iter().map(Vec::as_slice).collect();
+    assert_rows_close(&subtracted, &subtract_refs, "matrix.subtract");
+
+    let multiply_expected: Vec<Vec<f64>> = (0..2)
+        .map(|row| (0..3).map(|col| a[row][col] * c[row][col]).collect())
+        .collect();
+    let multiply_refs: Vec<&[f64]> = multiply_expected.iter().map(Vec::as_slice).collect();
+    assert_rows_close(&multiplied, &multiply_refs, "matrix.multiply");
+
+    let divide_expected: Vec<Vec<f64>> = (0..2)
+        .map(|row| (0..3).map(|col| a[row][col] / c[row][col]).collect())
+        .collect();
+    let divide_refs: Vec<&[f64]> = divide_expected.iter().map(Vec::as_slice).collect();
+    assert_rows_close(&divided, &divide_refs, "matrix.divide");
+
+    let scale_expected: Vec<Vec<f64>> = a
+        .iter()
+        .map(|row| row.iter().map(|value| value * -0.25).collect())
+        .collect();
+    let scale_refs: Vec<&[f64]> = scale_expected.iter().map(Vec::as_slice).collect();
+    assert_rows_close(&scaled, &scale_refs, "matrix.scale");
+
+    let product_expected: Vec<Vec<f64>> = (0..2)
+        .map(|row| {
+            (0..2)
+                .map(|col| (0..3).map(|k| a[row][k] * b[k][col]).sum())
+                .collect()
+        })
+        .collect();
+    let product_refs: Vec<&[f64]> = product_expected.iter().map(Vec::as_slice).collect();
+    assert_rows_close(&product, &product_refs, "matrix.matmul");
+}
+
+#[test]
+fn edge_one_element_matrices_match_scalar_kernels() {
+    let value = eval(
+        r#"
+set a to matrix.from_lists([[3]])
+set b to matrix.from_lists([[4]])
+[matrix.to_lists(matrix.add(a, b)), matrix.to_lists(matrix.scale(a, 0.5)), matrix.to_lists(matrix.matmul(a, b)), matrix.sum(a), matrix.mean(a)]
+"#,
+    );
+    assert_eq!(
+        value,
+        Value::list(vec![
+            rows(&[&[7.0]]),
+            rows(&[&[1.5]]),
+            rows(&[&[12.0]]),
+            Value::Number(3.0),
+            Value::Number(3.0),
+        ]),
+        "one-element matrix kernels must match their scalar answers"
+    );
+}
+
+#[test]
+fn edge_dense_matrix_kernels_reject_empty_and_mismatched_inputs_cleanly() {
+    for source in [
+        "matrix.add(matrix.from_lists([[1, 2]]), matrix.from_lists([[1], [2]]))",
+        "matrix.matmul(matrix.from_lists([[1, 2]]), matrix.from_lists([[1, 2]]))",
+        "matrix.add(matrix.zeros(0, 0), matrix.zeros(0, 1))",
+    ] {
+        let message = runtime_message(&eval_err(source));
+        assert!(
+            message.contains("shapes") && message.contains('['),
+            "`{source}` should name the mismatched shapes, got {message}"
+        );
+    }
+    for source in [
+        "matrix.mean(matrix.zeros(0, 0))",
+        "matrix.min(matrix.zeros(0, 0))",
+        "matrix.max(matrix.zeros(0, 0))",
+    ] {
+        let message = runtime_message(&eval_err(source));
+        assert!(
+            message.contains("empty matrix"),
+            "`{source}` should name the empty matrix, got {message}"
+        );
+    }
+}
+
+#[test]
+fn edge_non_numeric_matrix_values_are_rejected_by_name() {
+    let cases: [(&str, &[&str]); 5] = [
+        (r#"matrix.from_lists([["a"]])"#, &["numbers", "text"]),
+        (r#"matrix.from_lists([[1, "two"]])"#, &["numbers", "text"]),
+        (
+            r#"matrix.scale(matrix.ones(1, 1), "2")"#,
+            &["numbers", "text"],
+        ),
+        (
+            "matrix.add(matrix.ones(1, 1), [1])",
+            &["Expected a matrix", "list"],
+        ),
+        (
+            "matrix.matmul(matrix.ones(1, 1), 5)",
+            &["Expected a matrix", "number"],
+        ),
+    ];
+    for (source, needles) in cases {
+        let message = runtime_message(&eval_err(source));
+        for needle in needles {
+            assert!(
+                message.contains(needle),
+                "`{source}` should mention {needle:?}, got {message}"
+            );
+        }
+    }
 }

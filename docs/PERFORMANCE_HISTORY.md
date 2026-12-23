@@ -30,6 +30,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | **176** | *SIMD Vectorization (AVX2/NEON)*| Matrix dot products, vector addition, array filters | *Pending S17* | *Pending S17* | Target: $\ge 8.0\times$ | Target: $+87.5\%$ | Exact 64-bit float precision |
 | **177** | *Direct Threaded Dispatch VM* | Bytecode interpreter dispatch loop overhead | *Pending S17* | *Pending S17* | Target: $\ge 2.2\times$ | Target: $+55.0\%$ | Instruction trace equivalence |
 | **178** | *Cranelift Native JIT Machine Codegen*| Full native execution of hot loops & functions | *Pending S17* | *Pending S17* | Target: $\ge 15.0\times$ | Target: $+93.3\%$ | Fixed-point bootstrap identical |
+| **189** | *Contiguous In-Place Matrix Kernels (AVX2 + scalar fallback)* | Elementwise `matrix.add`/`scale` at 1M, 100k and 1k elements; tiny `matrix.matmul` | 1M: add 787.686 µs, scale 510.475 µs; 100k: add 49.923 µs, scale 20.163 µs | 1M: add 542.68 µs, scale 272.0 µs; 100k: add 17.282 µs, scale 13.783 µs | **$1.45\times$ add / $1.88\times$ scale (1M); $2.89\times$ / $1.46\times$ (100k); $2.85\times$ / $2.55\times$ (1k); dot $1.18\text{–}3.07\times$ at ≤4x4** | add **+31.1%**, scale **+46.7%** at 1M; large dot kept on `ndarray` (dense kernel was $0.236\times$) | Same scalar answers within `1e-12`; NaN/empty/overflow/malformed tests green; large matmul unchanged on matrixmultiply dgemm |
 
 ### 2b. Representation Size Ladder (memory, not wall-clock)
 
@@ -544,4 +545,129 @@ When executing any optimization phase, the agent must adhere to the following pr
   cmp homogeneous3-base.rbc homogeneous3-cur.rbc
   base-target/release/rb vm homogeneous3-base.rbc
   cur-target/release/rb  vm homogeneous3-cur.rbc
+  ```
+
+### Phase 189: Contiguous In-Place Matrix Kernels (AVX2 + portable scalar)
+* **Optimization Mechanism**: every matrix builtin decodes a fresh
+  standard-layout `Array2<f64>` from its value, so the elementwise builtins
+  (`matrix.add`, `matrix.subtract`, `matrix.multiply`, `matrix.divide`,
+  `matrix.scale`) now reuse that owned left buffer in place instead of
+  allocating a second output array through the previous `&left + &right` /
+  `&array * factor` operators. The contiguous slice loop processes four `f64`
+  lanes at a time with `std::arch` AVX2 intrinsics under runtime
+  `is_x86_feature_detected!("avx2")`; a scalar loop is the fallback on other
+  targets or CPUs without AVX2. Non-contiguous layouts — unreachable from
+  decoded matrix values — are refused with a catchable `RuntimeError` and
+  covered by `edge_contiguous_kernels_refuse_non_contiguous_layouts`.
+  `matrix.matmul` keeps `left.dot(&right)` (matrixmultiply's vectorized dgemm)
+  for every product above 64 multiply-adds; only tiny products up to 4x4 use
+  the compact contiguous `dense_dot`, where avoiding matrixmultiply setup is
+  measured faster. This avoids the large-matrix regression and removes the
+  earlier misleading "four-wide scalar auto-vectorization" claim.
+* **Hardware**: Intel(R) Xeon(R) Platinum 8573C (4 vCPU visible), Linux,
+  x86_64, `rustc 1.100.1`, release build of the lib tests
+  (`CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`,
+  `avx2` present). Kernel-only measurement: decoded inputs are shared by both
+  sides, so the comparison isolates the matrix operation and its output
+  allocation; the old operator allocates a result array, the new kernel
+  mutates the owned left buffer.
+* **Wall-clock (same machine, same binary, back-to-back)**: medians of nine
+  batches of three calls after three warmups for elementwise kernels; medians
+  of seven batches for tiny dots.
+
+  | Workload | Baseline (`ndarray` operator) | Optimized (in-place contiguous) | Speedup |
+  | :--- | ---: | ---: | ---: |
+  | 1M-element add | 787.686 µs | 542.680 µs | $1.45\times$ |
+  | 1M-element scale | 510.475 µs | 272.000 µs | $1.88\times$ |
+  | 100k-element add | 49.923 µs | 17.282 µs | $2.89\times$ |
+  | 100k-element scale | 20.163 µs | 13.783 µs | $1.46\times$ |
+  | 1024-element add | 234 ns | 82 ns | $2.85\times$ |
+  | 1024-element scale | 153 ns | 60 ns | $2.55\times$ |
+  | 1x1 dot | 46 ns | 15 ns | $3.07\times$ |
+  | 2x2 dot | 50 ns | 20 ns | $2.50\times$ |
+  | 4x4 dot | 58 ns | 49 ns | $1.18\times$ |
+  | 8x8 dot (kept on `ndarray`) | 79 ns | 148 ns (`dense_dot`) | $0.53\times$ (rejected) |
+  | 400x400 dot (kept on `ndarray`) | 2.864 ms | 12.129 ms (`dense_dot`) | $0.236\times$ (rejected) |
+
+* **Semantic Invariant**: every matrix test stays green, including
+  `edge_dense_matrix_kernels_match_scalar_baselines`,
+  `edge_dense_kernels_propagate_nan_and_handle_empty_or_single_elements`,
+  `edge_contiguous_kernels_refuse_non_contiguous_layouts`, NaN refusal and
+  one-element matrix tests; float results are plain `f64` operations with the
+  same accumulation order as the scalar baseline. No language surface, bytecode
+  or error type changed, so `rb compile` output is unchanged by construction.
+* **Reproduction**: insert this temporary test in `src/matrix.rs`'s `mod tests`
+  and run
+  `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo test --lib --release bench_phase_189 -- --nocapture`:
+
+  ```rust
+  #[test]
+  fn bench_phase_189() {
+      use std::hint::black_box;
+      use std::time::{Duration, Instant};
+
+      fn time(mut f: impl FnMut()) -> Duration {
+          for _ in 0..3 {
+              f();
+          }
+          let mut samples = Vec::new();
+          for _ in 0..9 {
+              let start = Instant::now();
+              for _ in 0..3 {
+                  f();
+              }
+              samples.push(start.elapsed() / 3);
+          }
+          samples.sort();
+          samples[4]
+      }
+
+      let filled = |rows: usize, cols: usize, offset: f64| {
+          Array2::<f64>::from_shape_fn((rows, cols), |(i, j)| {
+              ((i * cols + j) % 1000) as f64 * 0.001 + offset
+          })
+      };
+
+      // 1M, 100k and 1024 elements.
+      for (rows, cols) in [(1000usize, 1000usize), (100, 1000), (32, 32)] {
+          let a = filled(rows, cols, 0.1);
+          let b = filled(rows, cols, 0.2);
+          let mut left = a.clone();
+          let bv = b.as_slice().unwrap();
+          let base_add = time(|| {
+              black_box(&a + &b);
+          });
+          let new_add = time(|| {
+              dense_binary_in_place(BinaryOp::Add, left.as_slice_mut().unwrap(), bv);
+              black_box(&left);
+          });
+          let base_scale = time(|| {
+              black_box(&a * 1.5);
+          });
+          let new_scale = time(|| {
+              dense_scale_in_place(left.as_slice_mut().unwrap(), 1.5);
+              black_box(&left);
+          });
+          println!(
+              "{} elements add: {base_add:?} -> {new_add:?}; scale: {base_scale:?} -> {new_scale:?}",
+              rows * cols
+          );
+      }
+
+      // Tiny (1x1, 2x2, 4x4) dots use `dense_dot`; 8x8 and 400x400 are rejected
+      // by `MAX_DENSE_DOT_MULTIPLIES` and stay on `left.dot(&right)`.
+      for size in [1usize, 2, 4, 8, 400] {
+          let left = filled(size, size, 0.1);
+          let right = filled(size, size, 0.2);
+          let left_values = left.as_slice().unwrap();
+          let right_values = right.as_slice().unwrap();
+          let base_dot = time(|| {
+              black_box(left.dot(&right));
+          });
+          let dense_dot_time = time(|| {
+              black_box(dense_dot(size, size, size, left_values, right_values));
+          });
+          println!("{size}x{size} dot: {base_dot:?} -> {dense_dot_time:?}");
+      }
+  }
   ```
