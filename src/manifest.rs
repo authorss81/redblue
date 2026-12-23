@@ -1487,7 +1487,25 @@ fn resolve_for_imports(root: &Path) -> Result<Resolution> {
 /// No lockfile, or one that cannot be read, is nothing to disagree with; only a
 /// lockfile that is there and says something different is refused. A malformed
 /// one *is* a disagreement with the grammar, and [`parse_lockfile`] says so.
-fn check_lockfile(root: &Path, resolution: &Resolution) -> Result<()> {
+pub(crate) fn check_lockfile(root: &Path, resolution: &Resolution) -> Result<()> {
+    check_lockfile_with_mode(root, resolution, false)
+}
+
+/// Refuses a stale lock entry for a still-present module after a removal.
+///
+/// A removal deliberately drops locked modules the remaining manifest no
+/// longer resolves — that is what makes a broken or unpublished dependency
+/// removable. Every module the remaining manifest still resolves must match
+/// its old lock entry just as [`check_lockfile`] demands.
+pub(crate) fn check_lockfile_remaining(root: &Path, resolution: &Resolution) -> Result<()> {
+    check_lockfile_with_mode(root, resolution, true)
+}
+
+fn check_lockfile_with_mode(
+    root: &Path,
+    resolution: &Resolution,
+    allow_removed: bool,
+) -> Result<()> {
     let path = root.join(LOCKFILE);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
@@ -1504,6 +1522,9 @@ fn check_lockfile(root: &Path, resolution: &Resolution) -> Result<()> {
     let locked_modules = parse_lockfile(&text)?;
     for locked in &locked_modules {
         let Some(module) = resolution.module(&locked.name) else {
+            if allow_removed {
+                continue;
+            }
             return Err(Error::Runtime(
                 format!(
                     "Cannot honour '{LOCKFILE}': module '{}' disagrees with the resolution — \

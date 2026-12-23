@@ -25,6 +25,7 @@ pub mod logging;
 pub mod lsp;
 pub mod manifest;
 mod matrix;
+pub mod package;
 pub mod parser;
 pub mod path;
 mod pattern;
@@ -816,6 +817,47 @@ fn print_coverage(reports: &[testing::CoverageReport]) {
     }
 }
 
+/// Whether an `rb update ...` invocation is the package command rather than
+/// the self-updater alias.
+///
+/// `--check`, `--version`, `--help` and any unknown flag stay on the
+/// self-updater path so a typo is refused by the updater's parser and the
+/// documented `rb update` alias for `rb upgrade` keeps working. Package flags
+/// or positional arguments select the package path; a bare `rb update` does so
+/// only inside a Redblue project so running it outside one still self-updates.
+fn update_is_package_invocation(rest: &[String], in_project: impl FnOnce() -> bool) -> bool {
+    let mut explicit_package = false;
+    let mut positional = false;
+    let mut index = 0;
+    while index < rest.len() {
+        let argument = &rest[index];
+        if argument == "--" {
+            return true;
+        }
+        if matches!(argument.as_str(), "--registry" | "--cache") {
+            explicit_package = true;
+            index += 2;
+            continue;
+        }
+        if argument.starts_with("--registry=") || argument.starts_with("--cache=") {
+            explicit_package = true;
+            index += 1;
+            continue;
+        }
+        if matches!(argument.as_str(), "--check" | "--help" | "-h" | "--version")
+            || argument.starts_with("--version=")
+        {
+            return false;
+        }
+        if argument.starts_with('-') && argument != "-" {
+            return false;
+        }
+        positional = true;
+        index += 1;
+    }
+    explicit_package || positional || in_project()
+}
+
 pub fn run_cli() {
     let args: Vec<String> = env::args().collect();
 
@@ -835,6 +877,42 @@ pub fn run_cli() {
     // check or sees the notice.
     if args.len() == 1 {
         upgrade::maybe_notify();
+    }
+
+    // Package lifecycle commands are matched on the command word rather than
+    // on an argument count, because `--registry`, `--cache` and an optional
+    // version make the count arbitrary. `rb update` stays the self-updater
+    // outside a project and for `--check`/`--version`/`--help` or any unknown
+    // flag; inside a Redblue project (or with package flags) it re-resolves the
+    // project's package dependencies.
+    let update_rest = args.get(2..).unwrap_or(&[]);
+    let update_in_project = || {
+        env::current_dir()
+            .ok()
+            .and_then(|cwd| project::find_project_root(&cwd))
+            .is_some()
+    };
+    let package_command: Option<&[String]> = match args.get(1).map(String::as_str) {
+        Some("install" | "add" | "remove" | "search" | "tree" | "publish") => Some(&args[1..]),
+        Some("pkg") => Some(&args[2..]),
+        Some("update") if update_is_package_invocation(update_rest, update_in_project) => {
+            Some(&args[1..])
+        }
+        _ => None,
+    };
+    if let Some(package_args) = package_command {
+        match package::run(package_args) {
+            Ok(output) => {
+                if !output.is_empty() {
+                    print!("{output}");
+                }
+            }
+            Err(message) => {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        }
+        return;
     }
 
     match args.len() {
@@ -1739,7 +1817,24 @@ fn print_help() {
     println!("  rb grammar  Print the TextMate grammar for .rbl/.rb files");
     println!("  rb keywords  Print the keyword list");
     println!("  rb features  Print the Wave 1 ecosystem features this build supports");
-    println!("  rb upgrade [--check] [--version <tag>]  Update rb from GitHub Releases (alias: rb update)");
+    println!("  rb install <name> [version]  Add and install a package dependency");
+    println!(
+        "  rb add <name> [version]      Add a dependency to redblue.manifest and redblue.lock"
+    );
+    println!("  rb remove <name>             Remove a dependency and re-resolve the lock");
+    println!(
+        "  rb update [--check] [--version <tag>]  Update rb from GitHub Releases (alias: rb upgrade; inside a project, re-resolves package dependencies)"
+    );
+    println!("  rb search <term>             Search the local package registry directory");
+    println!("  rb tree                      Print the current project's dependency tree");
+    println!("  rb publish                   Publish this project to the local registry directory");
+    println!(
+        "  rb pkg update                Re-resolve package dependencies against the local registry"
+    );
+    println!(
+        "  rb pkg <command>             Alias for install/add/remove/update/search/tree/publish"
+    );
+    println!("  rb upgrade [--check] [--version <tag>]  Update rb from GitHub Releases");
     println!("  rb help        Show this help");
     println!("  rb version     Show version");
     println!();
@@ -1816,6 +1911,54 @@ mod version_tests {
             stale_check(stale).is_err(),
             "the checker must reject a stale literal"
         );
+    }
+}
+
+#[cfg(test)]
+mod update_dispatch_tests {
+    use super::*;
+
+    fn args(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_string()).collect()
+    }
+
+    #[test]
+    fn edge_update_dispatch_preserves_upgrade_alias_outside_projects() {
+        assert!(
+            !update_is_package_invocation(&[], || false),
+            "a bare `rb update` outside a project must stay the self-updater alias"
+        );
+        assert!(
+            update_is_package_invocation(&[], || true),
+            "a bare `rb update` inside a project re-resolves package dependencies"
+        );
+        for upgrade_args in [
+            args(&["--check"]),
+            args(&["--version", "v0.16.0"]),
+            args(&["--version=v0.16.0"]),
+            args(&["--help"]),
+            args(&["-h"]),
+            args(&["--bogus"]),
+        ] {
+            assert!(
+                !update_is_package_invocation(&upgrade_args, || true),
+                "`rb update {}` must stay on the self-updater path",
+                upgrade_args.join(" ")
+            );
+        }
+        for package_args in [
+            args(&["--registry", "reg"]),
+            args(&["--registry=reg"]),
+            args(&["--cache", "cache"]),
+            args(&["--cache=cache"]),
+            args(&["Foo"]),
+        ] {
+            assert!(
+                update_is_package_invocation(&package_args, || false),
+                "`rb update {}` must route to the package command",
+                package_args.join(" ")
+            );
+        }
     }
 }
 

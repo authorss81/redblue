@@ -540,3 +540,22 @@ fn edge_upgrade_cli_rejects_unknown_flag_without_network() {
         );
     }
 }
+
+#[test]
+fn edge_update_alias_rejects_unknown_flag_with_upgrade_parser() {
+    let output = run(&["update", "--bogus"]);
+    assert!(
+        !output.status.success(),
+        "`rb update --bogus` must fail, stdout:\n{}",
+        stdout_of(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("rb upgrade does not take '--bogus'"),
+        "`rb update --bogus` must reach the self-updater's argument parser, stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("No Redblue project found"),
+        "an unknown flag must not be mistaken for a package command, stderr:\n{stderr}"
+    );
+}
