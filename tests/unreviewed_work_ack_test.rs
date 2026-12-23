@@ -266,6 +266,7 @@ const ACKNOWLEDGED: &[(&str, &str)] = &[
     // so neither the subject rule nor a rebuild covers them.
     ("3c8ae1175f360649c76aef314e61b793494e0c6d", "fleet halt: WIP snapshots must be parentless to survive the shallow ops clone. Carries unreviewed code (+39/-19, 1 file, scripts/sync_ecosystem_repos.py - the `git commit-tree` snapshot, the ref read-back check and the `read-tree` resume path that give a killed worker's work back). Deliberately not rewritten: it is the fix that stops a timed-out phase losing its work, and the ops repos were re-synced from it."),
     ("ca94659469de7199bf136cbd337e6b8135b0a716", "fleet halt ack: records 3c8ae11 in ACKNOWLEDGED; matched the checkpoint subject filter itself. Deliberately not rewritten: carries only the ack entry for 3c8ae11."),
+    ("43f0ee852fb6d9287b4038c22aad43273f698ce8", "ops tooling: save test fixtures in WIP snapshots, clean failed 3-way apply, and match rbops review severity parsing. Carries unreviewed ops tooling (+13/-2, 1 file, scripts/sync_ecosystem_repos.py, outside src/). Deliberately not rewritten: already synced across all 15 ops repositories."),
 ];
 
 /// A delivery commit the pipeline re-created on a new parent, and the evidence
