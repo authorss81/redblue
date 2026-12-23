@@ -96,6 +96,25 @@ pub struct Analyzer {
     /// recorded as owning its name only outside every such body, exactly as the
     /// bundler's unconditional-declaration walk decides it.
     conditional_depth: usize,
+    /// Each module's `private` declarations, keyed by the module's own name.
+    ///
+    /// An imported module's private names are read out of its file beside the
+    /// names the import binds; a declared module's come from its own body. A
+    /// dotted call naming one of these is refused here, before either VM has
+    /// to refuse it, so the writer sees the boundary at the line they wrote.
+    module_privates: HashMap<String, Vec<String>>,
+    /// The module each name written as a receiver names: `import Calc as C`
+    /// makes `C` another spelling of `Calc`, and a declared module is its own.
+    module_aliases: HashMap<String, String>,
+    /// The scope depth at which each module spelling was bound.
+    ///
+    /// A receiver spelled like an imported module only names that module when
+    /// no nearer scope binds the same name: `import Calc as C` followed by
+    /// `to f(C) … C.hidden_helper(1) … end` calls a member of the parameter
+    /// `C`, not of `Calc`. The depth distinguishes the import's binding from a
+    /// parameter, loop binder, `catch` binder or local that shadows it, exactly
+    /// as `object_scopes` does for object receivers.
+    module_alias_scopes: HashMap<String, usize>,
     /// Module names this program has definitely declared at the point the walk
     /// has reached, in source order.
     ///
@@ -223,6 +242,9 @@ impl Analyzer {
             refusal: None,
             deferred_depth: 0,
             conditional_depth: 0,
+            module_privates: HashMap::new(),
+            module_aliases: HashMap::new(),
+            module_alias_scopes: HashMap::new(),
             declared_modules: HashSet::new(),
             binding_annotations: HashMap::new(),
             constant_annotations: HashMap::new(),
@@ -1257,6 +1279,26 @@ impl Analyzer {
                         ) {
                             self.declare(&name);
                         }
+                        self.module_privates.insert(
+                            item.name.clone(),
+                            crate::interpreter::module_private_names_in(
+                                &self.root,
+                                pinned.as_deref(),
+                                &item.name,
+                                span,
+                            ),
+                        );
+                    }
+                    // The module's own name and the alias both name it as a
+                    // receiver, so both resolve to it for the private check.
+                    self.module_aliases
+                        .insert(item.name.clone(), item.name.clone());
+                    self.module_alias_scopes
+                        .insert(item.name.clone(), self.scopes.len().saturating_sub(1));
+                    if let Some(alias) = &item.alias {
+                        self.module_aliases.insert(alias.clone(), item.name.clone());
+                        self.module_alias_scopes
+                            .insert(alias.clone(), self.scopes.len().saturating_sub(1));
                     }
                     // Both the name the import gives the module and the alias
                     // it may give it under are names of the program: an
@@ -1284,6 +1326,11 @@ impl Analyzer {
                 if self.deferred_depth == 0 && self.conditional_depth == 0 {
                     self.declared_modules.insert(name.clone());
                 }
+                self.module_privates
+                    .insert(name.clone(), crate::parser::module_private_names(body));
+                self.module_aliases.insert(name.clone(), name.clone());
+                self.module_alias_scopes
+                    .insert(name.clone(), self.scopes.len().saturating_sub(1));
                 self.push_scope();
                 self.analyze_body(body);
                 self.pop_scope();
@@ -1335,6 +1382,26 @@ impl Analyzer {
         self.scopes
             .iter()
             .skip(declared_at + 1)
+            .any(|scope| scope.contains(name))
+    }
+
+    /// Whether a binding nearer than the import or declaration spells `name`.
+    ///
+    /// The module half of [`Self::object_name_is_shadowed`]: a parameter, loop
+    /// binder, `catch` binder or local of that spelling is the binding's value,
+    /// so the private check must not treat the receiver as the module it
+    /// shadows. A binding whose scope has already ended resolves to nothing at
+    /// all, which is not the module either.
+    fn module_name_is_shadowed(&self, name: &str) -> bool {
+        let Some(&bound_at) = self.module_alias_scopes.get(name) else {
+            return false;
+        };
+        if self.scopes.len() <= bound_at || !self.scopes[bound_at].contains(name) {
+            return true;
+        }
+        self.scopes
+            .iter()
+            .skip(bound_at + 1)
             .any(|scope| scope.contains(name))
     }
 
@@ -1434,6 +1501,33 @@ impl Analyzer {
                 }
                 for arg in args {
                     self.analyze_expr(arg, span);
+                }
+                // A member a module marked `private` is the module's own: a
+                // dotted call to it is refused here, naming the boundary,
+                // rather than left for a VM to report the member as missing.
+                // A module's own body reaches the declaration by its bare
+                // name; a dotted call never resolves it, there or in a nested
+                // module body, on either VM. A receiver a nearer scope binds
+                // is that binding's value rather than the module, so it is
+                // not checked against the module's privates.
+                if let Expr::Variable(receiver_name, _) = &**receiver {
+                    if !self.module_name_is_shadowed(receiver_name) {
+                        let module = self
+                            .module_aliases
+                            .get(receiver_name)
+                            .cloned()
+                            .unwrap_or_else(|| receiver_name.clone());
+                        if self
+                            .module_privates
+                            .get(&module)
+                            .is_some_and(|private| private.iter().any(|member| member == method))
+                        {
+                            self.add_error(
+                                &format!("Module '{module}' member '{method}' is private"),
+                                *span,
+                            );
+                        }
+                    }
                 }
                 if let Some(object) = self.receiver_object(receiver) {
                     if let Some(signature) = self.resolve_method_signature(&object, method) {
