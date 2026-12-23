@@ -150,6 +150,27 @@ pub fn resolve_max_call_depth() -> usize {
     }
 }
 
+/// Which dependency mode the isolated VM's pins use.
+#[derive(Debug, Clone)]
+enum RunPinMode {
+    Production(Vec<String>),
+    Test(Vec<String>),
+}
+
+impl RunPinMode {
+    fn apply(&self, vm: &mut Vm, root: &std::path::Path) {
+        match self {
+            RunPinMode::Production(features) if features.is_empty() => {}
+            RunPinMode::Production(features) => {
+                vm.pins = crate::manifest::Pins::for_running_with_features(root, features);
+            }
+            RunPinMode::Test(features) => {
+                vm.pins = crate::manifest::Pins::for_test_with_features(root, features);
+            }
+        }
+    }
+}
+
 /// Runs `program` on a thread whose stack is sized for the configured call
 /// depth, and returns the VM it ran in together with the program's result.
 ///
@@ -185,6 +206,7 @@ pub fn run_isolated_in_with_profile(
         false,
         profile,
         false,
+        RunPinMode::Production(Vec::new()),
     )
 }
 
@@ -203,6 +225,7 @@ pub fn run_isolated_in_with_profile_profiled(
         false,
         profile,
         true,
+        RunPinMode::Production(Vec::new()),
     )
 }
 
@@ -251,6 +274,7 @@ pub fn run_isolated_with_depth_in_hook(
         false,
         crate::stdlib::StdlibProfile::Full,
         false,
+        RunPinMode::Production(Vec::new()),
     )
 }
 
@@ -264,6 +288,45 @@ pub fn run_isolated_with_coverage(program: &Program) -> (Vm, Result<Value>) {
         true,
         crate::stdlib::StdlibProfile::Full,
         false,
+        RunPinMode::Production(Vec::new()),
+    )
+}
+
+/// Runs an isolated program with `features` selected for production pins.
+pub fn run_isolated_in_with_features(
+    program: &Program,
+    root: &std::path::Path,
+    features: &[String],
+) -> (Vm, Result<Value>) {
+    run_isolated_with_depth_in_hook_coverage(
+        program,
+        resolve_max_call_depth(),
+        root,
+        None,
+        false,
+        crate::stdlib::StdlibProfile::Full,
+        false,
+        RunPinMode::Production(features.to_vec()),
+    )
+}
+
+/// Runs an isolated test program against `root`, resolving `dev-dependency`
+/// entries and the selected `features`, with coverage optionally enabled.
+pub fn run_isolated_in_for_test_with_features(
+    program: &Program,
+    root: &std::path::Path,
+    features: &[String],
+    coverage: bool,
+) -> (Vm, Result<Value>) {
+    run_isolated_with_depth_in_hook_coverage(
+        program,
+        resolve_max_call_depth(),
+        root,
+        None,
+        coverage,
+        crate::stdlib::StdlibProfile::Full,
+        false,
+        RunPinMode::Test(features.to_vec()),
     )
 }
 
@@ -275,6 +338,7 @@ fn run_isolated_with_depth_in_hook_coverage(
     coverage: bool,
     profile: crate::stdlib::StdlibProfile,
     profiled: bool,
+    pin_mode: RunPinMode,
 ) -> (Vm, Result<Value>) {
     let limit = depth.max(1);
     let root = root.to_path_buf();
@@ -294,6 +358,7 @@ fn run_isolated_with_depth_in_hook_coverage(
 
         let joined = match builder.spawn({
             let root = root.clone();
+            let pin_mode = pin_mode.clone();
             move || {
                 // The configuration is thread-local, so the reset has to happen
                 // on the thread that runs the program. The caller's reset only
@@ -302,6 +367,7 @@ fn run_isolated_with_depth_in_hook_coverage(
                 crate::logging::reset();
                 crate::wasm::join_capture(capture_member);
                 let mut vm = Vm::new_program_in_with_profile(&root, profile);
+                pin_mode.apply(&mut vm, &root);
                 vm.set_debug_hook(hook);
                 if coverage {
                     vm.start_coverage();
@@ -316,7 +382,7 @@ fn run_isolated_with_depth_in_hook_coverage(
             Ok(handle) => handle.join(),
             Err(_) => {
                 return run_without_a_sized_thread(
-                    program, limit, root, None, coverage, profile, profiled,
+                    program, limit, root, None, coverage, profile, profiled, pin_mode,
                 )
             }
         };
@@ -359,6 +425,7 @@ fn run_without_a_sized_thread(
     coverage: bool,
     profile: crate::stdlib::StdlibProfile,
     profiled: bool,
+    pin_mode: RunPinMode,
 ) -> (Vm, Result<Value>) {
     #[cfg(target_arch = "wasm32")]
     {
@@ -370,6 +437,7 @@ fn run_without_a_sized_thread(
         // the caller's.
         crate::logging::reset();
         let mut vm = Vm::new_program_in_with_profile(&root, profile);
+        pin_mode.apply(&mut vm, &root);
         vm.set_debug_hook(hook);
         if coverage {
             vm.start_coverage();
@@ -382,7 +450,7 @@ fn run_without_a_sized_thread(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (program, root, hook, coverage, profile, profiled);
+        let _ = (program, root, hook, coverage, profile, profiled, pin_mode);
         (
             Vm::new(),
             Err(Error::Limit(

@@ -1713,6 +1713,38 @@ pub fn analyze_in(program: &Program, root: &std::path::Path) -> Result<()> {
     analyzer.analyze(program)
 }
 
+/// Analyzes a test program in `root`, where `dev-dependency` entries are
+/// resolved and `features` are selected. No lockfile is written.
+pub fn analyze_in_for_test(program: &Program, root: &std::path::Path) -> Result<()> {
+    analyze_in_for_test_with_features(program, root, &[])
+}
+
+/// [`analyze_in_for_test`] with the named features selected.
+pub fn analyze_in_for_test_with_features(
+    program: &Program,
+    root: &std::path::Path,
+    features: &[String],
+) -> Result<()> {
+    let report_unparseable = !program_has_import(&program.statements);
+    crate::manifest::check_program_language_before_analysis(root, report_unparseable)?;
+    let pins = crate::manifest::Pins::for_test_reading(root, features);
+    let mut analyzer = Analyzer::with_pins(root, pins);
+    analyzer.analyze(program)
+}
+
+/// Analyzes a program with `features` selected for its production dependencies.
+pub fn analyze_in_with_features(
+    program: &Program,
+    root: &std::path::Path,
+    features: &[String],
+) -> Result<()> {
+    let report_unparseable = !program_has_import(&program.statements);
+    crate::manifest::check_program_language_before_analysis(root, report_unparseable)?;
+    let pins = crate::manifest::Pins::for_reading_with_features(root, features);
+    let mut analyzer = Analyzer::with_pins(root, pins);
+    analyzer.analyze(program)
+}
+
 /// Analyzes `program` as the next line of a session that has already bound
 /// `names`.
 ///

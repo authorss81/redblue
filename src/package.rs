@@ -413,17 +413,17 @@ fn check_frozen_manifest_pins(
                 Span::unknown(),
             ));
         };
-        if let Requirement::Exact(required) = dependency.requirement {
-            if required != entry.version {
-                return Err(Error::Runtime(
-                    format!(
-                        "Cannot honour --frozen: {MANIFEST_FILE} pins '{}' to {required}, but \
-                         {LOCKFILE} records {}. The manifest and lock have drifted",
-                        dependency.name, entry.version
-                    ),
-                    Span::unknown(),
-                ));
-            }
+        if !dependency.requirement.matches(&entry.version) {
+            return Err(Error::Runtime(
+                format!(
+                    "Cannot honour --frozen: {MANIFEST_FILE} pins '{}' to {}, but \
+                     {LOCKFILE} records {}. The manifest and lock have drifted",
+                    dependency.name,
+                    dependency.requirement.describe(),
+                    entry.version
+                ),
+                Span::unknown(),
+            ));
         }
     }
     if manifest.dependencies.is_empty() && !locked.is_empty() {
@@ -580,10 +580,7 @@ fn resolve_pinned<R: Registry>(
 }
 
 fn requirement_text(requirement: &Requirement) -> String {
-    match requirement {
-        Requirement::Any => "*".to_string(),
-        Requirement::Exact(version) => format!("={version}"),
-    }
+    requirement.to_string()
 }
 
 /// Appends one manifest line without rewriting the lines already in `text`.
@@ -1169,6 +1166,7 @@ fn cmd_add(command: &str, options: &Options) -> Result<String> {
             name: name.clone(),
             requirement: requirement.clone(),
             line,
+            optional: false,
         });
         changed = true;
     }
@@ -1676,6 +1674,7 @@ mod tests {
             name: "Foo".to_string(),
             requirement: Requirement::Any,
             line: 1,
+            optional: false,
         }];
         let mut seen = BTreeSet::new();
         let mut rendered = BTreeSet::new();
