@@ -647,9 +647,13 @@ impl Formatter {
                 params,
                 body,
                 cache,
+                visibility,
                 needs,
                 guarantees,
             } => {
+                if !visibility.is_public() {
+                    self.write("private ");
+                }
                 if let Some(capacity) = cache {
                     self.write(&format!("lru_cache({capacity}) "));
                 }

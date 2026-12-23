@@ -826,6 +826,7 @@ impl Compiler {
                 cache,
                 needs,
                 guarantees,
+                visibility: _,
             } => {
                 if !needs.is_empty() || !guarantees.is_empty() {
                     return Err(Error::Parser(
@@ -1128,7 +1129,7 @@ impl Compiler {
                 // What the declaration publishes is emitted *in front of* the body,
                 // so a jump inside the body still points at the instruction it was
                 // compiled for: nothing is inserted after the body was compiled.
-                self.module_exports(body, &mut module_body.code, line);
+                self.module_exports(name, stmt.span, body, &mut module_body.code, line)?;
                 if depth >= MAX_BLOCK_DEPTH {
                     return Err(Error::Parser(
                         format!("program nests blocks more than {MAX_BLOCK_DEPTH} levels deep"),
@@ -1381,18 +1382,48 @@ impl Compiler {
     /// VM reports it when the declaration runs, as a runtime error naming the
     /// module, so refusing it here would answer a different question at a
     /// different time.
-    fn module_exports(&mut self, body: &[Stmt], code: &mut Vec<Instruction>, line: u32) {
+    fn module_exports(
+        &mut self,
+        module: &str,
+        span: crate::Span,
+        body: &[Stmt],
+        code: &mut Vec<Instruction>,
+        line: u32,
+    ) -> Result<()> {
         let Some((names, all)) = crate::parser::module_exports(body) else {
             // No `export` at all: the module publishes nothing, which is not an
             // error.
-            return;
+            return Ok(());
         };
         let declared = crate::parser::module_declared_names(body);
+        let private = crate::parser::module_private_names(body);
         // `export all` names nothing, so the list it publishes is the declared
-        // one — which is what the tree-walking VM publishes for it.
-        let names = if all { declared.clone() } else { names };
+        // one minus what the module marked `private` — which is what the
+        // tree-walking VM publishes for it. A private declaration is the
+        // module's own and a blanket export cannot take it out of the module.
+        let names = if all {
+            declared
+                .iter()
+                .filter(|member| !private.contains(member))
+                .cloned()
+                .collect()
+        } else {
+            for exported in &names {
+                if declared.contains(exported) && private.contains(exported) {
+                    // The tree-walking VM refuses this when the declaration
+                    // runs, with these exact words; a compiled file has no
+                    // tree left to ask, so the refusal is made here.
+                    return Err(Error::Runtime(
+                        format!("Module '{module}' exports '{exported}', which is private"),
+                        span,
+                    ));
+                }
+            }
+            names
+        };
         for name in names {
-            let known = declared.iter().any(|declared| declared == &name);
+            let known =
+                declared.iter().any(|declared| declared == &name) && !private.contains(&name);
             let index = self.text(&name);
             emit(
                 code,
@@ -1402,6 +1433,7 @@ impl Compiler {
                 line,
             );
         }
+        Ok(())
     }
 
     /// The name a `CALL_METHOD` carries: the dotted `receiver.method` when the
