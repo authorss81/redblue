@@ -22,6 +22,7 @@
 mod codegen;
 mod disasm;
 mod format;
+pub mod ir;
 mod opcode;
 pub mod vm;
 
