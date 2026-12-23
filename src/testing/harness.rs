@@ -18,6 +18,8 @@ pub struct TestHarness {
     root: Option<PathBuf>,
     /// Whether a file run should record which lines and branch arms executed.
     coverage_enabled: bool,
+    /// Feature names selected for manifest resolution while running tests.
+    features: Vec<String>,
     /// What the file currently being run has executed so far.
     coverage: Coverage,
     /// One report per file that has finished running with coverage on.
@@ -33,6 +35,7 @@ impl TestHarness {
             source_name: "inline".to_string(),
             root: None,
             coverage_enabled: false,
+            features: Vec::new(),
             coverage: Coverage::default(),
             coverage_reports: Vec::new(),
         }
@@ -41,6 +44,11 @@ impl TestHarness {
     /// Turns coverage collection on for subsequent file runs.
     pub fn enable_coverage(&mut self) {
         self.coverage_enabled = true;
+    }
+
+    /// Selects manifest features for subsequent file runs.
+    pub fn set_features(&mut self, features: Vec<String>) {
+        self.features = features;
     }
 
     /// The reports collected so far, one per file run with coverage on.
@@ -96,11 +104,13 @@ impl TestHarness {
         // "inline". The name is restored afterwards so one harness can run
         // several files without the second inheriting the first's label.
         let previous_name = std::mem::replace(&mut self.source_name, path.display().to_string());
-        let root = path
+        let file_root = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let previous_root = self.root.replace(root.to_path_buf());
+        let root = crate::project::find_project_root(file_root)
+            .unwrap_or_else(|| file_root.to_path_buf());
+        let previous_root = self.root.replace(root);
 
         self.coverage = Coverage::default();
         let result = self.run_source(&source);
@@ -313,16 +323,25 @@ impl TestHarness {
     /// in.
     fn analyze(&self, program: &Program) -> Result<()> {
         match &self.root {
-            Some(root) => analyzer::analyze_in(program, root),
+            Some(root) => {
+                analyzer::analyze_in_for_test_with_features(program, root, &self.features)
+            }
             None => analyzer::analyze(program),
         }
     }
 
     fn execute_test_program(&mut self, program: &Program) -> std::result::Result<(), TestFailure> {
-        let (mut vm, run) = if self.coverage_enabled {
-            crate::interpreter::run_isolated_with_coverage(program)
-        } else {
-            crate::interpreter::run_isolated(program)
+        let (mut vm, run) = match &self.root {
+            Some(root) => crate::interpreter::run_isolated_in_for_test_with_features(
+                program,
+                root,
+                &self.features,
+                self.coverage_enabled,
+            ),
+            None if self.coverage_enabled => {
+                crate::interpreter::run_isolated_with_coverage(program)
+            }
+            None => crate::interpreter::run_isolated(program),
         };
 
         if self.coverage_enabled {

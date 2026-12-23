@@ -3824,3 +3824,31 @@ fn edge_a_deleted_lockfile_line_is_refused_for_a_resolved_module() {
         "a refused resolve writes nothing: the shortened lock is still there"
     );
 }
+
+#[test]
+fn semver_range_requirements_select_highest_compatible_version() {
+    let registry = Memory::default()
+        .publish("MathUtils", "1.0.0")
+        .publish("MathUtils", "1.2.0")
+        .publish("MathUtils", "1.2.5")
+        .publish("MathUtils", "1.3.0")
+        .publish("MathUtils", "2.0.0");
+
+    for (requirement, expected) in [
+        ("^1.2.0", "1.3.0"),
+        ("~1.2.0", "1.2.5"),
+        (">=1.2.0 <2.0.0", "1.3.0"),
+        ("*", "2.0.0"),
+        ("=1.2.0", "1.2.0"),
+    ] {
+        let resolved = resolve(
+            &format!("dependency MathUtils {requirement}\n"),
+            &registry,
+        );
+        assert_eq!(
+            version_of(&resolved, "MathUtils"),
+            expected,
+            "requirement {requirement} should pick {expected}"
+        );
+    }
+}
