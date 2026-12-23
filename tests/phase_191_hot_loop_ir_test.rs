@@ -1,7 +1,7 @@
 //! Phase 191: hot-loop profiling counters and SSA/IR lowering skeleton.
 
 use redblue::bytecode::ir::{
-    lower_block, verify_function, IrBlock, IrFunction, IrInstruction, IrOp, IrTerminator,
+    lower_block, verify_function, IrBlock, IrFunction, IrInstruction, IrOp, IrPhi, IrTerminator,
     LowerError, MAX_LOWERED_BLOCKS, MAX_LOWERED_INSTRUCTIONS,
 };
 use redblue::bytecode::vm::{BytecodeVm, LoopLowering};
@@ -875,4 +875,127 @@ fn edge_iterator_loop_store_is_classified_as_loop_variable() {
         "a STORE immediately below GET_ITER targeted by a backward Jump must be a loop variable: {:?}",
         store.op
     );
+}
+
+#[test]
+fn edge_verifier_rejects_block_ids_not_matching_their_position() {
+    let function = IrFunction {
+        name: "duplicate_block_id".to_string(),
+        value_count: 0,
+        blocks: vec![
+            IrBlock {
+                id: 0,
+                offset: 0,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: Vec::new(),
+                terminator: IrTerminator::Return(None),
+            },
+            IrBlock {
+                id: 0,
+                offset: 1,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: Vec::new(),
+                terminator: IrTerminator::Return(None),
+            },
+        ],
+    };
+    let result = verify_function(&function);
+    assert!(
+        result.is_err(),
+        "a block id that does not match its slot must fail verification: {result:?}"
+    );
+    assert!(
+        matches!(
+            &result,
+            Err(LowerError::Verification(message))
+                if message.contains("block at index 1 has id 0")
+        ),
+        "a block id that does not match its slot must fail verification: {result:?}"
+    );
+}
+
+#[test]
+fn edge_verifier_rejects_phi_with_missing_predecessor_input() {
+    let function = IrFunction {
+        name: "missing_phi_input".to_string(),
+        value_count: 2,
+        blocks: vec![
+            IrBlock {
+                id: 0,
+                offset: 0,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: vec![IrInstruction {
+                    offset: 0,
+                    result: Some(0),
+                    op: IrOp::Const(0),
+                }],
+                terminator: IrTerminator::Branch {
+                    condition: 0,
+                    if_true: 1,
+                    if_false: 1,
+                },
+            },
+            IrBlock {
+                id: 1,
+                offset: 1,
+                stack_depth: 1,
+                phis: vec![IrPhi {
+                    result: 1,
+                    inputs: Vec::new(),
+                }],
+                instructions: Vec::new(),
+                terminator: IrTerminator::Return(Some(1)),
+            },
+        ],
+    };
+    let result = verify_function(&function);
+    assert!(
+        result.is_err(),
+        "a phi with fewer inputs than predecessors must fail verification: {result:?}"
+    );
+    assert!(
+        matches!(
+            &result,
+            Err(LowerError::Verification(message))
+                if message.contains("has 0 input(s) for 1 predecessor(s)")
+        ),
+        "a phi with fewer inputs than predecessors must fail verification: {result:?}"
+    );
+}
+
+#[test]
+fn edge_function_chunk_invocations_are_counted_across_calls() {
+    let source = "to sum_to(limit)\n\
+         set i to 0\n\
+         set total to 0\n\
+         while i is less than limit\n\
+             set total to total + i\n\
+             set i to i + 1\n\
+         end\n\
+         give back total\n\
+     end\n\
+     say sum_to(3)\n\
+     say sum_to(4)\n";
+    let (mut vm, result) = run_with_threshold(source, 3);
+    assert!(result.is_ok(), "program must run: {result:?}");
+    assert_eq!(vm.take_output(), vec!["3".to_string(), "6".to_string()]);
+    assert_eq!(vm.hot_loops_lowered(), 1);
+    assert_eq!(vm.hot_loop_lowering_fallbacks(), 0);
+    assert_eq!(vm.chunk_invocations().len(), 1);
+    assert_eq!(vm.chunk_invocations()[0].invocations, 1);
+    let sum_to = vm
+        .hot_loop_profiles()
+        .iter()
+        .find(|profile| profile.name == "sum_to")
+        .unwrap_or_else(|| panic!("sum_to block must be profiled"));
+    assert_eq!(sum_to.invocations, 2);
+    assert_eq!(sum_to.loops.len(), 1);
+    assert_eq!(sum_to.loops[0].backedges, 7);
+    assert!(matches!(
+        sum_to.loops[0].lowering,
+        LoopLowering::Lowered { .. }
+    ));
 }

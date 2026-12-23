@@ -3,13 +3,14 @@
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/bytecode/ir.rs | +214 −71 | Verified SSA/IR lowering skeleton: CFG block discovery, `Option` stack-depth analysis that skips unreachable blocks instead of assuming depth 0, phi insertion, core-opcode lowering, `LowerError` (including clean `UnsupportedOpcode` refusal and bounded-size `TooLarge` fallback), `verify_function` (block ids, unique definitions, phi predecessor counts, Cooper-Harvey-Kennedy dominance checked for every use including unreachable blocks, operand shapes, and a pre-allocation `value_count` bound against actual definition sites so malformed public IR cannot OOM the verifier). The instruction-count cap is checked before `block_starts`, and loop-variable `STORE` classification mirrors the VM: only a backward `JUMP` to a `STORE` immediately below `GET_ITER` / `GET_RANGE` (shared `loop_iterator_setup` rule), never a `JumpIfFalse` backedge |
+| src/bytecode/ir.rs | +1241 (new) | Verified SSA/IR lowering skeleton: CFG block discovery, `Option` stack-depth analysis that skips unreachable blocks instead of assuming depth 0, phi insertion, core-opcode lowering, `LowerError` (including clean `UnsupportedOpcode` refusal and bounded-size `TooLarge` fallback), `verify_function` (block ids, unique definitions, phi predecessor counts, Cooper-Harvey-Kennedy dominance checked for every use including unreachable blocks, operand shapes, and a pre-allocation `value_count` bound against actual definition sites so malformed public IR cannot OOM the verifier). The instruction-count cap is checked before `block_starts`, and loop-variable `STORE` classification mirrors the VM: only a backward `JUMP` to a `STORE` immediately below `GET_ITER` / `GET_RANGE` (shared `loop_iterator_setup` rule), never a `JumpIfFalse` backedge |
 | src/bytecode/mod.rs | +1 | Export `pub mod ir;` |
-| src/bytecode/vm.rs | +49 −8 | Per-chunk invocation, per-block invocation and per-loop backedge counters; threshold-triggered one-shot lowering with fallback recording; `with_hot_loop_profiling` / `set_hot_loop_profiling` off mode skips profiling on the interpreter hot path; `with_hot_loop_threshold`, `set_hot_loop_threshold`, profile/lowering accessors; counters reset at run start; `loop_sites` shares `loop_iterator_setup` with the IR lowering classification |
-| tests/phase_191_hot_loop_ir_test.rs | +500 −1 | 25 integration tests covering hot-loop lowering, threshold=0/1, zero-iteration loops, nested loops, unsupported-opcode fallback, oversized-block bounded fallback, malformed bytecode and stack-depth mismatch rejection, SSA phis/verifier dominance, oversized `value_count` rejection, unreachable-block skipping after `return`, profiling-off mode, repeat/for-each loops, execution equivalence, loop-variable store classification, and per-run reset |
-| examples/phase_191_hot_loop_overhead.rs | new | Reproducible timing harness for the profiling overhead figures in `docs/PERFORMANCE_HISTORY.md` |
-| docs/PERFORMANCE_HISTORY.md | +42 | Phase-191 profiling overhead measured against the same post-phase build's profiling-off mode (explicitly not a pre-change baseline), labelled as overhead rather than speedup, with the checked-in reproduction example |
-| phases/phase-191/FINDINGS.md + docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | new/+1 | Record F-191-01: ops tooling commit `43f0ee8` is unacknowledged by the ops pipeline; the round-2 `tests/unreviewed_work_ack_test.rs` allowlist edit was reverted |
+| src/bytecode/vm.rs | +357 −12 | Per-chunk invocation, per-block invocation and per-loop backedge counters; threshold-triggered one-shot lowering with fallback recording; `with_hot_loop_profiling` / `set_hot_loop_profiling` off mode skips profiling on the interpreter hot path; `with_hot_loop_threshold`, `set_hot_loop_threshold`, profile/lowering accessors; counters reset at run start; `loop_sites` shares `loop_iterator_setup` with the IR lowering classification |
+| tests/phase_191_hot_loop_ir_test.rs | +1001 (new) | 28 integration tests covering hot-loop lowering, threshold=0/1, zero-iteration loops, nested loops, unsupported-opcode fallback, oversized-block bounded fallback, malformed bytecode and stack-depth mismatch rejection, SSA phis/verifier dominance, oversized `value_count` rejection, unreachable-block skipping after `return`, profiling-off mode, repeat/for-each loops, execution equivalence, loop-variable store classification, per-run reset, block-id/position mismatch rejection, phi predecessor-input count rejection, and function block invocations/backedges across calls |
+| examples/phase_191_hot_loop_overhead.rs | +67 (new) | Reproducible timing harness for the profiling overhead figures in `docs/PERFORMANCE_HISTORY.md` |
+| docs/PERFORMANCE_HISTORY.md | +39 | Phase-191 profiling overhead measured against the same post-phase build's profiling-off mode (explicitly not a pre-change baseline), labelled as overhead rather than speedup, with the checked-in reproduction example |
+| phases/phase-191/FINDINGS.md | +14 (new) | Record F-191-01: ops tooling commit `43f0ee8` is unacknowledged by the ops pipeline; left `[OPEN]` for the ops pipeline, with the round-2 allowlist edit reverted |
+| docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md | +1 | Ledger entry for F-191-01 with owner `Ops pipeline owner` and status `[OPEN]` |
 
 ## Tests added
 | Test | Edge class covered |
@@ -39,6 +40,9 @@
 | edge_backward_jump_if_false_to_store_is_not_a_loop_variable | malformed/CFG classification (`JumpIfFalse` backedge to `STORE` stays plain `Store`, never `StoreLoopVariable`) |
 | edge_backward_jump_to_plain_store_is_not_a_loop_variable | malformed/CFG classification (backward `Jump` to `STORE` without `GET_ITER`/`GET_RANGE` stays plain `Store`) |
 | edge_iterator_loop_store_is_classified_as_loop_variable | loop-setup classification (`STORE` below `GET_ITER` targeted by backward `Jump` is `StoreLoopVariable`) |
+| edge_verifier_rejects_block_ids_not_matching_their_position | failure asserted (duplicate/misplaced block id) |
+| edge_verifier_rejects_phi_with_missing_predecessor_input | failure asserted (phi input count does not match predecessors) |
+| edge_function_chunk_invocations_are_counted_across_calls | nesting/recursion across user function calls, backedge totals, one lowering per loop |
 
 ### Mandatory edge-case matrix
 | Class | Status |
@@ -56,17 +60,19 @@
 | resource_limit | Covered — malformed jump/constant and stack underflow rejected cleanly, oversized instruction and basic-block counts refused with `LowerError::TooLarge` and recorded as `LoopLowering::Fallback`, malformed `IrFunction::value_count = u32::MAX` refused with `LowerError::Verification` before allocation in `edge_verifier_rejects_value_count_above_definition_sites_without_allocating`; profiler-off mode avoids hot-path counter overhead; VM iteration/step limits unchanged and covered by existing VM tests |
 
 ## Gates
-Targeted gates run after round-4 fixes. The full `cargo test --all-targets` suite is run by the dispatcher after this agent exits; it has NOT been run in this round and no full-suite pass/fail count is claimed here.
+Targeted gates run in this review-fix round. The full `cargo test --all-targets` suite is run by the dispatcher after this agent exits; it has NOT been run locally in this round and no full-suite pass/fail count is claimed here.
 
 | Gate | Result |
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 998 passed, 0 failed |
-| cargo test --test phase_191_hot_loop_ir_test | 25 passed, 0 failed |
+| cargo test --test phase_191_hot_loop_ir_test | 28 passed, 0 failed |
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
-| cargo test --all-targets (full suite) | NOT RUN in this round — dispatcher runs the full gate after |
+| cargo test --all-targets (full suite) | NOT RUN locally — dispatcher runs it after |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-191" | pass |
+
+Review-fix note: reverted the round-5 `tests/unreviewed_work_ack_test.rs` allowlist entry and the related FINDINGS.md / OUT_OF_SCOPE_FINDINGS_LEDGER.md status rewrite per review; F-191-01 remains `[OPEN]` for the ops pipeline. Regenerated the What changed line counts from the actual phase diff.
 
 Round-4 note: fixed review findings — `lower_block` now rejects oversized instruction blocks before `block_starts`, and `loop_top_stores` now matches the VM's loop-variable rule (only a backward `JUMP` to a `STORE` immediately below `GET_ITER`/`GET_RANGE`, shared through `loop_iterator_setup`), pinned by three new regression tests.
 
