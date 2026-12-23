@@ -266,6 +266,19 @@ pub enum IrTerminator {
 
 /// Lowers `block` to verified SSA IR, or explains why it must stay interpreted.
 pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, LowerError> {
+    lower_block_with_stack_layout(block, constants).map(|(function, _)| function)
+}
+
+/// Lowers `block` to verified SSA IR and records the SSA operand stack
+/// immediately before every bytecode instruction.
+///
+/// The stack layout is used by deoptimization snapshots to reconstruct the
+/// bytecode VM's operand stack at the exact instruction a native guard bailed
+/// out from. Unreachable instructions keep an empty stack entry.
+pub fn lower_block_with_stack_layout(
+    block: &Block,
+    constants: &[Constant],
+) -> Result<(IrFunction, Vec<Vec<ValueId>>), LowerError> {
     let code = &block.code;
     let len = code.len();
     if len > MAX_LOWERED_INSTRUCTIONS {
@@ -341,6 +354,7 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
     let mut instructions: Vec<Vec<IrInstruction>> = vec![Vec::new(); block_count];
     let mut terminators: Vec<Option<IrTerminator>> = vec![None; block_count];
     let mut outgoing: Vec<Vec<(BlockId, Vec<ValueId>)>> = vec![Vec::new(); block_count];
+    let mut stack_before: Vec<Vec<ValueId>> = vec![Vec::new(); len];
 
     for block_id in 0..block_count {
         if depths[block_id].is_none() {
@@ -355,6 +369,7 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
         let mut terminator = None;
 
         for offset in start..end {
+            stack_before[offset] = stack.clone();
             let instruction = code[offset];
             let opcode = instruction.opcode;
             let offset_u32 = offset as u32;
@@ -614,7 +629,7 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
         value_count: next_value,
     };
     verify_function(&function)?;
-    Ok(function)
+    Ok((function, stack_before))
 }
 
 fn allocate(next_value: &mut ValueId) -> ValueId {
