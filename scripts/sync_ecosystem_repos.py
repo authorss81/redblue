@@ -926,6 +926,7 @@ push_wip_checkpoint() {
         return 0
     fi
     GIT_INDEX_FILE="$tmp_idx" git -C "$TARGET_REPO" add -A >/dev/null 2>&1 || { rm -f "$tmp_idx"; return 0; }
+    (cd "$TARGET_REPO" && find . \( -path '*/tests/fixtures/*' -o -path '*/tests/fixtures-*/*' \) \( -type f -o -type l \) ! -name '*.rbc' -exec env GIT_INDEX_FILE="$tmp_idx" git add -f -- {} + 2>/dev/null || true)
     tree="$(GIT_INDEX_FILE="$tmp_idx" git -C "$TARGET_REPO" write-tree 2>/dev/null || true)"
     rm -f "$tmp_idx"
     [ -n "$tree" ] || return 0
@@ -1023,6 +1024,10 @@ resume_wip_checkpoint() {
             log "RESUMED: Applied WIP delta (base=$base) from origin/wip/$phase_id"
             return 0
         fi
+        # Clean up any partial hunks/conflict markers left by a failed --3way apply before scoped fallback
+        git -C "$TARGET_REPO" reset -q >/dev/null 2>&1 || true
+        git -C "$TARGET_REPO" checkout -- . >/dev/null 2>&1 || true
+        git -C "$TARGET_REPO" clean -fd >/dev/null 2>&1 || true
     fi
     # Fallback when base is outside shallow depth or 3way apply conflicts:
     # scope checkout strictly to the phase's own package/app directory.
@@ -1528,7 +1533,13 @@ PY
                 review_clean=1
                 break
             fi
-            if ! grep -qE '\\[(BLOCKER|CRITICAL|MAJOR)\\]' "$rlog" 2>/dev/null; then
+            if ! grep -qiE '(\*\*|\[)(BLOCKER|CRITICAL|MAJOR)(\*\*|\])' "$rlog" 2>/dev/null; then
+                if grep -qiE '(\*\*|\[)(MINOR|STYLE)(\*\*|\])' "$rlog" 2>/dev/null && "$SCRIPT_DIR/verify.sh" "$target_name" "$TARGET_REPO"; then
+                    log "REVIEW_CLEAN: Round $round reported only [MINOR]/[STYLE] findings and verify.sh passes."
+                    rm -f "$wip_review_file"
+                    review_clean=1
+                    break
+                fi
                 log "REVIEW_INVALID: Review round $round produced neither VERDICT: CLEAN nor [BLOCKER]/[CRITICAL]/[MAJOR] findings."
                 review_failed=1
                 break
@@ -1560,7 +1571,7 @@ Ensure ops-core/verify.sh $target_name exits 0 cleanly."
         round=$((round + 1))
     done
 
-    if [ "$review_clean" -ne 1 ] && { [ "$review_failed" -eq 1 ] || grep -qE '\\[(BLOCKER|CRITICAL|MAJOR)\\]' "${last_rlog:-/dev/null}" 2>/dev/null; }; then
+    if [ "$review_clean" -ne 1 ] && { [ "$review_failed" -eq 1 ] || grep -qiE '(\*\*|\[)(BLOCKER|CRITICAL|MAJOR)(\*\*|\])' "${last_rlog:-/dev/null}" 2>/dev/null; }; then
         log "FAILURE: Phase $phase_id ($target_name) has unresolved [BLOCKER]/[CRITICAL]/[MAJOR] or failed review; refusing to ship."
         local end_fp
         end_fp="$(tree_fingerprint)"
