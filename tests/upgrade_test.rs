@@ -559,3 +559,54 @@ fn edge_update_alias_rejects_unknown_flag_with_upgrade_parser() {
         "an unknown flag must not be mistaken for a package command, stderr:\n{stderr}"
     );
 }
+
+#[test]
+fn edge_update_alias_refuses_bare_separator_and_missing_flag_value() {
+    for malformed in [
+        &["update", "--"][..],
+        &["update", "--registry"][..],
+        &["update", "--cache"][..],
+        &["update", "--registry", "--check"][..],
+        &["update", "--cache", "--help"][..],
+    ] {
+        let output = run(malformed);
+        assert!(
+            !output.status.success(),
+            "`rb {}` must fail rather than run a package command, stdout:\n{}",
+            malformed.join(" "),
+            stdout_of(&output)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = format!("rb upgrade does not take '{}'", malformed[1]);
+        assert!(
+            stderr.contains(&expected),
+            "`rb {}` must reach the self-updater's argument parser with '{expected}', \
+             stderr:\n{stderr}",
+            malformed.join(" ")
+        );
+    }
+}
+
+#[test]
+fn edge_update_alias_rejects_bare_positional_with_upgrade_parser() {
+    for args in [&["update", "Foo"][..], &["update", "Foo", "--check"][..]] {
+        let output = run(args);
+        assert!(
+            !output.status.success(),
+            "`rb {}` must fail rather than run a package command, stdout:\n{}",
+            args.join(" "),
+            stdout_of(&output)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("rb upgrade does not take 'Foo'"),
+            "`rb {}` must stay on the self-updater path and name the positional, \
+             stderr:\n{stderr}",
+            args.join(" ")
+        );
+        assert!(
+            !stderr.contains("takes no package names"),
+            "a bare positional must not select the package updater, stderr:\n{stderr}"
+        );
+    }
+}

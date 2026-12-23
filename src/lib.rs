@@ -823,21 +823,28 @@ fn print_coverage(reports: &[testing::CoverageReport]) {
 /// `--check`, `--version`, `--help` and any unknown flag stay on the
 /// self-updater path so a typo is refused by the updater's parser and the
 /// documented `rb update` alias for `rb upgrade` keeps working. Package flags
-/// or positional arguments select the package path; a bare `rb update` does so
-/// only inside a Redblue project so running it outside one still self-updates.
+/// select the package path; a bare `rb update` does so only inside a Redblue
+/// project so running it outside one still self-updates. A positional argument
+/// on its own stays on the self-updater path as well, while once package flags
+/// are present it is left for the package parser's named argument-shape error.
+/// A bare `--` selects the package path only when an argument follows it, and
+/// `--registry`/`--cache` do so only when their directory value is present and
+/// does not itself look like a flag.
 fn update_is_package_invocation(rest: &[String], in_project: impl FnOnce() -> bool) -> bool {
     let mut explicit_package = false;
-    let mut positional = false;
     let mut index = 0;
     while index < rest.len() {
         let argument = &rest[index];
         if argument == "--" {
-            return true;
+            return index + 1 < rest.len();
         }
         if matches!(argument.as_str(), "--registry" | "--cache") {
-            explicit_package = true;
-            index += 2;
-            continue;
+            if index + 1 < rest.len() && !rest[index + 1].starts_with('-') {
+                explicit_package = true;
+                index += 2;
+                continue;
+            }
+            return false;
         }
         if argument.starts_with("--registry=") || argument.starts_with("--cache=") {
             explicit_package = true;
@@ -852,10 +859,12 @@ fn update_is_package_invocation(rest: &[String], in_project: impl FnOnce() -> bo
         if argument.starts_with('-') && argument != "-" {
             return false;
         }
-        positional = true;
+        if !explicit_package {
+            return false;
+        }
         index += 1;
     }
-    explicit_package || positional || in_project()
+    explicit_package || in_project()
 }
 
 pub fn run_cli() {
@@ -1951,13 +1960,44 @@ mod update_dispatch_tests {
             args(&["--registry=reg"]),
             args(&["--cache", "cache"]),
             args(&["--cache=cache"]),
-            args(&["Foo"]),
+            args(&["--registry", "reg", "Foo"]),
+            args(&["--", "Foo"]),
         ] {
             assert!(
                 update_is_package_invocation(&package_args, || false),
                 "`rb update {}` must route to the package command",
                 package_args.join(" ")
             );
+        }
+        for positional in [args(&["Foo"]), args(&["Foo", "--registry", "reg"])] {
+            for inside in [false, true] {
+                assert!(
+                    !update_is_package_invocation(&positional, || inside),
+                    "a bare positional argument must stay on the self-updater path \
+                     (in_project={inside})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn edge_update_dispatch_refuses_bare_separator_and_missing_flag_values() {
+        for malformed in [
+            args(&["--"]),
+            args(&["--registry"]),
+            args(&["--cache"]),
+            args(&["--registry", "--check"]),
+            args(&["--cache", "--help"]),
+            args(&["--registry", "--cache", "reg"]),
+        ] {
+            for inside in [false, true] {
+                assert!(
+                    !update_is_package_invocation(&malformed, || inside),
+                    "`rb update {}` must stay on the self-updater path (in_project={inside}) \
+                     so the argument error is reported",
+                    malformed.join(" ")
+                );
+            }
         }
     }
 }

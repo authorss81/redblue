@@ -387,9 +387,33 @@ fn remove_manifest_line(text: &str, line: usize) -> Option<String> {
 }
 
 fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
-    if let Ok(existing) = fs::read(path) {
-        if existing == bytes {
-            return Ok(false);
+    match fs::read(path) {
+        Ok(existing) => {
+            if existing == bytes {
+                return Ok(false);
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => match fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(Error::Io(format!(
+                    "Cannot read '{}' before writing: path exists but its contents are \
+                     unavailable (for example a dangling symlink)",
+                    path.display()
+                )))
+            }
+            Err(metadata_error) if metadata_error.kind() == ErrorKind::NotFound => {}
+            Err(metadata_error) => {
+                return Err(Error::Io(format!(
+                    "Cannot inspect '{}' before writing: {metadata_error}",
+                    path.display()
+                )))
+            }
+        },
+        Err(error) => {
+            return Err(Error::Io(format!(
+                "Cannot read '{}' before writing: {error}",
+                path.display()
+            )))
         }
     }
     if let Some(parent) = path.parent() {
@@ -422,7 +446,22 @@ impl WriteBackup {
         }
         let previous = match fs::read(path) {
             Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) if error.kind() == ErrorKind::NotFound => match fs::symlink_metadata(path) {
+                Ok(_) => {
+                    return Err(Error::Io(format!(
+                        "Cannot read '{}' before updating the project: path exists but its \
+                         contents are unavailable (for example a dangling symlink)",
+                        path.display()
+                    )))
+                }
+                Err(metadata_error) if metadata_error.kind() == ErrorKind::NotFound => None,
+                Err(metadata_error) => {
+                    return Err(Error::Io(format!(
+                        "Cannot inspect '{}' before updating the project: {metadata_error}",
+                        path.display()
+                    )))
+                }
+            },
             Err(error) => {
                 return Err(Error::Io(format!(
                     "Cannot read '{}' before updating the project: {error}",
@@ -449,7 +488,16 @@ impl WriteBackup {
         let mut failures = Vec::new();
         for (path, previous) in self.files.into_iter().rev() {
             let outcome = match previous {
-                Some(bytes) => fs::write(&path, bytes),
+                Some(bytes) => {
+                    if fs::read(&path)
+                        .map(|current| current == bytes)
+                        .unwrap_or(false)
+                    {
+                        Ok(())
+                    } else {
+                        fs::write(&path, bytes)
+                    }
+                }
                 None => match fs::remove_file(&path) {
                     Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
                     other => other,
@@ -575,20 +623,48 @@ fn module_manifest_path(registry_root: &Path, name: &str, version: &Version) -> 
         .join(MANIFEST_FILE)
 }
 
-fn ensure_cache_file(path: &Path, bytes: &[u8], digest: &str, name: &str) -> Result<()> {
-    if let Ok(existing) = fs::read(path) {
-        if existing != bytes {
-            return Err(Error::Runtime(
-                format!(
-                    "Cache entry '{}' for module '{name}' does not match its content address \
-                     {digest}",
-                    path.display()
-                ),
-                Span::unknown(),
-            ));
+fn verify_existing_cache_file(path: &Path, bytes: &[u8], digest: &str, name: &str) -> Result<()> {
+    match fs::read(path) {
+        Ok(existing) => {
+            if existing != bytes {
+                return Err(Error::Runtime(
+                    format!(
+                        "Cache entry '{}' for module '{name}' does not match its content address \
+                         {digest}",
+                        path.display()
+                    ),
+                    Span::unknown(),
+                ));
+            }
         }
-        return Ok(());
+        Err(error) if error.kind() == ErrorKind::NotFound => match fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(Error::Io(format!(
+                    "Cannot read cache entry '{}' for module '{name}': path exists but its \
+                     contents are unavailable (for example a dangling symlink)",
+                    path.display()
+                )))
+            }
+            Err(metadata_error) if metadata_error.kind() == ErrorKind::NotFound => {}
+            Err(metadata_error) => {
+                return Err(Error::Io(format!(
+                    "Cannot inspect cache entry '{}' for module '{name}': {metadata_error}",
+                    path.display()
+                )))
+            }
+        },
+        Err(error) => {
+            return Err(Error::Io(format!(
+                "Cannot read cache entry '{}' for module '{name}': {error}",
+                path.display()
+            )))
+        }
     }
+    Ok(())
+}
+
+fn ensure_cache_file(path: &Path, bytes: &[u8], digest: &str, name: &str) -> Result<()> {
+    verify_existing_cache_file(path, bytes, digest, name)?;
     write_if_changed(path, bytes)?;
     Ok(())
 }
@@ -604,6 +680,7 @@ struct StagedModule<'a> {
     module: &'a ResolvedModule,
     bytes: Vec<u8>,
     manifest: Option<Vec<u8>>,
+    cache_hex: Option<String>,
 }
 
 fn hydrate(
@@ -613,9 +690,10 @@ fn hydrate(
     cache: &Path,
 ) -> Result<()> {
     let registry_is_project = same_directory(registry_root, project_root);
-    // Read and validate every module (and its manifest) and hydrate the
-    // content-addressed cache before touching the project tree. A tampered
-    // cache entry must refuse the command without rewriting project modules.
+    // Read and validate every module (and its manifest) before touching the
+    // cache or the project tree. A tampered cache entry must refuse the
+    // command without writing anything, including cache entries for earlier
+    // modules in the same resolution.
     let mut staged: Vec<StagedModule<'_>> = Vec::new();
     for module in resolution.modules() {
         let source = registry_root.join(&module.path);
@@ -638,45 +716,82 @@ fn hydrate(
         } else {
             None
         };
-
-        if let Some(digest) = &module.digest {
-            let hex = digest.strip_prefix("sha256:").ok_or_else(|| {
-                Error::Runtime(
-                    format!(
-                        "Resolved module '{}' has malformed content digest '{digest}'",
-                        module.name
-                    ),
-                    Span::unknown(),
-                )
-            })?;
-            let entry_dir = cache.join(hex);
-            fs::create_dir_all(&entry_dir).map_err(|error| {
-                Error::Io(format!(
-                    "Cannot create cache directory '{}': {error}",
-                    entry_dir.display()
-                ))
-            })?;
-            ensure_cache_file(
-                &entry_dir.join(format!("{}.rb", module.name)),
-                &bytes,
-                digest,
-                &module.name,
-            )?;
-            if let Some(manifest_bytes) = &manifest_bytes {
-                ensure_cache_file(
-                    &entry_dir.join(MANIFEST_FILE),
-                    manifest_bytes,
-                    digest,
-                    &module.name,
-                )?;
-            }
-        }
-
+        let cache_hex = match &module.digest {
+            Some(digest) => Some(
+                digest
+                    .strip_prefix("sha256:")
+                    .ok_or_else(|| {
+                        Error::Runtime(
+                            format!(
+                                "Resolved module '{}' has malformed content digest '{digest}'",
+                                module.name
+                            ),
+                            Span::unknown(),
+                        )
+                    })?
+                    .to_string(),
+            ),
+            None => None,
+        };
         staged.push(StagedModule {
             module,
             bytes,
             manifest: manifest_bytes,
+            cache_hex,
         });
+    }
+
+    // Validate every existing cache entry before creating or writing any
+    // missing one, so a tampered later entry cannot leave earlier entries
+    // behind after a refused command.
+    for staged_module in &staged {
+        let (Some(hex), Some(digest)) = (&staged_module.cache_hex, &staged_module.module.digest)
+        else {
+            continue;
+        };
+        let entry_dir = cache.join(hex);
+        verify_existing_cache_file(
+            &entry_dir.join(format!("{}.rb", staged_module.module.name)),
+            &staged_module.bytes,
+            digest,
+            &staged_module.module.name,
+        )?;
+        if let Some(manifest_bytes) = &staged_module.manifest {
+            verify_existing_cache_file(
+                &entry_dir.join(MANIFEST_FILE),
+                manifest_bytes,
+                digest,
+                &staged_module.module.name,
+            )?;
+        }
+    }
+
+    for staged_module in &staged {
+        let (Some(hex), Some(digest)) = (&staged_module.cache_hex, &staged_module.module.digest)
+        else {
+            continue;
+        };
+        let entry_dir = cache.join(hex);
+        fs::create_dir_all(&entry_dir).map_err(|error| {
+            Error::Io(format!(
+                "Cannot create cache directory '{}': {error}",
+                entry_dir.display()
+            ))
+        })?;
+        ensure_cache_file(
+            &entry_dir.join(format!("{}.rb", staged_module.module.name)),
+            &staged_module.bytes,
+            digest,
+            &staged_module.module.name,
+        )?;
+        if let Some(manifest_bytes) = &staged_module.manifest {
+            ensure_cache_file(
+                &entry_dir.join(MANIFEST_FILE),
+                manifest_bytes,
+                digest,
+                &staged_module.module.name,
+            )?;
+        }
     }
 
     if registry_is_project {
@@ -690,6 +805,7 @@ fn hydrate(
         module,
         bytes,
         manifest,
+        cache_hex: _,
     } in staged
     {
         let target = project_root.join(&module.path);
@@ -883,6 +999,7 @@ fn cmd_update(options: &Options) -> Result<String> {
     }
     let root = current_project_root()?;
     let (manifest, _) = load_manifest(&root)?;
+    let mut registry_root_for_hydrate = None;
     let resolution = if manifest.dependencies.is_empty() {
         Resolution::default()
     } else {
@@ -891,11 +1008,27 @@ fn cmd_update(options: &Options) -> Result<String> {
         // Update is the one command allowed to move a `*` or transitive pin
         // to a newly published version.
         let resolution = manifest::resolve(&manifest, &registry)?;
-        let cache = cache_root(&root, options)?;
-        hydrate(&root, &registry_root, &resolution, &cache)?;
+        registry_root_for_hydrate = Some(registry_root);
         resolution
     };
-    let changed = write_lockfile(&root, &resolution)?;
+    let cache = if registry_root_for_hydrate.is_some() {
+        Some(cache_root(&root, options)?)
+    } else {
+        None
+    };
+    let mut backup = WriteBackup::new();
+    let write = (|| -> Result<bool> {
+        backup.snapshot(&root.join(LOCKFILE))?;
+        backup.snapshot_project_files(&root, &resolution)?;
+        if let (Some(registry_root), Some(cache)) = (&registry_root_for_hydrate, &cache) {
+            hydrate(&root, registry_root, &resolution, cache)?;
+        }
+        write_lockfile(&root, &resolution)
+    })();
+    let changed = match write {
+        Ok(changed) => changed,
+        Err(error) => return Err(backup.rollback(error)),
+    };
     let count = resolution.modules().count();
     if changed {
         Ok(format!("Updated {count} module(s)\n"))
@@ -1039,6 +1172,7 @@ fn cmd_tree(options: &Options) -> Result<String> {
         let pins = locked_versions(&root)?;
         resolve_pinned(&manifest, &registry, &pins)?
     };
+    check_lockfile(&root, &resolution)?;
     let label = match (&manifest.name, &manifest.version) {
         (Some(name), Some(version)) => format!("{name} {version}"),
         (Some(name), None) => name.clone(),
@@ -1107,7 +1241,51 @@ fn cmd_publish(options: &Options) -> Result<String> {
         .join(version.to_string());
     let target_file = target_dir.join(format!("{name}.rb"));
     let target_manifest = target_dir.join(MANIFEST_FILE);
-    if target_file.is_file() {
+    let module_present = match fs::symlink_metadata(&target_file) {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(Error::Io(format!(
+                "Cannot inspect published module '{}': {error}",
+                target_file.display()
+            )))
+        }
+    };
+    let manifest_present = match fs::symlink_metadata(&target_manifest) {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(Error::Io(format!(
+                "Cannot inspect published manifest '{}': {error}",
+                target_manifest.display()
+            )))
+        }
+    };
+    if module_present || manifest_present {
+        if !module_present {
+            return Err(Error::Runtime(
+                format!(
+                    "Cannot publish '{name}' {version}: '{}' exists but its module '{}' is \
+                     missing; the published version directory is incomplete — remove it before \
+                     publishing again",
+                    target_manifest.display(),
+                    target_file.display()
+                ),
+                Span::unknown(),
+            ));
+        }
+        if !manifest_present {
+            return Err(Error::Runtime(
+                format!(
+                    "Cannot publish '{name}' {version}: '{}' exists but its manifest '{}' is \
+                     missing; the published version directory is incomplete — remove it before \
+                     publishing again",
+                    target_file.display(),
+                    target_manifest.display()
+                ),
+                Span::unknown(),
+            ));
+        }
         let existing = fs::read(&target_file).map_err(|error| {
             Error::Io(format!(
                 "Cannot read published module '{}': {error}",
@@ -1132,8 +1310,17 @@ fn cmd_publish(options: &Options) -> Result<String> {
             Span::unknown(),
         ));
     }
-    write_if_changed(&target_file, &source_bytes)?;
-    write_if_changed(&target_manifest, manifest_text.as_bytes())?;
+    let mut backup = WriteBackup::new();
+    let write = (|| -> Result<()> {
+        backup.snapshot(&target_file)?;
+        backup.snapshot(&target_manifest)?;
+        write_if_changed(&target_file, &source_bytes)?;
+        write_if_changed(&target_manifest, manifest_text.as_bytes())?;
+        Ok(())
+    })();
+    if let Err(error) = write {
+        return Err(backup.rollback(error));
+    }
     Ok(format!(
         "Published {name} {version} to {}\n",
         target_dir.display()

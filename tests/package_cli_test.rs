@@ -245,6 +245,123 @@ fn edge_add_and_remove_preserve_manifest_comments_blank_lines_and_order() {
 }
 
 #[test]
+fn edge_add_and_remove_preserve_crlf_manifest_line_endings() {
+    let dir = scratch("manifest-crlf");
+    let original = "name app\r\nversion 0.1.0\r\ndependency Foo =1.0.0\r\n";
+    write(&dir.join("redblue.manifest"), original);
+    publish_module(&dir, "Foo", "1.0.0", FOO_V1);
+    publish_module(&dir, "Bar", "1.0.0", "module Bar\nend\n");
+
+    let added = run_in(&dir, &["add", "Bar"]);
+    assert!(added.status.success(), "add Bar failed: {}", stderr(&added));
+    assert_eq!(
+        fs::read_to_string(dir.join("redblue.manifest")).unwrap(),
+        "name app\r\nversion 0.1.0\r\ndependency Foo =1.0.0\r\ndependency Bar *\r\n",
+        "add must keep CRLF line endings for existing and appended lines"
+    );
+
+    let removed = run_in(&dir, &["remove", "Foo"]);
+    assert!(
+        removed.status.success(),
+        "remove Foo failed: {}",
+        stderr(&removed)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("redblue.manifest")).unwrap(),
+        "name app\r\nversion 0.1.0\r\ndependency Bar *\r\n",
+        "remove must delete only Foo's line and keep the remaining CRLF bytes"
+    );
+
+    let tree = run_in(&dir, &["tree"]);
+    assert!(
+        tree.status.success(),
+        "the rewritten CRLF manifest must still parse cleanly: {}",
+        stderr(&tree)
+    );
+    assert!(
+        stdout(&tree).contains("app 0.1.0") && stdout(&tree).contains("Bar 1.0.0"),
+        "tree should read the CRLF manifest and its dependency:\n{}",
+        stdout(&tree)
+    );
+}
+
+#[test]
+fn edge_add_and_remove_preserve_bom_prefixed_manifest() {
+    let dir = scratch("manifest-bom");
+    let original = "\u{feff}name app\nversion 0.1.0\ndependency Foo =1.0.0";
+    write(&dir.join("redblue.manifest"), original);
+    publish_module(&dir, "Foo", "1.0.0", FOO_V1);
+    publish_module(&dir, "Bar", "1.0.0", "module Bar\nend\n");
+
+    let added = run_in(&dir, &["add", "Bar"]);
+    assert!(added.status.success(), "add Bar failed: {}", stderr(&added));
+    assert_eq!(
+        fs::read_to_string(dir.join("redblue.manifest")).unwrap(),
+        "\u{feff}name app\nversion 0.1.0\ndependency Foo =1.0.0\ndependency Bar *\n",
+        "add must keep the leading BOM and insert a newline before appending to a \
+         manifest with no trailing newline"
+    );
+
+    let removed = run_in(&dir, &["remove", "Foo"]);
+    assert!(
+        removed.status.success(),
+        "remove Foo failed: {}",
+        stderr(&removed)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("redblue.manifest")).unwrap(),
+        "\u{feff}name app\nversion 0.1.0\ndependency Bar *\n",
+        "remove must delete only Foo's line and keep the leading BOM"
+    );
+
+    let tree = run_in(&dir, &["tree"]);
+    assert!(
+        tree.status.success(),
+        "the rewritten BOM manifest must still parse cleanly: {}",
+        stderr(&tree)
+    );
+    assert!(
+        stdout(&tree).contains("app 0.1.0") && stdout(&tree).contains("Bar 1.0.0"),
+        "tree should read the BOM manifest and its dependency:\n{}",
+        stdout(&tree)
+    );
+}
+
+#[test]
+fn edge_tree_refuses_lockfile_disagreement_with_manifest_pin() {
+    let dir = scratch("tree-lock-mismatch");
+    write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+    publish_module(&dir, "Foo", "1.0.0", FOO_V1);
+    let added = run_in(&dir, &["add", "Foo"]);
+    assert!(added.status.success(), "add failed: {}", stderr(&added));
+    publish_module(&dir, "Foo", "2.0.0", &module_source("2.0.0"));
+    write(
+        &dir.join("redblue.manifest"),
+        "name app\nversion 0.1.0\ndependency Foo =2.0.0\n",
+    );
+
+    let tree = run_in(&dir, &["tree"]);
+    assert!(
+        !tree.status.success(),
+        "tree must refuse when the manifest pin disagrees with redblue.lock, stdout:\n{}",
+        stdout(&tree)
+    );
+    let err = stderr(&tree);
+    assert!(
+        err.contains("redblue.lock")
+            && err.contains("Foo")
+            && err.contains("1.0.0")
+            && err.contains("2.0.0"),
+        "the refusal must name the lockfile and both disagreeing versions, got:\n{err}"
+    );
+    assert!(
+        !stdout(&tree).contains("Foo 2.0.0"),
+        "tree must not print a version the lockfile refuses:\n{}",
+        stdout(&tree)
+    );
+}
+
+#[test]
 fn edge_publish_versions_with_identical_source_and_different_manifests_cache_separately() {
     let base = scratch("manifest-only-version");
     let registry = base.join("registry");
@@ -865,7 +982,10 @@ fn edge_argument_shape_refusals_leave_manifest_and_lock_untouched() {
     write(&dir.join("redblue.lock"), lock);
 
     let cases: &[(&[&str], &str)] = &[
-        (&["update", "Foo"], "rb update takes no package names"),
+        (
+            &["update", "--registry", "unused", "Foo"],
+            "rb update takes no package names",
+        ),
         (&["remove"], "rb remove needs exactly one package name"),
         (
             &["remove", "Foo", "Bar"],
@@ -1007,6 +1127,116 @@ fn edge_tampered_cache_entry_is_refused_without_overwrite() {
         fs::read(&cached).unwrap(),
         altered,
         "a refused install must not silently overwrite the cache entry"
+    );
+    assert_eq!(
+        fs::read(dir.join("redblue.manifest")).unwrap(),
+        manifest_before,
+        "a refused install must leave the manifest untouched"
+    );
+    assert_eq!(
+        fs::read(dir.join("redblue.lock")).unwrap(),
+        lock_before,
+        "a refused install must leave the lockfile untouched"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn edge_unreadable_cache_entry_is_refused_without_overwrite() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch("cache-unreadable");
+    write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+    publish_module(&dir, "Foo", "1.0.0", FOO_V1);
+
+    let added = run_in(&dir, &["add", "Foo"]);
+    assert!(added.status.success(), "add failed: {}", stderr(&added));
+    let manifest_before = fs::read(dir.join("redblue.manifest")).unwrap();
+    let lock_before = fs::read(dir.join("redblue.lock")).unwrap();
+    let lock_text = String::from_utf8(lock_before.clone()).unwrap();
+    let hex = lock_digest(&lock_text, "Foo");
+    let hex = hex
+        .strip_prefix("sha256:")
+        .expect("digest should be sha256-prefixed");
+    let cached = dir.join("target-cache").join(hex).join("Foo.rb");
+    let altered = b"module Foo\nend\n";
+    fs::write(&cached, altered).unwrap();
+    fs::set_permissions(&cached, fs::Permissions::from_mode(0o200))
+        .expect("cache entry should become write-only");
+
+    let refused = run_in(&dir, &["install", "Foo"]);
+    fs::set_permissions(&cached, fs::Permissions::from_mode(0o644))
+        .expect("cache entry permissions should be restored");
+    assert!(
+        !refused.status.success(),
+        "installing over an unreadable cache entry must fail"
+    );
+    let err = stderr(&refused);
+    assert!(
+        err.contains("Cannot read cache entry") && err.contains(cached.to_str().unwrap()),
+        "the refusal should name the unreadable cache entry, got:\n{err}"
+    );
+    assert_eq!(
+        fs::read(&cached).unwrap(),
+        altered,
+        "a refused install must not overwrite an unreadable cache entry"
+    );
+    assert_eq!(
+        fs::read(dir.join("redblue.manifest")).unwrap(),
+        manifest_before,
+        "a refused install must leave the manifest untouched"
+    );
+    assert_eq!(
+        fs::read(dir.join("redblue.lock")).unwrap(),
+        lock_before,
+        "a refused install must leave the lockfile untouched"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn edge_dangling_symlink_cache_entry_is_refused_without_creating_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch("cache-dangling-symlink");
+    write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+    publish_module(&dir, "Foo", "1.0.0", FOO_V1);
+
+    let added = run_in(&dir, &["add", "Foo"]);
+    assert!(added.status.success(), "add failed: {}", stderr(&added));
+    let manifest_before = fs::read(dir.join("redblue.manifest")).unwrap();
+    let lock_before = fs::read(dir.join("redblue.lock")).unwrap();
+    let lock_text = String::from_utf8(lock_before.clone()).unwrap();
+    let hex = lock_digest(&lock_text, "Foo");
+    let hex = hex
+        .strip_prefix("sha256:")
+        .expect("digest should be sha256-prefixed");
+    let cached = dir.join("target-cache").join(hex).join("Foo.rb");
+    let escaped = dir.join("escaped-cache-target.rb");
+    fs::remove_file(&cached).expect("cache entry should be removable");
+    symlink(&escaped, &cached).expect("dangling symlink should be creatable");
+    assert!(!escaped.exists());
+
+    let refused = run_in(&dir, &["install", "Foo"]);
+    assert!(
+        !refused.status.success(),
+        "installing over a dangling symlink cache entry must fail"
+    );
+    let err = stderr(&refused);
+    assert!(
+        err.contains("Cannot read cache entry") && err.contains(cached.to_str().unwrap()),
+        "the refusal should name the unreadable cache entry, got:\n{err}"
+    );
+    assert!(
+        !escaped.exists(),
+        "a refused install must not create a file through the dangling symlink"
+    );
+    assert!(
+        fs::symlink_metadata(&cached)
+            .expect("cache path should still exist")
+            .file_type()
+            .is_symlink(),
+        "a refused install must not replace the symlink cache entry"
     );
     assert_eq!(
         fs::read(dir.join("redblue.manifest")).unwrap(),
@@ -1308,5 +1538,305 @@ fn edge_failed_add_and_remove_leave_manifest_and_lock_consistent() {
         fs::read(dir.join("redblue.lock")).unwrap(),
         lock_before,
         "a failed remove must restore the lockfile it removed"
+    );
+}
+
+#[test]
+fn edge_tampered_later_cache_entry_leaves_earlier_cache_entry_unwritten() {
+    let base = scratch("cache-batch-validation");
+    let registry = base.join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let registry_text = registry.to_str().unwrap();
+    let consumer = base.join("consumer");
+    write(
+        &consumer.join("redblue.manifest"),
+        "name app\nversion 0.1.0\n",
+    );
+    publish_module(&registry, "Alpha", "1.0.0", "module Alpha\nend\n");
+    publish_module(
+        &registry,
+        "Zeta",
+        "1.0.0",
+        "module Zeta\n    to answer()\n        give back 1\n    end\n\n    export all\nend\n",
+    );
+    let added_alpha = run_in(&consumer, &["add", "Alpha", "--registry", registry_text]);
+    assert!(
+        added_alpha.status.success(),
+        "add Alpha failed: {}",
+        stderr(&added_alpha)
+    );
+    let added_zeta = run_in(&consumer, &["add", "Zeta", "--registry", registry_text]);
+    assert!(
+        added_zeta.status.success(),
+        "add Zeta failed: {}",
+        stderr(&added_zeta)
+    );
+
+    let lock_before = fs::read(consumer.join("redblue.lock")).unwrap();
+    let manifest_before = fs::read(consumer.join("redblue.manifest")).unwrap();
+    let lock_text = String::from_utf8(lock_before.clone()).unwrap();
+    let alpha_hex = lock_digest(&lock_text, "Alpha");
+    let alpha_hex = alpha_hex.strip_prefix("sha256:").unwrap();
+    let zeta_hex = lock_digest(&lock_text, "Zeta");
+    let zeta_hex = zeta_hex.strip_prefix("sha256:").unwrap();
+
+    let alpha_cached = consumer
+        .join("target-cache")
+        .join(alpha_hex)
+        .join("Alpha.rb");
+    assert!(alpha_cached.is_file(), "Alpha cache entry should exist");
+    fs::remove_dir_all(alpha_cached.parent().unwrap())
+        .expect("Alpha cache directory should be removable");
+
+    let zeta_cached = consumer.join("target-cache").join(zeta_hex).join("Zeta.rb");
+    assert!(zeta_cached.is_file(), "Zeta cache entry should exist");
+    let altered = b"module Zeta\nend\n";
+    fs::write(&zeta_cached, altered).expect("Zeta cache entry should be mutable");
+
+    let refused = run_in(&consumer, &["update", "--registry", registry_text]);
+    assert!(
+        !refused.status.success(),
+        "update over a tampered later cache entry must fail"
+    );
+    let err = stderr(&refused);
+    assert!(
+        err.contains("Cache entry") && err.contains("does not match its content address"),
+        "the refusal should name the cache mismatch, got:\n{err}"
+    );
+    assert!(
+        !alpha_cached.exists(),
+        "a refused update must validate every cache entry before writing the earlier \
+         module's missing entry"
+    );
+    assert_eq!(
+        fs::read(&zeta_cached).unwrap(),
+        altered,
+        "the tampered later cache entry must not be overwritten"
+    );
+    assert_eq!(
+        fs::read(consumer.join("redblue.lock")).unwrap(),
+        lock_before,
+        "a refused update must leave the lockfile unchanged"
+    );
+    assert_eq!(
+        fs::read(consumer.join("redblue.manifest")).unwrap(),
+        manifest_before,
+        "a refused update must leave the manifest unchanged"
+    );
+}
+
+#[test]
+fn edge_publish_reports_incomplete_version_directory_by_path() {
+    let base = scratch("publish-incomplete");
+    let registry = base.join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let registry_text = registry.to_str().unwrap();
+    let publisher = base.join("publisher");
+    let manifest = "name Foo\nversion 1.0.0\nlanguage 0.2.0 to 0.2.0\n";
+    write(&publisher.join("redblue.manifest"), manifest);
+    write(&publisher.join("src/Foo.rb"), FOO_V1);
+    let target_dir = registry.join("modules/Foo/1.0.0");
+    write(&target_dir.join("Foo.rb"), FOO_V1);
+
+    for source in [FOO_V1.to_string(), module_source("2.0.0")] {
+        write(&publisher.join("src/Foo.rb"), &source);
+        let output = run_in(&publisher, &["publish", "--registry", registry_text]);
+        assert!(
+            !output.status.success(),
+            "publishing beside a wedged version directory must fail, stdout:\n{}",
+            stdout(&output)
+        );
+        let err = stderr(&output);
+        let target_manifest = target_dir.join("redblue.manifest");
+        assert!(
+            err.contains("incomplete")
+                && err.contains("Foo")
+                && err.contains(target_manifest.to_str().unwrap()),
+            "the refusal must name the incomplete directory's manifest path, got:\n{err}"
+        );
+        assert!(
+            !err.contains("Cannot read published manifest"),
+            "the refusal must not surface an unrelated read error:\n{err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn edge_failed_publish_second_write_rolls_back_version_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = scratch("publish-rollback");
+    let registry = base.join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let registry_text = registry.to_str().unwrap();
+    let publisher = base.join("publisher");
+    let manifest = "name Foo\nversion 1.0.0\nlanguage 0.2.0 to 0.2.0\n";
+    write(&publisher.join("redblue.manifest"), manifest);
+    write(&publisher.join("src/Foo.rb"), FOO_V1);
+    let target_dir = registry.join("modules/Foo/1.0.0");
+    let target_file = target_dir.join("Foo.rb");
+    let target_manifest = target_dir.join("redblue.manifest");
+    let old_manifest = "name Foo\nversion 1.0.0\n";
+    write(&target_manifest, old_manifest);
+    fs::set_permissions(&target_manifest, fs::Permissions::from_mode(0o444))
+        .expect("published manifest should become read-only");
+
+    let failed = run_in(&publisher, &["publish", "--registry", registry_text]);
+    fs::set_permissions(&target_manifest, fs::Permissions::from_mode(0o644))
+        .expect("published manifest permissions should be restored");
+    assert!(
+        !failed.status.success(),
+        "publish with an unwritable target manifest must fail"
+    );
+    assert!(
+        !target_file.exists(),
+        "a failed publish must roll back the module file written before the manifest failed"
+    );
+    assert_eq!(
+        fs::read_to_string(&target_manifest).unwrap(),
+        old_manifest,
+        "a failed publish must leave the existing manifest untouched"
+    );
+
+    fs::remove_file(&target_manifest).expect("old manifest should be removable");
+    let published = run_in(&publisher, &["publish", "--registry", registry_text]);
+    assert!(
+        published.status.success(),
+        "publish should succeed once the wedged manifest is removed: {}",
+        stderr(&published)
+    );
+    assert!(target_file.is_file());
+    assert_eq!(fs::read_to_string(&target_manifest).unwrap(), manifest);
+}
+
+#[cfg(unix)]
+#[test]
+fn edge_failed_update_rolls_back_hydrated_modules_and_lock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = scratch("update-rollback");
+    let registry = base.join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let registry_text = registry.to_str().unwrap();
+    let consumer = base.join("consumer");
+    write(
+        &consumer.join("redblue.manifest"),
+        "name app\nversion 0.1.0\n",
+    );
+    publish_module(&registry, "Foo", "1.0.0", FOO_V1);
+    let added = run_in(&consumer, &["add", "Foo", "--registry", registry_text]);
+    assert!(added.status.success(), "add Foo failed: {}", stderr(&added));
+    let manifest_before = fs::read(consumer.join("redblue.manifest")).unwrap();
+    let lock_path = consumer.join("redblue.lock");
+    let lock_before = fs::read(&lock_path).unwrap();
+    publish_module(&registry, "Foo", "2.0.0", &module_source("2.0.0"));
+
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o444))
+        .expect("lockfile should become read-only");
+    let failed = run_in(&consumer, &["update", "--registry", registry_text]);
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644))
+        .expect("lockfile permissions should be restored");
+
+    assert!(
+        !failed.status.success(),
+        "update with an unwritable lockfile must fail"
+    );
+    assert_eq!(
+        fs::read(&lock_path).unwrap(),
+        lock_before,
+        "a failed update must leave the old lockfile pin intact"
+    );
+    assert_eq!(
+        fs::read(consumer.join("redblue.manifest")).unwrap(),
+        manifest_before,
+        "a failed update must leave the manifest untouched"
+    );
+    assert!(
+        !consumer.join("modules/Foo/2.0.0/Foo.rb").exists(),
+        "a failed update must roll back the newly hydrated module copy"
+    );
+}
+
+#[test]
+fn edge_publish_refuses_writable_manifest_without_module_file() {
+    let base = scratch("publish-manifest-only");
+    let registry = base.join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    let registry_text = registry.to_str().unwrap();
+    let publisher = base.join("publisher");
+    let manifest = "name Foo\nversion 1.0.0\nlanguage 0.2.0 to 0.2.0\n";
+    write(&publisher.join("redblue.manifest"), manifest);
+    write(&publisher.join("src/Foo.rb"), FOO_V1);
+    let target_dir = registry.join("modules/Foo/1.0.0");
+    let target_file = target_dir.join("Foo.rb");
+    let target_manifest = target_dir.join("redblue.manifest");
+    let old_manifest = "name Foo\nversion 1.0.0\n";
+    write(&target_manifest, old_manifest);
+
+    let refused = run_in(&publisher, &["publish", "--registry", registry_text]);
+    assert!(
+        !refused.status.success(),
+        "publishing beside a writable manifest with no module file must fail, stdout:\n{}",
+        stdout(&refused)
+    );
+    let err = stderr(&refused);
+    assert!(
+        err.contains("incomplete")
+            && err.contains("Foo")
+            && err.contains(target_file.to_str().unwrap()),
+        "the refusal must name the incomplete version's missing module path, got:\n{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&target_manifest).unwrap(),
+        old_manifest,
+        "publishing into a half-present version directory must not rewrite its manifest"
+    );
+    assert!(
+        !target_file.exists(),
+        "a refused publish must not create the missing module file"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn edge_dangling_symlink_lockfile_survives_failed_add() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch("lock-dangling-symlink");
+    let manifest_before = "name app\nversion 0.1.0\n";
+    write(&dir.join("redblue.manifest"), manifest_before);
+    publish_module(&dir, "Foo", "1.0.0", FOO_V1);
+    let escaped = dir.join("escaped-lock-target");
+    let lock = dir.join("redblue.lock");
+    symlink(&escaped, &lock).expect("dangling lockfile symlink should be creatable");
+    assert!(!escaped.exists());
+
+    let refused = run_in(&dir, &["add", "Foo"]);
+    assert!(
+        !refused.status.success(),
+        "adding beside a dangling-symlink lockfile must fail, stdout:\n{}",
+        stdout(&refused)
+    );
+    let err = stderr(&refused);
+    assert!(
+        err.contains("unavailable") && err.contains(lock.to_str().unwrap()),
+        "the refusal should name the unreadable lockfile path, got:\n{err}"
+    );
+    assert!(
+        fs::symlink_metadata(&lock)
+            .expect("lockfile path should still exist")
+            .file_type()
+            .is_symlink(),
+        "a failed add must not delete a pre-existing dangling lockfile symlink"
+    );
+    assert!(
+        !escaped.exists(),
+        "a failed add must not create a file through the dangling lockfile symlink"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("redblue.manifest")).unwrap(),
+        manifest_before,
+        "a failed add must leave the manifest untouched"
     );
 }
