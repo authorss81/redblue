@@ -104,7 +104,7 @@ fn declared_library(tag: &str) -> String {
     let _ = std::fs::remove_file(dir.join("libfixture.so"));
     let path = dir.join("libfixture.so");
     std::fs::write(&path, b"\x7fELF not a real shared object").expect("the fixture is written");
-    path.to_string_lossy().into_owned()
+    path.to_string_lossy().replace('\\', "\\\\")
 }
 
 /// Runs `source` with `flags` ahead of the file and asserts it was refused,
@@ -260,7 +260,10 @@ fn edge_open_of_a_directory_path_is_refused_cleanly() {
     let message = refused(
         "open_directory_program",
         &["--allow-ffi"],
-        &format!(r#"say ffi.open("{}")"#, directory.to_string_lossy()),
+        &format!(
+            r#"say ffi.open("{}")"#,
+            directory.to_string_lossy().replace('\\', "\\\\")
+        ),
     );
     assert!(
         message.contains("ffi.open") && message.contains("not a regular file"),

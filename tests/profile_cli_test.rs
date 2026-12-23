@@ -691,7 +691,7 @@ fn edge_profile_honors_capability_flags_and_scoped_reads() {
     write_program(
         &dir,
         "probe.rb",
-        &format!("say files.exists(\"{absolute}\")\n"),
+        &format!("say files.exists(\"{}\")\n", absolute.replace('\\', "\\\\")),
     );
 
     let grant = format!("--allow-read={}", dir.to_str().expect("dir is UTF-8"));

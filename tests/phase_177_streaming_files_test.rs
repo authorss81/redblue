@@ -269,7 +269,7 @@ fn edge_streaming_reports_invalid_utf8_at_the_offending_line() {
         "the failure must be an IoError naming the read and the encoding: {message}"
     );
     assert!(
-        message.contains(&quoted(&path)),
+        message.contains(&*path.to_string_lossy()),
         "the failure must name the path: {message}"
     );
     // The failing read dropped the OS handle: the reader is finished, so the
@@ -300,7 +300,11 @@ fn edge_open_lines_missing_file_is_a_catchable_io_error() {
     );
     both_refuse(
         &format!("files.open_lines(\"{}\")", quoted(&path)),
-        "No such file",
+        if cfg!(windows) {
+            "cannot find the file"
+        } else {
+            "No such file"
+        },
     );
 
     // Catchable, so a program that expects a file might not be there can carry
@@ -619,7 +623,7 @@ fn edge_open_lines_on_a_directory_is_a_catchable_io_failure() {
         "the failure is the reader's IoError: {message}"
     );
     assert!(
-        message.contains(&quoted(&dir)),
+        message.contains(&*dir.to_string_lossy()),
         "and it names the path that was not a file: {message}"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -657,7 +661,10 @@ fn edge_streaming_first_line_invalid_utf8_is_a_catchable_failure() {
         message.contains("valid UTF-8"),
         "the first undecodable line must name the encoding: {message}"
     );
-    assert!(message.contains(&quoted(&path)), "and the path: {message}");
+    assert!(
+        message.contains(&*path.to_string_lossy()),
+        "and the path: {message}"
+    );
     assert_eq!(
         items[1].to_string(),
         "yes",

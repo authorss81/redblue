@@ -1089,7 +1089,7 @@ fn index_page(root: &Path) -> Result<String> {
     } else {
         body.push_str("<ul>\n");
         for file in &files {
-            let name = file.to_string_lossy();
+            let name = file.to_string_lossy().replace('\\', "/");
             body.push_str(&format!(
                 "<li><a href=\"/doc/{}.html\">{}</a></li>\n",
                 encode_path(&name),

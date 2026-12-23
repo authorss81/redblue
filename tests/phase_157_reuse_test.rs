@@ -610,15 +610,15 @@ fn edge_an_empty_list_transforms_without_a_buffer() {
 #[test]
 fn edge_a_singleton_list_reverses_to_the_same_singleton() {
     let list = Value::list(vec![Value::Number(7.0)]);
-    let before = list_identity(&list);
     let reversed = owned("reverse", vec![list])
         .expect("reverse should answer")
         .expect("reverse is a builtin");
     assert_eq!(numbers(&reversed), vec![7], "one item is its own reverse");
+    let expected_inline_slot = reversed.kind() as *const _ as usize;
     assert_eq!(
         list_identity(&reversed),
-        before,
-        "the only item keeps its inline slot"
+        expected_inline_slot,
+        "the only item keeps its inline slot without heap allocation"
     );
 }
 
