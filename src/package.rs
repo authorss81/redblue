@@ -413,17 +413,17 @@ fn check_frozen_manifest_pins(
                 Span::unknown(),
             ));
         };
-        if let Requirement::Exact(required) = dependency.requirement {
-            if required != entry.version {
-                return Err(Error::Runtime(
-                    format!(
-                        "Cannot honour --frozen: {MANIFEST_FILE} pins '{}' to {required}, but \
-                         {LOCKFILE} records {}. The manifest and lock have drifted",
-                        dependency.name, entry.version
-                    ),
-                    Span::unknown(),
-                ));
-            }
+        if !dependency.requirement.matches(&entry.version) {
+            return Err(Error::Runtime(
+                format!(
+                    "Cannot honour --frozen: {MANIFEST_FILE} pins '{}' to {}, but \
+                     {LOCKFILE} records {}. The manifest and lock have drifted",
+                    dependency.name,
+                    dependency.requirement.describe(),
+                    entry.version
+                ),
+                Span::unknown(),
+            ));
         }
     }
     if manifest.dependencies.is_empty() && !locked.is_empty() {
@@ -580,10 +580,7 @@ fn resolve_pinned<R: Registry>(
 }
 
 fn requirement_text(requirement: &Requirement) -> String {
-    match requirement {
-        Requirement::Any => "*".to_string(),
-        Requirement::Exact(version) => format!("={version}"),
-    }
+    requirement.to_string()
 }
 
 /// Appends one manifest line without rewriting the lines already in `text`.
@@ -799,20 +796,27 @@ fn parse_requirement_arg(text: &str) -> Result<Requirement> {
             Span::unknown(),
         ));
     }
-    if trimmed == "*" {
-        return Ok(Requirement::Any);
+    if !matches!(
+        trimmed.as_bytes().first(),
+        Some(b'*' | b'^' | b'~' | b'<' | b'>' | b'=')
+    ) {
+        // The CLI positional forms `rb add Foo 1.2.3`, `rb add Foo@1.2.3` and
+        // `rb add Foo=1.2.3` name one exact version without the `=` that a
+        // manifest line requires. A malformed bare version keeps the version
+        // error rather than being reported as an unknown requirement operator.
+        return Version::parse(trimmed)
+            .map(Requirement::Exact)
+            .map_err(|error| {
+                Error::Runtime(
+                    format!(
+                        "Cannot use version '{text}' for a dependency: {}",
+                        error.message()
+                    ),
+                    Span::unknown(),
+                )
+            });
     }
-    let version_text = trimmed.strip_prefix('=').unwrap_or(trimmed);
-    let version = Version::parse(version_text).map_err(|error| {
-        Error::Runtime(
-            format!(
-                "Cannot use version '{text}' for a dependency: {}",
-                error.message()
-            ),
-            Span::unknown(),
-        )
-    })?;
-    Ok(Requirement::Exact(version))
+    Requirement::parse(trimmed)
 }
 
 fn parse_package_spec(command: &str, positionals: &[String]) -> Result<(String, Requirement)> {
@@ -1169,6 +1173,7 @@ fn cmd_add(command: &str, options: &Options) -> Result<String> {
             name: name.clone(),
             requirement: requirement.clone(),
             line,
+            optional: false,
         });
         changed = true;
     }
@@ -1676,6 +1681,7 @@ mod tests {
             name: "Foo".to_string(),
             requirement: Requirement::Any,
             line: 1,
+            optional: false,
         }];
         let mut seen = BTreeSet::new();
         let mut rendered = BTreeSet::new();

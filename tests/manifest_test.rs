@@ -487,7 +487,7 @@ fn edge_malformed_manifest_lines_are_refused_by_line() {
             "is not a complete dependency line",
         ),
         ("version 1.0\n", "is not a version"),
-        ("dependency MathUtils ~1.0.0\n", "is not a requirement"),
+        ("dependency MathUtils @1.0.0\n", "is not a requirement"),
     ] {
         let message = parse_err(text);
         assert!(
@@ -2472,6 +2472,83 @@ fn edge_a_malformed_manifest_does_not_hide_the_program_language_refusal() {
     }
 }
 
+/// A literal `language` feature in a later section must not be mistaken for a
+/// second top-level `language` field while recovering the range from a
+/// manifest that failed its full parse.
+#[test]
+fn edge_a_feature_named_language_does_not_hide_a_recovered_language_refusal() {
+    let actual = manifest::LANGUAGE_VERSION.to_string();
+    for (case, text) in [
+        (
+            "named",
+            "name report\nversion 1.0.0\nlanguage 9.0.0 to 9.9.9\nnmae other\n\
+             [features]\nlanguage = [\"Kit\"]\n",
+        ),
+        (
+            "unnamed",
+            "language 9.0.0 to 9.9.9\nnmae other\n\
+             [features]\nlanguage = [\"Kit\"]\n",
+        ),
+    ] {
+        let root = scratch(&format!("manifest_language_feature_{case}"));
+        manifest_file(&root, text);
+        let program_file = root.join("prog.rb");
+        std::fs::write(&program_file, "say UNDEFINED\n").expect("the program should be written");
+
+        let error = redblue::run_file(
+            program_file
+                .to_str()
+                .expect("the scratch path should be valid UTF-8"),
+        )
+        .expect_err("a feature named language must not hide the language refusal");
+        let message = error.message();
+        assert!(
+            message.contains("9.0.0 to 9.9.9") && message.contains(&actual),
+            "the refusal names the range and the running language, got: {message}"
+        );
+        assert!(
+            !message.contains("not a field a manifest has")
+                && !message.contains("Unknown variable"),
+            "the malformed line or the analyzer error must not replace the refusal, got: {message}"
+        );
+    }
+}
+
+/// A feature named `name` or `version` inside `[features]` is not the
+/// manifest's self-description, even when the full parse fails and the real
+/// field is absent.
+#[test]
+fn edge_feature_names_inside_sections_do_not_become_recovered_self_description() {
+    let root = scratch("manifest_section_feature_name_version");
+    manifest_file(
+        &root,
+        "language 9.0.0 to 9.9.9\nnmae other\n[features]\n\
+         name = [\"Kit\"]\nversion = [\"Kit\"]\n",
+    );
+    let program_file = root.join("prog.rb");
+    std::fs::write(&program_file, "say UNDEFINED\n").expect("the program should be written");
+
+    let error = redblue::run_file(
+        program_file
+            .to_str()
+            .expect("the scratch path should be valid UTF-8"),
+    )
+    .expect_err("an out-of-range manifest is still refused beside feature lines");
+    let message = error.message();
+    assert!(
+        message.contains("9.0.0 to 9.9.9"),
+        "the refusal still names the range, got: {message}"
+    );
+    assert!(
+        message.contains("no name declared") && message.contains("no version declared"),
+        "feature lines are not recovered as a malformed self-description, got: {message}"
+    );
+    assert!(
+        !message.contains("malformed"),
+        "the feature lines must not make the self-description look malformed, got: {message}"
+    );
+}
+
 /// A manifest that cannot be read is not a silent pass for the program check.
 ///
 /// There is no `language` line to recover from a file that cannot be read, so
@@ -3823,4 +3900,879 @@ fn edge_a_deleted_lockfile_line_is_refused_for_a_resolved_module() {
         Some(without_suite),
         "a refused resolve writes nothing: the shortened lock is still there"
     );
+}
+
+#[test]
+fn semver_range_requirements_select_highest_compatible_version() {
+    let registry = Memory::default()
+        .publish("MathUtils", "1.0.0")
+        .publish("MathUtils", "1.2.0")
+        .publish("MathUtils", "1.2.5")
+        .publish("MathUtils", "1.3.0")
+        .publish("MathUtils", "2.0.0");
+
+    for (requirement, expected) in [
+        ("^1.2.0", "1.3.0"),
+        ("~1.2.0", "1.2.5"),
+        (">=1.2.0 <2.0.0", "1.3.0"),
+        ("*", "2.0.0"),
+        ("=1.2.0", "1.2.0"),
+    ] {
+        let resolved = resolve(&format!("dependency MathUtils {requirement}\n"), &registry);
+        assert_eq!(
+            version_of(&resolved, "MathUtils"),
+            expected,
+            "requirement {requirement} should pick {expected}"
+        );
+    }
+}
+
+#[test]
+fn edge_unsatisfiable_and_empty_semver_ranges_are_refused() {
+    let registry = Memory::default()
+        .publish("MathUtils", "1.2.0")
+        .publish("MathUtils", "2.0.0");
+
+    let unsatisfied = resolve_err("dependency MathUtils >=3.0.0\n", &registry);
+    assert!(
+        unsatisfied.contains(">=3.0.0") && unsatisfied.contains("1.2.0"),
+        "the refusal names the range and the published versions, got: {unsatisfied}"
+    );
+    assert!(
+        unsatisfied.contains("no published version satisfies it"),
+        "the refusal says no published version matches, got: {unsatisfied}"
+    );
+
+    let empty = parse_err("dependency MathUtils ^\n");
+    assert!(
+        empty.contains("is not a requirement"),
+        "an empty range operator is refused as not a requirement, got: {empty}"
+    );
+}
+
+#[test]
+fn edge_malformed_and_prerelease_versions_are_refused() {
+    for text in ["version 1.2.0-beta\n", "version 1.2\n", "version 01.2.0\n"] {
+        let message = parse_err(text);
+        assert!(
+            message.contains("is not a version"),
+            "'{text}' should be refused as a malformed version, got: {message}"
+        );
+    }
+
+    let prerelease_range = parse_err("dependency MathUtils ^1.2.0-beta\n");
+    assert!(
+        prerelease_range.contains("is not a version"),
+        "a prerelease requirement is refused rather than guessed, got: {prerelease_range}"
+    );
+
+    let direct = Version::parse("1.2.0-rc.1").expect_err("prerelease versions are not supported");
+    assert!(
+        direct.message().contains("is not a version"),
+        "Version::parse refuses a prerelease version, got: {}",
+        direct.message()
+    );
+}
+
+#[test]
+fn edge_workspace_members_resolve_against_one_deterministic_lockfile() {
+    let root = scratch("manifest_workspace_members");
+    manifest_file(&root, "[workspace]\nmembers = [\"alpha\", \"beta\"]\n");
+    for (member, text) in [
+        (
+            "alpha",
+            "name alpha\nversion 1.0.0\ndependency MathUtils ^1.0.0\n",
+        ),
+        (
+            "beta",
+            "name beta\nversion 1.0.0\ndependency SuiteKit =1.0.0\n",
+        ),
+    ] {
+        let dir = root.join(member);
+        std::fs::create_dir_all(&dir).expect("the workspace member directory is creatable");
+        manifest_file(&dir, text);
+    }
+    publish(&root, "MathUtils", "1.0.0", "set M to 1\n");
+    publish(&root, "MathUtils", "1.2.0", "set M to 2\n");
+    publish(&root, "MathUtils", "2.0.0", "set M to 3\n");
+    publish(&root, "SuiteKit", "1.0.0", "set S to 1\n");
+
+    let resolved = manifest::resolve_in(&root).expect("the workspace resolves");
+    assert_eq!(version_of(&resolved, "MathUtils"), "1.2.0");
+    assert_eq!(version_of(&resolved, "SuiteKit"), "1.0.0");
+
+    let lock_path = root.join(manifest::LOCKFILE);
+    let first_lock = std::fs::read_to_string(&lock_path)
+        .expect("one redblue.lock is written at the workspace root");
+    assert!(
+        first_lock.contains("module MathUtils 1.2.0 ")
+            && first_lock.contains("module SuiteKit 1.0.0 "),
+        "the root lockfile records every member's resolved dependency, got:\n{first_lock}"
+    );
+    assert!(
+        !root.join("alpha").join(manifest::LOCKFILE).exists()
+            && !root.join("beta").join(manifest::LOCKFILE).exists(),
+        "members do not each get their own lockfile"
+    );
+
+    manifest::resolve_workspace(&root).expect("resolving the workspace again succeeds");
+    let second_lock =
+        std::fs::read_to_string(&lock_path).expect("the workspace lockfile is still readable");
+    assert_eq!(
+        first_lock, second_lock,
+        "workspace resolution writes deterministic lockfile bytes"
+    );
+}
+
+#[test]
+fn edge_workspace_root_escape_is_refused() {
+    let root = scratch("manifest_workspace_escape");
+    manifest_file(&root, "[workspace]\nmembers = [\"../escape\"]\n");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("a workspace member outside the root is refused")
+        .message()
+        .to_string();
+    assert!(
+        refused.contains("../escape"),
+        "the refusal names the escaping member, got: {refused}"
+    );
+    assert!(
+        refused.contains("escapes the workspace root"),
+        "the refusal names the workspace-root escape, got: {refused}"
+    );
+}
+
+#[test]
+fn edge_missing_workspace_member_is_refused() {
+    let root = scratch("manifest_workspace_missing");
+    manifest_file(&root, "[workspace]\nmembers = [\"missing\"]\n");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("a workspace member directory that is absent is refused")
+        .message()
+        .to_string();
+    assert!(
+        refused.contains("missing"),
+        "the refusal names the member, got: {refused}"
+    );
+    assert!(
+        refused.contains("not a directory") || refused.contains("is missing"),
+        "the refusal says the member is missing, got: {refused}"
+    );
+}
+
+#[test]
+fn edge_dev_dependencies_resolve_for_tests_but_never_for_production() {
+    let text = "name app\nversion 1.0.0\ndependency Core =1.0.0\n\
+                dev-dependency TestKit =1.0.0\n";
+    let registry = Memory::default()
+        .publish("Core", "1.0.0")
+        .publish("TestKit", "1.0.0");
+
+    let production = resolve(text, &registry);
+    assert_eq!(version_of(&production, "Core"), "1.0.0");
+    assert!(
+        production.module("TestKit").is_none(),
+        "a dev-dependency is not part of production resolution"
+    );
+
+    let manifest = manifest::parse_manifest(text).expect("the manifest parses");
+    let test = manifest::resolve_for_test(&manifest, &registry)
+        .expect("the test resolution includes dev-dependencies");
+    assert_eq!(version_of(&test, "Core"), "1.0.0");
+    assert_eq!(version_of(&test, "TestKit"), "1.0.0");
+
+    let root = scratch("manifest_dev_dependency_pins");
+    manifest_file(&root, text);
+    publish(&root, "Core", "1.0.0", "set CORE to 1\n");
+    publish(&root, "TestKit", "1.0.0", "set KIT to 1\n");
+
+    let mut running = manifest::Pins::for_running(&root);
+    assert_eq!(
+        running.module("TestKit").expect("production pins resolve"),
+        None,
+        "rb run/rb vm never bind a dev-dependency"
+    );
+    let mut testing = manifest::Pins::for_test(&root);
+    assert_eq!(
+        testing.module("TestKit").expect("test pins resolve"),
+        Some("modules/TestKit/1.0.0/TestKit.rb".to_string()),
+        "rb test binds a dev-dependency"
+    );
+}
+
+#[test]
+fn edge_workspace_member_dev_dependencies_resolve_for_tests_but_never_for_production() {
+    let root = scratch("manifest_workspace_member_dev_dependency");
+    manifest_file(&root, "[workspace]\nmembers = [\"alpha\"]\n");
+    let member = root.join("alpha");
+    std::fs::create_dir_all(&member).expect("the workspace member directory is creatable");
+    manifest_file(
+        &member,
+        "name alpha\nversion 1.0.0\ndependency Core =1.0.0\n\
+         dev-dependency TestKit =1.0.0\n",
+    );
+    publish(&root, "Core", "1.0.0", "set CORE to 1\n");
+    publish(&root, "TestKit", "1.0.0", "set KIT to 1\n");
+
+    let production = manifest::resolve_in(&root).expect("the workspace production resolves");
+    assert_eq!(version_of(&production, "Core"), "1.0.0");
+    assert!(
+        production.module("TestKit").is_none(),
+        "a member dev-dependency is not part of production resolution"
+    );
+
+    let lock = std::fs::read_to_string(root.join(manifest::LOCKFILE))
+        .expect("the workspace writes one root lockfile");
+    assert!(
+        lock.contains("module Core 1.0.0 "),
+        "the production lockfile records the member's production dependency, got:\n{lock}"
+    );
+    assert!(
+        !lock.contains("TestKit"),
+        "the production lockfile never records a member dev-dependency, got:\n{lock}"
+    );
+
+    let resolved = manifest::resolve_workspace(&root).expect("the workspace resolves again");
+    assert!(
+        resolved.module("TestKit").is_none(),
+        "resolve_workspace keeps a member dev-dependency out of production"
+    );
+
+    let mut running = manifest::Pins::for_running(&root);
+    assert_eq!(
+        running.module("TestKit").expect("production pins resolve"),
+        None,
+        "rb run/rb vm never bind a workspace member's dev-dependency"
+    );
+    let mut testing = manifest::Pins::for_test(&root);
+    assert_eq!(
+        testing.module("TestKit").expect("test pins resolve"),
+        Some("modules/TestKit/1.0.0/TestKit.rb".to_string()),
+        "rb test binds a workspace member's dev-dependency"
+    );
+    assert_eq!(
+        testing
+            .module("Core")
+            .expect("test pins resolve production too"),
+        Some("modules/Core/1.0.0/Core.rb".to_string()),
+        "rb test keeps the member's production dependency beside its dev-dependency"
+    );
+}
+
+#[test]
+fn edge_disabled_and_enabled_features_are_conditional() {
+    let text = "name app\nversion 1.0.0\ndependency Core =1.0.0\n\
+                dependency Extras =1.0.0 optional\n\
+                dependency Experimental =1.0.0 optional\n\
+                [features]\n\
+                extras = [\"Extras\"]\n\
+                experimental = [\"Experimental\"]\n";
+    let registry = Memory::default()
+        .publish("Core", "1.0.0")
+        .publish("Extras", "1.0.0")
+        .publish("Experimental", "1.0.0");
+    let manifest = manifest::parse_manifest(text).expect("the feature manifest parses");
+
+    let default = manifest::resolve(&manifest, &registry).expect("default features resolve");
+    assert_eq!(version_of(&default, "Core"), "1.0.0");
+    assert!(
+        default.module("Extras").is_none(),
+        "optional is off by default"
+    );
+    assert!(
+        default.module("Experimental").is_none(),
+        "an optional feature-named dependency is off until its feature is enabled"
+    );
+
+    let extras = manifest::resolve_with_features(&manifest, &registry, &["extras".to_string()])
+        .expect("extras resolves");
+    assert!(extras.module("Extras").is_some(), "extras enables Extras");
+    assert!(
+        extras.module("Experimental").is_none(),
+        "enabling one feature does not enable another"
+    );
+
+    let both = manifest::resolve_with_features(
+        &manifest,
+        &registry,
+        &["extras".to_string(), "experimental".to_string()],
+    )
+    .expect("both features resolve");
+    assert!(both.module("Extras").is_some());
+    assert!(both.module("Experimental").is_some());
+
+    let unknown = manifest::resolve_with_features(&manifest, &registry, &["nope".to_string()])
+        .expect_err("an unknown feature is refused")
+        .message()
+        .to_string();
+    assert!(
+        unknown.contains("Unknown feature 'nope'"),
+        "the refusal names the unknown feature, got: {unknown}"
+    );
+    assert!(
+        unknown.contains("extras") && unknown.contains("experimental"),
+        "the refusal lists the declared features, got: {unknown}"
+    );
+}
+
+#[test]
+fn edge_a_feature_never_hides_a_mandatory_dependency() {
+    let text = "name app\nversion 1.0.0\ndependency Foo =1.0.0\n\
+                [features]\nextra = [\"Foo\"]\n";
+    let registry = Memory::default().publish("Foo", "1.0.0");
+    let manifest = manifest::parse_manifest(text).expect("the manifest parses");
+
+    let default = manifest::resolve(&manifest, &registry)
+        .expect("a mandatory dependency stays active without its feature selected");
+    assert_eq!(version_of(&default, "Foo"), "1.0.0");
+
+    let enabled = manifest::resolve_with_features(&manifest, &registry, &["extra".to_string()])
+        .expect("enabling the feature still resolves");
+    assert_eq!(version_of(&enabled, "Foo"), "1.0.0");
+
+    let module_registry = Memory::default()
+        .publish("Wrapper", "1.0.0")
+        .with_manifest(
+            "Wrapper",
+            "1.0.0",
+            "dependency Inner =1.0.0\n[features]\nextra = [\"Inner\"]\n",
+        )
+        .publish("Inner", "1.0.0");
+    let root_manifest =
+        manifest::parse_manifest("dependency Wrapper =1.0.0\n").expect("the root manifest parses");
+    let resolved = manifest::resolve(&root_manifest, &module_registry)
+        .expect("a module's mandatory dependency resolves even when its feature names it");
+    assert_eq!(version_of(&resolved, "Wrapper"), "1.0.0");
+    assert_eq!(version_of(&resolved, "Inner"), "1.0.0");
+}
+
+#[test]
+fn edge_literal_top_level_field_names_can_name_features_without_spaces_around_equals() {
+    let registry = Memory::default().publish("Dep", "1.0.0");
+    for (feature, declaration) in [
+        ("name", "name =[\"Dep\"]"),
+        ("version", "version =[\"Dep\"]"),
+        ("language", "language =[\"Dep\"]"),
+        ("dependency", "dependency =[\"Dep\"]"),
+        ("dev-dependency", "dev-dependency =[\"Dep\"]"),
+        ("name", "name [\"Dep\"]"),
+    ] {
+        let text = format!(
+            "name app\nversion 1.0.0\ndependency Dep =1.0.0 optional\n\
+             [features]\n{declaration}\n"
+        );
+        let manifest = manifest::parse_manifest(&text).unwrap_or_else(|error| {
+            panic!(
+                "feature declaration '{declaration}' must parse: {}",
+                error.message()
+            )
+        });
+        assert_eq!(
+            manifest.features.get(feature),
+            Some(&vec!["Dep".to_string()]),
+            "'{declaration}' keeps the feature named {feature}"
+        );
+        let resolved =
+            manifest::resolve_with_features(&manifest, &registry, &[feature.to_string()])
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "selecting feature '{feature}' must resolve: {}",
+                        error.message()
+                    )
+                });
+        assert_eq!(version_of(&resolved, "Dep"), "1.0.0");
+    }
+}
+
+#[test]
+fn edge_duplicate_dependency_declarations_are_one_module_or_a_conflict() {
+    let registry = two_versions();
+
+    let same = resolve(
+        "dependency MathUtils =1.0.0\ndependency MathUtils =1.0.0\n",
+        &registry,
+    );
+    assert_eq!(same.modules().count(), 1, "the same pin twice settles once");
+
+    let conflict = resolve_err(
+        "dependency MathUtils =1.0.0\ndependency MathUtils =2.0.0\n",
+        &registry,
+    );
+    assert!(
+        conflict.contains("MathUtils")
+            && conflict.contains("=1.0.0")
+            && conflict.contains("=2.0.0"),
+        "conflicting duplicate declarations name both requirements, got: {conflict}"
+    );
+    assert!(
+        conflict.contains("two versions"),
+        "the duplicate conflict explains what is wrong, got: {conflict}"
+    );
+}
+
+#[test]
+fn edge_workspace_root_language_range_is_enforced() {
+    let root = scratch("manifest_workspace_root_language");
+    manifest_file(
+        &root,
+        "name root\nversion 1.0.0\nlanguage 9.0.0 to 9.9.9\n\
+         [workspace]\nmembers = [\"alpha\"]\n",
+    );
+    let member = root.join("alpha");
+    std::fs::create_dir_all(&member).expect("the workspace member directory is creatable");
+    manifest_file(&member, "name alpha\nversion 1.0.0\n");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("a workspace root outside its declared language range is refused")
+        .message()
+        .to_string();
+    assert!(
+        refused.contains("'root' 1.0.0") && refused.contains("9.0.0 to 9.9.9"),
+        "the refusal names the root package and its language range, got: {refused}"
+    );
+    assert!(
+        !refused.contains("workspace member"),
+        "the root is refused as the program, not as a member, got: {refused}"
+    );
+}
+
+#[test]
+fn edge_overflowing_requirement_upper_bounds_do_not_become_unbounded() {
+    let max = "18446744073709551615";
+
+    let tilde_text = format!("dependency MathUtils ~1.{max}.0\n");
+    let tilde_manifest = manifest::parse_manifest(&tilde_text).expect("the tilde range parses");
+    let tilde = &tilde_manifest.dependencies[0].requirement;
+    assert!(
+        !tilde.matches(&Version::parse("2.0.0").expect("2.0.0 parses")),
+        "~1.MAX.0 must not match the next major version"
+    );
+    assert!(
+        tilde.matches(&Version::parse(&format!("1.{max}.7")).expect("an in-range version parses")),
+        "~1.MAX.0 still matches a version of the same major and minor"
+    );
+
+    let caret_minor_text = format!("dependency MathUtils ^0.{max}.0\n");
+    let caret_minor_manifest =
+        manifest::parse_manifest(&caret_minor_text).expect("the caret range parses");
+    let caret_minor = &caret_minor_manifest.dependencies[0].requirement;
+    assert!(
+        !caret_minor.matches(&Version::parse("1.0.0").expect("1.0.0 parses")),
+        "^0.MAX.0 must not match the next major version"
+    );
+    assert!(
+        caret_minor
+            .matches(&Version::parse(&format!("0.{max}.7")).expect("an in-range version parses")),
+        "^0.MAX.0 still matches a version of the same minor"
+    );
+
+    let caret_patch_text = format!("dependency MathUtils ^0.0.{max}\n");
+    let caret_patch_manifest =
+        manifest::parse_manifest(&caret_patch_text).expect("the patch caret range parses");
+    let caret_patch = &caret_patch_manifest.dependencies[0].requirement;
+    assert!(
+        !caret_patch.matches(&Version::parse("0.1.0").expect("0.1.0 parses")),
+        "^0.0.MAX must not match the next minor version"
+    );
+    assert!(
+        caret_patch.matches(&Version::parse(&format!("0.0.{max}")).expect("max patch parses")),
+        "^0.0.MAX still matches the base version"
+    );
+}
+
+#[test]
+fn edge_workspace_member_features_with_the_same_name_enable_every_member_dependency() {
+    let root = scratch("manifest_workspace_shared_feature");
+    manifest_file(&root, "[workspace]\nmembers = [\"alpha\", \"beta\"]\n");
+    for (member, name, dependency, text) in [
+        (
+            "alpha",
+            "alpha",
+            "AlphaKit",
+            "name alpha\nversion 1.0.0\ndependency AlphaKit =1.0.0 optional\n\
+             [features]\nshared = [\"AlphaKit\"]\n",
+        ),
+        (
+            "beta",
+            "beta",
+            "BetaKit",
+            "name beta\nversion 1.0.0\ndependency BetaKit =1.0.0 optional\n\
+             [features]\nshared = [\"BetaKit\"]\n",
+        ),
+    ] {
+        let dir = root.join(member);
+        std::fs::create_dir_all(&dir).expect("the workspace member directory is creatable");
+        manifest_file(&dir, text);
+        publish(&root, dependency, "1.0.0", &format!("set {name} to 1\n"));
+    }
+
+    let resolved = manifest::resolve_workspace_with_features(&root, &["shared".to_string()])
+        .expect("a shared feature name enables dependencies from every member");
+    assert_eq!(version_of(&resolved, "AlphaKit"), "1.0.0");
+    assert_eq!(
+        version_of(&resolved, "BetaKit"),
+        "1.0.0",
+        "the second member's dependency under the same feature name is kept"
+    );
+}
+
+#[test]
+fn edge_a_bare_feature_line_in_the_features_section_is_refused() {
+    let message = parse_err("[features]\nfeature\n");
+    assert!(
+        message.contains("not a complete feature line")
+            && message.contains("carries no feature name"),
+        "a bare feature line is refused as incomplete, got: {message}"
+    );
+    assert!(
+        message.contains("line 2"),
+        "the refusal names the line it is on, got: {message}"
+    );
+}
+
+#[test]
+fn edge_a_feature_without_a_dependency_list_is_refused() {
+    for text in [
+        "[features]\nstandard\n",
+        "[features]\nstandard =\n",
+        "feature standard\n",
+    ] {
+        let message = parse_err(text);
+        assert!(
+            message.contains("is not a complete declaration")
+                && message.contains("carries no dependency list")
+                && message.contains("feature 'standard'"),
+            "'{text}' should refuse a feature with no dependency list, got: {message}"
+        );
+        assert!(
+            message.contains("line"),
+            "the refusal names the line it is on, got: {message}"
+        );
+    }
+
+    let empty = manifest::parse_manifest("[features]\ntools = []\n")
+        .expect("an explicit empty feature list is a valid no-op feature");
+    assert!(
+        empty
+            .features
+            .get("tools")
+            .is_some_and(|dependencies| dependencies.is_empty()),
+        "an explicit empty list stays an empty feature"
+    );
+}
+
+#[test]
+fn edge_workspace_conflicts_name_the_member_and_manifest_line() {
+    let root = scratch("manifest_workspace_conflict_members");
+    manifest_file(&root, "[workspace]\nmembers = [\"alpha\", \"beta\"]\n");
+    for (member, requirement) in [("alpha", "=1.0.0"), ("beta", "=2.0.0")] {
+        let dir = root.join(member);
+        std::fs::create_dir_all(&dir).expect("the workspace member directory is creatable");
+        manifest_file(
+            &dir,
+            &format!("name {member}\nversion 1.0.0\ndependency MathUtils {requirement}\n"),
+        );
+    }
+    publish(&root, "MathUtils", "1.0.0", "set M to 1\n");
+    publish(&root, "MathUtils", "2.0.0", "set M to 2\n");
+
+    let message = manifest::resolve_in(&root)
+        .expect_err("conflicting member requirements are refused")
+        .message()
+        .to_string();
+    assert!(
+        message.contains("workspace member 'alpha' line 3")
+            && message.contains("workspace member 'beta' line 3"),
+        "a member conflict names both members and their lines, got: {message}"
+    );
+
+    let root = scratch("manifest_workspace_conflict_root_member");
+    manifest_file(
+        &root,
+        "dependency MathUtils =1.0.0\n[workspace]\nmembers = [\"alpha\"]\n",
+    );
+    let alpha = root.join("alpha");
+    std::fs::create_dir_all(&alpha).expect("the workspace member directory is creatable");
+    manifest_file(
+        &alpha,
+        "name alpha\nversion 1.0.0\ndependency MathUtils =2.0.0\n",
+    );
+    publish(&root, "MathUtils", "1.0.0", "set M to 1\n");
+    publish(&root, "MathUtils", "2.0.0", "set M to 2\n");
+
+    let message = manifest::resolve_in(&root)
+        .expect_err("a root and member conflict is refused")
+        .message()
+        .to_string();
+    assert!(
+        message.contains("this program line 1")
+            && message.contains("workspace member 'alpha' line 3"),
+        "a root/member conflict names both sides and their lines, got: {message}"
+    );
+}
+
+#[test]
+fn edge_production_features_bind_enabled_dependency_on_the_vm() {
+    let text = "name app\nversion 1.0.0\n\
+                dependency Core =1.0.0\n\
+                dependency Extras =1.0.0 optional\n\
+                [features]\n\
+                extras = [\"Extras\"]\n";
+    let source = "import Extras\nsay EXTRA\n";
+
+    let disabled = scratch("manifest_production_feature_disabled");
+    manifest_file(&disabled, text);
+    publish(&disabled, "Core", "1.0.0", "set CORE to 1\n");
+    publish(&disabled, "Extras", "1.0.0", "set EXTRA to 7\n");
+
+    let (_vm, refused) = redblue::run_isolated_in(&program(source), &disabled);
+    assert!(
+        refused.is_err(),
+        "a production run without the feature must not bind its dependency"
+    );
+    let analyzed = redblue::analyzer::analyze_in(&program(source), &disabled);
+    assert!(
+        analyzed.is_err(),
+        "a production analysis without the feature must not bind its dependency"
+    );
+
+    let enabled = scratch("manifest_production_feature_enabled");
+    manifest_file(&enabled, text);
+    publish(&enabled, "Core", "1.0.0", "set CORE to 1\n");
+    publish(&enabled, "Extras", "1.0.0", "set EXTRA to 7\n");
+
+    redblue::analyzer::analyze_in_with_features(
+        &program(source),
+        &enabled,
+        &["extras".to_string()],
+    )
+    .expect("the analyzer with the feature selected binds the enabled dependency");
+    let (mut vm, result) =
+        redblue::run_isolated_in_with_features(&program(source), &enabled, &["extras".to_string()]);
+    assert!(
+        result.is_ok(),
+        "a production run with the feature enabled binds its dependency: {:?}",
+        result.err()
+    );
+    assert_eq!(vm.take_output(), vec!["7".to_string()]);
+}
+
+#[test]
+fn edge_test_pins_refuse_a_stale_lockfile() {
+    let root = scratch("manifest_test_pins_stale_lock");
+    manifest_file(
+        &root,
+        "name app\nversion 0.1.0\ndependency Fixture *\ndev-dependency TestKit =1.0.0\n",
+    );
+    publish(&root, "Fixture", "1.0.0", "set VALUE to 1\n");
+    publish(&root, "TestKit", "1.0.0", "set KIT to 1\n");
+
+    manifest::resolve_in(&root).expect("production resolution locks Fixture 1.0.0");
+    let lock_before = std::fs::read_to_string(root.join(manifest::LOCKFILE))
+        .expect("the production lockfile is readable");
+
+    let mut testing = manifest::Pins::for_test(&root);
+    assert_eq!(
+        testing
+            .module("TestKit")
+            .expect("test pins resolve against a matching lock"),
+        Some("modules/TestKit/1.0.0/TestKit.rb".to_string()),
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(manifest::LOCKFILE))
+            .expect("the lockfile is still readable"),
+        lock_before,
+        "resolving test pins validates the production lock without rewriting it"
+    );
+
+    publish(&root, "Fixture", "2.0.0", "set VALUE to 2\n");
+    let mut stale = manifest::Pins::for_test(&root);
+    let failure = stale
+        .failure()
+        .expect("a lockfile that disagrees with production is refused by test pins");
+    assert!(
+        failure.contains("Fixture") && failure.contains("1.0.0") && failure.contains("2.0.0"),
+        "the test-pin refusal names the module and both versions, got: {failure}"
+    );
+    assert!(
+        failure.contains(manifest::LOCKFILE),
+        "the refusal names the lockfile to delete, got: {failure}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(manifest::LOCKFILE))
+            .expect("the stale lockfile is still readable"),
+        lock_before,
+        "a refused test-pin load leaves the stale lockfile untouched"
+    );
+
+    let mut reading = manifest::Pins::for_test_reading(&root, &[]);
+    let analyzed_failure = reading
+        .failure()
+        .expect("the test analyzer also refuses the stale lockfile");
+    assert!(
+        analyzed_failure.contains("Fixture") && analyzed_failure.contains("1.0.0"),
+        "the test-reading refusal names the stale pin, got: {analyzed_failure}"
+    );
+}
+
+#[test]
+fn edge_malformed_feature_names_are_refused() {
+    for (text, name) in [
+        ("[features]\n1bad = [\"Core\"]\n", "1bad"),
+        ("feature 9lives Core\n", "9lives"),
+    ] {
+        let message = parse_err(text);
+        assert!(
+            message.contains(&format!("'{name}' is not a feature name"))
+                && message.contains("starts with a letter or an underscore"),
+            "'{text}' should be refused as a malformed feature name, got: {message}"
+        );
+        assert!(
+            message.contains("line"),
+            "'{text}' should say which line it is on, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn edge_unterminated_feature_and_workspace_lists_are_refused() {
+    for text in [
+        "[features]\nfoo = [\"Core\"\n",
+        "[workspace]\nmembers = [\"alpha\"\n",
+    ] {
+        let message = parse_err(text);
+        assert!(
+            message.contains("missing its closing ']'"),
+            "'{text}' should be refused for an unterminated list, got: {message}"
+        );
+        assert!(
+            message.contains("line 2"),
+            "'{text}' should name the line of the unterminated list, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn edge_unknown_feature_on_a_featureless_manifest_names_that_there_are_none() {
+    let manifest = manifest::parse_manifest("name app\nversion 1.0.0\n")
+        .expect("a manifest with no features still parses");
+    let registry = Memory::default();
+    let message = manifest::resolve_with_features(&manifest, &registry, &["nope".to_string()])
+        .expect_err("an unknown feature is refused")
+        .message()
+        .to_string();
+    assert!(
+        message.contains("Unknown feature 'nope'"),
+        "the refusal names the unknown feature, got: {message}"
+    );
+    assert!(
+        message.contains("this manifest declares no features"),
+        "the refusal says the manifest declares no features, got: {message}"
+    );
+}
+
+#[test]
+fn edge_multi_value_dependency_line_is_refused() {
+    let message = parse_err("dependency MathUtils 1.0.0 extra\n");
+    assert!(
+        message.contains("carries 3 values") && message.contains("dependency line takes 2"),
+        "a dependency line with three values is refused with the expected count, got: {message}"
+    );
+}
+
+#[test]
+fn edge_duplicate_workspace_and_features_sections_are_refused() {
+    let workspace = parse_err("[workspace]\nmembers = [\"a\"]\n[workspace]\nmembers = [\"b\"]\n");
+    assert!(
+        workspace.contains("'[workspace]' is declared twice"),
+        "a duplicate workspace section is refused, got: {workspace}"
+    );
+    assert!(
+        workspace.contains("line 3"),
+        "the duplicate workspace refusal names its line, got: {workspace}"
+    );
+
+    let features = parse_err("[features]\nfirst = []\n[features]\nsecond = []\n");
+    assert!(
+        features.contains("'[features]' is declared twice"),
+        "a duplicate features section is refused, got: {features}"
+    );
+    assert!(
+        features.contains("line 3"),
+        "the duplicate features refusal names its line, got: {features}"
+    );
+}
+
+#[test]
+fn edge_workspace_member_without_a_manifest_is_refused() {
+    let root = scratch("manifest_workspace_member_no_manifest");
+    manifest_file(&root, "[workspace]\nmembers = [\"empty\"]\n");
+    std::fs::create_dir_all(root.join("empty")).expect("the member directory is creatable");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("a workspace member directory without a manifest is refused")
+        .message()
+        .to_string();
+    assert!(
+        refused.contains("Workspace member 'empty'"),
+        "the refusal names the member, got: {refused}"
+    );
+    assert!(
+        refused.contains("has no readable redblue.manifest"),
+        "the refusal says the member has no readable manifest, got: {refused}"
+    );
+    assert!(
+        refused.contains("empty") && refused.contains(manifest::MANIFEST_FILE),
+        "the refusal names the missing manifest path, got: {refused}"
+    );
+}
+
+#[test]
+fn edge_top_level_fields_after_a_section_are_refused_with_an_ordering_hint() {
+    let workspace = parse_err(
+        "name root\nversion 1.0.0\n[workspace]\nmembers = [\"a\"]\ndependency Foo =1.0.0\n",
+    );
+    assert!(
+        workspace.contains("'dependency' is not a field a workspace section has"),
+        "a top-level field after [workspace] is refused, got: {workspace}"
+    );
+    assert!(
+        workspace.contains("top-level fields must appear before any section"),
+        "the workspace refusal explains the required ordering, got: {workspace}"
+    );
+    assert!(
+        workspace.contains("line 5"),
+        "the refusal names the offending line, got: {workspace}"
+    );
+
+    let features =
+        parse_err("name root\nversion 1.0.0\n[features]\ntools = []\ndependency Foo =1.0.0\n");
+    assert!(
+        features.contains("'dependency' is not a field a features section has"),
+        "a top-level field after [features] is refused, got: {features}"
+    );
+    assert!(
+        features.contains("top-level fields must appear before any section"),
+        "the features refusal explains the required ordering, got: {features}"
+    );
+}
+
+#[test]
+fn edge_a_feature_named_feature_can_be_declared_in_the_features_section() {
+    let text = "name app\nversion 1.0.0\n\
+                dependency Extras =1.0.0 optional\n\
+                [features]\nfeature = [\"Extras\"]\n";
+    let manifest =
+        manifest::parse_manifest(text).expect("a feature literally named feature should parse");
+    assert_eq!(
+        manifest.features.get("feature"),
+        Some(&vec!["Extras".to_string()]),
+        "the feature named feature keeps its dependency list"
+    );
+    let registry = Memory::default().publish("Extras", "1.0.0");
+    let resolved = manifest::resolve_with_features(&manifest, &registry, &["feature".to_string()])
+        .expect("the feature named feature selects its dependency");
+    assert_eq!(version_of(&resolved, "Extras"), "1.0.0");
 }

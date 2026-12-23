@@ -1840,3 +1840,71 @@ fn edge_dangling_symlink_lockfile_survives_failed_add() {
         "a failed add must leave the manifest untouched"
     );
 }
+
+#[test]
+fn edge_range_requirement_arguments_are_accepted_and_invalid_ranges_refused() {
+    for (index, (spec, expected_line, expected_version)) in [
+        ("^1.0.0", "^1.0.0", "1.2.0"),
+        ("~1.0.0", "~1.0.0", "1.0.0"),
+        (">=1.0.0 <2.0.0", ">=1.0.0 <2.0.0", "1.2.0"),
+        ("=1.2.0", "=1.2.0", "1.2.0"),
+        ("1.2.0", "=1.2.0", "1.2.0"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = scratch(&format!("range-requirements-{index}"));
+        write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+        publish_module(&dir, "Foo", "1.0.0", &module_source("1.0.0"));
+        publish_module(&dir, "Foo", "1.2.0", &module_source("1.2.0"));
+        publish_module(&dir, "Foo", "2.0.0", &module_source("2.0.0"));
+
+        let added = run_in(&dir, &["add", "Foo", spec]);
+        assert!(
+            added.status.success(),
+            "`rb add Foo {spec}` should accept the range: {}",
+            stderr(&added)
+        );
+        assert_eq!(
+            stdout(&added),
+            format!("Added Foo {expected_line}\n"),
+            "the command reports the normalized requirement for {spec}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("redblue.manifest")).unwrap(),
+            format!("name app\nversion 0.1.0\ndependency Foo {expected_line}\n"),
+            "the manifest records the range requirement for {spec}"
+        );
+        let lock = fs::read_to_string(dir.join("redblue.lock")).unwrap();
+        assert!(
+            lock.contains(&format!("module Foo {expected_version} ")),
+            "`rb add Foo {spec}` should lock Foo {expected_version}, got:\n{lock}"
+        );
+    }
+
+    let dir = scratch("range-requirements-refused");
+    write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+    publish_module(&dir, "Foo", "1.0.0", &module_source("1.0.0"));
+
+    let malformed = run_in(&dir, &["add", "Foo", "^"]);
+    assert!(
+        !malformed.status.success(),
+        "`rb add Foo ^` must refuse an empty range"
+    );
+    let err = stderr(&malformed);
+    assert!(
+        err.contains("is not a requirement"),
+        "the refusal explains the malformed range, got:\n{err}"
+    );
+
+    let unsatisfied = run_in(&dir, &["add", "Foo", ">=2.0.0 <3.0.0"]);
+    assert!(
+        !unsatisfied.status.success(),
+        "`rb add Foo >=2.0.0 <3.0.0` must refuse when no published version matches"
+    );
+    let err = stderr(&unsatisfied);
+    assert!(
+        err.contains(">=2.0.0 <3.0.0") && err.contains("no published version satisfies it"),
+        "the refusal names the unsatisfied range, got:\n{err}"
+    );
+}
