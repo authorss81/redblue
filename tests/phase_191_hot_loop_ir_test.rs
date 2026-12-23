@@ -999,3 +999,58 @@ fn edge_function_chunk_invocations_are_counted_across_calls() {
         LoopLowering::Lowered { .. }
     ));
 }
+
+#[test]
+fn edge_threshold_u32_max_leaves_hot_loop_pending() {
+    let source = "set i to 0\n\
+         while i is less than 3\n\
+             set i to i + 1\n\
+         end\n\
+         say i\n";
+    let (mut vm, result) = run_with_threshold(source, u32::MAX);
+    assert!(result.is_ok(), "program must run: {result:?}");
+    assert_eq!(vm.take_output(), vec!["3".to_string()]);
+    assert_eq!(vm.hot_loop_threshold(), u32::MAX);
+    assert_eq!(vm.hot_loops_lowered(), 0);
+    assert_eq!(vm.hot_loop_lowering_fallbacks(), 0);
+    let profiles = vm.hot_loop_profiles();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].loops[0].backedges, 3);
+    assert_eq!(profiles[0].loops[0].lowering, LoopLowering::Pending);
+}
+
+#[test]
+fn edge_manual_say_on_empty_stack_is_rejected() {
+    let result = lower_block(&manual_block(vec![instruction(Opcode::Say, 0, 0)]), &[]);
+    assert!(
+        result.is_err(),
+        "SAY with an empty operand stack must be refused: {result:?}"
+    );
+    assert!(
+        matches!(
+            result,
+            Err(LowerError::StackUnderflow {
+                opcode: Opcode::Say,
+                needed: 1,
+                available: 0,
+                ..
+            })
+        ),
+        "SAY with an empty operand stack must report StackUnderflow: {result:?}"
+    );
+}
+
+#[test]
+fn edge_empty_source_program_profiles_without_loops() {
+    let source = "";
+    let (mut vm, result) = run_with_threshold(source, 1);
+    assert!(result.is_ok(), "empty program must run: {result:?}");
+    assert!(vm.take_output().is_empty());
+    assert_eq!(vm.hot_loops_lowered(), 0);
+    assert_eq!(vm.hot_loop_lowering_fallbacks(), 0);
+    let profiles = vm.hot_loop_profiles();
+    assert!(
+        profiles.is_empty(),
+        "an empty program has no blocks to profile: {profiles:?}"
+    );
+}

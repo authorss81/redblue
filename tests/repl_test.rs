@@ -426,16 +426,17 @@ fn edge_first_line_syntax_error_keeps_the_repl_alive() {
 /// finished one: the session printed `Goodbye!` either way.
 ///
 /// The body's own value is what says it never ran: the report quotes the buffered
-/// line back, but `6 * 7` was never evaluated, so its result never appears.
+/// line back, but `111 * 111` was never evaluated, so its result never appears.
+/// The product avoids collision with the version number printed in the banner.
 #[test]
 fn edge_unterminated_block_then_eof_terminates_saying_what_it_never_ran() {
-    let s = session("repeat 3 times\n    say 6 * 7\n");
+    let s = session("repeat 3 times\n    say 111 * 111\n");
 
     s.assert_exited_ok()
         .assert_stdout_contains("Goodbye!")
         .assert_stdout_contains("incomplete block")
         .assert_stdout_contains("never closed with 'end'")
-        .assert_stdout_lacks("42");
+        .assert_stdout_lacks("12321");
 }
 
 /// The block openers the old last-word heuristic missed, each of which used to be
