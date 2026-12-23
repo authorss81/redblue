@@ -7,6 +7,7 @@
 
 use redblue::bytecode::ir::{
     lower_block, verify_function, IrBlock, IrFunction, IrInstruction, IrOp, IrPhi, IrTerminator,
+    LowerError,
 };
 use redblue::bytecode::jit::{
     compile_chunk, compile_chunk_with_backend, compile_function_with_backend, BackendKind,
@@ -1255,6 +1256,296 @@ fn edge_nested_loop_break_resets_inner_counter_between_outer_entries() {
                 "{backend:?} returned-value parity"
             );
         }
+    }
+}
+
+#[test]
+fn edge_loop_without_back_edge_after_statement_still_charges_turns_and_cap() {
+    // A statement before a loop whose body always breaks must not stop the
+    // lowerer from anchoring a basic block at the loop site's `top`. Both
+    // `while` and `repeat ... until` shapes are exercised through the chunk
+    // path and both native backends.
+    let sources = [
+        "set marker to 7\n\
+         set total to 0\n\
+         set outer to 0\n\
+         while outer is less than 3\n\
+             set inner to 0\n\
+             while inner is less than 9\n\
+                 set inner to inner + 1\n\
+                 set total to total + 1\n\
+                 break\n\
+             end\n\
+             set outer to outer + 1\n\
+         end\n\
+         say total\n",
+        "set marker to 7\n\
+         set total to 0\n\
+         set outer to 0\n\
+         while outer is less than 3\n\
+             set inner to 0\n\
+             repeat\n\
+                 set inner to inner + 1\n\
+                 set total to total + 1\n\
+                 break\n\
+             until no\n\
+             set outer to outer + 1\n\
+         end\n\
+         say total\n",
+    ];
+    for source in sources {
+        let chunk = compile(source);
+        let function = lower_block(&chunk.main, &chunk.constants)
+            .expect("break-only loop after a statement must lower");
+        verify_function(&function).expect("lowered IR must verify");
+        let (bytecode_value, bytecode_output) = bytecode_run(source);
+        let bytecode_value = bytecode_value.expect("bytecode must run the program");
+        assert_eq!(bytecode_output, vec!["3".to_string()]);
+        for backend in compile_backends() {
+            let program = compile_chunk_with_backend(&chunk, backend)
+                .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+            let output = program
+                .run(&[])
+                .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+            assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+            assert_eq!(output.value, bytecode_value, "{backend:?} value parity");
+
+            let capped = compile_chunk_with_backend(&chunk, backend)
+                .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"))
+                .with_limits(2, 100_000);
+            let error = capped
+                .run(&[])
+                .expect_err("the outer loop's third turn must exceed the two-turn cap");
+            match &error {
+                JitError::Runtime(inner) => {
+                    assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                    assert_eq!(
+                        inner.message(),
+                        "Maximum of 2 iterations reached in a 'while' loop"
+                    );
+                }
+                other => panic!("{backend:?} must surface an iteration limit, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn edge_sourceless_repeat_header_branching_to_two_body_blocks_charges_each_entry() {
+    // Source-less IR shaped like a `repeat ... until`: the header starts with
+    // an `if` that branches to two body blocks, both of which reach the tail,
+    // and the tail closes the loop with a conditional back edge. Every header
+    // entry is a turn, so a cap of four must stop the fifth entry and label
+    // the loop `repeat`.
+    let constants = vec![
+        Constant::Text("x".to_string()),
+        Constant::Number(0.0),
+        Constant::Number(1.0),
+        Constant::Number(5.0),
+        Constant::YesNo(false),
+    ];
+    let function = IrFunction {
+        name: "repeat_header_two_branches".to_string(),
+        blocks: vec![
+            IrBlock {
+                id: 0,
+                offset: 0,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: vec![
+                    IrInstruction {
+                        offset: 0,
+                        result: Some(0),
+                        op: IrOp::Const(1),
+                    },
+                    IrInstruction {
+                        offset: 1,
+                        result: None,
+                        op: IrOp::Store { name: 0, value: 0 },
+                    },
+                ],
+                terminator: IrTerminator::Jump(1),
+            },
+            IrBlock {
+                id: 1,
+                offset: 2,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: vec![IrInstruction {
+                    offset: 2,
+                    result: Some(1),
+                    op: IrOp::Const(4),
+                }],
+                terminator: IrTerminator::Branch {
+                    condition: 1,
+                    if_true: 2,
+                    if_false: 3,
+                },
+            },
+            IrBlock {
+                id: 2,
+                offset: 3,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: Vec::new(),
+                terminator: IrTerminator::Jump(4),
+            },
+            IrBlock {
+                id: 3,
+                offset: 4,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: vec![
+                    IrInstruction {
+                        offset: 4,
+                        result: Some(2),
+                        op: IrOp::Load(0),
+                    },
+                    IrInstruction {
+                        offset: 5,
+                        result: Some(3),
+                        op: IrOp::Const(2),
+                    },
+                    IrInstruction {
+                        offset: 6,
+                        result: Some(4),
+                        op: IrOp::Binary {
+                            opcode: Opcode::Add,
+                            left: 2,
+                            right: 3,
+                        },
+                    },
+                    IrInstruction {
+                        offset: 7,
+                        result: None,
+                        op: IrOp::Store { name: 0, value: 4 },
+                    },
+                ],
+                terminator: IrTerminator::Jump(4),
+            },
+            IrBlock {
+                id: 4,
+                offset: 8,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: vec![
+                    IrInstruction {
+                        offset: 8,
+                        result: Some(5),
+                        op: IrOp::Load(0),
+                    },
+                    IrInstruction {
+                        offset: 9,
+                        result: Some(6),
+                        op: IrOp::Const(3),
+                    },
+                    IrInstruction {
+                        offset: 10,
+                        result: Some(7),
+                        op: IrOp::Binary {
+                            opcode: Opcode::Equal,
+                            left: 5,
+                            right: 6,
+                        },
+                    },
+                ],
+                terminator: IrTerminator::Branch {
+                    condition: 7,
+                    if_true: 5,
+                    if_false: 1,
+                },
+            },
+            IrBlock {
+                id: 5,
+                offset: 11,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: vec![IrInstruction {
+                    offset: 11,
+                    result: Some(8),
+                    op: IrOp::Load(0),
+                }],
+                terminator: IrTerminator::Return(Some(8)),
+            },
+        ],
+        value_count: 9,
+    };
+    verify_function(&function).expect("the two-branch repeat header CFG must verify");
+
+    for backend in compile_backends() {
+        let program = compile_function_with_backend(&function, &constants, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} must compile the valid CFG: {error}"))
+            .with_limits(5, 100_000);
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} must run the valid loop: {error}"));
+        assert_eq!(output.value, Value::Number(5.0));
+
+        let capped = compile_function_with_backend(&function, &constants, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} must compile the valid CFG: {error}"))
+            .with_limits(4, 100_000);
+        let error = capped
+            .run(&[])
+            .expect_err("the fifth header entry must exceed the four-turn cap");
+        match &error {
+            JitError::Runtime(inner) => {
+                assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                assert_eq!(
+                    inner.message(),
+                    "Maximum of 4 iterations reached in a 'repeat' loop"
+                );
+            }
+            other => panic!("{backend:?} must surface an iteration limit, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn edge_permuted_block_order_is_rejected_consistently() {
+    let function = IrFunction {
+        name: "ordered_blocks".to_string(),
+        blocks: vec![
+            IrBlock {
+                id: 0,
+                offset: 0,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: Vec::new(),
+                terminator: IrTerminator::Jump(1),
+            },
+            IrBlock {
+                id: 1,
+                offset: 1,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: Vec::new(),
+                terminator: IrTerminator::Return(None),
+            },
+        ],
+        value_count: 0,
+    };
+    let constants: Vec<Constant> = Vec::new();
+    verify_function(&function).expect("id-ordered IR must verify");
+    for backend in compile_backends() {
+        compile_function_with_backend(&function, &constants, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} must compile ordered IR: {error}"));
+    }
+
+    let mut permuted = function.clone();
+    permuted.blocks.swap(0, 1);
+    assert!(matches!(
+        verify_function(&permuted),
+        Err(LowerError::Verification(_))
+    ));
+    for backend in compile_backends() {
+        let error = match compile_function_with_backend(&permuted, &constants, backend) {
+            Ok(_) => panic!("{backend:?} must reject a permuted block table"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, JitError::InvalidIr(_)),
+            "{backend:?} must report InvalidIr: {error:?}"
+        );
     }
 }
 

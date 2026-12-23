@@ -464,6 +464,10 @@ pub fn compile_chunk_with_backend(
 }
 
 /// Compiles a verified IR function with the default backend for this target.
+///
+/// The function's block table must be ordered so that `blocks[i].id == i`;
+/// [`crate::bytecode::ir::verify_function`] enforces this invariant and the
+/// native backends index blocks directly by their ids.
 pub fn compile_function(
     function: &IrFunction,
     constants: &[Constant],
@@ -794,14 +798,6 @@ fn prepare(
             "block table does not cover every block id".to_string(),
         ));
     }
-    for (index, block) in function.blocks.iter().enumerate() {
-        if block.id as usize != index {
-            return Err(JitError::InvalidIr(format!(
-                "block at position {index} has id {}",
-                block.id
-            )));
-        }
-    }
 
     let mut names: BTreeMap<String, usize> = BTreeMap::new();
     for index in &used_names {
@@ -952,16 +948,10 @@ fn build_cfg_loop_plan(function: &IrFunction, plan: &mut LoopPlan) {
         let Some(block) = function.blocks.get(header as usize) else {
             continue;
         };
-        let kind = match &block.terminator {
-            IrTerminator::Branch {
-                if_true, if_false, ..
-            } if *if_true != header && *if_false != header => LoopKind::While,
-            _ => LoopKind::Repeat,
-        };
         let mut region = BTreeSet::new();
         region.insert(header);
-        for tail in tails {
-            let mut work = vec![tail];
+        for tail in &tails {
+            let mut work = vec![*tail];
             while let Some(node) = work.pop() {
                 if node == header {
                     continue;
@@ -977,6 +967,40 @@ fn build_cfg_loop_plan(function: &IrFunction, plan: &mut LoopPlan) {
                 }
             }
         }
+        // A `repeat ... until` closes its turn with a conditional backward
+        // edge (`JUMP_IF_FALSE`), while a `while` closes it with an
+        // unconditional backward `JUMP`. When the back edge is unconditional,
+        // the header is a `while` condition only if its false edge is the one
+        // that leaves the region; a header whose condition branches entirely
+        // inside the body (for example a `repeat` whose body starts with an
+        // `if`) is a post-test loop charged on every header entry.
+        let conditional_back_edge = tails.iter().any(|&tail| {
+            function
+                .blocks
+                .get(tail as usize)
+                .is_some_and(|tail_block| match &tail_block.terminator {
+                    IrTerminator::Branch {
+                        if_true, if_false, ..
+                    } => *if_true == header || *if_false == header,
+                    _ => false,
+                })
+        });
+        let kind = if conditional_back_edge {
+            LoopKind::Repeat
+        } else {
+            match &block.terminator {
+                IrTerminator::Branch {
+                    if_true, if_false, ..
+                } if *if_true != header
+                    && *if_false != header
+                    && region.contains(if_true)
+                    && !region.contains(if_false) =>
+                {
+                    LoopKind::While
+                }
+                _ => LoopKind::Repeat,
+            }
+        };
         add_loop(function, plan, kind, header, &region);
     }
 }

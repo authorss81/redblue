@@ -29,7 +29,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::bytecode::format::{loop_sites, Block, Constant, Instruction};
+use crate::bytecode::format::{loop_sites, Block, Constant, Instruction, LoopSite};
 use crate::bytecode::opcode::Opcode;
 
 /// The index of a basic block inside an [`IrFunction`].
@@ -279,8 +279,9 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
     validate_instructions(code, constants)?;
 
     let loop_tops = loop_top_stores(code);
-    let break_targets = break_skip_targets(block, code)?;
-    let starts = block_starts(code, &break_targets);
+    let sites = loop_sites(block);
+    let break_targets = break_skip_targets(code, &sites)?;
+    let starts = block_starts(code, &break_targets, &sites);
     if starts.len() > MAX_LOWERED_BLOCKS {
         return Err(LowerError::TooLarge {
             instructions: len,
@@ -742,10 +743,9 @@ fn loop_top_stores(code: &[Instruction]) -> Vec<bool> {
 /// Resolves every `BREAK` / `SKIP` to the target instruction offset of its
 /// innermost enclosing loop, mirroring the VM's loop lookup.
 fn break_skip_targets(
-    block: &Block,
     code: &[Instruction],
+    sites: &[LoopSite],
 ) -> Result<Vec<Option<usize>>, LowerError> {
-    let sites = loop_sites(block);
     let mut targets = vec![None; code.len()];
     for (offset, instruction) in code.iter().enumerate() {
         if !matches!(instruction.opcode, Opcode::Break | Opcode::Skip) {
@@ -768,9 +768,21 @@ fn break_skip_targets(
     Ok(targets)
 }
 
-fn block_starts(code: &[Instruction], break_targets: &[Option<usize>]) -> Vec<usize> {
+fn block_starts(
+    code: &[Instruction],
+    break_targets: &[Option<usize>],
+    sites: &[LoopSite],
+) -> Vec<usize> {
     let mut starts = BTreeSet::new();
     starts.insert(0);
+    // A loop whose body always exits has no backward jump in the lowered
+    // CFG, but its loop site still has to anchor a basic block at `top` so
+    // the native loop plan can resolve the header.
+    for site in sites {
+        if !site.iterator {
+            starts.insert(site.top as usize);
+        }
+    }
     for (index, instruction) in code.iter().enumerate() {
         match instruction.opcode {
             Opcode::Jump | Opcode::JumpIfFalse => {
@@ -942,6 +954,9 @@ fn stack_depths(
 }
 
 /// Verifies the SSA and CFG invariants of a lowered function.
+///
+/// Blocks must be stored in id order (`blocks[i].id == i`), the invariant the
+/// JIT backends rely on when indexing block tables directly.
 pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
     let block_count = function.blocks.len();
     if block_count == 0 {
