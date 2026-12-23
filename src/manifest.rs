@@ -371,22 +371,20 @@ impl Requirement {
             Requirement::Any => true,
             Requirement::Exact(exact) => version == exact,
             Requirement::Caret(base) => {
-                *version >= *base
-                    && caret_upper_bound(base).is_none_or(|upper| *version < upper)
+                *version >= *base && caret_upper_bound(base).is_none_or(|upper| *version < upper)
             }
             Requirement::Tilde(base) => {
-                *version >= *base
-                    && tilde_upper_bound(base).is_none_or(|upper| *version < upper)
+                *version >= *base && tilde_upper_bound(base).is_none_or(|upper| *version < upper)
             }
-            Requirement::Comparators(comparators) => comparators.iter().all(|comparator| {
-                match comparator.op {
+            Requirement::Comparators(comparators) => {
+                comparators.iter().all(|comparator| match comparator.op {
                     ComparatorOp::Less => *version < comparator.version,
                     ComparatorOp::LessOrEqual => *version <= comparator.version,
                     ComparatorOp::Greater => *version > comparator.version,
                     ComparatorOp::GreaterOrEqual => *version >= comparator.version,
                     ComparatorOp::Equal => *version == comparator.version,
-                }
-            }),
+                })
+            }
         }
     }
 
@@ -434,26 +432,48 @@ fn caret_upper_bound(base: &Version) -> Option<Version> {
             patch: 0,
         })
     } else if base.minor > 0 {
-        base.minor.checked_add(1).map(|minor| Version {
-            major: 0,
-            minor,
-            patch: 0,
+        Some(match base.minor.checked_add(1) {
+            Some(minor) => Version {
+                major: 0,
+                minor,
+                patch: 0,
+            },
+            None => Version {
+                major: 1,
+                minor: 0,
+                patch: 0,
+            },
         })
     } else {
-        base.patch.checked_add(1).map(|patch| Version {
-            major: 0,
-            minor: 0,
-            patch,
+        Some(match base.patch.checked_add(1) {
+            Some(patch) => Version {
+                major: 0,
+                minor: 0,
+                patch,
+            },
+            None => Version {
+                major: 0,
+                minor: 1,
+                patch: 0,
+            },
         })
     }
 }
 
 fn tilde_upper_bound(base: &Version) -> Option<Version> {
-    base.minor.checked_add(1).map(|minor| Version {
-        major: base.major,
-        minor,
-        patch: 0,
-    })
+    if let Some(minor) = base.minor.checked_add(1) {
+        Some(Version {
+            major: base.major,
+            minor,
+            patch: 0,
+        })
+    } else {
+        base.major.checked_add(1).map(|major| Version {
+            major,
+            minor: 0,
+            patch: 0,
+        })
+    }
 }
 
 /// One `dependency` or `dev-dependency` line.
@@ -521,6 +541,12 @@ impl Manifest {
     /// which reports a conflict at the `import` that found it — therefore passes
     /// this message on as it is, label and line intact and no `RuntimeError:`
     /// prefix, so that one failure is reported once.
+    ///
+    /// A manifest is ordered: every top-level field (`name`, `version`,
+    /// `language`, `dependency`, `dev-dependency`, and a top-level `feature`
+    /// line) must appear before the first `[workspace]` or `[features]` section.
+    /// Section headers stay in effect to the end of the file, so a top-level
+    /// field written after a section is refused rather than guessed at.
     pub fn parse(text: &str, label: &str) -> Result<Manifest> {
         // A byte-order mark is what a file saved by a Windows editor starts
         // with, and CRLF is how that same editor ends every line. Neither is
@@ -530,6 +556,7 @@ impl Manifest {
         let mut manifest = Manifest::default();
         let mut section = Section::Top;
         let mut feature_lines: BTreeMap<String, usize> = BTreeMap::new();
+        let mut features_section_seen = false;
         for (index, line) in text.lines().enumerate() {
             let number = index + 1;
             let line = line.trim();
@@ -549,6 +576,13 @@ impl Manifest {
                     continue;
                 }
                 if line == "[features]" {
+                    if features_section_seen {
+                        return Err(Error::Runtime(
+                            format!("{label} line {number}: '[features]' is declared twice"),
+                            Span::unknown(),
+                        ));
+                    }
+                    features_section_seen = true;
                     section = Section::Features;
                     continue;
                 }
@@ -582,22 +616,61 @@ impl Manifest {
                     return Err(Error::Runtime(
                         format!(
                             "{label} line {number}: '{}' is not a field a workspace section has; \
-                             it holds 'members' and 'member' lines",
+                             it holds 'members' and 'member' lines, and top-level fields must \
+                             appear before any section",
                             fields[0]
                         ),
                         Span::unknown(),
                     ));
                 }
                 Section::Features => {
-                    if fields[0] == "feature" && fields.len() >= 2 {
-                        let rest = line["feature".len()..].trim();
-                        parse_feature_declaration(
-                            rest,
-                            &mut manifest,
-                            &mut feature_lines,
-                            label,
-                            number,
-                        )?;
+                    if fields[0] == "feature" {
+                        let rest = line["feature".len()..].trim_start();
+                        if rest.is_empty() {
+                            return Err(Error::Runtime(
+                                format!(
+                                    "{label} line {number}: '{line}' is not a complete feature \
+                                     line: it carries no feature name"
+                                ),
+                                Span::unknown(),
+                            ));
+                        }
+                        if rest.starts_with('=') {
+                            // `feature = ["dep"]` declares a feature literally
+                            // named `feature`; only a non-`=` token after the
+                            // keyword makes it a `feature name deps` line.
+                            parse_feature_declaration(
+                                line,
+                                &mut manifest,
+                                &mut feature_lines,
+                                label,
+                                number,
+                            )?;
+                        } else {
+                            parse_feature_declaration(
+                                rest,
+                                &mut manifest,
+                                &mut feature_lines,
+                                label,
+                                number,
+                            )?;
+                        }
+                    } else if matches!(
+                        fields[0],
+                        "name" | "version" | "language" | "dependency" | "dev-dependency"
+                    ) && {
+                        let remainder = line[fields[0].len()..].trim_start();
+                        !(remainder.starts_with('=') || remainder.starts_with('['))
+                    } {
+                        return Err(Error::Runtime(
+                            format!(
+                                "{label} line {number}: '{}' is not a field a features section \
+                                 has; inside [features] declare features as 'name = [\"dep\"]' \
+                                 lines, and top-level fields must appear before any section",
+                                fields[0]
+                            ),
+                            Span::unknown(),
+                        ));
                     } else {
                         parse_feature_declaration(
                             line,
@@ -613,12 +686,7 @@ impl Manifest {
             }
             if !matches!(
                 fields[0],
-                "name"
-                    | "version"
-                    | "language"
-                    | "dependency"
-                    | "dev-dependency"
-                    | "feature"
+                "name" | "version" | "language" | "dependency" | "dev-dependency" | "feature"
             ) {
                 return Err(Error::Runtime(
                     format!(
@@ -834,6 +902,17 @@ fn parse_feature_declaration(
     let name = text[..split].trim();
     let rest = text[split..].trim();
     check_feature_name(name, label, number)?;
+    let dependency_list = rest.strip_prefix('=').map(str::trim).unwrap_or(rest);
+    if dependency_list.is_empty() {
+        return Err(Error::Runtime(
+            format!(
+                "{label} line {number}: feature '{name}' is not a complete declaration: it \
+                 carries no dependency list; write '{name} = [\"dep\"]' or '{name} = []' for \
+                 no dependencies"
+            ),
+            Span::unknown(),
+        ));
+    }
     if manifest.features.contains_key(name) {
         return Err(Error::Runtime(
             format!("{label} line {number}: feature '{name}' is declared twice"),
@@ -844,9 +923,7 @@ fn parse_feature_declaration(
     for dependency in &dependencies {
         check_module_name(dependency, label, number)?;
     }
-    manifest
-        .features
-        .insert(name.to_string(), dependencies);
+    manifest.features.insert(name.to_string(), dependencies);
     feature_lines.insert(name.to_string(), number);
     Ok(())
 }
@@ -856,9 +933,8 @@ fn check_feature_name(name: &str, label: &str, line: usize) -> Result<()> {
     let valid_start = characters
         .next()
         .is_some_and(|character| character.is_ascii_alphabetic() || character == '_');
-    let valid_rest = characters.all(|character| {
-        character.is_ascii_alphanumeric() || character == '_' || character == '-'
-    });
+    let valid_rest = characters
+        .all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '-');
     if valid_start && valid_rest {
         return Ok(());
     }
@@ -1002,6 +1078,13 @@ fn manifest_language_without_full_parse(text: &str, label: &str) -> Option<Recov
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
+        }
+        if line.starts_with('[') {
+            // Every top-level field must precede the first section, so anything
+            // after a section header belongs to that section (a feature named
+            // `language` is a feature, not the manifest's range) and is not
+            // recovered as a top-level field.
+            break;
         }
         let fields: Vec<&str> = line.split_whitespace().collect();
         match fields[0] {
@@ -1434,15 +1517,39 @@ pub fn resolve_with_options(
 /// Every dependency of `manifest` that is active under `include_dev` and the
 /// selected `features`.
 ///
-/// An `optional` dependency, and any dependency named by a declared feature, is
-/// conditional: it is included only when one of the selected features names it.
-/// Selecting a feature the manifest does not declare is refused with the list
-/// of features that do exist.
+/// An `optional` dependency is conditional: it is included only when one of the
+/// selected features names it. A dependency not marked `optional` stays active
+/// even when a feature names it, so declaring a feature never silently turns a
+/// mandatory dependency off. Selecting a feature the manifest does not declare
+/// is refused with the list of features that do exist.
 fn active_dependencies(
     manifest: &Manifest,
     include_dev: bool,
     features: &[String],
 ) -> Result<Vec<Dependency>> {
+    let dependency_origins = vec!["this program".to_string(); manifest.dependencies.len()];
+    let dev_origins = vec!["this program".to_string(); manifest.dev_dependencies.len()];
+    Ok(active_dependency_entries(
+        manifest,
+        include_dev,
+        features,
+        &dependency_origins,
+        &dev_origins,
+    )?
+    .into_iter()
+    .map(|(dependency, _)| dependency)
+    .collect())
+}
+
+/// The active dependencies of `manifest`, paired with the origin label of
+/// each declaration so a conflict can name the member and line that wrote it.
+fn active_dependency_entries(
+    manifest: &Manifest,
+    include_dev: bool,
+    features: &[String],
+    dependency_origins: &[String],
+    dev_dependency_origins: &[String],
+) -> Result<Vec<(Dependency, String)>> {
     let mut enabled = BTreeSet::new();
     for feature in features {
         let Some(dependencies) = manifest.features.get(feature) else {
@@ -1461,25 +1568,28 @@ fn active_dependencies(
             enabled.insert(dependency.as_str());
         }
     }
-    let feature_controlled: BTreeSet<&str> = manifest
-        .features
-        .values()
-        .flat_map(|dependencies| dependencies.iter().map(String::as_str))
-        .collect();
     let mut active = Vec::new();
-    for dependency in manifest.dependencies.iter().chain(
-        if include_dev {
-            Some(manifest.dev_dependencies.iter()).into_iter().flatten()
-        } else {
-            None.into_iter().flatten()
-        },
-    ) {
-        let conditional =
-            dependency.optional || feature_controlled.contains(dependency.name.as_str());
-        if conditional && !enabled.contains(dependency.name.as_str()) {
+    for (index, dependency) in manifest.dependencies.iter().enumerate() {
+        if dependency.optional && !enabled.contains(dependency.name.as_str()) {
             continue;
         }
-        active.push(dependency.clone());
+        let origin = dependency_origins
+            .get(index)
+            .map(String::as_str)
+            .unwrap_or("this program");
+        active.push((dependency.clone(), origin.to_string()));
+    }
+    if include_dev {
+        for (index, dependency) in manifest.dev_dependencies.iter().enumerate() {
+            if dependency.optional && !enabled.contains(dependency.name.as_str()) {
+                continue;
+            }
+            let origin = dev_dependency_origins
+                .get(index)
+                .map(String::as_str)
+                .unwrap_or("this program");
+            active.push((dependency.clone(), origin.to_string()));
+        }
     }
     Ok(active)
 }
@@ -1520,15 +1630,25 @@ fn resolve_with_language_checks(
         )?;
     }
 
+    let pending: VecDeque<(Dependency, String, usize)> =
+        active_dependencies(manifest, include_dev, features)?
+            .into_iter()
+            .map(|dependency| {
+                let required_by = format!("this program line {}", dependency.line);
+                (dependency, required_by, 1)
+            })
+            .collect();
+    resolve_pending(registry, check_module_language, pending)
+}
+
+/// Resolves a prepared queue of dependencies, settling each module and pulling
+/// in the dependencies its own manifest brings.
+fn resolve_pending(
+    registry: &impl Registry,
+    check_module_language: bool,
+    mut pending: VecDeque<(Dependency, String, usize)>,
+) -> Result<Resolution> {
     let mut resolution = Resolution::default();
-    let mut pending: VecDeque<(Dependency, String, usize)> = active_dependencies(
-        manifest,
-        include_dev,
-        features,
-    )?
-    .into_iter()
-    .map(|dependency| (dependency, "this program".to_string(), 1))
-    .collect();
     let mut steps = 0usize;
 
     while let Some((dependency, required_by, depth)) = pending.pop_front() {
@@ -1611,10 +1731,8 @@ fn resolve_with_language_checks(
                                 Span::unknown(),
                             ));
                         }
-                        let versions: Vec<String> = available
-                            .iter()
-                            .map(Version::to_string)
-                            .collect();
+                        let versions: Vec<String> =
+                            available.iter().map(Version::to_string).collect();
                         return Err(Error::Runtime(
                             format!(
                                 "Cannot resolve dependency '{}' at requirement {}: no published \
@@ -1714,7 +1832,8 @@ fn resolve_with_language_checks(
                 )?;
             }
             for dependency in active_dependencies(&module_manifest, false, &[])? {
-                pending.push_back((dependency, label.clone(), depth + 1));
+                let required_by = format!("{label} line {}", dependency.line);
+                pending.push_back((dependency, required_by, depth + 1));
             }
             resolved.manifest = Some(module_manifest);
         }
@@ -2218,8 +2337,21 @@ fn resolve_in_with_language(
         check_module_language,
         false,
         &[],
-        true,
+        LockfileBehavior::Write,
     )
+}
+
+/// What a resolve may do with `redblue.lock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockfileBehavior {
+    /// Touch no lockfile at all.
+    Ignore,
+    /// Validate the production resolution against the existing lockfile without
+    /// writing or replacing it. Test pins need this: they resolve dev-only
+    /// dependencies beside production, but the lock records production only.
+    CheckProduction,
+    /// Validate the lockfile against the resolution and rewrite it if stale.
+    Write,
 }
 
 fn resolve_in_with_mode(
@@ -2228,7 +2360,7 @@ fn resolve_in_with_mode(
     check_module_language: bool,
     include_dev: bool,
     features: &[String],
-    write: bool,
+    lockfile: LockfileBehavior,
 ) -> Result<Resolution> {
     let Some(manifest) = manifest_in(root)? else {
         return Ok(Resolution::default());
@@ -2255,9 +2387,40 @@ fn resolve_in_with_mode(
             features,
         )?
     };
-    if write {
-        check_lockfile(root, &resolution)?;
-        write_lockfile(root, &resolution)?;
+    match lockfile {
+        LockfileBehavior::Ignore => {}
+        LockfileBehavior::CheckProduction => {
+            let production = if include_dev {
+                if manifest.workspace.is_some() {
+                    resolve_workspace_with_options(
+                        root,
+                        &manifest,
+                        &registry,
+                        check_program_language,
+                        check_module_language,
+                        false,
+                        features,
+                    )?
+                } else {
+                    resolve_with_language_checks(
+                        &manifest,
+                        &registry,
+                        check_program_language,
+                        check_module_language,
+                        Some(root),
+                        false,
+                        features,
+                    )?
+                }
+            } else {
+                resolution.clone()
+            };
+            check_lockfile(root, &production)?;
+        }
+        LockfileBehavior::Write => {
+            check_lockfile(root, &resolution)?;
+            write_lockfile(root, &resolution)?;
+        }
     }
     Ok(resolution)
 }
@@ -2270,10 +2433,7 @@ pub fn resolve_workspace(root: &Path) -> Result<Resolution> {
 
 /// Resolves the workspace at `root` with `features` selected across its
 /// members.
-pub fn resolve_workspace_with_features(
-    root: &Path,
-    features: &[String],
-) -> Result<Resolution> {
+pub fn resolve_workspace_with_features(root: &Path, features: &[String]) -> Result<Resolution> {
     let Some(manifest) = manifest_in(root)? else {
         return Ok(Resolution::default());
     };
@@ -2288,7 +2448,7 @@ pub fn resolve_workspace_with_features(
         ));
     }
     let _ = manifest;
-    resolve_in_with_mode(root, true, true, false, features, true)
+    resolve_in_with_mode(root, true, true, false, features, LockfileBehavior::Write)
 }
 
 /// Resolves a workspace root and its members with the chosen options.
@@ -2301,8 +2461,19 @@ fn resolve_workspace_with_options(
     include_dev: bool,
     features: &[String],
 ) -> Result<Resolution> {
+    if check_program_language {
+        check_language_support(
+            manifest,
+            "this program",
+            manifest.version.as_ref(),
+            Some(root),
+        )?;
+    }
     let members = workspace_member_manifests(root, manifest)?;
     let mut combined = manifest.clone();
+    let mut dependency_origins = vec!["this program".to_string(); manifest.dependencies.len()];
+    let mut dev_dependency_origins =
+        vec!["this program".to_string(); manifest.dev_dependencies.len()];
     for (label, member_manifest, member_root) in members {
         if check_program_language {
             check_language_support(
@@ -2312,21 +2483,37 @@ fn resolve_workspace_with_options(
                 Some(&member_root),
             )?;
         }
+        let origin = format!("workspace member '{label}'");
+        let dependency_count = member_manifest.dependencies.len();
         combined.dependencies.extend(member_manifest.dependencies);
-        combined.dev_dependencies.extend(member_manifest.dev_dependencies);
+        dependency_origins.extend(std::iter::repeat_n(origin.clone(), dependency_count));
+        let dev_dependency_count = member_manifest.dev_dependencies.len();
+        combined
+            .dev_dependencies
+            .extend(member_manifest.dev_dependencies);
+        dev_dependency_origins.extend(std::iter::repeat_n(origin, dev_dependency_count));
         for (name, dependencies) in member_manifest.features {
-            combined.features.entry(name).or_insert(dependencies);
+            combined
+                .features
+                .entry(name)
+                .or_default()
+                .extend(dependencies);
         }
     }
-    resolve_with_language_checks(
+    let pending: VecDeque<(Dependency, String, usize)> = active_dependency_entries(
         &combined,
-        registry,
-        false,
-        check_module_language,
-        Some(root),
         include_dev,
         features,
-    )
+        &dependency_origins,
+        &dev_dependency_origins,
+    )?
+    .into_iter()
+    .map(|(dependency, origin)| {
+        let required_by = format!("{origin} line {}", dependency.line);
+        (dependency, required_by, 1)
+    })
+    .collect();
+    resolve_pending(registry, check_module_language, pending)
 }
 
 /// Reads and validates each workspace member's manifest.
@@ -2423,7 +2610,7 @@ fn workspace_member_manifests(
 /// beside it, which is what `cargo check` does with a `Cargo.lock` and is still
 /// a write a reader of `lint` did not ask for.
 pub fn resolve_without_writing(root: &Path) -> Result<Resolution> {
-    resolve_in_with_mode(root, true, true, false, &[], false)
+    resolve_in_with_mode(root, true, true, false, &[], LockfileBehavior::Ignore)
 }
 
 /// Resolves what the program in `root` depends on for a pass that only asks
@@ -2440,7 +2627,7 @@ pub fn resolve_without_writing(root: &Path) -> Result<Resolution> {
 /// can catch it. A pin nothing publishes is still refused here, because the
 /// analyzer has no names to bind for it either way.
 pub fn resolve_for_reading(root: &Path) -> Result<Resolution> {
-    resolve_in_with_mode(root, true, false, false, &[], false)
+    resolve_in_with_mode(root, true, false, false, &[], LockfileBehavior::Ignore)
 }
 
 /// Refuses a lockfile that says something other than what this resolve found.
@@ -2694,7 +2881,8 @@ impl Pins {
     }
 
     /// The pins of a test suite in `root`: `dev-dependency` entries are
-    /// resolved, but no production lockfile is written for the test-only graph.
+    /// resolved, and the production resolution is validated against
+    /// `redblue.lock`, but no lockfile is written for the test-only graph.
     pub fn for_test(root: &Path) -> Pins {
         Pins::in_dir_with(root, false, true, true, Vec::new(), true)
     }
@@ -2718,7 +2906,8 @@ impl Pins {
     }
 
     /// The read-only pins a test analyzer uses: dev-dependencies are visible,
-    /// nothing is written, and module ranges stay deferred to the runtime.
+    /// the production lockfile is validated, nothing is written, and module
+    /// ranges stay deferred to the runtime.
     pub fn for_test_reading(root: &Path, features: &[String]) -> Pins {
         Pins::in_dir_with(root, false, true, true, features.to_vec(), false)
     }
@@ -2802,13 +2991,20 @@ impl Pins {
         }
         self.loaded = true;
         self.failure = None;
+        let lockfile = if self.writing {
+            LockfileBehavior::Write
+        } else if self.include_dev {
+            LockfileBehavior::CheckProduction
+        } else {
+            LockfileBehavior::Ignore
+        };
         let outcome = resolve_in_with_mode(
             &self.root,
             self.check_program_language,
             false,
             self.include_dev,
             &self.features,
-            self.writing,
+            lockfile,
         );
         match outcome {
             Ok(resolution) => self.resolution = resolution,

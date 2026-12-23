@@ -171,6 +171,14 @@ impl RunPinMode {
     }
 }
 
+/// Options for one isolated VM run.
+struct RunOptions {
+    coverage: bool,
+    profile: crate::stdlib::StdlibProfile,
+    profiled: bool,
+    pin_mode: RunPinMode,
+}
+
 /// Runs `program` on a thread whose stack is sized for the configured call
 /// depth, and returns the VM it ran in together with the program's result.
 ///
@@ -203,10 +211,12 @@ pub fn run_isolated_in_with_profile(
         resolve_max_call_depth(),
         root,
         None,
-        false,
-        profile,
-        false,
-        RunPinMode::Production(Vec::new()),
+        RunOptions {
+            coverage: false,
+            profile,
+            profiled: false,
+            pin_mode: RunPinMode::Production(Vec::new()),
+        },
     )
 }
 
@@ -222,10 +232,12 @@ pub fn run_isolated_in_with_profile_profiled(
         resolve_max_call_depth(),
         root,
         None,
-        false,
-        profile,
-        true,
-        RunPinMode::Production(Vec::new()),
+        RunOptions {
+            coverage: false,
+            profile,
+            profiled: true,
+            pin_mode: RunPinMode::Production(Vec::new()),
+        },
     )
 }
 
@@ -271,10 +283,12 @@ pub fn run_isolated_with_depth_in_hook(
         depth,
         root,
         hook,
-        false,
-        crate::stdlib::StdlibProfile::Full,
-        false,
-        RunPinMode::Production(Vec::new()),
+        RunOptions {
+            coverage: false,
+            profile: crate::stdlib::StdlibProfile::Full,
+            profiled: false,
+            pin_mode: RunPinMode::Production(Vec::new()),
+        },
     )
 }
 
@@ -285,14 +299,17 @@ pub fn run_isolated_with_coverage(program: &Program) -> (Vm, Result<Value>) {
         resolve_max_call_depth(),
         std::path::Path::new("."),
         None,
-        true,
-        crate::stdlib::StdlibProfile::Full,
-        false,
-        RunPinMode::Production(Vec::new()),
+        RunOptions {
+            coverage: true,
+            profile: crate::stdlib::StdlibProfile::Full,
+            profiled: false,
+            pin_mode: RunPinMode::Production(Vec::new()),
+        },
     )
 }
 
-/// Runs an isolated program with `features` selected for production pins.
+/// Runs an isolated program against `root` with `features` selected for its
+/// production dependency resolution.
 pub fn run_isolated_in_with_features(
     program: &Program,
     root: &std::path::Path,
@@ -303,10 +320,12 @@ pub fn run_isolated_in_with_features(
         resolve_max_call_depth(),
         root,
         None,
-        false,
-        crate::stdlib::StdlibProfile::Full,
-        false,
-        RunPinMode::Production(features.to_vec()),
+        RunOptions {
+            coverage: false,
+            profile: crate::stdlib::StdlibProfile::Full,
+            profiled: false,
+            pin_mode: RunPinMode::Production(features.to_vec()),
+        },
     )
 }
 
@@ -323,10 +342,12 @@ pub fn run_isolated_in_for_test_with_features(
         resolve_max_call_depth(),
         root,
         None,
-        coverage,
-        crate::stdlib::StdlibProfile::Full,
-        false,
-        RunPinMode::Test(features.to_vec()),
+        RunOptions {
+            coverage,
+            profile: crate::stdlib::StdlibProfile::Full,
+            profiled: false,
+            pin_mode: RunPinMode::Test(features.to_vec()),
+        },
     )
 }
 
@@ -335,17 +356,31 @@ fn run_isolated_with_depth_in_hook_coverage(
     depth: usize,
     root: &std::path::Path,
     hook: Option<DebugHook>,
-    coverage: bool,
-    profile: crate::stdlib::StdlibProfile,
-    profiled: bool,
-    pin_mode: RunPinMode,
+    options: RunOptions,
 ) -> (Vm, Result<Value>) {
+    let RunOptions {
+        coverage,
+        profile,
+        profiled,
+        pin_mode,
+    } = options;
     let limit = depth.max(1);
     let root = root.to_path_buf();
 
     #[cfg(target_arch = "wasm32")]
     {
-        return run_without_a_sized_thread(program, limit, root, hook, coverage, profile, profiled);
+        return run_without_a_sized_thread(
+            program,
+            limit,
+            root,
+            hook,
+            RunOptions {
+                coverage,
+                profile,
+                profiled,
+                pin_mode,
+            },
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -382,7 +417,16 @@ fn run_isolated_with_depth_in_hook_coverage(
             Ok(handle) => handle.join(),
             Err(_) => {
                 return run_without_a_sized_thread(
-                    program, limit, root, None, coverage, profile, profiled, pin_mode,
+                    program,
+                    limit,
+                    root,
+                    None,
+                    RunOptions {
+                        coverage,
+                        profile,
+                        profiled,
+                        pin_mode,
+                    },
                 )
             }
         };
@@ -422,11 +466,14 @@ fn run_without_a_sized_thread(
     limit: usize,
     root: std::path::PathBuf,
     hook: Option<DebugHook>,
-    coverage: bool,
-    profile: crate::stdlib::StdlibProfile,
-    profiled: bool,
-    pin_mode: RunPinMode,
+    options: RunOptions,
 ) -> (Vm, Result<Value>) {
+    let RunOptions {
+        coverage,
+        profile,
+        profiled,
+        pin_mode,
+    } = options;
     #[cfg(target_arch = "wasm32")]
     {
         let _ = limit;

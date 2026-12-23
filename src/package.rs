@@ -796,20 +796,27 @@ fn parse_requirement_arg(text: &str) -> Result<Requirement> {
             Span::unknown(),
         ));
     }
-    if trimmed == "*" {
-        return Ok(Requirement::Any);
+    if !matches!(
+        trimmed.as_bytes().first(),
+        Some(b'*' | b'^' | b'~' | b'<' | b'>' | b'=')
+    ) {
+        // The CLI positional forms `rb add Foo 1.2.3`, `rb add Foo@1.2.3` and
+        // `rb add Foo=1.2.3` name one exact version without the `=` that a
+        // manifest line requires. A malformed bare version keeps the version
+        // error rather than being reported as an unknown requirement operator.
+        return Version::parse(trimmed)
+            .map(Requirement::Exact)
+            .map_err(|error| {
+                Error::Runtime(
+                    format!(
+                        "Cannot use version '{text}' for a dependency: {}",
+                        error.message()
+                    ),
+                    Span::unknown(),
+                )
+            });
     }
-    let version_text = trimmed.strip_prefix('=').unwrap_or(trimmed);
-    let version = Version::parse(version_text).map_err(|error| {
-        Error::Runtime(
-            format!(
-                "Cannot use version '{text}' for a dependency: {}",
-                error.message()
-            ),
-            Span::unknown(),
-        )
-    })?;
-    Ok(Requirement::Exact(version))
+    Requirement::parse(trimmed)
 }
 
 fn parse_package_spec(command: &str, positionals: &[String]) -> Result<(String, Requirement)> {
