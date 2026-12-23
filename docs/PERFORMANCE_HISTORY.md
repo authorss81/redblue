@@ -671,3 +671,47 @@ When executing any optimization phase, the agent must adhere to the following pr
       }
   }
   ```
+
+### Phase 187: Escape Analysis & Scalar Replacement (SRA)
+* **Optimization Mechanism**: `src/bytecode/sra.rs` analyzes each bytecode block
+  at frame creation for a binding assigned one record literal whose only uses
+  are reads and writes of fields the literal initially has. It emits per-program
+  counter offsets, not new instructions: the VM intercepts the literal's key
+  pushes, `BUILD_RECORD`, `STORE`, and paired `LOAD`/`LOAD_PROPERTY` or
+  `SET_PROPERTY` sites, storing field values in per-frame scalar slots instead
+  of allocating a `Fields` map and record handle each time the literal runs.
+  Escaping uses (return, list/alias storage, closure mention in any branch,
+  unknown/added fields, calls/other blocks) disable the plan and fall back to
+  heap records. A property access inside a loop that does not also contain the
+  literal also stays on the heap, so long-lived records keep their inline-cache
+  fast path. Active records are materialized into the binding target resolved
+  at their skipped `STORE` when the frame finishes, fails, or is unwound; a
+  candidate whose `STORE` resolves to a local target (including a module-local
+  scope or a `for each` turn variable) materializes there and stays inactive.
+  Plans also reject loop `exit` offsets that would land on a planned action,
+  because `break` transfers to them indirectly without encoding them as
+  operands (`top` and `while` exits are already covered as encoded jump
+  targets); loop discovery is shared between the VM and analysis through
+  `format::loop_sites`. Any candidate name rebound later in the block
+  (including by a `for each` turn variable) is rejected by analysis and stays
+  on heap records.
+* **Hardware**: AMD EPYC 7763 (4 vCPU visible), Linux 7.0.0-1024-azure, x86_64,
+  `rustc 1.100.1`, debug test binary.
+* **Same-machine allocation control**: counting global allocator around
+  `BytecodeVm::run` for a 200-turn loop (`tests/phase_187_escape_test.rs`):
+  the plain loop allocated 2,839 times; the scalar-replaced record loop
+  allocated 2,868 times (delta +29, one-time frame plan/materialization).
+  Before the change the reproduction recorded 6,673 allocations for the same
+  record loop versus 2,837 for the plain loop (delta +3,836, about 19.2 per
+  turn). Per-turn record allocation overhead is removed; the remaining +29 is
+  a constant one-run setup cost over 200 turns.
+* **Bytecode fixed point**: the analysis only plans over existing instructions
+  and does not modify codegen or encoded `.rbc` bytes, so serialized bytecode
+  and self-host byte-parity are unchanged.
+* **Semantic Invariant**: `tests/phase_187_escape_test.rs` (30 tests) plus 2
+  `bytecode::sra` unit tests and 1 `bytecode::vm` store-target unit test, with
+  `cargo test --lib` (1001 passed), are green; escaping records, duplicate
+  keys, allocation-counted field-write interception, materialization, unicode,
+  nested records, break/skip with active scalars, multi-candidate
+  materialization, imported-module local-target binding, and runtime failures
+  preserve existing record semantics.

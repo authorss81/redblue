@@ -295,6 +295,110 @@ impl Drop for Block {
     }
 }
 
+/// A loop in a block, located from its backward jump.
+#[derive(Clone, Copy)]
+pub(crate) struct LoopSite {
+    /// The instruction the loop jumps back to.
+    pub(crate) top: u32,
+    /// The `JUMP` that jumps back to it.
+    pub(crate) back_edge: u32,
+    /// Where the loop is left when the body is finished or `break` runs.
+    pub(crate) exit: u32,
+    /// Whether the loop draws its values from a sequence rather than
+    /// re-evaluating a condition.
+    pub(crate) iterator: bool,
+    /// What the iteration limit calls this loop.
+    pub(crate) kind: &'static str,
+}
+
+/// Every loop in `block`, found from its backward jumps.
+///
+/// Shared by the VM's loop execution and the scalar-replacement escape
+/// analysis, so both agree on every loop's `top`, `back_edge`, `exit` and kind.
+///
+/// A loop is the backward jump the compiler writes at the end of every loop
+/// body: it targets the `STORE` that binds the loop variable for `for each` and
+/// `repeat`, and the first instruction of the condition for a `while`. No other
+/// jump in the instruction set goes backwards, so that jump *is* the loop and
+/// nothing in the file has to say where one begins.
+///
+/// A `while` is told from the other three by what precedes its `top`: a
+/// `GET_ITER`, or a `GET_RANGE` whose operand count says whether it is a
+/// `repeat` count or a pair of bounds. A `while` has neither, because its `top`
+/// is its condition.
+///
+/// A `repeat ... until` reads its condition *after* its body, so the jump that
+/// ends a turn is a conditional one — the only backward `JUMP_IF_FALSE` the
+/// compiler writes. It targets the filler at the top of the loop, which is what
+/// makes that filler the loop's `top`: a turn is charged there and a `skip` goes
+/// back to it, exactly as a `while`'s turns are charged at and skipped to its
+/// condition.
+///
+/// `exit` is where the loop is left. A sequence loop runs out at the instruction
+/// after its backward jump. A `while` leaves through its own `JUMP_IF_FALSE`, so
+/// that is the instruction sought: the one in the loop's body that jumps past the
+/// backward jump. A post-test loop leaves by falling past its own, so it ends
+/// there like a sequence loop does.
+pub(crate) fn loop_sites(block: &Block) -> Vec<LoopSite> {
+    let mut sites = Vec::new();
+    for (index, instruction) in block.code.iter().enumerate() {
+        if instruction.arg as usize >= index {
+            continue;
+        }
+        match instruction.opcode {
+            Opcode::Jump => {}
+            Opcode::JumpIfFalse => {
+                sites.push(LoopSite {
+                    top: instruction.arg,
+                    back_edge: index as u32,
+                    exit: index as u32 + 1,
+                    iterator: false,
+                    kind: "repeat",
+                });
+                continue;
+            }
+            _ => continue,
+        }
+        let top = instruction.arg;
+        let back_edge = index as u32;
+        let (iterator, kind) = match top
+            .checked_sub(1)
+            .and_then(|at| block.code.get(at as usize))
+        {
+            Some(previous) if previous.opcode == Opcode::GetIter => (true, "for each"),
+            Some(previous) if previous.opcode == Opcode::GetRange => {
+                if previous.aux == 1 {
+                    (true, "repeat")
+                } else {
+                    (true, "for each from")
+                }
+            }
+            _ => (false, "while"),
+        };
+        let exit = if iterator {
+            back_edge + 1
+        } else {
+            (top as usize..index)
+                .find(|at| {
+                    block.code[*at].opcode == Opcode::JumpIfFalse && block.code[*at].arg > back_edge
+                })
+                .map(|at| block.code[at].arg)
+                // A `while` whose body cannot leave of its own accord — an empty
+                // body — has no exit jump, so the end of the loop is the
+                // instruction after the backward jump.
+                .unwrap_or(back_edge + 1)
+        };
+        sites.push(LoopSite {
+            top,
+            back_edge,
+            exit,
+            iterator,
+            kind,
+        });
+    }
+    sites
+}
+
 impl Chunk {
     /// Compiles Redblue source to bytecode.
     ///
