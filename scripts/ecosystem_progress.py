@@ -1239,6 +1239,23 @@ def main() -> int:
     rbops_completed = [r for r in runs_map["rbops"]["grouped"].get("rbops", []) if r.get("status") == "completed"][:3]
     if rbops_completed and all(r.get("conclusion") != "success" for r in rbops_completed):
         regressions_detected.append(f"rbops pipeline stalled: latest {len(rbops_completed)} completed rbops runs did not succeed ({[r.get('conclusion') for r in rbops_completed]})")
+    rbops_review_quota_loop: list[int] = []
+    rbops_non_ok = [r for r in rbops_completed if r.get("conclusion") != "success"]
+    if len(rbops_non_ok) >= 2:
+        for _r in rbops_non_ok:
+            _rid = _r.get("id")
+            if not _rid:
+                continue
+            try:
+                _rlog = run(["gh", "run", "view", str(_rid), "-R", "authorss81/rbops", "--log"])
+            except Exception:
+                _rlog = ""
+            if _rlog and re.search(r"REVIEW/FIX ROUND|role: review|cmd_review", _rlog) and re.search(r"quota/rate limit|rate limit|429|exhausted", _rlog, re.I):
+                rbops_review_quota_loop.append(_rid)
+    if len(rbops_review_quota_loop) >= 2:
+        regressions_detected.append(
+            f"rbops review->quota->review loop detected in runs {rbops_review_quota_loop} — port .rbops_wip_review state persistence to authorss81/rbops"
+        )
     failed_nightlies = []
     for k in ("rb_packages_ops", "rb_apps_ops", "rbos_ops", "rean_ops"):
         nr = next((r for r in runs_map[k]["grouped"].get("Nightly Resumable Ecosystem Sweep", []) if r.get("status") == "completed"), None)
@@ -1314,6 +1331,7 @@ def main() -> int:
             "redblue_latest_ci": rb_ci_latest,
             "latest_release": rel_info,
             "failed_nightly_sweeps": failed_nightlies,
+            "rbops_review_quota_loop_runs": rbops_review_quota_loop,
         },
         "live_activity": {
             "rb_packages": pkgs_ph.get("active_work", []),
