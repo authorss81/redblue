@@ -31,6 +31,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | **177** | *Direct Threaded Dispatch VM* | Bytecode interpreter dispatch loop overhead | *Pending S17* | *Pending S17* | Target: $\ge 2.2\times$ | Target: $+55.0\%$ | Instruction trace equivalence |
 | **178** | *Cranelift Native JIT Machine Codegen*| Full native execution of hot loops & functions | *Pending S17* | *Pending S17* | Target: $\ge 15.0\times$ | Target: $+93.3\%$ | Fixed-point bootstrap identical |
 | **189** | *Contiguous In-Place Matrix Kernels (AVX2 + scalar fallback)* | Elementwise `matrix.add`/`scale` at 1M, 100k and 1k elements; tiny `matrix.matmul` | 1M: add 787.686 µs, scale 510.475 µs; 100k: add 49.923 µs, scale 20.163 µs | 1M: add 542.68 µs, scale 272.0 µs; 100k: add 17.282 µs, scale 13.783 µs | **$1.45\times$ add / $1.88\times$ scale (1M); $2.89\times$ / $1.46\times$ (100k); $2.85\times$ / $2.55\times$ (1k); dot $1.18\text{–}3.07\times$ at ≤4x4** | add **+31.1%**, scale **+46.7%** at 1M; large dot kept on `ndarray` (dense kernel was $0.236\times$) | Same scalar answers within `1e-12`; NaN/empty/overflow/malformed tests green; large matmul unchanged on matrixmultiply dgemm |
+| **191** | *Hot-Loop Profiling Counters & Verified SSA/IR Lowering Skeleton* | 300,000-iteration `while` loop through `BytecodeVm` (debug build, same machine) | 2.827 s (**same post-phase build with profiling disabled — profiling baseline, not a pre-change build**) | 2.837 s counters on / 2.843 s with one lowering | **Not a speedup — overhead vs same-build profiling-off baseline: $0.997\times$ / $0.995\times$** | counters **−0.35%**, with lowering **−0.55%** (overhead); off mode 0.00% | Observable output (`total`) unchanged; `loop_sites`/lowering verified before return; profiling-off mode skips all counter work |
 
 ### 2b. Representation Size Ladder (memory, not wall-clock)
 
@@ -715,3 +716,41 @@ When executing any optimization phase, the agent must adhere to the following pr
   nested records, break/skip with active scalars, multi-candidate
   materialization, imported-module local-target binding, and runtime failures
   preserve existing record semantics.
+
+### Phase 191: Hot-Loop Profiling Counters & Verified SSA/IR Lowering Skeleton
+* **Optimization Mechanism**:
+  Adds per-chunk invocation, per-block invocation and per-loop backedge
+  counters used to trigger the verified SSA/IR lowering skeleton once a loop
+  reaches its configurable threshold (default 1,000). This is a profiling
+  prerequisite rather than a runtime speedup; `with_hot_loop_profiling(false)`
+  / `set_hot_loop_profiling(false)` skips all counter work on the interpreter's
+  hot path for callers that do not need profiles.
+* **Hardware**: GitHub Actions runner — AMD EPYC 7763 64-Core Processor
+  (4 vCPU), Linux 7.0.0-1024-azure x86_64, Ubuntu 26.04.1 LTS,
+  `rustc 1.100.1`, debug test profile (same machine, back-to-back medians).
+* **Measured Timings (5-run median, same program)**:
+  All three figures come from the **same post-phase build**. The "profiling
+  off" figure is that build's profiling-disabled mode (`with_hot_loop_profiling(false)`),
+  used as the overhead baseline; it is **not** a pre-phase build measurement.
+  300,000-iteration `while` loop (`set total to total + i`) through
+  `BytecodeVm`:
+  * Profiling off (same-build baseline): `2.827217964 s`
+  * Counters on, lowering disabled (`threshold = 0`): `2.837142407 s`
+    (0.35% overhead; $0.9965\times$ relative to the profiling-off mode)
+  * Profiling on with one lowering (`threshold = 1`): `2.842876046 s`
+    (0.55% overhead; $0.9949\times$ relative to the profiling-off mode)
+* **Interpretation**: Phase 191 adds profiling counters and the lowering
+  skeleton; it is **not** a speedup phase. The figures above measure the
+  enabling overhead, and profiling-off mode removes all counter work from the
+  interpreter hot path.
+* **Invariant**: Both paths produce `say total` = `44999850000`; the lowered
+  block is verified via `verify_function` before its summary is recorded;
+  profiling-off mode records zero chunk/block profiles and zero lowerings.
+* **Reproduction**: the checked-in example
+  `examples/phase_191_hot_loop_overhead.rs` imports
+  `redblue::compile_source` and `redblue::bytecode::vm::BytecodeVm`, times
+  five runs each with `BytecodeVm::with_hot_loop_profiling(false)`
+  (threshold 1), `with_hot_loop_profiling(true)` (threshold 0) and
+  `with_hot_loop_profiling(true)` (threshold 1), and prints the medians plus
+  overhead percentages. Run it with
+  `cargo run --example phase_191_hot_loop_overhead`.
