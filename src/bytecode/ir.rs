@@ -781,7 +781,11 @@ fn block_edges(
     Ok(edges)
 }
 
-fn stack_effect(instruction: Instruction, is_loop_top: bool) -> Result<(usize, usize), LowerError> {
+fn stack_effect(
+    instruction: Instruction,
+    is_loop_top: bool,
+    offset: u32,
+) -> Result<(usize, usize), LowerError> {
     let opcode = instruction.opcode;
     match opcode {
         Opcode::Nop | Opcode::Drop => Ok((0, 0)),
@@ -815,7 +819,7 @@ fn stack_effect(instruction: Instruction, is_loop_top: bool) -> Result<(usize, u
         Opcode::GetRange => Ok((instruction.aux as usize, 0)),
         Opcode::Jump => Ok((0, 0)),
         Opcode::JumpIfFalse | Opcode::Return => Ok((1, 0)),
-        _ => Err(LowerError::UnsupportedOpcode { offset: 0, opcode }),
+        _ => Err(LowerError::UnsupportedOpcode { offset, opcode }),
     }
 }
 
@@ -839,7 +843,7 @@ fn stack_depths(
         };
         for offset in start..end {
             let instruction = code[offset];
-            let (pop, push) = stack_effect(instruction, loop_tops[offset])?;
+            let (pop, push) = stack_effect(instruction, loop_tops[offset], offset as u32)?;
             if depth < pop {
                 return Err(LowerError::StackUnderflow {
                     offset: offset as u32,
