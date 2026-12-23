@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 use crate::error::{Error, Result, Span};
 use crate::manifest::{
     self, check_lockfile, check_lockfile_remaining, parse_lockfile, Dependency, DirRegistry,
-    Manifest, Registry, Requirement, Resolution, ResolvedModule, Version, LOCKFILE, MANIFEST_FILE,
+    LockedModule, Manifest, Registry, Requirement, Resolution, ResolvedModule, Version, LOCKFILE,
+    MANIFEST_FILE,
 };
 use crate::project::find_project_root;
+use crate::registry::RemoteRegistry;
 
 /// The commands this module owns, in the order the package help lists them.
 pub const COMMANDS: &[&str] = &[
@@ -48,6 +50,12 @@ pub fn help_text() -> String {
     out.push_str(
         "  --cache <dir>                Content-addressed cache directory (default: ~/.rb/cache)\n",
     );
+    out.push_str(
+        "  --offline                    Resolve only from the local cache; never touch the network\n",
+    );
+    out.push_str(
+        "  --frozen                     Require redblue.lock to match exactly; implies --offline\n",
+    );
     out.push_str("  --help                       Show this help\n");
     out
 }
@@ -56,6 +64,8 @@ pub fn help_text() -> String {
 struct Options {
     registry: Option<PathBuf>,
     cache: Option<PathBuf>,
+    offline: bool,
+    frozen: bool,
     help: bool,
     positionals: Vec<String>,
 }
@@ -109,6 +119,16 @@ fn parse_options(command: &str, rest: &[String]) -> Result<Options> {
         }
         if token == "--help" || token == "-h" {
             options.help = true;
+            index += 1;
+            continue;
+        }
+        if token == "--offline" {
+            options.offline = true;
+            index += 1;
+            continue;
+        }
+        if token == "--frozen" {
+            options.frozen = true;
             index += 1;
             continue;
         }
@@ -194,7 +214,12 @@ fn env_path(keys: &[&str]) -> Option<PathBuf> {
     None
 }
 
-fn registry_root(project: Option<&Path>, options: &Options) -> Result<PathBuf> {
+enum RegistryLocation {
+    Directory(PathBuf),
+    Remote(String),
+}
+
+fn registry_location(project: Option<&Path>, options: &Options) -> Result<RegistryLocation> {
     let root = options
         .registry
         .clone()
@@ -206,6 +231,18 @@ fn registry_root(project: Option<&Path>, options: &Options) -> Result<PathBuf> {
                     .to_string(),
             )
         })?;
+    let text = root.to_string_lossy();
+    if text.starts_with("https://") || text.starts_with("http://") {
+        return Ok(RegistryLocation::Remote(text.into_owned()));
+    }
+    if text.contains("://") {
+        return Err(Error::Runtime(
+            format!(
+                "Registry URL '{text}' is unsupported: use https:// (or http:// for a local                  mirror or test server)"
+            ),
+            Span::unknown(),
+        ));
+    }
     let metadata = fs::metadata(&root).map_err(|error| {
         Error::Io(format!(
             "Registry directory '{}' cannot be read: {error}",
@@ -218,12 +255,239 @@ fn registry_root(project: Option<&Path>, options: &Options) -> Result<PathBuf> {
             root.display()
         )));
     }
-    Ok(root)
+    Ok(RegistryLocation::Directory(root))
+}
+
+fn registry_root(project: Option<&Path>, options: &Options) -> Result<PathBuf> {
+    match registry_location(project, options)? {
+        RegistryLocation::Directory(root) => Ok(root),
+        RegistryLocation::Remote(url) => Err(Error::Runtime(
+            format!("This command needs a local registry directory, not the remote URL '{url}'"),
+            Span::unknown(),
+        )),
+    }
+}
+
+enum CliRegistry {
+    Directory {
+        registry: DirRegistry,
+        is_project: bool,
+    },
+    Remote(Box<RemoteRegistry>),
+}
+
+impl CliRegistry {
+    fn is_project(&self) -> bool {
+        match self {
+            CliRegistry::Directory { is_project, .. } => *is_project,
+            CliRegistry::Remote(_) => false,
+        }
+    }
+}
+
+impl Registry for CliRegistry {
+    fn versions(&self, name: &str) -> Vec<Version> {
+        match self {
+            CliRegistry::Directory { registry, .. } => registry.versions(name),
+            CliRegistry::Remote(registry) => registry.versions(name),
+        }
+    }
+
+    fn module_path(&self, name: &str, version: &Version) -> Option<String> {
+        match self {
+            CliRegistry::Directory { registry, .. } => registry.module_path(name, version),
+            CliRegistry::Remote(registry) => registry.module_path(name, version),
+        }
+    }
+
+    fn module_manifest(&self, name: &str, version: &Version) -> Option<String> {
+        match self {
+            CliRegistry::Directory { registry, .. } => registry.module_manifest(name, version),
+            CliRegistry::Remote(registry) => registry.module_manifest(name, version),
+        }
+    }
+
+    fn module_contents(&self, name: &str, version: &Version) -> Option<Vec<u8>> {
+        match self {
+            CliRegistry::Directory { registry, .. } => registry.module_contents(name, version),
+            CliRegistry::Remote(registry) => registry.module_contents(name, version),
+        }
+    }
+
+    fn malformed_versions(&self, name: &str) -> Vec<String> {
+        match self {
+            CliRegistry::Directory { registry, .. } => registry.malformed_versions(name),
+            CliRegistry::Remote(registry) => registry.malformed_versions(name),
+        }
+    }
+
+    fn registry_error(&self) -> Option<Error> {
+        match self {
+            CliRegistry::Directory { .. } => None,
+            CliRegistry::Remote(registry) => registry.registry_error(),
+        }
+    }
+}
+
+fn build_registry(
+    project: Option<&Path>,
+    cache_base: &Path,
+    locked: &[LockedModule],
+    options: &Options,
+) -> Result<CliRegistry> {
+    match registry_location(project, options)? {
+        RegistryLocation::Directory(path) => {
+            let is_project = project
+                .map(|project| same_directory(&path, project))
+                .unwrap_or(false);
+            Ok(CliRegistry::Directory {
+                registry: DirRegistry::new(path),
+                is_project,
+            })
+        }
+        RegistryLocation::Remote(url) => {
+            let cache = cache_root(cache_base, options)?;
+            let offline = options.offline || options.frozen;
+            let registry = RemoteRegistry::new(url, cache, offline)?;
+            registry.set_locked_modules(locked);
+            Ok(CliRegistry::Remote(Box::new(registry)))
+        }
+    }
+}
+
+fn read_locked_modules(root: &Path) -> Result<Vec<LockedModule>> {
+    let path = root.join(LOCKFILE);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(Error::Io(format!(
+                "Cannot read '{}': {error}",
+                path.display()
+            )))
+        }
+    };
+    let modules = parse_lockfile(&text)?;
+    let mut seen = BTreeSet::new();
+    for module in &modules {
+        if !seen.insert(module.name.clone()) {
+            return Err(Error::Runtime(
+                format!(
+                    "{LOCKFILE}: module '{}' is locked more than once; one module has one pin",
+                    module.name
+                ),
+                Span::unknown(),
+            ));
+        }
+    }
+    Ok(modules)
+}
+
+fn pins_from_locked(modules: &[LockedModule]) -> BTreeMap<String, Version> {
+    modules
+        .iter()
+        .map(|module| (module.name.clone(), module.version))
+        .collect()
+}
+
+/// Refuses a manifest/lock disagreement before `--frozen` resolves anything.
+///
+/// The full byte-for-byte lock check still runs after resolution. This earlier
+/// check catches the common drift a user creates by editing the manifest or
+/// lock without touching the registry, so `--frozen` names itself and never
+/// reaches for the network merely to discover that the two files disagree.
+fn check_frozen_manifest_pins(
+    manifest: &Manifest,
+    locked: &[LockedModule],
+    action: &str,
+) -> Result<()> {
+    for dependency in &manifest.dependencies {
+        let Some(entry) = locked.iter().find(|module| module.name == dependency.name) else {
+            return Err(Error::Runtime(
+                format!(
+                    "Cannot honour --frozen: {MANIFEST_FILE} declares dependency '{}' but \
+                     {LOCKFILE} has no entry for it ({action} refused because the manifest \
+                     and lock have drifted)",
+                    dependency.name
+                ),
+                Span::unknown(),
+            ));
+        };
+        if let Requirement::Exact(required) = dependency.requirement {
+            if required != entry.version {
+                return Err(Error::Runtime(
+                    format!(
+                        "Cannot honour --frozen: {MANIFEST_FILE} pins '{}' to {required}, but \
+                         {LOCKFILE} records {}. The manifest and lock have drifted",
+                        dependency.name, entry.version
+                    ),
+                    Span::unknown(),
+                ));
+            }
+        }
+    }
+    if manifest.dependencies.is_empty() && !locked.is_empty() {
+        return Err(Error::Runtime(
+            format!(
+                "Cannot honour --frozen: {MANIFEST_FILE} declares no dependencies but {LOCKFILE} \
+                 still records {}. The manifest and lock have drifted",
+                locked.len()
+            ),
+            Span::unknown(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_frozen_lock(root: &Path, resolution: &Resolution) -> Result<()> {
+    let path = root.join(LOCKFILE);
+    let expected = resolution.lockfile();
+    let actual = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if resolution.modules().next().is_none() {
+                return Ok(());
+            }
+            return Err(Error::Runtime(
+                format!(
+                    "Cannot honour --frozen: '{}' is missing, so resolving would write a new \
+                     lockfile. Run without --frozen to create it",
+                    path.display()
+                ),
+                Span::unknown(),
+            ));
+        }
+        Err(error) => {
+            return Err(Error::Io(format!(
+                "Cannot read '{}': {error}",
+                path.display()
+            )))
+        }
+    };
+    if actual != expected {
+        return Err(Error::Runtime(
+            format!(
+                "Cannot honour --frozen: '{}' does not match this resolution and would change. \
+                 Run without --frozen (or delete the lockfile deliberately) to update it",
+                path.display()
+            ),
+            Span::unknown(),
+        ));
+    }
+    Ok(())
 }
 
 fn cache_root(project: &Path, options: &Options) -> Result<PathBuf> {
     if let Some(path) = &options.cache {
-        return Ok(path.clone());
+        if path.is_absolute() {
+            return Ok(path.clone());
+        }
+        let cwd = env::current_dir()
+            .map_err(|error| Error::Io(format!("Cannot read the working directory: {error}")))?;
+        return Ok(cwd.join(path));
+    }
+    if let Some(path) = manifest::project_cache_dir(project) {
+        return Ok(path);
     }
     if let Some(path) = env_path(&["RB_CACHE_DIR", "RB_PACKAGE_CACHE"]) {
         return Ok(path);
@@ -259,35 +523,6 @@ fn load_manifest(root: &Path) -> Result<(Manifest, String)> {
         }
     }
     Ok((manifest, text))
-}
-
-/// The versions the current `redblue.lock` pins, read before a command that
-/// should not move an already-locked package.
-fn locked_versions(root: &Path) -> Result<BTreeMap<String, Version>> {
-    let path = root.join(LOCKFILE);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => {
-            return Err(Error::Io(format!(
-                "Cannot read '{}': {error}",
-                path.display()
-            )))
-        }
-    };
-    let mut pins = BTreeMap::new();
-    for module in parse_lockfile(&text)? {
-        if pins.insert(module.name.clone(), module.version).is_some() {
-            return Err(Error::Runtime(
-                format!(
-                    "{LOCKFILE}: module '{}' is locked more than once; one module has one pin",
-                    module.name
-                ),
-                Span::unknown(),
-            ));
-        }
-    }
-    Ok(pins)
 }
 
 /// A registry view that keeps an already-locked module at its locked version.
@@ -326,11 +561,15 @@ impl<R: Registry> Registry for PinnedRegistry<'_, R> {
     fn malformed_versions(&self, name: &str) -> Vec<String> {
         self.inner.malformed_versions(name)
     }
+
+    fn registry_error(&self) -> Option<Error> {
+        self.inner.registry_error()
+    }
 }
 
-fn resolve_pinned(
+fn resolve_pinned<R: Registry>(
     manifest: &Manifest,
-    registry: &DirRegistry,
+    registry: &R,
     pins: &BTreeMap<String, Version>,
 ) -> Result<Resolution> {
     let pinned = PinnedRegistry {
@@ -518,6 +757,12 @@ impl WriteBackup {
     }
 }
 
+fn write_cache_pointer(root: &Path, cache: &Path) -> Result<bool> {
+    let path = root.join(manifest::CACHE_FILE);
+    let text = cache.to_string_lossy().replace('\\', "/");
+    write_if_changed(&path, text.as_bytes())
+}
+
 fn write_lockfile(root: &Path, resolution: &Resolution) -> Result<bool> {
     let path = root.join(LOCKFILE);
     if resolution.modules().next().is_none() {
@@ -615,14 +860,6 @@ fn parse_package_spec(command: &str, positionals: &[String]) -> Result<(String, 
     Ok((name.to_string(), requirement))
 }
 
-fn module_manifest_path(registry_root: &Path, name: &str, version: &Version) -> PathBuf {
-    registry_root
-        .join("modules")
-        .join(name)
-        .join(version.to_string())
-        .join(MANIFEST_FILE)
-}
-
 fn verify_existing_cache_file(path: &Path, bytes: &[u8], digest: &str, name: &str) -> Result<()> {
     match fs::read(path) {
         Ok(existing) => {
@@ -685,34 +922,48 @@ struct StagedModule<'a> {
 
 fn hydrate(
     project_root: &Path,
-    registry_root: &Path,
+    registry: &impl Registry,
+    registry_is_project: bool,
     resolution: &Resolution,
     cache: &Path,
 ) -> Result<()> {
-    let registry_is_project = same_directory(registry_root, project_root);
     // Read and validate every module (and its manifest) before touching the
     // cache or the project tree. A tampered cache entry must refuse the
     // command without writing anything, including cache entries for earlier
     // modules in the same resolution.
     let mut staged: Vec<StagedModule<'_>> = Vec::new();
     for module in resolution.modules() {
-        let source = registry_root.join(&module.path);
-        let bytes = fs::read(&source).map_err(|error| {
-            Error::Io(format!(
-                "Cannot read module '{}' at '{}': {error}",
-                module.name,
-                source.display()
-            ))
-        })?;
-        let source_manifest = module_manifest_path(registry_root, &module.name, &module.version);
+        if let Some(error) = registry.registry_error() {
+            return Err(error);
+        }
+        let bytes = registry
+            .module_contents(&module.name, &module.version)
+            .ok_or_else(|| {
+                registry.registry_error().unwrap_or_else(|| {
+                    Error::Io(format!(
+                        "Cannot read module '{}' at '{}'",
+                        module.name, module.path
+                    ))
+                })
+            })?;
+        if let Some(error) = registry.registry_error() {
+            return Err(error);
+        }
         let manifest_bytes = if module.manifest.is_some() {
-            Some(fs::read(&source_manifest).map_err(|error| {
-                Error::Io(format!(
-                    "Cannot read manifest '{}' for module '{}': {error}",
-                    source_manifest.display(),
-                    module.name
-                ))
-            })?)
+            let text = registry
+                .module_manifest(&module.name, &module.version)
+                .ok_or_else(|| {
+                    registry.registry_error().unwrap_or_else(|| {
+                        Error::Io(format!(
+                            "Cannot read manifest for module '{}' at '{}'",
+                            module.name, module.path
+                        ))
+                    })
+                })?;
+            if let Some(error) = registry.registry_error() {
+                return Err(error);
+            }
+            Some(text.into_bytes())
         } else {
             None
         };
@@ -841,14 +1092,50 @@ fn cmd_add(command: &str, options: &Options) -> Result<String> {
     let root = current_project_root()?;
     let (mut manifest, manifest_text) = load_manifest(&root)?;
     let (name, requirement) = parse_package_spec(command, &options.positionals)?;
-    let registry_root = registry_root(Some(&root), options)?;
-    let registry = DirRegistry::new(&registry_root);
-    let pins = locked_versions(&root)?;
+    let locked = read_locked_modules(&root)?;
+    if options.frozen {
+        check_frozen_manifest_pins(&manifest, &locked, &format!("rb {command} {name}"))?;
+        let existing_requirement = manifest
+            .dependencies
+            .iter()
+            .find(|dependency| dependency.name == name)
+            .map(|dependency| &dependency.requirement);
+        match existing_requirement {
+            None => {
+                return Err(Error::Runtime(
+                    format!(
+                        "Cannot honour --frozen: rb {command} {name} would add a dependency to \
+                         {MANIFEST_FILE} and {LOCKFILE}. Run without --frozen to add it \
+                         deliberately"
+                    ),
+                    Span::unknown(),
+                ))
+            }
+            Some(existing) if *existing != requirement => {
+                return Err(Error::Runtime(
+                    format!(
+                        "Cannot honour --frozen: '{}' is locked as {} and rb {command} {name} \
+                         asked for {}. The manifest/lock pin cannot change under --frozen",
+                        name,
+                        requirement_text(existing),
+                        requirement_text(&requirement)
+                    ),
+                    Span::unknown(),
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    let pins = pins_from_locked(&locked);
+    let registry = build_registry(Some(&root), &root, &locked, options)?;
 
     // Honour the existing lock for the graph already declared before adding a
     // new pin, so an add cannot silently re-bless changed module bytes and
     // cannot move an unrelated locked dependency to a newly published version.
     let existing_resolution = resolve_pinned(&manifest, &registry, &pins)?;
+    if options.frozen {
+        check_frozen_lock(&root, &existing_resolution)?;
+    }
     check_lockfile(&root, &existing_resolution)?;
 
     let existing_requirement = manifest
@@ -887,6 +1174,17 @@ fn cmd_add(command: &str, options: &Options) -> Result<String> {
     }
 
     let resolution = resolve_pinned(&manifest, &registry, &pins)?;
+    if options.frozen {
+        if changed {
+            return Err(Error::Runtime(
+                "Cannot honour --frozen: this command would change redblue.manifest and \
+                 redblue.lock. Run without --frozen to add the dependency deliberately"
+                    .to_string(),
+                Span::unknown(),
+            ));
+        }
+        check_frozen_lock(&root, &resolution)?;
+    }
     let cache = cache_root(&root, options)?;
     let updated_manifest = if changed {
         Some(append_manifest_line(
@@ -900,10 +1198,16 @@ fn cmd_add(command: &str, options: &Options) -> Result<String> {
     let write = (|| -> Result<()> {
         backup.snapshot_project_files(&root, &resolution)?;
         backup.snapshot(&root.join(LOCKFILE))?;
+        if options.cache.is_some() {
+            backup.snapshot(&root.join(manifest::CACHE_FILE))?;
+        }
         if updated_manifest.is_some() {
             backup.snapshot(&root.join(MANIFEST_FILE))?;
         }
-        hydrate(&root, &registry_root, &resolution, &cache)?;
+        hydrate(&root, &registry, registry.is_project(), &resolution, &cache)?;
+        if options.cache.is_some() {
+            write_cache_pointer(&root, &cache)?;
+        }
         write_lockfile(&root, &resolution)?;
         if let Some(text) = &updated_manifest {
             write_if_changed(&root.join(MANIFEST_FILE), text.as_bytes())?;
@@ -948,9 +1252,18 @@ fn cmd_remove(options: &Options) -> Result<String> {
             "Dependency {name} is not declared in {MANIFEST_FILE}; nothing to remove\n"
         ));
     };
-    let registry_root = registry_root(Some(&root), options)?;
-    let registry = DirRegistry::new(&registry_root);
-    let pins = locked_versions(&root)?;
+    if options.frozen {
+        return Err(Error::Runtime(
+            format!(
+                "Cannot honour --frozen: rb remove {name} would change redblue.manifest and \
+                 redblue.lock. Run without --frozen to remove the dependency deliberately"
+            ),
+            Span::unknown(),
+        ));
+    }
+    let locked = read_locked_modules(&root)?;
+    let pins = pins_from_locked(&locked);
+    let registry = build_registry(Some(&root), &root, &locked, options)?;
     manifest
         .dependencies
         .retain(|dependency| dependency.name.as_str() != name.as_str());
@@ -975,9 +1288,15 @@ fn cmd_remove(options: &Options) -> Result<String> {
     let write = (|| -> Result<()> {
         backup.snapshot_project_files(&root, &resolution)?;
         backup.snapshot(&root.join(LOCKFILE))?;
+        if options.cache.is_some() {
+            backup.snapshot(&root.join(manifest::CACHE_FILE))?;
+        }
         backup.snapshot(&root.join(MANIFEST_FILE))?;
         if !manifest.dependencies.is_empty() {
-            hydrate(&root, &registry_root, &resolution, &cache)?;
+            hydrate(&root, &registry, registry.is_project(), &resolution, &cache)?;
+        }
+        if options.cache.is_some() {
+            write_cache_pointer(&root, &cache)?;
         }
         write_lockfile(&root, &resolution)?;
         write_if_changed(&root.join(MANIFEST_FILE), rendered.as_bytes())?;
@@ -999,19 +1318,25 @@ fn cmd_update(options: &Options) -> Result<String> {
     }
     let root = current_project_root()?;
     let (manifest, _) = load_manifest(&root)?;
-    let mut registry_root_for_hydrate = None;
+    let mut registry_for_hydrate = None;
     let resolution = if manifest.dependencies.is_empty() {
         Resolution::default()
     } else {
-        let registry_root = registry_root(Some(&root), options)?;
-        let registry = DirRegistry::new(&registry_root);
+        let locked = read_locked_modules(&root)?;
+        if options.frozen {
+            check_frozen_manifest_pins(&manifest, &locked, "rb update")?;
+        }
+        let registry = build_registry(Some(&root), &root, &locked, options)?;
         // Update is the one command allowed to move a `*` or transitive pin
         // to a newly published version.
         let resolution = manifest::resolve(&manifest, &registry)?;
-        registry_root_for_hydrate = Some(registry_root);
+        registry_for_hydrate = Some(registry);
         resolution
     };
-    let cache = if registry_root_for_hydrate.is_some() {
+    if options.frozen {
+        check_frozen_lock(&root, &resolution)?;
+    }
+    let cache = if registry_for_hydrate.is_some() || options.cache.is_some() {
         Some(cache_root(&root, options)?)
     } else {
         None
@@ -1020,8 +1345,16 @@ fn cmd_update(options: &Options) -> Result<String> {
     let write = (|| -> Result<bool> {
         backup.snapshot(&root.join(LOCKFILE))?;
         backup.snapshot_project_files(&root, &resolution)?;
-        if let (Some(registry_root), Some(cache)) = (&registry_root_for_hydrate, &cache) {
-            hydrate(&root, registry_root, &resolution, cache)?;
+        if options.cache.is_some() {
+            backup.snapshot(&root.join(manifest::CACHE_FILE))?;
+        }
+        if let (Some(registry), Some(cache)) = (&registry_for_hydrate, &cache) {
+            hydrate(&root, registry, registry.is_project(), &resolution, cache)?;
+        }
+        if options.cache.is_some() {
+            if let Some(cache) = &cache {
+                write_cache_pointer(&root, cache)?;
+            }
         }
         write_lockfile(&root, &resolution)
     })();
@@ -1167,11 +1500,17 @@ fn cmd_tree(options: &Options) -> Result<String> {
     let resolution = if manifest.dependencies.is_empty() {
         Resolution::default()
     } else {
-        let registry_root = registry_root(Some(&root), options)?;
-        let registry = DirRegistry::new(&registry_root);
-        let pins = locked_versions(&root)?;
+        let locked = read_locked_modules(&root)?;
+        if options.frozen {
+            check_frozen_manifest_pins(&manifest, &locked, "rb tree")?;
+        }
+        let pins = pins_from_locked(&locked);
+        let registry = build_registry(Some(&root), &root, &locked, options)?;
         resolve_pinned(&manifest, &registry, &pins)?
     };
+    if options.frozen {
+        check_frozen_lock(&root, &resolution)?;
+    }
     check_lockfile(&root, &resolution)?;
     let label = match (&manifest.name, &manifest.version) {
         (Some(name), Some(version)) => format!("{name} {version}"),

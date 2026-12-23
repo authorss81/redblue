@@ -73,6 +73,10 @@ pub const MANIFEST_FILE: &str = "redblue.manifest";
 /// The file a resolution writes.
 pub const LOCKFILE: &str = "redblue.lock";
 
+/// The project file recording a non-default package cache directory selected
+/// with `rb --cache`, so runtime imports can find hydrated cache entries later.
+pub const CACHE_FILE: &str = "redblue.cache";
+
 /// The content address of `bytes`: the lockfile's integrity pin.
 ///
 /// SHA-256 in the `sha256:<lowercase-hex>` form the rest of the toolchain
@@ -95,7 +99,7 @@ pub fn content_digest(bytes: &[u8]) -> String {
 /// can be shifted into the other. Without a manifest the digest is the plain
 /// address of the code, so a module that publishes no manifest keeps the address
 /// its `.rb` bytes already had.
-fn module_digest(contents: &[u8], manifest: Option<&str>) -> String {
+pub(crate) fn module_digest(contents: &[u8], manifest: Option<&str>) -> String {
     let Some(manifest) = manifest else {
         return content_digest(contents);
     };
@@ -658,6 +662,19 @@ pub trait Registry {
     fn malformed_versions(&self, _name: &str) -> Vec<String> {
         Vec::new()
     }
+
+    /// The first transport, cache or integrity failure this registry hit while
+    /// answering a question.
+    ///
+    /// The trait's answers are `Vec`/`Option` because a directory simply has
+    /// nothing to report: a missing file is an unpublished version. A remote
+    /// registry can fail for a reason a directory cannot — an unreachable
+    /// server, a malformed index, a cached response with the wrong checksum —
+    /// and folding that into "unpublished" would tell the user the wrong thing.
+    /// Recording it here lets [`resolve`] turn it into the named error instead.
+    fn registry_error(&self) -> Option<Error> {
+        None
+    }
 }
 
 /// One module a resolution settled on.
@@ -874,6 +891,14 @@ fn check_locked_digest(digest: &str, name: &str, number: usize) -> Result<String
     Ok(digest.to_string())
 }
 
+/// Turns a recorded registry failure into the resolve error, if there is one.
+fn check_registry_error(registry: &impl Registry) -> Result<()> {
+    match registry.registry_error() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 /// Settles every pin in `manifest`, and the pins of the modules it pulls in.
 ///
 /// Each queued dependency carries the depth of the chain that reached it: the
@@ -952,6 +977,7 @@ fn resolve_with_language_checks(
         }
 
         let available = registry.versions(&dependency.name);
+        check_registry_error(registry)?;
         let chosen = match &dependency.requirement {
             Requirement::Exact(version) => *version,
             // The maximum, not the last one offered. Both bundled registries
@@ -961,7 +987,9 @@ fn resolve_with_language_checks(
             Requirement::Any => match available.iter().max() {
                 Some(version) => *version,
                 None => {
-                    if let Some(directory) = registry.malformed_versions(&dependency.name).first() {
+                    let malformed = registry.malformed_versions(&dependency.name);
+                    check_registry_error(registry)?;
+                    if let Some(directory) = malformed.first() {
                         return Err(Error::Runtime(
                             format!(
                                 "Module '{}' publishes a malformed version directory '{}': a \
@@ -1001,9 +1029,13 @@ fn resolve_with_language_checks(
             continue;
         }
 
-        let Some(path) = registry.module_path(&dependency.name, &chosen) else {
+        let module_path = registry.module_path(&dependency.name, &chosen);
+        check_registry_error(registry)?;
+        let Some(path) = module_path else {
             if available.is_empty() {
-                if let Some(directory) = registry.malformed_versions(&dependency.name).first() {
+                let malformed = registry.malformed_versions(&dependency.name);
+                check_registry_error(registry)?;
+                if let Some(directory) = malformed.first() {
                     return Err(Error::Runtime(
                         format!(
                             "Module '{}' publishes a malformed version directory '{}': a \
@@ -1027,12 +1059,14 @@ fn resolve_with_language_checks(
         // dependencies while the code digest still verified. Read it once and
         // use the same text for the address and for the resolution.
         let module_manifest_text = registry.module_manifest(&dependency.name, &chosen);
+        check_registry_error(registry)?;
+        let module_bytes = registry.module_contents(&dependency.name, &chosen);
+        check_registry_error(registry)?;
         let mut resolved = ResolvedModule {
             name: dependency.name.clone(),
             version: chosen,
             path,
-            digest: registry
-                .module_contents(&dependency.name, &chosen)
+            digest: module_bytes
                 .as_deref()
                 .map(|contents| module_digest(contents, module_manifest_text.as_deref())),
             required_by: format!(
@@ -1334,6 +1368,166 @@ impl Registry for DirRegistry {
     }
 }
 
+/// The package cache directory a project recorded with `rb --cache`, when it
+/// has one. A relative recorded path is resolved against the project root.
+pub(crate) fn project_cache_dir(root: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(root.join(CACHE_FILE)).ok()?;
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        root.join(path)
+    })
+}
+
+/// The package cache root the runtime consults when a locked module is no
+/// longer present in the project's `modules/` directory.
+fn package_cache_root(root: &Path) -> Option<PathBuf> {
+    if let Some(path) = project_cache_dir(root) {
+        return Some(path);
+    }
+    for key in ["RB_CACHE_DIR", "RB_PACKAGE_CACHE"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+        }
+    }
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".rb").join("cache"))
+}
+
+/// One module found in the content-addressed cache and verified against its
+/// content digest.
+struct CachedModule {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    manifest: Option<String>,
+}
+
+/// Reads and verifies the module `name` at the content address `digest` under
+/// `cache`. A missing, unreadable or tampered entry returns `None`: the cache
+/// is only a local copy of a locked module, never a way around the lock.
+fn cached_module_at(cache: &Path, digest: &str, name: &str) -> Option<CachedModule> {
+    let hex = digest.strip_prefix("sha256:")?;
+    let dir = cache.join(hex);
+    let path = dir.join(format!("{name}.rb"));
+    let bytes = fs::read(&path).ok()?;
+    let manifest = match fs::read(dir.join(MANIFEST_FILE)) {
+        Ok(raw) => Some(String::from_utf8(raw).ok()?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    if module_digest(&bytes, manifest.as_deref()) != digest {
+        return None;
+    }
+    Some(CachedModule {
+        path,
+        bytes,
+        manifest,
+    })
+}
+
+/// The verified cache path of a locked module, made absolute so a module
+/// loader rooted in the project can still open it.
+fn cached_module_path(root: &Path, digest: &str, name: &str) -> Option<String> {
+    let cache = package_cache_root(root)?;
+    let hit = cached_module_at(&cache, digest, name)?;
+    let absolute = fs::canonicalize(&hit.path).unwrap_or(hit.path);
+    Some(absolute.to_string_lossy().replace('\\', "/"))
+}
+
+fn locked_modules_in(root: &Path) -> Vec<LockedModule> {
+    let Ok(text) = fs::read_to_string(root.join(LOCKFILE)) else {
+        return Vec::new();
+    };
+    parse_lockfile(&text).unwrap_or_default()
+}
+
+/// The registry for modules under a project root that also answers from the
+/// content-addressed cache when a module the lock pins is absent from the
+/// project tree.
+///
+/// A project file always wins, so tampering with a hydrated module is still
+/// refused by the lockfile check. Only a missing file falls back to the cache,
+/// and only bytes whose content digest equals the locked digest are served.
+struct ProjectRegistry {
+    dir: DirRegistry,
+    locked: Vec<LockedModule>,
+    cache: Option<PathBuf>,
+}
+
+impl ProjectRegistry {
+    fn new(root: &Path) -> Self {
+        ProjectRegistry {
+            dir: DirRegistry::new(root),
+            locked: locked_modules_in(root),
+            cache: package_cache_root(root),
+        }
+    }
+
+    fn cache_hit(&self, name: &str, version: &Version) -> Option<CachedModule> {
+        let cache = self.cache.as_deref()?;
+        let locked = self
+            .locked
+            .iter()
+            .find(|module| module.name == name && module.version == *version)?;
+        let digest = locked.digest.as_deref()?;
+        cached_module_at(cache, digest, name)
+    }
+}
+
+impl Registry for ProjectRegistry {
+    fn versions(&self, name: &str) -> Vec<Version> {
+        let mut versions = self.dir.versions(name);
+        if self.cache.is_some() {
+            for locked in &self.locked {
+                if locked.name == name && self.cache_hit(name, &locked.version).is_some() {
+                    versions.push(locked.version);
+                }
+            }
+        }
+        versions.sort();
+        versions.dedup();
+        versions
+    }
+
+    fn module_path(&self, name: &str, version: &Version) -> Option<String> {
+        if let Some(path) = self.dir.module_path(name, version) {
+            return Some(path);
+        }
+        let locked = self
+            .locked
+            .iter()
+            .find(|module| module.name == name && module.version == *version)?;
+        self.cache_hit(name, version).map(|_| locked.path.clone())
+    }
+
+    fn module_manifest(&self, name: &str, version: &Version) -> Option<String> {
+        if self.dir.module_path(name, version).is_some() {
+            return self.dir.module_manifest(name, version);
+        }
+        self.cache_hit(name, version).and_then(|hit| hit.manifest)
+    }
+
+    fn module_contents(&self, name: &str, version: &Version) -> Option<Vec<u8>> {
+        if self.dir.module_path(name, version).is_some() {
+            return self.dir.module_contents(name, version);
+        }
+        self.cache_hit(name, version).map(|hit| hit.bytes)
+    }
+
+    fn malformed_versions(&self, name: &str) -> Vec<String> {
+        self.dir.malformed_versions(name)
+    }
+}
+
 /// The manifest the program in `root` publishes, or `None` when it publishes
 /// none.
 ///
@@ -1399,9 +1593,10 @@ fn resolve_in_with_language(
     let Some(manifest) = manifest_in(root)? else {
         return Ok(Resolution::default());
     };
+    let registry = ProjectRegistry::new(root);
     let resolution = resolve_with_language_checks(
         &manifest,
-        &DirRegistry::new(root),
+        &registry,
         check_program_language,
         check_module_language,
         Some(root),
@@ -1432,7 +1627,8 @@ pub fn resolve_without_writing(root: &Path) -> Result<Resolution> {
     let Some(manifest) = manifest_in(root)? else {
         return Ok(Resolution::default());
     };
-    resolve_with_language_checks(&manifest, &DirRegistry::new(root), true, true, Some(root))
+    let registry = ProjectRegistry::new(root);
+    resolve_with_language_checks(&manifest, &registry, true, true, Some(root))
 }
 
 /// Resolves what the program in `root` depends on for a pass that only asks
@@ -1452,7 +1648,8 @@ pub fn resolve_for_reading(root: &Path) -> Result<Resolution> {
     let Some(manifest) = manifest_in(root)? else {
         return Ok(Resolution::default());
     };
-    resolve_with_language_checks(&manifest, &DirRegistry::new(root), true, false, Some(root))
+    let registry = ProjectRegistry::new(root);
+    resolve_with_language_checks(&manifest, &registry, true, false, Some(root))
 }
 
 /// Resolves what the program in `root` depends on without checking either
@@ -1467,7 +1664,8 @@ fn resolve_for_imports(root: &Path) -> Result<Resolution> {
     let Some(manifest) = manifest_in(root)? else {
         return Ok(Resolution::default());
     };
-    resolve_with_language_checks(&manifest, &DirRegistry::new(root), false, false, Some(root))
+    let registry = ProjectRegistry::new(root);
+    resolve_with_language_checks(&manifest, &registry, false, false, Some(root))
 }
 
 /// Refuses a lockfile that says something other than what this resolve found.
@@ -1863,6 +2061,14 @@ impl Pins {
                     manifest.version.as_ref().or(Some(&module.version)),
                     None,
                 )?;
+            }
+        }
+        let project_file_exists = self.root.join(&module.path).is_file();
+        if !project_file_exists {
+            if let Some(digest) = module.digest.as_deref() {
+                if let Some(cached) = cached_module_path(&self.root, digest, &module.name) {
+                    return Ok(Some(cached));
+                }
             }
         }
         Ok(Some(module.path.clone()))

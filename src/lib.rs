@@ -32,6 +32,7 @@ mod pattern;
 pub mod profiler;
 pub mod project;
 mod random;
+pub mod registry;
 pub mod repl;
 mod runtime;
 pub mod shape;
@@ -847,6 +848,11 @@ fn update_is_package_invocation(rest: &[String], in_project: impl FnOnce() -> bo
             return false;
         }
         if argument.starts_with("--registry=") || argument.starts_with("--cache=") {
+            explicit_package = true;
+            index += 1;
+            continue;
+        }
+        if argument == "--offline" || argument == "--frozen" {
             explicit_package = true;
             index += 1;
             continue;

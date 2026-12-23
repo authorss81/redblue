@@ -1,0 +1,978 @@
+//! A remote HTTP(S) registry client behind [`crate::manifest::Registry`].
+//!
+//! The registry layout is the sparse index described in
+//! `docs/FUTURE_ROADMAP_AND_DEFERRED.md`: an index file at
+//! `index/<aa>/<bb>/<name>.json` (canonical lowercase name, first two and next
+//! two characters as directory shards), optional capability manifests at
+//! `capabilities/<concept_id>.json`, and download URLs recorded by each index
+//! entry. An index document holds a `versions` array (or map) whose entries
+//! carry `version`, `url` (also accepted: `download`/`download_url`) and
+//! `sha256` (also accepted: `checksum`/`digest`), plus an optional inline
+//! `manifest` or `manifest_url`/`manifest_sha256`.
+//!
+//! Every response is cached under `<cache>/http/<sha256(url)>.body` with its
+//! `ETag` in the sibling `.etag` file. A later request sends
+//! `If-None-Match`; a `304 Not Modified` reuses the cached body. Nothing is
+//! written to that cache until the body has been validated (valid JSON and
+//! individual entry shapes for an index, the expected SHA-256 for an artifact),
+//! so a truncated or tampered download leaves no partial cache entry behind.
+//!
+//! `--offline` makes every request read only the cache and fail with a named
+//! cache-miss error. Artifacts also fall back to the content-addressed
+//! `<cache>/<sha256>/<Name>.rb` layout written by `rb install`, so a project
+//! whose lockfile and content cache are present installs and imports with no
+//! network at all. When a lockfile pins a module's digest, the downloaded
+//! artifact's computed module digest is checked against that lock entry before
+//! anything is written to the cache.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::error::{Error, Result, Span};
+use crate::manifest::{self, content_digest, LockedModule, Registry, Version, MANIFEST_FILE};
+use crate::value::{Value, ValueKind};
+
+/// The largest index document the client will buffer.
+pub const MAX_INDEX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The largest package artifact the client will buffer.
+pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// One published version read from an index document.
+#[derive(Debug, Clone)]
+struct IndexEntry {
+    version: Version,
+    url: String,
+    sha256: String,
+    manifest: Option<String>,
+    manifest_url: Option<String>,
+    manifest_sha256: Option<String>,
+    path: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ModulePayload {
+    bytes: Vec<u8>,
+}
+
+struct HttpBody {
+    bytes: Vec<u8>,
+    etag: Option<String>,
+    fresh: bool,
+}
+
+/// A remote registry that fetches its sparse index over HTTP(S).
+pub struct RemoteRegistry {
+    base_url: String,
+    cache: PathBuf,
+    offline: bool,
+    client: reqwest::blocking::Client,
+    error: RefCell<Option<Error>>,
+    indexes: RefCell<BTreeMap<String, Option<Vec<IndexEntry>>>>,
+    downloads: RefCell<BTreeMap<(String, String), Option<ModulePayload>>>,
+    manifests: RefCell<BTreeMap<String, Option<String>>>,
+    locked: RefCell<BTreeMap<String, (Version, Option<String>)>>,
+}
+
+impl RemoteRegistry {
+    /// Opens a client rooted at `base_url` and caching responses under `cache`.
+    ///
+    /// `offline` forbids every network request: only cache reads are allowed.
+    pub fn new(
+        base_url: impl Into<String>,
+        cache: impl Into<PathBuf>,
+        offline: bool,
+    ) -> Result<Self> {
+        let base_url = base_url.into();
+        let trimmed = base_url.trim_end_matches('/').to_string();
+        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+            return Err(Error::Runtime(
+                format!("Registry URL '{base_url}' is not an https:// or http:// address"),
+                Span::unknown(),
+            ));
+        }
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(5))
+            .no_proxy()
+            .user_agent(format!("rb/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|error| {
+                Error::Runtime(
+                    format!("Cannot create the registry HTTP client: {error}"),
+                    Span::unknown(),
+                )
+            })?;
+        Ok(RemoteRegistry {
+            base_url: trimmed,
+            cache: cache.into(),
+            offline,
+            client,
+            error: RefCell::new(None),
+            indexes: RefCell::new(BTreeMap::new()),
+            downloads: RefCell::new(BTreeMap::new()),
+            manifests: RefCell::new(BTreeMap::new()),
+            locked: RefCell::new(BTreeMap::new()),
+        })
+    }
+
+    /// The registry root URL, without a trailing slash.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Whether this registry refuses all network requests.
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Remembers the lockfile entries so a downloaded artifact can be verified
+    /// against the lock before it enters any cache.
+    pub fn set_locked_modules(&self, modules: &[LockedModule]) {
+        let mut locked = self.locked.borrow_mut();
+        locked.clear();
+        for module in modules {
+            locked.insert(module.name.clone(), (module.version, module.digest.clone()));
+        }
+    }
+
+    fn record(&self, error: Error) {
+        let mut slot = self.error.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(error);
+        }
+    }
+
+    /// Fetches `capabilities/<concept_id>.json` with ETag caching, returning
+    /// `None` for a 404.
+    pub fn capability(&self, concept_id: &str) -> Result<Option<String>> {
+        if concept_id.is_empty()
+            || !concept_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+        {
+            return Err(Error::Runtime(
+                format!(
+                    "'{concept_id}' is not a capability id: an id holds letters, digits, '_' and '-'"
+                ),
+                Span::unknown(),
+            ));
+        }
+        let url = join_url(&self.base_url, &format!("capabilities/{concept_id}.json"));
+        let what = format!("capability '{concept_id}'");
+        let Some(body) = self.http_get(&url, &what, MAX_INDEX_BYTES)? else {
+            return Ok(None);
+        };
+        let text = String::from_utf8(body.bytes.clone()).map_err(|_| {
+            Error::Runtime(
+                format!("Registry capability '{concept_id}' is not valid UTF-8 text"),
+                Span::unknown(),
+            )
+        })?;
+        if body.fresh {
+            self.store_http(&url, text.as_bytes(), body.etag.as_deref())?;
+        }
+        Ok(Some(text))
+    }
+
+    fn index_url(&self, name: &str) -> String {
+        let canonical = name.to_ascii_lowercase();
+        let chars: Vec<char> = canonical.chars().collect();
+        let relative = if chars.len() >= 4 {
+            let first: String = chars[..2].iter().collect();
+            let second: String = chars[2..4].iter().collect();
+            format!("index/{first}/{second}/{canonical}.json")
+        } else if chars.len() == 3 {
+            let first: String = chars[..2].iter().collect();
+            let third: String = chars[2..3].iter().collect();
+            format!("index/{first}/{third}/{canonical}.json")
+        } else {
+            format!("index/{canonical}.json")
+        };
+        join_url(&self.base_url, &relative)
+    }
+
+    fn entries_for(&self, name: &str) -> Option<Vec<IndexEntry>> {
+        if let Some(cached) = self.indexes.borrow().get(name) {
+            return cached.clone();
+        }
+        let outcome = match self.fetch_index(name) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.record(error);
+                None
+            }
+        };
+        self.indexes
+            .borrow_mut()
+            .insert(name.to_string(), outcome.clone());
+        outcome
+    }
+
+    fn fetch_index(&self, name: &str) -> Result<Option<Vec<IndexEntry>>> {
+        let url = self.index_url(name);
+        let what = format!("index for module '{name}'");
+        let Some(body) = self.http_get(&url, &what, MAX_INDEX_BYTES)? else {
+            return Err(Error::Runtime(
+                format!(
+                    "Registry index for module '{name}' was not found at '{url}' (HTTP 404): \
+                     no version of '{name}' is published by this registry"
+                ),
+                Span::unknown(),
+            ));
+        };
+        let text = String::from_utf8(body.bytes.clone()).map_err(|_| {
+            Error::Runtime(
+                format!("Registry index for '{name}' at '{url}' is not valid UTF-8 text"),
+                Span::unknown(),
+            )
+        })?;
+        let entries = parse_index(name, &text)?;
+        if body.fresh {
+            self.store_http(&url, &body.bytes, body.etag.as_deref())?;
+        }
+        Ok(Some(entries))
+    }
+
+    fn entry_for(&self, name: &str, version: &Version) -> Option<IndexEntry> {
+        let entries = self.entries_for(name)?;
+        entries.into_iter().find(|entry| entry.version == *version)
+    }
+
+    fn fetch_manifest_text(
+        &self,
+        name: &str,
+        version: &Version,
+        entry: &IndexEntry,
+    ) -> Result<Option<String>> {
+        if let Some(inline) = &entry.manifest {
+            if let Some(expected) = &entry.manifest_sha256 {
+                let actual = content_digest(inline.as_bytes());
+                if actual != *expected {
+                    return Err(Error::Runtime(
+                        format!(
+                            "Registry integrity check failed for the inline manifest of module \
+                             '{name}' {version}: inline manifest sha256 is {actual}, index \
+                             records {expected}"
+                        ),
+                        Span::unknown(),
+                    ));
+                }
+            }
+            return Ok(Some(inline.clone()));
+        }
+        let Some(manifest_url) = &entry.manifest_url else {
+            return Ok(None);
+        };
+        let url = &join_url(&self.base_url, manifest_url);
+        if let Some(cached) = self.manifests.borrow().get(url).cloned() {
+            if let Some(text) = cached {
+                if let Some(expected) = &entry.manifest_sha256 {
+                    let actual = content_digest(text.as_bytes());
+                    if actual != *expected {
+                        return Err(Error::Runtime(
+                            format!(
+                                "Registry integrity check failed for the manifest of module \
+                                 '{name}' {version}: cached sha256 is {actual}, index records \
+                                 {expected}"
+                            ),
+                            Span::unknown(),
+                        ));
+                    }
+                }
+                return Ok(Some(text));
+            }
+            return Ok(None);
+        }
+        let what = format!("manifest for module '{name}' {version}");
+        let outcome = match self.http_get(url, &what, MAX_INDEX_BYTES) {
+            Ok(Some(body)) => {
+                if let Some(expected) = &entry.manifest_sha256 {
+                    let actual = content_digest(&body.bytes);
+                    if actual != *expected {
+                        Err(Error::Runtime(
+                            format!(
+                                "Registry integrity check failed for the manifest of module \
+                                 '{name}' {version}: downloaded sha256 is {actual}, index records \
+                                 {expected}"
+                            ),
+                            Span::unknown(),
+                        ))
+                    } else {
+                        self.finish_manifest(name, version, url, body)
+                    }
+                } else {
+                    self.finish_manifest(name, version, url, body)
+                }
+            }
+            Ok(None) => Err(Error::Runtime(
+                format!(
+                    "Registry integrity check failed for module '{name}' {version}: the manifest \
+                     at '{url}' was not found (HTTP 404)"
+                ),
+                Span::unknown(),
+            )),
+            Err(error) => Err(error),
+        };
+        let outcome = match outcome {
+            Ok(text) => Some(text),
+            Err(error) => {
+                if self.offline {
+                    match self.cached_manifest_for(name, version, entry) {
+                        Ok(Some(text)) => {
+                            self.manifests
+                                .borrow_mut()
+                                .insert(url.clone(), Some(text.clone()));
+                            return Ok(Some(text));
+                        }
+                        Ok(None) => {}
+                        Err(mismatch) => return Err(mismatch),
+                    }
+                }
+                self.record(error);
+                None
+            }
+        };
+        self.manifests
+            .borrow_mut()
+            .insert(url.clone(), outcome.clone());
+        Ok(outcome)
+    }
+
+    fn finish_manifest(
+        &self,
+        name: &str,
+        version: &Version,
+        url: &str,
+        body: HttpBody,
+    ) -> Result<String> {
+        let text = String::from_utf8(body.bytes.clone()).map_err(|_| {
+            Error::Runtime(
+                format!("Registry manifest for '{name}' {version} at '{url}' is not valid UTF-8"),
+                Span::unknown(),
+            )
+        })?;
+        if body.fresh {
+            self.store_http(url, &body.bytes, body.etag.as_deref())?;
+        }
+        Ok(text)
+    }
+
+    fn cached_manifest_for(
+        &self,
+        name: &str,
+        version: &Version,
+        entry: &IndexEntry,
+    ) -> Result<Option<String>> {
+        let Some((_, manifest)) = self.find_content_cache_artifact(name, &entry.sha256)? else {
+            return Ok(None);
+        };
+        let Some(manifest) = manifest else {
+            return Ok(None);
+        };
+        Ok(Some(verify_cached_manifest(
+            name, version, entry, manifest,
+        )?))
+    }
+
+    fn fetch_payload(&self, name: &str, version: &Version) -> Result<Option<ModulePayload>> {
+        let Some(entry) = self.entry_for(name, version) else {
+            return Ok(None);
+        };
+        let mut manifest_text = self.fetch_manifest_text(name, version, &entry)?;
+        let artifact_url = join_url(&self.base_url, &entry.url);
+        let what = format!("module '{name}' {version}");
+        let fetched = self.http_get(&artifact_url, &what, MAX_ARTIFACT_BYTES);
+        let body = match fetched {
+            Ok(Some(body)) => body,
+            Ok(None) => {
+                return Err(Error::Runtime(
+                    format!(
+                        "Registry error: the artifact for module '{name}' {version} was not \
+                         found at '{artifact_url}' (HTTP 404)"
+                    ),
+                    Span::unknown(),
+                ))
+            }
+            Err(error) => {
+                if self.offline {
+                    if let Some((bytes, cached_manifest)) =
+                        self.find_content_cache_artifact(name, &entry.sha256)?
+                    {
+                        if manifest_text.is_none() {
+                            if let Some(manifest) = cached_manifest {
+                                manifest_text =
+                                    Some(verify_cached_manifest(name, version, &entry, manifest)?);
+                            }
+                        }
+                        HttpBody {
+                            bytes,
+                            etag: None,
+                            fresh: false,
+                        }
+                    } else {
+                        return Err(error);
+                    }
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        let actual = content_digest(&body.bytes);
+        if actual != entry.sha256 {
+            return Err(Error::Runtime(
+                format!(
+                    "Registry integrity check failed for module '{name}' {version}: the \
+                     downloaded artifact hashes to {actual}, not the index checksum {}",
+                    entry.sha256
+                ),
+                Span::unknown(),
+            ));
+        }
+        let computed = manifest::module_digest(&body.bytes, manifest_text.as_deref());
+        if let Some((locked_version, locked_digest)) = self.locked.borrow().get(name).cloned() {
+            if locked_version == *version {
+                if let Some(locked_digest) = locked_digest {
+                    if computed != locked_digest {
+                        return Err(Error::Runtime(
+                            format!(
+                                "Registry integrity check failed for module '{name}' {version}: \
+                                 the downloaded artifact hashes to {computed}, but redblue.lock \
+                                 records {locked_digest}. The artifact changed under the lock; \
+                                 refusing it before it enters the cache"
+                            ),
+                            Span::unknown(),
+                        ));
+                    }
+                }
+            }
+        }
+        if body.fresh {
+            self.store_http(&artifact_url, &body.bytes, body.etag.as_deref())?;
+        }
+        Ok(Some(ModulePayload { bytes: body.bytes }))
+    }
+
+    fn find_content_cache_artifact(
+        &self,
+        name: &str,
+        expected_sha256: &str,
+    ) -> Result<Option<(Vec<u8>, Option<String>)>> {
+        let Some(entries) = fs::read_dir(&self.cache).ok() else {
+            return Ok(None);
+        };
+        let mut directories: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .filter(|path| path.file_name().and_then(|n| n.to_str()) != Some("http"))
+            .collect();
+        directories.sort();
+        for directory in directories {
+            let module_path = directory.join(format!("{name}.rb"));
+            let Ok(bytes) = fs::read(&module_path) else {
+                continue;
+            };
+            if content_digest(&bytes) != expected_sha256 {
+                continue;
+            }
+            let dir_name = directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("");
+            let manifest = fs::read_to_string(directory.join(MANIFEST_FILE)).ok();
+            let computed = manifest::module_digest(&bytes, manifest.as_deref());
+            let expected = format!("sha256:{dir_name}");
+            if computed != expected {
+                return Err(Error::Runtime(
+                    format!(
+                        "Registry integrity check failed for the cached manifest of module \
+                         '{name}': content cache entry '{dir_name}' records module digest \
+                         {expected}, but its bytes and manifest hash to {computed}; refusing \
+                         the tampered cache entry"
+                    ),
+                    Span::unknown(),
+                ));
+            }
+            return Ok(Some((bytes, manifest)));
+        }
+        Ok(None)
+    }
+
+    fn http_cache_paths(&self, url: &str) -> (PathBuf, PathBuf) {
+        let key = content_digest(url.as_bytes());
+        let hex = key.strip_prefix("sha256:").unwrap_or(&key);
+        let directory = self.cache.join("http");
+        (
+            directory.join(format!("{hex}.body")),
+            directory.join(format!("{hex}.etag")),
+        )
+    }
+
+    fn store_http(&self, url: &str, bytes: &[u8], etag: Option<&str>) -> Result<()> {
+        let (body_path, etag_path) = self.http_cache_paths(url);
+        write_atomic(&body_path, bytes)?;
+        match etag {
+            Some(etag) => write_atomic(&etag_path, etag.as_bytes())?,
+            None => match fs::remove_file(&etag_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(Error::Io(format!(
+                        "Cannot remove stale cache ETag '{}': {error}",
+                        etag_path.display()
+                    )))
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn http_get(&self, url: &str, what: &str, limit: u64) -> Result<Option<HttpBody>> {
+        let (body_path, etag_path) = self.http_cache_paths(url);
+        let cached_etag = fs::read_to_string(&etag_path).ok();
+        if self.offline {
+            let Ok(file) = fs::File::open(&body_path) else {
+                return Err(Error::Runtime(
+                    format!(
+                        "Offline registry cache miss for {what} at '{url}': no cached response \
+                         under '{}'; run the command online first to populate the cache",
+                        self.cache.display()
+                    ),
+                    Span::unknown(),
+                ));
+            };
+            let mut bytes = Vec::new();
+            let mut limited = file.take(limit + 1);
+            limited.read_to_end(&mut bytes).map_err(|error| {
+                Error::Runtime(
+                    format!(
+                        "Truncated or unreadable cached response for {what} at '{url}': {error}"
+                    ),
+                    Span::unknown(),
+                )
+            })?;
+            if bytes.len() as u64 > limit {
+                return Err(Error::Runtime(
+                    format!(
+                        "Registry response for {what} at '{url}' exceeds the {limit}-byte limit"
+                    ),
+                    Span::unknown(),
+                ));
+            }
+            return Ok(Some(HttpBody {
+                bytes,
+                etag: cached_etag,
+                fresh: false,
+            }));
+        }
+        let cached_body = fs::read(&body_path).ok();
+        let mut request = self.client.get(url);
+        if let (Some(etag), Some(_)) = (&cached_etag, &cached_body) {
+            request = request.header("If-None-Match", etag);
+        }
+        let response = request.send().map_err(|error| {
+            Error::Runtime(
+                format!("Cannot reach registry for {what} at '{url}': {error}"),
+                Span::unknown(),
+            )
+        })?;
+        let status = response.status();
+        if status.as_u16() == 304 {
+            let Some(bytes) = cached_body else {
+                return Err(Error::Runtime(
+                    format!(
+                        "Registry returned 304 Not Modified for {what} at '{url}', but the cache \
+                         holds no response body"
+                    ),
+                    Span::unknown(),
+                ));
+            };
+            let etag = response
+                .headers()
+                .get("ETag")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+                .or(cached_etag);
+            return Ok(Some(HttpBody {
+                bytes,
+                etag,
+                fresh: false,
+            }));
+        }
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(Error::Runtime(
+                format!(
+                    "Registry returned HTTP {} for {what} at '{url}'",
+                    status.as_u16()
+                ),
+                Span::unknown(),
+            ));
+        }
+        let declared = response.content_length();
+        if let Some(length) = declared {
+            if length > limit {
+                return Err(Error::Runtime(
+                    format!(
+                        "Registry response for {what} at '{url}' is {length} bytes, larger than \
+                         the {limit}-byte limit"
+                    ),
+                    Span::unknown(),
+                ));
+            }
+        }
+        let etag = response
+            .headers()
+            .get("ETag")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let mut bytes = Vec::new();
+        response
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                Error::Runtime(
+                    format!("Truncated or unreadable download for {what} at '{url}': {error}"),
+                    Span::unknown(),
+                )
+            })?;
+        if bytes.len() as u64 > limit {
+            return Err(Error::Runtime(
+                format!("Registry response for {what} at '{url}' exceeds the {limit}-byte limit"),
+                Span::unknown(),
+            ));
+        }
+        if let Some(length) = declared {
+            if bytes.len() as u64 != length {
+                return Err(Error::Runtime(
+                    format!(
+                        "Truncated download for {what} at '{url}': expected {length} bytes, got {}",
+                        bytes.len()
+                    ),
+                    Span::unknown(),
+                ));
+            }
+        }
+        Ok(Some(HttpBody {
+            bytes,
+            etag,
+            fresh: true,
+        }))
+    }
+}
+
+impl Registry for RemoteRegistry {
+    fn versions(&self, name: &str) -> Vec<Version> {
+        let Some(entries) = self.entries_for(name) else {
+            return Vec::new();
+        };
+        let mut versions: Vec<Version> = entries.into_iter().map(|entry| entry.version).collect();
+        versions.sort();
+        versions.dedup();
+        versions
+    }
+
+    fn module_path(&self, name: &str, version: &Version) -> Option<String> {
+        let entry = self.entry_for(name, version)?;
+        Some(
+            entry
+                .path
+                .unwrap_or_else(|| format!("modules/{name}/{version}/{name}.rb")),
+        )
+    }
+
+    fn module_manifest(&self, name: &str, version: &Version) -> Option<String> {
+        let entry = self.entry_for(name, version)?;
+        match self.fetch_manifest_text(name, version, &entry) {
+            Ok(text) => text,
+            Err(error) => {
+                self.record(error);
+                None
+            }
+        }
+    }
+
+    fn module_contents(&self, name: &str, version: &Version) -> Option<Vec<u8>> {
+        let key = (name.to_string(), version.to_string());
+        if let Some(cached) = self.downloads.borrow().get(&key) {
+            return cached.as_ref().map(|payload| payload.bytes.clone());
+        }
+        let payload = match self.fetch_payload(name, version) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.record(error);
+                None
+            }
+        };
+        let result = payload.as_ref().map(|payload| payload.bytes.clone());
+        self.downloads.borrow_mut().insert(key, payload);
+        result
+    }
+
+    fn registry_error(&self) -> Option<Error> {
+        self.error.borrow().clone()
+    }
+}
+
+/// Parses one sparse index document.
+fn parse_index(name: &str, text: &str) -> Result<Vec<IndexEntry>> {
+    let document = crate::runtime::parse_json_document(text).map_err(|message| {
+        Error::Runtime(
+            format!("Registry index for '{name}' is not valid JSON: {message}"),
+            Span::unknown(),
+        )
+    })?;
+    match document.kind() {
+        ValueKind::Record(fields) => {
+            let versions = fields.get("versions").ok_or_else(|| {
+                Error::Runtime(
+                    format!("Registry index for '{name}' has no 'versions' field"),
+                    Span::unknown(),
+                )
+            })?;
+            parse_versions(name, versions)
+        }
+        ValueKind::List(items) => items
+            .as_slice()
+            .iter()
+            .map(|item| parse_entry(name, None, item))
+            .collect(),
+        _ => Err(Error::Runtime(
+            format!("Registry index for '{name}' must be a JSON object"),
+            Span::unknown(),
+        )),
+    }
+}
+
+fn parse_versions(name: &str, versions: &Value) -> Result<Vec<IndexEntry>> {
+    match versions.kind() {
+        ValueKind::List(items) => items
+            .as_slice()
+            .iter()
+            .map(|item| parse_entry(name, None, item))
+            .collect(),
+        ValueKind::Record(map) => {
+            let mut entries = Vec::new();
+            for (version, item) in map.iter() {
+                entries.push(parse_entry(name, Some(version), item)?);
+            }
+            Ok(entries)
+        }
+        _ => Err(Error::Runtime(
+            format!(
+                "Registry index for '{name}' has a 'versions' field that is not a JSON array or \
+                 object"
+            ),
+            Span::unknown(),
+        )),
+    }
+}
+
+fn parse_entry(name: &str, default_version: Option<&str>, value: &Value) -> Result<IndexEntry> {
+    let ValueKind::Record(fields) = value.kind() else {
+        return Err(Error::Runtime(
+            format!("Registry index for '{name}' holds a version entry that is not a JSON object"),
+            Span::unknown(),
+        ));
+    };
+    let version_text = text_field(fields, "version")
+        .or_else(|| default_version.map(str::to_string))
+        .ok_or_else(|| {
+            Error::Runtime(
+                format!("Registry index for '{name}' has a version entry without a 'version'"),
+                Span::unknown(),
+            )
+        })?;
+    let version = Version::parse(&version_text).map_err(|error| {
+        Error::Runtime(
+            format!(
+                "Registry index for '{name}' has an invalid version '{version_text}': {}",
+                error.message()
+            ),
+            Span::unknown(),
+        )
+    })?;
+    let url = text_field(fields, "url")
+        .or_else(|| text_field(fields, "download"))
+        .or_else(|| text_field(fields, "download_url"))
+        .filter(|url| !url.trim().is_empty())
+        .ok_or_else(|| {
+            Error::Runtime(
+                format!("Registry index for '{name}' version {version} has no download URL"),
+                Span::unknown(),
+            )
+        })?;
+    let digest_text = text_field(fields, "sha256")
+        .or_else(|| text_field(fields, "checksum"))
+        .or_else(|| text_field(fields, "digest"))
+        .ok_or_else(|| {
+            Error::Runtime(
+                format!("Registry index for '{name}' version {version} has no SHA-256 checksum"),
+                Span::unknown(),
+            )
+        })?;
+    let sha256 = normalize_sha256(name, &version, &digest_text)?;
+    let manifest = text_field(fields, "manifest");
+    let manifest_url = text_field(fields, "manifest_url");
+    let manifest_sha256 = match text_field(fields, "manifest_sha256") {
+        Some(text) => Some(normalize_sha256(name, &version, &text)?),
+        None => None,
+    };
+    let path = match text_field(fields, "path") {
+        Some(path) => Some(check_relative_path(name, &version, &path)?),
+        None => None,
+    };
+    Ok(IndexEntry {
+        version,
+        url,
+        sha256,
+        manifest,
+        manifest_url,
+        manifest_sha256,
+        path,
+    })
+}
+
+fn text_field(fields: &crate::value::Fields, key: &str) -> Option<String> {
+    match fields.get(key)?.kind() {
+        ValueKind::Text(text) => Some(text.as_str().to_string()),
+        _ => None,
+    }
+}
+
+fn normalize_sha256(name: &str, version: &Version, text: &str) -> Result<String> {
+    let raw = text.strip_prefix("sha256:").unwrap_or(text);
+    if raw.len() != 64 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Error::Runtime(
+            format!(
+                "Registry index for '{name}' version {version} has malformed SHA-256 '{text}': \
+                 expected 64 hexadecimal characters, optionally prefixed with 'sha256:'"
+            ),
+            Span::unknown(),
+        ));
+    }
+    Ok(format!("sha256:{}", raw.to_ascii_lowercase()))
+}
+
+/// Verifies a cached module manifest against the index checksum when the
+/// index records one. The content cache is untrusted like the HTTP cache.
+fn verify_cached_manifest(
+    name: &str,
+    version: &Version,
+    entry: &IndexEntry,
+    manifest: String,
+) -> Result<String> {
+    if let Some(expected) = &entry.manifest_sha256 {
+        let actual = content_digest(manifest.as_bytes());
+        if actual != *expected {
+            return Err(Error::Runtime(
+                format!(
+                    "Registry integrity check failed for the cached manifest of module '{name}' \
+                     {version}: cached manifest hashes to {actual}, index records {expected}"
+                ),
+                Span::unknown(),
+            ));
+        }
+    }
+    Ok(manifest)
+}
+
+fn check_relative_path(name: &str, version: &Version, path: &str) -> Result<String> {
+    let candidate = Path::new(path);
+    let escapes = candidate.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    });
+    let expected = format!("modules/{name}/{version}/{name}.rb");
+    if path.is_empty() || candidate.is_absolute() || escapes || path != expected {
+        return Err(Error::Runtime(
+            format!(
+                "Registry index for '{name}' version {version} has unsafe module path '{path}': \
+                 a module must publish at '{expected}'"
+            ),
+            Span::unknown(),
+        ));
+    }
+    Ok(expected)
+}
+
+fn join_url(base: &str, relative: &str) -> String {
+    if relative.starts_with("http://") || relative.starts_with("https://") {
+        return relative.to_string();
+    }
+    let base = base.trim_end_matches('/');
+    if let Some(rest) = relative.strip_prefix('/') {
+        let origin = match base.find("://") {
+            Some(index) => {
+                let after_scheme = &base[index + 3..];
+                match after_scheme.find('/') {
+                    Some(slash) => &base[..index + 3 + slash],
+                    None => base,
+                }
+            }
+            None => base,
+        };
+        return format!("{origin}/{rest}");
+    }
+    format!("{base}/{relative}")
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or_else(|| {
+        Error::Io(format!(
+            "Cache path '{}' has no parent directory",
+            path.display()
+        ))
+    })?;
+    fs::create_dir_all(parent).map_err(|error| {
+        Error::Io(format!(
+            "Cannot create cache directory '{}': {error}",
+            parent.display()
+        ))
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cache");
+    let temp = parent.join(format!(
+        "{name}.tmp-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&temp, bytes).map_err(|error| {
+        Error::Io(format!(
+            "Cannot write cache file '{}': {error}",
+            temp.display()
+        ))
+    })?;
+    match fs::rename(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if cfg!(windows) && path.exists() {
+                let _ = fs::remove_file(path);
+                if fs::rename(&temp, path).is_ok() {
+                    return Ok(());
+                }
+            }
+            let _ = fs::remove_file(&temp);
+            Err(Error::Io(format!(
+                "Cannot move cache file '{}' into place at '{}': {first}",
+                temp.display(),
+                path.display()
+            )))
+        }
+    }
+}
