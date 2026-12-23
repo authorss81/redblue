@@ -1852,6 +1852,13 @@ impl Vm {
                 return Err(error);
             }
         };
+        if let Some(message) =
+            crate::parser::module_export_error(name, crate::parser::module_body(&program))
+        {
+            self.importing.pop();
+            self.rollback_import();
+            return Err(Error::Runtime(message, span));
+        }
         {
             let mut loader = VmModuleLoader { vm: self };
             if let Err(error) = runtime::module_bindings(&program, &mut loader) {
@@ -1976,6 +1983,9 @@ impl Vm {
         // before anything runs: an `export` of a name the module does not
         // define is a fault in the declaration, and reporting it here leaves
         // the module unregistered rather than half-declared.
+        if let Some(message) = crate::parser::module_export_error(name, body) {
+            return Err(Error::Runtime(message, self.span()));
+        }
         let declared = crate::parser::module_declared_names(body);
         let private = crate::parser::module_private_names(body);
         let exported = match crate::parser::module_exports(body) {
@@ -1990,25 +2000,7 @@ impl Vm {
                 .filter(|member| !private.contains(member))
                 .cloned()
                 .collect(),
-            Some((names, false)) => {
-                for exported in &names {
-                    if !declared.contains(exported) {
-                        return Err(Error::Runtime(
-                            format!(
-                                "Module '{name}' exports '{exported}', which it does not define"
-                            ),
-                            self.span(),
-                        ));
-                    }
-                    if private.contains(exported) {
-                        return Err(Error::Runtime(
-                            format!("Module '{name}' exports '{exported}', which is private"),
-                            self.span(),
-                        ));
-                    }
-                }
-                names
-            }
+            Some((names, false)) => names,
         };
 
         // Registered before the body runs, so an `import` of this module from

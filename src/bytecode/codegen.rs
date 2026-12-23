@@ -1396,6 +1396,7 @@ impl Compiler {
             return Ok(());
         };
         let declared = crate::parser::module_declared_names(body);
+        let objects = crate::parser::module_object_names(body);
         let private = crate::parser::module_private_names(body);
         // `export all` names nothing, so the list it publishes is the declared
         // one minus what the module marked `private` — which is what the
@@ -1415,6 +1416,14 @@ impl Compiler {
                     // tree left to ask, so the refusal is made here.
                     return Err(Error::Runtime(
                         format!("Module '{module}' exports '{exported}', which is private"),
+                        span,
+                    ));
+                }
+                if !declared.contains(exported) && objects.contains(exported) {
+                    return Err(Error::Runtime(
+                        format!(
+                            "Module '{module}' exports '{exported}', which is an object declaration and cannot be exported"
+                        ),
                         span,
                     ));
                 }

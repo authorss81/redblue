@@ -5857,7 +5857,8 @@ impl BytecodeVm {
             // module reaching *itself*, so the re-entrance the set used to
             // prevent is already a cycle by the time it could happen.
             if !self.modules.contains_key(&name) {
-                let (compiled, functions, program) = self.compile_module(&path, self.span())?;
+                let (compiled, functions, program) =
+                    self.compile_module(&path, &name, self.span())?;
                 let chunk = Arc::new(compiled);
                 // Read before the module runs, because the module's own `STORE`
                 // is what overwrites them. The third field is whether the
@@ -6242,6 +6243,7 @@ impl BytecodeVm {
     fn compile_module(
         &self,
         path: &str,
+        name: &str,
         span: crate::Span,
     ) -> Result<(Chunk, Vec<ModuleFunction>, Arc<Program>)> {
         // An `import` reads a file on the program's behalf, so it needs the
@@ -6252,6 +6254,9 @@ impl BytecodeVm {
         let tokens = Lexer::tokenize(&source)?;
         let ast = parser::parse(tokens)?;
         let body = parser::module_body(&ast);
+        if let Some(message) = parser::module_export_error(name, body) {
+            return Err(Error::Runtime(message, span));
+        }
         let functions: Vec<ModuleFunction> = body
             .iter()
             .filter_map(|stmt| match &stmt.statement {

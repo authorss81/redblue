@@ -1172,6 +1172,32 @@ mod visibility {
         );
     }
 
+    /// An explicit `public` is the default marker, so formatting
+    /// `public to open()` canonicalizes it to `to open()` deterministically.
+    #[test]
+    fn edge_explicit_public_modifier_formats_to_the_default() {
+        let source = "module M\n\
+                          public to open()\n\
+                              give back 1\n\
+                          end\n\
+                          export all\n\
+                      end\n";
+        let formatted = redblue::formatter::format(source).expect("formatting should succeed");
+        assert!(
+            formatted.contains("to open()"),
+            "the public declaration should remain: {formatted}"
+        );
+        assert!(
+            !formatted.contains("public to open()"),
+            "an explicit `public` should canonicalize to the default: {formatted}"
+        );
+        assert_eq!(
+            redblue::formatter::format(&formatted).expect("formatting a second time"),
+            formatted,
+            "formatting an explicit public declaration must be stable"
+        );
+    }
+
     /// A declaration marked `public` explicitly is published, and a shorthand
     /// alongside private helpers keeps the module's whole public surface.
     #[test]
@@ -1281,6 +1307,374 @@ mod visibility {
                           export open, hidden\n\
                       end";
         assert_runtime_error(source, "Module 'M' exports 'hidden', which is private");
+    }
+
+    /// A bare module file whose only declaration is `private` publishes
+    /// nothing: the refusal is a failure, not a silently missing member.
+    #[test]
+    fn edge_private_only_bare_module_hides_its_only_member() {
+        let root = module_root(
+            "bare-private-only",
+            "OnlyHidden.rb",
+            "private to hidden()\n\
+                 give back 7\n\
+             end\n",
+        );
+        analysis_refusal(
+            "import OnlyHidden as H\nH.hidden()",
+            &root,
+            "Module 'OnlyHidden' member 'hidden' is private",
+        );
+        runtime_refusal(
+            "import OnlyHidden as H\nH.hidden()",
+            &root,
+            "Module 'OnlyHidden' member 'hidden' is private",
+        );
+        let tokens = redblue::lexer::Lexer::tokenize("import OnlyHidden as H\nH.hidden()\n")
+            .expect("source should lex");
+        let ast = redblue::parser::parse(tokens).expect("source should parse");
+        assert!(
+            redblue::analyzer::analyze_in(&ast, &root).is_err(),
+            "the analyzer must refuse the private-only module's member"
+        );
+    }
+
+    /// Importing the same module under two spellings must not let the second
+    /// alias reach a private member that the first alias is refused.
+    #[test]
+    fn edge_private_member_is_refused_through_every_alias() {
+        let root = module_root(
+            "private-two-aliases",
+            "Twice.rb",
+            "module Twice\n\
+                 private to hidden()\n\
+                     give back 1\n\
+                 end\n\
+                 to open()\n\
+                     give back 2\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        let source = "import Twice as A\n\
+                      import Twice as B\n\
+                      A.open()\n\
+                      B.hidden()";
+        analysis_refusal(source, &root, "Module 'Twice' member 'hidden' is private");
+        assert!(
+            both_engines(source, &root).is_err(),
+            "neither alias may reach the module's private member"
+        );
+    }
+
+    /// An empty declared module exports no members, so a call on it is a clean
+    /// refusal rather than a panic in either engine.
+    #[test]
+    fn edge_empty_visibility_module_exports_no_members() {
+        let root = module_root(
+            "empty-module",
+            "Empty.rb",
+            "module Empty\n\
+                 export all\n\
+             end\n",
+        );
+        assert!(
+            both_engines("import Empty as E\nE.missing()", &root).is_err(),
+            "both engines must refuse a member of an empty module"
+        );
+        runtime_refusal(
+            "import Empty as E\nE.missing()",
+            &root,
+            "Module 'Empty' has no function 'missing'",
+        );
+    }
+
+    /// A module file's explicit export list must be validated as well: naming
+    /// a private helper is refused rather than silently omitting it.
+    #[test]
+    fn edge_module_file_export_list_naming_private_is_refused() {
+        let root = module_root(
+            "file-export-private",
+            "Guarded.rb",
+            "module Guarded\n\
+                 private to hidden()\n\
+                     give back 1\n\
+                 end\n\
+                 to open()\n\
+                     give back 2\n\
+                 end\n\
+                 export open, hidden\n\
+             end\n",
+        );
+        runtime_refusal(
+            "import Guarded as G\nG.open()",
+            &root,
+            "Module 'Guarded' exports 'hidden', which is private",
+        );
+    }
+
+    /// A module file that declares an object and exports it by name is refused
+    /// as non-exportable rather than falsely told the object is undefined.
+    #[test]
+    fn edge_module_file_export_list_naming_an_object_is_refused() {
+        let root = module_root(
+            "file-export-object",
+            "Shapes.rb",
+            "object Shape\n\
+                 has sides default 4\n\
+             end\n\
+             export Shape\n",
+        );
+        runtime_refusal(
+            "import Shapes as S\n1",
+            &root,
+            "Module 'Shapes' exports 'Shape', which is an object declaration and cannot be exported",
+        );
+
+        let declared = "module M\n\
+                        object Box\n\
+                            has width default 1\n\
+                        end\n\
+                        export Box\n\
+                    end\n";
+        let expected =
+            "Module 'M' exports 'Box', which is an object declaration and cannot be exported";
+        assert_runtime_error(declared, expected);
+        let tokens = redblue::lexer::Lexer::tokenize(declared).expect("source should lex");
+        let ast = redblue::parser::parse(tokens).expect("source should parse");
+        match redblue::bytecode::compile_program(&ast) {
+            Err(Error::Runtime(message, _)) => assert_eq!(
+                message, expected,
+                "the compiler should refuse exporting an object with the same words"
+            ),
+            other => panic!("the compiler should refuse exporting an object, got {other:?}"),
+        }
+    }
+
+    /// A same-scope `set`, `set ... , ...` or `constant` of an imported
+    /// alias replaces that spelling's binding, so later member calls and reads
+    /// on it are the new value's rather than the module's private boundary.
+    #[test]
+    fn edge_a_same_scope_rebinding_of_a_module_alias_is_the_value() {
+        let root = module_root(
+            "same-scope-module-rebinding",
+            "Calc.rb",
+            "module Calc\n\
+                 private to hidden_helper(n)\n\
+                     give back n + 100\n\
+                 end\n\
+                 to square(n)\n\
+                     give back n * n\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        let set_source = "import Calc as C\n\
+                          set C to { hidden_helper: to (x) give back x end }\n\
+                          say C.hidden_helper(1)\n\
+                          set f to C.hidden_helper\n";
+        assert!(
+            analyze_failure(set_source, &root).is_none(),
+            "a same-scope set rebinding the alias must not be refused as the module's private member: {:?}",
+            analyze_failure(set_source, &root)
+        );
+
+        let multiple_source = "import Calc as C\n\
+                               set other, C to 0, { hidden_helper: to (x) give back x end }\n\
+                               say C.hidden_helper(1)\n";
+        assert!(
+            analyze_failure(multiple_source, &root).is_none(),
+            "a same-scope multiple assignment rebinding the alias must not be refused: {:?}",
+            analyze_failure(multiple_source, &root)
+        );
+
+        let constant_source = "import Calc as C\n\
+                               constant C to { hidden_helper: to (x) give back x end }\n\
+                               say C.hidden_helper(1)\n";
+        assert!(
+            analyze_failure(constant_source, &root).is_none(),
+            "a same-scope constant rebinding the alias must not be refused: {:?}",
+            analyze_failure(constant_source, &root)
+        );
+
+        // The module spelling is still refused when nothing rebinds it.
+        analysis_refusal(
+            "import Calc as C\nC.hidden_helper(1)",
+            &root,
+            "Module 'Calc' member 'hidden_helper' is private",
+        );
+    }
+
+    /// A reassignment written inside a deferred or conditional body may never
+    /// run, so it must not permanently shadow a module alias for statements
+    /// after the body; a private call after one is still refused.
+    #[test]
+    fn edge_a_rebinding_inside_a_deferred_or_conditional_body_does_not_shadow_the_alias() {
+        let root = module_root(
+            "deferred-module-rebinding",
+            "Calc.rb",
+            "module Calc\n\
+                 private to hidden_helper(n)\n\
+                     give back n + 100\n\
+                 end\n\
+                 to square(n)\n\
+                     give back n * n\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        let deferred_set = "import Calc as C\n\
+                            to f()\n\
+                                set C to 5\n\
+                            end\n\
+                            say C.hidden_helper(1)\n";
+        analysis_refusal(
+            deferred_set,
+            &root,
+            "Module 'Calc' member 'hidden_helper' is private",
+        );
+        let deferred_constant = "import Calc as C\n\
+                                 to f()\n\
+                                     constant C to 5\n\
+                                 end\n\
+                                 say C.hidden_helper(1)\n";
+        analysis_refusal(
+            deferred_constant,
+            &root,
+            "Module 'Calc' member 'hidden_helper' is private",
+        );
+        let conditional = "import Calc as C\n\
+                           if yes then\n\
+                               set C to 5\n\
+                           end\n\
+                           say C.hidden_helper(1)\n";
+        analysis_refusal(
+            conditional,
+            &root,
+            "Module 'Calc' member 'hidden_helper' is private",
+        );
+
+        // Inside the deferred body itself the write is still that binding's
+        // value, so the body may call a member of the record it assigned.
+        let inside = "import Calc as C\n\
+                      to f()\n\
+                          set C to { hidden_helper: to (x) give back x end }\n\
+                          give back C.hidden_helper(1)\n\
+                      end\n\
+                      f()";
+        assert!(
+            analyze_failure(inside, &root).is_none(),
+            "a write inside a deferred body still shadows the alias there: {:?}",
+            analyze_failure(inside, &root)
+        );
+    }
+
+    /// A bare property read of a private module member is refused by the
+    /// analyzer too, not only a dotted call: the member is out of reach in
+    /// either spelling.
+    #[test]
+    fn edge_property_access_to_a_private_module_member_is_refused() {
+        let root = module_root(
+            "private-property-access",
+            "Calc.rb",
+            "module Calc\n\
+                 private to hidden_helper(n)\n\
+                     give back n + 100\n\
+                 end\n\
+                 to square(n)\n\
+                     give back n * n\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        let source = "import Calc as C\nset f to C.hidden_helper\n";
+        analysis_refusal(
+            source,
+            &root,
+            "Module 'Calc' member 'hidden_helper' is private",
+        );
+        assert!(
+            both_engines(source, &root).is_err(),
+            "both VMs must refuse reading a private module member"
+        );
+        // A public member remains readable as a property.
+        assert!(
+            analyze_failure("import Calc as C\nset f to C.square\n", &root).is_none(),
+            "a public module member must remain readable"
+        );
+    }
+
+    /// A module declared inside a block does not make a same-named parameter
+    /// in a later sibling block look like the module, so its dotted call is
+    /// not refused against that earlier module's private member table.
+    #[test]
+    fn edge_a_module_in_a_block_does_not_shadow_a_later_same_named_parameter() {
+        let source = "if yes then\n\
+                          module M\n\
+                              private to hidden()\n\
+                                  give back 1\n\
+                              end\n\
+                          end\n\
+                      end\n\
+                      to B(M)\n\
+                          give back M.hidden()\n\
+                      end\n\
+                      say B(1)\n";
+        let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+        let ast = redblue::parser::parse(tokens).expect("source should parse");
+        let outcome = redblue::analyzer::analyze(&ast);
+        assert!(
+            outcome.is_ok(),
+            "a parameter in a later scope is not the block-scoped module: {outcome:?}"
+        );
+    }
+
+    /// A visibility modifier on a `to` declaration that is not a module member
+    /// (an object method, a nested function, a block-local function) is refused
+    /// rather than accepted and silently discarded.
+    #[test]
+    fn edge_visibility_modifier_outside_a_module_is_refused() {
+        let parse = |source: &str| {
+            let tokens = redblue::lexer::Lexer::tokenize(source)
+                .unwrap_or_else(|error| panic!("`{source}` should lex: {error}"));
+            redblue::parser::parse(tokens)
+                .err()
+                .map(|error| error.to_string())
+        };
+        for (source, label) in [
+            (
+                "object Box\n    private to secret()\n        give back 1\n    end\nend\n",
+                "an object method",
+            ),
+            (
+                "object Box\n    public to open()\n        give back 1\n    end\nend\n",
+                "an explicit public object method",
+            ),
+            (
+                "to outer()\n    private to inner()\n        give back 1\n    end\n    give back inner()\nend\n",
+                "a nested function",
+            ),
+            (
+                "if yes then\n    private to hidden()\n        give back 1\n    end\nend\n",
+                "a function inside an if block",
+            ),
+        ] {
+            let message = parse(source)
+                .unwrap_or_else(|| panic!("`{label}` must not accept a visibility modifier"));
+            assert!(
+                message.contains("`to` declaration") && message.contains("module member"),
+                "the refusal of `{label}` should name a module member's `to` declaration, got: {message}"
+            );
+        }
+
+        let tokens = redblue::lexer::Lexer::tokenize(
+            "module M\n    private to helper()\n        give back 1\n    end\n    export all\nend\n",
+        )
+        .expect("module member source should lex");
+        assert!(
+            redblue::parser::parse(tokens).is_ok(),
+            "a private helper directly in a module body remains a valid declaration"
+        );
     }
 }
 
