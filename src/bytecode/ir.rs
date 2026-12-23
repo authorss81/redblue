@@ -29,7 +29,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use crate::bytecode::format::{Block, Constant, Instruction};
+use crate::bytecode::format::{loop_sites, Block, Constant, Instruction};
 use crate::bytecode::opcode::Opcode;
 
 /// The index of a basic block inside an [`IrFunction`].
@@ -276,7 +276,11 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
             max_blocks: MAX_LOWERED_BLOCKS,
         });
     }
-    let starts = block_starts(code);
+    validate_instructions(code, constants)?;
+
+    let loop_tops = loop_top_stores(code);
+    let break_targets = break_skip_targets(block, code)?;
+    let starts = block_starts(code, &break_targets);
     if starts.len() > MAX_LOWERED_BLOCKS {
         return Err(LowerError::TooLarge {
             instructions: len,
@@ -285,9 +289,6 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
             max_blocks: MAX_LOWERED_BLOCKS,
         });
     }
-    validate_instructions(code, constants)?;
-
-    let loop_tops = loop_top_stores(code);
     let block_of = |offset: usize| -> Result<BlockId, LowerError> {
         starts
             .binary_search(&offset)
@@ -296,7 +297,7 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
     };
     let block_count = starts.len();
 
-    let edges = block_edges(code, len, &starts, &block_of)?;
+    let edges = block_edges(code, len, &starts, &break_targets, &block_of)?;
     let depths = stack_depths(code, len, &starts, &loop_tops, &edges)?;
 
     let mut predecessors: Vec<Vec<BlockId>> = vec![Vec::new(); block_count];
@@ -529,6 +530,16 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
                     outgoing[block_id].push((target, stack.clone()));
                     break;
                 }
+                Opcode::Break | Opcode::Skip => {
+                    let target = break_targets[offset].ok_or(LowerError::UnsupportedOpcode {
+                        offset: offset_u32,
+                        opcode,
+                    })?;
+                    let target = block_of(target)?;
+                    terminator = Some(IrTerminator::Jump(target));
+                    outgoing[block_id].push((target, stack.clone()));
+                    break;
+                }
                 Opcode::Return => {
                     let values = pop_values(&mut stack, 1, offset_u32, opcode)?;
                     terminator = Some(IrTerminator::Return(Some(values[0])));
@@ -666,6 +677,8 @@ fn validate_instructions(code: &[Instruction], constants: &[Constant]) -> Result
                 | Opcode::GetRange
                 | Opcode::Jump
                 | Opcode::JumpIfFalse
+                | Opcode::Break
+                | Opcode::Skip
                 | Opcode::Return
         );
         if !supported {
@@ -726,13 +739,48 @@ fn loop_top_stores(code: &[Instruction]) -> Vec<bool> {
     tops
 }
 
-fn block_starts(code: &[Instruction]) -> Vec<usize> {
+/// Resolves every `BREAK` / `SKIP` to the target instruction offset of its
+/// innermost enclosing loop, mirroring the VM's loop lookup.
+fn break_skip_targets(
+    block: &Block,
+    code: &[Instruction],
+) -> Result<Vec<Option<usize>>, LowerError> {
+    let sites = loop_sites(block);
+    let mut targets = vec![None; code.len()];
+    for (offset, instruction) in code.iter().enumerate() {
+        if !matches!(instruction.opcode, Opcode::Break | Opcode::Skip) {
+            continue;
+        }
+        let site = sites
+            .iter()
+            .filter(|site| site.top as usize <= offset && offset <= site.back_edge as usize)
+            .max_by_key(|site| site.top)
+            .ok_or(LowerError::UnsupportedOpcode {
+                offset: offset as u32,
+                opcode: instruction.opcode,
+            })?;
+        targets[offset] = Some(if instruction.opcode == Opcode::Break {
+            site.exit as usize
+        } else {
+            site.top as usize
+        });
+    }
+    Ok(targets)
+}
+
+fn block_starts(code: &[Instruction], break_targets: &[Option<usize>]) -> Vec<usize> {
     let mut starts = BTreeSet::new();
     starts.insert(0);
     for (index, instruction) in code.iter().enumerate() {
         match instruction.opcode {
             Opcode::Jump | Opcode::JumpIfFalse => {
                 starts.insert(instruction.arg as usize);
+                starts.insert(index + 1);
+            }
+            Opcode::Break | Opcode::Skip => {
+                if let Some(target) = break_targets.get(index).copied().flatten() {
+                    starts.insert(target);
+                }
                 starts.insert(index + 1);
             }
             Opcode::Return => {
@@ -748,6 +796,7 @@ fn block_edges(
     code: &[Instruction],
     len: usize,
     starts: &[usize],
+    break_targets: &[Option<usize>],
     block_of: &impl Fn(usize) -> Result<BlockId, LowerError>,
 ) -> Result<Vec<Vec<BlockId>>, LowerError> {
     let mut edges = Vec::with_capacity(starts.len());
@@ -766,6 +815,15 @@ fn block_edges(
             Some(Opcode::JumpIfFalse) => {
                 successors.push(block_of(code[end - 1].arg as usize)?);
                 successors.push(block_of(end)?);
+            }
+            Some(Opcode::Break | Opcode::Skip) => {
+                let target = break_targets.get(end - 1).copied().flatten().ok_or(
+                    LowerError::UnsupportedOpcode {
+                        offset: (end - 1) as u32,
+                        opcode: code[end - 1].opcode,
+                    },
+                )?;
+                successors.push(block_of(target)?);
             }
             Some(Opcode::Return) => {}
             _ => {
@@ -818,6 +876,7 @@ fn stack_effect(
         Opcode::GetIter => Ok((1, 0)),
         Opcode::GetRange => Ok((instruction.aux as usize, 0)),
         Opcode::Jump => Ok((0, 0)),
+        Opcode::Break | Opcode::Skip => Ok((0, 0)),
         Opcode::JumpIfFalse | Opcode::Return => Ok((1, 0)),
         _ => Err(LowerError::UnsupportedOpcode { offset, opcode }),
     }
@@ -855,7 +914,7 @@ fn stack_depths(
             depth = depth - pop + push;
             if matches!(
                 instruction.opcode,
-                Opcode::Jump | Opcode::JumpIfFalse | Opcode::Return
+                Opcode::Jump | Opcode::JumpIfFalse | Opcode::Break | Opcode::Skip | Opcode::Return
             ) {
                 break;
             }

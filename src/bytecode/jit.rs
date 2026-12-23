@@ -15,12 +15,15 @@
 //! overflow never wraps and a result always agrees with the tree-walking and
 //! bytecode VMs. Unsupported opcodes are refused at compile time with
 //! [`JitError::UnsupportedOpcode`]; runtime failures keep their exact
-//! `RuntimeError` label and message through [`JitError::Runtime`].
+//! `RuntimeError` label, message and source location through [`JitError::Runtime`].
+//! Statement markers charge the same statement budget as the bytecode VM, loop
+//! turns enforce the VM's per-loop iteration cap, and heap-boxed values are
+//! bounded by [`MAX_NATIVE_BOXES`] before any run can grow without limit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::bytecode::format::{Chunk, Constant};
+use crate::bytecode::format::{Chunk, Constant, Instruction, LoopSite};
 use crate::bytecode::ir::{
     verify_function, BlockId, IrBlock, IrFunction, IrInstruction, IrOp, IrTerminator, LowerError,
     ValueId,
@@ -50,6 +53,8 @@ pub const MAX_NATIVE_VALUES: usize = 65_536;
 pub const MAX_NATIVE_BLOCKS: usize = 4_096;
 /// Upper bound on total instructions and phis a native function may hold.
 pub const MAX_NATIVE_INSTRUCTIONS: usize = 65_536;
+/// Upper bound on heap-boxed values retained for one native execution.
+pub const MAX_NATIVE_BOXES: usize = 65_536;
 
 /// Which execution engine a [`NativeProgram`] uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,7 +111,9 @@ impl JitError {
     pub fn message(&self) -> String {
         match self {
             JitError::Runtime(error) => error.message().to_string(),
-            JitError::Trap(TrapKind::RecursionDepthLimit { limit, called_as }) => {
+            JitError::Trap(TrapKind::RecursionDepthLimit {
+                limit, called_as, ..
+            }) => {
                 format!("Maximum call depth of {limit} reached while calling '{called_as}'")
             }
             JitError::InvalidIr(message) => format!("invalid IR: {message}"),
@@ -132,7 +139,19 @@ impl JitError {
 
 impl fmt::Display for JitError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message())
+        match self {
+            JitError::Runtime(error) => fmt::Display::fmt(error, formatter),
+            JitError::Trap(TrapKind::RecursionDepthLimit { span, .. }) => {
+                write!(formatter, "RuntimeError: {}", self.message())?;
+                if let Some(span) = span {
+                    if span.is_known() {
+                        write!(formatter, " at line {}, column {}", span.line, span.column)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => formatter.write_str(&self.message()),
+        }
     }
 }
 
@@ -162,7 +181,12 @@ impl From<LowerError> for JitError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrapKind {
     /// Entering another guarded call would exceed the session's depth cap.
-    RecursionDepthLimit { limit: usize, called_as: String },
+    RecursionDepthLimit {
+        limit: usize,
+        called_as: String,
+        /// The source position of the trapped entry, when one is known.
+        span: Option<Span>,
+    },
 }
 
 /// Counters collected during one native execution.
@@ -241,6 +265,7 @@ impl NativeSession {
             return Err(JitError::Trap(TrapKind::RecursionDepthLimit {
                 limit: self.max_call_depth,
                 called_as: called_as.to_string(),
+                span: None,
             }));
         }
         self.call_depth.set(depth.saturating_add(1));
@@ -271,9 +296,12 @@ pub struct NativeProgram {
     pub(crate) backend: BackendKind,
     pub(crate) max_phis: usize,
     pub(crate) machine_code: Vec<u8>,
-    pub(crate) spans: Vec<Span>,
-    pub(crate) loop_headers: BTreeSet<BlockId>,
+    pub(crate) spans: Option<Vec<Span>>,
+    pub(crate) statement_offsets: BTreeSet<u32>,
+    pub(crate) charge_every_instruction: bool,
+    pub(crate) loop_plan: LoopPlan,
     pub(crate) max_steps: usize,
+    pub(crate) max_iterations: usize,
     #[cfg(all(unix, target_arch = "x86_64"))]
     pub(crate) executable: Option<ExecutableMemory>,
 }
@@ -295,7 +323,7 @@ impl NativeProgram {
         self.function.value_count
     }
 
-    /// The step budget charged for each loop-header entry.
+    /// The step budget charged per source statement and per loop turn.
     pub fn max_steps(&self) -> usize {
         self.max_steps
     }
@@ -307,6 +335,29 @@ impl NativeProgram {
 
     /// Builder form of [`NativeProgram::set_max_steps`].
     pub fn with_max_steps(mut self, max_steps: usize) -> Self {
+        self.set_max_steps(max_steps);
+        self
+    }
+
+    /// The per-loop iteration cap enforced for subsequent runs.
+    pub fn max_iterations(&self) -> usize {
+        self.max_iterations
+    }
+
+    /// Sets the per-loop iteration cap for subsequent runs.
+    pub fn set_max_iterations(&mut self, max_iterations: usize) {
+        self.max_iterations = crate::interpreter::resolve_max_iterations_from(Some(max_iterations));
+    }
+
+    /// Builder form of [`NativeProgram::set_max_iterations`].
+    pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
+        self.set_max_iterations(max_iterations);
+        self
+    }
+
+    /// Builder form that sets both the per-loop iteration cap and step budget.
+    pub fn with_limits(mut self, max_iterations: usize, max_steps: usize) -> Self {
+        self.set_max_iterations(max_iterations);
         self.set_max_steps(max_steps);
         self
     }
@@ -330,11 +381,15 @@ impl NativeProgram {
     /// Runs without touching a call-depth session.
     pub fn execute(&self, env: &[(String, Value)]) -> std::result::Result<NativeOutput, JitError> {
         let mut state = RuntimeState::from_program(self)?;
+        let binding_span = state.span_for_offset(0);
         for (slot, name) in self.var_names.iter().enumerate() {
             if let Some((_, value)) = env.iter().find(|(key, _)| key == name) {
-                let tagged = state.tag_value(value.clone());
+                let tagged = state.tag_value_at(value.clone(), binding_span);
                 state.var_values[slot] = tagged;
             }
+        }
+        if let Some(error) = state.error.take() {
+            return Err(JitError::Runtime(error));
         }
         let mut values = vec![0i64; self.function.value_count as usize + self.max_phis];
         let result_tag = match self.backend {
@@ -358,7 +413,10 @@ impl NativeProgram {
         if let Some(trap) = state.trap.take() {
             return Err(JitError::Trap(trap));
         }
-        let result_span = state.span_for_offset(0);
+        let result_span = match state.return_offset {
+            Some(offset) => state.span_for_offset(offset),
+            None => state.span_for_offset(0),
+        };
         let value = state
             .decode_value(result_tag, result_span)
             .map_err(JitError::Runtime)?;
@@ -394,7 +452,15 @@ pub fn compile_chunk_with_backend(
         .iter()
         .map(|instruction| Span::new(instruction.line as usize, 1))
         .collect();
-    compile_internal(&function, &chunk.constants, backend, Some(spans))
+    let loop_sites = crate::bytecode::format::loop_sites(&chunk.main);
+    compile_internal(
+        &function,
+        &chunk.constants,
+        backend,
+        Some(spans),
+        Some(&chunk.main.code),
+        Some(&loop_sites),
+    )
 }
 
 /// Compiles a verified IR function with the default backend for this target.
@@ -419,7 +485,7 @@ pub fn compile_function_with_backend(
     constants: &[Constant],
     backend: BackendKind,
 ) -> std::result::Result<NativeProgram, JitError> {
-    compile_internal(function, constants, backend, None)
+    compile_internal(function, constants, backend, None, None, None)
 }
 
 fn compile_internal(
@@ -427,10 +493,12 @@ fn compile_internal(
     constants: &[Constant],
     backend: BackendKind,
     spans: Option<Vec<Span>>,
+    source: Option<&[Instruction]>,
+    source_sites: Option<&[LoopSite]>,
 ) -> std::result::Result<NativeProgram, JitError> {
-    let prepared = prepare(function, constants)?;
-    let spans = spans.unwrap_or_default();
+    let prepared = prepare(function, constants, source, source_sites)?;
     let max_steps = crate::interpreter::resolve_max_steps();
+    let max_iterations = crate::interpreter::resolve_max_iterations();
     match backend {
         BackendKind::Portable => Ok(NativeProgram {
             function: function.clone(),
@@ -441,8 +509,11 @@ fn compile_internal(
             max_phis: prepared.max_phis,
             machine_code: Vec::new(),
             spans,
-            loop_headers: prepared.loop_headers,
+            statement_offsets: prepared.statement_offsets,
+            charge_every_instruction: prepared.charge_every_instruction,
+            loop_plan: prepared.loop_plan,
             max_steps,
+            max_iterations,
             #[cfg(all(unix, target_arch = "x86_64"))]
             executable: None,
         }),
@@ -459,8 +530,11 @@ fn compile_internal(
                     max_phis: prepared.max_phis,
                     machine_code,
                     spans,
-                    loop_headers: prepared.loop_headers,
+                    statement_offsets: prepared.statement_offsets,
+                    charge_every_instruction: prepared.charge_every_instruction,
+                    loop_plan: prepared.loop_plan,
                     max_steps,
+                    max_iterations,
                     executable: Some(executable),
                 })
             }
@@ -475,17 +549,58 @@ fn compile_internal(
     }
 }
 
+/// How a supported native loop charges its turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopKind {
+    While,
+    Repeat,
+}
+
+impl LoopKind {
+    fn name(self) -> &'static str {
+        match self {
+            LoopKind::While => "while",
+            LoopKind::Repeat => "repeat",
+        }
+    }
+}
+
+/// Which edge of a block a loop-counter reset is attached to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EdgeKind {
+    Jump,
+    True,
+    False,
+}
+
+/// Static loop metadata used to mirror the VM's turn charging and per-loop cap.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LoopPlan {
+    kinds: Vec<LoopKind>,
+    /// Headers charged on every block entry (post-test `repeat ... until`).
+    entry_turns: BTreeMap<BlockId, usize>,
+    /// Branch blocks charged on their truthy edge (`while` conditions).
+    true_turns: BTreeMap<BlockId, usize>,
+    /// Edges that leave a loop (or enter its header from outside) and reset
+    /// every counter whose loop region the edge crosses.
+    resets: BTreeMap<(BlockId, EdgeKind), Vec<usize>>,
+}
+
 /// Shared validation and metadata prepared before either backend.
 struct Prepared {
     var_names: Vec<String>,
     name_slots: Vec<Option<usize>>,
     max_phis: usize,
-    loop_headers: BTreeSet<BlockId>,
+    statement_offsets: BTreeSet<u32>,
+    charge_every_instruction: bool,
+    loop_plan: LoopPlan,
 }
 
 fn prepare(
     function: &IrFunction,
     constants: &[Constant],
+    source: Option<&[Instruction]>,
+    source_sites: Option<&[LoopSite]>,
 ) -> std::result::Result<Prepared, JitError> {
     if function.blocks.is_empty() {
         return Err(JitError::InvalidIr(
@@ -712,34 +827,206 @@ fn prepare(
         }
     }
 
-    let mut loop_headers = BTreeSet::new();
-    for block in &function.blocks {
-        match &block.terminator {
-            IrTerminator::Jump(target) => {
-                if *target <= block.id {
-                    loop_headers.insert(*target);
-                }
-            }
-            IrTerminator::Branch {
-                if_true, if_false, ..
-            } => {
-                if *if_true <= block.id {
-                    loop_headers.insert(*if_true);
-                }
-                if *if_false <= block.id {
-                    loop_headers.insert(*if_false);
-                }
-            }
-            IrTerminator::Return(_) => {}
-        }
+    let charge_every_instruction = source.is_none();
+    let statement_offsets: BTreeSet<u32> = match source {
+        Some(code) => code
+            .iter()
+            .enumerate()
+            .filter(|(_, instruction)| {
+                instruction.opcode == Opcode::Nop
+                    && instruction.arg == crate::bytecode::STATEMENT_MARKER
+            })
+            .map(|(offset, _)| offset as u32)
+            .collect(),
+        None => BTreeSet::new(),
+    };
+
+    let mut loop_plan = LoopPlan::default();
+    if let Some(sites) = source_sites {
+        build_source_loop_plan(function, sites, &mut loop_plan)?;
+    } else {
+        build_cfg_loop_plan(function, &mut loop_plan);
     }
 
     Ok(Prepared {
         var_names,
         name_slots,
         max_phis,
-        loop_headers,
+        statement_offsets,
+        charge_every_instruction,
+        loop_plan,
     })
+}
+
+/// Builds loop metadata from the chunk's own loop sites, exactly as the
+/// bytecode VM does. This keeps loops whose back edge lowered away because the
+/// body always exits (for example every path `break`s or returns).
+fn build_source_loop_plan(
+    function: &IrFunction,
+    sites: &[LoopSite],
+    plan: &mut LoopPlan,
+) -> std::result::Result<(), JitError> {
+    let mut seen_headers = BTreeSet::new();
+    for site in sites {
+        if site.iterator {
+            continue;
+        }
+        let kind = if site.kind == "repeat" {
+            LoopKind::Repeat
+        } else {
+            LoopKind::While
+        };
+        let header = function
+            .blocks
+            .iter()
+            .find(|block| block.offset == site.top)
+            .map(|block| block.id)
+            .ok_or_else(|| {
+                JitError::UnsupportedOperation(format!(
+                    "loop site at offset {} has no matching basic block",
+                    site.top
+                ))
+            })?;
+        if !seen_headers.insert(header) {
+            continue;
+        }
+        let region: BTreeSet<BlockId> = function
+            .blocks
+            .iter()
+            .filter(|block| block.offset >= site.top && block.offset <= site.back_edge)
+            .map(|block| block.id)
+            .collect();
+        add_loop(function, plan, kind, header, &region);
+    }
+    Ok(())
+}
+
+/// Builds loop metadata for source-less IR by finding natural loops from its
+/// CFG back edges.
+fn build_cfg_loop_plan(function: &IrFunction, plan: &mut LoopPlan) {
+    let mut predecessors: Vec<Vec<BlockId>> = vec![Vec::new(); function.blocks.len()];
+    for block in &function.blocks {
+        match &block.terminator {
+            IrTerminator::Jump(target) => {
+                if let Some(list) = predecessors.get_mut(*target as usize) {
+                    list.push(block.id);
+                }
+            }
+            IrTerminator::Branch {
+                if_true, if_false, ..
+            } => {
+                for &target in &[*if_true, *if_false] {
+                    if let Some(list) = predecessors.get_mut(target as usize) {
+                        if !list.contains(&block.id) {
+                            list.push(block.id);
+                        }
+                    }
+                }
+            }
+            IrTerminator::Return(_) => {}
+        }
+    }
+
+    let mut back_sources: BTreeMap<BlockId, BTreeSet<BlockId>> = BTreeMap::new();
+    for block in &function.blocks {
+        match &block.terminator {
+            IrTerminator::Jump(target) => {
+                if *target <= block.id {
+                    back_sources.entry(*target).or_default().insert(block.id);
+                }
+            }
+            IrTerminator::Branch {
+                if_true, if_false, ..
+            } => {
+                for &target in &[*if_true, *if_false] {
+                    if target <= block.id {
+                        back_sources.entry(target).or_default().insert(block.id);
+                    }
+                }
+            }
+            IrTerminator::Return(_) => {}
+        }
+    }
+
+    for (header, tails) in back_sources {
+        let Some(block) = function.blocks.get(header as usize) else {
+            continue;
+        };
+        let kind = match &block.terminator {
+            IrTerminator::Branch {
+                if_true, if_false, ..
+            } if *if_true != header && *if_false != header => LoopKind::While,
+            _ => LoopKind::Repeat,
+        };
+        let mut region = BTreeSet::new();
+        region.insert(header);
+        for tail in tails {
+            let mut work = vec![tail];
+            while let Some(node) = work.pop() {
+                if node == header {
+                    continue;
+                }
+                if region.insert(node) {
+                    if let Some(list) = predecessors.get(node as usize) {
+                        for &pred in list {
+                            if !region.contains(&pred) {
+                                work.push(pred);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        add_loop(function, plan, kind, header, &region);
+    }
+}
+
+fn add_loop(
+    function: &IrFunction,
+    plan: &mut LoopPlan,
+    kind: LoopKind,
+    header: BlockId,
+    region: &BTreeSet<BlockId>,
+) {
+    let index = plan.kinds.len();
+    plan.kinds.push(kind);
+    match kind {
+        LoopKind::While => {
+            plan.true_turns.insert(header, index);
+        }
+        LoopKind::Repeat => {
+            plan.entry_turns.insert(header, index);
+        }
+    }
+    for block in &function.blocks {
+        let from_inside = region.contains(&block.id);
+        match &block.terminator {
+            IrTerminator::Jump(target) => {
+                let to_inside = region.contains(target);
+                if (from_inside && !to_inside) || (!from_inside && *target == header) {
+                    record_reset(plan, (block.id, EdgeKind::Jump), index);
+                }
+            }
+            IrTerminator::Branch {
+                if_true, if_false, ..
+            } => {
+                for (target, edge) in [(if_true, EdgeKind::True), (if_false, EdgeKind::False)] {
+                    let to_inside = region.contains(target);
+                    if (from_inside && !to_inside) || (!from_inside && *target == header) {
+                        record_reset(plan, (block.id, edge), index);
+                    }
+                }
+            }
+            IrTerminator::Return(_) => {}
+        }
+    }
+}
+
+fn record_reset(plan: &mut LoopPlan, key: (BlockId, EdgeKind), index: usize) {
+    let entry = plan.resets.entry(key).or_default();
+    if !entry.contains(&index) {
+        entry.push(index);
+    }
 }
 
 fn binary_op_id(opcode: Opcode) -> Option<u32> {
@@ -839,7 +1126,11 @@ struct RuntimeState {
     constant_flags: Vec<bool>,
     steps: usize,
     max_steps: usize,
-    spans: Vec<Span>,
+    max_iterations: usize,
+    loop_iterations: Vec<usize>,
+    loop_kinds: Vec<&'static str>,
+    return_offset: Option<u32>,
+    spans: Option<Vec<Span>>,
 }
 
 impl RuntimeState {
@@ -859,8 +1150,18 @@ impl RuntimeState {
             constant_flags: vec![false; program.var_names.len()],
             steps: 0,
             max_steps: program.max_steps,
+            max_iterations: program.max_iterations,
+            loop_iterations: vec![0; program.loop_plan.kinds.len()],
+            loop_kinds: program
+                .loop_plan
+                .kinds
+                .iter()
+                .map(|kind| kind.name())
+                .collect(),
+            return_offset: None,
             spans: program.spans.clone(),
         };
+        let constant_span = state.span_for_offset(0);
         for constant in &program.constants {
             let value = match constant {
                 Constant::Number(number) => Value::Number(*number),
@@ -873,8 +1174,11 @@ impl RuntimeState {
                     ))
                 }
             };
-            let tag = state.tag_value(value);
+            let tag = state.tag_value_at(value, constant_span);
             state.constants.push(tag);
+        }
+        if let Some(error) = state.error.take() {
+            return Err(JitError::Runtime(error));
         }
         Ok(state)
     }
@@ -887,17 +1191,20 @@ impl RuntimeState {
     }
 
     fn span_for_offset(&self, offset: u32) -> Span {
-        self.spans
-            .get(offset as usize)
-            .copied()
-            .unwrap_or_else(|| Span::new(offset as usize + 1, 1))
+        match &self.spans {
+            Some(spans) => spans
+                .get(offset as usize)
+                .copied()
+                .unwrap_or_else(Span::unknown),
+            None => Span::unknown(),
+        }
     }
 
     fn runtime_error(&mut self, span: Span, message: impl Into<String>) {
         self.set_error(Error::Runtime(message.into(), span));
     }
 
-    fn tag_value(&mut self, value: Value) -> i64 {
+    fn tag_value_at(&mut self, value: Value, span: Span) -> i64 {
         if matches!(value.kind(), ValueKind::Nothing) {
             return TAG_NOTHING;
         }
@@ -905,6 +1212,13 @@ impl RuntimeState {
             if let Some(integer) = exact_tag_int(*number) {
                 return encode_int(integer);
             }
+        }
+        if self.boxes.len() >= MAX_NATIVE_BOXES {
+            self.set_error(Error::Limit(
+                format!("Native boxed-value limit of {MAX_NATIVE_BOXES} reached"),
+                span,
+            ));
+            return TAG_NOTHING;
         }
         let boxed = BoxedValue(Box::new(value));
         let pointer = (&*boxed.0) as *const Value as i64;
@@ -960,7 +1274,7 @@ fn binary_runtime(state: &mut RuntimeState, op_id: u32, left: i64, right: i64, s
         }
     };
     match runtime::binary_op(span, &op, left, right) {
-        Ok(value) => state.tag_value(value),
+        Ok(value) => state.tag_value_at(value, span),
         Err(error) => {
             state.set_error(error);
             0
@@ -982,7 +1296,7 @@ fn unary_runtime(state: &mut RuntimeState, op_id: u32, operand: i64, span: Span)
         }
     };
     match runtime::unary_op(span, &op, value) {
-        Ok(value) => state.tag_value(value),
+        Ok(value) => state.tag_value_at(value, span),
         Err(error) => {
             state.set_error(error);
             0
@@ -1065,6 +1379,37 @@ fn charge_step_runtime(state: &mut RuntimeState, span: Span) -> i64 {
     0
 }
 
+fn loop_turn_runtime(state: &mut RuntimeState, index: u32, span: Span) -> i64 {
+    let index = index as usize;
+    let Some(kind) = state.loop_kinds.get(index).copied() else {
+        state.runtime_error(span, format!("native code entered unknown loop {index}"));
+        return 0;
+    };
+    let max_iterations = state.max_iterations;
+    let Some(&iterations) = state.loop_iterations.get(index) else {
+        state.runtime_error(span, format!("native loop {index} has no counter"));
+        return 0;
+    };
+    if iterations >= max_iterations {
+        state.set_error(Error::Limit(
+            format!("Maximum of {max_iterations} iterations reached in a '{kind}' loop"),
+            span,
+        ));
+        return 0;
+    }
+    if let Some(slot) = state.loop_iterations.get_mut(index) {
+        *slot = iterations.saturating_add(1);
+    }
+    charge_step_runtime(state, span)
+}
+
+fn loop_reset_runtime(state: &mut RuntimeState, index: u32) -> i64 {
+    if let Some(slot) = state.loop_iterations.get_mut(index as usize) {
+        *slot = 0;
+    }
+    0
+}
+
 fn portable_binary(state: &mut RuntimeState, op_id: u32, left: i64, right: i64, span: Span) -> i64 {
     if matches!(op_id, 0..=2) {
         if let (Some(left_int), Some(right_int)) = (inline_int(left), inline_int(right)) {
@@ -1142,15 +1487,23 @@ fn execute_portable(
         let block: &IrBlock = function.blocks.get(current_block as usize).ok_or_else(|| {
             JitError::InvalidIr(format!("execution jumped to missing block {current_block}"))
         })?;
-        if program.loop_headers.contains(&current_block) {
+        if let Some(&loop_index) = program.loop_plan.entry_turns.get(&current_block) {
             let span = state.span_for_offset(block.offset);
-            charge_step_runtime(state, span);
+            loop_turn_runtime(state, loop_index as u32, span);
             if state.error_flag != 0 {
                 return Ok(0);
             }
         }
         for instruction in &block.instructions {
             let span = state.span_for_offset(instruction.offset);
+            if program.charge_every_instruction
+                || program.statement_offsets.contains(&instruction.offset)
+            {
+                charge_step_runtime(state, span);
+                if state.error_flag != 0 {
+                    return Ok(0);
+                }
+            }
             match &instruction.op {
                 IrOp::Nop | IrOp::Pop(_) => {}
                 IrOp::Const(index) => {
@@ -1258,6 +1611,15 @@ fn execute_portable(
         }
         match &block.terminator {
             IrTerminator::Jump(target) => {
+                if let Some(resets) = program
+                    .loop_plan
+                    .resets
+                    .get(&(current_block, EdgeKind::Jump))
+                {
+                    for &loop_index in resets {
+                        loop_reset_runtime(state, loop_index as u32);
+                    }
+                }
                 portable_phi_copies(function, values, current_block, *target)?;
                 current_block = *target;
             }
@@ -1271,11 +1633,31 @@ fn execute_portable(
                 if state.error_flag != 0 {
                     return Ok(0);
                 }
-                let target = if truthy != 0 { *if_true } else { *if_false };
+                let branch_true = truthy != 0;
+                if branch_true {
+                    if let Some(&loop_index) = program.loop_plan.true_turns.get(&current_block) {
+                        loop_turn_runtime(state, loop_index as u32, span);
+                        if state.error_flag != 0 {
+                            return Ok(0);
+                        }
+                    }
+                }
+                let edge_kind = if branch_true {
+                    EdgeKind::True
+                } else {
+                    EdgeKind::False
+                };
+                if let Some(resets) = program.loop_plan.resets.get(&(current_block, edge_kind)) {
+                    for &loop_index in resets {
+                        loop_reset_runtime(state, loop_index as u32);
+                    }
+                }
+                let target = if branch_true { *if_true } else { *if_false };
                 portable_phi_copies(function, values, current_block, target)?;
                 current_block = target;
             }
             IrTerminator::Return(value) => {
+                state.return_offset = Some(block.offset);
                 return Ok(value.map_or(TAG_NOTHING, |value| values[value as usize]));
             }
         }
@@ -1515,6 +1897,33 @@ mod native {
 
     extern "C" fn rt_step(offset: u32, ctx: *mut RuntimeState) -> i64 {
         ffi_guard(ctx, offset, charge_step_runtime)
+    }
+
+    extern "C" fn rt_loop_turn(loop_index: u32, offset: u32, ctx: *mut RuntimeState) -> i64 {
+        ffi_guard(ctx, offset, |state, span| {
+            loop_turn_runtime(state, loop_index, span)
+        })
+    }
+
+    extern "C" fn rt_loop_reset(loop_index: u32, ctx: *mut RuntimeState) -> i64 {
+        if ctx.is_null() {
+            return 0;
+        }
+        // SAFETY: generated code passes the live RuntimeState pointer it was
+        // invoked with; no Rust reference aliases it across the call.
+        let state = unsafe { &mut *ctx };
+        loop_reset_runtime(state, loop_index)
+    }
+
+    extern "C" fn rt_return_offset(offset: u32, ctx: *mut RuntimeState) -> i64 {
+        if ctx.is_null() {
+            return 0;
+        }
+        // SAFETY: generated code passes the live RuntimeState pointer it was
+        // invoked with; no Rust reference aliases it across the call.
+        let state = unsafe { &mut *ctx };
+        state.return_offset = Some(offset);
+        0
     }
 
     struct Patch {
@@ -1798,10 +2207,11 @@ mod native {
 
         for (index, block) in function.blocks.iter().enumerate() {
             emitter.bind(block_labels[index]);
-            if prepared.loop_headers.contains(&block.id) {
-                emitter.mov_ri(RDI, block.offset as i64);
-                emitter.mov_rr(RSI, R15);
-                emitter.call_abs(rt_step as *const () as usize);
+            if let Some(&loop_index) = prepared.loop_plan.entry_turns.get(&block.id) {
+                emitter.mov_ri(RDI, loop_index as i64);
+                emitter.mov_ri(RSI, block.offset as i64);
+                emitter.mov_rr(RDX, R15);
+                emitter.call_abs(rt_loop_turn as *const () as usize);
                 emit_error_check(&mut emitter, &error_label);
             }
             for instruction in &block.instructions {
@@ -1809,6 +2219,10 @@ mod native {
             }
             match &block.terminator {
                 IrTerminator::Jump(target) => {
+                    emit_loop_resets(
+                        &mut emitter,
+                        prepared.loop_plan.resets.get(&(block.id, EdgeKind::Jump)),
+                    );
                     emit_edge(&mut emitter, function, block.id, *target, &block_labels)?;
                 }
                 IrTerminator::Branch {
@@ -1824,15 +2238,36 @@ mod native {
                     emitter.test_eax_eax();
                     let false_edge = emitter.new_label();
                     emitter.jcc_label(0x84, false_edge); // jz
+                    if let Some(&loop_index) = prepared.loop_plan.true_turns.get(&block.id) {
+                        emitter.mov_ri(RDI, loop_index as i64);
+                        emitter.mov_ri(RSI, block.offset as i64);
+                        emitter.mov_rr(RDX, R15);
+                        emitter.call_abs(rt_loop_turn as *const () as usize);
+                        emit_error_check(&mut emitter, &error_label);
+                    }
+                    emit_loop_resets(
+                        &mut emitter,
+                        prepared.loop_plan.resets.get(&(block.id, EdgeKind::True)),
+                    );
                     emit_edge(&mut emitter, function, block.id, *if_true, &block_labels)?;
                     emitter.bind(false_edge);
+                    emit_loop_resets(
+                        &mut emitter,
+                        prepared.loop_plan.resets.get(&(block.id, EdgeKind::False)),
+                    );
                     emit_edge(&mut emitter, function, block.id, *if_false, &block_labels)?;
                 }
                 IrTerminator::Return(Some(value)) => {
+                    emitter.mov_ri(RDI, block.offset as i64);
+                    emitter.mov_rr(RSI, R15);
+                    emitter.call_abs(rt_return_offset as *const () as usize);
                     emitter.mov_rm(RBX, (*value as i32) * 8, RAX);
                     emitter.jmp_label(epilogue_label);
                 }
                 IrTerminator::Return(None) => {
+                    emitter.mov_ri(RDI, block.offset as i64);
+                    emitter.mov_rr(RSI, R15);
+                    emitter.call_abs(rt_return_offset as *const () as usize);
                     emitter.xor_rr(RAX, RAX);
                     emitter.jmp_label(epilogue_label);
                 }
@@ -1858,6 +2293,17 @@ mod native {
         }
         let executable = ExecutableMemory::new(&code)?;
         Ok((code, executable))
+    }
+
+    fn emit_loop_resets(emitter: &mut Emitter, resets: Option<&Vec<usize>>) {
+        let Some(indices) = resets else {
+            return;
+        };
+        for &loop_index in indices {
+            emitter.mov_ri(RDI, loop_index as i64);
+            emitter.mov_rr(RSI, R15);
+            emitter.call_abs(rt_loop_reset as *const () as usize);
+        }
     }
 
     fn emit_edge(
@@ -1924,6 +2370,12 @@ mod native {
         error_label: &usize,
     ) -> std::result::Result<(), JitError> {
         let offset = instruction.offset;
+        if prepared.charge_every_instruction || prepared.statement_offsets.contains(&offset) {
+            emitter.mov_ri(RDI, offset as i64);
+            emitter.mov_rr(RSI, R15);
+            emitter.call_abs(rt_step as *const () as usize);
+            emit_error_check(emitter, error_label);
+        }
         match &instruction.op {
             IrOp::Nop | IrOp::Pop(_) => {}
             IrOp::Const(index) => {
