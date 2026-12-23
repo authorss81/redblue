@@ -13,9 +13,18 @@
 //!
 //! Every lowered function is checked by [`verify_function`] before
 //! [`lower_block`] returns it: block targets, unique SSA definitions, phi
-//! predecessor lists, stack-entry heights, dominance of every use, and the
-//! operand shapes of each IR operation are all verified. The lowering and the
-//! verifier are pure functions of the block and its constant pool.
+//! predecessor lists, dominance of every use (a use outside its own block in
+//! an unreachable block has no dominator and is refused), and the operand
+//! shapes of each IR operation are all verified. Stack-entry heights are
+//! checked by the lowerer's dataflow pass before the IR is built. Unreachable
+//! basic blocks are emitted empty with a `Return(None)` terminator so dead code
+//! after a `Return` never aborts lowering. The lowering and the verifier are
+//! pure functions of the block and its constant pool.
+//!
+//! Lowering runs synchronously inside a single VM step, so [`lower_block`]
+//! refuses blocks above [`MAX_LOWERED_INSTRUCTIONS`] or [`MAX_LOWERED_BLOCKS`]
+//! with [`LowerError::TooLarge`] and the VM falls back to interpretation
+//! instead of running unbounded verification work in one step.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -28,6 +37,16 @@ pub type BlockId = u32;
 
 /// The index of an SSA value inside an [`IrFunction`].
 pub type ValueId = u32;
+
+/// Maximum number of bytecode instructions [`lower_block`] will lower.
+///
+/// Lowering runs synchronously inside one VM step, so its cost is bounded
+/// independently of the VM's step budget; larger blocks fall back to
+/// interpretation.
+pub const MAX_LOWERED_INSTRUCTIONS: usize = 4_096;
+
+/// Maximum number of basic blocks [`lower_block`] will lower.
+pub const MAX_LOWERED_BLOCKS: usize = 256;
 
 /// Why a block could not be lowered into verified SSA IR.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +78,13 @@ pub enum LowerError {
     },
     /// A CFG edge the verifier or phi builder needed was not recorded.
     MissingEdge { from: BlockId, to: BlockId },
+    /// The block is larger than the bounded lowering limits.
+    TooLarge {
+        instructions: usize,
+        max_instructions: usize,
+        blocks: usize,
+        max_blocks: usize,
+    },
     /// The produced IR failed an SSA or CFG verification rule.
     Verification(String),
 }
@@ -110,6 +136,16 @@ impl fmt::Display for LowerError {
                     "missing CFG edge from block {from} to block {to}"
                 )
             }
+            LowerError::TooLarge {
+                instructions,
+                max_instructions,
+                blocks,
+                max_blocks,
+            } => write!(
+                formatter,
+                "block has {instructions} instruction(s) and {blocks} basic block(s), \
+                 above lowering limits {max_instructions} and {max_blocks}"
+            ),
             LowerError::Verification(message) => {
                 write!(formatter, "IR verification failed: {message}")
             }
@@ -232,10 +268,26 @@ pub enum IrTerminator {
 pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, LowerError> {
     let code = &block.code;
     let len = code.len();
+    if len > MAX_LOWERED_INSTRUCTIONS {
+        return Err(LowerError::TooLarge {
+            instructions: len,
+            max_instructions: MAX_LOWERED_INSTRUCTIONS,
+            blocks: 0,
+            max_blocks: MAX_LOWERED_BLOCKS,
+        });
+    }
+    let starts = block_starts(code);
+    if starts.len() > MAX_LOWERED_BLOCKS {
+        return Err(LowerError::TooLarge {
+            instructions: len,
+            max_instructions: MAX_LOWERED_INSTRUCTIONS,
+            blocks: starts.len(),
+            max_blocks: MAX_LOWERED_BLOCKS,
+        });
+    }
     validate_instructions(code, constants)?;
 
     let loop_tops = loop_top_stores(code);
-    let starts = block_starts(code);
     let block_of = |offset: usize| -> Result<BlockId, LowerError> {
         starts
             .binary_search(&offset)
@@ -249,6 +301,11 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
 
     let mut predecessors: Vec<Vec<BlockId>> = vec![Vec::new(); block_count];
     for (from, successors) in edges.iter().enumerate() {
+        // Edges from unreachable blocks vanish with them: emitting those
+        // blocks empty must not make a live block wait on a dead predecessor.
+        if depths[from].is_none() {
+            continue;
+        }
         for &to in successors {
             let list = &mut predecessors[to as usize];
             if !list.contains(&(from as BlockId)) {
@@ -263,16 +320,17 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
     let mut next_value: ValueId = 0;
     let mut phis: Vec<Vec<IrPhi>> = Vec::with_capacity(block_count);
     for block_id in 0..block_count {
-        let depth = depths[block_id];
         let mut block_phis = Vec::new();
-        if !predecessors[block_id].is_empty() {
-            for _ in 0..depth {
-                let result = next_value;
-                next_value += 1;
-                block_phis.push(IrPhi {
-                    result,
-                    inputs: Vec::new(),
-                });
+        if let Some(depth) = depths[block_id] {
+            if !predecessors[block_id].is_empty() {
+                for _ in 0..depth {
+                    let result = next_value;
+                    next_value += 1;
+                    block_phis.push(IrPhi {
+                        result,
+                        inputs: Vec::new(),
+                    });
+                }
             }
         }
         phis.push(block_phis);
@@ -283,6 +341,12 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
     let mut outgoing: Vec<Vec<(BlockId, Vec<ValueId>)>> = vec![Vec::new(); block_count];
 
     for block_id in 0..block_count {
+        if depths[block_id].is_none() {
+            // Dead code after a return (or another unreachable block) is not
+            // lowered; its stack height is undefined, not zero.
+            terminators[block_id] = Some(IrTerminator::Return(None));
+            continue;
+        }
         let start = starts[block_id];
         let end = starts.get(block_id + 1).copied().unwrap_or(len);
         let mut stack: Vec<ValueId> = phis[block_id].iter().map(|phi| phi.result).collect();
@@ -523,7 +587,7 @@ pub fn lower_block(block: &Block, constants: &[Constant]) -> Result<IrFunction, 
         ir_blocks.push(IrBlock {
             id: block_id as BlockId,
             offset: starts[block_id] as u32,
-            stack_depth: depths[block_id],
+            stack_depth: depths[block_id].unwrap_or(0),
             phis: std::mem::take(&mut phis[block_id]),
             instructions: std::mem::take(&mut instructions[block_id]),
             terminator: terminators[block_id]
@@ -632,10 +696,21 @@ fn validate_instructions(code: &[Instruction], constants: &[Constant]) -> Result
     Ok(())
 }
 
+/// The `GET_ITER` / `GET_RANGE` that opens a sequence loop immediately above
+/// its loop-variable `STORE`, if `top` is such a loop's header.
+pub(crate) fn loop_iterator_setup(code: &[Instruction], top: u32) -> Option<&Instruction> {
+    let previous = top.checked_sub(1).and_then(|at| code.get(at as usize))?;
+    matches!(previous.opcode, Opcode::GetIter | Opcode::GetRange).then_some(previous)
+}
+
 fn loop_top_stores(code: &[Instruction]) -> Vec<bool> {
     let mut tops = vec![false; code.len()];
     for (index, instruction) in code.iter().enumerate() {
-        if !matches!(instruction.opcode, Opcode::Jump | Opcode::JumpIfFalse) {
+        // Mirror the VM's `store`: only an iterator loop's backward `JUMP`
+        // whose target is the `STORE` immediately below `GET_ITER` /
+        // `GET_RANGE` is a loop-variable store. A `JumpIfFalse` backedge is a
+        // `repeat ... until` loop whose header is a filler, never a `STORE`.
+        if instruction.opcode != Opcode::Jump {
             continue;
         }
         let target = instruction.arg as usize;
@@ -643,6 +718,7 @@ fn loop_top_stores(code: &[Instruction]) -> Vec<bool> {
             && code
                 .get(target)
                 .is_some_and(|instruction| instruction.opcode == Opcode::Store)
+            && loop_iterator_setup(code, instruction.arg).is_some()
         {
             tops[target] = true;
         }
@@ -749,7 +825,7 @@ fn stack_depths(
     starts: &[usize],
     loop_tops: &[bool],
     edges: &[Vec<BlockId>],
-) -> Result<Vec<usize>, LowerError> {
+) -> Result<Vec<Option<usize>>, LowerError> {
     let mut depths: Vec<Option<usize>> = vec![None; starts.len()];
     depths[0] = Some(0);
     let mut worklist = std::collections::VecDeque::new();
@@ -758,7 +834,9 @@ fn stack_depths(
     while let Some(block_id) = worklist.pop_front() {
         let start = starts[block_id];
         let end = starts.get(block_id + 1).copied().unwrap_or(len);
-        let mut depth = depths[block_id].unwrap_or(0);
+        let Some(mut depth) = depths[block_id] else {
+            continue;
+        };
         for offset in start..end {
             let instruction = code[offset];
             let (pop, push) = stack_effect(instruction, loop_tops[offset])?;
@@ -797,7 +875,7 @@ fn stack_depths(
         }
     }
 
-    Ok(depths.into_iter().map(|depth| depth.unwrap_or(0)).collect())
+    Ok(depths)
 }
 
 /// Verifies the SSA and CFG invariants of a lowered function.
@@ -859,6 +937,32 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
         position: usize,
     }
 
+    let definition_sites: usize = function
+        .blocks
+        .iter()
+        .map(|block| {
+            block.phis.len()
+                + block
+                    .instructions
+                    .iter()
+                    .filter(|instruction| {
+                        matches!(
+                            instruction.op,
+                            IrOp::Const(_)
+                                | IrOp::Load(_)
+                                | IrOp::Binary { .. }
+                                | IrOp::Unary { .. }
+                        )
+                    })
+                    .count()
+        })
+        .sum();
+    if function.value_count as usize > definition_sites {
+        return Err(LowerError::Verification(format!(
+            "value_count {} exceeds the {definition_sites} definition site(s) in the function",
+            function.value_count
+        )));
+    }
     let mut definitions: Vec<Option<DefSite>> = vec![None; function.value_count as usize];
     let mut define = |value: ValueId, block: usize, position: usize| -> Result<(), LowerError> {
         let slot = definitions.get_mut(value as usize).ok_or_else(|| {
@@ -943,63 +1047,117 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
         }
     }
 
-    let mut reachable = vec![false; block_count];
-    let mut pending = vec![0usize];
-    reachable[0] = true;
-    while let Some(block) = pending.pop() {
-        for &successor in &successors[block] {
+    // Cooper-Harvey-Kennedy dominators over the reverse postorder of the
+    // reachable CFG: O(n) memory and near-linear time in practice, instead of
+    // a boolean dominance matrix re-scanned to a fixed point (O(n²) memory,
+    // O(n³) worst-case time). Lowering runs inside one VM step, so keeping the
+    // per-call work small matters.
+    let mut visited = vec![false; block_count];
+    let mut postorder = Vec::with_capacity(block_count);
+    let mut dfs: Vec<(usize, usize)> = vec![(0, 0)];
+    visited[0] = true;
+    while let Some((block, next_successor)) = dfs.last_mut() {
+        let block = *block;
+        if let Some(&successor) = successors[block].get(*next_successor) {
+            *next_successor += 1;
             let successor = successor as usize;
-            if !reachable[successor] {
-                reachable[successor] = true;
-                pending.push(successor);
+            if !visited[successor] {
+                visited[successor] = true;
+                dfs.push((successor, 0));
+            }
+        } else {
+            postorder.push(block);
+            dfs.pop();
+        }
+    }
+    let mut rpo_order = postorder;
+    rpo_order.reverse();
+    let mut rpo_number = vec![usize::MAX; block_count];
+    for (number, &block) in rpo_order.iter().enumerate() {
+        rpo_number[block] = number;
+    }
+
+    fn intersect(
+        mut first: usize,
+        mut second: usize,
+        immediate_dominator: &[Option<usize>],
+        rpo_number: &[usize],
+    ) -> usize {
+        while first != second {
+            while rpo_number[first] > rpo_number[second] {
+                match immediate_dominator[first] {
+                    Some(parent) => first = parent,
+                    None => return first,
+                }
+            }
+            while rpo_number[second] > rpo_number[first] {
+                match immediate_dominator[second] {
+                    Some(parent) => second = parent,
+                    None => return second,
+                }
+            }
+        }
+        first
+    }
+
+    let mut immediate_dominator = vec![None::<usize>; block_count];
+    immediate_dominator[0] = Some(0);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &block in rpo_order.iter().skip(1) {
+            let mut new_dominator = None;
+            for &pred in &predecessors[block] {
+                let pred = pred as usize;
+                if rpo_number[pred] == usize::MAX || immediate_dominator[pred].is_none() {
+                    continue;
+                }
+                new_dominator = Some(match new_dominator {
+                    None => pred,
+                    Some(current) => intersect(pred, current, &immediate_dominator, &rpo_number),
+                });
+            }
+            if let Some(new_dominator) = new_dominator {
+                if immediate_dominator[block] != Some(new_dominator) {
+                    immediate_dominator[block] = Some(new_dominator);
+                    changed = true;
+                }
             }
         }
     }
 
-    let mut dominators = vec![vec![false; block_count]; block_count];
-    for block in 0..block_count {
-        if !reachable[block] {
-            continue;
+    // Build the dominator tree and assign DFS entry/exit times so dominance
+    // queries are O(1): `a` dominates `b` iff `a`'s interval contains `b`'s.
+    let mut dominator_children: Vec<Vec<usize>> = vec![Vec::new(); block_count];
+    for (block, dominator) in immediate_dominator.iter().enumerate().skip(1) {
+        if let Some(parent) = *dominator {
+            dominator_children[parent].push(block);
         }
-        if block == 0 {
-            dominators[block][0] = true;
+    }
+    let mut entry = vec![0usize; block_count];
+    let mut exit = vec![0usize; block_count];
+    let mut timer = 0usize;
+    let mut dominator_dfs: Vec<(usize, usize)> = vec![(0, 0)];
+    entry[0] = timer;
+    timer += 1;
+    while let Some((block, next_child)) = dominator_dfs.last_mut() {
+        let block = *block;
+        if let Some(&child) = dominator_children[block].get(*next_child) {
+            *next_child += 1;
+            entry[child] = timer;
+            timer += 1;
+            dominator_dfs.push((child, 0));
         } else {
-            dominators[block].copy_from_slice(&reachable);
+            exit[block] = timer;
+            dominator_dfs.pop();
         }
     }
-    loop {
-        let mut changed = false;
-        for block in 1..block_count {
-            if !reachable[block] {
-                continue;
-            }
-            let reachable_preds: Vec<usize> = predecessors[block]
-                .iter()
-                .map(|pred| *pred as usize)
-                .filter(|pred| reachable[*pred])
-                .collect();
-            if reachable_preds.is_empty() {
-                continue;
-            }
-            let mut next = vec![false; block_count];
-            for candidate in 0..block_count {
-                if !reachable[candidate] {
-                    continue;
-                }
-                let in_all = reachable_preds
-                    .iter()
-                    .all(|pred| dominators[*pred][candidate]);
-                next[candidate] = candidate == block || in_all;
-            }
-            if next != dominators[block] {
-                dominators[block] = next;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    let dominates = |a: usize, b: usize| -> bool {
+        rpo_number[a] != usize::MAX
+            && rpo_number[b] != usize::MAX
+            && entry[a] <= entry[b]
+            && exit[b] <= exit[a]
+    };
 
     let definition_of = |value: ValueId| -> Result<DefSite, LowerError> {
         definitions
@@ -1015,8 +1173,7 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
      -> Result<(), LowerError> {
         let definition = definition_of(value)?;
         if is_phi_input {
-            if definition.block != block && reachable[block] && !dominators[block][definition.block]
-            {
+            if definition.block != block && !dominates(definition.block, block) {
                 return Err(LowerError::Verification(format!(
                     "value {value} is defined in block {} which does not dominate predecessor \
                      block {block}",
@@ -1031,7 +1188,7 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
                     "value {value} is used before its definition in block {block}"
                 )));
             }
-        } else if reachable[block] && !dominators[block][definition.block] {
+        } else if !dominates(definition.block, block) {
             return Err(LowerError::Verification(format!(
                 "value {value} is defined in block {} which does not dominate block {block}",
                 definition.block

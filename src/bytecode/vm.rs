@@ -39,7 +39,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use crate::bytecode::format::{Block, Chunk, Constant, Instruction};
-use crate::bytecode::ir::lower_block;
+use crate::bytecode::ir::{loop_iterator_setup, lower_block};
 use crate::bytecode::opcode::Opcode;
 use crate::bytecode::{
     END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, STATEMENT_MARKER,
@@ -745,19 +745,16 @@ fn loop_sites(block: &Block) -> Vec<LoopSite> {
         }
         let top = instruction.arg;
         let back_edge = index as u32;
-        let (iterator, kind) = match top
-            .checked_sub(1)
-            .and_then(|at| block.code.get(at as usize))
-        {
+        let (iterator, kind) = match loop_iterator_setup(&block.code, top) {
             Some(previous) if previous.opcode == Opcode::GetIter => (true, "for each"),
-            Some(previous) if previous.opcode == Opcode::GetRange => {
+            Some(previous) => {
                 if previous.aux == 1 {
                     (true, "repeat")
                 } else {
                     (true, "for each from")
                 }
             }
-            _ => (false, "while"),
+            None => (false, "while"),
         };
         let exit = if iterator {
             back_edge + 1
@@ -1062,7 +1059,7 @@ pub struct BlockHotness {
     pub path: Vec<u32>,
     /// The block's declaration name.
     pub name: String,
-    /// How many times a frame of this block has executed an instruction.
+    /// How many times a frame of this block has been entered.
     pub invocations: u64,
     /// One counter per loop in the block, in source-offset order.
     pub loops: Vec<LoopHotness>,
@@ -1312,6 +1309,9 @@ pub struct BytecodeVm {
     /// Backedge count at which a hot loop triggers the IR lowering pass.
     /// `0` disables lowering without disabling the counters.
     hot_loop_threshold: u32,
+    /// Whether hot-loop invocation and backedge counters are collected at all.
+    /// Off skips the profiling work on the interpreter's hot path.
+    hot_loop_profiling: bool,
     /// Per-chunk invocation counters for this run, in first-seen order.
     chunk_profiles: Vec<ChunkInvocation>,
     /// Each chunk's slot in `chunk_profiles`, by chunk address.
@@ -1447,6 +1447,7 @@ impl BytecodeVm {
             numeric_fast_path_hits: 0,
             numeric_fast_path_fallbacks: 0,
             hot_loop_threshold: DEFAULT_HOT_LOOP_THRESHOLD,
+            hot_loop_profiling: true,
             chunk_profiles: Vec::new(),
             chunk_profile_ids: HashMap::new(),
             block_profiles: Vec::new(),
@@ -1514,6 +1515,31 @@ impl BytecodeVm {
     /// The current hot-loop lowering threshold.
     pub fn hot_loop_threshold(&self) -> u32 {
         self.hot_loop_threshold
+    }
+
+    /// Builds a VM with hot-loop profiling either enabled or disabled.
+    ///
+    /// Disabling profiling skips the per-invocation and per-backedge counter
+    /// work on the interpreter's hot path, so no loop can reach the lowering
+    /// threshold during the run.
+    pub fn with_hot_loop_profiling(enabled: bool) -> Self {
+        let mut vm = Self::new();
+        vm.hot_loop_profiling = enabled;
+        vm
+    }
+
+    /// Enables or disables hot-loop profiling for subsequent runs.
+    ///
+    /// Disabling skips the per-invocation and per-backedge counter work on the
+    /// interpreter's hot path; any existing counters remain observable until
+    /// the next run clears them.
+    pub fn set_hot_loop_profiling(&mut self, enabled: bool) {
+        self.hot_loop_profiling = enabled;
+    }
+
+    /// Whether hot-loop profiling counters are collected for runs.
+    pub fn hot_loop_profiling(&self) -> bool {
+        self.hot_loop_profiling
     }
 
     /// Per-chunk invocation counters for the most recent run, in first-seen
@@ -2811,7 +2837,9 @@ impl BytecodeVm {
         let frame = self.frames.len() - 1;
         if !self.frames[frame].entered {
             self.frames[frame].entered = true;
-            self.record_block_invocation(frame);
+            if self.hot_loop_profiling {
+                self.record_block_invocation(frame);
+            }
         }
         let ip = self.frames[frame].ip;
         let Some(instruction) = self.instruction_at(frame, ip)? else {
@@ -3085,7 +3113,9 @@ impl BytecodeVm {
                             self.advance(frame);
                         }
                     } else {
-                        self.record_loop_backedge(frame, self.frames[frame].ip as u32);
+                        if self.hot_loop_profiling {
+                            self.record_loop_backedge(frame, self.frames[frame].ip as u32);
+                        }
                         self.set_ip(frame, target);
                     }
                     return Ok(());
@@ -3241,7 +3271,7 @@ impl BytecodeVm {
     /// `JUMP`, which is a `while` loop's turn-over when it goes backwards.
     fn jump(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
         let ip = self.frames[frame].ip as u32;
-        if instruction.arg <= ip {
+        if self.hot_loop_profiling && instruction.arg <= ip {
             self.record_loop_backedge(frame, ip);
         }
         self.set_ip(frame, instruction.arg as usize);
@@ -3252,6 +3282,9 @@ impl BytecodeVm {
 
     /// Counts one entry of `chunk` for the current run.
     fn record_chunk_invocation(&mut self, chunk: &Arc<Chunk>) {
+        if !self.hot_loop_profiling {
+            return;
+        }
         let key = Arc::as_ptr(chunk) as usize;
         if let Some(slot) = self.chunk_profile_ids.get(&key).copied() {
             if let Some(profile) = self.chunk_profiles.get_mut(slot) {
@@ -3332,6 +3365,9 @@ impl BytecodeVm {
 
     /// Charges one block entry to its invocation counter.
     fn record_block_invocation(&mut self, frame: usize) {
+        if !self.hot_loop_profiling {
+            return;
+        }
         if let Some(index) = self.hot_block_index(frame) {
             if let Some(profile) = self.block_profiles.get_mut(index) {
                 profile.invocations += 1;
@@ -3347,6 +3383,9 @@ impl BytecodeVm {
     /// touches the frames, stack or instruction stream. A refused lowering is
     /// recorded as a fallback and the VM continues interpreting unchanged.
     fn record_loop_backedge(&mut self, frame: usize, back_edge: u32) {
+        if !self.hot_loop_profiling {
+            return;
+        }
         let Some(block_index) = self.hot_block_index(frame) else {
             return;
         };
