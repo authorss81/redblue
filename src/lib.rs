@@ -2181,6 +2181,7 @@ mod doc_link_tests {
     fn rustdoc_outcome_with(fixture: &str, extra_args: &[&str]) -> Result<String, String> {
         let source = root().join("tests/fixtures").join(fixture);
         let out = root().join("target/tmp/doc-links-fixtures").join(fixture);
+        let _ = std::fs::remove_dir_all(&out);
         let output = Command::new(rustdoc())
             .arg(&source)
             .arg("--edition")
