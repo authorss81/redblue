@@ -1,0 +1,46 @@
+name: Compiler vs Rust Benchmark
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'src/bytecode/**'
+      - 'src/interpreter.rs'
+      - 'scripts/bench_vs_rust.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: Release Benchmark (rb vs rustc -O)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release rb binary
+        run: cargo build --release --locked --bin rb
+
+      - name: Run rb vs rustc -O benchmarks
+        run: |
+          python3 scripts/bench_vs_rust.py \
+            --rb target/release/rb \
+            --runs 5 \
+            --md-out benchmark_report.md \
+            --json-out benchmark_report.json
+          cat benchmark_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark report
+        uses: actions/upload-artifact@ea165f8d65b6e75b54b0b7e16df387483d7e7588 # v4
+        with:
+          name: compiler-vs-rust-benchmark
+          retention-days: 30
+          path: |
+            benchmark_report.md
+            benchmark_report.json
