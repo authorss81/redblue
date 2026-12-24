@@ -733,14 +733,17 @@ to lex_word(src, pos, line, col)
 end
 
 // The keyword table of `src/lexer.rs`, in the same order, as two parallel
-// lists: a word's answer is its index, and one linear scan finds it.
+// lists: a word's answer is its index, and one linear scan finds it. Only the
+// words `KEYWORDS` reserves belong here: `are`, `ask`, `async`, `done`, `new`,
+// `parallel`, `that`, `wait` and `when` are ordinary identifiers in stage 1
+// (`tests/keyword_reservation_test.rs`) and must lex as `id` here too.
 to keyword_of(word)
     set keyword_of_words to 0
     set keyword_of_kinds to 0
     set keyword_of_kind to 0
     set keyword_of_i to 0
-    set keyword_of_words to ["set", "constant", "to", "is", "are", "if", "then", "else", "end", "when", "unless", "for", "each", "in", "from", "times", "while", "repeat", "until", "break", "skip", "return", "give", "back", "might", "fail", "say", "print", "ask", "try", "catch", "finally", "and", "or", "not", "mod", "yes", "no", "nothing", "module", "import", "export", "as", "test", "expect", "object", "has", "can", "this", "that", "new", "extends", "async", "wait", "parallel"]
-    set keyword_of_kinds to ["set", "constant", "to", "is", "are", "if", "then", "else", "end", "when", "unless", "for", "each", "in", "from", "times", "while", "repeat", "until", "break", "skip", "return", "giveback", "giveback", "mightfail", "mightfail", "say", "print", "ask", "try", "catch", "finally", "and", "or", "not", "mod", "yes", "no", "nothing", "module", "import", "export", "as", "test", "expect", "object", "has", "can", "this", "that", "new", "extends", "async", "wait", "parallel"]
+    set keyword_of_words to ["set", "constant", "to", "is", "if", "then", "else", "end", "unless", "for", "each", "in", "from", "times", "while", "repeat", "until", "break", "skip", "return", "give", "back", "might", "fail", "say", "print", "try", "catch", "finally", "and", "or", "not", "mod", "yes", "no", "nothing", "module", "import", "export", "as", "test", "expect", "object", "has", "can", "this", "extends"]
+    set keyword_of_kinds to ["set", "constant", "to", "is", "if", "then", "else", "end", "unless", "for", "each", "in", "from", "times", "while", "repeat", "until", "break", "skip", "return", "giveback", "giveback", "mightfail", "mightfail", "say", "print", "try", "catch", "finally", "and", "or", "not", "mod", "yes", "no", "nothing", "module", "import", "export", "as", "test", "expect", "object", "has", "can", "this", "extends"]
     set keyword_of_kind to "id"
     set keyword_of_i to 0
     while keyword_of_i < length(keyword_of_words)
@@ -1426,6 +1429,11 @@ to is_expression_statement(tokens, pos)
                 set is_expression_statement_yes to no
             end
         end
+        if word_at(tokens, pos) is "when" then
+            if when_statement_ahead(tokens, pos) is yes then
+                set is_expression_statement_yes to no
+            end
+        end
     end
     give back is_expression_statement_yes
 end
@@ -1459,6 +1467,13 @@ to parse_statement(tokens, pos, depth, line)
         if word_at(tokens, pos) is "fn" then
             if terse_fn_alias_ahead(tokens, pos) is yes then
                 set parse_statement_r to parse_function(tokens, pos, depth, line)
+                set parse_statement_stmt to parse_statement_r[0]
+                set parse_statement_pos to parse_statement_r[1]
+            end
+        end
+        if word_at(tokens, pos) is "when" then
+            if when_statement_ahead(tokens, pos) is yes then
+                set parse_statement_r to parse_when(tokens, pos, depth, line)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
             end
@@ -2098,10 +2113,76 @@ to parse_for_range_body(tokens, pos, depth, line, variable, start, stop, step, h
     give back parse_for_range_body_out
 end
 
-// `repeat <expr> times ... end`
+// `repeat <expr> times ... end` or `repeat ... until <condition>`.
 to parse_repeat(tokens, pos, depth, line)
-    set parse_repeat_count to parse_expression(tokens, pos + 1, 0, 0)
-    give back parse_repeat_body(tokens, parse_repeat_count[1], depth, line, parse_repeat_count[0])
+    set parse_repeat_out to nothing
+    if opens_post_test_loop(tokens, pos + 1) then
+        set parse_repeat_out to parse_repeat_until(tokens, pos + 1, depth, line)
+    end
+    if type_of(parse_repeat_out) is "nothing" then
+        set parse_repeat_count to parse_expression(tokens, pos + 1, 0, 0)
+        set parse_repeat_out to parse_repeat_body(tokens, parse_repeat_count[1], depth, line, parse_repeat_count[0])
+    end
+    give back parse_repeat_out
+end
+
+to opens_post_test_loop(tokens, pos)
+    set opens_post_test_loop_yes to no
+    set opens_post_test_loop_k to token_kind(tokens, pos)
+    if opens_post_test_loop_k is "nl" then
+        set opens_post_test_loop_yes to yes
+    end
+    if opens_post_test_loop_k is "eof" then
+        set opens_post_test_loop_yes to yes
+    end
+    if opens_post_test_loop_k is not "nl" then
+        if opens_post_test_loop_k is not "eof" then
+            set opens_post_test_loop_yes to line_ends_in_until(tokens, pos)
+        end
+    end
+    give back opens_post_test_loop_yes
+end
+
+to line_ends_in_until(tokens, pos)
+    set line_ends_in_until_line to token_line(tokens, pos)
+    set line_ends_in_until_i to pos
+    set line_ends_in_until_done to no
+    set line_ends_in_until_yes to no
+    while line_ends_in_until_done is no
+        if line_ends_in_until_i >= length(tokens) then
+            set line_ends_in_until_done to yes
+        else
+            if token_line(tokens, line_ends_in_until_i) is not line_ends_in_until_line then
+                set line_ends_in_until_done to yes
+            else
+                if token_kind(tokens, line_ends_in_until_i) is "until" then
+                    set line_ends_in_until_yes to yes
+                    set line_ends_in_until_done to yes
+                end
+                if token_kind(tokens, line_ends_in_until_i) is "times" then
+                    set line_ends_in_until_done to yes
+                end
+                if token_kind(tokens, line_ends_in_until_i) is "eof" then
+                    set line_ends_in_until_done to yes
+                end
+            end
+        end
+        if line_ends_in_until_done is no then
+            set line_ends_in_until_i to line_ends_in_until_i + 1
+        end
+    end
+    give back line_ends_in_until_yes
+end
+
+to parse_repeat_until(tokens, pos, depth, line)
+    set parse_repeat_until_body to parse_block_body(tokens, skip_newlines(tokens, pos), check_depth(line, depth + 1, "blocks"), ["until", "end"])
+    if token_kind(tokens, parse_repeat_until_body[1]) is not "until" then
+        refuse(token_line(tokens, parse_repeat_until_body[1]), "A `repeat` loop is closed by an `until <condition>`, and this one has not got one")
+    end
+    set parse_repeat_until_line to token_line(tokens, parse_repeat_until_body[1])
+    set parse_repeat_until_cond to parse_expression(tokens, parse_repeat_until_body[1] + 1, 0, 0)
+    set parse_repeat_until_out to [{s: "repeatuntil", l: line, t: parse_repeat_until_body[0], c: parse_repeat_until_cond[0], cl: parse_repeat_until_line}, parse_repeat_until_cond[1]]
+    give back parse_repeat_until_out
 end
 
 to parse_repeat_body(tokens, pos, depth, line, count)
@@ -2110,6 +2191,406 @@ to parse_repeat_body(tokens, pos, depth, line, count)
     set parse_repeat_body_q to expect_kind(tokens, parse_repeat_body_inner[1], "end")
     set parse_repeat_body_out to [{s: "repeat", l: line, e: count, t: parse_repeat_body_inner[0]}, parse_repeat_body_q]
     give back parse_repeat_body_out
+end
+
+// Whether the statement at `pos` is `when <expr> ...`.
+to when_statement_ahead(tokens, pos)
+    set when_statement_ahead_yes to no
+    if word_at(tokens, pos) is "when" then
+        if is_expression_start(tokens, pos + 1) then
+            set when_statement_ahead_yes to yes
+        end
+    end
+    give back when_statement_ahead_yes
+end
+
+// `when <value> matches <pattern> [if <guard>] then ... otherwise ... end`.
+to parse_when(tokens, pos, depth, line)
+    set parse_when_value to parse_expression(tokens, pos + 1, 0, 0)
+    give back parse_when_arms(tokens, skip_newlines(tokens, parse_when_value[1]), depth, line, parse_when_value[0], [])
+end
+
+// The `matches` arms of one `when`, in a loop whose arm list and cursor are
+// parameters: a wide `when` with hundreds of arms must not spend a call frame
+// per arm, and a nested `when` in an arm body must not overwrite the outer arm
+// list or cursor. The arm body's result is handed to `parse_when_arm_body_done`
+// as a parameter, never read back from a program-wide name after the call.
+to parse_when_arms(tokens, pos, depth, line, value, arms)
+    set pos to skip_newlines(tokens, pos)
+    while word_at(tokens, pos) is "matches"
+        set parse_when_arms_step to parse_when_arms_after_arm(tokens, arms, parse_when_arm(tokens, pos + 1, depth, line))
+        set arms to parse_when_arms_step[0]
+        set pos to parse_when_arms_step[1]
+    end
+    if word_at(tokens, pos) is "otherwise" then
+        give back parse_when_otherwise(tokens, skip_newlines(tokens, pos + 1), depth, line, value, arms)
+    end
+    if length(arms) is 0 then
+        refuse(token_line(tokens, pos), "A 'when' statement needs at least one 'matches' arm before 'otherwise' or 'end'")
+    end
+    set parse_when_arms_end to expect_kind(tokens, pos, "end")
+    give back [{s: "when", l: line, v: value, arms: arms, o: [], ho: no}, parse_when_arms_end]
+end
+
+// The arm result is a parameter, and this helper never recurses, so a nested
+// `when` in the arm body cannot overwrite the outer arm's parse result.
+to parse_when_arms_after_arm(tokens, arms, arm_r)
+    give back [push(arms, arm_r[0]), skip_newlines(tokens, arm_r[1])]
+end
+
+// One `matches` arm, as `[arm record, position after its body]`.
+to parse_when_arm(tokens, pos, depth, line)
+    set parse_when_arm_pattern to parse_pattern(tokens, pos)
+    if token_kind(tokens, parse_when_arm_pattern[1]) is "if" then
+        give back parse_when_arm_guard(tokens, parse_when_arm_pattern[1] + 1, depth, line, parse_when_arm_pattern[0])
+    end
+    give back parse_when_arm_then(tokens, parse_when_arm_pattern[1], depth, line, parse_when_arm_pattern[0], nothing)
+end
+
+to parse_when_arm_guard(tokens, pos, depth, line, pattern)
+    set parse_when_arm_guard_r to parse_expression(tokens, pos, 0, 0)
+    give back parse_when_arm_then(tokens, parse_when_arm_guard_r[1], depth, line, pattern, parse_when_arm_guard_r[0])
+end
+
+to parse_when_arm_then(tokens, pos, depth, line, pattern, guard)
+    set parse_when_arm_then_kind to expect_kind(tokens, skip_newlines(tokens, pos), "then")
+    give back parse_when_arm_body_done(pattern, guard, parse_when_arm_body(tokens, skip_newlines(tokens, parse_when_arm_then_kind), depth, line))
+end
+
+to parse_when_arm_body_done(pattern, guard, body_r)
+    give back [{p: pattern, g: guard, t: body_r[0]}, body_r[1]]
+end
+
+to parse_when_otherwise(tokens, pos, depth, line, value, arms)
+    give back parse_when_otherwise_body(tokens, depth, line, value, arms, parse_when_arm_body(tokens, pos, depth, line))
+end
+
+to parse_when_otherwise_body(tokens, depth, line, value, arms, body_r)
+    set parse_when_otherwise_body_pos to skip_newlines(tokens, body_r[1])
+    if length(arms) is 0 then
+        refuse(token_line(tokens, parse_when_otherwise_body_pos), "A 'when' statement needs at least one 'matches' arm before 'otherwise' or 'end'")
+    end
+    set parse_when_otherwise_body_end to expect_kind(tokens, parse_when_otherwise_body_pos, "end")
+    give back [{s: "when", l: line, v: value, arms: arms, o: body_r[0], ho: yes}, parse_when_otherwise_body_end]
+end
+
+// The body of one `when` arm. The loop state is in parameters so a nested
+// `when` parsed by `parse_statement` cannot overwrite it, and the arm spends
+// one level of the same 64-level block budget stage 1 charges. The budget is
+// reported at `line`, the `when` statement's own line, because stage 1 enters
+// the block while the cursor still sits on `when`; using the first body token
+// would name a different line for an arm that starts on the next line.
+to parse_when_arm_body(tokens, pos, depth, line)
+    give back parse_when_arm_statements(tokens, skip_newlines(tokens, pos), check_depth(line, depth + 1, "blocks"), [], no)
+end
+
+to parse_when_arm_statements(tokens, pos, depth, body, done)
+    while done is no
+        if at_when_arm_end(tokens, pos) then
+            set done to yes
+        else
+            set parse_when_arm_statements_step to parse_when_arm_statements_after(tokens, body, parse_statement(tokens, pos, depth, token_line(tokens, pos)))
+            set body to parse_when_arm_statements_step[0]
+            set pos to parse_when_arm_statements_step[1]
+        end
+    end
+    give back [body, pos]
+end
+
+// The statement result is a parameter, so a nested `when` in that statement
+// cannot overwrite the outer body accumulator or continuation.
+to parse_when_arm_statements_after(tokens, body, stmt_r)
+    if stmt_r[0] is nothing then
+        give back [body, skip_newlines(tokens, stmt_r[1])]
+    end
+    give back [push(body, stmt_r[0]), skip_newlines(tokens, stmt_r[1])]
+end
+
+to at_when_arm_end(tokens, pos)
+    set at_when_arm_end_yes to no
+    if word_at(tokens, pos) is "matches" then
+        set at_when_arm_end_yes to yes
+    end
+    if word_at(tokens, pos) is "otherwise" then
+        set at_when_arm_end_yes to yes
+    end
+    if token_kind(tokens, pos) is "end" then
+        set at_when_arm_end_yes to yes
+    end
+    if token_kind(tokens, pos) is "eof" then
+        set at_when_arm_end_yes to yes
+    end
+    give back at_when_arm_end_yes
+end
+
+to parse_pattern(tokens, pos)
+    set parse_pattern_r to parse_pattern_at(tokens, pos, 0)
+    set parse_pattern_names to pattern_bindings(parse_pattern_r[0])
+    set parse_pattern_seen to []
+    for each each_pattern_name in parse_pattern_names
+        if contains(parse_pattern_seen, each_pattern_name) then
+            refuse(token_line(tokens, parse_pattern_r[1]), "A pattern may not bind '" + bytes.text(each_pattern_name) + "' twice; rename one of them")
+        end
+        set parse_pattern_seen to push(parse_pattern_seen, each_pattern_name)
+    end
+    give back parse_pattern_r
+end
+
+to parse_pattern_at(tokens, pos, depth)
+    if depth > 64 then
+        refuse(token_line(tokens, pos), "pattern nests more than 64 levels deep")
+    end
+    set parse_pattern_at_k to token_kind(tokens, pos)
+    if parse_pattern_at_k is "lbrack" then
+        give back parse_list_pattern(tokens, pos, depth)
+    end
+    if parse_pattern_at_k is "lbrace" then
+        give back parse_record_pattern(tokens, pos, depth)
+    end
+    give back parse_pattern_at_leaf(tokens, pos, parse_pattern_at_k)
+end
+
+// The token kind is a parameter and this helper never recurses, so a nested
+// list or record pattern parsed by `parse_pattern_at` cannot change which
+// branch the outer pattern takes.
+to parse_pattern_at_leaf(tokens, pos, k)
+    if k is "num" then
+        give back [{pk: "num", v: tokens[pos].v}, pos + 1]
+    end
+    if k is "minus" then
+        if token_kind(tokens, pos + 1) is "num" then
+            give back [{pk: "num", v: 0 - tokens[pos + 1].v}, pos + 2]
+        end
+        refuse(token_line(tokens, pos + 1), "Expected a number after '-' in a pattern")
+    end
+    if k is "text" then
+        give back [{pk: "text", b: tokens[pos].b}, pos + 1]
+    end
+    if k is "yes" then
+        give back [{pk: "yesno", v: yes}, pos + 1]
+    end
+    if k is "no" then
+        give back [{pk: "yesno", v: no}, pos + 1]
+    end
+    if k is "nothing" then
+        give back [{pk: "nothing"}, pos + 1]
+    end
+    if k is "id" then
+        give back [{pk: "bind", n: tokens[pos].b}, pos + 1]
+    end
+    refuse(token_line(tokens, pos), "Expected a pattern but got " + token_spelling(tokens, pos))
+end
+
+to at_rest_marker(tokens, pos)
+    set at_rest_marker_yes to no
+    if token_kind(tokens, pos) is "dot" then
+        if token_kind(tokens, pos + 1) is "dot" then
+            if token_kind(tokens, pos + 2) is "dot" then
+                set at_rest_marker_yes to yes
+            end
+        end
+    end
+    give back at_rest_marker_yes
+end
+
+to parse_list_pattern(tokens, pos, depth)
+    give back parse_list_pattern_items(tokens, pos + 1, depth, [], [], no)
+end
+
+// The cursor, items, rest binding and done flag are parameters so a nested list
+// pattern parsed by `parse_pattern_at` cannot overwrite the outer list's state.
+to parse_list_pattern_items(tokens, pos, depth, items, rest, done)
+    while done is no
+        set pos to skip_newlines(tokens, pos)
+        if token_kind(tokens, pos) is "rbrack" then
+            set pos to pos + 1
+            set done to yes
+        else
+            if at_rest_marker(tokens, pos) then
+                set pos to pos + 3
+                if token_kind(tokens, pos) is not "id" then
+                    refuse(token_line(tokens, pos), "Expected a name after '...' in a list pattern")
+                end
+                set rest to tokens[pos].b
+                set pos to skip_newlines(tokens, pos + 1)
+                if token_kind(tokens, pos) is "comma" then
+                    set pos to skip_newlines(tokens, pos + 1)
+                end
+                if token_kind(tokens, pos) is not "rbrack" then
+                    refuse(token_line(tokens, pos), "A rest pattern '...name' must be the last element of a list pattern")
+                end
+                set pos to pos + 1
+                set done to yes
+            else
+                set parse_list_pattern_items_step to parse_list_pattern_items_after(tokens, items, parse_pattern_at(tokens, pos, depth + 1))
+                set items to parse_list_pattern_items_step[0]
+                set pos to parse_list_pattern_items_step[1]
+            end
+        end
+    end
+    give back [{pk: "list", items: items, rest: rest}, pos]
+end
+
+// The parsed element is a parameter and this helper never recurses, so a nested
+// pattern cannot overwrite the element the outer list is appending.
+to parse_list_pattern_items_after(tokens, items, item_r)
+    set parse_list_pattern_items_after_items to push(items, item_r[0])
+    set parse_list_pattern_items_after_pos to skip_newlines(tokens, item_r[1])
+    if token_kind(tokens, parse_list_pattern_items_after_pos) is "comma" then
+        give back [parse_list_pattern_items_after_items, parse_list_pattern_items_after_pos + 1]
+    end
+    if token_kind(tokens, parse_list_pattern_items_after_pos) is "rbrack" then
+        give back [parse_list_pattern_items_after_items, parse_list_pattern_items_after_pos]
+    end
+    refuse(token_line(tokens, parse_list_pattern_items_after_pos), "Expected ',' or ']' after a list pattern element")
+end
+
+to parse_record_pattern(tokens, pos, depth)
+    give back parse_record_pattern_fields(tokens, pos + 1, depth, [], [], no)
+end
+
+// The cursor, fields, current key and done flag are parameters so a nested
+// record pattern parsed for a field value cannot overwrite the outer record's
+// state or its field name.
+to parse_record_pattern_fields(tokens, pos, depth, fields, key, done)
+    while done is no
+        set pos to skip_newlines(tokens, pos)
+        if token_kind(tokens, pos) is "rbrace" then
+            set pos to pos + 1
+            set done to yes
+        else
+            set key to []
+            if token_kind(tokens, pos) is "id" then
+                set key to tokens[pos].b
+            end
+            if token_kind(tokens, pos) is "text" then
+                set key to tokens[pos].b
+            end
+            if length(key) is 0 then
+                refuse(token_line(tokens, pos), "Expected a field name in a record pattern")
+            end
+            set pos to skip_newlines(tokens, pos + 1)
+            if token_kind(tokens, pos) is not "colon" then
+                refuse(token_line(tokens, pos), "Expected ':' after '" + bytes.text(key) + "' in a record pattern")
+            end
+            set parse_record_pattern_fields_step to parse_record_pattern_fields_after(tokens, key, fields, parse_pattern_at(tokens, skip_newlines(tokens, pos + 1), depth + 1))
+            set fields to parse_record_pattern_fields_step[0]
+            set pos to parse_record_pattern_fields_step[1]
+        end
+    end
+    give back [{pk: "record", fields: fields}, pos]
+end
+
+// The parsed field value is a parameter and this helper never recurses, so a
+// nested pattern cannot overwrite the outer field name or fields list.
+to parse_record_pattern_fields_after(tokens, key, fields, value_r)
+    set parse_record_pattern_fields_after_fields to push(fields, {k: key, p: value_r[0]})
+    set parse_record_pattern_fields_after_pos to skip_newlines(tokens, value_r[1])
+    if token_kind(tokens, parse_record_pattern_fields_after_pos) is "comma" then
+        give back [parse_record_pattern_fields_after_fields, parse_record_pattern_fields_after_pos + 1]
+    end
+    if token_kind(tokens, parse_record_pattern_fields_after_pos) is "rbrace" then
+        give back [parse_record_pattern_fields_after_fields, parse_record_pattern_fields_after_pos]
+    end
+    refuse(token_line(tokens, parse_record_pattern_fields_after_pos), "Expected ',' or '}' after a record pattern field")
+end
+
+// Pattern binding names, in traversal order, for the duplicate-binding check.
+// Every list of items is walked by a loop with the accumulator in a parameter,
+// for the reason `parse_statements` gives: a pattern may hold more items than
+// the call-depth limit allows frames for, while only list/record nesting itself
+// consumes call depth (and `parse_pattern_at` bounds that).
+to pattern_bindings(pat)
+    set pattern_bindings_out to []
+    if pat.pk is "bind" then
+        set pattern_bindings_out to [pat.n]
+    end
+    if pat.pk is "list" then
+        set pattern_bindings_out to pattern_bindings_list(pat.items, 0, pat.rest, [])
+    end
+    if pat.pk is "record" then
+        set pattern_bindings_out to pattern_bindings_fields(pat.fields, 0, [])
+    end
+    give back pattern_bindings_out
+end
+
+to pattern_bindings_list(items, i, rest, acc)
+    while i < length(items)
+        set acc to pattern_bindings_join(acc, pattern_bindings(items[i]))
+        set i to i + 1
+    end
+    if length(rest) > 0 then
+        set acc to push(acc, rest)
+    end
+    give back acc
+end
+
+to pattern_bindings_fields(fields, i, acc)
+    while i < length(fields)
+        set acc to pattern_bindings_join(acc, pattern_bindings(fields[i].p))
+        set i to i + 1
+    end
+    give back acc
+end
+
+to pattern_bindings_join(first, second)
+    set pattern_bindings_join_out to first
+    for each each_pattern_binding in second
+        set pattern_bindings_join_out to push(pattern_bindings_join_out, each_pattern_binding)
+    end
+    give back pattern_bindings_join_out
+end
+
+// The encoded bytes of a `Constant::Pattern`, as `write_pattern` writes them.
+// Item and field lists use the same loop-plus-parameter shape as the binding
+// walk above, so a long pattern never recurses once per element; the
+// accumulator never changes its meaning across a nested `encode_pattern` call.
+to encode_pattern(pat)
+    set encode_pattern_out to []
+    if pat.pk is "num" then
+        set encode_pattern_out to cat([0], number_bytes(pat.v))
+    end
+    if pat.pk is "text" then
+        set encode_pattern_out to cat([1], cat(u32_le(length(pat.b)), pat.b))
+    end
+    if pat.pk is "yesno" then
+        set encode_pattern_out to [2, 1]
+        if pat.v is no then
+            set encode_pattern_out to [2, 0]
+        end
+    end
+    if pat.pk is "nothing" then
+        set encode_pattern_out to [3]
+    end
+    if pat.pk is "bind" then
+        set encode_pattern_out to cat([4], cat(u32_le(length(pat.n)), pat.n))
+    end
+    if pat.pk is "list" then
+        set encode_pattern_out to encode_pattern_list(pat.items, 0, pat.rest, cat([5], u32_le(length(pat.items))))
+    end
+    if pat.pk is "record" then
+        set encode_pattern_out to encode_pattern_record(pat.fields, 0, cat([6], u32_le(length(pat.fields))))
+    end
+    give back encode_pattern_out
+end
+
+to encode_pattern_list(items, i, rest, acc)
+    while i < length(items)
+        set acc to cat(acc, encode_pattern(items[i]))
+        set i to i + 1
+    end
+    if length(rest) > 0 then
+        give back cat(cat(acc, [1]), cat(u32_le(length(rest)), rest))
+    end
+    give back cat(acc, [0])
+end
+
+to encode_pattern_record(fields, i, acc)
+    while i < length(fields)
+        set acc to cat(acc, cat(cat(u32_le(length(fields[i].k)), fields[i].k), encode_pattern(fields[i].p)))
+        set i to i + 1
+    end
+    give back acc
 end
 
 // `while <expr> ... end` — no `then`: `while` takes the condition and the body.
@@ -3770,6 +4251,81 @@ to emit_nothing(line)
     emit(1, emit_nothing_index, 0, line)
 end
 
+// Add a `Constant::Pattern` to the pool and return its index without emitting
+// an instruction: `MATCH` names it directly.
+to add_pattern_constant(pat)
+    set add_pattern_constant_bytes to encode_pattern(pat)
+    set add_pattern_constant_index to length(G_POOL)
+    append("G_POOL", {t: 4, b: add_pattern_constant_bytes})
+    give back add_pattern_constant_index
+end
+
+to patch_slots(slots, target)
+    for each each_patch_slot in slots
+        patch_at(each_patch_slot, target)
+    end
+end
+
+to compile_when(stmt, depth)
+    // Read the line off the `stmt` parameter again after the arms compile:
+    // the body may hold a nested `when`, which runs this function again and
+    // would overwrite a name this function assigned for itself.
+    compile_expr(stmt.v, stmt.l)
+    set compile_when_done to compile_when_arm_loop(stmt.arms, 0, depth, stmt.l, [])
+    compile_when_finish(stmt, depth, stmt.l, compile_when_done)
+end
+
+// The arms are compiled in a loop whose cursor and done-jump list are
+// parameters: a wide `when` with hundreds of arms must not spend a call frame
+// per arm, and a nested `when` compiled in an arm body must not overwrite the
+// outer arm loop's state.
+to compile_when_arm_loop(arms, idx, depth, line, to_done)
+    while idx < length(arms)
+        set to_done to compile_when_arm(arms[idx], depth, line, to_done)
+        set idx to idx + 1
+    end
+    give back to_done
+end
+
+to compile_when_arm(arm, depth, line, to_done)
+    set compile_when_arm_const to add_pattern_constant(arm.p)
+    emit(50, compile_when_arm_const, 0, line)
+    set compile_when_arm_fail to emit_jump_at(35, line)
+    if arm.g is nothing then
+        give back compile_when_arm_body(arm, depth, line, to_done, [compile_when_arm_fail])
+    end
+    give back compile_when_arm_guard(arm, depth, line, to_done, compile_when_arm_fail)
+end
+
+to compile_when_arm_guard(arm, depth, line, to_done, fail_slot)
+    compile_expr(arm.g, line)
+    set compile_when_arm_guard_fail2 to emit_jump_at(35, line)
+    give back compile_when_arm_body(arm, depth, line, to_done, [fail_slot, compile_when_arm_guard_fail2])
+end
+
+to compile_when_arm_body(arm, depth, line, to_done, fail_slots)
+    compile_statements(arm.t, depth, no, "statements")
+    emit(51, 0, 0, line)
+    emit(2, 0, 0, line)
+    set compile_when_arm_body_done_slot to emit_jump_at(34, line)
+    set compile_when_arm_body_done to push(to_done, compile_when_arm_body_done_slot)
+    set compile_when_arm_body_fail_pos to length(G_CODE)
+    patch_slots(fail_slots, compile_when_arm_body_fail_pos)
+    emit(51, 0, 0, line)
+    give back compile_when_arm_body_done
+end
+
+to compile_when_finish(stmt, depth, line, to_done)
+    emit(2, 0, 0, line)
+    if stmt.ho is yes then
+        compile_statements(stmt.o, depth, no, "statements")
+    else
+        emit(52, 0, 0, line)
+    end
+    set compile_when_finish_end to length(G_CODE)
+    patch_slots(to_done, compile_when_finish_end)
+end
+
 to compile_statement(stmt, depth, reads_value, body_kind)
     set compile_statement_charges to 0
 
@@ -3891,6 +4447,12 @@ to compile_statement(stmt, depth, reads_value, body_kind)
         emit(37, 0, 1, stmt.l)
         emit_name(4, [36, 99, 111, 117, 110, 116, 101, 114], 0, stmt.l)
         compile_loop_body(stmt, depth, length(G_CODE) - 1, stmt.l)
+    end
+    if stmt.s is "repeatuntil" then
+        compile_repeat_until(stmt, depth, length(G_CODE))
+    end
+    if stmt.s is "when" then
+        compile_when(stmt, depth)
     end
     if stmt.s is "while" then
         compile_while(stmt, depth, length(G_CODE))
@@ -4143,6 +4705,20 @@ to compile_loop_body(stmt, depth, top, line)
     emit(34, top, 0, line)
     patch_at(compile_loop_body_back, top)
     end
+
+// The `repeat ... until` loop: one body run before the condition, and a
+// `JumpIfFalse` back to the top when the condition is false. `top` is a
+// parameter for the reason `compile_while`'s is: a nested `repeat ... until`
+// compiled in the body would otherwise overwrite a name held in a variable, and
+// the outer loop's back-edge would target the inner loop's top.
+to compile_repeat_until(stmt, depth, top)
+    emit(0, 0, 0, stmt.l)
+    compile_statements(stmt.t, depth, no, "statements")
+    compile_expr(stmt.c, stmt.cl)
+    set compile_repeat_until_slot to length(G_CODE)
+    emit(35, top, 0, stmt.cl)
+    patch_at(compile_repeat_until_slot, top)
+end
 
 // `while` compiles its condition first and jumps back to it, so its head is the
 // length of the code before the condition rather than after it.
