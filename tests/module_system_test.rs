@@ -1505,6 +1505,53 @@ mod visibility {
         );
     }
 
+    /// A rebinding that supersedes a module alias before a conditional or loop
+    /// stays in force after it: restoring the branch's speculative writes must
+    /// not put the stale import token back and make the receiver look like the
+    /// module again. This also holds for a conditional inside a deferred body.
+    #[test]
+    fn edge_a_rebinding_before_a_conditional_stays_shadowed_after_it() {
+        let root = module_root(
+            "rebinding-before-conditional",
+            "Calc.rb",
+            "module Calc\n\
+                 private to hidden_helper(n)\n\
+                     give back n + 100\n\
+                 end\n\
+                 to square(n)\n\
+                     give back n * n\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        let conditional = "import Calc as C\n\
+                           set C to { hidden_helper: to (x) give back x end }\n\
+                           if yes then\n\
+                               set scratch to 1\n\
+                           end\n\
+                           C.hidden_helper(1)\n";
+        assert!(
+            analyze_failure(conditional, &root).is_none(),
+            "a rebinding before a conditional must remain the receiver after it: {:?}",
+            analyze_failure(conditional, &root)
+        );
+
+        let deferred = "import Calc as C\n\
+                        set C to { hidden_helper: to (x) give back x end }\n\
+                        to f()\n\
+                            if yes then\n\
+                                set scratch to 1\n\
+                            end\n\
+                            give back C.hidden_helper(1)\n\
+                        end\n\
+                        f()";
+        assert!(
+            analyze_failure(deferred, &root).is_none(),
+            "a rebinding before a conditional inside a deferred body must remain shadowed: {:?}",
+            analyze_failure(deferred, &root)
+        );
+    }
+
     /// A reassignment written inside a deferred or conditional body may never
     /// run, so it must not permanently shadow a module alias for statements
     /// after the body; a private call after one is still refused.
@@ -1675,6 +1722,254 @@ mod visibility {
             redblue::parser::parse(tokens).is_ok(),
             "a private helper directly in a module body remains a valid declaration"
         );
+    }
+
+    /// An explicit export list that names only public members is valid when a
+    /// private helper also exists: the helper is not rejected just for being
+    /// unlisted, and it stays unreachable from outside.
+    #[test]
+    fn edge_explicit_export_list_omitting_private_member_stays_valid() {
+        let root = module_root(
+            "explicit-export-omits-private",
+            "Selective.rb",
+            "module Selective\n\
+                 private to hidden()\n\
+                     give back 1\n\
+                 end\n\
+                 to open()\n\
+                     give back hidden() + 1\n\
+                 end\n\
+                 export open\n\
+             end\n",
+        );
+        assert_eq!(
+            both_engines("import Selective as S\nS.open()", &root).expect("public export"),
+            number("2"),
+            "an explicit export list naming only public members should keep working"
+        );
+        analysis_refusal(
+            "import Selective as S\nS.hidden()",
+            &root,
+            "Module 'Selective' member 'hidden' is private",
+        );
+        runtime_refusal(
+            "import Selective as S\nS.hidden()",
+            &root,
+            "Module 'Selective' member 'hidden' is private",
+        );
+    }
+
+    /// A private helper may recurse inside its own module — the boundary is
+    /// crossed by external callers only — and the external call is still
+    /// refused by the analyzer and both VMs.
+    #[test]
+    fn edge_a_private_recursive_helper_is_callable_inside_but_not_outside() {
+        let root = module_root(
+            "private-recursive-helper",
+            "Recursive.rb",
+            "module Recursive\n\
+                 private to countdown(n)\n\
+                     if n <= 0 then\n\
+                         give back 0\n\
+                     end\n\
+                     give back countdown(n - 1) + 1\n\
+                 end\n\
+                 to run(n)\n\
+                     give back countdown(n)\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        assert_eq!(
+            both_engines("import Recursive as R\nR.run(3)", &root).expect("private recursion"),
+            number("3"),
+            "a private recursive helper should stay callable from its own module"
+        );
+        analysis_refusal(
+            "import Recursive as R\nR.countdown(3)",
+            &root,
+            "Module 'Recursive' member 'countdown' is private",
+        );
+        runtime_refusal(
+            "import Recursive as R\nR.countdown(3)",
+            &root,
+            "Module 'Recursive' member 'countdown' is private",
+        );
+    }
+
+    /// Private metadata belongs to one module: another module's public member
+    /// with the same name remains callable while the first module's private
+    /// helper stays hidden.
+    #[test]
+    fn edge_private_names_do_not_leak_between_modules() {
+        let root = module_root(
+            "private-name-isolation",
+            "PrivateOne.rb",
+            "module PrivateOne\n\
+                 private to hidden()\n\
+                     give back 1\n\
+                 end\n\
+                 to open()\n\
+                     give back 2\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        fs::write(
+            root.join("modules").join("PublicOther.rb"),
+            "module PublicOther\n\
+                 to hidden()\n\
+                     give back 3\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        )
+        .expect("second module file should be writable");
+        assert_eq!(
+            both_engines("import PublicOther as P\nP.hidden()", &root).expect("public hidden"),
+            number("3"),
+            "another module's public member with the same name must stay callable"
+        );
+        let hidden_call = "import PrivateOne as Q\nQ.hidden()";
+        analysis_refusal(
+            hidden_call,
+            &root,
+            "Module 'PrivateOne' member 'hidden' is private",
+        );
+        let tokens = redblue::lexer::Lexer::tokenize(hidden_call).expect("source should lex");
+        let ast = redblue::parser::parse(tokens).expect("source should parse");
+        assert!(
+            redblue::analyzer::analyze_in(&ast, &root).is_err(),
+            "the analyzer must refuse the private member of the module that hid it"
+        );
+        runtime_refusal(
+            hidden_call,
+            &root,
+            "Module 'PrivateOne' member 'hidden' is private",
+        );
+    }
+
+    /// A `module` or `import` written in a branch or body must not rewrite an
+    /// outer module's privacy boundary. Before the fix, the branch body
+    /// overwrote `module_privates["Calc"]` and the analyzer stopped seeing
+    /// `hidden` as private even though the runtime still refused the call.
+    /// A conditional `import Other as X` does rebind `X` when its branch runs,
+    /// so the analyzer and both VMs must agree that `X.hidden()` reaches
+    /// `Other`'s public member; a deferred `import` may never run at all, so
+    /// the outer alias remains `Calc` after the definition.
+    #[test]
+    fn edge_a_module_metadata_mutation_inside_a_deferred_or_conditional_body_does_not_leak() {
+        let root = module_root(
+            "module-metadata-branch-leak",
+            "Calc.rb",
+            "module Calc\n\
+                 private to hidden()\n\
+                     give back 1\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        fs::write(
+            root.join("modules").join("Other.rb"),
+            "module Other\n\
+                 to hidden()\n\
+                     give back 2\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        )
+        .expect("second module file should be writable");
+        let expected = "Module 'Calc' member 'hidden' is private";
+
+        let conditional_module = "import Calc as X\n\
+                                  if yes then\n\
+                                      module Calc\n\
+                                          export all\n\
+                                      end\n\
+                                  end\n\
+                                  X.hidden()\n";
+        analysis_refusal(conditional_module, &root, expected);
+
+        // The module's own name, without an alias, is the spelling the branch
+        // declaration used to break by leaving its alias scope pointing at a
+        // popped branch scope.
+        let conditional_module_direct = "import Calc\n\
+                                         if no then\n\
+                                             module Calc\n\
+                                                 export all\n\
+                                             end\n\
+                                         end\n\
+                                         Calc.hidden()\n";
+        analysis_refusal(conditional_module_direct, &root, expected);
+        runtime_refusal(conditional_module_direct, &root, expected);
+
+        let deferred_module_direct = "import Calc\n\
+                                      to f()\n\
+                                          module Calc\n\
+                                              export all\n\
+                                          end\n\
+                                      end\n\
+                                      Calc.hidden()\n";
+        analysis_refusal(deferred_module_direct, &root, expected);
+        runtime_refusal(deferred_module_direct, &root, expected);
+
+        let deferred_module = "import Calc as X\n\
+                               to f()\n\
+                                   module Calc\n\
+                                       export all\n\
+                                   end\n\
+                               end\n\
+                               X.hidden()\n";
+        analysis_refusal(deferred_module, &root, expected);
+
+        let conditional_import = "import Calc as X\n\
+                                  if yes then\n\
+                                      import Other as X\n\
+                                  end\n\
+                                  X.hidden()\n";
+        let refusal = analyze_failure(conditional_import, &root);
+        assert!(
+            refusal.is_none(),
+            "a conditional import that runs rebinds the alias the VMs use: {refusal:?}"
+        );
+        assert_eq!(
+            both_engines(conditional_import, &root)
+                .expect("the VMs should run the rebinding conditional import"),
+            number("2"),
+            "both VMs should reach Other's public hidden after the branch"
+        );
+
+        let deferred_import = "import Calc as X\n\
+                               to f()\n\
+                                   import Other as X\n\
+                               end\n\
+                               X.hidden()\n";
+        analysis_refusal(deferred_import, &root, expected);
+    }
+
+    /// The first import of a module inside a conditional branch still records
+    /// that module's private boundary. Restoring the module metadata after the
+    /// branch must not erase what a branch-local import learned: when the
+    /// branch runs, both VMs execute the import and refuse the private call.
+    #[test]
+    fn edge_first_import_inside_conditional_still_refuses_private() {
+        let root = module_root(
+            "first-import-inside-conditional",
+            "Calc.rb",
+            "module Calc\n\
+                 private to hidden()\n\
+                     give back 1\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        );
+        let expected = "Module 'Calc' member 'hidden' is private";
+        let source = "if yes then\n\
+                          import Calc as X\n\
+                      end\n\
+                      X.hidden()\n";
+        analysis_refusal(source, &root, expected);
+        runtime_refusal(source, &root, expected);
     }
 }
 

@@ -643,6 +643,42 @@ impl Analyzer {
         token
     }
 
+    /// Declares a name an `import` binds, in the scope that owns it at runtime.
+    ///
+    /// Both VMs bind an imported module's names and aliases globally, even when
+    /// the `import` is written inside a branch or a function body, because a
+    /// module name is a name of the whole program. At the top level and in a
+    /// deferred body the current scope already is the program scope or a body
+    /// scope that is restored after the walk. Inside a conditional branch the
+    /// branch scope is popped after analysis, so declaring the import there
+    /// would make the name unknown after the branch even though the VMs bind
+    /// it globally when the branch runs; the program scope is the matching
+    /// owner instead. Returns the owning scope id and fresh binding token.
+    fn declare_import_binding(&mut self, name: &str) -> (usize, u64) {
+        if self.conditional_depth > 0 && self.deferred_depth == 0 {
+            let token = self.take_binding_token();
+            if let Some(scope) = self.scopes.first_mut() {
+                scope.insert(name.to_string());
+            }
+            if let Some(tokens) = self.binding_tokens.first_mut() {
+                tokens.insert(name.to_string(), token);
+            }
+            if let Some(scope) = self.typed_scopes.first_mut() {
+                scope.insert(name.to_string(), TypeExpr::Anything);
+            }
+            let scope_id = self
+                .scope_ids
+                .first()
+                .copied()
+                .expect("the analyzer always keeps its program scope");
+            (scope_id, token)
+        } else {
+            let scope_id = self.current_scope_id();
+            let token = self.declare_binding(name);
+            (scope_id, token)
+        }
+    }
+
     fn take_binding_token(&mut self) -> u64 {
         let token = self.next_binding_token;
         self.next_binding_token += 1;
@@ -858,13 +894,45 @@ impl Analyzer {
     ///
     /// A write inside a deferred body may never run, so the binding tokens it
     /// changes must not leak out and make a module or object spelling look
-    /// permanently rebound merely because a function body mentioned it.
+    /// permanently rebound merely because a function body mentioned it. The
+    /// module alias, scope and token maps are restored for the same reason: a
+    /// `module` or `import` inside the body must not leave an alias pointing at
+    /// a popped scope. A module's privacy set is a property of the module file
+    /// or declaration rather than of one binding's lifetime, so a module first
+    /// imported or declared inside the body keeps its private members after
+    /// the body, while an already-known module keeps the privacy boundary the
+    /// outer program already recorded.
     fn analyze_deferred_body(&mut self, body: &[Stmt]) {
         let saved_tokens = self.binding_tokens.clone();
+        let saved_privates = self.module_privates.clone();
+        let saved_aliases = self.module_aliases.clone();
+        let saved_alias_scopes = self.module_alias_scopes.clone();
+        let saved_alias_tokens = self.module_alias_tokens.clone();
         self.deferred_depth += 1;
         self.analyze_body(body);
         self.deferred_depth -= 1;
         self.binding_tokens = saved_tokens;
+        self.merge_module_privates(saved_privates);
+        self.module_aliases = saved_aliases;
+        self.module_alias_scopes = saved_alias_scopes;
+        self.module_alias_tokens = saved_alias_tokens;
+    }
+
+    /// Restores the privacy table after a speculative body without losing a
+    /// module boundary the body was the first to see.
+    ///
+    /// A saved entry wins for a module the outer walk already knew: a branch
+    /// that re-declares `Calc` without its private helper must not erase the
+    /// boundary the imported `Calc` file established. An entry the outer walk
+    /// had never seen is kept when the body imports or declares that module,
+    /// because its privacy belongs to the module, not to the branch-local
+    /// binding that mentioned it.
+    fn merge_module_privates(&mut self, saved: HashMap<String, Vec<String>>) {
+        let mut merged = std::mem::take(&mut self.module_privates);
+        for (name, privates) in saved {
+            merged.insert(name, privates);
+        }
+        self.module_privates = merged;
     }
 
     /// Declares `result` and analyzes a callable's `guarantees` clauses.
@@ -891,13 +959,60 @@ impl Analyzer {
     /// recorded as owning its name. The names it binds are left to the file an
     /// import would load instead. A reassignment of an outer spelling is only
     /// speculative for the same reason, so the surrounding binding tokens come
-    /// back once the branch is analyzed.
+    /// back once the branch is analyzed. An import inside the branch still
+    /// names the module it imports wherever the branch runs: its module alias
+    /// and the privacy of the module it names survive the branch so a later
+    /// dotted call is checked against the same module the VMs load, while a
+    /// module already known keeps its outer privacy boundary.
     fn analyze_conditional_body(&mut self, body: &[Stmt]) {
         let saved_tokens = self.binding_tokens.clone();
+        let saved_privates = self.module_privates.clone();
+        let saved_alias_tokens = self.module_alias_tokens.clone();
         self.conditional_depth += 1;
         self.analyze_body(body);
         self.conditional_depth -= 1;
         self.binding_tokens = saved_tokens;
+        self.merge_module_privates(saved_privates);
+        self.restore_conditional_import_bindings(&saved_alias_tokens);
+    }
+
+    /// Re-applies the program-scope binding tokens of module aliases created
+    /// or rebound inside a conditional body.
+    ///
+    /// The branch's speculative `set` writes have just been rolled back by
+    /// restoring the outer binding-token snapshot. An `import` in a branch
+    /// that runs binds its module and alias globally in both VMs, so its
+    /// recorded token must still match the program-scope binding after that
+    /// rollback; otherwise the alias looks shadowed and the private check is
+    /// skipped for a module the runtime would refuse. Only aliases whose
+    /// token changed during this body are re-applied: an alias already
+    /// superseded by an outer rebinding before the branch must keep the
+    /// outer binding's newer token instead of being restored to the stale
+    /// import token.
+    fn restore_conditional_import_bindings(&mut self, saved_alias_tokens: &HashMap<String, u64>) {
+        let Some(&program_scope_id) = self.scope_ids.first() else {
+            return;
+        };
+        let entries: Vec<(String, u64)> = self
+            .module_aliases
+            .keys()
+            .filter(|name| self.module_alias_scopes.get(*name) == Some(&program_scope_id))
+            .filter(|name| self.module_alias_tokens.get(*name) != saved_alias_tokens.get(*name))
+            .filter_map(|name| {
+                self.module_alias_tokens
+                    .get(name)
+                    .copied()
+                    .map(|token| (name.clone(), token))
+            })
+            .collect();
+        for (name, token) in entries {
+            if let Some(scope) = self.scopes.first_mut() {
+                scope.insert(name.clone());
+            }
+            if let Some(tokens) = self.binding_tokens.first_mut() {
+                tokens.insert(name, token);
+            }
+        }
     }
 
     fn analyze_statement(&mut self, stmt: &Stmt) {
@@ -1366,7 +1481,7 @@ impl Analyzer {
                             &item.name,
                             span,
                         ) {
-                            self.declare(&name);
+                            let _ = self.declare_import_binding(&name);
                         }
                         self.module_privates.insert(
                             item.name.clone(),
@@ -1383,13 +1498,12 @@ impl Analyzer {
                     // Each record carries the token of the binding that owns
                     // the spelling, so a later same-scope binding supersedes
                     // the module rather than keeping the old ownership.
-                    let scope_id = self.current_scope_id();
                     // Both the name the import gives the module and the alias
                     // it may give it under are names of the program: an
                     // import's own name is readable (`import json as J` leaves
                     // `json.parse` working), so both are declared.
                     self.refuse_last_value_target(&item.name, span);
-                    let name_token = self.declare_binding(&item.name);
+                    let (scope_id, name_token) = self.declare_import_binding(&item.name);
                     self.module_aliases
                         .insert(item.name.clone(), item.name.clone());
                     self.module_alias_scopes.insert(item.name.clone(), scope_id);
@@ -1397,9 +1511,10 @@ impl Analyzer {
                         .insert(item.name.clone(), name_token);
                     if let Some(alias) = &item.alias {
                         self.refuse_last_value_target(alias, span);
-                        let alias_token = self.declare_binding(alias);
+                        let (alias_scope_id, alias_token) = self.declare_import_binding(alias);
                         self.module_aliases.insert(alias.clone(), item.name.clone());
-                        self.module_alias_scopes.insert(alias.clone(), scope_id);
+                        self.module_alias_scopes
+                            .insert(alias.clone(), alias_scope_id);
                         self.module_alias_tokens.insert(alias.clone(), alias_token);
                     }
                 }
@@ -1420,10 +1535,23 @@ impl Analyzer {
                 }
                 self.module_privates
                     .insert(name.clone(), crate::parser::module_private_names(body));
-                self.module_aliases.insert(name.clone(), name.clone());
-                let scope_id = self.current_scope_id();
-                self.module_alias_scopes.insert(name.clone(), scope_id);
-                self.module_alias_tokens.insert(name.clone(), name_token);
+                // A conditional declaration may never run, so it must not
+                // overwrite an enclosing module or import alias that already
+                // owns this spelling. That metadata would otherwise point at a
+                // branch scope id that is popped right after the branch, making
+                // every later same-named dotted call look shadowed and skip the
+                // private-member check. A name the branch introduces still
+                // records its branch-scoped alias so a later sibling binding
+                // shadows it. Deferred declarations are already restored by
+                // `analyze_deferred_body` after the body.
+                let speculatively_shadows =
+                    self.conditional_depth > 0 && self.module_aliases.contains_key(name);
+                if !speculatively_shadows {
+                    self.module_aliases.insert(name.clone(), name.clone());
+                    let scope_id = self.current_scope_id();
+                    self.module_alias_scopes.insert(name.clone(), scope_id);
+                    self.module_alias_tokens.insert(name.clone(), name_token);
+                }
                 self.push_scope();
                 self.analyze_body(body);
                 self.pop_scope();
