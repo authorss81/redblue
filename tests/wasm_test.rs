@@ -388,11 +388,9 @@ fn edge_recursion_beyond_the_call_depth_is_a_clean_error_not_an_abort() {
 /// output buffer beside an error would show the user "this program printed
 /// nothing" — which is a different claim from the truth.
 ///
-/// What survives is what reached the output boundary, which is what `print`
-/// writes at once; `say` is buffered until the program ends and so is lost with
-/// the failure, in the playground and in native `rb` alike. That is the
-/// behaviour both builds have always had, and the playground matching it is the
-/// point — the alternative, flushing on failure, would make the two disagree.
+/// What survives is both what `print` writes at once and the buffered `say`
+/// lines that ran before the failure: flushing on failure keeps the playground
+/// and native `rb` in agreement.
 #[test]
 fn edge_a_failure_keeps_the_output_written_before_it() {
     let _channels = host_channels();
@@ -407,7 +405,7 @@ fn edge_a_failure_keeps_the_output_written_before_it() {
 
         assert_eq!(
             read_output(),
-            "immediate",
+            "immediatebuffered until the end\n",
             "the bytes written before the failure must survive it"
         );
 

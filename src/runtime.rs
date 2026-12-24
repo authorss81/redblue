@@ -6887,15 +6887,6 @@ pub fn take_requested_exit() -> Option<i32> {
     (code != NO_EXIT).then_some(code as i32)
 }
 
-/// Whether `sys.exit` has been called without its status being consumed.
-///
-/// A VM asks this before reporting a failure so the output the program had
-/// already said is flushed: a deliberate exit is not the run being lost, and a
-/// caller that sees only the last line should not lose the ones before it.
-pub fn exit_requested() -> bool {
-    REQUESTED_EXIT.load(Ordering::SeqCst) != NO_EXIT
-}
-
 /// The whole-request timeout for `network.get` and `network.post`: connect,
 /// send, headers and body read together. It is here because
 /// `reqwest::blocking::Client::new()` has no timeout of its own, and a client

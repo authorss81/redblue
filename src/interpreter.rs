@@ -2181,13 +2181,11 @@ impl Vm {
 
         // Print collected output. Through the one boundary a program writes
         // through, so the WebAssembly playground can collect what the native
-        // binary would have printed. A `sys.exit` fails the run after the
-        // program's earlier lines were said, so those lines are flushed too: a
-        // deliberate exit is a stop, not a lost program.
-        if result.is_ok() || crate::runtime::exit_requested() {
-            for line in &self.output {
-                crate::wasm::emit(&format!("{}\n", line));
-            }
+        // binary would have printed. Flushed on failure too: a line that ran
+        // before an uncaught error was said, and losing it hides what the
+        // program did before it stopped.
+        for line in &self.output {
+            crate::wasm::emit(&format!("{}\n", line));
         }
 
         result
@@ -2213,8 +2211,8 @@ impl Vm {
     /// The statements, without the printing or the collection [`Vm::run`] does.
     ///
     /// Split out so the two entry points cannot disagree about what a program
-    /// *does* — a failure returns here in both, before any output is emitted,
-    /// exactly as it did when [`Vm::run`] returned straight from the loop.
+    /// *does* — both see the same result, and only [`Vm::run`] flushes the
+    /// buffered lines.
     fn run_statements_uncollected(&mut self, program: &Program) -> Result<Value> {
         // The program's own manifest is checked before it runs, whatever its
         // statements are. An import in a branch that is never taken, or a

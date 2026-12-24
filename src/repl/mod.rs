@@ -3383,19 +3383,13 @@ impl Repl {
         self.arm_debugger(source);
         self.vm.take_output();
         let result = self.vm.run(program);
-        // What the program said, kept for the transcript `.export` writes. On the
-        // error path these are the lines the program printed before it failed,
-        // which are printed here rather than by [`Vm::run`] — the VM gives up
-        // before its print loop — and on the success path `Vm::run` has already
-        // printed them and left the buffer, so this is the same lines read once
-        // more. Drained either way: an export that re-printed them would be the
-        // bug this is here to prevent, one line later.
+        // What the program said, kept for the transcript `.export` writes.
+        // [`Vm::run`] has already printed these lines whether the program
+        // succeeded or failed, and leaves them in the buffer, so this is the
+        // same lines read once more rather than a second print. Drained either
+        // way: an export that re-printed them would be the bug this is here to
+        // prevent, one line later.
         self.last_output = self.vm.take_output();
-        if result.is_err() {
-            for line in &self.last_output {
-                println!("{}", line);
-            }
-        }
         result
     }
 
