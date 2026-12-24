@@ -908,7 +908,9 @@ pub fn run_cli() {
             .is_some()
     };
     let package_command: Option<&[String]> = match args.get(1).map(String::as_str) {
-        Some("install" | "add" | "remove" | "search" | "tree" | "publish") => Some(&args[1..]),
+        Some("install" | "add" | "remove" | "search" | "tree" | "publish" | "audit") => {
+            Some(&args[1..])
+        }
         Some("pkg") => Some(&args[2..]),
         Some("update") if update_is_package_invocation(update_rest, update_in_project) => {
             Some(&args[1..])

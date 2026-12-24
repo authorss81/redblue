@@ -1691,6 +1691,9 @@ impl BytecodeVm {
         // An import-bearing program leaves a malformed manifest to the import
         // that can report it; a zero-import program reports it here.
         self.pins.check_program_language_for(chunk.has_import())?;
+        let program_package = self.pins.program_package()?;
+        let _program_package_guard = program_package
+            .map(|package| crate::capability::enter_package(package.package, package.allowed));
 
         let chunk = Arc::new(chunk.clone());
         self.record_chunk_invocation(&chunk);
@@ -5592,6 +5595,8 @@ impl BytecodeVm {
         args: &[Value],
         this: Option<(Value, String)>,
     ) -> Result<()> {
+        let package = function.package().cloned();
+        let _package_guard = crate::capability::enter_function_package(package.as_ref());
         // A decorated function answers from memory wherever it is called from:
         // a direct `CALL`, a method call, or one element of a `map`. Keeping
         // the lookup here rather than only on the direct-call path is what
@@ -6488,6 +6493,12 @@ impl BytecodeVm {
             // prevent is already a cycle by the time it could happen.
             if !self.modules.contains_key(&name) {
                 let (compiled, functions, program) = self.compile_module(&path, self.span())?;
+                let module_package = self.pins.module_package(&name)?;
+                let allowed = module_package
+                    .map(|package| package.allowed)
+                    .unwrap_or_else(crate::capability::Capability::all);
+                let _module_package_guard =
+                    crate::capability::enter_package(name.clone(), allowed);
                 let chunk = Arc::new(compiled);
                 self.record_chunk_invocation(&chunk);
                 // Read before the module runs, because the module's own `STORE`

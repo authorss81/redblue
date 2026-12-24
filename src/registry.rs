@@ -32,6 +32,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
+
 use crate::error::{Error, Result, Span};
 use crate::manifest::{self, content_digest, LockedModule, Registry, Version, MANIFEST_FILE};
 use crate::value::{Value, ValueKind};
@@ -48,10 +50,40 @@ struct IndexEntry {
     version: Version,
     url: String,
     sha256: String,
+    provenance: Provenance,
     manifest: Option<String>,
     manifest_url: Option<String>,
     manifest_sha256: Option<String>,
     path: Option<String>,
+}
+
+/// A signed registry provenance record carried by one index entry.
+///
+/// `publisher`, `public_key` and `signature` are the raw text the index gave;
+/// verification decodes the key and signature and checks the Ed25519 signature
+/// over [`provenance_payload`] before the entry is accepted.
+#[derive(Debug, Clone)]
+struct Provenance {
+    publisher: String,
+    public_key: String,
+    signature: String,
+}
+
+/// The canonical bytes an index entry's provenance signature covers.
+///
+/// Exported so registry operators and tests sign exactly what verification
+/// checks. Each field is on its own line after a version tag, so no field can
+/// be confused with another by moving text across a separator.
+pub fn provenance_payload(
+    name: &str,
+    version: &str,
+    sha256: &str,
+    url: &str,
+    publisher: &str,
+) -> String {
+    format!(
+        "redblue-package-provenance-v1\nname={name}\nversion={version}\nsha256={sha256}\nurl={url}\npublisher={publisher}\n"
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -383,6 +415,7 @@ impl RemoteRegistry {
         let Some(entry) = self.entry_for(name, version) else {
             return Ok(None);
         };
+        verify_provenance(name, version, &entry.sha256, &entry.url, &entry.provenance)?;
         let mut manifest_text = self.fetch_manifest_text(name, version, &entry)?;
         let artifact_url = join_url(&self.base_url, &entry.url);
         let what = format!("module '{name}' {version}");
@@ -451,6 +484,7 @@ impl RemoteRegistry {
                 }
             }
         }
+        verify_provenance(name, version, &entry.sha256, &entry.url, &entry.provenance)?;
         if body.fresh {
             self.store_http(&artifact_url, &body.bytes, body.etag.as_deref())?;
         }
@@ -819,6 +853,8 @@ fn parse_entry(name: &str, default_version: Option<&str>, value: &Value) -> Resu
             )
         })?;
     let sha256 = normalize_sha256(name, &version, &digest_text)?;
+    let provenance = parse_provenance(name, &version, fields)?;
+    verify_provenance(name, &version, &sha256, &url, &provenance)?;
     let manifest = text_field(fields, "manifest");
     let manifest_url = text_field(fields, "manifest_url");
     let manifest_sha256 = match text_field(fields, "manifest_sha256") {
@@ -833,11 +869,211 @@ fn parse_entry(name: &str, default_version: Option<&str>, value: &Value) -> Resu
         version,
         url,
         sha256,
+        provenance,
         manifest,
         manifest_url,
         manifest_sha256,
         path,
     })
+}
+
+fn provenance_error(name: &str, version: &Version, detail: String) -> Error {
+    Error::Runtime(
+        format!(
+            "Registry integrity check failed for the signed provenance of module '{name}' \
+             {version}: {detail}"
+        ),
+        Span::unknown(),
+    )
+}
+
+fn provenance_text(fields: &crate::value::Fields, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(text) = text_field(fields, key) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_provenance(
+    name: &str,
+    version: &Version,
+    fields: &crate::value::Fields,
+) -> Result<Provenance> {
+    let mut object = fields;
+    if let Some(value) = fields.get("provenance") {
+        match value.kind() {
+            ValueKind::Record(inner) => object = inner,
+            _ => {
+                return Err(provenance_error(
+                    name,
+                    version,
+                    "the 'provenance' field must be a JSON object".to_string(),
+                ))
+            }
+        }
+    }
+    let mut signature = provenance_text(object, &["signature", "sig", "value"]);
+    let mut public_key = provenance_text(
+        object,
+        &[
+            "public_key",
+            "publicKey",
+            "verification_key",
+            "verificationKey",
+            "key",
+        ],
+    );
+    let mut publisher = provenance_text(
+        object,
+        &["publisher", "signed_by", "signedBy", "signer", "key_id", "keyId"],
+    );
+    if signature.is_none() {
+        if let Some(value) = object.get("signature") {
+            if let ValueKind::Record(nested) = value.kind() {
+                signature = provenance_text(nested, &["signature", "sig", "value"]);
+                if public_key.is_none() {
+                    public_key = provenance_text(
+                        nested,
+                        &["public_key", "publicKey", "key", "verification_key"],
+                    );
+                }
+                if publisher.is_none() {
+                    publisher = provenance_text(
+                        nested,
+                        &["publisher", "signed_by", "signer", "key_id"],
+                    );
+                }
+            }
+        }
+    }
+    if public_key.is_none() && object as *const _ != fields as *const _ {
+        public_key = provenance_text(fields, &["public_key", "publicKey", "key"]);
+    }
+    if publisher.is_none() {
+        publisher = provenance_text(fields, &["publisher", "signed_by", "signer"]);
+    }
+    if let Some(algorithm) = provenance_text(object, &["algorithm", "alg", "type"]) {
+        let normalized = algorithm.to_ascii_lowercase();
+        if normalized != "ed25519"
+            && normalized != "ed-25519"
+            && normalized != "ed25519-sha512"
+            && normalized != "ed25519ph"
+        {
+            return Err(provenance_error(
+                name,
+                version,
+                format!(
+                    "unsupported provenance signature algorithm '{algorithm}'; expected ed25519"
+                ),
+            ));
+        }
+    }
+    let Some(signature) = signature else {
+        return Err(provenance_error(
+            name,
+            version,
+            "the entry has no signed provenance (missing signature); refusing an unsigned package"
+                .to_string(),
+        ));
+    };
+    let Some(public_key) = public_key else {
+        return Err(provenance_error(
+            name,
+            version,
+            "the entry has no signed provenance (missing public_key for its signature); \
+             refusing an unsigned package"
+                .to_string(),
+        ));
+    };
+    Ok(Provenance {
+        publisher: publisher.unwrap_or_default(),
+        public_key,
+        signature,
+    })
+}
+
+fn decode_fixed_bytes(text: &str, expected: usize, what: &str) -> std::result::Result<Vec<u8>, String> {
+    let trimmed = text.trim();
+    let stripped = trimmed
+        .strip_prefix("ed25519:")
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .unwrap_or(trimmed);
+    if stripped.len() == expected * 2 {
+        if let Ok(bytes) = hex::decode(stripped) {
+            if bytes.len() == expected {
+                return Ok(bytes);
+            }
+        }
+    }
+    for engine in [
+        base64::engine::general_purpose::STANDARD,
+        base64::engine::general_purpose::STANDARD_NO_PAD,
+        base64::engine::general_purpose::URL_SAFE,
+        base64::engine::general_purpose::URL_SAFE_NO_PAD,
+    ] {
+        if let Ok(bytes) = engine.decode(stripped) {
+            if bytes.len() == expected {
+                return Ok(bytes);
+            }
+        }
+    }
+    Err(format!(
+        "malformed {what}: expected {expected} bytes encoded as hex or base64"
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_ed25519_signature(
+    public_key: &str,
+    signature: &[u8],
+    payload: &[u8],
+) -> std::result::Result<(), String> {
+    use openssl::pkey::{Id, PKey};
+    use openssl::sign::Verifier;
+
+    let trimmed = public_key.trim();
+    let key = if trimmed.starts_with("-----BEGIN") {
+        PKey::public_key_from_pem(trimmed.as_bytes()).map_err(|error| format!("invalid PEM public key: {error}"))?
+    } else {
+        let raw = decode_fixed_bytes(trimmed, 32, "public key")?;
+        PKey::public_key_from_raw_bytes(&raw, Id::ED25519)
+            .map_err(|error| format!("invalid Ed25519 public key: {error}"))?
+    };
+    let mut verifier = Verifier::new_without_digest(&key)
+        .map_err(|error| format!("cannot initialise Ed25519 verification: {error}"))?;
+    match verifier.verify_oneshot(signature, payload) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("Ed25519 signature does not match the entry's canonical payload".to_string()),
+        Err(error) => Err(format!("Ed25519 signature verification failed: {error}")),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn verify_ed25519_signature(
+    _public_key: &str,
+    _signature: &[u8],
+    _payload: &[u8],
+) -> std::result::Result<(), String> {
+    Err("Ed25519 provenance verification is unavailable on this target".to_string())
+}
+
+fn verify_provenance(
+    name: &str,
+    version: &Version,
+    sha256: &str,
+    url: &str,
+    provenance: &Provenance,
+) -> Result<()> {
+    let signature = decode_fixed_bytes(&provenance.signature, 64, "signature")
+        .map_err(|detail| provenance_error(name, version, detail))?;
+    let payload = provenance_payload(name, &version.to_string(), sha256, url, &provenance.publisher);
+    verify_ed25519_signature(&provenance.public_key, &signature, payload.as_bytes())
+        .map_err(|detail| provenance_error(name, version, detail))
 }
 
 fn text_field(fields: &crate::value::Fields, key: &str) -> Option<String> {

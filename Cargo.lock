@@ -865,6 +865,7 @@ dependencies = [
  "indexmap",
  "libc",
  "ndarray",
+ "openssl",
  "regex",
  "reqwest",
  "rustyline",
