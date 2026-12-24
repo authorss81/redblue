@@ -23,6 +23,7 @@ mod codegen;
 mod disasm;
 mod format;
 pub mod ir;
+#[cfg_attr(not(all(unix, target_arch = "x86_64")), allow(dead_code, unused_imports))]
 pub mod jit;
 mod opcode;
 mod sra;

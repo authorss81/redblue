@@ -2906,14 +2906,28 @@ jobs:
           [ "${{PENDING:-0}}" -gt 0 ] || {{ echo "No pending phases."; exit 0; }}
           NEEDED={effective_max}
           [ "$PENDING" -lt "$NEEDED" ] && NEEDED="$PENDING"
+          OK_CNT=0
+          FAIL_CNT=0
           for wid in $(seq 1 "$NEEDED"); do
             if [ "$wid" = "1" ] && [ -n "${{{{ inputs.phase_id }}}}" ]; then
-              gh workflow run worker.yml -f worker_id="$wid" -f key_slot="$wid" -f phase_id="${{{{ inputs.phase_id }}}}" -R "$GITHUB_REPOSITORY" || true
+              if gh workflow run worker.yml -f worker_id="$wid" -f key_slot="$wid" -f phase_id="${{{{ inputs.phase_id }}}}" -R "$GITHUB_REPOSITORY"; then
+                OK_CNT=$((OK_CNT + 1))
+              else
+                FAIL_CNT=$((FAIL_CNT + 1))
+              fi
             else
-              gh workflow run worker.yml -f worker_id="$wid" -f key_slot="$wid" -R "$GITHUB_REPOSITORY" || true
+              if gh workflow run worker.yml -f worker_id="$wid" -f key_slot="$wid" -R "$GITHUB_REPOSITORY"; then
+                OK_CNT=$((OK_CNT + 1))
+              else
+                FAIL_CNT=$((FAIL_CNT + 1))
+              fi
             fi
             sleep 1
           done
+          if [ "$OK_CNT" -eq 0 ] && [ "$FAIL_CNT" -gt 0 ]; then
+            echo "::error::All $FAIL_CNT worker dispatches failed (check GH_PAT Actions: write / workflow scope)." >&2
+            exit 1
+          fi
 """
 
 
