@@ -52,6 +52,7 @@ unicode-segmentation = "1.13"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom = "0.4"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -59,6 +60,7 @@ libc = "0.2"
 [dev-dependencies]
 regex = "1.10"
 serde_json = "1.0"
+openssl = "0.10"
 
 [profile.release]
 opt-level = 3

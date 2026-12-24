@@ -40,6 +40,7 @@
 //! `PermissionError:` and names the capability it wanted and the flag that would
 //! grant it, so a program that catches errors can report the denial itself.
 
+use std::cell::RefCell;
 use std::path::{Component, Path};
 use std::sync::Mutex;
 
@@ -83,6 +84,153 @@ impl Capability {
             Capability::Ffi => "--allow-ffi",
         }
     }
+
+    /// Parses one capability name from a package manifest.
+    ///
+    /// The canonical names are the five [`Capability::name`] spellings; a few
+    /// human-friendly aliases (`network`, `filesystem`) are accepted so a
+    /// manifest can read the way its author expects.
+    pub fn from_name(name: &str) -> Option<Capability> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "read" | "filesystem" | "fs" => Some(Capability::Read),
+            "write" => Some(Capability::Write),
+            "net" | "network" => Some(Capability::Net),
+            "env" | "environment" => Some(Capability::Env),
+            "ffi" | "native" => Some(Capability::Ffi),
+            _ => None,
+        }
+    }
+
+    /// The canonical names a manifest may declare.
+    pub fn accepted_names() -> &'static str {
+        "read, write, net, env, ffi (or none)"
+    }
+
+    /// Every capability, in the order the manifest parser accepts them.
+    pub fn all() -> Vec<Capability> {
+        vec![
+            Capability::Read,
+            Capability::Write,
+            Capability::Net,
+            Capability::Env,
+            Capability::Ffi,
+        ]
+    }
+}
+
+/// One package's declared capability set while its code is running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackageCapability {
+    /// The package name named in diagnostics.
+    pub package: String,
+    /// The capabilities its manifest declared.
+    pub allowed: Vec<Capability>,
+}
+
+impl PackageCapability {
+    /// Whether this package declared `capability`.
+    pub fn allows(&self, capability: Capability) -> bool {
+        self.allowed.contains(&capability)
+    }
+}
+
+// The package scopes currently executing, innermost last.
+//
+// A module's declared capabilities apply only to code from that module: a
+// function it exports runs with its own scope, and an operation outside its
+// declaration is a catchable `PermissionError:` even when the CLI granted the
+// capability. The stack is thread-local because each program runs on its own
+// isolated thread, and concurrent VMs in tests must not see one another's
+// package declarations.
+thread_local! {
+    static PACKAGE_STACK: RefCell<Vec<(u64, PackageCapability)>> = const { RefCell::new(Vec::new()) };
+}
+static NEXT_PACKAGE_GUARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Pushes one package capability scope and returns a guard that pops it.
+pub fn enter_package(package: impl Into<String>, allowed: Vec<Capability>) -> PackageGuard {
+    let id = NEXT_PACKAGE_GUARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PACKAGE_STACK.with(|stack| {
+        stack.borrow_mut().push((
+            id,
+            PackageCapability {
+                package: package.into(),
+                allowed,
+            },
+        ));
+    });
+    PackageGuard { id, active: true }
+}
+
+/// Enters the package scope a function was declared in.
+///
+/// A function declared in a package carries that package's declaration and
+/// runs under it. A function declared with no package declaration is ambient:
+/// it gets an unrestricted scope rather than inheriting whichever package
+/// happened to call it.
+pub fn enter_function_package(package: Option<&PackageCapability>) -> PackageGuard {
+    match package {
+        Some(package) => enter_package(package.package.clone(), package.allowed.clone()),
+        None => enter_package("program", Capability::all()),
+    }
+}
+
+/// The innermost package scope active while a function is being declared.
+///
+/// Function values capture this at declaration time so an exported function
+/// carries its package's declaration with it after the module body has ended.
+pub fn current_package() -> Option<PackageCapability> {
+    PACKAGE_STACK.with(|stack| stack.borrow().last().map(|(_, scope)| scope.clone()))
+}
+
+/// A guard that removes the package scope it pushed when dropped.
+///
+/// Guards remove their own entry by identity rather than assuming LIFO order.
+/// A bytecode frame can be discarded out of order on failure, and its guard
+/// must still remove exactly the scope it installed rather than whichever
+/// scope happened to be on top.
+pub struct PackageGuard {
+    id: u64,
+    active: bool,
+}
+
+impl Drop for PackageGuard {
+    fn drop(&mut self) {
+        if self.active {
+            PACKAGE_STACK.with(|stack| {
+                stack.borrow_mut().retain(|(id, _)| *id != self.id);
+            });
+        }
+    }
+}
+
+/// Drops every package scope left behind by a previous run.
+pub fn reset_package_scopes() {
+    PACKAGE_STACK.with(|stack| stack.borrow_mut().clear());
+}
+
+/// Refuses `capability` for `call` when the innermost package did not declare it.
+fn check_package(call: &str, capability: Capability, span: Span) -> Result<()> {
+    PACKAGE_STACK.with(|stack| {
+        let stack = stack.borrow();
+        let Some((_, scope)) = stack.last() else {
+            return Ok(());
+        };
+        if scope.allows(capability) {
+            return Ok(());
+        }
+        Err(Error::Runtime(
+            format!(
+                "PermissionError: {call} requires the \"{}\" capability, which package \"{}\" \
+                 did not declare in redblue.manifest capabilities; add \"{}\" to the package's \
+                 capabilities",
+                capability.name(),
+                scope.package,
+                capability.name()
+            ),
+            span,
+        ))
+    })
 }
 
 /// What one capability was granted.
@@ -485,6 +633,7 @@ pub fn install(sandbox: Sandbox) {
     *SANDBOX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sandbox);
+    reset_package_scopes();
 }
 
 /// Removes and answers the installed sandbox, if any.
@@ -504,6 +653,7 @@ pub fn restore(previous: Option<Sandbox>) {
     *SANDBOX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = previous;
+    reset_package_scopes();
 }
 
 /// The installed sandbox, if one is installed.
@@ -524,6 +674,7 @@ pub fn is_active() -> bool {
 /// Used at the import boundary, where the call a reader sees is the `import`
 /// itself rather than a `files.*` builtin.
 pub fn check_read(path: &str, span: Span) -> Result<()> {
+    check_package("import", Capability::Read, span)?;
     match installed() {
         Some(sandbox) => sandbox.check_read_call("import", path, span),
         None => Ok(()),
@@ -532,6 +683,7 @@ pub fn check_read(path: &str, span: Span) -> Result<()> {
 
 /// Refuses writing `path` when the installed sandbox does not grant it.
 pub fn check_write(path: &str, span: Span) -> Result<()> {
+    check_package("files.write", Capability::Write, span)?;
     match installed() {
         Some(sandbox) => sandbox.check_write(path, span),
         None => Ok(()),
@@ -540,6 +692,7 @@ pub fn check_write(path: &str, span: Span) -> Result<()> {
 
 /// Refuses `call` when the installed sandbox does not grant the network.
 pub fn check_net(call: &str, span: Span) -> Result<()> {
+    check_package(call, Capability::Net, span)?;
     match installed() {
         Some(sandbox) => sandbox.check_net(call, span),
         None => Ok(()),
@@ -548,6 +701,7 @@ pub fn check_net(call: &str, span: Span) -> Result<()> {
 
 /// Refuses `call` when the installed sandbox does not grant the environment.
 pub fn check_env(call: &str, span: Span) -> Result<()> {
+    check_package(call, Capability::Env, span)?;
     match installed() {
         Some(sandbox) => sandbox.check_env(call, span),
         None => Ok(()),
@@ -563,6 +717,7 @@ pub fn check_env(call: &str, span: Span) -> Result<()> {
 /// rather than a grant. An explicit `--allow-ffi` is the only thing that makes
 /// `ffi.*` answer.
 pub fn check_ffi(call: &str, span: Span) -> Result<()> {
+    check_package(call, Capability::Ffi, span)?;
     match installed() {
         Some(sandbox) => sandbox.check_ffi(call, span),
         None => Err(denied(call, Capability::Ffi, span)),
@@ -661,6 +816,28 @@ fn need(name: &str) -> Option<(Need, String)> {
 /// the argument by type, which is the better error, and a permission check is
 /// not a type check.
 pub fn guard(name: &str, args: &[Value], span: Span) -> Result<()> {
+    if let Some((need, call)) = need(name) {
+        let capability = match need {
+            Need::Net => Some(Capability::Net),
+            Need::Ffi => Some(Capability::Ffi),
+            Need::Read(_) | Need::ReadBoth(_, _) | Need::ReadWrite(_, _) => Some(Capability::Read),
+            Need::Write(_) | Need::WriteDestination(_) | Need::WriteBoth(_, _) => {
+                Some(Capability::Write)
+            }
+        };
+        if let Some(capability) = capability {
+            // A scoped read/write records only the first authority in the
+            // message; the package declaration still has to include every
+            // authority the call actually exercises. `files.copy` is handled
+            // by checking both below through `guard_with` as well.
+            if matches!(need, Need::ReadWrite(_, _)) {
+                check_package(&call, Capability::Read, span)?;
+                check_package(&call, Capability::Write, span)?;
+            } else {
+                check_package(&call, capability, span)?;
+            }
+        }
+    }
     match installed() {
         Some(sandbox) => guard_with(&sandbox, name, args, span),
         None => Ok(()),

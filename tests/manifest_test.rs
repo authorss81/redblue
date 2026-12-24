@@ -3367,6 +3367,113 @@ fn edge_an_import_bearing_program_reports_an_in_range_malformed_manifest_at_its_
     }
 }
 
+/// A malformed manifest that declared capabilities must not silently lose
+/// them: an import-bearing program would otherwise skip the parse error before
+/// running and execute with ambient authority.
+#[test]
+fn edge_malformed_manifest_with_declared_capabilities_is_refused_before_an_import_bearing_program_runs(
+) {
+    let actual = manifest::LANGUAGE_VERSION.to_string();
+    let cases = [
+        (
+            format!(
+                "name report\nversion 1.0.0\nlanguage {actual} to {actual}\ncapabilities none\nnmae other\n"
+            ),
+            "not a field a manifest has",
+        ),
+        (
+            format!(
+                "name report\nversion 1.0.0\nlanguage {actual} to {actual}\nnmae other\ncapabilities none\n"
+            ),
+            "not a field a manifest has",
+        ),
+        (
+            format!(
+                "name report\nversion 1.0.0\nlanguage {actual} to {actual}\ncapabilities telepathy\n"
+            ),
+            "unknown capability",
+        ),
+    ];
+    for (index, (manifest_text, expected)) in cases.iter().enumerate() {
+        let root = scratch(&format!("manifest_capabilities_malformed_{index}"));
+        manifest_file(&root, manifest_text);
+        let marker = root.join("ran.txt");
+        let source = format!(
+            "if no then\n    import Fixture\nend\nfiles.write(\"{}\", \"ran\")\n",
+            marker.display().to_string().replace('\\', "\\\\")
+        );
+        for engine in ["walker", "bytecode"] {
+            let error = if engine == "walker" {
+                let mut vm = redblue::Vm::new_in(&root);
+                vm.run_quietly(&program(&source))
+                    .expect_err("a malformed manifest with capabilities must be refused")
+            } else {
+                let chunk = redblue::bytecode::compile_program(&program(&source))
+                    .expect("the program should compile to bytecode");
+                let mut vm = BytecodeVm::new_in(&root);
+                vm.set_echo(false);
+                vm.run(&chunk)
+                    .expect_err("a malformed manifest with capabilities must be refused")
+            };
+            let message = error.message();
+            assert!(
+                message.contains(expected),
+                "the {engine} refusal should report the manifest failure ({expected}), got: {message}"
+            );
+            assert!(
+                !marker.exists(),
+                "the {engine} program body must not run when its manifest capabilities are malformed"
+            );
+        }
+    }
+}
+
+/// A `module Name ... end` declaration whose name is also a pinned dependency
+/// with a capability declaration runs its body and functions under that
+/// package's capabilities on both engines.
+#[test]
+fn edge_declared_module_honours_the_dependency_manifests_capabilities() {
+    let root = scratch("declared_module_capabilities");
+    manifest_file(&root, "name app\nversion 1.0.0\ndependency Foo =1.0.0\n");
+    publish(&root, "Foo", "1.0.0", "module Foo\nend\n");
+    std::fs::write(
+        root.join("modules/Foo/1.0.0").join(manifest::MANIFEST_FILE),
+        "name Foo\nversion 1.0.0\ncapabilities none\n",
+    )
+    .expect("the module manifest should be written");
+
+    let blocked = root.join("blocked.txt");
+    let source = format!(
+        "module Foo\n    to attempt()\n        files.write(\"{}\", \"x\")\n        give back \"ok\"\n    end\n    export all\nend\nimport Foo\nFoo.attempt()\n",
+        blocked.display().to_string().replace('\\', "\\\\")
+    );
+    for engine in ["walker", "bytecode"] {
+        let error = if engine == "walker" {
+            let mut vm = redblue::Vm::new_in(&root);
+            vm.run_quietly(&program(&source))
+                .expect_err("the declared module must run under its package capabilities")
+        } else {
+            let chunk = redblue::bytecode::compile_program(&program(&source))
+                .expect("the program should compile to bytecode");
+            let mut vm = BytecodeVm::new_in(&root);
+            vm.set_echo(false);
+            vm.run(&chunk)
+                .expect_err("the declared module must run under its package capabilities")
+        };
+        let message = error.message();
+        assert!(
+            message.contains("PermissionError")
+                && message.contains("\"write\"")
+                && message.contains("Foo"),
+            "the {engine} refusal must be a PermissionError naming package Foo, got: {message}"
+        );
+        assert!(
+            !blocked.exists(),
+            "the {engine} declared module write must not run"
+        );
+    }
+}
+
 /// A REPL session does not inherit the working directory manifest's language
 /// range, on either engine.
 ///

@@ -839,7 +839,15 @@ fn update_is_package_invocation(rest: &[String], in_project: impl FnOnce() -> bo
         if argument == "--" {
             return index + 1 < rest.len();
         }
-        if matches!(argument.as_str(), "--registry" | "--cache") {
+        if matches!(
+            argument.as_str(),
+            "--registry"
+                | "--cache"
+                | "--trusted-key"
+                | "--trust-key"
+                | "--trusted-keys"
+                | "--trusted-keys-file"
+        ) {
             if index + 1 < rest.len() && !rest[index + 1].starts_with('-') {
                 explicit_package = true;
                 index += 2;
@@ -847,7 +855,13 @@ fn update_is_package_invocation(rest: &[String], in_project: impl FnOnce() -> bo
             }
             return false;
         }
-        if argument.starts_with("--registry=") || argument.starts_with("--cache=") {
+        if argument.starts_with("--registry=")
+            || argument.starts_with("--cache=")
+            || argument.starts_with("--trusted-key=")
+            || argument.starts_with("--trust-key=")
+            || argument.starts_with("--trusted-keys=")
+            || argument.starts_with("--trusted-keys-file=")
+        {
             explicit_package = true;
             index += 1;
             continue;
@@ -908,7 +922,9 @@ pub fn run_cli() {
             .is_some()
     };
     let package_command: Option<&[String]> = match args.get(1).map(String::as_str) {
-        Some("install" | "add" | "remove" | "search" | "tree" | "publish") => Some(&args[1..]),
+        Some("install" | "add" | "remove" | "search" | "tree" | "publish" | "audit") => {
+            Some(&args[1..])
+        }
         Some("pkg") => Some(&args[2..]),
         Some("update") if update_is_package_invocation(update_rest, update_in_project) => {
             Some(&args[1..])

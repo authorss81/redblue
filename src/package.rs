@@ -20,11 +20,11 @@ use crate::manifest::{
     MANIFEST_FILE,
 };
 use crate::project::find_project_root;
-use crate::registry::RemoteRegistry;
+use crate::registry::{RemoteRegistry, TrustedKeys};
 
 /// The commands this module owns, in the order the package help lists them.
 pub const COMMANDS: &[&str] = &[
-    "install", "add", "remove", "update", "search", "tree", "publish",
+    "install", "add", "remove", "update", "search", "tree", "publish", "audit",
 ];
 
 /// The package lifecycle help text, shared by `rb pkg --help` and the direct
@@ -41,6 +41,9 @@ pub fn help_text() -> String {
     out.push_str("  rb search <term>             Search the local registry directory\n");
     out.push_str("  rb tree                      Print the dependency tree\n");
     out.push_str("  rb publish                   Publish this project to the local registry\n");
+    out.push_str(
+        "  rb audit                     Check redblue.lock against yanked/CVE advisories\n",
+    );
     out.push_str("  rb pkg <command>             Alias for every package command above\n");
     out.push('\n');
     out.push_str("Options:\n");
@@ -56,6 +59,13 @@ pub fn help_text() -> String {
     out.push_str(
         "  --frozen                     Require redblue.lock to match exactly; implies --offline\n",
     );
+    out.push_str(
+        "  --allow-unofficial            Allow a package name close to a verified package\n",
+    );
+    out.push_str("  --advisories <path>           Advisory index file/directory for `rb audit`\n");
+    out.push_str(
+        "  --trusted-key <key|file>      Pin an Ed25519 provenance public key (repeatable; also RB_TRUSTED_KEYS or redblue.trust)\n",
+    );
     out.push_str("  --help                       Show this help\n");
     out
 }
@@ -66,6 +76,9 @@ struct Options {
     cache: Option<PathBuf>,
     offline: bool,
     frozen: bool,
+    allow_unofficial: bool,
+    advisories: Option<PathBuf>,
+    trusted_keys: Vec<String>,
     help: bool,
     positionals: Vec<String>,
 }
@@ -76,7 +89,8 @@ struct Options {
 pub fn run(args: &[String]) -> std::result::Result<String, String> {
     let Some((command, rest)) = args.split_first() else {
         return Err(
-            "`rb pkg` needs a command: install, add, remove, update, search, tree or publish"
+            "`rb pkg` needs a command: install, add, remove, update, search, tree, publish or \
+             audit"
                 .to_string(),
         );
     };
@@ -101,6 +115,7 @@ pub fn run(args: &[String]) -> std::result::Result<String, String> {
         "search" => cmd_search(&options),
         "tree" => cmd_tree(&options),
         "publish" => cmd_publish(&options),
+        "audit" => cmd_audit(&options),
         _ => unreachable!("every command in COMMANDS is dispatched above"),
     };
     outcome.map_err(|error| error.to_string())
@@ -129,6 +144,78 @@ fn parse_options(command: &str, rest: &[String]) -> Result<Options> {
         }
         if token == "--frozen" {
             options.frozen = true;
+            index += 1;
+            continue;
+        }
+        if token == "--allow-unofficial" {
+            options.allow_unofficial = true;
+            index += 1;
+            continue;
+        }
+        if token == "--advisories" || token == "--advisory-index" {
+            let value = rest.get(index + 1).ok_or_else(|| {
+                Error::Runtime(
+                    format!("rb {command} {token} needs a path"),
+                    Span::unknown(),
+                )
+            })?;
+            if value.is_empty() {
+                return Err(Error::Runtime(
+                    format!("rb {command} {token} needs a non-empty path"),
+                    Span::unknown(),
+                ));
+            }
+            options.advisories = Some(PathBuf::from(value));
+            index += 2;
+            continue;
+        }
+        if let Some(value) = token
+            .strip_prefix("--advisories=")
+            .or_else(|| token.strip_prefix("--advisory-index="))
+        {
+            if value.is_empty() {
+                return Err(Error::Runtime(
+                    format!("rb {command} {token} needs a non-empty path"),
+                    Span::unknown(),
+                ));
+            }
+            options.advisories = Some(PathBuf::from(value));
+            index += 1;
+            continue;
+        }
+        if matches!(
+            token.as_str(),
+            "--trusted-key" | "--trust-key" | "--trusted-keys" | "--trusted-keys-file"
+        ) {
+            let value = rest.get(index + 1).ok_or_else(|| {
+                Error::Runtime(
+                    format!("rb {command} {token} needs a public key or key file"),
+                    Span::unknown(),
+                )
+            })?;
+            if value.is_empty() {
+                return Err(Error::Runtime(
+                    format!("rb {command} {token} needs a non-empty key or key file"),
+                    Span::unknown(),
+                ));
+            }
+            options.trusted_keys.push(value.clone());
+            index += 2;
+            continue;
+        }
+        if let Some(value) = token
+            .strip_prefix("--trusted-key=")
+            .or_else(|| token.strip_prefix("--trust-key="))
+            .or_else(|| token.strip_prefix("--trusted-keys="))
+            .or_else(|| token.strip_prefix("--trusted-keys-file="))
+        {
+            if value.is_empty() {
+                return Err(Error::Runtime(
+                    format!("rb {command} {token} needs a non-empty key or key file"),
+                    Span::unknown(),
+                ));
+            }
+            options.trusted_keys.push(value.to_string());
             index += 1;
             continue;
         }
@@ -329,6 +416,64 @@ impl Registry for CliRegistry {
     }
 }
 
+fn add_trusted_key_source(keys: &mut TrustedKeys, source: &str, label: &str) -> Result<()> {
+    let path = Path::new(source);
+    if path.is_file() {
+        let loaded = TrustedKeys::from_file(path)
+            .map_err(|detail| Error::Runtime(detail, Span::unknown()))?;
+        keys.merge(loaded);
+        return Ok(());
+    }
+    if path.is_dir() {
+        return Err(Error::Runtime(
+            format!("{label} '{source}' is a directory, not a trusted key file or public key"),
+            Span::unknown(),
+        ));
+    }
+    keys.add_text(source).map_err(|detail| {
+        Error::Runtime(
+            format!("{label} '{source}' is not a valid trusted key: {detail}"),
+            Span::unknown(),
+        )
+    })
+}
+
+fn load_trusted_keys(project: Option<&Path>, options: &Options) -> Result<TrustedKeys> {
+    let mut keys = TrustedKeys::new();
+    for source in &options.trusted_keys {
+        add_trusted_key_source(&mut keys, source, "trusted key")?;
+    }
+    for env_key in [
+        "RB_TRUSTED_KEYS",
+        "REDBLUE_TRUSTED_KEYS",
+        "RB_TRUSTED_KEY",
+        "RB_PROVENANCE_KEYS",
+    ] {
+        if let Ok(value) = env::var(env_key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                add_trusted_key_source(&mut keys, value, env_key)?;
+            }
+        }
+    }
+    if let Some(project) = project {
+        for name in [
+            "redblue.trust",
+            "trusted_keys.json",
+            "trusted-keys.json",
+            "redblue.trusted_keys",
+        ] {
+            let path = project.join(name);
+            if path.is_file() {
+                let loaded = TrustedKeys::from_file(&path)
+                    .map_err(|detail| Error::Runtime(detail, Span::unknown()))?;
+                keys.merge(loaded);
+            }
+        }
+    }
+    Ok(keys)
+}
+
 fn build_registry(
     project: Option<&Path>,
     cache_base: &Path,
@@ -348,7 +493,9 @@ fn build_registry(
         RegistryLocation::Remote(url) => {
             let cache = cache_root(cache_base, options)?;
             let offline = options.offline || options.frozen;
-            let registry = RemoteRegistry::new(url, cache, offline)?;
+            let trusted_keys = load_trusted_keys(project, options)?;
+            let mut registry = RemoteRegistry::new(url, cache, offline)?;
+            registry.set_trusted_keys(trusted_keys);
             registry.set_locked_modules(locked);
             Ok(CliRegistry::Remote(Box::new(registry)))
         }
@@ -1092,6 +1239,588 @@ fn hydrate(
     Ok(())
 }
 
+/// Package names already present in a `modules/` directory, sorted for a
+/// deterministic suggestion.
+fn module_names_in(dir: &Path) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if path.is_dir() {
+            if manifest::is_module_name(&file_name) {
+                names.insert(file_name);
+            }
+        } else if path.is_file() {
+            let stem = file_name
+                .strip_suffix(".redblue")
+                .or_else(|| file_name.strip_suffix(".rbl"))
+                .or_else(|| file_name.strip_suffix(".rb"))
+                .unwrap_or("");
+            if !stem.is_empty() && manifest::is_module_name(stem) {
+                names.insert(stem.to_string());
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+/// The known package names in the registry `registry`, used by the typosquat
+/// guard. A local registry enumerates its `modules/` directory; a remote sparse
+/// index has no list endpoint, so it checks the target and its one-edit
+/// neighbours through the index.
+fn registry_package_names(registry: &CliRegistry, target: &str) -> Vec<String> {
+    match registry {
+        CliRegistry::Directory { registry, .. } => module_names_in(&registry.full_path("modules")),
+        CliRegistry::Remote(registry) => registry.typosquat_known_names(target),
+    }
+}
+
+/// The edit distance between two package names, in characters, when it is at
+/// most one. Longer distances return `None` rather than doing needless work.
+fn levenshtein_within_one(left: &str, right: &str) -> Option<usize> {
+    let left: Vec<char> = left.to_lowercase().chars().collect();
+    let right: Vec<char> = right.to_lowercase().chars().collect();
+    if left == right {
+        return Some(0);
+    }
+    if left.len().abs_diff(right.len()) > 1 {
+        return None;
+    }
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    for (i, &lc) in left.iter().enumerate() {
+        let mut current = vec![i + 1; right.len() + 1];
+        for (j, &rc) in right.iter().enumerate() {
+            let cost = usize::from(lc != rc);
+            current[j + 1] = (previous[j + 1] + 1)
+                .min(current[j] + 1)
+                .min(previous[j] + cost);
+        }
+        previous = current;
+    }
+    let distance = previous[right.len()];
+    (distance <= 1).then_some(distance)
+}
+
+fn check_typosquat(known: &[String], target: &str, action: &str, options: &Options) -> Result<()> {
+    if options.allow_unofficial || known.iter().any(|name| name == target) {
+        return Ok(());
+    }
+    let mut suggestion: Option<(usize, &String)> = None;
+    for name in known {
+        if let Some(distance) = levenshtein_within_one(target, name) {
+            let better = match suggestion {
+                None => true,
+                Some((best, best_name)) => {
+                    distance < best || (distance == best && name.as_str() < best_name.as_str())
+                }
+            };
+            if better {
+                suggestion = Some((distance, name));
+            }
+        }
+    }
+    let Some((distance, name)) = suggestion else {
+        return Ok(());
+    };
+    Err(Error::Runtime(
+        format!(
+            "{action} refused: '{target}' is a typosquat of verified package '{name}' \
+             (Levenshtein distance {distance}); use '{name}' instead, or pass \
+             --allow-unofficial to allow an unofficial package name"
+        ),
+        Span::unknown(),
+    ))
+}
+
+#[derive(Debug, Clone)]
+struct Advisory {
+    package: Option<String>,
+    ids: Vec<String>,
+    versions: Vec<Version>,
+    range: Option<Requirement>,
+    yanked: bool,
+    yanked_versions: Vec<Version>,
+}
+
+fn json_text_list(value: &crate::value::Value) -> Vec<String> {
+    use crate::value::ValueKind;
+    match value.kind() {
+        ValueKind::Text(text) => vec![text.as_str().to_string()],
+        ValueKind::List(items) => items
+            .as_slice()
+            .iter()
+            .filter_map(|item| match item.kind() {
+                ValueKind::Text(text) => Some(text.as_str().to_string()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn field_text(fields: &crate::value::Fields, key: &str) -> Option<String> {
+    match fields.get(key)?.kind() {
+        crate::value::ValueKind::Text(text) => Some(text.as_str().to_string()),
+        _ => None,
+    }
+}
+
+fn push_versions(
+    out: &mut Vec<Version>,
+    texts: Vec<String>,
+    label: &str,
+    field: &str,
+) -> Result<()> {
+    for text in texts {
+        let version = Version::parse(&text).map_err(|error| {
+            Error::Runtime(
+                format!(
+                    "Advisory index '{label}' field '{field}' has invalid version '{text}': {}",
+                    error.message()
+                ),
+                Span::unknown(),
+            )
+        })?;
+        out.push(version);
+    }
+    Ok(())
+}
+
+fn parse_advisory_record(
+    fields: &crate::value::Fields,
+    default_package: Option<&str>,
+    label: &str,
+    out: &mut Vec<Advisory>,
+) -> Result<()> {
+    use crate::value::ValueKind;
+    let package = field_text(fields, "package")
+        .or_else(|| field_text(fields, "module"))
+        .or_else(|| default_package.map(str::to_string));
+    let mut ids = Vec::new();
+    for key in ["id", "advisory", "cve", "ghsa", "identifier", "advisory_id"] {
+        if let Some(value) = fields.get(key) {
+            ids.extend(json_text_list(value));
+        }
+    }
+    let yanked = matches!(
+        fields.get("yanked").map(crate::value::Value::kind),
+        Some(ValueKind::YesNo(true))
+    ) || field_text(fields, "yanked")
+        .map(|text| text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("yanked"))
+        .unwrap_or(false)
+        || field_text(fields, "status")
+            .map(|text| text.eq_ignore_ascii_case("yanked"))
+            .unwrap_or(false);
+    let mut versions = Vec::new();
+    if let Some(text) = field_text(fields, "version") {
+        if let Ok(version) = Version::parse(&text) {
+            versions.push(version);
+        }
+    }
+    for key in ["versions", "affected_versions", "vulnerable_versions"] {
+        if let Some(value) = fields.get(key) {
+            push_versions(&mut versions, json_text_list(value), label, key)?;
+        }
+    }
+    let mut yanked_versions = Vec::new();
+    if let Some(value) = fields.get("yanked_versions") {
+        push_versions(
+            &mut yanked_versions,
+            json_text_list(value),
+            label,
+            "yanked_versions",
+        )?;
+    }
+    let mut range = None;
+    for key in ["range", "requirement", "affected_range"] {
+        if let Some(text) = field_text(fields, key) {
+            let requirement = Requirement::parse(&text).map_err(|error| {
+                Error::Runtime(
+                    format!(
+                        "Advisory index '{label}' field '{key}' has invalid version range \
+                         '{text}': {}",
+                        error.message()
+                    ),
+                    Span::unknown(),
+                )
+            })?;
+            range = Some(requirement);
+            break;
+        }
+    }
+    if let Some(value) = fields.get("affected") {
+        match value.kind() {
+            ValueKind::Text(text) => {
+                let raw = text.as_str().to_string();
+                if let Ok(requirement) = Requirement::parse(&raw) {
+                    if range.is_none() {
+                        range = Some(requirement);
+                    }
+                } else if let Ok(version) = Version::parse(&raw) {
+                    versions.push(version);
+                }
+            }
+            ValueKind::List(items) => {
+                for item in items.as_slice() {
+                    if let ValueKind::Text(text) = item.kind() {
+                        if let Ok(version) = Version::parse(text.as_str()) {
+                            versions.push(version);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if ids.is_empty() {
+        ids.push(if yanked { "YANKED" } else { "advisory" }.to_string());
+    }
+    out.push(Advisory {
+        package,
+        ids,
+        versions,
+        range,
+        yanked,
+        yanked_versions,
+    });
+    Ok(())
+}
+
+fn collect_advisories(
+    value: &crate::value::Value,
+    default_package: Option<&str>,
+    label: &str,
+    out: &mut Vec<Advisory>,
+) -> Result<()> {
+    use crate::value::ValueKind;
+    match value.kind() {
+        ValueKind::List(items) => {
+            for item in items.as_slice() {
+                collect_advisories(item, default_package, label, out)?;
+            }
+            Ok(())
+        }
+        ValueKind::Record(fields) => {
+            if let Some(advisories) = fields.get("advisories") {
+                let package = field_text(fields, "package")
+                    .or_else(|| field_text(fields, "module"))
+                    .or_else(|| default_package.map(str::to_string));
+                return collect_advisories(advisories, package.as_deref(), label, out);
+            }
+            if let Some(packages) = fields.get("packages") {
+                if let ValueKind::Record(map) = packages.kind() {
+                    for (package, item) in map.iter() {
+                        collect_advisories(item, Some(package), label, out)?;
+                    }
+                    return Ok(());
+                }
+                return collect_advisories(packages, default_package, label, out);
+            }
+            let looks_like_record = [
+                "id",
+                "advisory",
+                "cve",
+                "ghsa",
+                "identifier",
+                "advisory_id",
+                "yanked",
+                "yanked_versions",
+                "affected",
+                "affected_versions",
+                "vulnerable_versions",
+                "range",
+                "requirement",
+                "affected_range",
+                "versions",
+                "version",
+                "status",
+            ]
+            .iter()
+            .any(|key| fields.contains_key(*key))
+                && (default_package.is_some()
+                    || fields.contains_key("package")
+                    || fields.contains_key("module")
+                    || fields.contains_key("id")
+                    || fields.contains_key("advisory")
+                    || fields.contains_key("cve")
+                    || fields.contains_key("yanked")
+                    || fields.contains_key("advisory_id"));
+            if looks_like_record {
+                return parse_advisory_record(fields, default_package, label, out);
+            }
+            let mut parsed_any = false;
+            for (package, item) in fields.iter() {
+                let mut nested = Vec::new();
+                collect_advisories(item, Some(package), label, &mut nested)?;
+                out.extend(nested);
+                parsed_any = true;
+            }
+            if !parsed_any {
+                return Ok(());
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn parse_advisory_text(text: &str, label: &str) -> Result<Vec<Advisory>> {
+    let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
+    let mut out = Vec::new();
+    if trimmed.is_empty() {
+        return Ok(out);
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        let document = crate::runtime::parse_json_document(trimmed).map_err(|message| {
+            Error::Runtime(
+                format!("Advisory index '{label}' is not valid JSON: {message}"),
+                Span::unknown(),
+            )
+        })?;
+        collect_advisories(&document, None, label, &mut out)?;
+        return Ok(out);
+    }
+    for (index, raw) in trimmed.lines().enumerate() {
+        let number = index + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (yanked, rest) = if fields[0].eq_ignore_ascii_case("yanked") {
+            (true, &fields[1..])
+        } else if fields[0].eq_ignore_ascii_case("advisory") {
+            (false, &fields[1..])
+        } else {
+            (false, &fields[..])
+        };
+        if rest.len() < 2 {
+            return Err(Error::Runtime(
+                format!(
+                    "Advisory index '{label}' line {number}: '{line}' needs a package and a \
+                     version or range"
+                ),
+                Span::unknown(),
+            ));
+        }
+        let id = rest
+            .get(2)
+            .map(|value| (*value).to_string())
+            .unwrap_or_else(|| if yanked { "YANKED" } else { "advisory" }.to_string());
+        let mut advisory = Advisory {
+            package: Some(rest[0].to_string()),
+            ids: vec![id],
+            versions: Vec::new(),
+            range: None,
+            yanked,
+            yanked_versions: Vec::new(),
+        };
+        if let Ok(version) = Version::parse(rest[1]) {
+            if yanked {
+                advisory.yanked_versions.push(version);
+            } else {
+                advisory.versions.push(version);
+            }
+        } else if let Ok(requirement) = Requirement::parse(rest[1]) {
+            advisory.range = Some(requirement);
+        } else {
+            return Err(Error::Runtime(
+                format!(
+                    "Advisory index '{label}' line {number}: '{}' is not a version or version \
+                     range",
+                    rest[1]
+                ),
+                Span::unknown(),
+            ));
+        }
+        out.push(advisory);
+    }
+    Ok(out)
+}
+
+fn read_advisory_file(path: &Path) -> Result<Vec<Advisory>> {
+    let text = fs::read_to_string(path).map_err(|error| {
+        Error::Io(format!(
+            "Cannot read advisory index '{}': {error}",
+            path.display()
+        ))
+    })?;
+    parse_advisory_text(&text, &path.display().to_string())
+}
+
+fn advisory_env_path() -> Option<PathBuf> {
+    env_path(&["RB_ADVISORIES", "REDBLUE_ADVISORIES", "RB_ADVISORY_INDEX"])
+}
+
+fn find_global_advisory_file(root: &Path) -> Option<PathBuf> {
+    [
+        root.join("advisories.json"),
+        root.join("advisories").join("index.json"),
+        root.join("redblue.advisories.json"),
+        root.join("advisories").join("advisories.json"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+}
+
+fn per_package_advisory_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    let candidates = [
+        dir.join(format!("{name}.json")),
+        dir.join(format!("{}.json", name.to_lowercase())),
+        dir.join(format!("{name}.txt")),
+        dir.join(format!("{}.txt", name.to_lowercase())),
+    ];
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn find_per_package_advisory_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .find_map(|dir| per_package_advisory_file(dir, name))
+}
+
+fn cmd_audit(options: &Options) -> Result<String> {
+    if !options.positionals.is_empty() {
+        return Err(Error::Runtime(
+            "rb audit takes no package names; it audits redblue.lock against advisory records"
+                .to_string(),
+            Span::unknown(),
+        ));
+    }
+    let root = current_project_root()?;
+    let _ = load_manifest(&root)?;
+    let locked = read_locked_modules(&root)?;
+    if locked.is_empty() {
+        return Ok("Audit passed: no pinned packages to audit\n".to_string());
+    }
+
+    let explicit = options.advisories.clone().or_else(advisory_env_path);
+    let mut advisories = Vec::new();
+    if let Some(path) = explicit {
+        if path.is_dir() {
+            let global = find_global_advisory_file(&path);
+            if let Some(file) = &global {
+                advisories.extend(read_advisory_file(file)?);
+            }
+            let dirs = vec![path.clone(), path.join("advisories")];
+            for module in &locked {
+                if let Some(file) = find_per_package_advisory_file(&dirs, &module.name) {
+                    advisories.extend(read_advisory_file(&file)?);
+                } else if global.is_none() {
+                    return Err(Error::Runtime(
+                        format!(
+                            "Audit failed: no advisory index found for package '{}' \
+                             version {} under '{}'",
+                            module.name,
+                            module.version,
+                            path.display()
+                        ),
+                        Span::unknown(),
+                    ));
+                }
+            }
+        } else {
+            advisories.extend(read_advisory_file(&path)?);
+        }
+    } else {
+        let global = find_global_advisory_file(&root);
+        if let Some(file) = &global {
+            advisories.extend(read_advisory_file(file)?);
+        }
+        let directory = root.join("advisories");
+        let dirs = vec![directory];
+        for module in &locked {
+            if let Some(file) = find_per_package_advisory_file(&dirs, &module.name) {
+                advisories.extend(read_advisory_file(&file)?);
+            } else if global.is_none() {
+                return Err(Error::Runtime(
+                    format!(
+                        "Audit failed: no advisory index found for package '{}' version {} \
+                         (looked for advisories.json, advisories/index.json and \
+                         advisories/{}.json in '{}')",
+                        module.name,
+                        module.version,
+                        module.name,
+                        root.display()
+                    ),
+                    Span::unknown(),
+                ));
+            }
+        }
+    }
+
+    let mut findings = BTreeSet::new();
+    for module in &locked {
+        for advisory in &advisories {
+            if let Some(package) = &advisory.package {
+                if !package.eq_ignore_ascii_case(&module.name) {
+                    continue;
+                }
+            }
+            let has_version_constraint = !advisory.versions.is_empty()
+                || advisory.range.is_some()
+                || !advisory.yanked_versions.is_empty();
+            let matches_version = advisory.versions.contains(&module.version)
+                || advisory.yanked_versions.contains(&module.version)
+                || advisory
+                    .range
+                    .as_ref()
+                    .is_some_and(|range| range.matches(&module.version));
+            let affects = if matches_version {
+                true
+            } else if has_version_constraint {
+                false
+            } else {
+                // An advisory with no version constraint is package-wide for
+                // the named package. Without a package name it is ambiguous
+                // metadata rather than a silent clean result.
+                if advisory.package.is_none() {
+                    return Err(Error::Runtime(
+                        format!(
+                            "Audit failed: advisory {} has no package and no version \
+                             constraint; refusing an ambiguous advisory record",
+                            advisory.ids.join(", ")
+                        ),
+                        Span::unknown(),
+                    ));
+                }
+                true
+            };
+            if !affects {
+                continue;
+            }
+            let is_yanked = advisory.yanked || advisory.yanked_versions.contains(&module.version);
+            let ids = advisory.ids.join(", ");
+            if is_yanked {
+                findings.insert(format!(
+                    "package '{}' version {} is yanked (advisory {})",
+                    module.name, module.version, ids
+                ));
+            } else {
+                findings.insert(format!(
+                    "package '{}' version {} is affected by advisory {}",
+                    module.name, module.version, ids
+                ));
+            }
+        }
+    }
+    if findings.is_empty() {
+        return Ok(format!(
+            "Audit passed: {} pinned package(s) have no yanked or advisory records\n",
+            locked.len()
+        ));
+    }
+    let detail = findings.into_iter().collect::<Vec<_>>().join("; ");
+    Err(Error::Runtime(
+        format!("Audit failed: {detail}"),
+        Span::unknown(),
+    ))
+}
+
 fn cmd_add(command: &str, options: &Options) -> Result<String> {
     let root = current_project_root()?;
     let (mut manifest, manifest_text) = load_manifest(&root)?;
@@ -1132,6 +1861,8 @@ fn cmd_add(command: &str, options: &Options) -> Result<String> {
     }
     let pins = pins_from_locked(&locked);
     let registry = build_registry(Some(&root), &root, &locked, options)?;
+    let known = registry_package_names(&registry, &name);
+    check_typosquat(&known, &name, &format!("rb {command} {name}"), options)?;
 
     // Honour the existing lock for the graph already declared before adding a
     // new pin, so an add cannot silently re-bless changed module bytes and
@@ -1579,6 +2310,8 @@ fn cmd_publish(options: &Options) -> Result<String> {
     let source_bytes = fs::read(source)
         .map_err(|error| Error::Io(format!("Cannot read '{}': {error}", source.display())))?;
     let registry_root = registry_root(Some(&root), options)?;
+    let known = module_names_in(&registry_root.join("modules"));
+    check_typosquat(&known, &name, &format!("rb publish {name}"), options)?;
     let target_dir = registry_root
         .join("modules")
         .join(&name)
