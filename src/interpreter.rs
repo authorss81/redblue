@@ -1047,6 +1047,31 @@ pub(crate) fn module_bound_names(
     names
 }
 
+/// The `to` declarations an `import` of `name` under `root` marks `private`,
+/// read out of the module file the analyzer found.
+///
+/// The analyzer cannot see into the module file the VM will load, so this is
+/// how it knows which member a dotted call names is out of reach. A module that
+/// cannot be found, read or parsed marks nothing — the loader reports that at
+/// runtime, at the `import` that asked.
+pub(crate) fn module_private_names_in(
+    root: &Path,
+    pinned: Option<&str>,
+    name: &str,
+    span: crate::Span,
+) -> Vec<String> {
+    let Ok(Some(source)) = module_source(root, pinned, name, span) else {
+        return Vec::new();
+    };
+    let Ok(tokens) = Lexer::tokenize(&source) else {
+        return Vec::new();
+    };
+    let Ok(ast) = redblue_parser::Parser::new(tokens).parse() else {
+        return Vec::new();
+    };
+    redblue_parser::module_private_names(redblue_parser::module_body(&ast))
+}
+
 /// Binds a module's declarations into a [`Vm`] while [`runtime::module_bindings`]
 /// reads them.
 ///
@@ -1955,6 +1980,13 @@ impl Vm {
             .map(|package| package.allowed.as_slice())
             .unwrap_or(crate::capability::Capability::ALL);
         let _module_package_guard = crate::capability::enter_package(name.to_string(), allowed);
+        if let Some(message) =
+            crate::parser::module_export_error(name, crate::parser::module_body(&program))
+        {
+            self.importing.pop();
+            self.rollback_import();
+            return Err(Error::Runtime(message, span));
+        }
         {
             let mut loader = VmModuleLoader { vm: self };
             if let Err(error) = runtime::module_bindings(&program, &mut loader) {
@@ -1985,8 +2017,7 @@ impl Vm {
             }
         }
         if failure.is_none() {
-            for member in crate::parser::module_declared_names(crate::parser::module_body(&program))
-            {
+            for member in crate::parser::module_public_names(crate::parser::module_body(&program)) {
                 let Some(value) = self.declare_member(&member) else {
                     continue;
                 };
@@ -2005,6 +2036,22 @@ impl Vm {
             .insert(name.to_string(), Arc::new(program));
         self.commit_import();
         Ok(())
+    }
+
+    /// Whether `module` marked `member` a `private` declaration.
+    ///
+    /// A module file keeps its declaration beside its name in
+    /// `context.modules`, so the visibility a member was written with is read
+    /// back from there; a module the program declared publishes exactly what
+    /// its `export` named, and a name it does not publish is refused as a
+    /// member it has no function for.
+    fn member_is_private(&self, module: &str, member: &str) -> bool {
+        let Some(program) = self.context.modules.get(module) else {
+            return false;
+        };
+        crate::parser::module_private_names(crate::parser::module_body(program))
+            .iter()
+            .any(|private| private == member)
     }
 
     /// Whether `name` names a module this program built: a module file it
@@ -2064,25 +2111,24 @@ impl Vm {
         // before anything runs: an `export` of a name the module does not
         // define is a fault in the declaration, and reporting it here leaves
         // the module unregistered rather than half-declared.
+        if let Some(message) = crate::parser::module_export_error(name, body) {
+            return Err(Error::Runtime(message, self.span()));
+        }
         let declared = crate::parser::module_declared_names(body);
+        let private = crate::parser::module_private_names(body);
         let exported = match crate::parser::module_exports(body) {
             // No `export` at all: a module publishes nothing, which is not an
             // error — the declaration says what it offers and offers nothing.
             None => Vec::new(),
-            Some((_, true)) => declared.clone(),
-            Some((names, false)) => {
-                for exported in &names {
-                    if !declared.contains(exported) {
-                        return Err(Error::Runtime(
-                            format!(
-                                "Module '{name}' exports '{exported}', which it does not define"
-                            ),
-                            self.span(),
-                        ));
-                    }
-                }
-                names
-            }
+            // `export all` publishes what the module did not mark `private`:
+            // a private declaration is reachable inside the module and nowhere
+            // else, so a blanket export cannot take it out of the module.
+            Some((_, true)) => declared
+                .iter()
+                .filter(|member| !private.contains(member))
+                .cloned()
+                .collect(),
+            Some((names, false)) => names,
         };
 
         let module_package = self.pins.declared_module_package(name)?;
@@ -3284,6 +3330,7 @@ impl Vm {
                 cache,
                 needs,
                 guarantees,
+                ..
             } => {
                 // The cache lives in the function value, so rebinding a name
                 // drops the memory of the declaration that had it and a loop
@@ -4150,6 +4197,18 @@ impl Vm {
                     .cloned()
                     .unwrap_or_else(|| name.clone());
                 let qualified = qualified_member(&module, method);
+                // A member the module marked `private` is not published, and
+                // the refusal names the boundary rather than pretending the
+                // member does not exist: the module defines it, and a reader
+                // who wrote `Module.member` needs to know why it is out of
+                // reach. Only an imported module file carries its declaration
+                // with it; a declared module publishes exactly its `export`.
+                if self.member_is_private(&module, method) {
+                    return Err(Error::Runtime(
+                        format!("Module '{module}' member '{method}' is private"),
+                        self.span(),
+                    ));
+                }
                 // A profile that omits this module refuses the call by name
                 // before the dotted-call rule, which would otherwise report the
                 // member as missing from a module the language does have. A
