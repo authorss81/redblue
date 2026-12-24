@@ -910,6 +910,11 @@ def main() -> int:
         f_rean_r = ex.submit(_workflow_runs_summary, "rb-lean/rean-ops", 100)
 
         f_ide_r = ex.submit(_workflow_runs_summary, "authorss81/rb-ide-ops", 50)
+        f_gui_t = ex.submit(_tree_paths, "rbl-gui/gui")
+        f_gui_ph = ex.submit(_phases_detail, "rbl-gui/ops", "component")
+        f_gui_r = ex.submit(_workflow_runs_summary, "rbl-gui/ops", 100)
+        f_gui_c24 = ex.submit(_commits_24h, "rbl-gui/gui")
+        f_gui_repo_r = ex.submit(_workflow_runs_summary, "rbl-gui/gui", 50)
         f_rbos_repo_r = ex.submit(_workflow_runs_summary, "authorss81/rbos", 50)
         f_pkgs_repo_r = ex.submit(_workflow_runs_summary, "authorss81/rb-packages", 50)
         f_apps_repo_r = ex.submit(_workflow_runs_summary, "authorss81/rb-apps", 50)
@@ -1038,6 +1043,8 @@ def main() -> int:
         "rean_ops": f_rean_r.result(),
         "rean": f_rean_repo_r.result(),
         "rb_ide_ops": f_ide_r.result(),
+        "rbl_gui_ops": f_gui_r.result(),
+        "rbl_gui": f_gui_repo_r.result(),
     }
     for slug, fut in f_extra_waste.items():
         runs_map[slug] = fut.result()
@@ -1054,12 +1061,15 @@ def main() -> int:
         "rean_ops": "rb-lean/rean-ops",
         "rean": "rb-lean/rean",
         "rb_ide_ops": "authorss81/rb-ide-ops",
+        "rbl_gui_ops": "rbl-gui/ops",
+        "rbl_gui": "rbl-gui/gui",
     }
     def _open_prs_and_issues() -> dict:
         repos = [
             "authorss81/redblue", "authorss81/rbops", "authorss81/rb-packages", "authorss81/rb-packages-ops",
             "authorss81/rb-apps", "authorss81/rb-apps-ops", "authorss81/rbos", "authorss81/rbos-ops",
-            "rb-lean/rean", "rb-lean/rean-ops", "authorss81/rb-ide", "authorss81/rb-ide-ops", "authorss81/rb-pkg",
+            "rb-lean/rean", "rb-lean/rean-ops", "authorss81/rb-ide", "authorss81/rb-ide-ops",
+            "rbl-gui/gui", "rbl-gui/ops", "authorss81/rb-pkg",
         ]
         out: dict[str, dict] = {}
         def _fetch_one(repo: str) -> tuple[str, dict]:
@@ -1206,7 +1216,7 @@ def main() -> int:
             regressions_detected.append(
                 f"worker incidents in {_slug} (last {_r.get('hours')}h, {_r.get('runs_scanned')} runs): {_bad}"
             )
-    for label, detail in (("rb-packages", pkgs_ph), ("rb-apps", apps_ph), ("rbos", rbos_ph), ("rean", rean_ph)):
+    for label, detail in (("rb-packages", pkgs_ph), ("rb-apps", apps_ph), ("rbos", rbos_ph), ("rean", rean_ph), ("rbl-gui", f_gui_ph.result())):
         _counts = detail.get("counts") or {}
         for _st in ("needs_human", "blocked_infra", "blocked_permanent"):
             if _counts.get(_st, 0) > 0:
@@ -1408,6 +1418,12 @@ def main() -> int:
         },
         "rb_ide": {
             "workflows": runs_map["rb_ide_ops"]["grouped"],
+        },
+        "rbl_gui": {
+            "component_count": len({p.split("/")[1] for p in f_gui_t.result() if p.startswith("components/") and p.count("/") >= 2}),
+            "commits_24h": f_gui_c24.result(),
+            "phases": f_gui_ph.result(),
+            "workflows": runs_map["rbl_gui_ops"]["grouped"],
         },
     }
     print(json.dumps(report, indent=2))
