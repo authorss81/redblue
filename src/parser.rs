@@ -748,6 +748,27 @@ pub fn module_declared_names(body: &[Stmt]) -> Vec<String> {
     names
 }
 
+/// The variable names a module body's top-level `set`, `constant` and
+/// multiple-assignment statements bind.
+///
+/// Split out from [`module_declared_names`] because a module file's variables
+/// are bound under their bare names while its functions are reached through
+/// `Name.member`, and an explicit export list has to decide the two surfaces
+/// separately.
+pub fn module_variable_names(body: &[Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in body {
+        match &stmt.statement {
+            Statement::Set { name, .. } | Statement::Constant { name, .. } => {
+                names.push(name.clone())
+            }
+            Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
+            _ => {}
+        }
+    }
+    names
+}
+
 /// The `object` declarations a module body's top-level statements make.
 ///
 /// An object is declared in the module's own scope, but neither module loader
@@ -785,6 +806,20 @@ pub fn module_public_names(body: &[Stmt]) -> Vec<String> {
         }
     }
     names
+}
+
+/// The names a module file publishes when it is loaded.
+///
+/// A file with no `export` at all keeps the blanket surface it has always had:
+/// every public declaration. `export all` asks for the same surface explicitly,
+/// minus the declarations the module marked `private`. An explicit
+/// `export a, b` publishes exactly the names it lists, so a public declaration
+/// left off the list stays inside the module.
+pub fn module_file_published_names(body: &[Stmt]) -> Vec<String> {
+    match module_exports(body) {
+        None | Some((_, true)) => module_public_names(body),
+        Some((names, false)) => names,
+    }
 }
 
 /// The `to` declarations a module body marks `private`.

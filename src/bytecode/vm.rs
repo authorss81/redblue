@@ -6940,6 +6940,25 @@ impl BytecodeVm {
                     self.compile_module(&path, &name, self.span())?;
                 let chunk = Arc::new(compiled);
                 self.record_chunk_invocation(&chunk);
+                let published = parser::module_file_published_names(parser::module_body(&program));
+                // A variable the export list leaves out stays inside the
+                // module: its value is captured for the module's functions and
+                // whatever the importer held under that name is put back.
+                let mut private_variables: Vec<(String, Option<Value>, bool)> = Vec::new();
+                for member in parser::module_variable_names(parser::module_body(&program)) {
+                    if published.iter().any(|exported| exported == &member)
+                        || private_variables
+                            .iter()
+                            .any(|(saved, _, _)| saved == &member)
+                    {
+                        continue;
+                    }
+                    private_variables.push((
+                        member.clone(),
+                        self.globals.get(&member).cloned(),
+                        self.constants.contains(&member),
+                    ));
+                }
                 // Read before the module runs, because the module's own `STORE`
                 // is what overwrites them. The third field is whether the
                 // declaration was marked `private`, which decides whether the
@@ -6961,6 +6980,17 @@ impl BytecodeVm {
                 // reverse instead of copying every table the program owns.
                 self.begin_import();
                 self.importing.push(name.clone());
+                // A hidden variable is the module's own: remove any importer
+                // binding (and constant) of that name while the module runs so
+                // it cannot see or collide with it, then put it back after.
+                for (member, _, was_constant) in &private_variables {
+                    self.record_global(member);
+                    crate::value::note_released_optional(self.globals.remove(member));
+                    if *was_constant {
+                        self.record_constant(member);
+                        self.constants.remove(member);
+                    }
+                }
                 // The handlers around the `import` belong to the importing
                 // frame. Taking them away while the module runs makes a failure
                 // inside the module reach the `import`, so it can roll back as a
@@ -6989,7 +7019,28 @@ impl BytecodeVm {
                 }
                 self.handlers = handlers_before;
                 self.commit_import();
-                self.publish_module_functions(&name, saved);
+                let mut hidden = CapturedScope::new();
+                for (member, previous, was_constant) in private_variables {
+                    if let Some(value) = self.globals.get(&member).cloned() {
+                        hidden.insert(member.clone(), value);
+                    }
+                    match previous {
+                        Some(value) => {
+                            crate::value::note_released_optional(
+                                self.globals.insert(member.clone(), value),
+                            );
+                        }
+                        None => {
+                            crate::value::note_released_optional(self.globals.remove(&member));
+                        }
+                    }
+                    if was_constant {
+                        self.constants.insert(member);
+                    } else {
+                        self.constants.remove(&member);
+                    }
+                }
+                self.publish_module_functions(&name, saved, &published, hidden);
                 // Recorded only once the module has compiled *and* run, so a
                 // module that failed either way is not in the set: a name left
                 // there by a compile failure would answer a later import of the
@@ -7258,7 +7309,13 @@ impl BytecodeVm {
     /// `saved` is each member's value in the importing program from before the
     /// module ran, taken by the caller because this is the point where what the
     /// module bound is still readable.
-    fn publish_module_functions(&mut self, name: &str, saved: Vec<(String, Option<Value>, bool)>) {
+    fn publish_module_functions(
+        &mut self,
+        name: &str,
+        saved: Vec<(String, Option<Value>, bool)>,
+        published: &[String],
+        private_variables: CapturedScope,
+    ) {
         // Every function the module bound is taken out of the importing
         // program's globals, and whatever it held under that bare name is put
         // back: a `to` inside a module is never a name of the program that
@@ -7277,6 +7334,26 @@ impl BytecodeVm {
         if functions.is_empty() {
             return;
         }
+        // Every module function sees the module's hidden variables, including a
+        // helper another function reaches through the sibling scope below.
+        let functions: Vec<(String, Value, bool)> = if private_variables.is_empty() {
+            functions
+        } else {
+            functions
+                .into_iter()
+                .map(|(member, value, is_private)| {
+                    let value = match value.kind() {
+                        ValueKind::Function(function) => Value::Function(Box::new(
+                            (**function)
+                                .clone()
+                                .with_captured_scope(private_variables.clone()),
+                        )),
+                        _ => value,
+                    };
+                    (member, value, is_private)
+                })
+                .collect()
+        };
         // The module's own functions call each other by their bare names, so
         // the sibling scope holds every function the module declared — the
         // private ones included, since a helper is the module's to call.
@@ -7294,8 +7371,9 @@ impl BytecodeVm {
                 _ => value,
             };
             // A `private` declaration stays in the module: it is not published
-            // under a qualified name, so no importer reaches it.
-            if is_private {
+            // under a qualified name, so no importer reaches it. A public one
+            // left out of an explicit `export` list stays inside as well.
+            if is_private || !published.iter().any(|exported| exported == &member) {
                 continue;
             }
             let qualified = qualified_member(name, &member);

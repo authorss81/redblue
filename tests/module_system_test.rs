@@ -1389,6 +1389,88 @@ mod visibility {
         );
     }
 
+    /// A module file's explicit export list decides what it publishes: a
+    /// public declaration left off the list stays inside the module on both
+    /// VMs, while the listed one remains callable.
+    #[test]
+    fn edge_module_file_explicit_export_list_publishes_only_listed_members() {
+        let root = module_root(
+            "file-explicit-export-list",
+            "Listed.rb",
+            "module Listed\n\
+                 to listed()\n\
+                     give back 1\n\
+                 end\n\
+                 to unlisted()\n\
+                     give back 2\n\
+                 end\n\
+                 export listed\n\
+             end\n",
+        );
+        assert_eq!(
+            both_engines("import Listed as L\nL.listed()", &root).expect("listed member"),
+            number("1"),
+            "a member named by the export list must stay callable"
+        );
+        runtime_refusal(
+            "import Listed as L\nL.unlisted()",
+            &root,
+            "Module 'Listed' has no function 'unlisted'",
+        );
+    }
+
+    /// A module file's explicit export list also hides its `set`, `constant`
+    /// and multiple-assignment variables that are left off the list: the listed
+    /// variable stays readable, while an unlisted one is unknown to the importer
+    /// on the analyzer and both VMs even though the module's own functions read
+    /// it.
+    #[test]
+    fn edge_module_file_export_list_hides_unlisted_variables() {
+        let root = module_root(
+            "file-export-list-variables",
+            "Internal.rb",
+            "module Internal\n\
+                 set listed to 42\n\
+                 set hidden to 7\n\
+                 constant SECRET to 99\n\
+                 set left, right to 1, 2\n\
+                 to summarize()\n\
+                     give back hidden + SECRET + left + right\n\
+                 end\n\
+                 export listed, summarize\n\
+             end\n",
+        );
+        assert!(
+            analyze_failure("import Internal\nsay listed", &root).is_none(),
+            "a listed module-file variable stays visible to the analyzer"
+        );
+        assert_eq!(
+            both_engines("import Internal\nlisted", &root).expect("listed variable"),
+            number("42"),
+            "a listed module-file variable must stay bound in the importer"
+        );
+        assert_eq!(
+            both_engines("import Internal as I\nI.summarize()", &root)
+                .expect("module function reads its hidden variables"),
+            number("109"),
+            "the module's own function must still read its unlisted variables"
+        );
+        for hidden in ["hidden", "SECRET", "left", "right"] {
+            let read = format!("import Internal\nsay {hidden}");
+            analysis_refusal(&read, &root, &format!("Unknown variable '{hidden}'"));
+            runtime_refusal(&read, &root, &format!("Unknown variable '{hidden}'"));
+        }
+        assert_eq!(
+            both_engines(
+                "import Internal\nset hidden to 5\nset SECRET to 6\nhidden + SECRET",
+                &root,
+            )
+            .expect("hidden names stay free in the importer"),
+            number("11"),
+            "an unlisted variable must not reserve a global or constant name"
+        );
+    }
+
     /// A module file's explicit export list must be validated as well: naming
     /// a private helper is refused rather than silently omitting it.
     #[test]
@@ -1648,6 +1730,31 @@ mod visibility {
         assert!(
             analyze_failure("import Calc as C\nset f to C.square\n", &root).is_none(),
             "a public module member must remain readable"
+        );
+    }
+
+    /// A conditional `module` declaration that introduces its name — even one
+    /// also bound by an ordinary variable earlier — still owns that spelling
+    /// after the branch: a later dotted call to its private member is refused
+    /// by the analyzer and both VMs instead of the alias scope pointing at the
+    /// branch scope that was popped.
+    #[test]
+    fn edge_a_conditional_module_declaration_reusing_a_variable_name_refuses_private() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = "set M to nothing\n\
+                      if yes then\n\
+                          module M\n\
+                              private to hidden()\n\
+                                  give back 1\n\
+                              end\n\
+                              export all\n\
+                          end\n\
+                      end\n\
+                      M.hidden()\n";
+        analysis_refusal(source, root, "Module 'M' member 'hidden' is private");
+        assert!(
+            both_engines(source, root).is_err(),
+            "both VMs must refuse the conditional module's private member"
         );
     }
 

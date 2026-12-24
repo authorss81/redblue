@@ -1104,17 +1104,12 @@ pub(crate) fn module_bound_names(
         return Vec::new();
     };
 
-    let mut names = Vec::new();
-    for stmt in redblue_parser::module_body(&ast) {
-        match &stmt.statement {
-            Statement::Set { name, .. } | Statement::Constant { name, .. } => {
-                names.push(name.clone())
-            }
-            Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
-            _ => {}
-        }
-    }
-    names
+    let body = redblue_parser::module_body(&ast);
+    let published = redblue_parser::module_file_published_names(body);
+    redblue_parser::module_variable_names(body)
+        .into_iter()
+        .filter(|name| published.iter().any(|member| member == name))
+        .collect()
 }
 
 /// The `to` declarations an `import` of `name` under `root` marks `private`,
@@ -1151,6 +1146,8 @@ pub(crate) fn module_private_names_in(
 /// that fails later does not leave the earlier ones bound.
 struct VmModuleLoader<'a> {
     vm: &'a mut Vm,
+    published: &'a [String],
+    private_constants: HashSet<String>,
 }
 
 impl runtime::ModuleLoader for VmModuleLoader<'_> {
@@ -1159,6 +1156,21 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
     }
 
     fn check_bind(&self, name: &str, is_constant: bool) -> Result<()> {
+        if !self.published.iter().any(|member| member == name) {
+            if is_constant && self.private_constants.contains(name) {
+                return Err(Error::Runtime(
+                    format!("Constant '{name}' is already declared"),
+                    self.vm.span(),
+                ));
+            }
+            if !is_constant && self.private_constants.contains(name) {
+                return Err(Error::Runtime(
+                    format!("Cannot assign to constant '{name}'"),
+                    self.vm.span(),
+                ));
+            }
+            return Ok(());
+        }
         if is_constant {
             self.vm.refuse_duplicate_constant(name)
         } else {
@@ -1167,15 +1179,29 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
     }
 
     fn bind(&mut self, name: &str, value: Value, is_constant: bool) -> Result<()> {
+        let published = self.published.iter().any(|member| member == name);
         if is_constant {
-            self.vm.bind_constant(name, value)
-        } else {
+            if published {
+                self.vm.bind_constant(name, value)
+            } else {
+                self.private_constants.insert(name.to_string());
+                self.vm.bind_module_local(name, value);
+                Ok(())
+            }
+        } else if published {
             self.vm.bind_module_name(name, value)
+        } else {
+            self.vm.bind_module_local(name, value);
+            Ok(())
         }
     }
 
     fn bind_checked(&mut self, name: &str, value: Value) {
-        self.vm.bind_module_name_checked(name, value);
+        if self.published.iter().any(|member| member == name) {
+            self.vm.bind_module_name_checked(name, value);
+        } else {
+            self.vm.bind_module_local(name, value);
+        }
     }
 }
 
@@ -1919,7 +1945,8 @@ impl Vm {
         // rather than under a qualified name, so their ordinary binding is what
         // the import contributes and what `.env` lists under the module.
         if let Some(program) = self.context.modules.get(module) {
-            for member in crate::parser::module_declared_names(crate::parser::module_body(program))
+            for member in
+                crate::parser::module_file_published_names(crate::parser::module_body(program))
             {
                 let qualified = qualified_member(module, &member);
                 let value = if self.context.qualified_members.contains(&qualified) {
@@ -2087,9 +2114,21 @@ impl Vm {
             self.rollback_import();
             return Err(Error::Runtime(message, span));
         }
+        let published =
+            crate::parser::module_file_published_names(crate::parser::module_body(&program));
+        // The module's variables and functions live in a scope of the module's
+        // own. A listed variable is also bound into the importing program's
+        // globals; one left out of an explicit export list stays here, where the
+        // module's functions capture it and the importer never sees it.
+        self.push_scope();
         {
-            let mut loader = VmModuleLoader { vm: self };
+            let mut loader = VmModuleLoader {
+                vm: self,
+                published: &published,
+                private_constants: HashSet::new(),
+            };
             if let Err(error) = runtime::module_bindings(&program, &mut loader) {
+                self.pop_scope();
                 self.importing.pop();
                 self.rollback_import();
                 return Err(error);
@@ -2104,7 +2143,6 @@ impl Vm {
         //
         // They are built in a scope of the module's own, so a function the
         // module declares is not a name the importing program reads.
-        self.push_scope();
         let mut failure = None;
         for stmt in crate::parser::module_body(&program) {
             if failure.is_some() {
@@ -2117,11 +2155,11 @@ impl Vm {
             }
         }
         if failure.is_none() {
-            for member in crate::parser::module_public_names(crate::parser::module_body(&program)) {
-                let Some(value) = self.declare_member(&member) else {
+            for member in &published {
+                let Some(value) = self.declare_member(member) else {
                     continue;
                 };
-                self.publish_member(name, &member, value);
+                self.publish_member(name, member, value);
             }
         }
         self.pop_scope();
@@ -2784,6 +2822,14 @@ impl Vm {
             ));
         }
         Ok(())
+    }
+
+    /// Binds a file module's private variable in the module's own scope, where
+    /// its functions capture it and the importing program never reads it.
+    fn bind_module_local(&mut self, name: &str, value: Value) {
+        if let Some(scope) = self.locals.last_mut() {
+            crate::value::note_released_optional(scope.insert(name.to_string(), value));
+        }
     }
 
     /// Binds a name an `import` contributes to the program, refusing to write

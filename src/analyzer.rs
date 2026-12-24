@@ -391,14 +391,37 @@ impl Analyzer {
         self.object_parents.clear();
         self.object_scopes.clear();
         self.object_tokens.clear();
-        // Module metadata is per-program too: a module a later program never
-        // imported or declared must not leave an earlier program's private
-        // member table, alias map, or binding scope behind and refuse a dotted
-        // call on an unrelated receiver.
-        self.module_privates.clear();
-        self.module_aliases.clear();
-        self.module_alias_scopes.clear();
-        self.module_alias_tokens.clear();
+        // Module metadata is per-program too, except that a session shares its
+        // surviving scopes with the VM: a name an earlier line imported or
+        // declared still names that module after the line ends, so a later line
+        // calling its private member must still be refused. Keep aliases and
+        // privacy for spellings still bound in the surviving scopes and drop
+        // the rest. An independent program clears every entry so an earlier
+        // program's module cannot refuse a later program's unrelated receiver.
+        if self.refuse_underscore_binding {
+            let bound: HashSet<String> = self.scopes.iter().flatten().cloned().collect();
+            let kept_aliases: HashSet<String> = self
+                .module_aliases
+                .keys()
+                .filter(|spelling| bound.contains(*spelling))
+                .cloned()
+                .collect();
+            self.module_aliases
+                .retain(|spelling, _| kept_aliases.contains(spelling));
+            self.module_alias_scopes
+                .retain(|spelling, _| kept_aliases.contains(spelling));
+            self.module_alias_tokens
+                .retain(|spelling, _| kept_aliases.contains(spelling));
+            let mut module_names = kept_aliases;
+            module_names.extend(self.module_aliases.values().cloned());
+            self.module_privates
+                .retain(|module, _| module_names.contains(module) || bound.contains(module));
+        } else {
+            self.module_privates.clear();
+            self.module_aliases.clear();
+            self.module_alias_scopes.clear();
+            self.module_alias_tokens.clear();
+        }
         // The types a previous walk recorded belong to that program, whose
         // annotations have just been cleared. A name the program scope still
         // holds — a session's earlier lines — keeps no static type, which is
@@ -643,17 +666,20 @@ impl Analyzer {
         token
     }
 
-    /// Declares a name an `import` binds, in the scope that owns it at runtime.
+    /// Declares a name an `import` or a conditional module declaration binds,
+    /// in the scope that owns it at runtime.
     ///
     /// Both VMs bind an imported module's names and aliases globally, even when
     /// the `import` is written inside a branch or a function body, because a
-    /// module name is a name of the whole program. At the top level and in a
-    /// deferred body the current scope already is the program scope or a body
-    /// scope that is restored after the walk. Inside a conditional branch the
-    /// branch scope is popped after analysis, so declaring the import there
-    /// would make the name unknown after the branch even though the VMs bind
-    /// it globally when the branch runs; the program scope is the matching
-    /// owner instead. Returns the owning scope id and fresh binding token.
+    /// module name is a name of the whole program. A conditional `module`
+    /// declaration binds its name the same way when its branch runs. At the top
+    /// level and in a deferred body the current scope already is the program
+    /// scope or a body scope that is restored after the walk. Inside a
+    /// conditional branch the branch scope is popped after analysis, so
+    /// declaring the name there would make the name unknown after the branch
+    /// and leave the recorded alias scope pointing at a popped scope; the
+    /// program scope is the matching owner instead. Returns the owning scope id
+    /// and fresh binding token.
     fn declare_import_binding(&mut self, name: &str) -> (usize, u64) {
         if self.conditional_depth > 0 && self.deferred_depth == 0 {
             let token = self.take_binding_token();
@@ -1525,7 +1551,7 @@ impl Analyzer {
             // than declaring one here.
             Statement::Module { name, body } => {
                 self.refuse_last_value_target(name, span);
-                let name_token = self.declare_binding(name);
+                let (declaration_scope, name_token) = self.declare_import_binding(name);
                 // A declaration only owns its name when it definitely runs. A
                 // declaration inside a conditional or deferred body may be
                 // skipped, and then an import loads the same-named file after
@@ -1540,16 +1566,17 @@ impl Analyzer {
                 // owns this spelling. That metadata would otherwise point at a
                 // branch scope id that is popped right after the branch, making
                 // every later same-named dotted call look shadowed and skip the
-                // private-member check. A name the branch introduces still
-                // records its branch-scoped alias so a later sibling binding
-                // shadows it. Deferred declarations are already restored by
-                // `analyze_deferred_body` after the body.
+                // private-member check. A name the branch introduces is bound
+                // in the scope that owns it (the program scope for a
+                // conditional branch) so the alias scope id remains live after
+                // the branch pops. Deferred declarations are already restored
+                // by `analyze_deferred_body` after the body.
                 let speculatively_shadows =
                     self.conditional_depth > 0 && self.module_aliases.contains_key(name);
                 if !speculatively_shadows {
                     self.module_aliases.insert(name.clone(), name.clone());
-                    let scope_id = self.current_scope_id();
-                    self.module_alias_scopes.insert(name.clone(), scope_id);
+                    self.module_alias_scopes
+                        .insert(name.clone(), declaration_scope);
                     self.module_alias_tokens.insert(name.clone(), name_token);
                 }
                 self.push_scope();
@@ -2314,6 +2341,75 @@ mod tests {
         assert!(
             outcome.is_ok(),
             "the later program does not declare or import `Hidden` and must not inherit its private table: {outcome:?}"
+        );
+    }
+
+    /// A session's lines share the analyzer's surviving scopes and the VM's
+    /// bindings, so module metadata for names still bound must survive to the
+    /// next `analyze` call: calling a module's private member on a later line
+    /// is refused instead of accepted because the earlier line's metadata was
+    /// cleared.
+    #[test]
+    fn edge_a_session_keeps_module_privacy_across_lines() {
+        use std::path::Path;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join("analyzer_session_module_privacy");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("modules"))
+            .expect("the modules directory should be creatable");
+        std::fs::write(
+            root.join("modules").join("Calc.rb"),
+            "module Calc\n\
+                 private to hidden()\n\
+                     give back 1\n\
+                 end\n\
+                 to open()\n\
+                     give back 2\n\
+                 end\n\
+                 export all\n\
+             end\n",
+        )
+        .expect("the module should be writable");
+
+        let mut session =
+            super::Analyzer::with_pins(&root, crate::manifest::Pins::for_analysis(&root));
+        session.refuse_underscore_binding = true;
+        session
+            .analyze(&program("import Calc as C\n"))
+            .expect("the first line imports Calc");
+        let error = session
+            .analyze(&program("C.hidden()\n"))
+            .expect_err("the next line must refuse Calc's private member");
+        assert!(
+            error
+                .to_string()
+                .contains("Module 'Calc' member 'hidden' is private"),
+            "the session should keep the imported module's privacy: {error}"
+        );
+
+        // A module declared on an earlier line keeps its boundary too.
+        let mut declared = super::Analyzer::with_bound_names(&[]);
+        declared
+            .analyze(&program(
+                "module Hidden\n\
+                     private to secret()\n\
+                         give back 1\n\
+                     end\n\
+                     export all\n\
+                 end\n",
+            ))
+            .expect("the module declaration should analyze");
+        let error = declared
+            .analyze(&program("Hidden.secret()\n"))
+            .expect_err("the next line must refuse Hidden's private member");
+        assert!(
+            error
+                .to_string()
+                .contains("Module 'Hidden' member 'secret' is private"),
+            "the session should keep the declared module's privacy: {error}"
         );
     }
 }
