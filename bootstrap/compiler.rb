@@ -739,8 +739,8 @@ to keyword_of(word)
     set keyword_of_kinds to 0
     set keyword_of_kind to 0
     set keyword_of_i to 0
-    set keyword_of_words to ["set", "constant", "to", "is", "are", "if", "then", "else", "end", "when", "unless", "for", "each", "in", "from", "times", "while", "repeat", "until", "break", "skip", "return", "give", "back", "might", "fail", "say", "print", "ask", "try", "catch", "finally", "and", "or", "not", "mod", "yes", "no", "nothing", "module", "import", "export", "as", "test", "expect", "object", "has", "can", "this", "that", "new", "extends", "async", "wait", "parallel"]
-    set keyword_of_kinds to ["set", "constant", "to", "is", "are", "if", "then", "else", "end", "when", "unless", "for", "each", "in", "from", "times", "while", "repeat", "until", "break", "skip", "return", "giveback", "giveback", "mightfail", "mightfail", "say", "print", "ask", "try", "catch", "finally", "and", "or", "not", "mod", "yes", "no", "nothing", "module", "import", "export", "as", "test", "expect", "object", "has", "can", "this", "that", "new", "extends", "async", "wait", "parallel"]
+    set keyword_of_words to ["set", "constant", "to", "is", "if", "then", "else", "end", "unless", "for", "each", "in", "from", "times", "while", "repeat", "until", "break", "skip", "return", "give", "back", "might", "fail", "say", "print", "try", "catch", "finally", "and", "or", "not", "mod", "yes", "no", "nothing", "module", "import", "export", "as", "test", "expect", "object", "has", "can", "this", "extends"]
+    set keyword_of_kinds to ["set", "constant", "to", "is", "if", "then", "else", "end", "unless", "for", "each", "in", "from", "times", "while", "repeat", "until", "break", "skip", "return", "giveback", "giveback", "mightfail", "mightfail", "say", "print", "try", "catch", "finally", "and", "or", "not", "mod", "yes", "no", "nothing", "module", "import", "export", "as", "test", "expect", "object", "has", "can", "this", "extends"]
     set keyword_of_kind to "id"
     set keyword_of_i to 0
     while keyword_of_i < length(keyword_of_words)
@@ -1426,6 +1426,11 @@ to is_expression_statement(tokens, pos)
                 set is_expression_statement_yes to no
             end
         end
+        if word_at(tokens, pos) is "when" then
+            if when_statement_ahead(tokens, pos) is yes then
+                set is_expression_statement_yes to no
+            end
+        end
     end
     give back is_expression_statement_yes
 end
@@ -1459,6 +1464,13 @@ to parse_statement(tokens, pos, depth, line)
         if word_at(tokens, pos) is "fn" then
             if terse_fn_alias_ahead(tokens, pos) is yes then
                 set parse_statement_r to parse_function(tokens, pos, depth, line)
+                set parse_statement_stmt to parse_statement_r[0]
+                set parse_statement_pos to parse_statement_r[1]
+            end
+        end
+        if word_at(tokens, pos) is "when" then
+            if when_statement_ahead(tokens, pos) is yes then
+                set parse_statement_r to parse_when(tokens, pos, depth, line)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
             end
@@ -2098,10 +2110,76 @@ to parse_for_range_body(tokens, pos, depth, line, variable, start, stop, step, h
     give back parse_for_range_body_out
 end
 
-// `repeat <expr> times ... end`
+// `repeat <expr> times ... end` or `repeat ... until <condition>`.
 to parse_repeat(tokens, pos, depth, line)
-    set parse_repeat_count to parse_expression(tokens, pos + 1, 0, 0)
-    give back parse_repeat_body(tokens, parse_repeat_count[1], depth, line, parse_repeat_count[0])
+    set parse_repeat_out to nothing
+    if opens_post_test_loop(tokens, pos + 1) then
+        set parse_repeat_out to parse_repeat_until(tokens, pos + 1, depth, line)
+    end
+    if type_of(parse_repeat_out) is "nothing" then
+        set parse_repeat_count to parse_expression(tokens, pos + 1, 0, 0)
+        set parse_repeat_out to parse_repeat_body(tokens, parse_repeat_count[1], depth, line, parse_repeat_count[0])
+    end
+    give back parse_repeat_out
+end
+
+to opens_post_test_loop(tokens, pos)
+    set opens_post_test_loop_yes to no
+    set opens_post_test_loop_k to token_kind(tokens, pos)
+    if opens_post_test_loop_k is "nl" then
+        set opens_post_test_loop_yes to yes
+    end
+    if opens_post_test_loop_k is "eof" then
+        set opens_post_test_loop_yes to yes
+    end
+    if opens_post_test_loop_k is not "nl" then
+        if opens_post_test_loop_k is not "eof" then
+            set opens_post_test_loop_yes to line_ends_in_until(tokens, pos)
+        end
+    end
+    give back opens_post_test_loop_yes
+end
+
+to line_ends_in_until(tokens, pos)
+    set line_ends_in_until_line to token_line(tokens, pos)
+    set line_ends_in_until_i to pos
+    set line_ends_in_until_done to no
+    set line_ends_in_until_yes to no
+    while line_ends_in_until_done is no
+        if line_ends_in_until_i >= length(tokens) then
+            set line_ends_in_until_done to yes
+        else
+            if token_line(tokens, line_ends_in_until_i) is not line_ends_in_until_line then
+                set line_ends_in_until_done to yes
+            else
+                if token_kind(tokens, line_ends_in_until_i) is "until" then
+                    set line_ends_in_until_yes to yes
+                    set line_ends_in_until_done to yes
+                end
+                if token_kind(tokens, line_ends_in_until_i) is "times" then
+                    set line_ends_in_until_done to yes
+                end
+                if token_kind(tokens, line_ends_in_until_i) is "eof" then
+                    set line_ends_in_until_done to yes
+                end
+            end
+        end
+        if line_ends_in_until_done is no then
+            set line_ends_in_until_i to line_ends_in_until_i + 1
+        end
+    end
+    give back line_ends_in_until_yes
+end
+
+to parse_repeat_until(tokens, pos, depth, line)
+    set parse_repeat_until_body to parse_block_body(tokens, skip_newlines(tokens, pos), check_depth(line, depth + 1, "blocks"), ["until", "end"])
+    if token_kind(tokens, parse_repeat_until_body[1]) is not "until" then
+        refuse(token_line(tokens, parse_repeat_until_body[1]), "A `repeat` loop is closed by an `until <condition>`, and this one has not got one")
+    end
+    set parse_repeat_until_line to token_line(tokens, parse_repeat_until_body[1])
+    set parse_repeat_until_cond to parse_expression(tokens, parse_repeat_until_body[1] + 1, 0, 0)
+    set parse_repeat_until_out to [{s: "repeatuntil", l: line, t: parse_repeat_until_body[0], c: parse_repeat_until_cond[0], cl: parse_repeat_until_line}, parse_repeat_until_cond[1]]
+    give back parse_repeat_until_out
 end
 
 to parse_repeat_body(tokens, pos, depth, line, count)
@@ -2110,6 +2188,343 @@ to parse_repeat_body(tokens, pos, depth, line, count)
     set parse_repeat_body_q to expect_kind(tokens, parse_repeat_body_inner[1], "end")
     set parse_repeat_body_out to [{s: "repeat", l: line, e: count, t: parse_repeat_body_inner[0]}, parse_repeat_body_q]
     give back parse_repeat_body_out
+end
+
+// Whether the statement at `pos` is `when <expr> ...`.
+to when_statement_ahead(tokens, pos)
+    set when_statement_ahead_yes to no
+    if word_at(tokens, pos) is "when" then
+        if is_expression_start(tokens, pos + 1) then
+            set when_statement_ahead_yes to yes
+        end
+    end
+    give back when_statement_ahead_yes
+end
+
+// `when <value> matches <pattern> [if <guard>] then ... otherwise ... end`.
+to parse_when(tokens, pos, depth, line)
+    set parse_when_value to parse_expression(tokens, pos + 1, 0, 0)
+    give back parse_when_arms(tokens, skip_newlines(tokens, parse_when_value[1]), depth, line, parse_when_value[0], [], [], no)
+end
+
+to parse_when_arms(tokens, pos, depth, line, value, arms, otherwise, has_otherwise)
+    set parse_when_arms_p to pos
+    set parse_when_arms_done to no
+    while parse_when_arms_done is no
+        if word_at(tokens, parse_when_arms_p) is "matches" then
+            set parse_when_arms_pattern to parse_pattern(tokens, parse_when_arms_p + 1)
+            set parse_when_arms_guard to nothing
+            set parse_when_arms_after_pattern to parse_when_arms_pattern[1]
+            if token_kind(tokens, parse_when_arms_after_pattern) is "if" then
+                set parse_when_arms_guard_r to parse_expression(tokens, parse_when_arms_after_pattern + 1, 0, 0)
+                set parse_when_arms_guard to parse_when_arms_guard_r[0]
+                set parse_when_arms_after_pattern to parse_when_arms_guard_r[1]
+            end
+            set parse_when_arms_after_pattern to expect_kind(tokens, skip_newlines(tokens, parse_when_arms_after_pattern), "then")
+            set parse_when_arms_body_r to parse_when_arm_body(tokens, skip_newlines(tokens, parse_when_arms_after_pattern), depth)
+            set arms to push(arms, {p: parse_when_arms_pattern[0], g: parse_when_arms_guard, t: parse_when_arms_body_r[0]})
+            set parse_when_arms_p to skip_newlines(tokens, parse_when_arms_body_r[1])
+        else
+            if word_at(tokens, parse_when_arms_p) is "otherwise" then
+                set parse_when_arms_body_r to parse_when_arm_body(tokens, skip_newlines(tokens, parse_when_arms_p + 1), depth)
+                set otherwise to parse_when_arms_body_r[0]
+                set has_otherwise to yes
+                set parse_when_arms_p to skip_newlines(tokens, parse_when_arms_body_r[1])
+            end
+            set parse_when_arms_done to yes
+        end
+    end
+    if length(arms) is 0 then
+        refuse(token_line(tokens, parse_when_arms_p), "A 'when' statement needs at least one 'matches' arm before 'otherwise' or 'end'")
+    end
+    set parse_when_arms_end to expect_kind(tokens, parse_when_arms_p, "end")
+    give back [{s: "when", l: line, v: value, arms: arms, o: otherwise, ho: has_otherwise}, parse_when_arms_end]
+end
+
+to parse_when_arm_body(tokens, pos, depth)
+    set parse_when_arm_body_p to pos
+    set parse_when_arm_body_body to []
+    set parse_when_arm_body_done to no
+    while parse_when_arm_body_done is no
+        if token_kind(tokens, parse_when_arm_body_p) is "nl" then
+            set parse_when_arm_body_p to parse_when_arm_body_p + 1
+        else
+            if at_when_arm_end(tokens, parse_when_arm_body_p) then
+                set parse_when_arm_body_done to yes
+            else
+                set parse_when_arm_body_r to parse_statement(tokens, parse_when_arm_body_p, depth, token_line(tokens, parse_when_arm_body_p))
+                if parse_when_arm_body_r[0] is not nothing then
+                    set parse_when_arm_body_body to push(parse_when_arm_body_body, parse_when_arm_body_r[0])
+                end
+                set parse_when_arm_body_p to skip_newlines(tokens, parse_when_arm_body_r[1])
+            end
+        end
+    end
+    give back [parse_when_arm_body_body, parse_when_arm_body_p]
+end
+
+to at_when_arm_end(tokens, pos)
+    set at_when_arm_end_yes to no
+    if word_at(tokens, pos) is "matches" then
+        set at_when_arm_end_yes to yes
+    end
+    if word_at(tokens, pos) is "otherwise" then
+        set at_when_arm_end_yes to yes
+    end
+    if token_kind(tokens, pos) is "end" then
+        set at_when_arm_end_yes to yes
+    end
+    if token_kind(tokens, pos) is "eof" then
+        set at_when_arm_end_yes to yes
+    end
+    give back at_when_arm_end_yes
+end
+
+to parse_pattern(tokens, pos)
+    set parse_pattern_r to parse_pattern_at(tokens, pos, 0)
+    set parse_pattern_names to pattern_bindings(parse_pattern_r[0])
+    set parse_pattern_seen to []
+    for each each_pattern_name in parse_pattern_names
+        if contains(parse_pattern_seen, each_pattern_name) then
+            refuse(token_line(tokens, parse_pattern_r[1]), "A pattern may not bind '" + bytes.text(each_pattern_name) + "' twice; rename one of them")
+        end
+        set parse_pattern_seen to push(parse_pattern_seen, each_pattern_name)
+    end
+    give back parse_pattern_r
+end
+
+to parse_pattern_at(tokens, pos, depth)
+    if depth > 64 then
+        refuse(token_line(tokens, pos), "pattern nests more than 64 levels deep")
+    end
+    set parse_pattern_at_k to token_kind(tokens, pos)
+    set parse_pattern_at_out to nothing
+    if parse_pattern_at_k is "num" then
+        set parse_pattern_at_out to [{pk: "num", v: tokens[pos].v}, pos + 1]
+    end
+    if parse_pattern_at_k is "minus" then
+        if token_kind(tokens, pos + 1) is "num" then
+            set parse_pattern_at_out to [{pk: "num", v: 0 - tokens[pos + 1].v}, pos + 2]
+        else
+            refuse(token_line(tokens, pos + 1), "Expected a number after '-' in a pattern")
+        end
+    end
+    if parse_pattern_at_k is "text" then
+        set parse_pattern_at_out to [{pk: "text", b: tokens[pos].b}, pos + 1]
+    end
+    if parse_pattern_at_k is "yes" then
+        set parse_pattern_at_out to [{pk: "yesno", v: yes}, pos + 1]
+    end
+    if parse_pattern_at_k is "no" then
+        set parse_pattern_at_out to [{pk: "yesno", v: no}, pos + 1]
+    end
+    if parse_pattern_at_k is "nothing" then
+        set parse_pattern_at_out to [{pk: "nothing"}, pos + 1]
+    end
+    if parse_pattern_at_k is "id" then
+        set parse_pattern_at_out to [{pk: "bind", n: tokens[pos].b}, pos + 1]
+    end
+    if parse_pattern_at_k is "lbrack" then
+        set parse_pattern_at_out to parse_list_pattern(tokens, pos, depth)
+    end
+    if parse_pattern_at_k is "lbrace" then
+        set parse_pattern_at_out to parse_record_pattern(tokens, pos, depth)
+    end
+    if type_of(parse_pattern_at_out) is "nothing" then
+        refuse(token_line(tokens, pos), "Expected a pattern but got " + token_spelling(tokens, pos))
+    end
+    give back parse_pattern_at_out
+end
+
+to at_rest_marker(tokens, pos)
+    set at_rest_marker_yes to no
+    if token_kind(tokens, pos) is "dot" then
+        if token_kind(tokens, pos + 1) is "dot" then
+            if token_kind(tokens, pos + 2) is "dot" then
+                set at_rest_marker_yes to yes
+            end
+        end
+    end
+    give back at_rest_marker_yes
+end
+
+to parse_list_pattern(tokens, pos, depth)
+    set parse_list_pattern_p to pos + 1
+    set parse_list_pattern_items to []
+    set parse_list_pattern_rest to []
+    set parse_list_pattern_done to no
+    while parse_list_pattern_done is no
+        set parse_list_pattern_p to skip_newlines(tokens, parse_list_pattern_p)
+        if token_kind(tokens, parse_list_pattern_p) is "rbrack" then
+            set parse_list_pattern_p to parse_list_pattern_p + 1
+            set parse_list_pattern_done to yes
+        else
+            if at_rest_marker(tokens, parse_list_pattern_p) then
+                set parse_list_pattern_p to parse_list_pattern_p + 3
+                if token_kind(tokens, parse_list_pattern_p) is not "id" then
+                    refuse(token_line(tokens, parse_list_pattern_p), "Expected a name after '...' in a list pattern")
+                end
+                set parse_list_pattern_rest to tokens[parse_list_pattern_p].b
+                set parse_list_pattern_p to skip_newlines(tokens, parse_list_pattern_p + 1)
+                if token_kind(tokens, parse_list_pattern_p) is "comma" then
+                    set parse_list_pattern_p to skip_newlines(tokens, parse_list_pattern_p + 1)
+                end
+                if token_kind(tokens, parse_list_pattern_p) is not "rbrack" then
+                    refuse(token_line(tokens, parse_list_pattern_p), "A rest pattern '...name' must be the last element of a list pattern")
+                end
+                set parse_list_pattern_p to parse_list_pattern_p + 1
+                set parse_list_pattern_done to yes
+            else
+                set parse_list_pattern_item to parse_pattern_at(tokens, parse_list_pattern_p, depth + 1)
+                set parse_list_pattern_items to push(parse_list_pattern_items, parse_list_pattern_item[0])
+                set parse_list_pattern_p to skip_newlines(tokens, parse_list_pattern_item[1])
+                if token_kind(tokens, parse_list_pattern_p) is "comma" then
+                    set parse_list_pattern_p to parse_list_pattern_p + 1
+                else
+                    if token_kind(tokens, parse_list_pattern_p) is "rbrack" then
+                        set parse_list_pattern_p to parse_list_pattern_p + 1
+                        set parse_list_pattern_done to yes
+                    else
+                        refuse(token_line(tokens, parse_list_pattern_p), "Expected ',' or ']' after a list pattern element")
+                    end
+                end
+            end
+        end
+    end
+    give back [{pk: "list", items: parse_list_pattern_items, rest: parse_list_pattern_rest}, parse_list_pattern_p]
+end
+
+to parse_record_pattern(tokens, pos, depth)
+    set parse_record_pattern_p to pos + 1
+    set parse_record_pattern_fields to []
+    set parse_record_pattern_done to no
+    while parse_record_pattern_done is no
+        set parse_record_pattern_p to skip_newlines(tokens, parse_record_pattern_p)
+        if token_kind(tokens, parse_record_pattern_p) is "rbrace" then
+            set parse_record_pattern_p to parse_record_pattern_p + 1
+            set parse_record_pattern_done to yes
+        else
+            set parse_record_pattern_key to []
+            if token_kind(tokens, parse_record_pattern_p) is "id" then
+                set parse_record_pattern_key to tokens[parse_record_pattern_p].b
+            end
+            if token_kind(tokens, parse_record_pattern_p) is "text" then
+                set parse_record_pattern_key to tokens[parse_record_pattern_p].b
+            end
+            if length(parse_record_pattern_key) is 0 then
+                refuse(token_line(tokens, parse_record_pattern_p), "Expected a field name in a record pattern")
+            end
+            set parse_record_pattern_p to skip_newlines(tokens, parse_record_pattern_p + 1)
+            if token_kind(tokens, parse_record_pattern_p) is not "colon" then
+                refuse(token_line(tokens, parse_record_pattern_p), "Expected ':' after '" + bytes.text(parse_record_pattern_key) + "' in a record pattern")
+            end
+            set parse_record_pattern_value to parse_pattern_at(tokens, skip_newlines(tokens, parse_record_pattern_p + 1), depth + 1)
+            set parse_record_pattern_fields to push(parse_record_pattern_fields, {k: parse_record_pattern_key, p: parse_record_pattern_value[0]})
+            set parse_record_pattern_p to skip_newlines(tokens, parse_record_pattern_value[1])
+            if token_kind(tokens, parse_record_pattern_p) is "comma" then
+                set parse_record_pattern_p to parse_record_pattern_p + 1
+            else
+                if token_kind(tokens, parse_record_pattern_p) is "rbrace" then
+                    set parse_record_pattern_p to parse_record_pattern_p + 1
+                    set parse_record_pattern_done to yes
+                else
+                    refuse(token_line(tokens, parse_record_pattern_p), "Expected ',' or '}' after a record pattern field")
+                end
+            end
+        end
+    end
+    give back [{pk: "record", fields: parse_record_pattern_fields}, parse_record_pattern_p]
+end
+
+// Pattern binding names, in traversal order, for the duplicate-binding check.
+to pattern_bindings(pat)
+    set pattern_bindings_out to []
+    if pat.pk is "bind" then
+        set pattern_bindings_out to [pat.n]
+    end
+    if pat.pk is "list" then
+        set pattern_bindings_out to pattern_bindings_list(pat.items, 0, pat.rest, [])
+    end
+    if pat.pk is "record" then
+        set pattern_bindings_out to pattern_bindings_fields(pat.fields, 0, [])
+    end
+    give back pattern_bindings_out
+end
+
+to pattern_bindings_list(items, i, rest, acc)
+    if i >= length(items) then
+        if length(rest) > 0 then
+            give back push(acc, rest)
+        end
+        give back acc
+    end
+    set pattern_bindings_list_next to pattern_bindings_join(acc, pattern_bindings(items[i]))
+    give back pattern_bindings_list(items, i + 1, rest, pattern_bindings_list_next)
+end
+
+to pattern_bindings_fields(fields, i, acc)
+    if i >= length(fields) then
+        give back acc
+    end
+    set pattern_bindings_fields_next to pattern_bindings_join(acc, pattern_bindings(fields[i].p))
+    give back pattern_bindings_fields(fields, i + 1, pattern_bindings_fields_next)
+end
+
+to pattern_bindings_join(first, second)
+    set pattern_bindings_join_out to first
+    for each each_pattern_binding in second
+        set pattern_bindings_join_out to push(pattern_bindings_join_out, each_pattern_binding)
+    end
+    give back pattern_bindings_join_out
+end
+
+// The encoded bytes of a `Constant::Pattern`, as `write_pattern` writes them.
+to encode_pattern(pat)
+    set encode_pattern_out to []
+    if pat.pk is "num" then
+        set encode_pattern_out to cat([0], number_bytes(pat.v))
+    end
+    if pat.pk is "text" then
+        set encode_pattern_out to cat([1], cat(u32_le(length(pat.b)), pat.b))
+    end
+    if pat.pk is "yesno" then
+        set encode_pattern_out to [2, 1]
+        if pat.v is no then
+            set encode_pattern_out to [2, 0]
+        end
+    end
+    if pat.pk is "nothing" then
+        set encode_pattern_out to [3]
+    end
+    if pat.pk is "bind" then
+        set encode_pattern_out to cat([4], cat(u32_le(length(pat.n)), pat.n))
+    end
+    if pat.pk is "list" then
+        set encode_pattern_out to encode_pattern_list(pat.items, 0, pat.rest, cat([5], u32_le(length(pat.items))))
+    end
+    if pat.pk is "record" then
+        set encode_pattern_out to encode_pattern_record(pat.fields, 0, cat([6], u32_le(length(pat.fields))))
+    end
+    give back encode_pattern_out
+end
+
+to encode_pattern_list(items, i, rest, acc)
+    if i >= length(items) then
+        if length(rest) > 0 then
+            give back cat(cat(acc, [1]), cat(u32_le(length(rest)), rest))
+        end
+        give back cat(acc, [0])
+    end
+    set encode_pattern_list_next to cat(acc, encode_pattern(items[i]))
+    give back encode_pattern_list(items, i + 1, rest, encode_pattern_list_next)
+end
+
+to encode_pattern_record(fields, i, acc)
+    if i >= length(fields) then
+        give back acc
+    end
+    set encode_pattern_record_next to cat(acc, cat(cat(u32_le(length(fields[i].k)), fields[i].k), encode_pattern(fields[i].p)))
+    give back encode_pattern_record(fields, i + 1, encode_pattern_record_next)
 end
 
 // `while <expr> ... end` — no `then`: `while` takes the condition and the body.
@@ -3770,6 +4185,75 @@ to emit_nothing(line)
     emit(1, emit_nothing_index, 0, line)
 end
 
+// Add a `Constant::Pattern` to the pool and return its index without emitting
+// an instruction: `MATCH` names it directly.
+to add_pattern_constant(pat)
+    set add_pattern_constant_bytes to encode_pattern(pat)
+    set add_pattern_constant_index to length(G_POOL)
+    append("G_POOL", {t: 4, b: add_pattern_constant_bytes})
+    give back add_pattern_constant_index
+end
+
+to patch_slots(slots, target)
+    for each each_patch_slot in slots
+        patch_at(each_patch_slot, target)
+    end
+end
+
+to compile_when(stmt, depth)
+    set compile_when_line to stmt.l
+    compile_expr(stmt.v, compile_when_line)
+    set compile_when_done to compile_when_arm_loop(stmt.arms, 0, depth, compile_when_line, [])
+    compile_when_finish(stmt, depth, compile_when_line, compile_when_done)
+end
+
+to compile_when_arm_loop(arms, idx, depth, line, to_done)
+    if idx >= length(arms) then
+        give back to_done
+    end
+    set compile_when_arm_loop_arm to arms[idx]
+    give back compile_when_arm(compile_when_arm_loop_arm, arms, idx, depth, line, to_done)
+end
+
+to compile_when_arm(arm, arms, idx, depth, line, to_done)
+    set compile_when_arm_const to add_pattern_constant(arm.p)
+    emit(50, compile_when_arm_const, 0, line)
+    set compile_when_arm_fail to emit_jump_at(35, line)
+    if arm.g is nothing then
+        give back compile_when_arm_body(arm, arms, idx, depth, line, to_done, [compile_when_arm_fail])
+    end
+    give back compile_when_arm_guard(arm, arms, idx, depth, line, to_done, compile_when_arm_fail)
+end
+
+to compile_when_arm_guard(arm, arms, idx, depth, line, to_done, fail_slot)
+    compile_expr(arm.g, line)
+    set compile_when_arm_guard_fail2 to emit_jump_at(35, line)
+    give back compile_when_arm_body(arm, arms, idx, depth, line, to_done, [fail_slot, compile_when_arm_guard_fail2])
+end
+
+to compile_when_arm_body(arm, arms, idx, depth, line, to_done, fail_slots)
+    compile_statements(arm.t, depth, no, "statements")
+    emit(51, 0, 0, line)
+    emit(2, 0, 0, line)
+    set compile_when_arm_body_done_slot to emit_jump_at(34, line)
+    set compile_when_arm_body_done to push(to_done, compile_when_arm_body_done_slot)
+    set compile_when_arm_body_fail_pos to length(G_CODE)
+    patch_slots(fail_slots, compile_when_arm_body_fail_pos)
+    emit(51, 0, 0, line)
+    give back compile_when_arm_loop(arms, idx + 1, depth, line, compile_when_arm_body_done)
+end
+
+to compile_when_finish(stmt, depth, line, to_done)
+    emit(2, 0, 0, line)
+    if stmt.ho is yes then
+        compile_statements(stmt.o, depth, no, "statements")
+    else
+        emit(52, 0, 0, line)
+    end
+    set compile_when_finish_end to length(G_CODE)
+    patch_slots(to_done, compile_when_finish_end)
+end
+
 to compile_statement(stmt, depth, reads_value, body_kind)
     set compile_statement_charges to 0
 
@@ -3891,6 +4375,18 @@ to compile_statement(stmt, depth, reads_value, body_kind)
         emit(37, 0, 1, stmt.l)
         emit_name(4, [36, 99, 111, 117, 110, 116, 101, 114], 0, stmt.l)
         compile_loop_body(stmt, depth, length(G_CODE) - 1, stmt.l)
+    end
+    if stmt.s is "repeatuntil" then
+        set compile_statement_top to length(G_CODE)
+        emit(0, 0, 0, stmt.l)
+        compile_statements(stmt.t, depth, no, "statements")
+        compile_expr(stmt.c, stmt.cl)
+        set compile_statement_until_slot to length(G_CODE)
+        emit(35, compile_statement_top, 0, stmt.cl)
+        patch_at(compile_statement_until_slot, compile_statement_top)
+    end
+    if stmt.s is "when" then
+        compile_when(stmt, depth)
     end
     if stmt.s is "while" then
         compile_while(stmt, depth, length(G_CODE))
