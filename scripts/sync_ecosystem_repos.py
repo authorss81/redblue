@@ -3225,22 +3225,7 @@ jobs:
                               break
                       if len(added) >= batch_size:
                           break
-          elif track == "gui":
-    print(f'''Build or harden pure-Redblue GUI component '{target}' ({pid}): {title}.
-Goal: {goal}
-Deliverables inside target-repo:
-- components/{target}/rb.toml (name, version, description, license = "MIT", targets = ["tui", "rbos-fb", "wasm"])
-- components/{target}/README.md
-- components/{target}/src/{target}.rbl (plus helper modules)
-- components/{target}/tests/{target}_test.rbl (thorough unit, layout/state edge-case, and integration assertions)
-Acceptance criteria:
-{accept}
-Rules:
-1. Write clean, idiomatic pure Redblue (.rbl) code without stubs or placeholders; support headless/TUI, rbos framebuffer, or WASM command-stream targets cleanly.
-2. If components/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests, and add hardening + edge-case tests (overflow, NaN/Inf/nil/empty inputs, UTF-8 vs byte indexing, zero-size/negative rects, unbounded loops, aliasing/mutation).
-3. Verify all tests pass using `rb test`.
-4. If genuinely blocked by a missing native windowing/GPU/runtime primitive in Redblue, record `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md).''')
-elif track == "rbos":
+          elif track == "rbos":
               candidates = [
                   ("nvme-disk", 2, 4, "Tier 2 Driver: NVMe PCIe block queue driver & QEMU verification"),
                   ("usb-hid-mouse", 2, 4, "Tier 2 Driver: USB xHCI mouse & tablet HID event driver"),
@@ -3591,22 +3576,7 @@ elif track == "rbos":
                               existing_targets.add(app_name)
                               added.append(f"{app_name}:{idx:03d}")
                               idx += 1
-                          elif track == "gui":
-    print(f'''Build or harden pure-Redblue GUI component '{target}' ({pid}): {title}.
-Goal: {goal}
-Deliverables inside target-repo:
-- components/{target}/rb.toml (name, version, description, license = "MIT", targets = ["tui", "rbos-fb", "wasm"])
-- components/{target}/README.md
-- components/{target}/src/{target}.rbl (plus helper modules)
-- components/{target}/tests/{target}_test.rbl (thorough unit, layout/state edge-case, and integration assertions)
-Acceptance criteria:
-{accept}
-Rules:
-1. Write clean, idiomatic pure Redblue (.rbl) code without stubs or placeholders; support headless/TUI, rbos framebuffer, or WASM command-stream targets cleanly.
-2. If components/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests, and add hardening + edge-case tests (overflow, NaN/Inf/nil/empty inputs, UTF-8 vs byte indexing, zero-size/negative rects, unbounded loops, aliasing/mutation).
-3. Verify all tests pass using `rb test`.
-4. If genuinely blocked by a missing native windowing/GPU/runtime primitive in Redblue, record `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md).''')
-elif track == "rbos":
+                          elif track == "rbos":
                               comp = str(it.get("component", "")).strip().lower()
                               title = str(it.get("title") or comp).strip()
                               tier = int(it.get("tier") or 2)
