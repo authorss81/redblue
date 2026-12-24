@@ -1712,6 +1712,22 @@ fn edge_the_unpublished_message_lists_what_the_registry_offered() {
         message.contains("2.0.0") && message.contains("1.0.0"),
         "every published version is named, got: {message}"
     );
+    assert!(
+        message.ends_with("Available: 1.0.0, 2.0.0"),
+        "the published versions are listed in a stable sorted order, got: {message}"
+    );
+}
+
+#[test]
+fn edge_unsatisfiable_range_message_lists_versions_in_sorted_order() {
+    for order in [["2.0.0", "1.0.0"], ["1.0.0", "2.0.0"]] {
+        let registry = Unordered::new(order.iter().map(|version| (*version).to_string()).collect());
+        let message = resolve_err("dependency MathUtils ^3.0.0\n", &registry);
+        assert!(
+            message.ends_with("Available: 1.0.0, 2.0.0"),
+            "the unsatisfied range lists offered versions in a stable order, got: {message}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4775,4 +4791,144 @@ fn edge_a_feature_named_feature_can_be_declared_in_the_features_section() {
     let resolved = manifest::resolve_with_features(&manifest, &registry, &["feature".to_string()])
         .expect("the feature named feature selects its dependency");
     assert_eq!(version_of(&resolved, "Extras"), "1.0.0");
+}
+
+/// A reserved top-level field word used as a feature name accepts the same
+/// whitespace-separated dependency list as any other feature name inside
+/// `[features]`, instead of being mistaken for a misplaced top-level field.
+#[test]
+fn edge_reserved_word_feature_names_accept_the_whitespace_list_form() {
+    let text = "name app\nversion 1.0.0\nlanguage 0.2.0 to 0.4.0\n\
+                dependency Core =1.0.0 optional\n\
+                dev-dependency TestKit =1.0.0 optional\n\
+                [features]\n\
+                name Core\n\
+                version TestKit\n\
+                language Core\n\
+                dependency TestKit\n\
+                dev-dependency Core\n";
+    let manifest = manifest::parse_manifest(text)
+        .expect("reserved words are valid feature names with a whitespace list");
+    for (feature, dependency) in [
+        ("name", "Core"),
+        ("version", "TestKit"),
+        ("language", "Core"),
+        ("dependency", "TestKit"),
+        ("dev-dependency", "Core"),
+    ] {
+        assert_eq!(
+            manifest.features.get(feature),
+            Some(&vec![dependency.to_string()]),
+            "the feature named '{feature}' keeps its whitespace dependency list"
+        );
+    }
+    assert!(
+        parse_err("name app\nversion 1.0.0\n[features]\nversion 1.0.0\n")
+            .contains("'version' is not a field a features section has"),
+        "a misplaced version line is still refused as a top-level field"
+    );
+}
+
+#[test]
+fn edge_reserved_word_feature_lines_are_refused_while_their_top_level_field_is_unset() {
+    for (manifest, word) in [
+        (
+            "dependency app =1.0.0\nversion 1.0.0\n[features]\nname app\n",
+            "name",
+        ),
+        (
+            "name app\ndependency app =1.0.0\n[features]\nversion app\n",
+            "version",
+        ),
+        (
+            "name app\nversion 1.0.0\ndependency app =1.0.0\n[features]\nlanguage app\n",
+            "language",
+        ),
+        (
+            "name app\nversion 1.0.0\ndev-dependency app =1.0.0\n[features]\ndependency app\n",
+            "dependency",
+        ),
+        (
+            "name app\nversion 1.0.0\ndependency app =1.0.0\n[features]\ndev-dependency app\n",
+            "dev-dependency",
+        ),
+    ] {
+        let refused = parse_err(manifest);
+        assert!(
+            refused.contains(&format!("'{word}' is not a field a features section has")),
+            "a misplaced '{word}' line with its top-level field unset is refused, got: {refused}"
+        );
+    }
+}
+
+/// A workspace root naming itself as a member through `.` or `./` is refused
+/// rather than parsed and merged into its own dependency graph.
+#[test]
+fn edge_workspace_root_cannot_be_its_own_member() {
+    for spelling in [".", "./"] {
+        let root = scratch(&format!(
+            "manifest_workspace_self_{}",
+            spelling.replace('.', "dot").replace('/', "slash")
+        ));
+        manifest_file(
+            &root,
+            &format!("name root\nversion 1.0.0\n[workspace]\nmembers = [\"{spelling}\"]\n"),
+        );
+        let refused = manifest::resolve_in(&root)
+            .expect_err("the workspace root cannot be its own member")
+            .message()
+            .to_string();
+        assert!(
+            refused.contains("is the workspace root") && refused.contains("itself"),
+            "the refusal names the root-as-member problem, got: {refused}"
+        );
+    }
+}
+
+/// Equivalent member spellings and symlink aliases resolve as one member
+/// instead of merging the same manifest more than once.
+#[test]
+fn edge_workspace_duplicate_member_spellings_are_deduplicated() {
+    let root = scratch("manifest_workspace_duplicate_spellings");
+    manifest_file(
+        &root,
+        "[workspace]\nmembers = [\"alpha\", \"./alpha\", \"alpha/\"]\n",
+    );
+    let member = root.join("alpha");
+    std::fs::create_dir_all(&member).expect("the workspace member directory is creatable");
+    manifest_file(
+        &member,
+        "name alpha\nversion 1.0.0\ndependency Core =1.0.0\n",
+    );
+    publish(&root, "Core", "1.0.0", "set CORE to 1\n");
+
+    let resolved =
+        manifest::resolve_in(&root).expect("equivalent member spellings resolve as one member");
+    assert_eq!(version_of(&resolved, "Core"), "1.0.0");
+}
+
+/// A member directory that is a symbolic link out of the workspace is refused
+/// instead of being followed.
+#[cfg(unix)]
+#[test]
+fn edge_workspace_member_symlink_escape_is_refused() {
+    let root = scratch("manifest_workspace_symlink_escape");
+    let outside = scratch("manifest_workspace_symlink_outside");
+    manifest_file(
+        &outside,
+        "name outside\nversion 1.0.0\ndependency Core =1.0.0\n",
+    );
+    manifest_file(&root, "[workspace]\nmembers = [\"linked\"]\n");
+    std::os::unix::fs::symlink(&outside, root.join("linked"))
+        .expect("the escaping symbolic link is creatable");
+    publish(&root, "Core", "1.0.0", "set CORE to 1\n");
+
+    let refused = manifest::resolve_in(&root)
+        .expect_err("a member symlink outside the workspace is refused")
+        .message()
+        .to_string();
+    assert!(
+        refused.contains("escapes the workspace root") && refused.contains("symbolic link"),
+        "the refusal names the symlink escape, got: {refused}"
+    );
 }

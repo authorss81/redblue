@@ -660,7 +660,25 @@ impl Manifest {
                         "name" | "version" | "language" | "dependency" | "dev-dependency"
                     ) && {
                         let remainder = line[fields[0].len()..].trim_start();
-                        !(remainder.starts_with('=') || remainder.starts_with('['))
+                        let structured = remainder.starts_with('=') || remainder.starts_with('[');
+                        let field_present = match fields[0] {
+                            "name" => manifest.name.is_some(),
+                            "version" => manifest.version.is_some(),
+                            "language" => manifest.language.is_some(),
+                            "dependency" => !manifest.dependencies.is_empty(),
+                            "dev-dependency" => !manifest.dev_dependencies.is_empty(),
+                            _ => false,
+                        };
+                        !structured
+                            && (!field_present
+                                || !parse_string_list(remainder, label, number).is_ok_and(
+                                    |names| {
+                                        !names.is_empty()
+                                            && names.iter().all(|name| {
+                                                check_module_name(name, label, number).is_ok()
+                                            })
+                                    },
+                                ))
                     } {
                         return Err(Error::Runtime(
                             format!(
@@ -1731,8 +1749,10 @@ fn resolve_pending(
                                 Span::unknown(),
                             ));
                         }
+                        let mut available_versions = available.to_vec();
+                        available_versions.sort();
                         let versions: Vec<String> =
-                            available.iter().map(Version::to_string).collect();
+                            available_versions.iter().map(Version::to_string).collect();
                         return Err(Error::Runtime(
                             format!(
                                 "Cannot resolve dependency '{}' at requirement {}: no published \
@@ -2005,7 +2025,9 @@ fn unpublished(name: &str, wanted: Option<&Version>, available: &[Version]) -> S
             "Cannot resolve dependency '{name}'{wanted}: no version of '{name}' is published"
         );
     }
-    let versions: Vec<String> = available.iter().map(Version::to_string).collect();
+    let mut sorted = available.to_vec();
+    sorted.sort();
+    let versions: Vec<String> = sorted.iter().map(Version::to_string).collect();
     format!(
         "Cannot resolve dependency '{name}'{wanted}: it is not published. Available: {}",
         versions.join(", ")
@@ -2447,7 +2469,6 @@ pub fn resolve_workspace_with_features(root: &Path, features: &[String]) -> Resu
             Span::unknown(),
         ));
     }
-    let _ = manifest;
     resolve_in_with_mode(root, true, true, false, features, LockfileBehavior::Write)
 }
 
@@ -2524,7 +2545,15 @@ fn workspace_member_manifests(
     let Some(workspace) = &manifest.workspace else {
         return Ok(Vec::new());
     };
-    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical_root = fs::canonicalize(root).map_err(|error| {
+        Error::Runtime(
+            format!(
+                "Workspace root '{}' cannot be resolved: {error}",
+                root.display()
+            ),
+            Span::unknown(),
+        )
+    })?;
     let mut members = Vec::new();
     let mut seen = BTreeSet::new();
     for member in &workspace.members {
@@ -2560,19 +2589,37 @@ fn workspace_member_manifests(
                 Span::unknown(),
             ));
         }
-        if let Ok(canonical_member) = fs::canonicalize(&member_root) {
-            if !canonical_member.starts_with(&canonical_root) {
-                return Err(Error::Runtime(
-                    format!(
-                        "Workspace member '{member}' escapes the workspace root '{}' through a \
-                         symbolic link",
-                        root.display()
-                    ),
-                    Span::unknown(),
-                ));
-            }
+        let canonical_member = fs::canonicalize(&member_root).map_err(|error| {
+            Error::Runtime(
+                format!(
+                    "Workspace member '{member}' escapes the workspace root '{}' or cannot be \
+                     resolved under it: {error}",
+                    root.display()
+                ),
+                Span::unknown(),
+            )
+        })?;
+        if !canonical_member.starts_with(&canonical_root) {
+            return Err(Error::Runtime(
+                format!(
+                    "Workspace member '{member}' escapes the workspace root '{}' through a \
+                     symbolic link",
+                    root.display()
+                ),
+                Span::unknown(),
+            ));
         }
-        if !seen.insert(member.clone()) {
+        if canonical_member == canonical_root {
+            return Err(Error::Runtime(
+                format!(
+                    "Workspace member '{member}' is the workspace root '{}' itself; a member \
+                     must be a separate directory inside the workspace",
+                    root.display()
+                ),
+                Span::unknown(),
+            ));
+        }
+        if !seen.insert(canonical_member) {
             continue;
         }
         let manifest_path = member_root.join(MANIFEST_FILE);
