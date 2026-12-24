@@ -1877,6 +1877,7 @@ fn binary_runtime(state: &mut RuntimeState, op_id: u32, left: i64, right: i64, s
     }
 }
 
+#[allow(dead_code)]
 fn binary_guarded_runtime(
     state: &mut RuntimeState,
     op_id: u32,
