@@ -3682,7 +3682,7 @@ fn check_cli_case(case: &Case, observed: &CliCaseObservation) -> Result<(), Stri
             if vm_outcome.result.is_err() {
                 return Err(context(format!("rb vm failed: {:?}", vm_outcome.result)));
             }
-            compare_cli_engines(&observed.run, vm_outcome).map_err(&context)?;
+            compare_cli_engines(&observed.run, vm_outcome).map_err(context)?;
         }
         Expected::Failure {
             label,
@@ -3707,7 +3707,7 @@ fn check_cli_case(case: &Case, observed: &CliCaseObservation) -> Result<(), Stri
                 .err()
                 .ok_or_else(|| context("rb run accepted a refused program".to_string()))?;
             check_cli_failure("rb run", run_failure, label, message, expected_position)
-                .map_err(&context)?;
+                .map_err(context)?;
             let frontend = matches!(label, "LexerError" | "ParserError" | "AnalyzerError");
             if frontend {
                 let compile_failure = observed.compile.as_ref().err().ok_or_else(|| {
@@ -3720,7 +3720,7 @@ fn check_cli_case(case: &Case, observed: &CliCaseObservation) -> Result<(), Stri
                     message,
                     expected_position,
                 )
-                .map_err(&context)?;
+                .map_err(context)?;
                 if observed.vm.is_some() {
                     return Err(context(
                         "rb vm ran a chunk whose compilation failed".to_string(),
@@ -3753,8 +3753,8 @@ fn check_cli_case(case: &Case, observed: &CliCaseObservation) -> Result<(), Stri
                     .err()
                     .ok_or_else(|| context("rb vm accepted a refused program".to_string()))?;
                 check_cli_failure("rb vm", vm_failure, label, message, expected_position)
-                    .map_err(&context)?;
-                compare_cli_engines(&observed.run, vm_outcome).map_err(&context)?;
+                    .map_err(context)?;
+                compare_cli_engines(&observed.run, vm_outcome).map_err(context)?;
             }
         }
     }

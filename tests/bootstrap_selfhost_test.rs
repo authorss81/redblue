@@ -3760,6 +3760,7 @@ fn edge_post_135_malformed_repeat_and_when_are_refused() {
             "when_duplicate_rest_binding",
             "when [1, 2] matches [a, ...a] then\n    say a\nend\n",
         ),
+        ("when_missing_pattern_at_eof", "when 1 matches"),
     ];
 
     for (name, source) in malformed {
@@ -3783,6 +3784,22 @@ fn edge_post_135_malformed_repeat_and_when_are_refused() {
             run.stderr
         );
     }
+
+    // A missing pattern at end of input is named identically by both stages.
+    let eof_source = "when 1 matches";
+    let stage1_message = redblue::compile_source(eof_source)
+        .expect_err("stage 1 accepted a missing pattern at EOF")
+        .to_string();
+    let stage2_run = stage2("when_missing_pattern_at_eof_message", eof_source);
+    assert!(
+        stage1_message.contains("Expected a pattern but got Eof"),
+        "stage 1 did not name the missing pattern at EOF as expected: {stage1_message}"
+    );
+    assert!(
+        stage2_run.stderr.contains("Expected a pattern but got Eof"),
+        "stage 2 did not name the missing pattern at EOF the way stage 1 does:\n{}",
+        stage2_run.stderr
+    );
 }
 
 /// Guarded `when` arms and a single-iteration `repeat ... until` stay identical.
@@ -3829,6 +3846,45 @@ fn edge_post_135_when_pattern_forms_compile_identically() {
     assert_identical(
         "when_nested_mixed_pattern",
         "set x to [{a: [1]}, [2]]\nwhen x matches [{a: [one]}, [two]] then\n    say one\n    say two\notherwise\n    say \"miss\"\nend\n",
+    );
+}
+
+/// Negative-zero number patterns keep the sign bit stage 1's unary negation
+/// gives them. `0 - 0` in Redblue evaluates to positive zero, so the parser
+/// must carry the negation explicitly for `-0` and `-0.0` in every pattern
+/// position instead of losing it before constant encoding.
+#[test]
+fn edge_post_135_negative_zero_patterns_compile_identically() {
+    assert_identical(
+        "when_negative_zero_integer_pattern",
+        "when 1 matches -0 then\n    say \"zero\"\notherwise\n    say \"other\"\nend\n",
+    );
+    assert_identical(
+        "when_negative_zero_float_pattern",
+        "when 1 matches -0.0 then\n    say \"zero\"\notherwise\n    say \"other\"\nend\n",
+    );
+    assert_identical(
+        "when_negative_zero_nested_patterns",
+        "set x to [0, -0.0, {a: -0}]\nwhen x matches [0, -0.0, {a: -0}] then\n    say \"zero\"\notherwise\n    say \"other\"\nend\n",
+    );
+}
+
+/// Folded literal arithmetic that produces zero keeps its sign bit too:
+/// `0 * (0 - 1)` folds to negative zero in stage 1, and the remainder and
+/// quotient signs follow the operand signs the same way in stage 2.
+#[test]
+fn edge_post_135_negative_zero_folding_compiles_identically() {
+    assert_identical(
+        "negative_zero_folded_multiplication",
+        "say 0 * (0 - 1)\nsay (0 - 1) * 0\n",
+    );
+    assert_identical(
+        "negative_zero_folded_division_and_mod",
+        "say 0 / (0 - 1)\nsay (0 - 4) mod 2\nsay 4 mod (0 - 2)\n",
+    );
+    assert_identical(
+        "negative_zero_folded_addition_and_subtraction",
+        "say (0 * (0 - 1)) + (0 * (0 - 1))\nsay (0 * (0 - 1)) - 0.0\nsay 0.0 - (0 * (0 - 1))\n",
     );
 }
 
@@ -3938,6 +3994,85 @@ fn edge_post_135_when_nesting_shares_the_block_budget() {
         "stage 2 reported the block budget on a different line than stage 1 (line {stage1_line}):\n{}",
         run.stderr
     );
+}
+
+/// A nested list or record pattern spends the pattern depth budget one level
+/// per list/record shape: 64 levels compile identically in both stages, and
+/// 65 layers are refused by both with no `.rbc` written.
+#[test]
+fn edge_post_135_nested_pattern_depth_boundary_is_identical_and_refused() {
+    let patterns = |depth: usize| -> Vec<(&'static str, String)> {
+        vec![
+            (
+                "nested_list_pattern",
+                format!("{}1{}", "[".repeat(depth), "]".repeat(depth)),
+            ),
+            (
+                "nested_record_pattern",
+                format!("{}1{}", "{a: ".repeat(depth), "}".repeat(depth)),
+            ),
+        ]
+    };
+    let source_with = |pattern: &str| {
+        format!("set x to nothing\nwhen x matches {pattern} then\n    say 1\nend\n")
+    };
+
+    for (name, pattern) in patterns(redblue::parser::MAX_PATTERN_DEPTH) {
+        let source = source_with(&pattern);
+        let expected = stage1(&format!("{name}_at_budget"), &source);
+        let run = stage2(&format!("{name}_at_budget"), &source);
+        assert!(
+            run.succeeded,
+            "stage 2 failed on {name} at MAX_PATTERN_DEPTH:\n{}\nsource:\n{source}",
+            run.stderr
+        );
+        assert_eq!(
+            run.bytes, expected,
+            "stage 2 differs from stage 1 on {name} at MAX_PATTERN_DEPTH"
+        );
+    }
+
+    for (name, pattern) in patterns(redblue::parser::MAX_PATTERN_DEPTH + 1) {
+        let source = source_with(&pattern);
+        let stage1_error = redblue::compile_source(&source)
+            .expect_err("stage 1 accepted a pattern past MAX_PATTERN_DEPTH; it must refuse it");
+        assert!(
+            stage1_error
+                .to_string()
+                .contains("pattern nests more than 64 levels deep"),
+            "stage 1 refused {name} past the budget for some other reason: {stage1_error}"
+        );
+        let stage1_line = stage1_error
+            .span()
+            .expect("stage 1's pattern-depth error carries a span")
+            .line;
+
+        let run = stage2(&format!("{name}_past_budget"), &source);
+        assert!(
+            !run.succeeded,
+            "stage 2 accepted {name} past MAX_PATTERN_DEPTH that stage 1 refuses"
+        );
+        assert!(
+            run.bytes.is_empty(),
+            "stage 2 left a {} byte .rbc for {name} past the pattern budget",
+            run.bytes.len()
+        );
+        assert!(
+            run.stderr.contains("Error")
+                && run
+                    .stderr
+                    .contains("pattern nests more than 64 levels deep"),
+            "stage 2 refused {name} without naming the pattern budget:\n{}",
+            run.stderr
+        );
+        assert!(
+            run.stderr.contains(&format!(
+                "bootstrap/compiler.rb: {stage1_line}: pattern nests more than 64 levels deep"
+            )),
+            "stage 2 reported {name}'s pattern budget on a different line than stage 1 (line {stage1_line}):\n{}",
+            run.stderr
+        );
+    }
 }
 
 /// The nine words freed from `Lexer::KEYWORDS` (`tests/keyword_reservation_test.rs`)
@@ -4104,4 +4239,89 @@ fn self_compiled_compiler_compiles_nested_patterns_identically_on_the_bytecode_v
             "the self-compiled compiler run on the VM differs from stage 1 on {name}:\nsource:\n{source}"
         );
     }
+}
+
+/// The ladder's own refusal check, called directly: two stage files that are
+/// not one file must be rejected, never treated as a fixed point.
+///
+/// This pins the exact byte-identity contract `rb bootstrap` relies on, naming
+/// both the differing-offset cases and the length-only mismatch that a naive
+/// zip comparison misses.
+#[test]
+fn edge_bootstrap_verify_refuses_mismatched_stage2_bytes() {
+    let cases: &[(&str, &[u8], &[u8], &str)] = &[
+        ("different first byte", b"stage1", b"Xtages", "byte 0"),
+        ("different last byte", b"stage1", b"stage2", "byte 5"),
+        ("stage2 shorter", b"stage1x", b"stage1", "byte 6"),
+        ("stage2 longer", b"stage1", b"stage1x", "byte 6"),
+    ];
+    for (why, stage1, stage2, offset) in cases {
+        let error = redblue::bootstrap::verify(stage1, stage2)
+            .expect_err("mismatched stage2 bytes must be refused");
+        assert!(
+            error.to_string().contains(offset),
+            "{why}: refusal must name {offset}, got: {error}"
+        );
+    }
+}
+
+/// Malformed post-135 `when` pattern: an empty rest target is not a pattern,
+/// and both the Rust frontend and the self-hosted compiler must refuse it
+/// cleanly without leaving an output file behind.
+#[test]
+fn edge_post_135_when_empty_rest_pattern_is_refused() {
+    let source = "when 1 matches [1, ...] then\n    say 1\nend\n";
+    assert!(
+        redblue::compile_source(source).is_err(),
+        "stage 1 accepted an empty rest pattern"
+    );
+    let run = stage2("post135_empty_rest", source);
+    assert!(!run.succeeded, "stage 2 accepted an empty rest pattern");
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote {} bytes for an empty rest pattern",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused without an error message:\n{}",
+        run.stderr
+    );
+}
+
+/// Malformed post-135 `repeat ... until`: a missing condition after `until`
+/// must be rejected by both stages with no `.rbc` written.
+#[test]
+fn edge_post_135_repeat_until_missing_condition_is_refused() {
+    let source = "repeat\n    say 1\nuntil\n";
+    assert!(
+        redblue::compile_source(source).is_err(),
+        "stage 1 accepted repeat ... until with no condition"
+    );
+    let run = stage2("post135_repeat_no_condition", source);
+    assert!(
+        !run.succeeded,
+        "stage 2 accepted repeat ... until with no condition"
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 wrote {} bytes for a missing until condition",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error"),
+        "stage 2 refused without an error message:\n{}",
+        run.stderr
+    );
+}
+
+/// An empty text record-pattern key is valid syntax in both stages. Treating
+/// an empty byte list as "no key yet" made the self-hosted compiler refuse
+/// `{"": v}` even though stage 1 accepts it, so pin their byte identity.
+#[test]
+fn edge_post_135_when_empty_text_record_key_compiles_identically() {
+    assert_identical(
+        "when_empty_text_record_key",
+        "when 1 matches {\"\": v} then\n    say v\nend\n",
+    );
 }

@@ -215,8 +215,12 @@ to exponent_of(mag)
     give back exponent_of_e
 end
 
-// The eight bytes of `n`, little-endian.
-to number_bytes(n)
+// The eight bytes of `n`, little-endian. `neg_zero` carries the sign of a zero
+// constant: Redblue comparisons treat `-0` and `+0` as equal, so the sign bit
+// cannot be read back off `n`, and the parser/folder must pass the sign it
+// knows from the syntax or the folding rule. A nonzero result still takes its
+// sign from `n < 0`.
+to number_bytes(n, neg_zero)
     set number_bytes_scaled to 0
     if n is not n then
         refuse(0, "a NaN cannot be a bytecode constant")
@@ -229,10 +233,13 @@ to number_bytes(n)
         set number_bytes_mag to 0 - n
     end
 
-    // Zero. The lexer never puts a `-` in a numeric literal, so a constant can
-    // only be `+0.0`, and `+0.0` is eight zero bytes.
+    // Zero: `+0.0` is eight zero bytes and `-0.0` sets the sign bit of the
+    // high byte, exactly as `(-0.0f64).to_le_bytes()` writes it in stage 1.
     if number_bytes_mag is 0 then
         set number_bytes_raw to [0, 0, 0, 0, 0, 0, 0, 0]
+        if neg_zero is yes then
+            set number_bytes_raw to [0, 0, 0, 0, 0, 0, 0, 128]
+        end
     else
         set number_bytes_e to exponent_of(number_bytes_mag)
         set number_bytes_biased to 0
@@ -2355,11 +2362,21 @@ end
 // branch the outer pattern takes.
 to parse_pattern_at_leaf(tokens, pos, k)
     if k is "num" then
-        give back [{pk: "num", v: tokens[pos].v}, pos + 1]
+        give back [{pk: "num", v: tokens[pos].v, nz: no}, pos + 1]
     end
     if k is "minus" then
         if token_kind(tokens, pos + 1) is "num" then
-            give back [{pk: "num", v: 0 - tokens[pos + 1].v}, pos + 2]
+            // Match stage 1's unary negation of the literal: `-0` and `-0.0`
+            // produce negative zero, whose sign bit must reach the pattern
+            // constant even though `0 - 0` evaluates to positive zero here.
+            set parse_pattern_leaf_value to tokens[pos + 1].v
+            set parse_pattern_leaf_negzero to no
+            if parse_pattern_leaf_value is 0 then
+                set parse_pattern_leaf_negzero to yes
+            else
+                set parse_pattern_leaf_value to 0 - parse_pattern_leaf_value
+            end
+            give back [{pk: "num", v: parse_pattern_leaf_value, nz: parse_pattern_leaf_negzero}, pos + 2]
         end
         refuse(token_line(tokens, pos + 1), "Expected a number after '-' in a pattern")
     end
@@ -2377,6 +2394,9 @@ to parse_pattern_at_leaf(tokens, pos, k)
     end
     if k is "id" then
         give back [{pk: "bind", n: tokens[pos].b}, pos + 1]
+    end
+    if k is "eof" then
+        refuse(token_line(tokens, pos), "Expected a pattern but got Eof")
     end
     refuse(token_line(tokens, pos), "Expected a pattern but got " + token_spelling(tokens, pos))
 end
@@ -2446,12 +2466,13 @@ to parse_list_pattern_items_after(tokens, items, item_r)
 end
 
 to parse_record_pattern(tokens, pos, depth)
-    give back parse_record_pattern_fields(tokens, pos + 1, depth, [], [], no)
+    give back parse_record_pattern_fields(tokens, pos + 1, depth, [], nothing, no)
 end
 
 // The cursor, fields, current key and done flag are parameters so a nested
 // record pattern parsed for a field value cannot overwrite the outer record's
-// state or its field name.
+// state or its field name. `key` starts as `nothing`, never `[]`: an empty
+// text literal is a valid field name whose token bytes are an empty list.
 to parse_record_pattern_fields(tokens, pos, depth, fields, key, done)
     while done is no
         set pos to skip_newlines(tokens, pos)
@@ -2459,14 +2480,14 @@ to parse_record_pattern_fields(tokens, pos, depth, fields, key, done)
             set pos to pos + 1
             set done to yes
         else
-            set key to []
+            set key to nothing
             if token_kind(tokens, pos) is "id" then
                 set key to tokens[pos].b
             end
             if token_kind(tokens, pos) is "text" then
                 set key to tokens[pos].b
             end
-            if length(key) is 0 then
+            if type_of(key) is "nothing" then
                 refuse(token_line(tokens, pos), "Expected a field name in a record pattern")
             end
             set pos to skip_newlines(tokens, pos + 1)
@@ -2548,7 +2569,7 @@ end
 to encode_pattern(pat)
     set encode_pattern_out to []
     if pat.pk is "num" then
-        set encode_pattern_out to cat([0], number_bytes(pat.v))
+        set encode_pattern_out to cat([0], number_bytes(pat.v, pat.nz))
     end
     if pat.pk is "text" then
         set encode_pattern_out to cat([1], cat(u32_le(length(pat.b)), pat.b))
@@ -4852,13 +4873,68 @@ end
 // stage 1.
 to fold_num(expr)
     if expr.k is "num" then
-        give back ["num", expr.v]
+        give back ["num", expr.v, no]
     end
     if expr.k is "bin" then
         set G_FOLD_CALLS to G_FOLD_CALLS + 1
         give back fold_num_bin(expr.op, fold_num(expr.l), expr.r)
     end
     give back ["none"]
+end
+
+// Whether a folded number is negative, including negative zero whose sign is
+// carried beside its value because `-0` and `+0` compare equal in Redblue.
+to fold_num_is_negative(value, neg_zero)
+    set fold_num_is_negative_out to no
+    if value < 0 then
+        set fold_num_is_negative_out to yes
+    end
+    if value is 0 then
+        if neg_zero is yes then
+            set fold_num_is_negative_out to yes
+        end
+    end
+    give back fold_num_is_negative_out
+end
+
+// The sign of a zero result from `op`, following IEEE-754: addition is negative
+// only when both zeros are negative; subtraction only when the left zero is
+// negative and the right zero positive; multiplication and division take the
+// XOR of operand signs; remainder keeps the sign of the dividend.
+to fold_num_zero_negative(op, left_value, left_neg_zero, right_value, right_neg_zero)
+    set fold_num_zero_negative_out to no
+    set fold_num_zero_negative_left to fold_num_is_negative(left_value, left_neg_zero)
+    set fold_num_zero_negative_right to fold_num_is_negative(right_value, right_neg_zero)
+    if op is "add" then
+        if left_value is 0 and right_value is 0 then
+            if left_neg_zero is yes and right_neg_zero is yes then
+                set fold_num_zero_negative_out to yes
+            end
+        end
+    end
+    if op is "sub" then
+        if left_value is 0 and right_value is 0 then
+            if left_neg_zero is yes and right_neg_zero is no then
+                set fold_num_zero_negative_out to yes
+            end
+        end
+    end
+    if op is "mul" then
+        if fold_num_zero_negative_left is not fold_num_zero_negative_right then
+            set fold_num_zero_negative_out to yes
+        end
+    end
+    if op is "div" then
+        if fold_num_zero_negative_left is not fold_num_zero_negative_right then
+            set fold_num_zero_negative_out to yes
+        end
+    end
+    if op is "mod" then
+        if fold_num_zero_negative_left is yes then
+            set fold_num_zero_negative_out to yes
+        end
+    end
+    give back fold_num_zero_negative_out
 end
 
 to fold_num_bin(op, left, right_expr)
@@ -4909,7 +4985,11 @@ to fold_num_bin(op, left, right_expr)
                     end
                 end
                 if fold_num_bin_ok is yes then
-                    set fold_num_bin_out to ["num", fold_num_bin_value]
+                    set fold_num_bin_neg_zero to no
+                    if fold_num_bin_value is 0 then
+                        set fold_num_bin_neg_zero to fold_num_zero_negative(op, left[1], left[2], fold_num_bin_right[1], fold_num_bin_right[2])
+                    end
+                    set fold_num_bin_out to ["num", fold_num_bin_value, fold_num_bin_neg_zero]
                 end
             end
         end
@@ -4942,11 +5022,11 @@ end
 // a subtree that `fold_num` has already walked.
 to compile_expr_with_fold(expr, line, folded)
     if folded[0] is "num" then
-        emit_const(1, number_bytes(folded[1]), line)
+        emit_const(1, number_bytes(folded[1], folded[2]), line)
     end
     if folded[0] is not "num" then
     if expr.k is "num" then
-        emit_const(1, number_bytes(expr.v), line)
+        emit_const(1, number_bytes(expr.v, no), line)
     end
     if expr.k is "text" then
         emit_const(3, expr.b, line)
