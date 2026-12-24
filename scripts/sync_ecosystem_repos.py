@@ -1036,6 +1036,8 @@ resume_wip_checkpoint() {
         scoped_dir="packages/$target_name"
     elif [ "$TRACK" = "app" ] && [ -n "$target_name" ]; then
         scoped_dir="apps/$target_name"
+    elif [ "$TRACK" = "gui" ] && [ -n "$target_name" ]; then
+        scoped_dir="components/$target_name"
     fi
     if [ -n "$scoped_dir" ] && git -C "$TARGET_REPO" cat-file -e "FETCH_HEAD:$scoped_dir" >/dev/null 2>&1; then
         if git -C "$TARGET_REPO" checkout FETCH_HEAD -- "$scoped_dir" >/dev/null 2>&1; then
@@ -1318,6 +1320,21 @@ Rules:
 2. If apps/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests (never delete), and add the new production-hardening features + edge-case tests. Assume the architecture and implementation have flaws: actively hunt for architectural loopholes and known historical pitfalls/CVEs from other languages (C, Rust, Python, JS, Go, Ruby) that could similarly affect .rbl (integer/float overflow & precision, UTF-8 vs byte indexing, module/builtin shadowing, path traversal, ReDoS/unbounded loops, NaN/Inf/nil/empty inputs, aliasing/mutation, off-by-one), write failing tests exposing them, and fix both code and tests.
 3. Verify all tests pass using `rb test`.
 4. If blocked by missing core language/stdlib functionality, record `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md).''')
+elif track == "gui":
+    print(f'''Build or harden pure-Redblue GUI component '{target}' ({pid}): {title}.
+Goal: {goal}
+Deliverables inside target-repo:
+- components/{target}/rb.toml (name, version, description, license = "MIT", targets = ["tui", "rbos-fb", "wasm"])
+- components/{target}/README.md
+- components/{target}/src/{target}.rbl (plus helper modules)
+- components/{target}/tests/{target}_test.rbl (thorough unit, layout/state edge-case, and integration assertions)
+Acceptance criteria:
+{accept}
+Rules:
+1. Write clean, idiomatic pure Redblue (.rbl) code without stubs or placeholders; support headless/TUI, rbos framebuffer, or WASM command-stream targets cleanly.
+2. If components/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests, and add hardening + edge-case tests (overflow, NaN/Inf/nil/empty inputs, UTF-8 vs byte indexing, zero-size/negative rects, unbounded loops, aliasing/mutation).
+3. Verify all tests pass using `rb test`.
+4. If genuinely blocked by a missing native windowing/GPU/runtime primitive in Redblue, record `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md).''')
 elif track == "rbos":
     tier = phase.get("tier", 1)
     layer = phase.get("layer", 1)
@@ -1455,6 +1472,7 @@ PY
         local base removed=0 f
         case "$TRACK" in
             pkg) base="$TARGET_REPO/packages/$target_name" ;;
+            gui) base="$TARGET_REPO/components/$target_name" ;;
             *)   base="$TARGET_REPO/apps/$target_name" ;;
         esac
         [ -d "$base" ] || return 0
@@ -1771,6 +1789,55 @@ done
 
 [ "$RAN" -gt 0 ] || { echo "[FAIL] No .rbl/.redblue/.rb test files found in $APP_DIR/tests" >&2; exit 7; }
 echo "[PASS] Application '$APP' passed delta verification ($RAN test file(s))."
+"""
+    if track == "gui":
+        return """#!/usr/bin/env bash
+# =============================================================================
+# ops-core/verify.sh — Single-Target Delta Testing Gate (GUI Track)
+# Usage: ops-core/verify.sh <component-name> [target_repo]
+# =============================================================================
+
+set -euo pipefail
+
+COMP="${1:-}"
+REPO_DIR="${2:-../target-repo}"
+
+[ -n "$COMP" ] || { echo "Usage: $0 <component-name> [target_repo]" >&2; exit 1; }
+COMP_DIR="$REPO_DIR/components/$COMP"
+
+echo "=== Delta Verification Gate (gui): $COMP ==="
+[ -d "$COMP_DIR" ] || { echo "[FAIL] Missing component directory: $COMP_DIR" >&2; exit 2; }
+[ -d "$COMP_DIR/src" ] || { echo "[FAIL] Missing src/ directory in $COMP_DIR" >&2; exit 3; }
+[ -d "$COMP_DIR/tests" ] || { echo "[FAIL] Missing tests/ directory in $COMP_DIR" >&2; exit 4; }
+
+if grep -rnE "TODO|FIXME|unimplemented!|placeholder" "$COMP_DIR/src" >/dev/null 2>&1; then
+    echo "[FAIL] Placeholder marker detected in $COMP_DIR/src" >&2
+    exit 5
+fi
+
+RB_BIN="$(command -v rb || true)"
+[ -n "$RB_BIN" ] || { echo "[FAIL] 'rb' compiler binary not found on PATH" >&2; exit 6; }
+
+RAN=0
+PER_FILE_TIMEOUT="${VERIFY_FILE_TIMEOUT:-600}"
+for tf in "$COMP_DIR/tests/"*.rbl "$COMP_DIR/tests/"*.redblue "$COMP_DIR/tests/"*.rb; do
+    [ -f "$tf" ] || continue
+    RAN=$((RAN + 1))
+    TF_BASE="$(basename "$tf")"
+    rc=0
+    if grep -qE '^[[:space:]]*test[[:space:]]+"' "$tf"; then
+        (cd "$COMP_DIR" && timeout "$PER_FILE_TIMEOUT" "$RB_BIN" test "tests/$TF_BASE") || rc=$?
+    else
+        (cd "$COMP_DIR" && timeout "$PER_FILE_TIMEOUT" "$RB_BIN" run "tests/$TF_BASE") || rc=$?
+    fi
+    if [ "$rc" -ne 0 ]; then
+        [ "$rc" -eq 124 ] && echo "[FAIL] Timeout (${PER_FILE_TIMEOUT}s) running tests/$TF_BASE" >&2
+        exit "$rc"
+    fi
+done
+
+[ "$RAN" -gt 0 ] || { echo "[FAIL] No .rbl/.redblue/.rb test files found in $COMP_DIR/tests" >&2; exit 7; }
+echo "[PASS] GUI component '$COMP' passed delta verification ($RAN test file(s))."
 """
     if track == "rbos":
         return """#!/usr/bin/env bash
@@ -3158,7 +3225,22 @@ jobs:
                               break
                       if len(added) >= batch_size:
                           break
-          elif track == "rbos":
+          elif track == "gui":
+    print(f'''Build or harden pure-Redblue GUI component '{target}' ({pid}): {title}.
+Goal: {goal}
+Deliverables inside target-repo:
+- components/{target}/rb.toml (name, version, description, license = "MIT", targets = ["tui", "rbos-fb", "wasm"])
+- components/{target}/README.md
+- components/{target}/src/{target}.rbl (plus helper modules)
+- components/{target}/tests/{target}_test.rbl (thorough unit, layout/state edge-case, and integration assertions)
+Acceptance criteria:
+{accept}
+Rules:
+1. Write clean, idiomatic pure Redblue (.rbl) code without stubs or placeholders; support headless/TUI, rbos framebuffer, or WASM command-stream targets cleanly.
+2. If components/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests, and add hardening + edge-case tests (overflow, NaN/Inf/nil/empty inputs, UTF-8 vs byte indexing, zero-size/negative rects, unbounded loops, aliasing/mutation).
+3. Verify all tests pass using `rb test`.
+4. If genuinely blocked by a missing native windowing/GPU/runtime primitive in Redblue, record `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md).''')
+elif track == "rbos":
               candidates = [
                   ("nvme-disk", 2, 4, "Tier 2 Driver: NVMe PCIe block queue driver & QEMU verification"),
                   ("usb-hid-mouse", 2, 4, "Tier 2 Driver: USB xHCI mouse & tablet HID event driver"),
@@ -3509,7 +3591,22 @@ jobs:
                               existing_targets.add(app_name)
                               added.append(f"{app_name}:{idx:03d}")
                               idx += 1
-                          elif track == "rbos":
+                          elif track == "gui":
+    print(f'''Build or harden pure-Redblue GUI component '{target}' ({pid}): {title}.
+Goal: {goal}
+Deliverables inside target-repo:
+- components/{target}/rb.toml (name, version, description, license = "MIT", targets = ["tui", "rbos-fb", "wasm"])
+- components/{target}/README.md
+- components/{target}/src/{target}.rbl (plus helper modules)
+- components/{target}/tests/{target}_test.rbl (thorough unit, layout/state edge-case, and integration assertions)
+Acceptance criteria:
+{accept}
+Rules:
+1. Write clean, idiomatic pure Redblue (.rbl) code without stubs or placeholders; support headless/TUI, rbos framebuffer, or WASM command-stream targets cleanly.
+2. If components/{target}/src/ already exists, READ its existing implementation first, preserve all working features/tests, and add hardening + edge-case tests (overflow, NaN/Inf/nil/empty inputs, UTF-8 vs byte indexing, zero-size/negative rects, unbounded loops, aliasing/mutation).
+3. Verify all tests pass using `rb test`.
+4. If genuinely blocked by a missing native windowing/GPU/runtime primitive in Redblue, record `[BLOCKED_BY_CORE]` in docs/ledger/{target}.md (do not edit shared OUT_OF_SCOPE_FINDINGS_LEDGER.md).''')
+elif track == "rbos":
                               comp = str(it.get("component", "")).strip().lower()
                               title = str(it.get("title") or comp).strip()
                               tier = int(it.get("tier") or 2)
@@ -3621,6 +3718,8 @@ def nightly_sweep_yml(ops_repo: str, target_repo: str, track: str) -> str:
         scan_root = "target-repo/packages"
     elif track == "app":
         scan_root = "target-repo/apps"
+    elif track == "gui":
+        scan_root = "target-repo/components"
     else:
         scan_root = ""
 
@@ -3952,8 +4051,8 @@ jobs:
 
 
 def triage_evaluator_yml(target_repo: str, track: str) -> str:
-    prefix = {"app": "app", "pkg": "pkg", "rbos": "rbos", "rean": "rean", "ide": "ide"}.get(track, track)
-    tkey = {"app": "app", "pkg": "package", "rbos": "component", "rean": "component", "ide": "component"}.get(
+    prefix = {"app": "app", "pkg": "pkg", "gui": "gui", "rbos": "rbos", "rean": "rean", "ide": "ide"}.get(track, track)
+    tkey = {"app": "app", "pkg": "package", "gui": "component", "rbos": "component", "rean": "component", "ide": "component"}.get(
         track, "component"
     )
     body = """name: Automated Fault Attribution & Triage
@@ -4575,6 +4674,58 @@ def rean_phases_data() -> dict[str, Any]:
     }
 
 
+def gui_phases_data() -> dict[str, Any]:
+    specs = [
+        ("gui-001", "gui_geometry", "2D Geometry, Rect, EdgeInsets, Transform & Hit-Box Math"),
+        ("gui-002", "gui_color", "RGBA/HSLA Color Spaces, Hex Parsing, Alpha Blending & WCAG Contrast"),
+        ("gui-003", "gui_flex_layout", "Flexbox Layout Engine (Row/Column, Wrap, Justify, Align, Grow/Shrink)"),
+        ("gui-004", "gui_grid_layout", "2D Grid Layout Engine (fr Tracks, Spans, Gaps, Auto-Placement)"),
+        ("gui-005", "gui_theme", "Design Tokens, Light/Dark/High-Contrast Themes & Style Inheritance"),
+        ("gui-006", "gui_vnode", "Virtual Widget Tree, Keyed Diffing & Minimal Patch Generation"),
+        ("gui-007", "gui_signals", "Reactive Signals, Computed Derivations, Effects, Batching & Cycle Guard"),
+        ("gui-008", "gui_events", "Pointer/Keyboard Event Dispatcher, Hit-Testing, Capture & Bubble"),
+        ("gui-009", "gui_focus", "Focus Manager, Tab Order, Focus Traps & Arrow-Key Navigation"),
+        ("gui-010", "gui_text_layout", "UTF-8 Text Wrapping, Ellipsis, Line Metrics & Caret Offset Mapping"),
+        ("gui-011", "gui_canvas2d", "2D Software Canvas Rasterizer (Lines, Rounded Rects, Circles, Clip, Blit)"),
+        ("gui-012", "gui_vector_path", "SVG Path Subset Parser (M/L/Q/C/Z), Flattening & Scanline Fill"),
+        ("gui-013", "gui_tui_backend", "ANSI Terminal Cell-Buffer Diff Renderer & Box-Drawing Compositor"),
+        ("gui-014", "gui_rbos_fb", "rbos 32-bit ARGB/RGBA Framebuffer Target & Dirty-Rect Blitter"),
+        ("gui-015", "gui_wasm_bridge", "Deterministic WASM Canvas Draw-Command Encoder & Event Decoder"),
+        ("gui-016", "gui_widget_button", "Core Interactive Controls (Button, Toggle, Checkbox, Radio, Switch)"),
+        ("gui-017", "gui_widget_input", "Single/Multi-Line Text Input Model (Caret, Selection, Undo/Redo, UTF-8)"),
+        ("gui-018", "gui_scroll_list", "ScrollView & O(1) Virtualized List Viewport for 100k+ Items"),
+        ("gui-019", "gui_data_table", "Sortable Data Table & Expandable TreeGrid with Sticky Headers"),
+        ("gui-020", "gui_overlay", "Modal, Dialog, Toast Queue & Edge-Flipping Popover Positioning"),
+        ("gui-021", "gui_navigation", "Command Palette (Fuzzy Filter), Nested Menus & Reorderable Tabs"),
+        ("gui-022", "gui_docking", "Resizable Split Panes, Min-Size Constraints & Layout Serialization"),
+        ("gui-023", "gui_animation", "Tweening, Cubic-Bezier, Spring Physics & Keyframe Timeline"),
+        ("gui-024", "gui_a11y", "Accessibility Tree, ARIA Role/State Validation & Keyboard-Only Audit"),
+    ]
+    phases = [
+        {
+            "id": pid,
+            "component": comp,
+            "title": title,
+            "goal": f"Implement pure-Redblue GUI component `{comp}` under `components/{comp}/` supporting TUI, rbos framebuffer, and WASM targets with full unit and edge-case tests.",
+            "accept": [
+                f"ops-core/verify.sh {comp} exits 0",
+                f"components/{comp}/src/{comp}.rbl and components/{comp}/tests/{comp}_test.rbl pass rb test",
+            ],
+            "status": "pending",
+            "timeout_min": 120,
+        }
+        for pid, comp, title in specs
+    ]
+    return {
+        "project": "rbl-gui",
+        "target": "rbl-gui/gui",
+        "locked": False,
+        "pending": len(phases),
+        "completed": 0,
+        "phases": phases,
+    }
+
+
 def ide_phases_data() -> dict[str, Any]:
     return {
         "project": "rb-ide",
@@ -4979,6 +5130,42 @@ Unlocks at Milestone 1.5 once `rb-pkg` stabilizes and `rb-apps-org` ships flagsh
         )
         if commit_and_push_if_changed(rb_ide_ops, "chore(ide-ops): strip BOM and sync workflows (Wave 2 Milestone 1.5 lock preserved) [skip ci]", args.dry_run, shs):
             updated.append("authorss81/rb-ide-ops")
+
+        # 6b. rbl-gui/gui & rbl-gui/ops (18 parallel workers)
+        rb_gui = prepare_repo_checkout("rbl-gui/gui", None, temp_root)
+        write_lf(rb_gui / ".coderabbit.yaml", CODERABBIT_YAML)
+        write_lf(rb_gui / ".gitignore", PKG_TARGET_GITIGNORE)
+        write_lf(rb_gui / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
+        write_lf(rb_gui / "README.md", """# Redblue GUI Components (`rbl-gui/gui`)
+
+Pure-`.rbl` GUI layout engine, reactive state, widgets, 2D canvas, TUI, `rbos` framebuffer, and WASM components for the **Redblue** programming language.
+
+## Structure
+- `components/<name>/rb.toml` — Component manifest and target backends (`tui`, `rbos-fb`, `wasm`)
+- `components/<name>/src/<name>.rbl` — Pure-Redblue implementation
+- `components/<name>/tests/<name>_test.rbl` — Unit, layout, and edge-case test suites
+- `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` — Missing native runtime/windowing primitives (`[BLOCKED_BY_CORE]`)
+""")
+        write_lf(rb_gui / "AGENTS.md", """# AGENTS.md - rbl-gui/gui
+
+Pure-Redblue GUI Components Track (18-worker parallel orchestrator in `rbl-gui/ops`).
+Build pure-`.rbl` layout, widget, canvas, TUI, `rbos` framebuffer, and WASM components under `components/<name>/`.
+Log any missing native windowing/GPU/runtime primitives to `docs/ledger/<name>.md` with `[BLOCKED_BY_CORE]` so `rbops` implements them upstream.
+""")
+        write_lf(rb_gui / "opencode.json", OPENCODE_PROJECT_JSON)
+        if not (rb_gui / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+            write_lf(rb_gui / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+        write_lf(rb_gui / "components/.gitkeep", "")
+        if commit_and_push_if_changed(rb_gui, "chore(init): scaffold rbl-gui/gui README, AGENTS.md, config & components dir [skip ci]", args.dry_run):
+            updated.append("rbl-gui/gui")
+
+        rb_gui_ops = prepare_repo_checkout("rbl-gui/ops", None, temp_root)
+        shs = populate_ops_common(
+            rb_gui_ops, "rbl-gui/ops", "rbl-gui/gui", "gui", "gui", "25 */4 * * *",
+            "rbl-gui", "Redblue Pure-.rbl GUI Components (18-Worker Track)", gui_phases_data(), overwrite_phases=False, max_workers=18,
+        )
+        if commit_and_push_if_changed(rb_gui_ops, "feat(gui-ops): scaffold 18-worker orchestrator & initial 24 GUI phases [skip ci]", args.dry_run, shs):
+            updated.append("rbl-gui/ops")
 
         # 7. Consolidated Personal Account Repos (authorss81/rb-apps{,-ops} + authorss81/rb-packages{,-ops})
         if args.init_targets:
