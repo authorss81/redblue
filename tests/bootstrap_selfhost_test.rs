@@ -3605,3 +3605,56 @@ fn edge_a_stray_end_after_statements_is_refused() {
         run.stderr
     );
 }
+
+/// Post-135 constructs combined in one program still compile to the same bytes.
+#[test]
+fn edge_post_135_nested_when_inside_repeat_until_compiles_identically() {
+    assert_identical(
+        "when_inside_repeat_until",
+        "set i to 0\nset out to []\nrepeat\n    set i to i + 1\n    when i matches 1 then\n        append(out, \"one\")\n    matches 2 if i < 3 then\n        append(out, \"two\")\n    matches n if n > 2 then\n        append(out, n)\n    otherwise\n        append(out, 0)\n    end\nuntil i is 4\nsay out\n",
+    );
+}
+
+/// Malformed post-135 syntax is refused by both stages rather than miscompiled.
+#[test]
+fn edge_post_135_malformed_repeat_and_when_are_refused() {
+    let malformed = [
+        ("repeat_without_until", "repeat\n    say 1\nend\n"),
+        ("when_without_end", "when 1 matches 1 then\n    say 1\n"),
+    ];
+
+    for (name, source) in malformed {
+        assert!(
+            redblue::compile_source(source).is_err(),
+            "stage 1 accepted malformed {name}, so it is not a valid refusal test"
+        );
+        let run = stage2(name, source);
+        assert!(
+            !run.succeeded,
+            "stage 2 accepted malformed {name}, which the frontend refuses"
+        );
+        assert!(
+            run.bytes.is_empty(),
+            "stage 2 left a {} byte .rbc for malformed {name}",
+            run.bytes.len()
+        );
+        assert!(
+            run.stderr.contains("Error"),
+            "stage 2 refused malformed {name} without saying so:\n{}",
+            run.stderr
+        );
+    }
+}
+
+/// Guarded `when` arms and a single-iteration `repeat ... until` stay identical.
+#[test]
+fn edge_post_135_guarded_when_arms_and_repeat_until_compile_identically() {
+    assert_identical(
+        "when_guard_arm_order",
+        "set x to 5\nwhen x matches n if n > 10 then\n    say \"high\"\nmatches n if n >= 5 then\n    say n\notherwise\n    say \"low\"\nend\n",
+    );
+    assert_identical(
+        "repeat_until_single_body",
+        "set i to 0\nrepeat\n    set i to i + 1\nuntil i >= 1\nsay i\n",
+    );
+}
