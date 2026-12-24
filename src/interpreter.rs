@@ -1942,6 +1942,18 @@ impl Vm {
                 return Err(error);
             }
         };
+        let module_package = match self.pins.module_package(name) {
+            Ok(package) => package,
+            Err(error) => {
+                self.importing.pop();
+                self.rollback_import();
+                return Err(error);
+            }
+        };
+        let allowed = module_package
+            .map(|package| package.allowed)
+            .unwrap_or_else(crate::capability::Capability::all);
+        let _module_package_guard = crate::capability::enter_package(name.to_string(), allowed);
         {
             let mut loader = VmModuleLoader { vm: self };
             if let Err(error) = runtime::module_bindings(&program, &mut loader) {
@@ -2208,6 +2220,9 @@ impl Vm {
         // does; a zero-import program has no such import and reports it here.
         self.pins
             .check_program_language_for(crate::analyzer::program_has_import(&program.statements))?;
+        let program_package = self.pins.program_package()?;
+        let _program_package_guard = program_package
+            .map(|package| crate::capability::enter_package(package.package, package.allowed));
 
         for value in self.globals.values() {
             reset_caches(value);
@@ -4372,6 +4387,8 @@ impl Vm {
         function: &FunctionValue,
         args: &[Value],
     ) -> Result<Value> {
+        let package = function.package().cloned();
+        let _package_guard = crate::capability::enter_function_package(package.as_ref());
         // A decorated function is answered from memory before the call-depth
         // guard: a hit does not enter the body, so it does not cost a frame.
         // The lookup is by function identity, so two same-named declarations

@@ -519,6 +519,11 @@ pub struct Manifest {
     pub dev_dependencies: Vec<Dependency>,
     /// Feature name to the dependency names it enables.
     pub features: BTreeMap<String, Vec<String>>,
+    /// The capabilities this package's code may exercise, when it declares
+    /// them. `None` keeps the historical ambient-authority behaviour for
+    /// packages written before capability declarations existed; `Some(names)`
+    /// restricts every effectful operation the package performs to `names`.
+    pub capabilities: Option<Vec<crate::capability::Capability>>,
     /// The workspace members when this manifest is a workspace root.
     pub workspace: Option<Workspace>,
 }
@@ -543,8 +548,9 @@ impl Manifest {
     /// prefix, so that one failure is reported once.
     ///
     /// A manifest is ordered: every top-level field (`name`, `version`,
-    /// `language`, `dependency`, `dev-dependency`, and a top-level `feature`
-    /// line) must appear before the first `[workspace]` or `[features]` section.
+    /// `language`, `dependency`, `dev-dependency`, `capabilities`, and a
+    /// top-level `feature` line) must appear before the first `[workspace]`
+    /// or `[features]` section.
     /// Section headers stay in effect to the end of the file, so a top-level
     /// field written after a section is refused rather than guessed at.
     pub fn parse(text: &str, label: &str) -> Result<Manifest> {
@@ -704,13 +710,20 @@ impl Manifest {
             }
             if !matches!(
                 fields[0],
-                "name" | "version" | "language" | "dependency" | "dev-dependency" | "feature"
+                "name"
+                    | "version"
+                    | "language"
+                    | "dependency"
+                    | "dev-dependency"
+                    | "capabilities"
+                    | "capability"
+                    | "feature"
             ) {
                 return Err(Error::Runtime(
                     format!(
                         "{label} line {number}: '{}' is not a field a manifest has; it holds \
-                         'name', 'version', 'language', 'dependency', 'dev-dependency' and \
-                         'feature' lines",
+                         'name', 'version', 'language', 'dependency', 'dev-dependency', \
+                         'capabilities' and 'feature' lines",
                         fields[0]
                     ),
                     Span::unknown(),
@@ -758,6 +771,45 @@ impl Manifest {
                     } else {
                         manifest.dependencies.push(dependency);
                     }
+                }
+                "capabilities" | "capability" => {
+                    let rest = line[fields[0].len()..]
+                        .trim()
+                        .strip_prefix(':')
+                        .unwrap_or_else(|| line[fields[0].len()..].trim())
+                        .trim();
+                    let names = parse_string_list(rest, label, number)?;
+                    if names.is_empty() {
+                        return Err(Error::Runtime(
+                            format!(
+                                "{label} line {number}: '{line}' is not a complete \
+                                 capabilities line: it carries no capability names"
+                            ),
+                            Span::unknown(),
+                        ));
+                    }
+                    let mut declared = manifest.capabilities.take().unwrap_or_default();
+                    for name in names {
+                        if name == "none" {
+                            // `none` is the explicit zero-authority declaration.
+                            continue;
+                        }
+                        let Some(capability) = crate::capability::Capability::from_name(&name)
+                        else {
+                            return Err(Error::Runtime(
+                                format!(
+                                    "{label} line {number}: unknown capability '{name}'; a \
+                                     capability is one of {}",
+                                    crate::capability::Capability::accepted_names()
+                                ),
+                                Span::unknown(),
+                            ));
+                        };
+                        if !declared.contains(&capability) {
+                            declared.push(capability);
+                        }
+                    }
+                    manifest.capabilities = Some(declared);
                 }
                 "feature" => {
                     if fields.len() < 2 {
@@ -3062,6 +3114,52 @@ impl Pins {
     /// The directory these pins are the manifest of.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The package capability declaration of the program manifest in `root`,
+    /// when that manifest declares one.
+    ///
+    /// Read directly rather than through [`Pins::load`] so asking what the
+    /// program itself declared does not change what pins are resolved.
+    pub fn program_package(
+        &mut self,
+    ) -> Result<Option<crate::capability::PackageCapability>> {
+        let Some(manifest) = manifest_in(&self.root)? else {
+            return Ok(None);
+        };
+        let Some(allowed) = manifest.capabilities else {
+            return Ok(None);
+        };
+        Ok(Some(crate::capability::PackageCapability {
+            package: manifest.name.unwrap_or_else(|| "this program".to_string()),
+            allowed,
+        }))
+    }
+
+    /// The package capability declaration of the module `name`, when the
+    /// resolution brought a module manifest that declares one.
+    pub fn module_package(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<crate::capability::PackageCapability>> {
+        self.load();
+        if let Some(error) = &self.failure {
+            return Err(error.clone());
+        }
+        let Some(manifest) = self
+            .resolution
+            .module(name)
+            .and_then(|module| module.manifest.as_ref())
+        else {
+            return Ok(None);
+        };
+        let Some(allowed) = manifest.capabilities.clone() else {
+            return Ok(None);
+        };
+        Ok(Some(crate::capability::PackageCapability {
+            package: name.to_string(),
+            allowed,
+        }))
     }
 
     /// Why the manifest cannot be resolved, or `None` when it can — and `None`

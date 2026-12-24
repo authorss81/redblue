@@ -272,6 +272,9 @@ pub struct FunctionValue {
     /// clause failure points at the callable rather than at whatever body
     /// statement happened to run last.
     declaration_span: Span,
+    /// The package capability declaration that was in force when this function
+    /// was declared, if it came from a package that declared its capabilities.
+    package: Option<crate::capability::PackageCapability>,
 }
 
 /// The next identity [`FunctionValue::new`] hands out.
@@ -300,7 +303,14 @@ impl FunctionValue {
             needs: Arc::new(Vec::new()),
             guarantees: Arc::new(Vec::new()),
             declaration_span: Span::unknown(),
+            package: crate::capability::current_package(),
         }
+    }
+
+    /// The package capability scope that must be active while this function's
+    /// body runs, when one was recorded at declaration time.
+    pub fn package(&self) -> Option<&crate::capability::PackageCapability> {
+        self.package.as_ref()
     }
 
     /// Attaches the declaration's contract clauses to this function value.
@@ -793,6 +803,7 @@ fn dismantle(handle: Arc<CycleCell>) {
                     needs: _,
                     guarantees: _,
                     declaration_span: _,
+                    package: _,
                 } = *function;
                 match Arc::try_unwrap(captured) {
                     Ok(scopes) => {
