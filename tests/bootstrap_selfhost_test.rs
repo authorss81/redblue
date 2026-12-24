@@ -109,6 +109,31 @@ fn stage2(name: &str, source: &str) -> Stage2 {
     }
 }
 
+/// The same run with the interpreter's call-depth limit lowered to `call_depth`.
+/// This lets a test put a flat generated input past the limit without building
+/// a thousand-element fixture on the tree-walking interpreter.
+fn stage2_with_call_depth(name: &str, source: &str, call_depth: usize) -> Stage2 {
+    let input = scratch(&format!("{name}.rb"));
+    let output = scratch(&format!("{name}.rbc"));
+    fs::write(&input, source).expect("write the program to compile");
+    clear_output(&output);
+
+    let run = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .arg("run")
+        .arg(compiler())
+        .arg(&input)
+        .arg(&output)
+        .env("REDBLUE_MAX_CALL_DEPTH", call_depth.to_string())
+        .output()
+        .expect("the rb binary runs");
+
+    Stage2 {
+        bytes: read_output(&output),
+        stderr: String::from_utf8_lossy(&run.stderr).into_owned(),
+        succeeded: run.status.success(),
+    }
+}
+
 /// The bytes stage 1 writes for `source`.
 fn stage1(name: &str, source: &str) -> Vec<u8> {
     match redblue::compile_source(source) {
@@ -1066,6 +1091,27 @@ fn edge_terse_alias_guard_reads_the_statement_shape_not_the_bare_word() {
     assert_eq!(terse_alias_lines("to f(\n"), None);
 }
 
+/// Post-135 language features compile to the same bytes in stage 2 as stage 1.
+#[test]
+fn edge_post_135_features_compile_identically_in_stage2() {
+    assert_identical(
+        "repeat_until",
+        "set i to 0\nrepeat\n    set i to i + 1\nuntil i is 3\nsay i\n",
+    );
+    assert_identical(
+        "when_literals",
+        "set x to 2\nwhen x matches 1 then\n    say \"one\"\nmatches 2 then\n    say \"two\"\notherwise\n    say \"other\"\nend\n",
+    );
+    assert_identical(
+        "when_patterns",
+        "set xs to [1, 2, {a: \"x\", b: yes}]\nwhen xs matches [1, 2, {a: name, b: yes}] then\n    say name\nend\n",
+    );
+    assert_identical(
+        "when_guard",
+        "set x to 4\nwhen x matches n if n > 3 then\n    say n\notherwise\n    say 0\nend\n",
+    );
+}
+
 /// A stage-2 compiler that cannot fail is not a compiler: it writes a file for
 /// every input, and the file is wrong for the inputs it did not understand.
 ///
@@ -1845,6 +1891,17 @@ fn edge_stage3_is_byte_identical_on_the_awkward_shapes() {
         (
             "number_boundaries",
             "say 0\nsay -0.0\nsay 1e308\nsay 5e-324\nsay 9007199254740993\nsay 123456789012345678\n",
+        ),
+        // Nested patterns: the recursive pattern parse runs inside the outer
+        // list/record parser, so a program-wide name overwritten by the inner
+        // parse would corrupt the outer pattern on the VM path.
+        (
+            "when_nested_list_pattern",
+            "set xs to [[1, 2]]\nwhen xs matches [[1, 2]] then\n    say \"hit\"\notherwise\n    say \"miss\"\nend\n",
+        ),
+        (
+            "when_nested_record_pattern",
+            "set x to {a: {b: 1}}\nwhen x matches {a: {b: 1}} then\n    say \"hit\"\notherwise\n    say \"miss\"\nend\n",
         ),
     ];
 
@@ -3583,4 +3640,468 @@ fn edge_a_stray_end_after_statements_is_refused() {
         "stage 2 refused the stray `end` without saying so:\n{}",
         run.stderr
     );
+}
+
+/// Post-135 constructs combined in one program still compile to the same bytes.
+#[test]
+fn edge_post_135_nested_when_inside_repeat_until_compiles_identically() {
+    assert_identical(
+        "when_inside_repeat_until",
+        "set i to 0\nset out to []\nrepeat\n    set i to i + 1\n    when i matches 1 then\n        append(out, \"one\")\n    matches 2 if i < 3 then\n        append(out, \"two\")\n    matches n if n > 2 then\n        append(out, n)\n    otherwise\n        append(out, 0)\n    end\nuntil i is 4\nsay out\n",
+    );
+}
+
+/// A `repeat ... until` nested inside another `repeat ... until` must keep the
+/// outer loop's back-edge target: a program-wide name for it would be
+/// overwritten by the inner loop and patch the outer jump to the inner top.
+#[test]
+fn edge_post_135_nested_repeat_until_compiles_and_runs_identically() {
+    let source = "set i to 0\n\
+                  set total to 0\n\
+                  repeat\n\
+                      set i to i + 1\n\
+                      set j to 0\n\
+                      repeat\n\
+                          set j to j + 1\n\
+                          set total to total + 1\n\
+                      until j >= 2\n\
+                  until i >= 3\n\
+                  say total\n";
+    assert_identical("nested_repeat_until", source);
+    let path = scratch("nested_repeat_until.rbc");
+    let ran = vm(&[path.to_str().expect("scratch path is UTF-8")]);
+    assert!(
+        ran.succeeded,
+        "nested `repeat ... until` compiled by stage 2 did not run:\n{}",
+        ran.stderr
+    );
+    assert_eq!(
+        ran.stdout, "6\n",
+        "nested `repeat ... until` did not run its inner loop twice in each of three outer rounds"
+    );
+}
+
+/// A pattern with more items or fields than the active call-depth limit must
+/// compile in both stages: per-item binding checks and byte encoding walk the
+/// items iteratively rather than spending one call frame per item. The limit
+/// is lowered here so the generated pattern stays small; its depth is still
+/// constant with respect to item count when the loops are iterative.
+#[test]
+fn edge_post_135_long_patterns_do_not_exhaust_call_depth() {
+    let call_depth = 64usize;
+    let count = call_depth + 1;
+
+    let list_items = vec!["1"; count];
+    let record_fields: Vec<String> = (0..count).map(|i| format!("f{i}: 1")).collect();
+    let list_source = format!(
+        "set xs to []\nwhen xs matches [{}] then\n    say 1\nend\n",
+        list_items.join(", ")
+    );
+    let record_source = format!(
+        "set x to nothing\nwhen x matches {{{}}} then\n    say 1\nend\n",
+        record_fields.join(", ")
+    );
+
+    for (name, source) in [
+        ("long_list_pattern", list_source),
+        ("long_record_pattern", record_source),
+    ] {
+        let expected = stage1(name, &source);
+        let run = stage2_with_call_depth(name, &source, call_depth);
+        assert!(
+            run.succeeded,
+            "stage 2 failed on {name} under call-depth limit {call_depth}:\n{}\nsource:\n{source}",
+            run.stderr
+        );
+        assert_eq!(
+            run.bytes, expected,
+            "stage 2's bytes differ from stage 1's for {name} under call-depth limit {call_depth}"
+        );
+    }
+}
+
+/// A wide `when` with more arms than the call-depth limit must compile in both
+/// stages: arm parsing walks the arm list in a loop whose state travels in
+/// parameters, rather than spending a call frame per arm.
+#[test]
+fn edge_post_135_wide_when_arms_do_not_exhaust_call_depth() {
+    let call_depth = 64usize;
+    let arm_count = call_depth + 1;
+    let mut source = String::from("set x to 0\nwhen x matches 1 then\n    say 0\n");
+    for i in 1..arm_count {
+        source.push_str(&format!("matches {} then\n    say {}\n", i + 1, i));
+    }
+    source.push_str("otherwise\n    say -1\nend\n");
+
+    let expected = stage1("wide_when", &source);
+    let run = stage2_with_call_depth("wide_when", &source, call_depth);
+    assert!(
+        run.succeeded,
+        "stage 2 failed on wide_when under call-depth limit {call_depth}:\n{}\nsource:\n{source}",
+        run.stderr
+    );
+    assert_eq!(
+        run.bytes, expected,
+        "stage 2's bytes differ from stage 1's for wide_when under call-depth limit {call_depth}"
+    );
+}
+
+/// Malformed post-135 syntax is refused by both stages rather than miscompiled.
+#[test]
+fn edge_post_135_malformed_repeat_and_when_are_refused() {
+    let malformed = [
+        ("repeat_without_until", "repeat\n    say 1\nend\n"),
+        ("when_without_end", "when 1 matches 1 then\n    say 1\n"),
+        (
+            "when_duplicate_binding",
+            "when 1 matches [a, a] then\n    say a\nend\n",
+        ),
+        (
+            "when_duplicate_rest_binding",
+            "when [1, 2] matches [a, ...a] then\n    say a\nend\n",
+        ),
+    ];
+
+    for (name, source) in malformed {
+        assert!(
+            redblue::compile_source(source).is_err(),
+            "stage 1 accepted malformed {name}, so it is not a valid refusal test"
+        );
+        let run = stage2(name, source);
+        assert!(
+            !run.succeeded,
+            "stage 2 accepted malformed {name}, which the frontend refuses"
+        );
+        assert!(
+            run.bytes.is_empty(),
+            "stage 2 left a {} byte .rbc for malformed {name}",
+            run.bytes.len()
+        );
+        assert!(
+            run.stderr.contains("Error"),
+            "stage 2 refused malformed {name} without saying so:\n{}",
+            run.stderr
+        );
+    }
+}
+
+/// Guarded `when` arms and a single-iteration `repeat ... until` stay identical.
+#[test]
+fn edge_post_135_guarded_when_arms_and_repeat_until_compile_identically() {
+    assert_identical(
+        "when_guard_arm_order",
+        "set x to 5\nwhen x matches n if n > 10 then\n    say \"high\"\nmatches n if n >= 5 then\n    say n\notherwise\n    say \"low\"\nend\n",
+    );
+    assert_identical(
+        "repeat_until_single_body",
+        "set i to 0\nrepeat\n    set i to i + 1\nuntil i >= 1\nsay i\n",
+    );
+}
+
+/// The remaining `when` pattern forms — a list rest binding, a negative number
+/// literal and a `nothing` literal — compile to the same bytes in both stages.
+#[test]
+fn edge_post_135_when_pattern_forms_compile_identically() {
+    assert_identical(
+        "when_list_rest_pattern",
+        "set xs to [1, 2, 3]\nwhen xs matches [1, ...tail] then\n    say tail\notherwise\n    say \"none\"\nend\n",
+    );
+    assert_identical(
+        "when_negative_number_pattern",
+        "set x to -1\nwhen x matches -1 then\n    say \"minus one\"\notherwise\n    say \"other\"\nend\n",
+    );
+    assert_identical(
+        "when_nothing_literal_pattern",
+        "set x to nothing\nwhen x matches nothing then\n    say \"empty\"\notherwise\n    say \"filled\"\nend\n",
+    );
+    assert_identical(
+        "when_nested_when_arm",
+        "when 1 matches 1 then\n    when 1 matches 1 then\n        say 1\n    end\nmatches 2 then\n    say 2\notherwise\n    say 3\nend\n",
+    );
+    assert_identical(
+        "when_nested_list_pattern",
+        "set xs to [[1, 2]]\nwhen xs matches [[1, 2]] then\n    say \"hit\"\notherwise\n    say \"miss\"\nend\n",
+    );
+    assert_identical(
+        "when_nested_record_pattern",
+        "set x to {a: {b: 1}}\nwhen x matches {a: {b: 1}} then\n    say \"hit\"\notherwise\n    say \"miss\"\nend\n",
+    );
+    assert_identical(
+        "when_nested_mixed_pattern",
+        "set x to [{a: [1]}, [2]]\nwhen x matches [{a: [one]}, [two]] then\n    say one\n    say two\notherwise\n    say \"miss\"\nend\n",
+    );
+}
+
+/// A `when` with no `otherwise` compiles in both stages, takes a matching arm
+/// when one fits, and fails cleanly at runtime when every arm misses.
+#[test]
+fn edge_post_135_when_without_otherwise_matches_or_fails_identically() {
+    let hit = "set x to 1\nwhen x matches 1 then\n    say \"one\"\nend\n";
+    assert_identical("when_no_otherwise_hit", hit);
+    let hit_path = scratch("when_no_otherwise_hit.rbc");
+    let hit_run = vm(&[hit_path.to_str().expect("scratch path is UTF-8")]);
+    assert!(
+        hit_run.succeeded,
+        "a matching `when` with no `otherwise` failed at runtime:\n{}",
+        hit_run.stderr
+    );
+    assert_eq!(
+        hit_run.stdout, "one\n",
+        "a matching `when` with no `otherwise` printed the wrong output"
+    );
+
+    let miss = "set x to 2\nwhen x matches 1 then\n    say \"one\"\nend\n";
+    assert_identical("when_no_otherwise_miss", miss);
+    let stage1_path = scratch("when_no_otherwise_miss.stage1.rbc");
+    fs::write(
+        &stage1_path,
+        redblue::compile_source(miss)
+            .expect("stage 1 compiles the missing-otherwise program")
+            .encode(),
+    )
+    .expect("write stage 1's missing-otherwise file");
+    let stage2_path = scratch("when_no_otherwise_miss.rbc");
+    for (engine, path) in [("stage 1", &stage1_path), ("stage 2", &stage2_path)] {
+        let run = vm(&[path.to_str().expect("scratch path is UTF-8")]);
+        assert!(
+            !run.succeeded,
+            "{engine} silently completed a `when` whose every arm missed and had no `otherwise`"
+        );
+        assert!(
+            run.stderr
+                .contains("when statement matched no pattern and has no otherwise"),
+            "{engine} failed a missing-`otherwise` `when` with the wrong message:\n{}",
+            run.stderr
+        );
+    }
+}
+
+/// Nested `when` statements spend the shared 64-level block budget: the
+/// frontend reaches the boundary, and 65 is refused by both stages.
+#[test]
+fn edge_post_135_when_nesting_shares_the_block_budget() {
+    let nested_when = |depth: usize| -> String {
+        let mut source = String::new();
+        for _ in 0..depth {
+            source.push_str("when 1 matches 1 then\n");
+        }
+        source.push_str("    say 1\n");
+        for _ in 0..depth {
+            source.push_str("end\n");
+        }
+        source
+    };
+
+    let at_budget = nested_when(redblue::parser::MAX_BLOCK_DEPTH);
+    assert!(
+        redblue::compile_source(&at_budget).is_ok(),
+        "stage 1 refused {} nested `when` statements, which are at the block budget",
+        redblue::parser::MAX_BLOCK_DEPTH
+    );
+    assert_identical("when_nested_at_block_budget", &at_budget);
+
+    let past = nested_when(redblue::parser::MAX_BLOCK_DEPTH + 1);
+    let stage1_error = redblue::compile_source(&past).expect_err(
+        "stage 1 accepted 65 nested `when` statements; it must refuse past the block budget",
+    );
+    assert!(
+        stage1_error
+            .to_string()
+            .contains("Blocks nest more than 64 levels deep"),
+        "stage 1 refused nested `when` statements for some reason other than the block budget: {stage1_error}"
+    );
+    let stage1_line = stage1_error
+        .span()
+        .expect("stage 1's block-budget error carries a span")
+        .line;
+
+    let run = stage2("when_nested_past_block_budget", &past);
+    assert!(
+        !run.succeeded,
+        "stage 2 accepted {} nested `when` statements that stage 1 refuses",
+        redblue::parser::MAX_BLOCK_DEPTH + 1
+    );
+    assert!(
+        run.bytes.is_empty(),
+        "stage 2 left a {} byte .rbc for nested `when` statements past the budget",
+        run.bytes.len()
+    );
+    assert!(
+        run.stderr.contains("Error") && run.stderr.contains("blocks nest more than 64 levels deep"),
+        "stage 2 refused nested `when` statements without naming the block budget:\n{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains(&format!(
+            "bootstrap/compiler.rb: {stage1_line}: blocks nest more than 64 levels deep"
+        )),
+        "stage 2 reported the block budget on a different line than stage 1 (line {stage1_line}):\n{}",
+        run.stderr
+    );
+}
+
+/// The nine words freed from `Lexer::KEYWORDS` (`tests/keyword_reservation_test.rs`)
+/// are ordinary identifiers in stage 1, and stage 2's keyword table mirrors
+/// that table so they stay identifiers there too.
+#[test]
+fn edge_post_135_freed_words_stay_identifiers_in_stage2() {
+    let source = "set are to 1\n\
+                  set ask to 2\n\
+                  set async to 3\n\
+                  set done to 4\n\
+                  set new to 5\n\
+                  set parallel to 6\n\
+                  set that to 7\n\
+                  set wait to 8\n\
+                  set when to 9\n\
+                  say are + ask + async + done + new + parallel + that + wait + when\n";
+    assert_identical("freed_keywords_as_identifiers", source);
+    let path = scratch("freed_keywords_as_identifiers.rbc");
+    let run = vm(&[path.to_str().expect("scratch path is UTF-8")]);
+    assert!(
+        run.succeeded,
+        "the freed-word program stage 2 produced did not run:\n{}",
+        run.stderr
+    );
+    assert_eq!(
+        run.stdout, "45\n",
+        "the freed words did not act as ordinary bindings"
+    );
+}
+
+/// Each freed word is exercised in the shape its old construct would have used
+/// (`ask(...)`, `new Person()`, `wait ...`, `parallel`/`done`, and the plain
+/// bindings for `are`/`that`/`when`). Stage 1 has no construct branch for any
+/// of them: every fixture below is ordinary identifier/call syntax, and stage
+/// 2 must compile each to the same bytes rather than resurrecting a keyword.
+#[test]
+fn edge_post_135_freed_words_in_former_construct_shapes_compile_identically() {
+    let fixtures = [
+        (
+            "ask_construct_call",
+            "to ask(prompt)\n    give back prompt\nend\nsay ask(\"n\")\n",
+        ),
+        (
+            "new_construct_call",
+            "to new(x)\n    give back x\nend\nto Person()\n    give back \"p\"\nend\nnew Person()\n",
+        ),
+        (
+            "wait_construct_call",
+            "to wait(x)\n    give back x\nend\nsay wait(1)\n",
+        ),
+        (
+            "parallel_construct_statements",
+            "set parallel to 1\nset wait to 2\nset done to 3\nparallel\nwait\ndone\n",
+        ),
+        (
+            "async_construct_call",
+            "to async(x)\n    give back x\nend\nsay async(1)\n",
+        ),
+        (
+            "done_construct_loop",
+            "set done to 0\nrepeat 2 times\n    set done to done + 1\nend\nsay done\n",
+        ),
+        (
+            "are_construct_call",
+            "to are(a, b)\n    give back a and b\nend\nsay are(yes, no)\n",
+        ),
+        (
+            "that_construct_call",
+            "to that(x)\n    give back x\nend\nsay that(1)\n",
+        ),
+        (
+            "when_construct_contextual",
+            "set when to 1\nsay when\nwhen 1 matches 1 then\n    say 2\nend\n",
+        ),
+    ];
+
+    for (name, source) in fixtures {
+        assert_identical(name, source);
+    }
+}
+
+/// The compiler compiled by itself, executed by the bytecode VM, compiles
+/// nested `when` list and record patterns to the same bytes as stage 1 and the
+/// tree-walking stage 2. The VM's program-wide binding rules expose nested-parse
+/// state clobbering that the tree-walker does not.
+#[test]
+fn self_compiled_compiler_compiles_nested_patterns_identically_on_the_bytecode_vm() {
+    let fixtures = [
+        (
+            "nested_list_pattern_vm",
+            "set xs to [[1, 2]]\nwhen xs matches [[1, 2]] then\n    say \"hit\"\notherwise\n    say \"miss\"\nend\n",
+        ),
+        (
+            "nested_record_pattern_vm",
+            "set x to {a: {b: 1}}\nwhen x matches {a: {b: 1}} then\n    say \"hit\"\notherwise\n    say \"miss\"\nend\n",
+        ),
+        (
+            "nested_mixed_pattern_vm",
+            "set x to [{a: [1]}, [2]]\nwhen x matches [{a: [one]}, [two]] then\n    say one\n    say two\notherwise\n    say \"miss\"\nend\n",
+        ),
+        (
+            "nested_when_in_arm_vm",
+            "set x to 2\nwhen x matches 2 then\n    when x matches 2 then\n        say \"inner\"\n    otherwise\n        say \"miss\"\n    end\nmatches 3 then\n    say \"outer three\"\notherwise\n    say \"outer miss\"\nend\n",
+        ),
+        (
+            "nested_when_in_otherwise_vm",
+            "set x to 4\nwhen x matches 1 then\n    say \"one\"\notherwise\n    when x matches 4 then\n        say \"four\"\n    end\nend\n",
+        ),
+    ];
+
+    let self_runs = self_compilations();
+    let self_compiled = &self_runs[0];
+    assert!(
+        self_compiled.succeeded,
+        "the self-compiled compiler did not compile itself:\n{}",
+        self_compiled.stderr
+    );
+    assert!(
+        !self_compiled.bytes.is_empty(),
+        "the self-compiled compiler wrote no bytecode file"
+    );
+    let self_compiled_path = scratch("self-compiled-nested.rbc");
+    fs::write(&self_compiled_path, &self_compiled.bytes)
+        .expect("write the self-compiled compiler's bytecode");
+
+    for (name, source) in fixtures {
+        assert!(
+            redblue::compile_source(source).is_ok(),
+            "stage 1 refuses {name}, so there are no bytes to compare:\n{source}"
+        );
+        let expected = stage1(name, source);
+
+        let tree = stage2(name, source);
+        assert!(
+            tree.succeeded,
+            "stage 2 (tree-walker) failed on {name}:\n{}\nsource:\n{source}",
+            tree.stderr
+        );
+        assert_eq!(
+            tree.bytes, expected,
+            "stage 2 (tree-walker) differs from stage 1 on {name}:\nsource:\n{source}"
+        );
+
+        let input = scratch(&format!("selfnested-{name}.rb"));
+        let output = scratch(&format!("selfnested-{name}.rbc"));
+        fs::write(&input, source).expect("write nested pattern program");
+        clear_output(&output);
+        let run = Command::new(env!("CARGO_BIN_EXE_rb"))
+            .arg("vm")
+            .arg(&self_compiled_path)
+            .arg(&input)
+            .arg(&output)
+            .output()
+            .expect("the rb binary runs");
+        let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+        assert!(
+            run.status.success(),
+            "the self-compiled compiler run on the VM failed on {name}:\n{stderr}\nsource:\n{source}"
+        );
+        assert_eq!(
+            read_output(&output),
+            expected,
+            "the self-compiled compiler run on the VM differs from stage 1 on {name}:\nsource:\n{source}"
+        );
+    }
 }
