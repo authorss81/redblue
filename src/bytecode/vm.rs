@@ -40,6 +40,10 @@ use std::sync::{Arc, OnceLock};
 
 use crate::bytecode::format::{loop_sites, Block, Chunk, Constant, Instruction, LoopSite};
 use crate::bytecode::ir::lower_block;
+use crate::bytecode::jit::{
+    compile_block, DeoptReason, JitError, NativeProgram, OsrEntry, OsrOutcome, OsrTrackedRun,
+    TrapKind,
+};
 use crate::bytecode::opcode::Opcode;
 use crate::bytecode::sra::{self, SraAction, SraCandidate, SraPlan, DISCARD_FIELD};
 use crate::bytecode::{
@@ -596,6 +600,18 @@ struct SraFrame {
 struct CachedSraPlan {
     chunk: Arc<Chunk>,
     plan: Option<Arc<SraPlan>>,
+}
+
+/// One compiled OSR block, cached for the current run.
+///
+/// The chunk is held so its address cannot be reused by a different chunk
+/// while this cache entry is alive. A block that fails to compile is cached as
+/// `None`, and a loop header the compiled program rejects is recorded in
+/// `rejected_sites`, so a backedge never repeats the compile/verify cost.
+struct OsrBlockCache {
+    _chunk: Arc<Chunk>,
+    program: Option<NativeProgram>,
+    rejected_sites: HashSet<(u32, u32)>,
 }
 
 /// One candidate record's scalar state inside a frame.
@@ -1247,6 +1263,9 @@ pub struct BytecodeVm {
     /// address and block path. A `None` plan is cached too, so a called block
     /// without an eligible record literal is not rescanned on every call.
     sra_plans: HashMap<usize, HashMap<Vec<u32>, CachedSraPlan>>,
+    /// Compiled OSR blocks for the current run, keyed by chunk address and
+    /// block path. A rejected loop header is remembered per site.
+    osr_blocks: HashMap<(usize, u64), OsrBlockCache>,
     /// Backedge count at which a hot loop triggers the IR lowering pass.
     /// `0` disables lowering without disabling the counters.
     hot_loop_threshold: u32,
@@ -1265,6 +1284,19 @@ pub struct BytecodeVm {
     hot_loops_lowered: usize,
     /// How many hot-loop IR lowering passes fell back to the interpreter.
     hot_loop_lowering_fallbacks: usize,
+    /// Whether hot loops may enter compiled native code through OSR.
+    osr_enabled: bool,
+    /// How many times a hot loop entered native OSR code.
+    osr_entries: usize,
+    /// How many native OSR runs bailed out to the bytecode VM.
+    osr_bailouts: usize,
+    /// How many native OSR runs completed without a bailout.
+    osr_completions: usize,
+    /// Bytecode offsets and reasons of every OSR bailout in this run.
+    osr_deopts: Vec<(u32, DeoptReason)>,
+    /// How many hot loops were rejected by the OSR entry checks and stayed in
+    /// the bytecode VM.
+    osr_rejections: usize,
 }
 
 impl Default for BytecodeVm {
@@ -1388,6 +1420,7 @@ impl BytecodeVm {
             numeric_fast_path_hits: 0,
             numeric_fast_path_fallbacks: 0,
             sra_plans: HashMap::new(),
+            osr_blocks: HashMap::new(),
             hot_loop_threshold: DEFAULT_HOT_LOOP_THRESHOLD,
             hot_loop_profiling: true,
             chunk_profiles: Vec::new(),
@@ -1396,6 +1429,12 @@ impl BytecodeVm {
             block_profile_ids: HashMap::new(),
             hot_loops_lowered: 0,
             hot_loop_lowering_fallbacks: 0,
+            osr_enabled: false,
+            osr_entries: 0,
+            osr_bailouts: 0,
+            osr_completions: 0,
+            osr_deopts: Vec::new(),
+            osr_rejections: 0,
         }
     }
 
@@ -1457,6 +1496,37 @@ impl BytecodeVm {
     /// The current hot-loop lowering threshold.
     pub fn hot_loop_threshold(&self) -> u32 {
         self.hot_loop_threshold
+    }
+
+    /// Enables or disables on-stack replacement of hot loops into native code.
+    pub fn set_osr_enabled(&mut self, enabled: bool) {
+        self.osr_enabled = enabled;
+    }
+
+    /// How many hot loops entered native OSR code during the last run.
+    pub fn osr_entries(&self) -> usize {
+        self.osr_entries
+    }
+
+    /// How many native OSR runs bailed out to the bytecode VM.
+    pub fn osr_bailouts(&self) -> usize {
+        self.osr_bailouts
+    }
+
+    /// How many native OSR runs completed the block normally.
+    pub fn osr_completions(&self) -> usize {
+        self.osr_completions
+    }
+
+    /// Every OSR bailout offset and reason recorded during the last run.
+    pub fn osr_deopts(&self) -> &[(u32, DeoptReason)] {
+        &self.osr_deopts
+    }
+
+    /// How many hot loops were rejected by the OSR entry checks during the
+    /// last run and stayed in the bytecode VM.
+    pub fn osr_rejections(&self) -> usize {
+        self.osr_rejections
     }
 
     /// Builds a VM with hot-loop profiling either enabled or disabled.
@@ -1647,6 +1717,7 @@ impl BytecodeVm {
         // valid here, so the caches start empty and the counters with them.
         self.property_caches.fill(None);
         self.sra_plans.clear();
+        self.osr_blocks.clear();
         self.inline_cache_hits = 0;
         self.inline_cache_misses = 0;
         self.numeric_blocks.clear();
@@ -1659,6 +1730,11 @@ impl BytecodeVm {
         self.block_profile_ids.clear();
         self.hot_loops_lowered = 0;
         self.hot_loop_lowering_fallbacks = 0;
+        self.osr_entries = 0;
+        self.osr_bailouts = 0;
+        self.osr_completions = 0;
+        self.osr_deopts.clear();
+        self.osr_rejections = 0;
         self.truncate_locals(1);
         for value in self.globals.values() {
             reset_caches(value);
@@ -1762,16 +1838,55 @@ impl BytecodeVm {
         let needed = line.len().saturating_add(1);
         if self.output_full || self.output_bytes.saturating_add(needed) > limit {
             self.output_full = true;
-            return Err(Error::Limit(
-                format!(
-                    "Output past the limit of {limit} bytes: this program said more than the \
-                     interpreter will hold"
-                ),
-                self.span(),
-            ));
+            return Err(self.output_limit_error());
         }
         self.output_bytes += needed;
         Ok(())
+    }
+
+    fn output_limit_error(&self) -> Error {
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        Error::Limit(
+            format!(
+                "Output past the limit of {limit} bytes: this program said more than the \
+                 interpreter will hold"
+            ),
+            self.span(),
+        )
+    }
+
+    /// Checks that every line captured by native OSR output can be charged to
+    /// the VM's buffered output under the same per-line limit as
+    /// [`BytecodeVm::charge_output`], without mutating any VM state yet.
+    fn validate_osr_output(&self, lines: &[String]) -> Result<usize> {
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let mut total = 0usize;
+        let mut projected = self.output_bytes;
+        for line in lines {
+            let needed = line.len().saturating_add(1);
+            if self.output_full || projected.saturating_add(needed) > limit {
+                return Err(self.output_limit_error());
+            }
+            projected = projected.saturating_add(needed);
+            total = total.saturating_add(needed);
+        }
+        Ok(total)
+    }
+
+    /// Commits lines already validated by [`BytecodeVm::validate_osr_output`].
+    fn commit_osr_output(&mut self, lines: Vec<String>, bytes: usize, output_full: bool) {
+        self.output_bytes = self.output_bytes.saturating_add(bytes);
+        self.output_full = output_full;
+        self.output.extend(lines);
+    }
+
+    /// Applies constant names declared before or during a native OSR run.
+    fn merge_osr_constants(&mut self, constants: Vec<String>) {
+        for name in constants {
+            if !self.constants.contains(&name) {
+                self.set_constant(name);
+            }
+        }
     }
 
     /// How many `BREAK` and `SKIP` instructions this VM has dispatched, as
@@ -3415,8 +3530,12 @@ impl BytecodeVm {
                             self.advance(frame);
                         }
                     } else {
+                        let back_edge = self.frames[frame].ip as u32;
                         if self.hot_loop_profiling {
-                            self.record_loop_backedge(frame, self.frames[frame].ip as u32);
+                            self.record_loop_backedge(frame, back_edge);
+                        }
+                        if self.maybe_enter_osr(frame, back_edge)? {
+                            return Ok(());
                         }
                         self.set_ip(frame, target);
                     }
@@ -3573,10 +3692,292 @@ impl BytecodeVm {
     /// `JUMP`, which is a `while` loop's turn-over when it goes backwards.
     fn jump(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
         let ip = self.frames[frame].ip as u32;
-        if self.hot_loop_profiling && instruction.arg <= ip {
-            self.record_loop_backedge(frame, ip);
+        if instruction.arg <= ip {
+            if self.hot_loop_profiling {
+                self.record_loop_backedge(frame, ip);
+            }
+            if self.maybe_enter_osr(frame, ip)? {
+                return Ok(());
+            }
         }
         self.set_ip(frame, instruction.arg as usize);
+        Ok(())
+    }
+
+    /// Enters compiled native code through OSR when the loop ending at
+    /// `back_edge` is hot enough, applying either the completed block or the
+    /// deoptimization snapshot back onto the live VM frame.
+    ///
+    /// Returns `Ok(true)` when execution was handed to native code and has
+    /// already been synchronized (and possibly finished the frame). The caller
+    /// must not overwrite the frame's instruction pointer in that case.
+    ///
+    /// OSR is restricted to the program's top-level `main` frame with no local
+    /// scope active. The native subset models bindings as flat slots and treats
+    /// `DROP` as a no-op, which is only sound when every binding resolves in the
+    /// program's single scope and globals, never in call, catch or loop-turn
+    /// locals.
+    fn maybe_enter_osr(&mut self, frame: usize, back_edge: u32) -> Result<bool> {
+        if !self.osr_enabled || !self.hot_loop_profiling {
+            return Ok(false);
+        }
+        if frame != 0
+            || self.frames.len() <= frame
+            || !self.frames[frame].path.is_empty()
+            || self.frames[frame].is_call
+            || self.locals.len() != 1
+        {
+            return Ok(false);
+        }
+        let Some(block_index) = self.hot_block_index(frame) else {
+            return Ok(false);
+        };
+        let Some(count) = self
+            .block_profiles
+            .get(block_index)
+            .and_then(|block| {
+                block
+                    .loops
+                    .iter()
+                    .find(|entry| entry.back_edge == back_edge)
+            })
+            .map(|entry| entry.backedges)
+        else {
+            return Ok(false);
+        };
+        if count < u64::from(self.hot_loop_threshold) {
+            return Ok(false);
+        }
+        let Some(site) = self.frames.get(frame).and_then(|entry| {
+            entry
+                .sites
+                .iter()
+                .find(|site| site.back_edge == back_edge && !site.iterator)
+                .copied()
+        }) else {
+            return Ok(false);
+        };
+        let (chunk, path) = {
+            let entry = &self.frames[frame];
+            (entry.chunk.clone(), entry.path.clone())
+        };
+        let key = block_key(&chunk, &path);
+        if !self.osr_blocks.contains_key(&key) {
+            let program = match self.block_of(&chunk, &path) {
+                Ok(block) => match compile_block(block, &chunk.constants) {
+                    Ok(mut program) => {
+                        program.set_max_iterations(self.max_iterations);
+                        program.set_max_steps(self.max_steps);
+                        Some(program)
+                    }
+                    Err(_) => None,
+                },
+                Err(_) => None,
+            };
+            self.osr_blocks.insert(
+                key,
+                OsrBlockCache {
+                    _chunk: chunk.clone(),
+                    program,
+                    rejected_sites: HashSet::new(),
+                },
+            );
+        }
+        let site_key = (site.top, back_edge);
+        let names = {
+            let Some(cache) = self.osr_blocks.get(&key) else {
+                return Ok(false);
+            };
+            if cache.rejected_sites.contains(&site_key) {
+                return Ok(false);
+            }
+            let Some(program) = cache.program.as_ref() else {
+                return Ok(false);
+            };
+            program.variable_names().to_vec()
+        };
+        let mut bindings = Vec::new();
+        for name in &names {
+            if let Some(value) = self.get_var(name) {
+                bindings.push((name.clone(), value));
+            }
+        }
+        let mut constants: Vec<String> = names
+            .iter()
+            .filter(|name| self.constants.contains(*name))
+            .cloned()
+            .collect();
+        constants.sort();
+        constants.dedup();
+        let loop_iterations = self
+            .loops
+            .iter()
+            .filter(|entry| entry.frame == frame)
+            .map(|entry| (entry.top, entry.iterations))
+            .collect();
+        let entry = OsrEntry {
+            entry_offset: site.top,
+            bindings,
+            constants,
+            loop_iterations,
+            initial_steps: self.steps,
+        };
+        let OsrTrackedRun {
+            outcome: outcome_result,
+            steps: steps_used,
+            output: error_output,
+            output_full: native_output_full,
+            entered,
+            bindings: error_bindings,
+            constants: error_constants,
+        } = {
+            let Some(cache) = self.osr_blocks.get(&key) else {
+                return Ok(false);
+            };
+            let Some(program) = cache.program.as_ref() else {
+                return Ok(false);
+            };
+            program.run_osr_tracked_with_output(&entry, self.output_bytes, self.output_full)
+        };
+        let outcome = match outcome_result {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let error = match error {
+                    JitError::OsrUnsupported(_) => {
+                        self.osr_rejections += 1;
+                        if let Some(cache) = self.osr_blocks.get_mut(&key) {
+                            cache.rejected_sites.insert(site_key);
+                        }
+                        return Ok(false);
+                    }
+                    JitError::Runtime(error) => error,
+                    JitError::Trap(TrapKind::RecursionDepthLimit {
+                        limit,
+                        called_as,
+                        span,
+                    }) => Error::Limit(
+                        format!(
+                            "Maximum call depth of {limit} reached while calling '{called_as}'"
+                        ),
+                        span.unwrap_or_else(|| self.span()),
+                    ),
+                    other => {
+                        Error::Runtime(format!("native OSR execution failed: {other}"), self.span())
+                    }
+                };
+                if entered {
+                    self.osr_entries += 1;
+                }
+                let output_bytes = self.validate_osr_output(&error_output)?;
+                self.commit_osr_output(error_output, output_bytes, native_output_full);
+                self.steps = steps_used;
+                // A caught runtime error resumes in the bytecode VM after
+                // whatever assignments and constant declarations the native
+                // run completed before faulting, matching baseline execution.
+                for (name, value) in error_bindings {
+                    self.bind(frame, &name, value);
+                }
+                self.merge_osr_constants(error_constants);
+                return Err(error);
+            }
+        };
+        match outcome {
+            OsrOutcome::Deoptimized(snapshot) => {
+                // Validate output charging and restore loop counts before
+                // mutating any observable VM state, so a rejected restore
+                // leaves counters, steps, output and frame untouched.
+                let output_bytes = self.validate_osr_output(&snapshot.output)?;
+                self.restore_osr_loop_iterations(frame, snapshot.loop_iterations)?;
+                self.osr_entries += 1;
+                self.osr_bailouts += 1;
+                self.osr_deopts.push((snapshot.offset, snapshot.reason));
+                self.steps = snapshot.steps_used;
+                self.commit_osr_output(snapshot.output, output_bytes, native_output_full);
+                for (name, value) in snapshot.bindings {
+                    self.bind(frame, &name, value);
+                }
+                self.merge_osr_constants(snapshot.constants);
+                self.stack.truncate(self.frames[frame].stack_base);
+                self.stack.extend(snapshot.stack);
+                self.frames[frame].ip = snapshot.offset as usize;
+                Ok(true)
+            }
+            OsrOutcome::Completed {
+                output,
+                bindings,
+                constants,
+                steps_used,
+            } => {
+                let output_bytes = self.validate_osr_output(&output.output)?;
+                self.osr_entries += 1;
+                self.osr_completions += 1;
+                self.steps = steps_used;
+                for (name, value) in bindings {
+                    self.bind(frame, &name, value);
+                }
+                self.merge_osr_constants(constants);
+                self.commit_osr_output(output.output, output_bytes, native_output_full);
+                let stack_base = self.frames[frame].stack_base;
+                self.stack.truncate(stack_base);
+                self.stack.push(output.value);
+                self.frames[frame].ip = self.code_len(frame);
+                self.unwind_frame()?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Re-applies the snapshot's per-loop iteration counts on deoptimization.
+    ///
+    /// The snapshot names every loop in the compiled block. A count for a loop
+    /// with no live entry is only meaningful when non-zero: active VM loops
+    /// always have an entry, while a loop that already finished was reset to
+    /// zero. If a non-zero count arrives with no live entry, recreate the entry
+    /// from the frame's own loop site instead of dropping the count; if no such
+    /// site exists, reject the restore rather than resuming with a stale cap.
+    fn restore_osr_loop_iterations(
+        &mut self,
+        frame: usize,
+        iterations: Vec<(u32, usize)>,
+    ) -> Result<()> {
+        let mut existing = Vec::new();
+        let mut missing = Vec::new();
+        for (top, count) in iterations {
+            if let Some(index) = self
+                .loops
+                .iter()
+                .rposition(|entry| entry.frame == frame && entry.top == top)
+            {
+                existing.push((index, count));
+                continue;
+            }
+            if count == 0 {
+                continue;
+            }
+            let site = self.frames.get(frame).and_then(|entry| {
+                entry
+                    .sites
+                    .iter()
+                    .find(|site| !site.iterator && site.top == top)
+                    .copied()
+            });
+            let Some(site) = site else {
+                return Err(Error::Runtime(
+                    format!(
+                        "cannot restore OSR loop iterations for loop at offset {top}: no matching loop entry"
+                    ),
+                    self.span(),
+                ));
+            };
+            missing.push((site, count));
+        }
+        for (index, count) in existing {
+            self.loops[index].iterations = count;
+        }
+        for (site, count) in missing {
+            let index = self.loop_entry(frame, site);
+            self.loops[index].iterations = count;
+        }
         Ok(())
     }
 
@@ -7239,6 +7640,114 @@ mod failing_handler_stack_tests {
             vm.stack.is_empty(),
             "the failing catch body's operand must not survive into the finally: {:?}",
             vm.stack
+        );
+    }
+}
+
+#[cfg(test)]
+mod osr_restore_tests {
+    use super::*;
+
+    #[test]
+    fn edge_restore_osr_loop_iterations_recreates_missing_entry() {
+        let chunk = Arc::new(
+            crate::bytecode::compile_source(
+                "set n to 0\nwhile n is less than 1\n    set n to n + 1\nend\nsay n\n",
+            )
+            .expect("source should compile"),
+        );
+        let mut vm = BytecodeVm::new();
+        vm.set_echo(false);
+        let frame = vm.frame_for(&chunk, Vec::new());
+        vm.frames.push(frame);
+        let site = vm.frames[0]
+            .sites
+            .iter()
+            .find(|site| !site.iterator)
+            .copied()
+            .expect("the while loop must have a loop site");
+        assert!(vm.loops.is_empty());
+        vm.restore_osr_loop_iterations(0, vec![(site.top, 3)])
+            .expect("a missing nested loop entry with a non-zero count must be recreated");
+        assert_eq!(vm.loops.len(), 1);
+        assert_eq!(vm.loops[0].frame, 0);
+        assert_eq!(vm.loops[0].top, site.top);
+        assert_eq!(vm.loops[0].iterations, 3);
+
+        let error = vm
+            .restore_osr_loop_iterations(0, vec![(9999, 2)])
+            .expect_err("an unmatched non-zero count must be rejected");
+        assert!(matches!(error, Error::Runtime(_, _)), "{error:?}");
+
+        let error = vm
+            .restore_osr_loop_iterations(0, vec![(site.top, 9), (9999, 2)])
+            .expect_err("any unmatched non-zero count must reject the whole restore");
+        assert!(matches!(error, Error::Runtime(_, _)), "{error:?}");
+        assert_eq!(
+            vm.loops[0].iterations, 3,
+            "a rejected restore must not partially apply earlier iteration counts"
+        );
+    }
+
+    #[test]
+    fn edge_osr_error_preserves_native_bindings_and_constants() {
+        let chunk = Arc::new(
+            crate::bytecode::compile_source(
+                "set i to 0\n\
+                 set total to 0\n\
+                 constant LIMIT to 20\n\
+                 while i is less than LIMIT\n\
+                     set i to i + 1\n\
+                     set total to total + 1\n\
+                     if i is equal to 2 then\n\
+                         constant FIXED to 7\n\
+                     end\n\
+                     if i is equal to 4 then\n\
+                         set LIMIT to 99\n\
+                     end\n\
+                 end\n",
+            )
+            .expect("source should compile"),
+        );
+        let mut vm = BytecodeVm::with_hot_loop_threshold(1);
+        vm.set_echo(false);
+        vm.set_osr_enabled(true);
+        let error = vm
+            .run(&chunk)
+            .expect_err("the native constant assignment must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("Cannot assign to constant 'LIMIT'"),
+            "the native runtime error must keep its baseline message: {error}"
+        );
+        assert!(
+            vm.osr_entries() >= 1,
+            "the hot loop must enter native OSR before the runtime error"
+        );
+        assert_eq!(
+            vm.osr_bailouts(),
+            0,
+            "a native runtime error must not be recorded as a deopt bailout"
+        );
+        assert_eq!(
+            vm.get_var("i"),
+            Some(Value::Number(4.0)),
+            "the increment mutated natively before the error must survive"
+        );
+        assert_eq!(
+            vm.get_var("total"),
+            Some(Value::Number(4.0)),
+            "the total mutated natively before the error must survive"
+        );
+        assert_eq!(
+            vm.get_var("FIXED"),
+            Some(Value::Number(7.0)),
+            "a constant declared natively before the error must survive"
+        );
+        assert!(
+            vm.constants.contains("FIXED"),
+            "a constant declared natively before the error must remain constant"
         );
     }
 }

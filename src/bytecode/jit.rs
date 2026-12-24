@@ -25,7 +25,8 @@ use std::fmt;
 
 use crate::bytecode::format::{Chunk, Constant, Instruction, LoopSite};
 use crate::bytecode::ir::{
-    verify_function, BlockId, IrBlock, IrFunction, IrOp, IrTerminator, LowerError, ValueId,
+    lower_block_with_stack_layout, verify_function, BlockId, IrBlock, IrFunction, IrOp,
+    IrTerminator, LowerError, ValueId,
 };
 use crate::bytecode::opcode::Opcode;
 use crate::error::{Error, Result as RedblueResult, Span};
@@ -90,6 +91,9 @@ pub enum JitError {
     Runtime(Error),
     /// A guarded trap, such as the call-depth limit.
     Trap(TrapKind),
+    /// The requested OSR entry is structurally unsupported, so the VM must
+    /// keep interpreting instead of treating it as a native fault.
+    OsrUnsupported(String),
 }
 
 impl JitError {
@@ -99,6 +103,7 @@ impl JitError {
             JitError::Runtime(error) => error.label(),
             JitError::Trap(TrapKind::RecursionDepthLimit { .. }) => "RuntimeError",
             JitError::InvalidIr(_) | JitError::UnsupportedOperation(_) => "InvalidIr",
+            JitError::OsrUnsupported(_) => "UnsupportedOsr",
             JitError::UnsupportedOpcode { .. } => "UnsupportedOpcode",
             JitError::TooLarge(_) => "TooLarge",
             JitError::UnsupportedPlatform(_) => "UnsupportedPlatform",
@@ -116,6 +121,7 @@ impl JitError {
                 format!("Maximum call depth of {limit} reached while calling '{called_as}'")
             }
             JitError::InvalidIr(message) => format!("invalid IR: {message}"),
+            JitError::OsrUnsupported(message) => format!("OSR entry unsupported: {message}"),
             JitError::UnsupportedOpcode { offset, opcode } => {
                 format!("unsupported opcode {} at offset {offset}", opcode.name())
             }
@@ -208,6 +214,102 @@ pub struct NativeOutput {
     pub stats: NativeStats,
 }
 
+/// Why a native guard gave up and handed execution back to the bytecode VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeoptReason {
+    /// An arithmetic guard saw an operand that was no longer an exact small
+    /// integer (for example a number variable reassigned to text or a float).
+    TypeMismatch { opcode: Opcode },
+    /// An integer arithmetic result left the exactly representable `±2^53`
+    /// small-integer range (or overflowed `i64`).
+    NumericRange { opcode: Opcode },
+}
+
+impl fmt::Display for DeoptReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeoptReason::TypeMismatch { opcode } => {
+                write!(formatter, "type mismatch at {}", opcode.name())
+            }
+            DeoptReason::NumericRange { opcode } => {
+                write!(formatter, "numeric range overflow at {}", opcode.name())
+            }
+        }
+    }
+}
+
+/// The state needed to enter a compiled program mid-loop.
+#[derive(Debug, Clone)]
+pub struct OsrEntry {
+    /// Bytecode offset of the loop header block to enter.
+    pub entry_offset: u32,
+    /// Current variable bindings from the bytecode VM.
+    pub bindings: Vec<(String, Value)>,
+    /// Names the VM has bound as constants, so native stores observe the same
+    /// redeclaration and assignment refusals as the bytecode VM.
+    pub constants: Vec<String>,
+    /// Current per-loop iteration counts, keyed by loop header bytecode offset.
+    pub loop_iterations: Vec<(u32, usize)>,
+    /// Steps the VM had already charged before entering native code, so native
+    /// execution continues the same step budget instead of starting from zero.
+    pub initial_steps: usize,
+}
+
+/// A complete, self-contained VM frame snapshot reconstructed at the exact
+/// instruction a native guard bailed out from.
+#[derive(Debug, Clone)]
+pub struct DeoptSnapshot {
+    /// Bytecode offset to resume at.
+    pub offset: u32,
+    /// Guard failure that caused the bailout.
+    pub reason: DeoptReason,
+    /// Variable bindings updated by the native run.
+    pub bindings: Vec<(String, Value)>,
+    /// Constant names bound before or during the native run.
+    pub constants: Vec<String>,
+    /// Operand-stack values immediately before the resumed instruction.
+    pub stack: Vec<Value>,
+    /// Per-loop iteration counts at the bailout point, keyed by loop header.
+    pub loop_iterations: Vec<(u32, usize)>,
+    /// Lines already printed natively before the bailout.
+    pub output: Vec<String>,
+    /// Counters collected before the bailout.
+    pub stats: NativeStats,
+    /// Total VM steps charged through the end of the native run (including the
+    /// VM's pre-OSR steps seeded from [`OsrEntry::initial_steps`]).
+    pub steps_used: usize,
+}
+
+/// The outcome of running a program through its OSR entry point.
+#[derive(Debug, Clone)]
+pub enum OsrOutcome {
+    /// The native run completed the block normally, with its final bindings.
+    Completed {
+        output: NativeOutput,
+        bindings: Vec<(String, Value)>,
+        /// Constant names bound before or during the native run.
+        constants: Vec<String>,
+        /// Total VM steps charged through the end of the native run (including
+        /// the VM's pre-OSR steps seeded from [`OsrEntry::initial_steps`]).
+        steps_used: usize,
+    },
+    /// A guard failed and execution must resume in the bytecode VM.
+    Deoptimized(DeoptSnapshot),
+}
+
+/// Everything a tracked OSR run reports back to the bytecode VM, including
+/// the native bindings and declared constants gathered when execution faults.
+#[derive(Debug)]
+pub(crate) struct OsrTrackedRun {
+    pub(crate) outcome: std::result::Result<OsrOutcome, JitError>,
+    pub(crate) steps: usize,
+    pub(crate) output: Vec<String>,
+    pub(crate) output_full: bool,
+    pub(crate) entered: bool,
+    pub(crate) bindings: Vec<(String, Value)>,
+    pub(crate) constants: Vec<String>,
+}
+
 /// A guarded call-depth session shared across native invocations.
 ///
 /// The guard mirrors the call-depth limit the tree-walking and bytecode VMs
@@ -296,6 +398,7 @@ pub struct NativeProgram {
     pub(crate) max_phis: usize,
     pub(crate) machine_code: Vec<u8>,
     pub(crate) spans: Option<Vec<Span>>,
+    pub(crate) stack_layout: Option<Vec<Vec<ValueId>>>,
     pub(crate) statement_offsets: BTreeSet<u32>,
     pub(crate) charge_every_instruction: bool,
     pub(crate) loop_plan: LoopPlan,
@@ -377,9 +480,30 @@ impl NativeProgram {
         self.execute(env)
     }
 
+    /// The variable names this program reads and writes.
+    pub fn variable_names(&self) -> &[String] {
+        &self.var_names
+    }
+
+    /// Loop header bytecode offsets in loop-plan index order.
+    pub fn loop_headers(&self) -> &[u32] {
+        &self.loop_plan.headers
+    }
+
     /// Runs without touching a call-depth session.
     pub fn execute(&self, env: &[(String, Value)]) -> std::result::Result<NativeOutput, JitError> {
         let mut state = RuntimeState::from_program(self)?;
+        self.seed_bindings(&mut state, env)?;
+        let mut values = vec![0i64; self.function.value_count as usize + self.max_phis];
+        let result_tag = self.execute_engine(&mut state, &mut values, 0)?;
+        self.finish_output(&mut state, result_tag)
+    }
+
+    fn seed_bindings(
+        &self,
+        state: &mut RuntimeState,
+        env: &[(String, Value)],
+    ) -> std::result::Result<(), JitError> {
         let binding_span = state.span_for_offset(0);
         for (slot, name) in self.var_names.iter().enumerate() {
             if let Some((_, value)) = env.iter().find(|(key, _)| key == name) {
@@ -390,22 +514,66 @@ impl NativeProgram {
         if let Some(error) = state.error.take() {
             return Err(JitError::Runtime(error));
         }
-        let mut values = vec![0i64; self.function.value_count as usize + self.max_phis];
-        let result_tag = match self.backend {
-            BackendKind::Portable => execute_portable(self, &mut state, &mut values)?,
+        Ok(())
+    }
+
+    fn seed_constants(&self, state: &mut RuntimeState, constants: &[String]) {
+        for (slot, name) in self.var_names.iter().enumerate() {
+            if constants.iter().any(|constant| constant == name) {
+                if let Some(flag) = state.constant_flags.get_mut(slot) {
+                    *flag = true;
+                }
+            }
+        }
+    }
+
+    fn execute_engine(
+        &self,
+        state: &mut RuntimeState,
+        values: &mut [i64],
+        entry_block: BlockId,
+    ) -> std::result::Result<i64, JitError> {
+        match self.backend {
+            BackendKind::Portable => execute_portable(self, state, values, entry_block),
             BackendKind::X86_64Native => {
                 #[cfg(all(unix, target_arch = "x86_64"))]
                 {
-                    native::execute(self, &mut state, &mut values)?
+                    native::execute(self, state, values, entry_block)
                 }
                 #[cfg(not(all(unix, target_arch = "x86_64")))]
                 {
-                    return Err(JitError::UnsupportedPlatform(
+                    let _ = (state, values, entry_block);
+                    Err(JitError::UnsupportedPlatform(
                         "native x86-64 code is not available on this target".to_string(),
-                    ));
+                    ))
                 }
             }
-        };
+        }
+    }
+
+    /// Collects every bound native variable as a Redblue value, skipping
+    /// variables the native run never touched.
+    fn osr_bindings(
+        &self,
+        state: &RuntimeState,
+        span: Span,
+    ) -> std::result::Result<Vec<(String, Value)>, JitError> {
+        let mut bindings = Vec::new();
+        for (slot, name) in self.var_names.iter().enumerate() {
+            let tag = state.var_values[slot];
+            if tag != TAG_UNBOUND {
+                let value = state.decode_value(tag, span).map_err(JitError::Runtime)?;
+                bindings.push((name.clone(), value));
+            }
+        }
+        Ok(bindings)
+    }
+
+    fn finish_output(
+        &self,
+        state: &mut RuntimeState,
+        result_tag: i64,
+    ) -> std::result::Result<NativeOutput, JitError> {
         if let Some(error) = state.error.take() {
             return Err(JitError::Runtime(error));
         }
@@ -430,6 +598,334 @@ impl NativeProgram {
             stats,
         })
     }
+
+    /// Rejects an OSR entry whose reachable region reads SSA values defined in
+    /// blocks before the entry. The native value table is zero-initialized at
+    /// OSR entry, so such a value would silently read as `Number(0)`.
+    fn validate_osr_region(
+        &self,
+        entry_block: BlockId,
+        stack_layout: &[Vec<ValueId>],
+    ) -> std::result::Result<(), JitError> {
+        let entry_offset = self
+            .function
+            .blocks
+            .get(entry_block as usize)
+            .map(|block| block.offset)
+            .ok_or_else(|| {
+                JitError::InvalidIr(format!("OSR entry block {entry_block} does not exist"))
+            })?;
+        let mut reachable = vec![false; self.function.blocks.len()];
+        let mut work = vec![entry_block];
+        while let Some(block_id) = work.pop() {
+            let Some(slot) = reachable.get_mut(block_id as usize) else {
+                return Err(JitError::InvalidIr(format!(
+                    "OSR entry region reaches missing block {block_id}"
+                )));
+            };
+            if *slot {
+                continue;
+            }
+            *slot = true;
+            let Some(block) = self.function.blocks.get(block_id as usize) else {
+                return Err(JitError::InvalidIr(format!(
+                    "OSR entry region reaches missing block {block_id}"
+                )));
+            };
+            match &block.terminator {
+                IrTerminator::Jump(target) => work.push(*target),
+                IrTerminator::Branch {
+                    if_true, if_false, ..
+                } => {
+                    work.push(*if_true);
+                    work.push(*if_false);
+                }
+                IrTerminator::Return(_) => {}
+            }
+        }
+
+        let value_count = self.function.value_count as usize;
+        let mut defined = vec![false; value_count];
+        for (index, block) in self.function.blocks.iter().enumerate() {
+            if !reachable[index] {
+                continue;
+            }
+            for phi in &block.phis {
+                let slot = defined.get_mut(phi.result as usize).ok_or_else(|| {
+                    JitError::InvalidIr(format!(
+                        "phi result {} is outside the value table",
+                        phi.result
+                    ))
+                })?;
+                *slot = true;
+            }
+            for instruction in &block.instructions {
+                if let Some(result) = instruction.result {
+                    let slot = defined.get_mut(result as usize).ok_or_else(|| {
+                        JitError::InvalidIr(format!(
+                            "instruction result {result} is outside the value table"
+                        ))
+                    })?;
+                    *slot = true;
+                }
+            }
+        }
+
+        let require = |value: ValueId, where_: &str| -> std::result::Result<(), JitError> {
+            match defined.get(value as usize) {
+                Some(true) => Ok(()),
+                Some(false) => Err(JitError::InvalidIr(format!(
+                    "OSR entry offset {entry_offset} reads SSA value {value} in {where_} \
+                     before it is defined at or after the entry block"
+                ))),
+                None => Err(JitError::InvalidIr(format!(
+                    "SSA value {value} in {where_} is outside the value table"
+                ))),
+            }
+        };
+
+        for (index, block) in self.function.blocks.iter().enumerate() {
+            if !reachable[index] {
+                continue;
+            }
+            for phi in &block.phis {
+                for &(pred, input) in &phi.inputs {
+                    if reachable.get(pred as usize).copied().unwrap_or(false) {
+                        require(input, "phi input")?;
+                    }
+                }
+            }
+            for instruction in &block.instructions {
+                match &instruction.op {
+                    IrOp::Nop
+                    | IrOp::Const(_)
+                    | IrOp::Load(_)
+                    | IrOp::DropBinding(_)
+                    | IrOp::StoreLoopVariable(_) => {}
+                    IrOp::Store { value, .. }
+                    | IrOp::DeclareConst { value, .. }
+                    | IrOp::Pop(value)
+                    | IrOp::Say(value)
+                    | IrOp::Print(value) => require(*value, "instruction operand")?,
+                    IrOp::Binary { left, right, .. } => {
+                        require(*left, "binary left operand")?;
+                        require(*right, "binary right operand")?;
+                    }
+                    IrOp::Unary { operand, .. } => require(*operand, "unary operand")?,
+                    IrOp::LoopSetup { operands, .. } => {
+                        for value in operands {
+                            require(*value, "loop setup operand")?;
+                        }
+                    }
+                }
+                if let Some(layout) = stack_layout.get(instruction.offset as usize) {
+                    for value in layout {
+                        require(*value, "operand stack")?;
+                    }
+                }
+            }
+            match &block.terminator {
+                IrTerminator::Jump(_) => {}
+                IrTerminator::Branch { condition, .. } => require(*condition, "branch condition")?,
+                IrTerminator::Return(Some(value)) => require(*value, "return value")?,
+                IrTerminator::Return(None) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Enters the compiled block at a loop header and either completes it or
+    /// returns a full deoptimization snapshot for the bytecode VM.
+    pub fn run_osr(&self, entry: &OsrEntry) -> std::result::Result<OsrOutcome, JitError> {
+        self.run_osr_tracked(entry).outcome
+    }
+
+    /// [`NativeProgram::run_osr`] that also reports the step counter, output
+    /// lines and output-cap flag after the run (or the seeded values if entry
+    /// validation failed before execution). The bytecode VM uses this to
+    /// synchronize its own step and output budgets even when native execution
+    /// returns a catchable runtime or trap error, along with any native
+    /// variable bindings and declared constants gathered before that error.
+    pub(crate) fn run_osr_tracked(&self, entry: &OsrEntry) -> OsrTrackedRun {
+        self.run_osr_tracked_with_output(entry, 0, false)
+    }
+
+    /// [`NativeProgram::run_osr_tracked`] seeded with the VM's already-emitted
+    /// output bytes and sticky overflow flag, so native `say` calls enforce the
+    /// same shared output limit as interpreted execution.
+    pub(crate) fn run_osr_tracked_with_output(
+        &self,
+        entry: &OsrEntry,
+        initial_output_bytes: usize,
+        output_full: bool,
+    ) -> OsrTrackedRun {
+        let failed = |outcome: std::result::Result<OsrOutcome, JitError>,
+                      steps: usize,
+                      output_full: bool| OsrTrackedRun {
+            outcome,
+            steps,
+            output: Vec::new(),
+            output_full,
+            entered: false,
+            bindings: Vec::new(),
+            constants: Vec::new(),
+        };
+        let block = match self
+            .function
+            .blocks
+            .iter()
+            .find(|block| block.offset == entry.entry_offset)
+        {
+            Some(block) => block,
+            None => {
+                return failed(
+                    Err(JitError::InvalidIr(format!(
+                        "OSR entry offset {} has no matching basic block",
+                        entry.entry_offset
+                    ))),
+                    entry.initial_steps,
+                    output_full,
+                )
+            }
+        };
+        if block.stack_depth != 0 || !block.phis.is_empty() {
+            return failed(
+                Err(JitError::OsrUnsupported(format!(
+                    "OSR entry offset {} requires a zero-depth block with no phis (depth {}, {} phis)",
+                    entry.entry_offset,
+                    block.stack_depth,
+                    block.phis.len()
+                ))),
+                entry.initial_steps,
+                output_full,
+            );
+        }
+        let stack_layout = match self.stack_layout.as_ref() {
+            Some(stack_layout) => stack_layout,
+            None => {
+                return failed(
+                    Err(JitError::InvalidIr(format!(
+                        "OSR entry offset {} was compiled without a stack layout",
+                        entry.entry_offset
+                    ))),
+                    entry.initial_steps,
+                    output_full,
+                )
+            }
+        };
+        if let Err(error) = self.validate_osr_region(block.id, stack_layout) {
+            return failed(Err(error), entry.initial_steps, output_full);
+        }
+        let mut state = match RuntimeState::from_program(self) {
+            Ok(state) => state,
+            Err(error) => return failed(Err(error), entry.initial_steps, output_full),
+        };
+        state.steps = entry.initial_steps;
+        state.output_bytes = initial_output_bytes;
+        state.output_full = output_full;
+        if let Err(error) = self.seed_bindings(&mut state, &entry.bindings) {
+            return OsrTrackedRun {
+                outcome: Err(error),
+                steps: state.steps,
+                output: std::mem::take(&mut state.output),
+                output_full: state.output_full,
+                entered: false,
+                bindings: Vec::new(),
+                constants: Vec::new(),
+            };
+        }
+        self.seed_constants(&mut state, &entry.constants);
+        state.osr_mode = true;
+        for (header, count) in &entry.loop_iterations {
+            if let Some(index) = self
+                .loop_plan
+                .headers
+                .iter()
+                .position(|candidate| candidate == header)
+            {
+                if let Some(slot) = state.loop_iterations.get_mut(index) {
+                    *slot = *count;
+                }
+            }
+        }
+        let mut values = vec![0i64; self.function.value_count as usize + self.max_phis];
+        let entered = true;
+        let outcome = (|| -> std::result::Result<OsrOutcome, JitError> {
+            let result_tag = self.execute_engine(&mut state, &mut values, block.id)?;
+            if let Some(request) = state.deopt.take() {
+                let stats = NativeStats {
+                    int_fast_path_hits: state.int_fast_path_hits.max(0) as u64,
+                    overflow_fallbacks: state.overflow_fallbacks.max(0) as u64,
+                    runtime_calls: state.runtime_calls.max(0) as u64,
+                };
+                let span = state.span_for_offset(request.offset);
+                let bindings = self.osr_bindings(&state, span)?;
+                let mut stack = Vec::new();
+                let layout = stack_layout.get(request.offset as usize).ok_or_else(|| {
+                    JitError::InvalidIr(format!(
+                        "deopt offset {} is outside the recorded stack layout",
+                        request.offset
+                    ))
+                })?;
+                for value_id in layout {
+                    let tag = *values.get(*value_id as usize).ok_or_else(|| {
+                        JitError::InvalidIr(format!(
+                            "deopt stack value {value_id} is outside the value table"
+                        ))
+                    })?;
+                    let value = state.decode_value(tag, span).map_err(JitError::Runtime)?;
+                    stack.push(value);
+                }
+                let loop_iterations = self
+                    .loop_plan
+                    .headers
+                    .iter()
+                    .copied()
+                    .zip(state.loop_iterations.iter().copied())
+                    .collect();
+                return Ok(OsrOutcome::Deoptimized(DeoptSnapshot {
+                    offset: request.offset,
+                    reason: request.reason,
+                    bindings,
+                    constants: state.declared_constants(),
+                    stack,
+                    loop_iterations,
+                    output: std::mem::take(&mut state.output),
+                    stats,
+                    steps_used: state.steps,
+                }));
+            }
+            let span = state.span_for_offset(state.return_offset.unwrap_or(0));
+            let bindings = self.osr_bindings(&state, span)?;
+            let output = self.finish_output(&mut state, result_tag)?;
+            let constants = state.declared_constants();
+            Ok(OsrOutcome::Completed {
+                output,
+                bindings,
+                constants,
+                steps_used: state.steps,
+            })
+        })();
+        let (outcome, bindings, constants) = match outcome {
+            Ok(outcome) => (Ok(outcome), Vec::new(), Vec::new()),
+            Err(error) => {
+                let span = state.span_for_offset(state.return_offset.unwrap_or(0));
+                match self.osr_bindings(&state, span) {
+                    Ok(bindings) => (Err(error), bindings, state.declared_constants()),
+                    Err(binding_error) => (Err(binding_error), Vec::new(), Vec::new()),
+                }
+            }
+        };
+        OsrTrackedRun {
+            outcome,
+            steps: state.steps,
+            output: std::mem::take(&mut state.output),
+            output_full: state.output_full,
+            entered,
+            bindings,
+            constants,
+        }
+    }
 }
 
 /// Compiles the program's `main` block through the verified IR lowerer and the
@@ -444,21 +940,39 @@ pub fn compile_chunk_with_backend(
     chunk: &Chunk,
     backend: BackendKind,
 ) -> std::result::Result<NativeProgram, JitError> {
-    let function = crate::bytecode::ir::lower_block(&chunk.main, &chunk.constants)?;
-    let spans: Vec<Span> = chunk
-        .main
+    compile_block_with_backend(&chunk.main, &chunk.constants, backend)
+}
+
+/// Compiles one bytecode block with the default backend for this target,
+/// keeping its source lines and loop metadata for OSR and error spans.
+pub fn compile_block(
+    block: &crate::bytecode::format::Block,
+    constants: &[Constant],
+) -> std::result::Result<NativeProgram, JitError> {
+    compile_block_with_backend(block, constants, default_backend())
+}
+
+/// Compiles one bytecode block with an explicitly selected backend.
+pub fn compile_block_with_backend(
+    block: &crate::bytecode::format::Block,
+    constants: &[Constant],
+    backend: BackendKind,
+) -> std::result::Result<NativeProgram, JitError> {
+    let (function, stack_layout) = lower_block_with_stack_layout(block, constants)?;
+    let spans: Vec<Span> = block
         .code
         .iter()
         .map(|instruction| Span::new(instruction.line as usize, 1))
         .collect();
-    let loop_sites = crate::bytecode::format::loop_sites(&chunk.main);
+    let loop_sites = crate::bytecode::format::loop_sites(block);
     compile_internal(
         &function,
-        &chunk.constants,
+        constants,
         backend,
         Some(spans),
-        Some(&chunk.main.code),
+        Some(&block.code),
         Some(&loop_sites),
+        Some(stack_layout),
     )
 }
 
@@ -488,7 +1002,7 @@ pub fn compile_function_with_backend(
     constants: &[Constant],
     backend: BackendKind,
 ) -> std::result::Result<NativeProgram, JitError> {
-    compile_internal(function, constants, backend, None, None, None)
+    compile_internal(function, constants, backend, None, None, None, None)
 }
 
 fn compile_internal(
@@ -498,6 +1012,7 @@ fn compile_internal(
     spans: Option<Vec<Span>>,
     source: Option<&[Instruction]>,
     source_sites: Option<&[LoopSite]>,
+    stack_layout: Option<Vec<Vec<ValueId>>>,
 ) -> std::result::Result<NativeProgram, JitError> {
     let prepared = prepare(function, constants, source, source_sites)?;
     let max_steps = crate::interpreter::resolve_max_steps();
@@ -512,6 +1027,7 @@ fn compile_internal(
             max_phis: prepared.max_phis,
             machine_code: Vec::new(),
             spans,
+            stack_layout,
             statement_offsets: prepared.statement_offsets,
             charge_every_instruction: prepared.charge_every_instruction,
             loop_plan: prepared.loop_plan,
@@ -533,6 +1049,7 @@ fn compile_internal(
                     max_phis: prepared.max_phis,
                     machine_code,
                     spans,
+                    stack_layout,
                     statement_offsets: prepared.statement_offsets,
                     charge_every_instruction: prepared.charge_every_instruction,
                     loop_plan: prepared.loop_plan,
@@ -580,6 +1097,8 @@ enum EdgeKind {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LoopPlan {
     kinds: Vec<LoopKind>,
+    /// Header bytecode offset for each loop index in `kinds`.
+    headers: Vec<u32>,
     /// Headers charged on every block entry (post-test `repeat ... until`).
     entry_turns: BTreeMap<BlockId, usize>,
     /// Branch blocks charged on their truthy edge (`while` conditions).
@@ -1013,6 +1532,7 @@ fn add_loop(
 ) {
     let index = plan.kinds.len();
     plan.kinds.push(kind);
+    plan.headers.push(function.blocks[header as usize].offset);
     match kind {
         LoopKind::While => {
             plan.true_turns.insert(header, index);
@@ -1068,6 +1588,26 @@ fn binary_op_id(opcode: Opcode) -> Option<u32> {
         Opcode::And => 11,
         Opcode::Or => 12,
         Opcode::In => 13,
+        _ => return None,
+    })
+}
+
+fn binary_opcode_from_id(id: u32) -> Option<Opcode> {
+    Some(match id {
+        0 => Opcode::Add,
+        1 => Opcode::Sub,
+        2 => Opcode::Mul,
+        3 => Opcode::Div,
+        4 => Opcode::Mod,
+        5 => Opcode::Equal,
+        6 => Opcode::NotEqual,
+        7 => Opcode::Less,
+        8 => Opcode::LessEqual,
+        9 => Opcode::Greater,
+        10 => Opcode::GreaterEqual,
+        11 => Opcode::And,
+        12 => Opcode::Or,
+        13 => Opcode::In,
         _ => return None,
     })
 }
@@ -1142,6 +1682,8 @@ struct RuntimeState {
     error: Option<Error>,
     trap: Option<TrapKind>,
     output: Vec<String>,
+    output_bytes: usize,
+    output_full: bool,
     boxes: Vec<BoxedValue>,
     constants: Vec<i64>,
     var_names: Vec<String>,
@@ -1154,6 +1696,14 @@ struct RuntimeState {
     loop_kinds: Vec<&'static str>,
     return_offset: Option<u32>,
     spans: Option<Vec<Span>>,
+    osr_mode: bool,
+    deopt: Option<DeoptRequest>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DeoptRequest {
+    offset: u32,
+    reason: DeoptReason,
 }
 
 impl RuntimeState {
@@ -1166,6 +1716,8 @@ impl RuntimeState {
             error: None,
             trap: None,
             output: Vec::new(),
+            output_bytes: 0,
+            output_full: false,
             boxes: Vec::new(),
             constants: Vec::with_capacity(program.constants.len()),
             var_names: program.var_names.clone(),
@@ -1183,6 +1735,8 @@ impl RuntimeState {
                 .collect(),
             return_offset: None,
             spans: program.spans.clone(),
+            osr_mode: false,
+            deopt: None,
         };
         let constant_span = state.span_for_offset(0);
         for constant in &program.constants {
@@ -1206,6 +1760,15 @@ impl RuntimeState {
         Ok(state)
     }
 
+    fn declared_constants(&self) -> Vec<String> {
+        self.var_names
+            .iter()
+            .enumerate()
+            .filter(|(slot, _)| self.constant_flags.get(*slot).copied().unwrap_or(false))
+            .map(|(_, name)| name.clone())
+            .collect()
+    }
+
     fn set_error(&mut self, error: Error) {
         if self.error.is_none() {
             self.error = Some(error);
@@ -1225,6 +1788,15 @@ impl RuntimeState {
 
     fn runtime_error(&mut self, span: Span, message: impl Into<String>) {
         self.set_error(Error::Runtime(message.into(), span));
+    }
+
+    fn request_deopt(&mut self, offset: u32, reason: DeoptReason) {
+        if self.deopt.is_none() {
+            self.deopt = Some(DeoptRequest { offset, reason });
+        }
+        if self.error.is_none() {
+            self.error_flag = 1;
+        }
     }
 
     fn tag_value_at(&mut self, value: Value, span: Span) -> i64 {
@@ -1305,6 +1877,28 @@ fn binary_runtime(state: &mut RuntimeState, op_id: u32, left: i64, right: i64, s
     }
 }
 
+fn binary_guarded_runtime(
+    state: &mut RuntimeState,
+    op_id: u32,
+    left: i64,
+    right: i64,
+    offset: u32,
+    span: Span,
+) -> i64 {
+    if state.osr_mode && matches!(op_id, 0..=2) {
+        let opcode = binary_opcode_from_id(op_id).unwrap_or(Opcode::Add);
+        let both_ints = inline_int(left).is_some() && inline_int(right).is_some();
+        let reason = if both_ints {
+            DeoptReason::NumericRange { opcode }
+        } else {
+            DeoptReason::TypeMismatch { opcode }
+        };
+        state.request_deopt(offset, reason);
+        return 0;
+    }
+    binary_runtime(state, op_id, left, right, span)
+}
+
 fn unary_runtime(state: &mut RuntimeState, op_id: u32, operand: i64, span: Span) -> i64 {
     state.runtime_calls += 1;
     let Some(op) = unary_op_from_id(op_id) else {
@@ -1340,7 +1934,22 @@ fn truthy_runtime(state: &mut RuntimeState, value: i64, span: Span) -> i64 {
 fn say_runtime(state: &mut RuntimeState, value: i64, span: Span) -> i64 {
     match state.decode_value(value, span) {
         Ok(value) => {
-            state.output.push(value.to_string());
+            let line = value.to_string();
+            let limit = crate::wasm::MAX_OUTPUT_BYTES;
+            let needed = line.len().saturating_add(1);
+            if state.output_full || state.output_bytes.saturating_add(needed) > limit {
+                state.output_full = true;
+                state.set_error(Error::Limit(
+                    format!(
+                        "Output past the limit of {limit} bytes: this program said more than the \
+                         interpreter will hold"
+                    ),
+                    span,
+                ));
+                return 0;
+            }
+            state.output_bytes += needed;
+            state.output.push(line);
             0
         }
         Err(error) => {
@@ -1433,21 +2042,41 @@ fn loop_reset_runtime(state: &mut RuntimeState, index: u32) -> i64 {
     0
 }
 
-fn portable_binary(state: &mut RuntimeState, op_id: u32, left: i64, right: i64, span: Span) -> i64 {
+fn portable_binary(
+    state: &mut RuntimeState,
+    op_id: u32,
+    left: i64,
+    right: i64,
+    offset: u32,
+    span: Span,
+) -> i64 {
     if matches!(op_id, 0..=2) {
-        if let (Some(left_int), Some(right_int)) = (inline_int(left), inline_int(right)) {
-            let result = match op_id {
-                0 => left_int.checked_add(right_int),
-                1 => left_int.checked_sub(right_int),
-                _ => left_int.checked_mul(right_int),
-            };
-            if let Some(result) =
-                result.filter(|value| (MIN_SAFE_INT..=MAX_SAFE_INT).contains(value))
-            {
-                state.int_fast_path_hits += 1;
-                return encode_int(result);
+        let both_ints = inline_int(left).is_some() && inline_int(right).is_some();
+        if both_ints {
+            if let (Some(left_int), Some(right_int)) = (inline_int(left), inline_int(right)) {
+                let result = match op_id {
+                    0 => left_int.checked_add(right_int),
+                    1 => left_int.checked_sub(right_int),
+                    _ => left_int.checked_mul(right_int),
+                };
+                if let Some(result) =
+                    result.filter(|value| (MIN_SAFE_INT..=MAX_SAFE_INT).contains(value))
+                {
+                    state.int_fast_path_hits += 1;
+                    return encode_int(result);
+                }
+                state.overflow_fallbacks += 1;
             }
-            state.overflow_fallbacks += 1;
+        }
+        if state.osr_mode {
+            let opcode = binary_opcode_from_id(op_id).unwrap_or(Opcode::Add);
+            let reason = if both_ints {
+                DeoptReason::NumericRange { opcode }
+            } else {
+                DeoptReason::TypeMismatch { opcode }
+            };
+            state.request_deopt(offset, reason);
+            return 0;
         }
     }
     binary_runtime(state, op_id, left, right, span)
@@ -1503,9 +2132,10 @@ fn execute_portable(
     program: &NativeProgram,
     state: &mut RuntimeState,
     values: &mut [i64],
+    entry_block: BlockId,
 ) -> std::result::Result<i64, JitError> {
     let function = &program.function;
-    let mut current_block: BlockId = 0;
+    let mut current_block: BlockId = entry_block;
     loop {
         let block: &IrBlock = function.blocks.get(current_block as usize).ok_or_else(|| {
             JitError::InvalidIr(format!("execution jumped to missing block {current_block}"))
@@ -1585,6 +2215,7 @@ fn execute_portable(
                         op_id,
                         values[*left as usize],
                         values[*right as usize],
+                        instruction.offset,
                         span,
                     );
                     if state.error_flag != 0 {
@@ -1829,12 +2460,14 @@ mod native {
         }
     }
 
-    type JitFn = unsafe extern "C" fn(*mut i64, *mut i64, *const i64, *mut RuntimeState) -> i64;
+    type JitFn =
+        unsafe extern "C" fn(*mut i64, *mut i64, *const i64, *mut RuntimeState, i64) -> i64;
 
     pub(crate) fn execute(
         program: &NativeProgram,
         state: &mut RuntimeState,
         values: &mut [i64],
+        entry_block: BlockId,
     ) -> std::result::Result<i64, JitError> {
         let executable = program.executable.as_ref().ok_or_else(|| {
             JitError::InvalidIr("native program has no executable memory".to_string())
@@ -1847,7 +2480,15 @@ mod native {
         // SAFETY: all four pointers stay valid for the duration of the call;
         // `values` and `state.var_values`/`constants` are not resized, and the
         // generated code only reads/writes them through these pointers.
-        let result = unsafe { function(values_ptr, vars_ptr, constants_ptr, state_ptr) };
+        let result = unsafe {
+            function(
+                values_ptr,
+                vars_ptr,
+                constants_ptr,
+                state_ptr,
+                i64::from(entry_block),
+            )
+        };
         Ok(result)
     }
 
@@ -1887,6 +2528,18 @@ mod native {
     ) -> i64 {
         ffi_guard(ctx, offset, |state, span| {
             binary_runtime(state, op_id, left, right, span)
+        })
+    }
+
+    extern "C" fn rt_binary_guarded(
+        op_id: u32,
+        left: i64,
+        right: i64,
+        offset: u32,
+        ctx: *mut RuntimeState,
+    ) -> i64 {
+        ffi_guard(ctx, offset, |state, span| {
+            binary_guarded_runtime(state, op_id, left, right, offset, span)
         })
     }
 
@@ -2228,6 +2881,14 @@ mod native {
         emitter.mov_rr(R14, RDX);
         emitter.mov_rr(R15, RCX);
 
+        // OSR entry: the fifth ABI argument (r8) selects the basic block to
+        // enter. Normal execution passes 0 and falls through to block 0.
+        for (index, label) in block_labels.iter().enumerate().skip(1) {
+            emitter.cmp_ri32(R8, index as i32);
+            emitter.jcc_label(0x84, *label); // je
+        }
+        emitter.jmp_label(block_labels[0]);
+
         for (index, block) in function.blocks.iter().enumerate() {
             emitter.bind(block_labels[index]);
             if let Some(&loop_index) = prepared.loop_plan.entry_turns.get(&block.id) {
@@ -2497,7 +3158,7 @@ mod native {
                     emitter.mov_rm(RBX, (*right as i32) * 8, RDX);
                     emitter.mov_ri(RCX, offset as i64);
                     emitter.mov_rr(R8, R15);
-                    emitter.call_abs(rt_binary as *const () as usize);
+                    emitter.call_abs(rt_binary_guarded as *const () as usize);
                     emitter.bind(done);
                     emit_error_check(emitter, error_label);
                 } else {
@@ -2581,3 +3242,81 @@ mod native {
 
 #[cfg(all(unix, target_arch = "x86_64"))]
 use native::ExecutableMemory;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::ir::IrInstruction;
+
+    #[test]
+    fn edge_osr_region_rejects_value_defined_before_entry_block() {
+        let constants = vec![Constant::Number(5.0), Constant::Number(1.0)];
+        let function = IrFunction {
+            name: "main".to_string(),
+            value_count: 3,
+            blocks: vec![
+                IrBlock {
+                    id: 0,
+                    offset: 0,
+                    stack_depth: 0,
+                    phis: Vec::new(),
+                    instructions: vec![
+                        IrInstruction {
+                            offset: 0,
+                            result: Some(0),
+                            op: IrOp::Const(0),
+                        },
+                        IrInstruction {
+                            offset: 1,
+                            result: Some(1),
+                            op: IrOp::Const(1),
+                        },
+                    ],
+                    terminator: IrTerminator::Jump(1),
+                },
+                IrBlock {
+                    id: 1,
+                    offset: 2,
+                    stack_depth: 0,
+                    phis: Vec::new(),
+                    instructions: vec![IrInstruction {
+                        offset: 2,
+                        result: Some(2),
+                        op: IrOp::Binary {
+                            opcode: Opcode::Add,
+                            left: 0,
+                            right: 1,
+                        },
+                    }],
+                    terminator: IrTerminator::Return(Some(2)),
+                },
+            ],
+        };
+        let stack_layout = vec![Vec::new(), Vec::new(), vec![0, 1], vec![2]];
+        let program = compile_internal(
+            &function,
+            &constants,
+            BackendKind::Portable,
+            None,
+            None,
+            None,
+            Some(stack_layout),
+        )
+        .expect("the control-flow graph must compile");
+        let entry = OsrEntry {
+            entry_offset: 2,
+            bindings: Vec::new(),
+            constants: Vec::new(),
+            loop_iterations: Vec::new(),
+            initial_steps: 0,
+        };
+        let error = program
+            .run_osr(&entry)
+            .expect_err("a value defined before the OSR entry must not read as zero");
+        assert!(
+            matches!(error, JitError::InvalidIr(_)),
+            "cross-block value reuse must reject the OSR entry: {error:?}"
+        );
+        assert_eq!(error.label(), "InvalidIr");
+    }
+}
