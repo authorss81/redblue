@@ -32,6 +32,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | **178** | *Cranelift Native JIT Machine Codegen*| Full native execution of hot loops & functions | *Pending S17* | *Pending S17* | Target: $\ge 15.0\times$ | Target: $+93.3\%$ | Fixed-point bootstrap identical |
 | **189** | *Contiguous In-Place Matrix Kernels (AVX2 + scalar fallback)* | Elementwise `matrix.add`/`scale` at 1M, 100k and 1k elements; tiny `matrix.matmul` | 1M: add 787.686 µs, scale 510.475 µs; 100k: add 49.923 µs, scale 20.163 µs | 1M: add 542.68 µs, scale 272.0 µs; 100k: add 17.282 µs, scale 13.783 µs | **$1.45\times$ add / $1.88\times$ scale (1M); $2.89\times$ / $1.46\times$ (100k); $2.85\times$ / $2.55\times$ (1k); dot $1.18\text{–}3.07\times$ at ≤4x4** | add **+31.1%**, scale **+46.7%** at 1M; large dot kept on `ndarray` (dense kernel was $0.236\times$) | Same scalar answers within `1e-12`; NaN/empty/overflow/malformed tests green; large matmul unchanged on matrixmultiply dgemm |
 | **191** | *Hot-Loop Profiling Counters & Verified SSA/IR Lowering Skeleton* | 300,000-iteration `while` loop through `BytecodeVm` (debug build, same machine) | 2.827 s (**same post-phase build with profiling disabled — profiling baseline, not a pre-change build**) | 2.837 s counters on / 2.843 s with one lowering | **Not a speedup — overhead vs same-build profiling-off baseline: $0.997\times$ / $0.995\times$** | counters **−0.35%**, with lowering **−0.55%** (overhead); off mode 0.00% | Observable output (`total`) unchanged; `loop_sites`/lowering verified before return; profiling-off mode skips all counter work |
+| **207** | *Per-Package Capability Scope Fast Path* | 500,000 plain function calls through `rb run` (debug build, same machine) | 2.96 s (5-run median) | 2.88 s (5-run median) | **$1.028\times$** | **+2.7% faster** | Output `500000` unchanged; bytecode/codegen untouched; `cargo test --lib` 1009 passed; capability/package/registry suites green |
 
 ### 2b. Representation Size Ladder (memory, not wall-clock)
 
@@ -754,3 +755,32 @@ When executing any optimization phase, the agent must adhere to the following pr
   `with_hot_loop_profiling(true)` (threshold 1), and prints the medians plus
   overhead percentages. Run it with
   `cargo run --example phase_191_hot_loop_overhead`.
+
+---
+
+### Phase 207: Per-Package Capability Scope Fast Path
+* **Optimization Mechanism**: `src/capability.rs` replaces the per-scope
+  `PackageCapability` push (String + `Vec<Capability>` allocation, thread-local
+  `RefCell` write, and drop-time `retain` scan) on the ambient function-call hot
+  path. `enter_function_package(None)` returns `Option<PackageGuard>::None`
+  without touching the stack when no outer package scope is active; scopes store
+  capabilities as a five-bit mask and ambient scopes borrow the static
+  `"program"` name, so no capability list is allocated per scope. Live guards
+  invalidated by `reset_package_scopes()` now fail closed instead of exposing
+  ambient authority.
+* **Hardware**: Intel(R) Xeon(R) 6975P-C (4 vCPU visible), Linux 7.0.0-1021-aws,
+  x86_64, `rustc 1.100.1`, debug profile.
+* **Same-machine back-to-back control**: 500,000 calls to a plain `add_one(x)`
+  function in a `while` loop (`rb run /tmp/opencode/cap_bench.rb`, debug binary,
+  before and after on the same machine):
+  * Before (5 runs): `2.96, 2.96, 2.97, 3.04, 2.96 s` → median `2.96 s`
+  * After (5 runs): `2.95, 2.99, 2.88, 2.86, 2.88 s` → median `2.88 s`
+  * Speedup: $2.96 / 2.88 = 1.028\times$ (+2.7% faster)
+* **Bytecode fixed point**: the change is runtime-only in `src/capability.rs`
+  (plus passing the existing guard type through the interpreter/VM), so codegen
+  and serialized `.rbc` bytes are unchanged.
+* **Semantic Invariant**: output `500000` is identical before and after; new
+  unit tests cover the empty-stack fast path, ambient shadowing inside a
+  package scope, and fail-closed invalidation across reset; `cargo test --lib`
+  (1009 passed), `remote_registry_test` (32 passed) and `package_security_test`
+  (5 passed) are green.

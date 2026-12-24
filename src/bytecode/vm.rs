@@ -5672,7 +5672,7 @@ impl BytecodeVm {
         // The package scope travels with the frame: a call only pushes a frame
         // here and the body runs later in `drive`, so a guard held in a local
         // would be dropped before the first instruction of the body.
-        new_frame.package_guard = Some(crate::capability::enter_function_package(package.as_ref()));
+        new_frame.package_guard = crate::capability::enter_function_package(package.as_ref());
         if function.has_cache() {
             new_frame.cache = Some((function.clone(), args.to_vec()));
         }
@@ -6503,8 +6503,9 @@ impl BytecodeVm {
                 let (compiled, functions, program) = self.compile_module(&path, self.span())?;
                 let module_package = self.pins.module_package(&name)?;
                 let allowed = module_package
-                    .map(|package| package.allowed)
-                    .unwrap_or_else(crate::capability::Capability::all);
+                    .as_ref()
+                    .map(|package| package.allowed.as_slice())
+                    .unwrap_or(crate::capability::Capability::ALL);
                 let _module_package_guard = crate::capability::enter_package(name.clone(), allowed);
                 let chunk = Arc::new(compiled);
                 self.record_chunk_invocation(&chunk);

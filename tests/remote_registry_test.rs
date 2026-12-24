@@ -307,9 +307,11 @@ fn manifest_payload(
         sha256,
         url,
         TEST_PUBLISHER,
-        manifest_sha256,
-        manifest_digest.as_deref(),
-        manifest_url,
+        redblue::registry::ProvenanceManifest {
+            sha256: manifest_sha256,
+            digest: manifest_digest.as_deref(),
+            url: manifest_url,
+        },
     )
 }
 
@@ -1200,74 +1202,49 @@ fn edge_inline_manifest_checksum_mismatch_is_refused_before_caching() {
 }
 
 #[test]
-fn edge_offline_manifest_without_index_pin_is_refused_when_tampered() {
-    let dir = scratch("offline-manifest-no-pin-tamper");
+fn edge_inline_manifest_without_digest_pin_is_refused_before_caching() {
+    let dir = scratch("inline-manifest-no-pin");
     write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
     let artifact_digest = redblue::manifest::content_digest(FOO_SOURCE.as_bytes());
-    let proof = provenance_fields("Foo", "1.0.0", "/Foo-1.0.0.rb", &artifact_digest);
-    let index = format!(
-        "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{artifact_digest}\",\"manifest_url\":\"/Foo.manifest\",{proof}}}]}}"
+    let manifest_json = MODULE_MANIFEST.replace('\n', "\\n");
+    let proof = provenance_fields_with_manifest(
+        "Foo",
+        "1.0.0",
+        "/Foo-1.0.0.rb",
+        &artifact_digest,
+        Some(MODULE_MANIFEST),
+        None,
+        None,
     );
-    let mut server = TestServer::start(move |request| match request.path.as_str() {
+    let index = format!(
+        "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{artifact_digest}\",\"manifest\":\"{manifest_json}\",{proof}}}]}}"
+    );
+    let server = TestServer::start(move |request| match request.path.as_str() {
         "/index/fo/o/foo.json" => Reply::ok(index.clone()),
-        "/Foo.manifest" => Reply::ok(MODULE_MANIFEST.as_bytes()),
         "/Foo-1.0.0.rb" => Reply::ok(FOO_SOURCE.as_bytes()),
         _ => Reply::status(404, "Not Found"),
     });
-    let online = run_in(&dir, &[], &["install", "Foo", "--registry", &server.url]);
+    let output = run_in(&dir, &[], &["install", "Foo", "--registry", &server.url]);
     assert!(
-        online.status.success(),
-        "initial online install failed: {}",
-        stderr(&online)
+        !output.status.success(),
+        "an inline manifest without manifest_sha256 must be refused"
     );
-    let lock = fs::read_to_string(dir.join("redblue.lock")).unwrap();
-    let module_digest = lock
-        .lines()
-        .find(|line| line.starts_with("module Foo "))
-        .and_then(|line| line.split_whitespace().last())
-        .expect("online install should lock Foo with a digest");
-    let module_hex = module_digest
-        .strip_prefix("sha256:")
-        .expect("locked digest should be sha256-prefixed");
-    let cached_manifest = dir.join("cache").join(module_hex).join("redblue.manifest");
-    assert_eq!(
-        fs::read(&cached_manifest).unwrap(),
-        MODULE_MANIFEST.as_bytes(),
-        "online hydrate should cache the manifest"
-    );
-
-    let tampered = "name Foo\nversion 1.0.0\n\n";
-    fs::write(&cached_manifest, tampered).unwrap();
-
-    let manifest_url = format!("{}/Foo.manifest", server.url);
-    let http_hex = redblue::manifest::content_digest(manifest_url.as_bytes());
-    let http_hex = http_hex.strip_prefix("sha256:").unwrap();
-    fs::remove_file(dir.join("cache/http").join(format!("{http_hex}.body")))
-        .expect("cached HTTP manifest body should be removable");
-    let _ = fs::remove_file(dir.join("cache/http").join(format!("{http_hex}.etag")));
-    fs::remove_dir_all(dir.join("modules")).unwrap();
-    fs::remove_file(dir.join("redblue.lock")).unwrap();
-    server.stop();
-
-    let offline = run_in(
-        &dir,
-        &[],
-        &["install", "Foo", "--registry", &server.url, "--offline"],
+    let err = stderr(&output);
+    assert!(
+        err.contains("inline manifest") && err.contains("manifest_sha256") && err.contains("Foo"),
+        "an unpinned inline manifest should be a named refusal, got:\n{err}"
     );
     assert!(
-        !offline.status.success(),
-        "an offline install must refuse a tampered content-cache manifest even without an index pin"
+        files_under(&dir.join("cache")).is_empty(),
+        "refusing an unpinned inline manifest must leave no cache entry: {:?}",
+        files_under(&dir.join("cache"))
     );
-    let err = stderr(&offline);
     assert!(
-        err.contains("integrity") && err.contains("manifest") && err.contains("Foo"),
-        "a content-cache manifest that breaks the directory content address should be a \
-         named integrity error, got:\n{err}"
-    );
-    assert_eq!(
-        fs::read(&cached_manifest).unwrap(),
-        tampered.as_bytes(),
-        "a refused offline install must leave the tampered cache manifest untouched"
+        !server
+            .requests()
+            .iter()
+            .any(|request| request.path == "/Foo-1.0.0.rb"),
+        "the artifact must not be fetched when the inline manifest has no digest pin"
     );
     assert!(!dir.join("redblue.lock").exists());
     assert!(!dir.join("modules").exists());
@@ -1346,6 +1323,37 @@ fn edge_index_noncanonical_module_path_is_refused() {
         assert!(!dir.join("redblue.lock").exists());
         assert!(!dir.join("modules").exists());
     }
+}
+
+#[test]
+fn edge_mixed_case_package_installs_through_differently_cased_request() {
+    let dir = scratch("mixed-case-request");
+    write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/index/fo/o/foo.json" => Reply::ok(index_json(
+            "Foo",
+            "1.0.0",
+            "/Foo-1.0.0.rb",
+            FOO_SOURCE.as_bytes(),
+        )),
+        "/Foo-1.0.0.rb" => Reply::ok(FOO_SOURCE.as_bytes()),
+        _ => Reply::status(404, "Not Found"),
+    });
+    let output = run_in(&dir, &[], &["install", "foo", "--registry", &server.url]);
+    assert!(
+        output.status.success(),
+        "a mixed-case package requested in lowercase must verify canonical provenance: {}",
+        stderr(&output)
+    );
+    let lock = fs::read_to_string(dir.join("redblue.lock")).unwrap();
+    assert!(
+        lock.contains("module foo 1.0.0 modules/Foo/1.0.0/Foo.rb"),
+        "the lock should record the canonical published module path, got:\n{lock}"
+    );
+    assert_eq!(
+        fs::read(dir.join("modules/Foo/1.0.0/Foo.rb")).unwrap(),
+        FOO_SOURCE.as_bytes()
+    );
 }
 
 #[test]
@@ -1603,4 +1611,153 @@ fn edge_index_entry_top_level_type_is_not_a_provenance_algorithm() {
         "an entry with a top-level type field and valid flattened provenance must pass: {}",
         stderr(&output)
     );
+}
+
+#[test]
+fn edge_untrusted_provenance_signing_key_is_refused_before_caching() {
+    let dir = scratch("untrusted-provenance-key");
+    write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+    let digest = redblue::manifest::content_digest(FOO_SOURCE.as_bytes());
+    let attacker = signing_key_for(ATTACKER_SIGNING_SEED);
+    let proof = provenance_fields_signed_by(&attacker, "Foo", "1.0.0", "/Foo-1.0.0.rb", &digest);
+    let index = format!(
+        "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{digest}\",{proof}}}]}}"
+    );
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        "/index/fo/o/foo.json" => Reply::ok(index.clone()),
+        "/Foo-1.0.0.rb" => Reply::ok(FOO_SOURCE.as_bytes()),
+        _ => Reply::status(404, "Not Found"),
+    });
+    let output = run_in(&dir, &[], &["install", "Foo", "--registry", &server.url]);
+    assert!(
+        !output.status.success(),
+        "an entry signed by an untrusted key must be refused"
+    );
+    let err = stderr(&output);
+    let lower = err.to_ascii_lowercase();
+    assert!(
+        lower.contains("integrity")
+            && lower.contains("provenance")
+            && lower.contains("trusted")
+            && err.contains("Foo"),
+        "an untrusted key should name integrity, provenance, trusted keys, and the package, \
+         got:\n{err}"
+    );
+    assert!(
+        files_under(&dir.join("cache")).is_empty(),
+        "refusing an untrusted key must leave no cache entry: {:?}",
+        files_under(&dir.join("cache"))
+    );
+    assert!(!dir.join("redblue.lock").exists());
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|request| request.path == "/Foo-1.0.0.rb"),
+        "the artifact must not be fetched for an untrusted signing key"
+    );
+}
+
+#[test]
+fn edge_signed_manifest_url_tampering_breaks_provenance() {
+    let dir = scratch("tampered-manifest-url-provenance");
+    write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+    let digest = redblue::manifest::content_digest(FOO_SOURCE.as_bytes());
+    let manifest_digest = redblue::manifest::content_digest(MODULE_MANIFEST.as_bytes());
+    let proof = provenance_fields_with_manifest(
+        "Foo",
+        "1.0.0",
+        "/Foo-1.0.0.rb",
+        &digest,
+        None,
+        Some("/Foo.manifest"),
+        Some(&manifest_digest),
+    );
+    let index = format!(
+        "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{digest}\",\"manifest_url\":\"/Other.manifest\",\"manifest_sha256\":\"{manifest_digest}\",{proof}}}]}}"
+    );
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        "/index/fo/o/foo.json" => Reply::ok(index.clone()),
+        "/Foo.manifest" | "/Other.manifest" => Reply::ok(MODULE_MANIFEST.as_bytes()),
+        "/Foo-1.0.0.rb" => Reply::ok(FOO_SOURCE.as_bytes()),
+        _ => Reply::status(404, "Not Found"),
+    });
+    let output = run_in(&dir, &[], &["install", "Foo", "--registry", &server.url]);
+    assert!(
+        !output.status.success(),
+        "rewriting manifest_url after signing must be refused"
+    );
+    let err = stderr(&output);
+    let lower = err.to_ascii_lowercase();
+    assert!(
+        lower.contains("integrity")
+            && lower.contains("provenance")
+            && (lower.contains("signature") || lower.contains("ed25519")),
+        "a tampered manifest_url should fail provenance verification, got:\n{err}"
+    );
+    assert!(
+        files_under(&dir.join("cache")).is_empty(),
+        "a tampered manifest_url must leave no cache entry: {:?}",
+        files_under(&dir.join("cache"))
+    );
+    assert!(
+        !server.requests().iter().any(|request| {
+            request.path == "/Foo-1.0.0.rb"
+                || request.path == "/Foo.manifest"
+                || request.path == "/Other.manifest"
+        }),
+        "neither artifact nor manifest should be fetched for a tampered manifest_url"
+    );
+}
+
+#[test]
+fn edge_signed_unpinned_manifest_url_is_refused_before_fetch() {
+    let dir = scratch("signed-unpinned-manifest-url");
+    write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+    let digest = redblue::manifest::content_digest(FOO_SOURCE.as_bytes());
+    let proof = provenance_fields_with_manifest(
+        "Foo",
+        "1.0.0",
+        "/Foo-1.0.0.rb",
+        &digest,
+        None,
+        Some("/Foo.manifest"),
+        None,
+    );
+    let index = format!(
+        "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{digest}\",\"manifest_url\":\"/Foo.manifest\",{proof}}}]}}"
+    );
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        "/index/fo/o/foo.json" => Reply::ok(index.clone()),
+        "/Foo.manifest" => Reply::ok(MODULE_MANIFEST.as_bytes()),
+        "/Foo-1.0.0.rb" => Reply::ok(FOO_SOURCE.as_bytes()),
+        _ => Reply::status(404, "Not Found"),
+    });
+    let output = run_in(&dir, &[], &["install", "Foo", "--registry", &server.url]);
+    assert!(
+        !output.status.success(),
+        "a manifest_url without a signed digest pin must be refused"
+    );
+    let err = stderr(&output);
+    assert!(
+        err.contains("manifest_url")
+            && err.contains("manifest_sha256")
+            && err.contains("refusing")
+            && err.contains("Foo"),
+        "an unpinned manifest_url should be refused with a named integrity reason, got:\n{err}"
+    );
+    assert!(
+        files_under(&dir.join("cache")).is_empty(),
+        "refusing an unpinned manifest_url must leave no cache entry: {:?}",
+        files_under(&dir.join("cache"))
+    );
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|request| { request.path == "/Foo-1.0.0.rb" || request.path == "/Foo.manifest" }),
+        "neither artifact nor manifest may be fetched for an unpinned manifest_url"
+    );
+    assert!(!dir.join("redblue.lock").exists());
+    assert!(!dir.join("modules").exists());
 }

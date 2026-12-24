@@ -7,8 +7,10 @@
 //! `capabilities/<concept_id>.json`, and download URLs recorded by each index
 //! entry. An index document holds a `versions` array (or map) whose entries
 //! carry `version`, `url` (also accepted: `download`/`download_url`) and
-//! `sha256` (also accepted: `checksum`/`digest`), plus an optional inline
-//! `manifest` or `manifest_url`/`manifest_sha256`.
+//! `sha256` (also accepted: `checksum`/`digest`). An optional inline `manifest`
+//! or a `manifest_url` is accepted only together with `manifest_sha256`, whose
+//! digest is part of the signed provenance payload and is verified before the
+//! manifest is used or cached.
 //!
 //! Every response is cached under `<cache>/http/<sha256(url)>.body` with its
 //! `ETag` in the sibling `.etag` file. A later request sends
@@ -47,6 +49,10 @@ pub const MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 /// One published version read from an index document.
 #[derive(Debug, Clone)]
 struct IndexEntry {
+    /// The verified package spelling from the signed index document. A sparse
+    /// index path is lowercase, so this preserves the published casing used in
+    /// the provenance payload and canonical module path.
+    name: String,
     version: Version,
     url: String,
     sha256: String,
@@ -76,15 +82,19 @@ struct Provenance {
 /// be confused with another by moving text across a separator. Manifest
 /// metadata is part of the payload too: rewriting an inline manifest, its
 /// digest, or the manifest URL after signing must invalidate the signature.
+pub struct ProvenanceManifest<'a> {
+    pub sha256: Option<&'a str>,
+    pub digest: Option<&'a str>,
+    pub url: Option<&'a str>,
+}
+
 pub fn provenance_payload(
     name: &str,
     version: &str,
     sha256: &str,
     url: &str,
     publisher: &str,
-    manifest_sha256: Option<&str>,
-    manifest_digest: Option<&str>,
-    manifest_url: Option<&str>,
+    manifest: ProvenanceManifest<'_>,
 ) -> String {
     fn optional(value: Option<&str>) -> String {
         match value {
@@ -94,9 +104,9 @@ pub fn provenance_payload(
     }
     format!(
         "redblue-package-provenance-v2\nname={name}\nversion={version}\nsha256={sha256}\nurl={url}\npublisher={publisher}\nmanifest_sha256={}\nmanifest={}\nmanifest_url={}\n",
-        optional(manifest_sha256),
-        optional(manifest_digest),
-        optional(manifest_url),
+        optional(manifest.sha256),
+        optional(manifest.digest),
+        optional(manifest.url),
     )
 }
 
@@ -453,9 +463,17 @@ impl RemoteRegistry {
                 None
             }
         };
-        self.indexes
-            .borrow_mut()
-            .insert(name.to_string(), outcome.clone());
+        {
+            let mut indexes = self.indexes.borrow_mut();
+            indexes.insert(name.to_string(), outcome.clone());
+            if let Some(entries) = &outcome {
+                if let Some(first) = entries.first() {
+                    if first.name != name {
+                        indexes.insert(first.name.clone(), outcome.clone());
+                    }
+                }
+            }
+        }
         outcome
     }
 
@@ -645,7 +663,14 @@ impl RemoteRegistry {
         let Some(entry) = self.entry_for(name, version) else {
             return Ok(None);
         };
-        verify_provenance(name, version, &entry, &entry.provenance, &self.trusted_keys)?;
+        let published_name = entry.name.as_str();
+        verify_provenance(
+            published_name,
+            version,
+            &entry,
+            &entry.provenance,
+            &self.trusted_keys,
+        )?;
         let mut manifest_text = self.fetch_manifest_text(name, version, &entry)?;
         let artifact_url = join_url(&self.base_url, &entry.url);
         let what = format!("module '{name}' {version}");
@@ -697,16 +722,22 @@ impl RemoteRegistry {
             ));
         }
         let computed = manifest::module_digest(&body.bytes, manifest_text.as_deref());
-        if let Some((locked_version, locked_digest)) = self.locked.borrow().get(name).cloned() {
+        let locked_entry = self
+            .locked
+            .borrow()
+            .get(name)
+            .cloned()
+            .or_else(|| self.locked.borrow().get(published_name).cloned());
+        if let Some((locked_version, locked_digest)) = locked_entry {
             if locked_version == *version {
                 if let Some(locked_digest) = locked_digest {
                     if computed != locked_digest {
                         return Err(Error::Runtime(
                             format!(
-                                "Registry integrity check failed for module '{name}' {version}: \
-                                 the downloaded artifact hashes to {computed}, but redblue.lock \
-                                 records {locked_digest}. The artifact changed under the lock; \
-                                 refusing it before it enters the cache"
+                                "Registry integrity check failed for module '{published_name}' \
+                                 {version}: the downloaded artifact hashes to {computed}, but \
+                                 redblue.lock records {locked_digest}. The artifact changed \
+                                 under the lock; refusing it before it enters the cache"
                             ),
                             Span::unknown(),
                         ));
@@ -714,7 +745,13 @@ impl RemoteRegistry {
                 }
             }
         }
-        verify_provenance(name, version, &entry, &entry.provenance, &self.trusted_keys)?;
+        verify_provenance(
+            published_name,
+            version,
+            &entry,
+            &entry.provenance,
+            &self.trusted_keys,
+        )?;
         if body.fresh {
             self.store_http(&artifact_url, &body.bytes, body.etag.as_deref())?;
         }
@@ -945,11 +982,12 @@ impl Registry for RemoteRegistry {
 
     fn module_path(&self, name: &str, version: &Version) -> Option<String> {
         let entry = self.entry_for(name, version)?;
-        Some(
-            entry
-                .path
-                .unwrap_or_else(|| format!("modules/{name}/{version}/{name}.rb")),
-        )
+        let IndexEntry {
+            name: published,
+            path,
+            ..
+        } = entry;
+        Some(path.unwrap_or_else(|| format!("modules/{published}/{version}/{published}.rb")))
     }
 
     fn module_manifest(&self, name: &str, version: &Version) -> Option<String> {
@@ -964,7 +1002,11 @@ impl Registry for RemoteRegistry {
     }
 
     fn module_contents(&self, name: &str, version: &Version) -> Option<Vec<u8>> {
-        let key = (name.to_string(), version.to_string());
+        let published_name = self
+            .entry_for(name, version)
+            .map(|entry| entry.name)
+            .unwrap_or_else(|| name.to_string());
+        let key = (published_name, version.to_string());
         if let Some(cached) = self.downloads.borrow().get(&key) {
             return cached.as_ref().map(|payload| payload.bytes.clone());
         }
@@ -1195,6 +1237,7 @@ fn parse_entry(
         None => None,
     };
     let entry = IndexEntry {
+        name: name.to_string(),
         version,
         url,
         sha256,
@@ -1502,9 +1545,11 @@ fn verify_provenance(
         &entry.sha256,
         &entry.url,
         &provenance.publisher,
-        entry.manifest_sha256.as_deref(),
-        inline_manifest_digest.as_deref(),
-        entry.manifest_url.as_deref(),
+        ProvenanceManifest {
+            sha256: entry.manifest_sha256.as_deref(),
+            digest: inline_manifest_digest.as_deref(),
+            url: entry.manifest_url.as_deref(),
+        },
     );
     verify_ed25519_signature(&provenance.public_key, &signature, payload.as_bytes())
         .map_err(|detail| provenance_error(name, version, detail))

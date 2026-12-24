@@ -40,6 +40,7 @@
 //! `PermissionError:` and names the capability it wanted and the flag that would
 //! grant it, so a program that catches errors can report the denial itself.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::{Component, Path};
 use std::sync::Mutex;
@@ -107,15 +108,36 @@ impl Capability {
     }
 
     /// Every capability, in the order the manifest parser accepts them.
+    pub const ALL: &'static [Capability] = &[
+        Capability::Read,
+        Capability::Write,
+        Capability::Net,
+        Capability::Env,
+        Capability::Ffi,
+    ];
+
+    /// Every capability as an owned list.
     pub fn all() -> Vec<Capability> {
-        vec![
-            Capability::Read,
-            Capability::Write,
-            Capability::Net,
-            Capability::Env,
-            Capability::Ffi,
-        ]
+        Self::ALL.to_vec()
     }
+
+    fn bit(self) -> u8 {
+        match self {
+            Capability::Read => 1 << 0,
+            Capability::Write => 1 << 1,
+            Capability::Net => 1 << 2,
+            Capability::Env => 1 << 3,
+            Capability::Ffi => 1 << 4,
+        }
+    }
+}
+
+const ALL_CAPABILITY_MASK: u8 = (1 << 5) - 1;
+
+fn capability_mask(allowed: &[Capability]) -> u8 {
+    allowed
+        .iter()
+        .fold(0, |mask, capability| mask | capability.bit())
 }
 
 /// One package's declared capability set while its code is running.
@@ -142,24 +164,70 @@ impl PackageCapability {
 // capability. The stack is thread-local because each program runs on its own
 // isolated thread, and concurrent VMs in tests must not see one another's
 // package declarations.
+//
+// A scope stores its capability set as a small bitmask and an ambient scope
+// borrows its `"program"` name: entering a scope on the per-call hot path
+// performs no heap allocation for the capability list.
+#[derive(Clone, Debug)]
+struct PackageScope {
+    package: Cow<'static, str>,
+    allowed: u8,
+}
+
+impl PackageScope {
+    fn allows(&self, capability: Capability) -> bool {
+        self.allowed & capability.bit() != 0
+    }
+
+    fn to_capability(&self) -> PackageCapability {
+        PackageCapability {
+            package: self.package.as_ref().to_string(),
+            allowed: Capability::ALL
+                .iter()
+                .copied()
+                .filter(|capability| self.allows(*capability))
+                .collect(),
+        }
+    }
+}
+
+struct PackageState {
+    stack: Vec<(u64, PackageScope)>,
+    generation: u64,
+    invalidated_guards: usize,
+}
+
 thread_local! {
-    static PACKAGE_STACK: RefCell<Vec<(u64, PackageCapability)>> = const { RefCell::new(Vec::new()) };
+    static PACKAGE_STATE: RefCell<PackageState> = const {
+        RefCell::new(PackageState {
+            stack: Vec::new(),
+            generation: 0,
+            invalidated_guards: 0,
+        })
+    };
 }
 static NEXT_PACKAGE_GUARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Pushes one package capability scope and returns a guard that pops it.
-pub fn enter_package(package: impl Into<String>, allowed: Vec<Capability>) -> PackageGuard {
+fn push_scope(package: Cow<'static, str>, allowed: u8) -> PackageGuard {
     let id = NEXT_PACKAGE_GUARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    PACKAGE_STACK.with(|stack| {
-        stack.borrow_mut().push((
-            id,
-            PackageCapability {
-                package: package.into(),
-                allowed,
-            },
-        ));
+    let generation = PACKAGE_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let generation = state.generation;
+        state.stack.push((id, PackageScope { package, allowed }));
+        generation
     });
-    PackageGuard { id, active: true }
+    PackageGuard { id, generation }
+}
+
+/// Pushes one package capability scope and returns a guard that pops it.
+pub fn enter_package(
+    package: impl Into<String>,
+    allowed: impl AsRef<[Capability]>,
+) -> PackageGuard {
+    push_scope(
+        Cow::Owned(package.into()),
+        capability_mask(allowed.as_ref()),
+    )
 }
 
 /// Enters the package scope a function was declared in.
@@ -167,11 +235,23 @@ pub fn enter_package(package: impl Into<String>, allowed: Vec<Capability>) -> Pa
 /// A function declared in a package carries that package's declaration and
 /// runs under it. A function declared with no package declaration is ambient:
 /// it gets an unrestricted scope rather than inheriting whichever package
-/// happened to call it.
-pub fn enter_function_package(package: Option<&PackageCapability>) -> PackageGuard {
+/// happened to call it. When the stack is already empty, ambient is the state
+/// the empty stack already represents, so no guard is pushed and the common
+/// per-call path does no thread-local write or allocation.
+pub fn enter_function_package(package: Option<&PackageCapability>) -> Option<PackageGuard> {
     match package {
-        Some(package) => enter_package(package.package.clone(), package.allowed.clone()),
-        None => enter_package("program", Capability::all()),
+        Some(package) => Some(push_scope(
+            Cow::Owned(package.package.clone()),
+            capability_mask(&package.allowed),
+        )),
+        None => {
+            let outer_scope_active = PACKAGE_STATE.with(|state| !state.borrow().stack.is_empty());
+            if outer_scope_active {
+                Some(push_scope(Cow::Borrowed("program"), ALL_CAPABILITY_MASK))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -180,7 +260,22 @@ pub fn enter_function_package(package: Option<&PackageCapability>) -> PackageGua
 /// Function values capture this at declaration time so an exported function
 /// carries its package's declaration with it after the module body has ended.
 pub fn current_package() -> Option<PackageCapability> {
-    PACKAGE_STACK.with(|stack| stack.borrow().last().map(|(_, scope)| scope.clone()))
+    PACKAGE_STATE.with(|state| {
+        let state = state.borrow();
+        if let Some((_, scope)) = state.stack.last() {
+            return Some(scope.to_capability());
+        }
+        // A reset under a still-live guard leaves the guard invalidated. Treat
+        // declarations made while that guard is unresolved as restricted too,
+        // so they cannot later expand into ambient authority.
+        if state.invalidated_guards > 0 {
+            return Some(PackageCapability {
+                package: "program".to_string(),
+                allowed: Vec::new(),
+            });
+        }
+        None
+    })
 }
 
 /// A guard that removes the package scope it pushed when dropped.
@@ -191,45 +286,73 @@ pub fn current_package() -> Option<PackageCapability> {
 /// scope happened to be on top.
 pub struct PackageGuard {
     id: u64,
-    active: bool,
+    generation: u64,
 }
 
 impl Drop for PackageGuard {
     fn drop(&mut self) {
-        if self.active {
-            PACKAGE_STACK.with(|stack| {
-                stack.borrow_mut().retain(|(id, _)| *id != self.id);
-            });
-        }
+        PACKAGE_STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.generation == self.generation {
+                state.stack.retain(|(id, _)| *id != self.id);
+            } else {
+                // A reset already cleared this guard's entry and counted the
+                // guard as invalidated; retire that fail-closed marker now.
+                state.invalidated_guards = state.invalidated_guards.saturating_sub(1);
+            }
+        });
     }
 }
 
 /// Drops every package scope left behind by a previous run.
+///
+/// A guard whose scope is dropped this way is invalidated rather than turned
+/// into ambient authority: until the guard itself drops, capability checks
+/// fail closed while no inner scope is active.
 pub fn reset_package_scopes() {
-    PACKAGE_STACK.with(|stack| stack.borrow_mut().clear());
+    PACKAGE_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        let cleared = state.stack.len();
+        state.stack.clear();
+        if cleared > 0 {
+            state.generation = state.generation.wrapping_add(1);
+            state.invalidated_guards = state.invalidated_guards.saturating_add(cleared);
+        }
+    });
 }
 
 /// Refuses `capability` for `call` when the innermost package did not declare it.
 fn check_package(call: &str, capability: Capability, span: Span) -> Result<()> {
-    PACKAGE_STACK.with(|stack| {
-        let stack = stack.borrow();
-        let Some((_, scope)) = stack.last() else {
-            return Ok(());
-        };
-        if scope.allows(capability) {
-            return Ok(());
+    PACKAGE_STATE.with(|state| {
+        let state = state.borrow();
+        if let Some((_, scope)) = state.stack.last() {
+            if scope.allows(capability) {
+                return Ok(());
+            }
+            return Err(Error::Runtime(
+                format!(
+                    "PermissionError: {call} requires the \"{}\" capability, which package \"{}\" \
+                     did not declare in redblue.manifest capabilities; add \"{}\" to the package's \
+                     capabilities",
+                    capability.name(),
+                    scope.package,
+                    capability.name()
+                ),
+                span,
+            ));
         }
-        Err(Error::Runtime(
-            format!(
-                "PermissionError: {call} requires the \"{}\" capability, which package \"{}\" \
-                 did not declare in redblue.manifest capabilities; add \"{}\" to the package's \
-                 capabilities",
-                capability.name(),
-                scope.package,
-                capability.name()
-            ),
-            span,
-        ))
+        if state.invalidated_guards > 0 {
+            return Err(Error::Runtime(
+                format!(
+                    "PermissionError: {call} requires the \"{}\" capability, but its package \
+                     capability scope was invalidated by a nested sandbox installation and its \
+                     guard is still live; refusing to grant ambient authority",
+                    capability.name()
+                ),
+                span,
+            ));
+        }
+        Ok(())
     })
 }
 
@@ -1552,5 +1675,65 @@ mod tests {
             sandbox.check_write("/tmp/none", Span::new(1, 1)).is_err(),
             "a net-only sandbox must still deny writes"
         );
+    }
+
+    #[test]
+    fn edge_enter_function_package_fast_path_skips_ambient_scope_when_stack_empty() {
+        assert!(
+            current_package().is_none(),
+            "the unit test starts with an empty package stack"
+        );
+        let guard = enter_function_package(None);
+        assert!(
+            guard.is_none(),
+            "an ambient function with no outer package scope must not push a guard"
+        );
+        check_package("files.read", Capability::Read, Span::new(1, 1))
+            .expect("an empty stack still grants ambient authority");
+    }
+
+    #[test]
+    fn edge_enter_function_package_ambient_shadows_outer_package_scope() {
+        let outer = enter_package("Foo", [Capability::Read]);
+        assert!(
+            check_package("files.write", Capability::Write, Span::new(1, 1)).is_err(),
+            "the package declaration must deny an undeclared write"
+        );
+        let ambient = enter_function_package(None)
+            .expect("an ambient function inside a package scope must push a shadowing scope");
+        check_package("files.write", Capability::Write, Span::new(1, 1))
+            .expect("the ambient function must not inherit the calling package's restriction");
+        drop(ambient);
+        assert!(
+            check_package("files.write", Capability::Write, Span::new(1, 1)).is_err(),
+            "dropping the ambient shadow restores the package restriction"
+        );
+        drop(outer);
+    }
+
+    #[test]
+    fn edge_reset_package_scopes_invalidates_live_guards_fail_closed() {
+        let guard = enter_package("Foo", [Capability::Read]);
+        reset_package_scopes();
+        let refusal = check_package("files.write", Capability::Write, Span::new(1, 1))
+            .expect_err("a reset under a live guard must fail closed, not grant ambient authority");
+        let message = refusal.to_string();
+        assert!(
+            message.contains("PermissionError:")
+                && message.contains("invalidated")
+                && message.contains("\"write\""),
+            "the fail-closed refusal should name the capability and invalidated scope, got: \
+             {message}"
+        );
+        let captured =
+            current_package().expect("declarations during an invalidated scope stay restricted");
+        assert!(
+            captured.allowed.is_empty(),
+            "an invalidated scope must capture no capabilities, got: {:?}",
+            captured.allowed
+        );
+        drop(guard);
+        check_package("files.write", Capability::Write, Span::new(1, 1))
+            .expect("dropping the invalidated guard restores ambient authority");
     }
 }

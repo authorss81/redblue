@@ -1951,8 +1951,9 @@ impl Vm {
             }
         };
         let allowed = module_package
-            .map(|package| package.allowed)
-            .unwrap_or_else(crate::capability::Capability::all);
+            .as_ref()
+            .map(|package| package.allowed.as_slice())
+            .unwrap_or(crate::capability::Capability::ALL);
         let _module_package_guard = crate::capability::enter_package(name.to_string(), allowed);
         {
             let mut loader = VmModuleLoader { vm: self };

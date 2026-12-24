@@ -1307,12 +1307,22 @@ fn levenshtein_within_one(left: &str, right: &str) -> Option<usize> {
 }
 
 fn check_typosquat(known: &[String], target: &str, action: &str, options: &Options) -> Result<()> {
-    if options.allow_unofficial || known.iter().any(|name| name == target) {
+    if options.allow_unofficial
+        || known
+            .iter()
+            .any(|name| name.to_lowercase() == target.to_lowercase())
+    {
         return Ok(());
     }
     let mut suggestion: Option<(usize, &String)> = None;
     for name in known {
         if let Some(distance) = levenshtein_within_one(target, name) {
+            if distance == 0 {
+                // The case-insensitive exact-name check above already allows
+                // the target; never report a name as a distance-0 typosquat of
+                // a differently-cased verified package.
+                return Ok(());
+            }
             let better = match suggestion {
                 None => true,
                 Some((best, best_name)) => {
@@ -1347,26 +1357,70 @@ struct Advisory {
     yanked_versions: Vec<Version>,
 }
 
-fn json_text_list(value: &crate::value::Value) -> Vec<String> {
+fn advisory_text_list(
+    value: &crate::value::Value,
+    label: &str,
+    field: &str,
+) -> Result<Vec<String>> {
     use crate::value::ValueKind;
     match value.kind() {
-        ValueKind::Text(text) => vec![text.as_str().to_string()],
-        ValueKind::List(items) => items
-            .as_slice()
-            .iter()
-            .filter_map(|item| match item.kind() {
-                ValueKind::Text(text) => Some(text.as_str().to_string()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
+        ValueKind::Text(text) => Ok(vec![text.as_str().to_string()]),
+        ValueKind::List(items) => {
+            let mut texts = Vec::with_capacity(items.as_slice().len());
+            for item in items.as_slice() {
+                let ValueKind::Text(text) = item.kind() else {
+                    return Err(Error::Runtime(
+                        format!(
+                            "Advisory index '{label}' field '{field}' holds a value that is not \
+                             a string"
+                        ),
+                        Span::unknown(),
+                    ));
+                };
+                texts.push(text.as_str().to_string());
+            }
+            Ok(texts)
+        }
+        _ => Err(Error::Runtime(
+            format!(
+                "Advisory index '{label}' field '{field}' must be a string or a list of strings"
+            ),
+            Span::unknown(),
+        )),
     }
 }
 
-fn field_text(fields: &crate::value::Fields, key: &str) -> Option<String> {
-    match fields.get(key)?.kind() {
-        crate::value::ValueKind::Text(text) => Some(text.as_str().to_string()),
-        _ => None,
+fn advisory_text_field(
+    fields: &crate::value::Fields,
+    key: &str,
+    label: &str,
+) -> Result<Option<String>> {
+    let Some(value) = fields.get(key) else {
+        return Ok(None);
+    };
+    match value.kind() {
+        crate::value::ValueKind::Text(text) => Ok(Some(text.as_str().to_string())),
+        _ => Err(Error::Runtime(
+            format!("Advisory index '{label}' field '{key}' must be a string"),
+            Span::unknown(),
+        )),
+    }
+}
+
+fn advisory_yanked_field(fields: &crate::value::Fields, label: &str) -> Result<Option<bool>> {
+    use crate::value::ValueKind;
+    let Some(value) = fields.get("yanked") else {
+        return Ok(None);
+    };
+    match value.kind() {
+        ValueKind::YesNo(flag) => Ok(Some(*flag)),
+        ValueKind::Text(text) => Ok(Some(
+            text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("yanked"),
+        )),
+        _ => Err(Error::Runtime(
+            format!("Advisory index '{label}' field 'yanked' must be a yes/no value or a string"),
+            Span::unknown(),
+        )),
     }
 }
 
@@ -1398,47 +1452,42 @@ fn parse_advisory_record(
     out: &mut Vec<Advisory>,
 ) -> Result<()> {
     use crate::value::ValueKind;
-    let package = field_text(fields, "package")
-        .or_else(|| field_text(fields, "module"))
-        .or_else(|| default_package.map(str::to_string));
+    let package = match advisory_text_field(fields, "package", label)? {
+        Some(package) => Some(package),
+        None => match advisory_text_field(fields, "module", label)? {
+            Some(module) => Some(module),
+            None => default_package.map(str::to_string),
+        },
+    };
     let mut ids = Vec::new();
     for key in ["id", "advisory", "cve", "ghsa", "identifier", "advisory_id"] {
         if let Some(value) = fields.get(key) {
-            ids.extend(json_text_list(value));
+            ids.extend(advisory_text_list(value, label, key)?);
         }
     }
-    let yanked = matches!(
-        fields.get("yanked").map(crate::value::Value::kind),
-        Some(ValueKind::YesNo(true))
-    ) || field_text(fields, "yanked")
-        .map(|text| text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("yanked"))
-        .unwrap_or(false)
-        || field_text(fields, "status")
-            .map(|text| text.eq_ignore_ascii_case("yanked"))
-            .unwrap_or(false);
+    let status = advisory_text_field(fields, "status", label)?;
+    let yanked = advisory_yanked_field(fields, label)?.unwrap_or(false)
+        || status
+            .as_deref()
+            .is_some_and(|text| text.eq_ignore_ascii_case("yanked"));
     let mut versions = Vec::new();
-    if let Some(text) = field_text(fields, "version") {
-        if let Ok(version) = Version::parse(&text) {
-            versions.push(version);
-        }
+    if let Some(text) = advisory_text_field(fields, "version", label)? {
+        push_versions(&mut versions, vec![text], label, "version")?;
     }
     for key in ["versions", "affected_versions", "vulnerable_versions"] {
         if let Some(value) = fields.get(key) {
-            push_versions(&mut versions, json_text_list(value), label, key)?;
+            let texts = advisory_text_list(value, label, key)?;
+            push_versions(&mut versions, texts, label, key)?;
         }
     }
     let mut yanked_versions = Vec::new();
     if let Some(value) = fields.get("yanked_versions") {
-        push_versions(
-            &mut yanked_versions,
-            json_text_list(value),
-            label,
-            "yanked_versions",
-        )?;
+        let texts = advisory_text_list(value, label, "yanked_versions")?;
+        push_versions(&mut yanked_versions, texts, label, "yanked_versions")?;
     }
     let mut range = None;
     for key in ["range", "requirement", "affected_range"] {
-        if let Some(text) = field_text(fields, key) {
+        if let Some(text) = advisory_text_field(fields, key, label)? {
             let requirement = Requirement::parse(&text).map_err(|error| {
                 Error::Runtime(
                     format!(
@@ -1457,24 +1506,62 @@ fn parse_advisory_record(
         match value.kind() {
             ValueKind::Text(text) => {
                 let raw = text.as_str().to_string();
-                if let Ok(requirement) = Requirement::parse(&raw) {
-                    if range.is_none() {
-                        range = Some(requirement);
+                match Requirement::parse(&raw) {
+                    Ok(requirement) => {
+                        if range.is_none() {
+                            range = Some(requirement);
+                        }
                     }
-                } else if let Ok(version) = Version::parse(&raw) {
-                    versions.push(version);
+                    Err(requirement_error) => match Version::parse(&raw) {
+                        Ok(version) => versions.push(version),
+                        Err(version_error) => {
+                            return Err(Error::Runtime(
+                                format!(
+                                    "Advisory index '{label}' field 'affected' has invalid \
+                                     version or version range '{raw}': {}; {}",
+                                    version_error.message(),
+                                    requirement_error.message()
+                                ),
+                                Span::unknown(),
+                            ))
+                        }
+                    },
                 }
             }
             ValueKind::List(items) => {
                 for item in items.as_slice() {
-                    if let ValueKind::Text(text) = item.kind() {
-                        if let Ok(version) = Version::parse(text.as_str()) {
-                            versions.push(version);
-                        }
-                    }
+                    let ValueKind::Text(text) = item.kind() else {
+                        return Err(Error::Runtime(
+                            format!(
+                                "Advisory index '{label}' field 'affected' holds a value that \
+                                 is not a version string"
+                            ),
+                            Span::unknown(),
+                        ));
+                    };
+                    let raw = text.as_str().to_string();
+                    let version = Version::parse(&raw).map_err(|error| {
+                        Error::Runtime(
+                            format!(
+                                "Advisory index '{label}' field 'affected' has invalid version \
+                                 '{raw}': {}",
+                                error.message()
+                            ),
+                            Span::unknown(),
+                        )
+                    })?;
+                    versions.push(version);
                 }
             }
-            _ => {}
+            _ => {
+                return Err(Error::Runtime(
+                    format!(
+                        "Advisory index '{label}' field 'affected' must be a version, version \
+                         range or list of versions"
+                    ),
+                    Span::unknown(),
+                ))
+            }
         }
     }
     if ids.is_empty() {
@@ -1507,9 +1594,13 @@ fn collect_advisories(
         }
         ValueKind::Record(fields) => {
             if let Some(advisories) = fields.get("advisories") {
-                let package = field_text(fields, "package")
-                    .or_else(|| field_text(fields, "module"))
-                    .or_else(|| default_package.map(str::to_string));
+                let package = match advisory_text_field(fields, "package", label)? {
+                    Some(package) => Some(package),
+                    None => match advisory_text_field(fields, "module", label)? {
+                        Some(module) => Some(module),
+                        None => default_package.map(str::to_string),
+                    },
+                };
                 return collect_advisories(advisories, package.as_deref(), label, out);
             }
             if let Some(packages) = fields.get("packages") {
@@ -2432,6 +2523,104 @@ mod tests {
         assert!(
             message.contains("Foo") && message.contains("unresolved"),
             "the refusal should name the unresolved dependency, got: {message}"
+        );
+    }
+
+    #[test]
+    fn edge_advisory_malformed_version_and_affected_fields_are_refused() {
+        let malformed_version =
+            r#"{"advisories":[{"package":"Foo","version":"not-a-version","id":"CVE-1"}]}"#;
+        let error = parse_advisory_text(malformed_version, "test.json")
+            .expect_err("a malformed advisory version must be refused, not widened");
+        let message = error.to_string();
+        assert!(
+            message.contains("Advisory index 'test.json'")
+                && message.contains("field 'version'")
+                && message.contains("not-a-version"),
+            "the malformed version refusal must be labelled, got: {message}"
+        );
+
+        for malformed in [
+            r#"{"advisories":[{"package":"Foo","affected":"not-a-version","id":"CVE-2"}]}"#,
+            r#"{"advisories":[{"package":"Foo","affected":["1.0.0","bogus"],"id":"CVE-3"}]}"#,
+            r#"{"advisories":[{"package":"Foo","affected":42,"id":"CVE-4"}]}"#,
+        ] {
+            let error = parse_advisory_text(malformed, "test.json")
+                .expect_err("a malformed advisory affected field must be refused");
+            let message = error.to_string();
+            assert!(
+                message.contains("Advisory index 'test.json'")
+                    && message.contains("field 'affected'"),
+                "the malformed affected refusal must be labelled, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_advisory_non_text_typed_fields_are_refused() {
+        let cases = [
+            (
+                r#"{"advisories":[{"package":"Foo","version":42,"id":"CVE-5"}]}"#,
+                "version",
+            ),
+            (
+                r#"{"advisories":[{"package":"Foo","versions":[42],"id":"CVE-6"}]}"#,
+                "versions",
+            ),
+            (
+                r#"{"advisories":[{"package":"Foo","affected_versions":42,"id":"CVE-7"}]}"#,
+                "affected_versions",
+            ),
+            (
+                r#"{"advisories":[{"package":"Foo","range":42,"id":"CVE-8"}]}"#,
+                "range",
+            ),
+            (
+                r#"{"advisories":[{"package":"Foo","yanked":42,"id":"CVE-9"}]}"#,
+                "yanked",
+            ),
+            (
+                r#"{"advisories":[{"package":"Foo","yanked":"false","status":42,"id":"CVE-10"}]}"#,
+                "status",
+            ),
+        ];
+        for (malformed, field) in cases {
+            let error = parse_advisory_text(malformed, "test.json")
+                .expect_err("a non-text typed advisory field must be refused, not ignored");
+            let message = error.to_string();
+            assert!(
+                message.contains("Advisory index 'test.json'")
+                    && message.contains(&format!("field '{field}'")),
+                "the non-text refusal for '{field}' must be labelled, got: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_typosquat_exact_name_case_variants_are_not_distance_zero_refusals() {
+        let options = Options {
+            registry: None,
+            cache: None,
+            offline: false,
+            frozen: false,
+            allow_unofficial: false,
+            advisories: None,
+            trusted_keys: Vec::new(),
+            help: false,
+            positionals: Vec::new(),
+        };
+        let known = vec!["Foo".to_string()];
+        for target in ["Foo", "foo", "FOO", "fOo"] {
+            check_typosquat(&known, target, "install", &options).unwrap_or_else(|error| {
+                panic!("case variant '{target}' must not be a distance-0 typosquat: {error}")
+            });
+        }
+        let error = check_typosquat(&known, "Fo", "install", &options)
+            .expect_err("a one-character typo must still be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("Levenshtein distance 1") && message.contains("Foo"),
+            "a real typo should still suggest Foo at distance 1, got: {message}"
         );
     }
 }
