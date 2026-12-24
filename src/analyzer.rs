@@ -24,6 +24,19 @@ const UNDERSCORE_NAME: &str = "_";
 
 pub struct Analyzer {
     scopes: Vec<HashSet<String>>,
+    /// A unique id per scope in `scopes`, so a binding recorded at one scope
+    /// cannot be mistaken for a later scope that reuses the same depth index
+    /// after the original scope was popped.
+    scope_ids: Vec<usize>,
+    next_scope_id: usize,
+    /// A unique token per binding event in each scope, in step with `scopes`.
+    ///
+    /// A module or object spelling names its binding only while the token
+    /// recorded for it is still the spelling's current one: a same-scope `set`,
+    /// `constant` or other redeclaration replaces the token, while a binding
+    /// in a nearer scope shadows it until that scope is popped.
+    binding_tokens: Vec<HashMap<String, u64>>,
+    next_binding_token: u64,
     functions: HashMap<String, Vec<String>>,
     errors: Vec<(String, Span)>,
     /// The names the program binds somewhere the walk may reach before the
@@ -96,6 +109,28 @@ pub struct Analyzer {
     /// recorded as owning its name only outside every such body, exactly as the
     /// bundler's unconditional-declaration walk decides it.
     conditional_depth: usize,
+    /// Each module's `private` declarations, keyed by the module's own name.
+    ///
+    /// An imported module's private names are read out of its file beside the
+    /// names the import binds; a declared module's come from its own body. A
+    /// dotted call naming one of these is refused here, before either VM has
+    /// to refuse it, so the writer sees the boundary at the line they wrote.
+    module_privates: HashMap<String, Vec<String>>,
+    /// The module each name written as a receiver names: `import Calc as C`
+    /// makes `C` another spelling of `Calc`, and a declared module is its own.
+    module_aliases: HashMap<String, String>,
+    /// The unique scope id at which each module spelling was bound.
+    ///
+    /// A receiver spelled like an imported module only names that module when
+    /// no nearer scope binds the same name: `import Calc as C` followed by
+    /// `to f(C) … C.hidden_helper(1) … end` calls a member of the parameter
+    /// `C`, not of `Calc`. The scope id distinguishes the import's binding from
+    /// a parameter, loop binder, `catch` binder or local that shadows it, and
+    /// unlike a depth index it is never reused by a sibling scope after the
+    /// binding's scope has ended.
+    module_alias_scopes: HashMap<String, usize>,
+    /// The binding token that currently owns each module spelling.
+    module_alias_tokens: HashMap<String, u64>,
     /// Module names this program has definitely declared at the point the walk
     /// has reached, in source order.
     ///
@@ -152,13 +187,15 @@ pub struct Analyzer {
     /// inherited field or method through the chain exactly as the runtime
     /// does.
     object_parents: HashMap<String, Option<String>>,
-    /// The scope depth at which each object name was declared.
+    /// The unique scope id at which each object name was declared.
     ///
     /// A receiver spelled like an object only names that object when no nearer
-    /// scope binds the same name; a parameter, loop binder or `catch` binder
-    /// of that spelling is the caller's value instead. The depth is what
-    /// distinguishes the declaration from a shadow of it.
+    /// scope binds the same name and no later binding in that scope replaces
+    /// it; a parameter, loop binder, `catch` binder or same-scope reassignment
+    /// of that spelling is the caller's value instead.
     object_scopes: HashMap<String, usize>,
+    /// The binding token that currently owns each object spelling.
+    object_tokens: HashMap<String, u64>,
     /// The object whose body the walk is inside, for a `has` annotation.
     current_object: Option<String>,
     /// The return annotations of the function, method and literal bodies the
@@ -213,6 +250,10 @@ impl Analyzer {
     fn with_pins(root: &std::path::Path, pins: crate::manifest::Pins) -> Self {
         Self {
             scopes: vec![HashSet::new()],
+            scope_ids: vec![0],
+            next_scope_id: 1,
+            binding_tokens: vec![HashMap::new()],
+            next_binding_token: 1,
             functions: HashMap::new(),
             errors: Vec::new(),
             later: LaterNames::default(),
@@ -223,6 +264,10 @@ impl Analyzer {
             refusal: None,
             deferred_depth: 0,
             conditional_depth: 0,
+            module_privates: HashMap::new(),
+            module_aliases: HashMap::new(),
+            module_alias_scopes: HashMap::new(),
+            module_alias_tokens: HashMap::new(),
             declared_modules: HashSet::new(),
             binding_annotations: HashMap::new(),
             constant_annotations: HashMap::new(),
@@ -235,6 +280,7 @@ impl Analyzer {
             field_types: HashMap::new(),
             object_parents: HashMap::new(),
             object_scopes: HashMap::new(),
+            object_tokens: HashMap::new(),
             current_object: None,
             return_stack: Vec::new(),
         }
@@ -298,14 +344,27 @@ impl Analyzer {
 
     fn push_scope(&mut self) {
         self.scopes.push(HashSet::new());
+        self.scope_ids.push(self.next_scope_id);
+        self.next_scope_id += 1;
+        self.binding_tokens.push(HashMap::new());
         self.typed_scopes.push(HashMap::new());
         self.function_signatures.push(HashMap::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.scope_ids.pop();
+        self.binding_tokens.pop();
         self.typed_scopes.pop();
         self.function_signatures.pop();
+    }
+
+    /// The unique id of the scope the walk is currently in.
+    fn current_scope_id(&self) -> usize {
+        self.scope_ids
+            .last()
+            .copied()
+            .expect("the analyzer always keeps its program scope")
     }
 
     /// The position an annotation is keyed by: where its statement starts.
@@ -331,6 +390,15 @@ impl Analyzer {
         self.field_types.clear();
         self.object_parents.clear();
         self.object_scopes.clear();
+        self.object_tokens.clear();
+        // Module metadata is per-program too: a module a later program never
+        // imported or declared must not leave an earlier program's private
+        // member table, alias map, or binding scope behind and refuse a dotted
+        // call on an unrelated receiver.
+        self.module_privates.clear();
+        self.module_aliases.clear();
+        self.module_alias_scopes.clear();
+        self.module_alias_tokens.clear();
         // The types a previous walk recorded belong to that program, whose
         // annotations have just been cleared. A name the program scope still
         // holds — a session's earlier lines — keeps no static type, which is
@@ -550,8 +618,18 @@ impl Analyzer {
     }
 
     fn declare(&mut self, name: &str) {
+        let _ = self.declare_binding(name);
+    }
+
+    /// Declares `name` in the current scope and returns the fresh token that
+    /// identifies this binding from any earlier one of the same spelling.
+    fn declare_binding(&mut self, name: &str) -> u64 {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_string());
+        }
+        let token = self.take_binding_token();
+        if let Some(tokens) = self.binding_tokens.last_mut() {
+            tokens.insert(name.to_string(), token);
         }
         // A declaration shadows an annotation of the same name in an enclosing
         // scope — a loop or `catch` binder, a parameter, a function or object
@@ -562,6 +640,22 @@ impl Analyzer {
         if let Some(scope) = self.typed_scopes.last_mut() {
             scope.insert(name.to_string(), TypeExpr::Anything);
         }
+        token
+    }
+
+    fn take_binding_token(&mut self) -> u64 {
+        let token = self.next_binding_token;
+        self.next_binding_token += 1;
+        token
+    }
+
+    /// Records a fresh binding token for `name` in the scope at `index`.
+    fn record_scope_binding(&mut self, index: usize, name: &str) -> u64 {
+        let token = self.take_binding_token();
+        if let Some(tokens) = self.binding_tokens.get_mut(index) {
+            tokens.insert(name.to_string(), token);
+        }
+        token
     }
 
     /// Refuses `$_` and, in a session, `_` where a program would bind a name.
@@ -600,10 +694,12 @@ impl Analyzer {
     /// written in, which disagreed with the VM there and reported reading the
     /// name after the scope ended as an unknown variable.
     fn declare_assigned(&mut self, name: &str) {
-        for scope in self.scopes.iter().rev() {
-            if scope.contains(name) {
-                return;
-            }
+        if let Some(index) = (0..self.scopes.len())
+            .rev()
+            .find(|&index| self.scopes[index].contains(name))
+        {
+            self.record_scope_binding(index, name);
+            return;
         }
         self.declare_in_program_scope(name);
     }
@@ -621,6 +717,10 @@ impl Analyzer {
     fn declare_in_program_scope(&mut self, name: &str) {
         if let Some(scope) = self.scopes.first_mut() {
             scope.insert(name.to_string());
+        }
+        let token = self.take_binding_token();
+        if let Some(tokens) = self.binding_tokens.first_mut() {
+            tokens.insert(name.to_string(), token);
         }
     }
 
@@ -755,10 +855,16 @@ impl Analyzer {
     /// Analyzes the body of a function, method or object, where a read is
     /// answered by the program as it is at the call rather than as it was where
     /// the body is written.
+    ///
+    /// A write inside a deferred body may never run, so the binding tokens it
+    /// changes must not leak out and make a module or object spelling look
+    /// permanently rebound merely because a function body mentioned it.
     fn analyze_deferred_body(&mut self, body: &[Stmt]) {
+        let saved_tokens = self.binding_tokens.clone();
         self.deferred_depth += 1;
         self.analyze_body(body);
         self.deferred_depth -= 1;
+        self.binding_tokens = saved_tokens;
     }
 
     /// Declares `result` and analyzes a callable's `guarantees` clauses.
@@ -783,11 +889,15 @@ impl Analyzer {
     ///
     /// A module declared in one of these may never run, so it must not be
     /// recorded as owning its name. The names it binds are left to the file an
-    /// import would load instead.
+    /// import would load instead. A reassignment of an outer spelling is only
+    /// speculative for the same reason, so the surrounding binding tokens come
+    /// back once the branch is analyzed.
     fn analyze_conditional_body(&mut self, body: &[Stmt]) {
+        let saved_tokens = self.binding_tokens.clone();
         self.conditional_depth += 1;
         self.analyze_body(body);
         self.conditional_depth -= 1;
+        self.binding_tokens = saved_tokens;
     }
 
     fn analyze_statement(&mut self, stmt: &Stmt) {
@@ -1158,10 +1268,11 @@ impl Analyzer {
                 body,
             } => {
                 self.refuse_last_value_target(name, span);
-                self.declare(name);
+                let name_token = self.declare_binding(name);
                 self.object_parents.insert(name.clone(), extends.clone());
                 self.object_scopes
-                    .insert(name.clone(), self.scopes.len().saturating_sub(1));
+                    .insert(name.clone(), self.current_scope_id());
+                self.object_tokens.insert(name.clone(), name_token);
                 if let Some(parent) = extends {
                     if !self.lookup(parent) {
                         self.add_error(&format!("Unknown parent object '{}'", parent), span);
@@ -1257,16 +1368,39 @@ impl Analyzer {
                         ) {
                             self.declare(&name);
                         }
+                        self.module_privates.insert(
+                            item.name.clone(),
+                            crate::interpreter::module_private_names_in(
+                                &self.root,
+                                pinned.as_deref(),
+                                &item.name,
+                                span,
+                            ),
+                        );
                     }
+                    // The module's own name and the alias both name it as a
+                    // receiver, so both resolve to it for the private check.
+                    // Each record carries the token of the binding that owns
+                    // the spelling, so a later same-scope binding supersedes
+                    // the module rather than keeping the old ownership.
+                    let scope_id = self.current_scope_id();
                     // Both the name the import gives the module and the alias
                     // it may give it under are names of the program: an
                     // import's own name is readable (`import json as J` leaves
                     // `json.parse` working), so both are declared.
                     self.refuse_last_value_target(&item.name, span);
-                    self.declare(&item.name);
+                    let name_token = self.declare_binding(&item.name);
+                    self.module_aliases
+                        .insert(item.name.clone(), item.name.clone());
+                    self.module_alias_scopes.insert(item.name.clone(), scope_id);
+                    self.module_alias_tokens
+                        .insert(item.name.clone(), name_token);
                     if let Some(alias) = &item.alias {
                         self.refuse_last_value_target(alias, span);
-                        self.declare(alias);
+                        let alias_token = self.declare_binding(alias);
+                        self.module_aliases.insert(alias.clone(), item.name.clone());
+                        self.module_alias_scopes.insert(alias.clone(), scope_id);
+                        self.module_alias_tokens.insert(alias.clone(), alias_token);
                     }
                 }
             }
@@ -1276,7 +1410,7 @@ impl Analyzer {
             // than declaring one here.
             Statement::Module { name, body } => {
                 self.refuse_last_value_target(name, span);
-                self.declare(name);
+                let name_token = self.declare_binding(name);
                 // A declaration only owns its name when it definitely runs. A
                 // declaration inside a conditional or deferred body may be
                 // skipped, and then an import loads the same-named file after
@@ -1284,6 +1418,12 @@ impl Analyzer {
                 if self.deferred_depth == 0 && self.conditional_depth == 0 {
                     self.declared_modules.insert(name.clone());
                 }
+                self.module_privates
+                    .insert(name.clone(), crate::parser::module_private_names(body));
+                self.module_aliases.insert(name.clone(), name.clone());
+                let scope_id = self.current_scope_id();
+                self.module_alias_scopes.insert(name.clone(), scope_id);
+                self.module_alias_tokens.insert(name.clone(), name_token);
                 self.push_scope();
                 self.analyze_body(body);
                 self.pop_scope();
@@ -1318,24 +1458,68 @@ impl Analyzer {
         }
     }
 
-    /// Whether a binding nearer than the object declaration spells `name`.
+    /// Whether a binding nearer than the one recorded for `name` owns the
+    /// spelling.
     ///
-    /// An object is declared at a known scope depth. A scope inside that one
-    /// holding the same name is a parameter, a loop binder, a `catch` binder or
-    /// another declaration that shadows it, so a receiver of that spelling is
-    /// the binding's value rather than the object. A declaration whose scope
-    /// has already ended resolves to nothing at all.
-    fn object_name_is_shadowed(&self, name: &str) -> bool {
-        let Some(&declared_at) = self.object_scopes.get(name) else {
-            return false;
+    /// A parameter, loop binder, `catch` binder, local or same-scope
+    /// reassignment of that spelling is the current binding's value rather
+    /// than the object or module it shadows. The recorded scope id must still
+    /// be on the scope stack and its binding token must still be the spelling's
+    /// current token; a scope that has been popped resolves to nothing at all.
+    fn binding_is_shadowed(&self, name: &str, bound_at: usize, token: u64) -> bool {
+        let Some(bound_index) = self
+            .scope_ids
+            .iter()
+            .rposition(|scope_id| *scope_id == bound_at)
+        else {
+            return true;
         };
-        if self.scopes.len() <= declared_at || !self.scopes[declared_at].contains(name) {
+        if bound_index >= self.scopes.len() || bound_index >= self.binding_tokens.len() {
+            return true;
+        }
+        if !self.scopes[bound_index].contains(name) {
+            return true;
+        }
+        if self.binding_tokens[bound_index].get(name).copied() != Some(token) {
             return true;
         }
         self.scopes
             .iter()
-            .skip(declared_at + 1)
+            .skip(bound_index + 1)
             .any(|scope| scope.contains(name))
+    }
+
+    /// Whether a binding nearer than the object declaration spells `name`.
+    ///
+    /// An object is declared at a known scope. A scope inside that one holding
+    /// the same name is a parameter, a loop binder, a `catch` binder or
+    /// another declaration that shadows it, and a later same-scope declaration
+    /// or assignment replaces its binding token, so a receiver of that spelling
+    /// is that binding's value rather than the object.
+    fn object_name_is_shadowed(&self, name: &str) -> bool {
+        let Some(&declared_at) = self.object_scopes.get(name) else {
+            return false;
+        };
+        let Some(&token) = self.object_tokens.get(name) else {
+            return true;
+        };
+        self.binding_is_shadowed(name, declared_at, token)
+    }
+
+    /// Whether a binding nearer than the import or declaration spells `name`.
+    ///
+    /// The module half of [`Self::object_name_is_shadowed`]: a parameter, loop
+    /// binder, `catch` binder, local or same-scope rebinding of that spelling
+    /// is that binding's value, so the private check must not treat the
+    /// receiver as the module it shadows.
+    fn module_name_is_shadowed(&self, name: &str) -> bool {
+        let Some(&bound_at) = self.module_alias_scopes.get(name) else {
+            return false;
+        };
+        let Some(&token) = self.module_alias_tokens.get(name) else {
+            return true;
+        };
+        self.binding_is_shadowed(name, bound_at, token)
     }
 
     /// The declared type of a field on `object`, walking the `extends` chain
@@ -1380,6 +1564,29 @@ impl Analyzer {
         None
     }
 
+    /// Refuses a dotted access to a private member of the module `receiver`
+    /// names, unless a nearer or later binding owns that spelling.
+    fn check_module_private_member(&mut self, receiver: &str, member: &str, span: &Span) {
+        if self.module_name_is_shadowed(receiver) {
+            return;
+        }
+        let module = self
+            .module_aliases
+            .get(receiver)
+            .cloned()
+            .unwrap_or_else(|| receiver.to_string());
+        let is_private = self
+            .module_privates
+            .get(&module)
+            .is_some_and(|private| private.iter().any(|name| name == member));
+        if is_private {
+            self.add_error(
+                &format!("Module '{module}' member '{member}' is private"),
+                *span,
+            );
+        }
+    }
+
     fn analyze_expr(&mut self, expr: &Expr, span: &Span) {
         match expr {
             Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing => {}
@@ -1409,11 +1616,11 @@ impl Analyzer {
                     self.check_arguments(name, &signature, args);
                 }
             }
-            Expr::Property {
-                object,
-                property: _,
-            } => {
+            Expr::Property { object, property } => {
                 self.analyze_expr(object, span);
+                if let Expr::Variable(receiver_name, _) = &**object {
+                    self.check_module_private_member(receiver_name, property, span);
+                }
             }
             Expr::MethodCall {
                 receiver,
@@ -1434,6 +1641,17 @@ impl Analyzer {
                 }
                 for arg in args {
                     self.analyze_expr(arg, span);
+                }
+                // A member a module marked `private` is the module's own: a
+                // dotted call to it is refused here, naming the boundary,
+                // rather than left for a VM to report the member as missing.
+                // A module's own body reaches the declaration by its bare
+                // name; a dotted call never resolves it, there or in a nested
+                // module body, on either VM. A receiver a nearer scope binds
+                // is that binding's value rather than the module, so it is
+                // not checked against the module's privates.
+                if let Expr::Variable(receiver_name, _) = &**receiver {
+                    self.check_module_private_member(receiver_name, method, span);
                 }
                 if let Some(object) = self.receiver_object(receiver) {
                     if let Some(signature) = self.resolve_method_signature(&object, method) {
@@ -1944,6 +2162,30 @@ mod tests {
         assert!(
             outcome.is_ok(),
             "the later program's `Thing` declares no `add` and must not inherit the earlier signature: {outcome:?}"
+        );
+    }
+
+    /// Module metadata recorded while walking one program belongs to that
+    /// program only: a reused analyzer must not apply an earlier program's
+    /// module private-member table, aliases, or binding scopes to a later
+    /// program that never imported or declared that module.
+    #[test]
+    fn edge_module_metadata_does_not_leak_between_programs() {
+        let declarations = program(
+            "module Hidden\n\
+                 private to secret()\n\
+                     give back 1\n\
+                 end\n\
+             end\n",
+        );
+        let mut analyzer = super::Analyzer::new();
+        analyzer
+            .analyze(&declarations)
+            .expect("the declaring program is well formed");
+        let outcome = analyzer.analyze(&program("say Hidden.secret()\n"));
+        assert!(
+            outcome.is_ok(),
+            "the later program does not declare or import `Hidden` and must not inherit its private table: {outcome:?}"
         );
     }
 }

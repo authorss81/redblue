@@ -64,7 +64,7 @@ set 名前 to "Japanese"  // Unicode allowed
 
 ### Keywords
 
-Redblue reserves 47 words, each with a rule in the parser that reads it:
+Redblue reserves 49 words, each with a rule in the parser that reads it:
 
 | Category | Keywords |
 |----------|----------|
@@ -74,12 +74,12 @@ Redblue reserves 47 words, each with a rule in the parser that reads it:
 | Jumps | break, skip, return, give back |
 | Errors | might fail, try, catch, finally |
 | Output | say, print |
-| Modules | module, import, export, as |
+| Modules | module, import, export, public, private, as |
 | Logic | and, or, not, mod |
 | Tests | test, expect |
 | Objects | object, has, can, this, extends |
 
-`give back` and `might fail` are two words each, which is why 47 words make 45
+`give back` and `might fail` are two words each, which is why 49 words make 47
 keyword forms. Every other word here is reserved on its own. A word that is not
 on this list is an ordinary identifier; see the appendix at the end for the ones
 that used to be listed and are not any more. `needs` and `guarantees` are not
@@ -2811,7 +2811,7 @@ See [GRAMMAR.md](GRAMMAR.md) for the complete EBNF grammar specification.
 | return/give back | Function return |
 | might fail | Error-prone operation |
 | constant | Declare a name that may not be rebound |
-| module/import/export/as | Module system |
+| module/import/export/public/private/as | Module system and member visibility |
 | and/or/not | Logical operators |
 | mod | Remainder |
 | try/catch/finally | Error handling |
@@ -2897,3 +2897,45 @@ theme only chooses colours when colour is enabled.
 - **`.rbl`** (canonical): Recommended extension for all new Redblue source files, packages, applications, OS modules, and test suites. Avoids OS/editor/GitHub Linguist collisions with Ruby (`.rb`).
 - **`.redblue`** (explicit): Supported unambiguous extension for standalone scripts and configurations.
 - **`.rb`** (legacy compatibility): Continues to be accepted by `rb` (`run`, `compile`, `disasm`, `test`, `bundle`, and module resolution) for backwards compatibility with existing corpora and scripts.
+
+### Member visibility (`public` / `private`)
+
+A `to` declaration in a module may carry `private` or `public`. A declaration
+with no modifier is `public`, so a module written before the modifier keeps the
+surface it always had.
+
+```redblue
+module PaymentProcessor
+    private to secret_rounding(amount)
+        give back amount
+    end
+
+    public to process_payment(amount)
+        give back secret_rounding(amount)
+    end
+
+    export all
+end
+
+import PaymentProcessor
+set ok to PaymentProcessor.process_payment(10)
+// PaymentProcessor.secret_rounding(10)  -> AnalyzerError:
+// Module 'PaymentProcessor' member 'secret_rounding' is private
+```
+
+The rules:
+
+- A `private` declaration is the module's own: its other functions call it by
+  its bare name, and no importer reaches it.
+- `export all` publishes only the declarations not marked `private`. An
+  `export` list naming a `private` declaration is refused with
+  `Module 'M' exports 'x', which is private`.
+- Calling a `private` member of an imported module file from outside is refused
+  by the analyzer and, if the program is run without the analyzer, by both VMs,
+  as `Module 'M' member 'x' is private`. A `private` member of a `module … end`
+  declaration is never published: a dotted call to it is refused by the
+  analyzer as `Module 'M' member 'x' is private` and, if the program is run
+  without the analyzer, by both VMs as `Module 'M' has no function 'x'`.
+- The modifier marks a `to` declaration only. `private set`, `private constant`
+  and two modifiers on one declaration (`public private to f()`) are
+  `ParserError`s naming the offending word.
