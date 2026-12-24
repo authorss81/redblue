@@ -70,9 +70,9 @@ pub use bytecode::{compile_source, Chunk, Opcode};
 pub use interpreter::{
     resolve_max_iterations, resolve_max_iterations_from, resolve_max_steps, resolve_max_steps_from,
     run_isolated, run_isolated_in, run_isolated_in_with_features, run_isolated_with_depth,
-    run_isolated_with_depth_in, run_isolated_with_depth_in_hook, CallContext, Vm, MAX_CALL_DEPTH,
-    MAX_CALL_DEPTH_ENV, MAX_ITERATIONS, MAX_ITERATIONS_ENV, MAX_STEPS, MAX_STEPS_ENV,
-    NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS,
+    run_isolated_with_depth_in, run_isolated_with_depth_in_hook, run_isolated_with_limits,
+    CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV, MAX_ITERATIONS, MAX_ITERATIONS_ENV,
+    MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS,
 };
 pub use runtime::{ArenaScope, ArenaSlice, RegionArena};
 pub use shape::ShapeId;

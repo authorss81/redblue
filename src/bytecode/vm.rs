@@ -1477,6 +1477,25 @@ impl BytecodeVm {
         vm
     }
 
+    /// Builds a VM with explicit call-depth, iteration and step limits,
+    /// ignoring the environment.
+    ///
+    /// A zero call depth selects [`MAX_CALL_DEPTH`]; the other two follow
+    /// [`BytecodeVm::with_limits`].
+    pub fn with_limits_and_depth(
+        max_call_depth: usize,
+        max_iterations: usize,
+        max_steps: usize,
+    ) -> Self {
+        let mut vm = Self::with_limits(max_iterations, max_steps);
+        vm.max_call_depth = if max_call_depth == 0 {
+            MAX_CALL_DEPTH
+        } else {
+            max_call_depth
+        };
+        vm
+    }
+
     /// Builds a VM with an explicit hot-loop lowering threshold.
     ///
     /// `0` disables the lowering pass while keeping the invocations and
@@ -7749,5 +7768,26 @@ mod osr_restore_tests {
             vm.constants.contains("FIXED"),
             "a constant declared natively before the error must remain constant"
         );
+    }
+}
+
+#[cfg(test)]
+mod explicit_limits_tests {
+    use super::*;
+
+    #[test]
+    fn edge_with_limits_and_depth_normalizes_zero_call_depth() {
+        let vm = BytecodeVm::with_limits_and_depth(0, 0, 0);
+        assert_eq!(
+            vm.max_call_depth, MAX_CALL_DEPTH,
+            "a zero call depth must select MAX_CALL_DEPTH, not an environment default"
+        );
+        assert_eq!(vm.max_iterations, MAX_ITERATIONS);
+        assert_eq!(vm.max_steps, MAX_STEPS);
+
+        let vm = BytecodeVm::with_limits_and_depth(7, 11, 13);
+        assert_eq!(vm.max_call_depth, 7);
+        assert_eq!(vm.max_iterations, 11);
+        assert_eq!(vm.max_steps, 13);
     }
 }

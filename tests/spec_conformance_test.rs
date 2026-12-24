@@ -75,8 +75,8 @@ impl Category {
 /// The answer the specification requires for one conformance program.
 #[derive(Debug, Clone, PartialEq)]
 enum Expected {
-    /// The program succeeds and prints exactly these lines.
-    Output(Vec<String>),
+    /// The program succeeds, prints exactly these lines, and returns `value`.
+    Output { output: Vec<String>, value: Typed },
     /// The program is refused with this public error label, optional message,
     /// optional expected stdout (for a program that prints before failing), and
     /// optional expected source position.
@@ -84,10 +84,10 @@ enum Expected {
         label: &'static str,
         message: Option<String>,
         output: Vec<String>,
-        /// What the CLI engines actually write to stdout on failure: `say`
-        /// lines are flushed only on successful completion (or a deliberate
-        /// `sys.exit`), so a failing run emits nothing unless the program wrote
-        /// through a direct-output builtin.
+        /// What the CLI engines actually write to stdout before failing.
+        /// `say` output emitted before the failing statement reaches stdout on
+        /// both `rb run` and `rb vm`, so a print-then-fail program keeps its
+        /// pre-failure lines here.
         cli_output: Vec<String>,
         position: Option<(usize, usize)>,
     },
@@ -113,13 +113,36 @@ fn ok_case(
         category,
         name: name.into(),
         source: source.into(),
-        expected: Expected::Output(expected),
+        expected: Expected::Output {
+            output: expected,
+            value: Typed::Nothing,
+        },
         curated,
     }
 }
 
 fn curated(category: Category, name: &str, source: &str, expected: &[&str]) -> Case {
     ok_case(category, name, source, lines(expected), true)
+}
+
+/// A curated success case that also pins the (possibly unprinted) returned value.
+fn curated_value(
+    category: Category,
+    name: &str,
+    source: &str,
+    expected: &[&str],
+    value: Typed,
+) -> Case {
+    Case {
+        category,
+        name: name.to_string(),
+        source: source.to_string(),
+        expected: Expected::Output {
+            output: lines(expected),
+            value,
+        },
+        curated: true,
+    }
 }
 
 fn err_case(
@@ -197,7 +220,7 @@ fn curated_err_with_output(
             label,
             message: message.map(str::to_string),
             output: lines(output),
-            cli_output: Vec::new(),
+            cli_output: lines(output),
             position: Some(position),
         },
         curated: true,
@@ -329,6 +352,13 @@ fn lexer_curated() -> Vec<Case> {
             "\u{FEFF}say \"crlf\"\r\nsay 1 + 2\r\n",
             &["crlf", "3"],
         ),
+        curated_value(
+            Category::Lexer,
+            "lex_curated_unprinted_return_value",
+            "set x to 2 + 3\nsay \"ok\"\nx * 10\n",
+            &["ok"],
+            Typed::Number(50.0),
+        ),
     ]
 }
 
@@ -381,6 +411,13 @@ fn parser_curated() -> Vec<Case> {
             "parse_curated_unary_grouping",
             "set x to 5\nsay -x\nsay -(x + 1)\nsay 2 * -x\n",
             &["-5", "-6", "-10"],
+        ),
+        curated_value(
+            Category::Parser,
+            "parse_curated_unprinted_return_value",
+            "set total to 2 + 3 * 4\nsay \"ok\"\ntotal\n",
+            &["ok"],
+            Typed::Number(14.0),
         ),
     ]
 }
@@ -441,6 +478,13 @@ fn control_flow_curated() -> Vec<Case> {
             "set total to 0\nfor each i from 1 to 3\n    for each j from 1 to 3\n        set total to total + i * j\n    end\nend\nsay total\n",
             &["36"],
         ),
+        curated_value(
+            Category::ControlFlow,
+            "cf_curated_unprinted_return_value",
+            "set total to 0\nfor each i from 1 to 4\n    set total to total + i\nend\nsay total\ntotal == 10\n",
+            &["10"],
+            Typed::YesNo(true),
+        ),
     ]
 }
 
@@ -499,6 +543,17 @@ fn stdlib_curated() -> Vec<Case> {
             "std_curated_encodings",
             "import hex\nimport base64\nsay hex.encode(\"hi\")\nsay hex.decode(\"6869\")\nsay base64.encode(\"hi\")\nsay base64.decode(\"aGk=\")\n",
             &["6869", "[104, 105]", "aGk=", "[104, 105]"],
+        ),
+        curated_value(
+            Category::Stdlib,
+            "std_curated_unprinted_return_value",
+            "say \"ok\"\nsort([3, 1, 2])\n",
+            &["ok"],
+            Typed::List(vec![
+                Typed::Number(1.0),
+                Typed::Number(2.0),
+                Typed::Number(3.0),
+            ]),
         ),
     ]
 }
@@ -564,6 +619,13 @@ fn oop_curated() -> Vec<Case> {
             "oop_curated_two_fields",
             "object Pair\n    has a default 2\n    has b default 5\n    to can sum()\n        give back this.a + this.b\n    end\n    to can diff()\n        give back this.a - this.b\n    end\nend\nsay Pair.a\nsay Pair.b\nsay Pair.sum()\nsay Pair.diff()\n",
             &["2", "5", "7", "-3"],
+        ),
+        curated_value(
+            Category::Oop,
+            "oop_curated_unprinted_return_value",
+            "object Counter\n    has total default 0\n    to can bump()\n        set this.total to this.total + 1\n        give back this\n    end\nend\nset bumped to Counter.bump()\nsay bumped.total\nbumped.total\n",
+            &["1"],
+            Typed::Number(1.0),
         ),
     ]
 }
@@ -3239,7 +3301,10 @@ fn generated_errors() -> Vec<Case> {
 
 fn verify_outcome(outcome: &Outcome, expected: &Expected) -> Result<(), String> {
     match expected {
-        Expected::Output(expected_lines) => {
+        Expected::Output {
+            output: expected_lines,
+            value: expected_value,
+        } => {
             if outcome.output != *expected_lines {
                 return Err(format!(
                     "expected output {:?}, got {:?}",
@@ -3247,9 +3312,16 @@ fn verify_outcome(outcome: &Outcome, expected: &Expected) -> Result<(), String> 
                 ));
             }
             match &outcome.result {
-                Ok(_) => Ok(()),
+                Ok(value) => {
+                    if value != expected_value {
+                        return Err(format!(
+                            "expected returned value {expected_value:?}, got {value:?}"
+                        ));
+                    }
+                    Ok(())
+                }
                 Err(failure) => Err(format!(
-                    "expected success printing {:?}, got failure {}",
+                    "expected success printing {:?} and returning {expected_value:?}, got failure {}",
                     expected_lines,
                     vm::show(failure)
                 )),
@@ -3585,7 +3657,10 @@ fn check_cli_failure(
 fn check_cli_case(case: &Case, observed: &CliCaseObservation) -> Result<(), String> {
     let context = |reason: String| format!("{} (cli): {reason}", case.name);
     match &case.expected {
-        Expected::Output(expected_lines) => {
+        Expected::Output {
+            output: expected_lines,
+            ..
+        } => {
             if observed.run.result.is_err() {
                 return Err(context(format!("rb run failed: {:?}", observed.run.result)));
             }
@@ -3832,7 +3907,7 @@ fn formatter_and_analyzer_are_consistent_across_the_corpus() {
             let source = &case.source;
             let expected_failure = match &case.expected {
                 Expected::Failure { label, message, .. } => Some((*label, message.as_deref())),
-                Expected::Output(_) => None,
+                Expected::Output { .. } => None,
             };
             let tokens = match redblue::lexer::Lexer::tokenize(source) {
                 Ok(tokens) => {
@@ -4045,7 +4120,10 @@ fn corpus_generation_and_execution_are_deterministic() {
 #[test]
 fn edge_mismatch_guard_detects_output_and_value_divergence() {
     let source = "say 1 + 1\n";
-    let expected = Expected::Output(lines(&["2"]));
+    let expected = Expected::Output {
+        output: lines(&["2"]),
+        value: Typed::Nothing,
+    };
     let tree = vm::tree_walk(source);
     let bytecode = vm::bytecode(source);
     assert!(compare_pair(&tree, &bytecode, &expected).is_ok());
@@ -4060,7 +4138,14 @@ fn edge_mismatch_guard_detects_output_and_value_divergence() {
     );
 
     assert!(
-        verify_outcome(&tree, &Expected::Output(lines(&["3"]))).is_err(),
+        verify_outcome(
+            &tree,
+            &Expected::Output {
+                output: lines(&["3"]),
+                value: Typed::Nothing,
+            }
+        )
+        .is_err(),
         "a wrong expected stdout must be rejected"
     );
 
@@ -4068,7 +4153,19 @@ fn edge_mismatch_guard_detects_output_and_value_divergence() {
     value_mismatch.result = Ok(Typed::Number(2.0));
     let err = compare_pair(&tree, &value_mismatch, &expected)
         .expect_err("a returned-value divergence must be rejected by the comparator");
-    assert!(err.contains("engine divergence"), "{err}");
+    assert!(
+        err.contains("engine divergence") || err.contains("expected returned value"),
+        "{err}"
+    );
+
+    let wrong_value = Expected::Output {
+        output: lines(&["2"]),
+        value: Typed::Number(2.0),
+    };
+    let err = verify_outcome(&tree, &wrong_value).expect_err(
+        "a wrong expected returned value must be rejected even when both engines agree",
+    );
+    assert!(err.contains("expected returned value"), "{err}");
 }
 
 #[test]
@@ -4266,4 +4363,116 @@ fn edge_mismatch_guard_detects_cli_stdout_title_and_position_divergence() {
     let err = check_cli_case(&output_case, &stdout_mismatch)
         .expect_err("a CLI stdout divergence must be rejected");
     assert!(err.contains("CLI stdout divergence"), "{err}");
+}
+
+fn print_then_fail_cli_case() -> Case {
+    curated_err_with_output(
+        Category::Errors,
+        "cli_guard_print_then_fail",
+        "say \"before\"\nsay 1 / 0\n",
+        "RuntimeError",
+        Some("Division by zero"),
+        &["before"],
+        (2, 1),
+    )
+}
+
+fn print_then_fail_cli_observed(stdout: &[&str]) -> CliCaseObservation {
+    let run_failure = CliFailure {
+        title: "RuntimeError: Division by zero".to_string(),
+        line: Some(2),
+        column: Some(1),
+        column_exact: true,
+    };
+    let vm_failure = CliFailure {
+        title: "RuntimeError: Division by zero".to_string(),
+        line: Some(2),
+        column: Some(1),
+        column_exact: false,
+    };
+    let run = CliOutcome {
+        stdout: lines(stdout),
+        result: Err(run_failure),
+    };
+    let vm = CliOutcome {
+        stdout: lines(stdout),
+        result: Err(vm_failure),
+    };
+    CliCaseObservation {
+        run,
+        compile: Ok(()),
+        vm: Some(vm),
+    }
+}
+
+#[test]
+fn cli_curated_print_then_fail_case_expects_prefailure_output() {
+    let case = print_then_fail_cli_case();
+    match &case.expected {
+        Expected::Failure {
+            output, cli_output, ..
+        } => {
+            assert_eq!(output, &lines(&["before"]));
+            assert_eq!(cli_output, &lines(&["before"]));
+        }
+        other => panic!("expected a failure case, got {other:?}"),
+    }
+    let observed = print_then_fail_cli_observed(&["before"]);
+    assert!(
+        check_cli_case(&case, &observed).is_ok(),
+        "both engines flushing the pre-failure line must be accepted"
+    );
+}
+
+#[test]
+fn edge_print_then_fail_cli_output_mismatch_is_rejected() {
+    let case = print_then_fail_cli_case();
+    let missing = print_then_fail_cli_observed(&[]);
+    let err =
+        check_cli_case(&case, &missing).expect_err("missing pre-failure stdout must be rejected");
+    assert!(err.contains("before failing"), "{err}");
+
+    let extra = print_then_fail_cli_observed(&["before", "after"]);
+    let err =
+        check_cli_case(&case, &extra).expect_err("extra stdout after the failure must be rejected");
+    assert!(err.contains("before failing"), "{err}");
+}
+
+#[test]
+fn print_then_fail_engines_must_agree_on_flushed_output() {
+    let case = print_then_fail_cli_case();
+    let scratch = Scratch::new("cli-print-then-fail");
+    let observed = scratch.observe(&case);
+    assert_eq!(
+        observed.run.stdout,
+        lines(&["before"]),
+        "rb run must flush the pre-failure line"
+    );
+    let vm_outcome = observed
+        .vm
+        .as_ref()
+        .expect("rb compile should produce a chunk for the print-then-fail case");
+    assert_eq!(
+        vm_outcome.stdout,
+        lines(&["before"]),
+        "rb vm must flush the pre-failure line"
+    );
+    check_cli_case(&case, &observed)
+        .unwrap_or_else(|reason| panic!("real engines must agree on flushed output: {reason}"));
+
+    let mut dropped_vm = observed.clone();
+    if let Some(vm) = &mut dropped_vm.vm {
+        vm.stdout = Vec::new();
+    }
+    assert!(
+        check_cli_case(&case, &dropped_vm).is_err(),
+        "a run/vm flushed-output divergence must be rejected"
+    );
+
+    let mut dropped_run = observed;
+    dropped_run.run.stdout = Vec::new();
+    assert!(
+        check_cli_case(&case, &dropped_run).is_err(),
+        "a run that drops its pre-failure output must be rejected"
+    );
 }

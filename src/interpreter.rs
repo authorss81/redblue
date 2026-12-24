@@ -171,12 +171,24 @@ impl RunPinMode {
     }
 }
 
+/// Explicit interpreter limits that override the ambient environment.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExplicitLimits {
+    /// Maximum recursive call depth.
+    pub max_call_depth: usize,
+    /// Maximum iterations of any one loop.
+    pub max_iterations: usize,
+    /// Maximum statements executed for one program.
+    pub max_steps: usize,
+}
+
 /// Options for one isolated VM run.
 struct RunOptions {
     coverage: bool,
     profile: crate::stdlib::StdlibProfile,
     profiled: bool,
     pin_mode: RunPinMode,
+    limits: Option<ExplicitLimits>,
 }
 
 /// Runs `program` on a thread whose stack is sized for the configured call
@@ -216,6 +228,7 @@ pub fn run_isolated_in_with_profile(
             profile,
             profiled: false,
             pin_mode: RunPinMode::Production(Vec::new()),
+            limits: None,
         },
     )
 }
@@ -237,6 +250,7 @@ pub fn run_isolated_in_with_profile_profiled(
             profile,
             profiled: true,
             pin_mode: RunPinMode::Production(Vec::new()),
+            limits: None,
         },
     )
 }
@@ -244,6 +258,46 @@ pub fn run_isolated_in_with_profile_profiled(
 /// [`run_isolated_with_depth`] against `root` — see [`run_isolated_in`].
 pub fn run_isolated_with_depth(program: &Program, depth: usize) -> (Vm, Result<Value>) {
     run_isolated_with_depth_in(program, depth, std::path::Path::new("."))
+}
+
+/// Runs `program` with explicit call-depth, iteration and step limits,
+/// ignoring any `REDBLUE_MAX_*` environment overrides.
+///
+/// A zero call depth selects [`MAX_CALL_DEPTH`], so the sized interpreter
+/// thread and the VM's depth counter always agree on the effective limit.
+///
+/// The limits travel into the VM that runs on the sized interpreter thread, so
+/// a caller that needs an environment-independent harness never has to mutate
+/// process-global environment variables.
+pub fn run_isolated_with_limits(
+    program: &Program,
+    max_call_depth: usize,
+    max_iterations: usize,
+    max_steps: usize,
+) -> (Vm, Result<Value>) {
+    let max_call_depth = if max_call_depth == 0 {
+        MAX_CALL_DEPTH
+    } else {
+        max_call_depth
+    };
+    let limits = ExplicitLimits {
+        max_call_depth,
+        max_iterations,
+        max_steps,
+    };
+    run_isolated_with_depth_in_hook_coverage(
+        program,
+        limits.max_call_depth,
+        std::path::Path::new("."),
+        None,
+        RunOptions {
+            coverage: false,
+            profile: crate::stdlib::StdlibProfile::Full,
+            profiled: false,
+            pin_mode: RunPinMode::Production(Vec::new()),
+            limits: Some(limits),
+        },
+    )
 }
 
 /// [`run_isolated_with_depth`] against `root` — see [`run_isolated_in`].
@@ -288,6 +342,7 @@ pub fn run_isolated_with_depth_in_hook(
             profile: crate::stdlib::StdlibProfile::Full,
             profiled: false,
             pin_mode: RunPinMode::Production(Vec::new()),
+            limits: None,
         },
     )
 }
@@ -304,6 +359,7 @@ pub fn run_isolated_with_coverage(program: &Program) -> (Vm, Result<Value>) {
             profile: crate::stdlib::StdlibProfile::Full,
             profiled: false,
             pin_mode: RunPinMode::Production(Vec::new()),
+            limits: None,
         },
     )
 }
@@ -325,6 +381,7 @@ pub fn run_isolated_in_with_features(
             profile: crate::stdlib::StdlibProfile::Full,
             profiled: false,
             pin_mode: RunPinMode::Production(features.to_vec()),
+            limits: None,
         },
     )
 }
@@ -347,6 +404,7 @@ pub fn run_isolated_in_for_test_with_features(
             profile: crate::stdlib::StdlibProfile::Full,
             profiled: false,
             pin_mode: RunPinMode::Test(features.to_vec()),
+            limits: None,
         },
     )
 }
@@ -363,6 +421,7 @@ fn run_isolated_with_depth_in_hook_coverage(
         profile,
         profiled,
         pin_mode,
+        limits,
     } = options;
     let limit = depth.max(1);
     let root = root.to_path_buf();
@@ -379,6 +438,7 @@ fn run_isolated_with_depth_in_hook_coverage(
                 profile,
                 profiled,
                 pin_mode,
+                limits,
             },
         );
     }
@@ -402,6 +462,9 @@ fn run_isolated_with_depth_in_hook_coverage(
                 crate::logging::reset();
                 crate::wasm::join_capture(capture_member);
                 let mut vm = Vm::new_program_in_with_profile(&root, profile);
+                if let Some(limits) = limits {
+                    vm.apply_explicit_limits(limits);
+                }
                 pin_mode.apply(&mut vm, &root);
                 vm.set_debug_hook(hook);
                 if coverage {
@@ -426,6 +489,7 @@ fn run_isolated_with_depth_in_hook_coverage(
                         profile,
                         profiled,
                         pin_mode,
+                        limits,
                     },
                 )
             }
@@ -473,6 +537,7 @@ fn run_without_a_sized_thread(
         profile,
         profiled,
         pin_mode,
+        limits,
     } = options;
     #[cfg(target_arch = "wasm32")]
     {
@@ -484,6 +549,9 @@ fn run_without_a_sized_thread(
         // the caller's.
         crate::logging::reset();
         let mut vm = Vm::new_program_in_with_profile(&root, profile);
+        if let Some(limits) = limits {
+            vm.apply_explicit_limits(limits);
+        }
         pin_mode.apply(&mut vm, &root);
         vm.set_debug_hook(hook);
         if coverage {
@@ -497,7 +565,9 @@ fn run_without_a_sized_thread(
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (program, root, hook, coverage, profile, profiled, pin_mode);
+        let _ = (
+            program, root, hook, coverage, profile, profiled, pin_mode, limits,
+        );
         (
             Vm::new(),
             Err(Error::Limit(
@@ -1436,6 +1506,36 @@ impl Vm {
         vm.max_iterations = resolve_max_iterations_from(Some(max_iterations));
         vm.max_steps = resolve_max_steps_from(Some(max_steps));
         vm
+    }
+
+    /// Builds a VM with explicit call-depth, iteration and step limits,
+    /// ignoring the environment.
+    ///
+    /// A zero call depth selects [`MAX_CALL_DEPTH`]; the other two follow
+    /// [`Vm::with_limits`].
+    pub fn with_limits_and_depth(
+        max_call_depth: usize,
+        max_iterations: usize,
+        max_steps: usize,
+    ) -> Self {
+        let mut vm = Self::with_limits(max_iterations, max_steps);
+        vm.max_call_depth = if max_call_depth == 0 {
+            MAX_CALL_DEPTH
+        } else {
+            max_call_depth
+        };
+        vm
+    }
+
+    /// Applies explicit limits without consulting the process environment.
+    fn apply_explicit_limits(&mut self, limits: ExplicitLimits) {
+        self.max_call_depth = if limits.max_call_depth == 0 {
+            MAX_CALL_DEPTH
+        } else {
+            limits.max_call_depth
+        };
+        self.max_iterations = resolve_max_iterations_from(Some(limits.max_iterations));
+        self.max_steps = resolve_max_steps_from(Some(limits.max_steps));
     }
 
     /// Charges one statement to the step budget, failing once the program has
@@ -5047,5 +5147,34 @@ classify({})
         }
 
         let _revived = watch.upgrade().expect("cycle storage is gone");
+    }
+
+    #[test]
+    fn edge_explicit_limits_normalize_zero_call_depth_for_stack_and_vm() {
+        let source = "to add(n)\n    if n is 0 then\n        give back 0\n    end\n    give back n + add(n - 1)\nend\nadd(3)\n";
+        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+        let program = crate::parser::parse(tokens).expect("source parses");
+        let (vm, result) = run_isolated_with_limits(&program, 0, 0, 0);
+        assert_eq!(
+            result.expect("the program should run"),
+            Value::Number(6.0),
+            "a zero call depth must run at the default depth, not a one-frame stack"
+        );
+        assert_eq!(
+            vm.max_call_depth, MAX_CALL_DEPTH,
+            "a zero call depth must select MAX_CALL_DEPTH"
+        );
+        assert_eq!(vm.max_iterations, MAX_ITERATIONS);
+        assert_eq!(vm.max_steps, MAX_STEPS);
+
+        let vm = Vm::with_limits_and_depth(0, 0, 0);
+        assert_eq!(vm.max_call_depth, MAX_CALL_DEPTH);
+        assert_eq!(vm.max_iterations, MAX_ITERATIONS);
+        assert_eq!(vm.max_steps, MAX_STEPS);
+
+        let vm = Vm::with_limits_and_depth(7, 11, 13);
+        assert_eq!(vm.max_call_depth, 7);
+        assert_eq!(vm.max_iterations, 11);
+        assert_eq!(vm.max_steps, 13);
     }
 }
