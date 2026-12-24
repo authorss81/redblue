@@ -390,6 +390,32 @@ impl Bundler<'_> {
             return Err(format!("Cannot find module '{name}'"));
         };
 
+        // A bundled module is emitted as an inline `module ... end` declaration,
+        // which carries no manifest of its own. A module whose manifest declares
+        // capabilities must not lose that restriction by being bundled, so
+        // refuse to fold it rather than emit an unrestricted declaration.
+        if let Some(package) = self
+            .pins
+            .module_package(name)
+            .map_err(|error| error.to_string())?
+        {
+            let declared = if package.allowed.is_empty() {
+                "none".to_string()
+            } else {
+                package
+                    .allowed
+                    .iter()
+                    .map(|capability| capability.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            return Err(format!(
+                "Cannot bundle module '{name}': its manifest declares capabilities ({declared}) \
+                 that the bundled module declaration cannot enforce; run the program against the \
+                 installed module instead"
+            ));
+        }
+
         // A same-named declaration that has not run yet is a different
         // namespace from the file `rb run` loads at this point. Emitting the
         // file under its own name would collide with that later declaration,

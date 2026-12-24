@@ -26,7 +26,7 @@
 //! anything is written to the cache.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -73,17 +73,190 @@ struct Provenance {
 ///
 /// Exported so registry operators and tests sign exactly what verification
 /// checks. Each field is on its own line after a version tag, so no field can
-/// be confused with another by moving text across a separator.
+/// be confused with another by moving text across a separator. Manifest
+/// metadata is part of the payload too: rewriting an inline manifest, its
+/// digest, or the manifest URL after signing must invalidate the signature.
 pub fn provenance_payload(
     name: &str,
     version: &str,
     sha256: &str,
     url: &str,
     publisher: &str,
+    manifest_sha256: Option<&str>,
+    manifest_digest: Option<&str>,
+    manifest_url: Option<&str>,
 ) -> String {
+    fn optional(value: Option<&str>) -> String {
+        match value {
+            Some(value) => format!("value:{value}"),
+            None => "none".to_string(),
+        }
+    }
     format!(
-        "redblue-package-provenance-v1\nname={name}\nversion={version}\nsha256={sha256}\nurl={url}\npublisher={publisher}\n"
+        "redblue-package-provenance-v2\nname={name}\nversion={version}\nsha256={sha256}\nurl={url}\npublisher={publisher}\nmanifest_sha256={}\nmanifest={}\nmanifest_url={}\n",
+        optional(manifest_sha256),
+        optional(manifest_digest),
+        optional(manifest_url),
     )
+}
+
+/// A configured trust anchor for signed registry provenance.
+///
+/// Verification never trusts the `public_key` embedded in an index entry by
+/// itself: the entry's Ed25519 key must also be one of these pinned keys. The
+/// trust set is configured locally (CLI flag, environment, or project trust
+/// file), never fetched from the same registry index being verified.
+#[derive(Debug, Clone, Default)]
+pub struct TrustedKeys {
+    keys: BTreeSet<[u8; 32]>,
+}
+
+impl TrustedKeys {
+    /// An empty trust set. An empty set verifies nothing: every signed entry
+    /// is refused until a trusted key is configured.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether no trusted key has been configured.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Adds one Ed25519 public key, accepting hex, base64, or PEM text.
+    pub fn add_key(&mut self, public_key: &str) -> std::result::Result<(), String> {
+        let bytes = decode_ed25519_public_key(public_key)?;
+        self.keys.insert(bytes);
+        Ok(())
+    }
+
+    /// Adds every key in a JSON or line-oriented trust document.
+    pub fn add_text(&mut self, text: &str) -> std::result::Result<(), String> {
+        let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed.starts_with('[') || trimmed.starts_with('{') {
+            let document = crate::runtime::parse_json_document(trimmed)
+                .map_err(|message| format!("trusted key document is not valid JSON: {message}"))?;
+            return self.add_json_value(&document);
+        }
+        // A PEM public key spans lines and contains no commas.
+        let mut lines = trimmed.lines();
+        while let Some(raw) = lines.next() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with("-----BEGIN") {
+                let mut pem = String::from(line);
+                pem.push('\n');
+                let mut closed = false;
+                for next in lines.by_ref() {
+                    let next = next.trim();
+                    pem.push_str(next);
+                    pem.push('\n');
+                    if next.starts_with("-----END") {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return Err("trusted PEM public key has no '-----END' line".to_string());
+                }
+                self.add_key(&pem)?;
+                continue;
+            }
+            // Plain key material, or `id = key` / `id: key` / comma-separated
+            // entries. Try the whole line first so base64 padding is intact,
+            // then whitespace/comma separated tokens.
+            if self.add_key(line).is_ok() {
+                continue;
+            }
+            let mut added = false;
+            for token in line
+                .split(|character: char| character.is_whitespace() || character == ',')
+                .rev()
+            {
+                let token = token.trim_matches(|c| c == '"' || c == '\'');
+                if token.is_empty() {
+                    continue;
+                }
+                if self.add_key(token).is_ok() {
+                    added = true;
+                    break;
+                }
+            }
+            if !added {
+                return Err(format!(
+                    "trusted key line '{line}' is not a valid Ed25519 public key"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn add_json_value(&mut self, value: &Value) -> std::result::Result<(), String> {
+        match value.kind() {
+            ValueKind::Text(text) => self.add_key(text.as_str()),
+            ValueKind::List(items) => {
+                for item in items.as_slice() {
+                    self.add_json_value(item)?;
+                }
+                Ok(())
+            }
+            ValueKind::Record(fields) => {
+                for key in [
+                    "trusted_keys",
+                    "trustedKeys",
+                    "public_keys",
+                    "publicKeys",
+                    "keys",
+                ] {
+                    if let Some(nested) = fields.get(key) {
+                        return self.add_json_value(nested);
+                    }
+                }
+                for key in ["public_key", "publicKey", "key"] {
+                    if let Some(text) = text_field(fields, key) {
+                        return self.add_key(&text);
+                    }
+                }
+                for (_key, nested) in fields.iter() {
+                    self.add_json_value(nested)?;
+                }
+                Ok(())
+            }
+            _ => Err("trusted key document holds a value that is not a key or list".to_string()),
+        }
+    }
+
+    /// Reads a trust document from `path`.
+    pub fn from_file(path: &Path) -> std::result::Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|error| {
+            format!("cannot read trusted key file '{}': {error}", path.display())
+        })?;
+        let mut keys = Self::new();
+        keys.add_text(&text)
+            .map_err(|detail| format!("trusted key file '{}': {detail}", path.display()))?;
+        if keys.is_empty() {
+            return Err(format!(
+                "trusted key file '{}' declares no public keys",
+                path.display()
+            ));
+        }
+        Ok(keys)
+    }
+
+    fn contains_public_key(&self, public_key: &str) -> std::result::Result<bool, String> {
+        let bytes = decode_ed25519_public_key(public_key)?;
+        Ok(self.keys.contains(&bytes))
+    }
+
+    /// Adds every key from another trust set.
+    pub fn merge(&mut self, other: TrustedKeys) {
+        self.keys.extend(other.keys);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +281,7 @@ pub struct RemoteRegistry {
     downloads: RefCell<BTreeMap<(String, String), Option<ModulePayload>>>,
     manifests: RefCell<BTreeMap<String, Option<String>>>,
     locked: RefCell<BTreeMap<String, (Version, Option<String>)>>,
+    trusted_keys: TrustedKeys,
 }
 
 impl RemoteRegistry {
@@ -149,6 +323,7 @@ impl RemoteRegistry {
             downloads: RefCell::new(BTreeMap::new()),
             manifests: RefCell::new(BTreeMap::new()),
             locked: RefCell::new(BTreeMap::new()),
+            trusted_keys: TrustedKeys::new(),
         })
     }
 
@@ -164,6 +339,11 @@ impl RemoteRegistry {
 
     /// Remembers the lockfile entries so a downloaded artifact can be verified
     /// against the lock before it enters any cache.
+    /// Installs the pinned Ed25519 keys trusted to sign registry entries.
+    pub fn set_trusted_keys(&mut self, trusted_keys: TrustedKeys) {
+        self.trusted_keys = trusted_keys;
+    }
+
     pub fn set_locked_modules(&self, modules: &[LockedModule]) {
         let mut locked = self.locked.borrow_mut();
         locked.clear();
@@ -211,6 +391,40 @@ impl RemoteRegistry {
         Ok(Some(text))
     }
 
+    /// Package names near `target` in this remote registry, for the typosquat
+    /// guard.
+    ///
+    /// A sparse index has no list-all endpoint, so when the exact `target`
+    /// index is absent the guard probes the finite set of names one edit away
+    /// (deletions, substitutions and insertions over the module-name
+    /// alphabet). The target itself is checked first through the normal index
+    /// cache, so a published exact name passes and no extra requests are made
+    /// for it. When the exact lookup fails for any reason other than HTTP 404,
+    /// or the client is offline, the guard returns no names and lets the normal
+    /// resolution path report the failure.
+    pub fn typosquat_known_names(&self, target: &str) -> Vec<String> {
+        if self.entries_for(target).is_some() {
+            return vec![target.to_string()];
+        }
+        let is_not_found = self
+            .error
+            .borrow()
+            .as_ref()
+            .is_some_and(|error| error.message().contains("(HTTP 404)"));
+        if self.offline || !is_not_found {
+            return Vec::new();
+        }
+        for candidate in edit_distance_one_names(target) {
+            match self.fetch_index_document(&candidate) {
+                Ok(Some((entries, declared))) if !entries.is_empty() => {
+                    return vec![declared.unwrap_or(candidate)];
+                }
+                _ => continue,
+            }
+        }
+        Vec::new()
+    }
+
     fn index_url(&self, name: &str) -> String {
         let canonical = name.to_ascii_lowercase();
         let chars: Vec<char> = canonical.chars().collect();
@@ -246,6 +460,13 @@ impl RemoteRegistry {
     }
 
     fn fetch_index(&self, name: &str) -> Result<Option<Vec<IndexEntry>>> {
+        Ok(self.fetch_index_document(name)?.map(|(entries, _)| entries))
+    }
+
+    fn fetch_index_document(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Vec<IndexEntry>, Option<String>)>> {
         let url = self.index_url(name);
         let what = format!("index for module '{name}'");
         let Some(body) = self.http_get(&url, &what, MAX_INDEX_BYTES)? else {
@@ -263,11 +484,20 @@ impl RemoteRegistry {
                 Span::unknown(),
             )
         })?;
-        let entries = parse_index(name, &text)?;
+        let declared_name = index_declared_name(&text);
+        // A sparse index path is lowercase while the document keeps the
+        // package's published casing. When a typosquat probe asks for the
+        // lowercase candidate, verify the signed payload against the name the
+        // document declares, provided it names the same module case-insensitively.
+        let parse_name = match declared_name.as_deref() {
+            Some(declared) if declared.eq_ignore_ascii_case(name) => declared,
+            _ => name,
+        };
+        let entries = parse_index(parse_name, &text, &self.trusted_keys)?;
         if body.fresh {
             self.store_http(&url, &body.bytes, body.etag.as_deref())?;
         }
-        Ok(Some(entries))
+        Ok(Some((entries, declared_name)))
     }
 
     fn entry_for(&self, name: &str, version: &Version) -> Option<IndexEntry> {
@@ -415,7 +645,7 @@ impl RemoteRegistry {
         let Some(entry) = self.entry_for(name, version) else {
             return Ok(None);
         };
-        verify_provenance(name, version, &entry.sha256, &entry.url, &entry.provenance)?;
+        verify_provenance(name, version, &entry, &entry.provenance, &self.trusted_keys)?;
         let mut manifest_text = self.fetch_manifest_text(name, version, &entry)?;
         let artifact_url = join_url(&self.base_url, &entry.url);
         let what = format!("module '{name}' {version}");
@@ -484,7 +714,7 @@ impl RemoteRegistry {
                 }
             }
         }
-        verify_provenance(name, version, &entry.sha256, &entry.url, &entry.provenance)?;
+        verify_provenance(name, version, &entry, &entry.provenance, &self.trusted_keys)?;
         if body.fresh {
             self.store_http(&artifact_url, &body.bytes, body.etag.as_deref())?;
         }
@@ -755,8 +985,64 @@ impl Registry for RemoteRegistry {
     }
 }
 
+/// The package name an index document declares at its top level, when it has a
+/// valid module-shaped `name` field.
+fn index_declared_name(text: &str) -> Option<String> {
+    let document = crate::runtime::parse_json_document(text).ok()?;
+    let ValueKind::Record(fields) = document.kind() else {
+        return None;
+    };
+    let name = text_field(fields, "name")?;
+    let trimmed = name.trim();
+    crate::manifest::is_module_name(trimmed).then(|| trimmed.to_string())
+}
+
+/// Every valid module name one edit (Levenshtein distance 1) from `target`,
+/// in deterministic order.
+fn edit_distance_one_names(target: &str) -> Vec<String> {
+    let canonical = target.to_ascii_lowercase();
+    let chars: Vec<char> = canonical.chars().collect();
+    let alphabet: Vec<char> = ('a'..='z')
+        .chain('0'..='9')
+        .chain(std::iter::once('_'))
+        .collect();
+    let mut candidates = std::collections::BTreeSet::new();
+    // Deletions.
+    for index in 0..chars.len() {
+        let mut edited = chars.clone();
+        edited.remove(index);
+        let candidate: String = edited.into_iter().collect();
+        if candidate != canonical && crate::manifest::is_module_name(&candidate) {
+            candidates.insert(candidate);
+        }
+    }
+    // Substitutions.
+    for index in 0..chars.len() {
+        for &letter in &alphabet {
+            let mut edited = chars.clone();
+            edited[index] = letter;
+            let candidate: String = edited.into_iter().collect();
+            if candidate != canonical && crate::manifest::is_module_name(&candidate) {
+                candidates.insert(candidate);
+            }
+        }
+    }
+    // Insertions.
+    for index in 0..=chars.len() {
+        for &letter in &alphabet {
+            let mut edited = chars.clone();
+            edited.insert(index, letter);
+            let candidate: String = edited.into_iter().collect();
+            if candidate != canonical && crate::manifest::is_module_name(&candidate) {
+                candidates.insert(candidate);
+            }
+        }
+    }
+    candidates.into_iter().collect()
+}
+
 /// Parses one sparse index document.
-fn parse_index(name: &str, text: &str) -> Result<Vec<IndexEntry>> {
+fn parse_index(name: &str, text: &str, trusted: &TrustedKeys) -> Result<Vec<IndexEntry>> {
     let document = crate::runtime::parse_json_document(text).map_err(|message| {
         Error::Runtime(
             format!("Registry index for '{name}' is not valid JSON: {message}"),
@@ -771,12 +1057,12 @@ fn parse_index(name: &str, text: &str) -> Result<Vec<IndexEntry>> {
                     Span::unknown(),
                 )
             })?;
-            parse_versions(name, versions)
+            parse_versions(name, versions, trusted)
         }
         ValueKind::List(items) => items
             .as_slice()
             .iter()
-            .map(|item| parse_entry(name, None, item))
+            .map(|item| parse_entry(name, None, item, trusted))
             .collect(),
         _ => Err(Error::Runtime(
             format!("Registry index for '{name}' must be a JSON object"),
@@ -785,17 +1071,17 @@ fn parse_index(name: &str, text: &str) -> Result<Vec<IndexEntry>> {
     }
 }
 
-fn parse_versions(name: &str, versions: &Value) -> Result<Vec<IndexEntry>> {
+fn parse_versions(name: &str, versions: &Value, trusted: &TrustedKeys) -> Result<Vec<IndexEntry>> {
     match versions.kind() {
         ValueKind::List(items) => items
             .as_slice()
             .iter()
-            .map(|item| parse_entry(name, None, item))
+            .map(|item| parse_entry(name, None, item, trusted))
             .collect(),
         ValueKind::Record(map) => {
             let mut entries = Vec::new();
             for (version, item) in map.iter() {
-                entries.push(parse_entry(name, Some(version), item)?);
+                entries.push(parse_entry(name, Some(version), item, trusted)?);
             }
             Ok(entries)
         }
@@ -809,7 +1095,12 @@ fn parse_versions(name: &str, versions: &Value) -> Result<Vec<IndexEntry>> {
     }
 }
 
-fn parse_entry(name: &str, default_version: Option<&str>, value: &Value) -> Result<IndexEntry> {
+fn parse_entry(
+    name: &str,
+    default_version: Option<&str>,
+    value: &Value,
+    trusted: &TrustedKeys,
+) -> Result<IndexEntry> {
     let ValueKind::Record(fields) = value.kind() else {
         return Err(Error::Runtime(
             format!("Registry index for '{name}' holds a version entry that is not a JSON object"),
@@ -853,19 +1144,57 @@ fn parse_entry(name: &str, default_version: Option<&str>, value: &Value) -> Resu
             )
         })?;
     let sha256 = normalize_sha256(name, &version, &digest_text)?;
-    let provenance = parse_provenance(name, &version, fields)?;
-    verify_provenance(name, &version, &sha256, &url, &provenance)?;
-    let manifest = text_field(fields, "manifest");
-    let manifest_url = text_field(fields, "manifest_url");
+    let manifest = text_field(fields, "manifest").filter(|text| !text.trim().is_empty());
+    let manifest_url = text_field(fields, "manifest_url").filter(|text| !text.trim().is_empty());
     let manifest_sha256 = match text_field(fields, "manifest_sha256") {
-        Some(text) => Some(normalize_sha256(name, &version, &text)?),
+        Some(text) if !text.trim().is_empty() => Some(normalize_sha256(name, &version, &text)?),
+        Some(_) => {
+            return Err(Error::Runtime(
+                format!(
+                    "Registry index for '{name}' version {version} has an empty \
+                     'manifest_sha256' field"
+                ),
+                Span::unknown(),
+            ))
+        }
         None => None,
     };
+    if manifest.is_some() && manifest_sha256.is_none() {
+        return Err(Error::Runtime(
+            format!(
+                "Registry index for '{name}' version {version} carries an inline manifest \
+                 without manifest_sha256; refusing a manifest not pinned by a signed digest"
+            ),
+            Span::unknown(),
+        ));
+    }
+    if manifest_url.is_some() && manifest_sha256.is_none() {
+        return Err(Error::Runtime(
+            format!(
+                "Registry index for '{name}' version {version} carries a manifest_url without \
+                 manifest_sha256; refusing a manifest not pinned by a signed digest"
+            ),
+            Span::unknown(),
+        ));
+    }
+    if let (Some(inline), Some(expected)) = (&manifest, &manifest_sha256) {
+        let actual = content_digest(inline.as_bytes());
+        if actual != *expected {
+            return Err(Error::Runtime(
+                format!(
+                    "Registry integrity check failed for the inline manifest of module '{name}' \
+                     {version}: inline manifest sha256 is {actual}, index records {expected}"
+                ),
+                Span::unknown(),
+            ));
+        }
+    }
+    let provenance = parse_provenance(name, &version, fields)?;
     let path = match text_field(fields, "path") {
         Some(path) => Some(check_relative_path(name, &version, &path)?),
         None => None,
     };
-    Ok(IndexEntry {
+    let entry = IndexEntry {
         version,
         url,
         sha256,
@@ -874,7 +1203,9 @@ fn parse_entry(name: &str, default_version: Option<&str>, value: &Value) -> Resu
         manifest_url,
         manifest_sha256,
         path,
-    })
+    };
+    verify_provenance(name, &entry.version, &entry, &entry.provenance, trusted)?;
+    Ok(entry)
 }
 
 fn provenance_error(name: &str, version: &Version, detail: String) -> Error {
@@ -930,11 +1261,21 @@ fn parse_provenance(
     );
     let mut publisher = provenance_text(
         object,
-        &["publisher", "signed_by", "signedBy", "signer", "key_id", "keyId"],
+        &[
+            "publisher",
+            "signed_by",
+            "signedBy",
+            "signer",
+            "key_id",
+            "keyId",
+        ],
     );
+    let explicit_provenance = !std::ptr::eq(object, fields);
+    let mut signature_record = None;
     if signature.is_none() {
         if let Some(value) = object.get("signature") {
             if let ValueKind::Record(nested) = value.kind() {
+                signature_record = Some(nested);
                 signature = provenance_text(nested, &["signature", "sig", "value"]);
                 if public_key.is_none() {
                     public_key = provenance_text(
@@ -943,21 +1284,32 @@ fn parse_provenance(
                     );
                 }
                 if publisher.is_none() {
-                    publisher = provenance_text(
-                        nested,
-                        &["publisher", "signed_by", "signer", "key_id"],
-                    );
+                    publisher =
+                        provenance_text(nested, &["publisher", "signed_by", "signer", "key_id"]);
                 }
             }
         }
     }
-    if public_key.is_none() && object as *const _ != fields as *const _ {
+    if public_key.is_none() && !std::ptr::eq(object, fields) {
         public_key = provenance_text(fields, &["public_key", "publicKey", "key"]);
     }
     if publisher.is_none() {
         publisher = provenance_text(fields, &["publisher", "signed_by", "signer"]);
     }
-    if let Some(algorithm) = provenance_text(object, &["algorithm", "alg", "type"]) {
+    // `type` is only an algorithm spelling inside an explicit provenance or
+    // signature object; a top-level index entry may carry `"type": "module"`.
+    let algorithm = provenance_text(
+        object,
+        if explicit_provenance {
+            &["algorithm", "alg", "type"]
+        } else {
+            &["algorithm", "alg"]
+        },
+    )
+    .or_else(|| {
+        signature_record.and_then(|nested| provenance_text(nested, &["algorithm", "alg", "type"]))
+    });
+    if let Some(algorithm) = algorithm {
         let normalized = algorithm.to_ascii_lowercase();
         if normalized != "ed25519"
             && normalized != "ed-25519"
@@ -997,7 +1349,11 @@ fn parse_provenance(
     })
 }
 
-fn decode_fixed_bytes(text: &str, expected: usize, what: &str) -> std::result::Result<Vec<u8>, String> {
+fn decode_fixed_bytes(
+    text: &str,
+    expected: usize,
+    what: &str,
+) -> std::result::Result<Vec<u8>, String> {
     let trimmed = text.trim();
     let stripped = trimmed
         .strip_prefix("ed25519:")
@@ -1027,29 +1383,68 @@ fn decode_fixed_bytes(text: &str, expected: usize, what: &str) -> std::result::R
     ))
 }
 
+fn decode_ed25519_public_key(public_key: &str) -> std::result::Result<[u8; 32], String> {
+    let trimmed = public_key.trim();
+    let raw = if trimmed.starts_with("-----BEGIN") {
+        let mut body = String::new();
+        let mut inside = false;
+        for line in trimmed.lines() {
+            let line = line.trim();
+            if line.starts_with("-----BEGIN") {
+                inside = true;
+                continue;
+            }
+            if line.starts_with("-----END") {
+                break;
+            }
+            if inside {
+                body.push_str(line);
+            }
+        }
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(body.as_bytes())
+            .map_err(|error| format!("invalid PEM public key: {error}"))?;
+        const ED25519_SPKI_PREFIX: [u8; 12] = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        if let Some(key) = der.strip_prefix(&ED25519_SPKI_PREFIX) {
+            if key.len() == 32 {
+                key.to_vec()
+            } else {
+                return Err("invalid PEM public key: expected a 32-byte Ed25519 key".to_string());
+            }
+        } else if der.len() == 32 {
+            der
+        } else {
+            return Err(
+                "invalid PEM public key: expected an Ed25519 SubjectPublicKeyInfo".to_string(),
+            );
+        }
+    } else {
+        decode_fixed_bytes(trimmed, 32, "public key")?
+    };
+    raw.try_into()
+        .map_err(|_| "invalid Ed25519 public key: expected 32 bytes".to_string())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn verify_ed25519_signature(
     public_key: &str,
     signature: &[u8],
     payload: &[u8],
 ) -> std::result::Result<(), String> {
-    use openssl::pkey::{Id, PKey};
-    use openssl::sign::Verifier;
+    use ed25519_dalek::{Signature, VerifyingKey};
 
-    let trimmed = public_key.trim();
-    let key = if trimmed.starts_with("-----BEGIN") {
-        PKey::public_key_from_pem(trimmed.as_bytes()).map_err(|error| format!("invalid PEM public key: {error}"))?
-    } else {
-        let raw = decode_fixed_bytes(trimmed, 32, "public key")?;
-        PKey::public_key_from_raw_bytes(&raw, Id::ED25519)
-            .map_err(|error| format!("invalid Ed25519 public key: {error}"))?
-    };
-    let mut verifier = Verifier::new_without_digest(&key)
-        .map_err(|error| format!("cannot initialise Ed25519 verification: {error}"))?;
-    match verifier.verify_oneshot(signature, payload) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("Ed25519 signature does not match the entry's canonical payload".to_string()),
-        Err(error) => Err(format!("Ed25519 signature verification failed: {error}")),
+    let key_bytes = decode_ed25519_public_key(public_key)?;
+    let key = VerifyingKey::from_bytes(&key_bytes)
+        .map_err(|error| format!("invalid Ed25519 public key: {error}"))?;
+    let signature_bytes: [u8; 64] = signature
+        .try_into()
+        .map_err(|_| "malformed signature: expected 64 bytes".to_string())?;
+    let signature = Signature::from_bytes(&signature_bytes);
+    match key.verify_strict(payload, &signature) {
+        Ok(()) => Ok(()),
+        Err(_) => Err("Ed25519 signature does not match the entry's canonical payload".to_string()),
     }
 }
 
@@ -1065,13 +1460,52 @@ fn verify_ed25519_signature(
 fn verify_provenance(
     name: &str,
     version: &Version,
-    sha256: &str,
-    url: &str,
+    entry: &IndexEntry,
     provenance: &Provenance,
+    trusted: &TrustedKeys,
 ) -> Result<()> {
+    if trusted.is_empty() {
+        return Err(provenance_error(
+            name,
+            version,
+            "no trusted Ed25519 provenance key is configured; refusing a self-embedded \
+             public_key (pass --trusted-key, set RB_TRUSTED_KEYS, or add redblue.trust)"
+                .to_string(),
+        ));
+    }
+    let trusted_key = trusted
+        .contains_public_key(&provenance.public_key)
+        .map_err(|detail| provenance_error(name, version, detail))?;
+    if !trusted_key {
+        let key_bytes = decode_ed25519_public_key(&provenance.public_key)
+            .map_err(|detail| provenance_error(name, version, detail))?;
+        let fingerprint = content_digest(&key_bytes);
+        return Err(provenance_error(
+            name,
+            version,
+            format!(
+                "provenance public key {fingerprint} (publisher '{}') is not in the configured \
+                 trusted key set; refusing an untrusted signing key",
+                provenance.publisher
+            ),
+        ));
+    }
     let signature = decode_fixed_bytes(&provenance.signature, 64, "signature")
         .map_err(|detail| provenance_error(name, version, detail))?;
-    let payload = provenance_payload(name, &version.to_string(), sha256, url, &provenance.publisher);
+    let inline_manifest_digest = entry
+        .manifest
+        .as_ref()
+        .map(|manifest| content_digest(manifest.as_bytes()));
+    let payload = provenance_payload(
+        name,
+        &version.to_string(),
+        &entry.sha256,
+        &entry.url,
+        &provenance.publisher,
+        entry.manifest_sha256.as_deref(),
+        inline_manifest_digest.as_deref(),
+        entry.manifest_url.as_deref(),
+    );
     verify_ed25519_signature(&provenance.public_key, &signature, payload.as_bytes())
         .map_err(|detail| provenance_error(name, version, detail))
 }

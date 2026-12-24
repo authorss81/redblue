@@ -145,8 +145,7 @@ impl PackageCapability {
 thread_local! {
     static PACKAGE_STACK: RefCell<Vec<(u64, PackageCapability)>> = const { RefCell::new(Vec::new()) };
 }
-static NEXT_PACKAGE_GUARD: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static NEXT_PACKAGE_GUARD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Pushes one package capability scope and returns a guard that pops it.
 pub fn enter_package(package: impl Into<String>, allowed: Vec<Capability>) -> PackageGuard {

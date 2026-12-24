@@ -16,6 +16,13 @@ fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
+fn write(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("parent should be creatable");
+    }
+    fs::write(path, text).expect("fixture file should be writable");
+}
+
 fn write_module(dir: &Path, name: &str, body: &str) {
     let modules = dir.join("modules");
     fs::create_dir_all(&modules).expect("modules dir should be creatable");
@@ -1685,5 +1692,52 @@ fn edge_bundle_transitive_missing_module_is_an_error() {
     assert!(
         message.contains("Cannot find module 'Missing'"),
         "the failure must name the transitive dependency, got: {message}"
+    );
+}
+
+/// A module whose manifest declares capabilities must not be folded into a
+/// bundle, because an inline `module ... end` declaration carries no manifest
+/// and would silently run with ambient authority.
+#[test]
+fn edge_bundle_refuses_a_module_whose_manifest_declares_capabilities() {
+    let dir = scratch_dir("capabilities-manifest");
+    write(
+        &dir.join("redblue.manifest"),
+        "name app\nversion 0.1.0\ndependency Greeter =1.0.0\n",
+    );
+    write(
+        &dir.join("modules/Greeter/1.0.0/Greeter.rb"),
+        "module Greeter\n    to greet()\n        give back \"hi\"\n    end\n    export all\nend\n",
+    );
+    write(
+        &dir.join("modules/Greeter/1.0.0/redblue.manifest"),
+        "name Greeter\nversion 1.0.0\ncapabilities none\n",
+    );
+    let entry = dir.join("main.rb");
+    fs::write(&entry, "import Greeter\nsay Greeter.greet()\n").expect("entry writable");
+    let bundled = dir.join("bundle.rb");
+    let built = run_in(
+        &dir,
+        &[
+            "bundle",
+            entry.to_str().unwrap(),
+            "-o",
+            bundled.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        !built.status.success(),
+        "bundling a capability-restricted module must be refused"
+    );
+    let err = stderr_of(&built);
+    assert!(
+        err.contains("Cannot bundle module 'Greeter'")
+            && err.contains("capabilities")
+            && err.contains("none"),
+        "the bundle refusal must name the module and its declared capabilities, got:\n{err}"
+    );
+    assert!(
+        !bundled.exists(),
+        "a refused bundle must not leave an artifact behind"
     );
 }

@@ -2084,6 +2084,8 @@ impl Vm {
             }
         };
 
+        let module_package = self.pins.declared_module_package(name)?;
+
         // Registered before the body runs, so an `import` of this module from
         // inside its own body is a circular import rather than a second
         // declaration or a miss.
@@ -2092,6 +2094,9 @@ impl Vm {
             .declared_modules
             .insert(name.to_string(), DeclaredModule::default());
         self.importing.push(name.to_string());
+
+        let _module_package_guard = module_package
+            .map(|package| crate::capability::enter_package(name.to_string(), package.allowed));
 
         self.push_scope();
         self.module_depth += 1;

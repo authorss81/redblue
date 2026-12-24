@@ -197,9 +197,13 @@ fn run_in(dir: &Path, extra_env: &[(&str, &str)], args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         .env("RB_CACHE_DIR", dir.join("cache"))
+        .env("RB_TRUSTED_KEYS", test_public_key_hex())
         .env_remove("RB_REGISTRY")
         .env_remove("REDBLUE_REGISTRY")
-        .env_remove("RB_PKG_REGISTRY");
+        .env_remove("RB_PKG_REGISTRY")
+        .env_remove("REDBLUE_TRUSTED_KEYS")
+        .env_remove("RB_TRUSTED_KEY")
+        .env_remove("RB_PROVENANCE_KEYS");
     for (key, value) in extra_env {
         command.env(key, value);
     }
@@ -225,24 +229,142 @@ end
 
 const TEST_PUBLISHER: &str = "redblue-test-registry";
 
+/// Installing a one-character typo from a remote registry must be refused by
+/// probing the remote sparse index, not by reading the consumer's modules.
+#[test]
+fn edge_remote_typosquat_install_is_refused_against_the_remote_index() {
+    let dir = scratch("remote-typosquat");
+    write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/index/fo/o/foo.json" => Reply::ok(index_json(
+            "Foo",
+            "1.0.0",
+            "/Foo-1.0.0.rb",
+            FOO_SOURCE.as_bytes(),
+        )),
+        "/Foo-1.0.0.rb" => Reply::ok(FOO_SOURCE.as_bytes()),
+        _ => Reply::status(404, "Not Found"),
+    });
+    let typo = run_in(&dir, &[], &["install", "Fo", "--registry", &server.url]);
+    assert!(
+        !typo.status.success(),
+        "a remote one-character typo must be refused"
+    );
+    let err = stderr(&typo);
+    assert!(
+        err.contains("typosquat") && err.contains("Fo") && err.contains("Foo"),
+        "the remote refusal must name the typo and verified package, got:\n{err}"
+    );
+    assert!(
+        !dir.join("redblue.lock").exists(),
+        "a refused remote typo install must not write a lockfile"
+    );
+    assert!(
+        !dir.join("modules").exists(),
+        "a refused remote typo install must not hydrate modules"
+    );
+    let verified = run_in(&dir, &[], &["install", "Foo", "--registry", &server.url]);
+    assert!(
+        verified.status.success(),
+        "the exact remote package name must still install: {}",
+        stderr(&verified)
+    );
+}
+
+const TEST_SIGNING_SEED: [u8; 32] = [7u8; 32];
+const ATTACKER_SIGNING_SEED: [u8; 32] = [9u8; 32];
+
+fn signing_key_for(seed: [u8; 32]) -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+}
+
+fn public_key_hex_for(key: &ed25519_dalek::SigningKey) -> String {
+    hex::encode(key.verifying_key().to_bytes())
+}
+
+fn sign_payload_with(key: &ed25519_dalek::SigningKey, payload: &str) -> String {
+    use ed25519_dalek::Signer;
+    hex::encode(key.sign(payload.as_bytes()).to_bytes())
+}
+
+fn test_public_key_hex() -> String {
+    public_key_hex_for(&signing_key_for(TEST_SIGNING_SEED))
+}
+
+fn manifest_payload(
+    name: &str,
+    version: &str,
+    sha256: &str,
+    url: &str,
+    manifest: Option<&str>,
+    manifest_url: Option<&str>,
+    manifest_sha256: Option<&str>,
+) -> String {
+    let manifest_digest = manifest.map(|text| redblue::manifest::content_digest(text.as_bytes()));
+    redblue::registry::provenance_payload(
+        name,
+        version,
+        sha256,
+        url,
+        TEST_PUBLISHER,
+        manifest_sha256,
+        manifest_digest.as_deref(),
+        manifest_url,
+    )
+}
+
 /// A valid Ed25519 provenance object for one index entry, JSON field included.
 fn provenance_fields(name: &str, version: &str, url: &str, sha256: &str) -> String {
-    use openssl::pkey::PKey;
-    use openssl::sign::Signer;
+    provenance_fields_with_manifest(name, version, url, sha256, None, None, None)
+}
 
-    let key = PKey::generate_ed25519().expect("generate test signing key");
-    let payload =
-        redblue::registry::provenance_payload(name, version, sha256, url, TEST_PUBLISHER);
-    let mut signer = Signer::new_without_digest(&key).expect("signer");
-    let signature = signer
-        .sign_oneshot_to_vec(payload.as_bytes())
-        .expect("sign payload");
-    let public_key = key.raw_public_key().expect("raw public key");
+fn provenance_fields_with_manifest(
+    name: &str,
+    version: &str,
+    url: &str,
+    sha256: &str,
+    manifest: Option<&str>,
+    manifest_url: Option<&str>,
+    manifest_sha256: Option<&str>,
+) -> String {
+    let key = signing_key_for(TEST_SIGNING_SEED);
+    let payload = manifest_payload(
+        name,
+        version,
+        sha256,
+        url,
+        manifest,
+        manifest_url,
+        manifest_sha256,
+    );
     format!(
         "\"provenance\":{{\"publisher\":\"{TEST_PUBLISHER}\",\"algorithm\":\"ed25519\",\"public_key\":\"{}\",\"signature\":\"{}\"}}",
-        hex::encode(public_key),
-        hex::encode(signature)
+        public_key_hex_for(&key),
+        sign_payload_with(&key, &payload)
     )
+}
+
+fn provenance_fields_signed_by(
+    key: &ed25519_dalek::SigningKey,
+    name: &str,
+    version: &str,
+    url: &str,
+    sha256: &str,
+) -> String {
+    let payload = manifest_payload(name, version, sha256, url, None, None, None);
+    format!(
+        "\"provenance\":{{\"publisher\":\"{TEST_PUBLISHER}\",\"algorithm\":\"ed25519\",\"public_key\":\"{}\",\"signature\":\"{}\"}}",
+        public_key_hex_for(key),
+        sign_payload_with(key, &payload)
+    )
+}
+
+/// The raw Ed25519 proof parts for one index entry, signed over its canonical
+/// payload, for tests that place the fields directly on the entry.
+fn provenance_parts(name: &str, version: &str, url: &str, sha256: &str) -> (String, String) {
+    let key = signing_key_for(TEST_SIGNING_SEED);
+    let payload = manifest_payload(name, version, sha256, url, None, None, None);
+    (public_key_hex_for(&key), sign_payload_with(&key, &payload))
 }
 
 fn index_json(name: &str, version: &str, artifact_url: &str, body: &[u8]) -> String {
@@ -292,12 +414,7 @@ fn edge_etag_304_reuses_cached_index() {
     write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
     let server = TestServer::start(|request| match request.path.as_str() {
         "/index/fo/o/foo.json" => {
-            let body = index_json(
-                "Foo",
-                "1.0.0",
-                "/Foo-1.0.0.rb",
-                FOO_SOURCE.as_bytes(),
-            );
+            let body = index_json("Foo", "1.0.0", "/Foo-1.0.0.rb", FOO_SOURCE.as_bytes());
             match request.if_none_match.as_deref() {
                 Some("\"index-v1\"") => {
                     Reply::status(304, "Not Modified").with_etag("\"index-v1\"")
@@ -787,7 +904,15 @@ fn edge_manifest_url_checksum_mismatch_is_refused_before_caching() {
     write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
     let artifact_digest = redblue::manifest::content_digest(FOO_SOURCE.as_bytes());
     let wrong_manifest_digest = redblue::manifest::content_digest(b"some other manifest");
-    let proof = provenance_fields("Foo", "1.0.0", "/Foo-1.0.0.rb", &artifact_digest);
+    let proof = provenance_fields_with_manifest(
+        "Foo",
+        "1.0.0",
+        "/Foo-1.0.0.rb",
+        &artifact_digest,
+        None,
+        Some("/Foo.manifest"),
+        Some(&wrong_manifest_digest),
+    );
     let index = format!(
         "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{artifact_digest}\",\"manifest_url\":\"/Foo.manifest\",\"manifest_sha256\":\"{wrong_manifest_digest}\",{proof}}}]}}"
     );
@@ -837,11 +962,27 @@ fn edge_cached_manifest_is_reverified_against_each_entry_pin() {
     let foo_manifest_digest = redblue::manifest::content_digest(foo_manifest.as_bytes());
     let wrong_bar_manifest_digest = redblue::manifest::content_digest(b"a different manifest");
     let artifact_digest = redblue::manifest::content_digest(FOO_SOURCE.as_bytes());
-    let proof = provenance_fields("Foo", "1.0.0", "/Foo-1.0.0.rb", &artifact_digest);
+    let proof = provenance_fields_with_manifest(
+        "Foo",
+        "1.0.0",
+        "/Foo-1.0.0.rb",
+        &artifact_digest,
+        None,
+        Some("/shared.manifest"),
+        Some(&foo_manifest_digest),
+    );
     let foo_index = format!(
         "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{artifact_digest}\",\"manifest_url\":\"/shared.manifest\",\"manifest_sha256\":\"{foo_manifest_digest}\",{proof}}}]}}"
     );
-    let proof = provenance_fields("Bar", "1.0.0", "/Bar-1.0.0.rb", &artifact_digest);
+    let proof = provenance_fields_with_manifest(
+        "Bar",
+        "1.0.0",
+        "/Bar-1.0.0.rb",
+        &artifact_digest,
+        None,
+        Some("/shared.manifest"),
+        Some(&wrong_bar_manifest_digest),
+    );
     let bar_index = format!(
         "{{\"name\":\"Bar\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Bar-1.0.0.rb\",\"sha256\":\"{artifact_digest}\",\"manifest_url\":\"/shared.manifest\",\"manifest_sha256\":\"{wrong_bar_manifest_digest}\",{proof}}}]}}"
     );
@@ -886,7 +1027,15 @@ fn edge_offline_tampered_cached_manifest_is_refused() {
     write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
     let manifest_digest = redblue::manifest::content_digest(MODULE_MANIFEST.as_bytes());
     let artifact_digest = redblue::manifest::content_digest(FOO_SOURCE.as_bytes());
-    let proof = provenance_fields("Foo", "1.0.0", "/Foo-1.0.0.rb", &artifact_digest);
+    let proof = provenance_fields_with_manifest(
+        "Foo",
+        "1.0.0",
+        "/Foo-1.0.0.rb",
+        &artifact_digest,
+        None,
+        Some("/Foo.manifest"),
+        Some(&manifest_digest),
+    );
     let index = format!(
         "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{artifact_digest}\",\"manifest_url\":\"/Foo.manifest\",\"manifest_sha256\":\"{manifest_digest}\",{proof}}}]}}"
     );
@@ -964,10 +1113,19 @@ fn edge_inline_manifest_is_accepted_and_hydrated() {
     let dir = scratch("inline-manifest");
     write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
     let artifact_digest = redblue::manifest::content_digest(FOO_SOURCE.as_bytes());
+    let manifest_digest = redblue::manifest::content_digest(MODULE_MANIFEST.as_bytes());
     let manifest_json = MODULE_MANIFEST.replace('\n', "\\n");
-    let proof = provenance_fields("Foo", "1.0.0", "/Foo-1.0.0.rb", &artifact_digest);
+    let proof = provenance_fields_with_manifest(
+        "Foo",
+        "1.0.0",
+        "/Foo-1.0.0.rb",
+        &artifact_digest,
+        Some(MODULE_MANIFEST),
+        None,
+        Some(&manifest_digest),
+    );
     let index = format!(
-        "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{artifact_digest}\",\"manifest\":\"{manifest_json}\",{proof}}}]}}"
+        "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{artifact_digest}\",\"manifest\":\"{manifest_json}\",\"manifest_sha256\":\"{manifest_digest}\",{proof}}}]}}"
     );
     let server = TestServer::start(move |request| match request.path.as_str() {
         "/index/fo/o/foo.json" => Reply::ok(index.clone()),
@@ -995,7 +1153,15 @@ fn edge_inline_manifest_checksum_mismatch_is_refused_before_caching() {
     let artifact_digest = redblue::manifest::content_digest(FOO_SOURCE.as_bytes());
     let wrong_manifest_digest = redblue::manifest::content_digest(b"some other manifest");
     let manifest_json = MODULE_MANIFEST.replace('\n', "\\n");
-    let proof = provenance_fields("Foo", "1.0.0", "/Foo-1.0.0.rb", &artifact_digest);
+    let proof = provenance_fields_with_manifest(
+        "Foo",
+        "1.0.0",
+        "/Foo-1.0.0.rb",
+        &artifact_digest,
+        Some(MODULE_MANIFEST),
+        None,
+        Some(&wrong_manifest_digest),
+    );
     let index = format!(
         "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{artifact_digest}\",\"manifest\":\"{manifest_json}\",\"manifest_sha256\":\"{wrong_manifest_digest}\",{proof}}}]}}"
     );
@@ -1327,7 +1493,6 @@ fn edge_capability_valid_and_invalid_ids() {
     );
 }
 
-
 #[test]
 fn edge_unsigned_registry_entry_is_refused_before_caching() {
     let dir = scratch("unsigned-provenance");
@@ -1352,7 +1517,7 @@ fn edge_unsigned_registry_entry_is_refused_before_caching() {
         lower.contains("integrity")
             && lower.contains("provenance")
             && lower.contains("unsigned")
-            && lower.contains("Foo"),
+            && err.contains("Foo"),
         "an unsigned entry should name integrity, provenance, unsigned, and the package, got:\n{err}"
     );
     assert!(
@@ -1363,7 +1528,10 @@ fn edge_unsigned_registry_entry_is_refused_before_caching() {
     assert!(!dir.join("modules").exists());
     assert!(!dir.join("redblue.lock").exists());
     assert!(
-        !server.requests().iter().any(|request| request.path == "/Foo-1.0.0.rb"),
+        !server
+            .requests()
+            .iter()
+            .any(|request| request.path == "/Foo-1.0.0.rb"),
         "the artifact must not be fetched for an unsigned index entry"
     );
 }
@@ -1394,7 +1562,7 @@ fn edge_invalid_provenance_signature_is_refused_before_caching() {
         lower.contains("integrity")
             && lower.contains("provenance")
             && (lower.contains("signature") || lower.contains("ed25519"))
-            && lower.contains("Foo"),
+            && err.contains("Foo"),
         "an invalid signature should name integrity, provenance, signature, and the package, got:\n{err}"
     );
     assert!(
@@ -1405,7 +1573,34 @@ fn edge_invalid_provenance_signature_is_refused_before_caching() {
     assert!(!dir.join("modules").exists());
     assert!(!dir.join("redblue.lock").exists());
     assert!(
-        !server.requests().iter().any(|request| request.path == "/Foo-1.0.0.rb"),
+        !server
+            .requests()
+            .iter()
+            .any(|request| request.path == "/Foo-1.0.0.rb"),
         "the artifact must not be fetched for an invalid signature"
+    );
+}
+
+/// A top-level `type` field on an index entry is metadata, not a signature
+/// algorithm; flattened provenance without an algorithm field must still verify.
+#[test]
+fn edge_index_entry_top_level_type_is_not_a_provenance_algorithm() {
+    let dir = scratch("top-level-type");
+    write(&dir.join("redblue.manifest"), "name app\nversion 0.1.0\n");
+    let digest = redblue::manifest::content_digest(FOO_SOURCE.as_bytes());
+    let (public_key, signature) = provenance_parts("Foo", "1.0.0", "/Foo-1.0.0.rb", &digest);
+    let index = format!(
+        "{{\"name\":\"Foo\",\"versions\":[{{\"version\":\"1.0.0\",\"type\":\"module\",\"url\":\"/Foo-1.0.0.rb\",\"sha256\":\"{digest}\",\"publisher\":\"{TEST_PUBLISHER}\",\"public_key\":\"{public_key}\",\"signature\":\"{signature}\"}}]}}"
+    );
+    let server = TestServer::start(move |request| match request.path.as_str() {
+        "/index/fo/o/foo.json" => Reply::ok(index.clone()),
+        "/Foo-1.0.0.rb" => Reply::ok(FOO_SOURCE.as_bytes()),
+        _ => Reply::status(404, "Not Found"),
+    });
+    let output = run_in(&dir, &[], &["install", "Foo", "--registry", &server.url]);
+    assert!(
+        output.status.success(),
+        "an entry with a top-level type field and valid flattened provenance must pass: {}",
+        stderr(&output)
     );
 }

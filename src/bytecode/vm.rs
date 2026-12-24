@@ -535,6 +535,10 @@ struct Frame {
     /// for every other frame, and for a module that publishes nothing — which is
     /// what a body with no `export` at all says.
     module_exports: Vec<String>,
+    /// The package capability scope a declared module body runs under, when its
+    /// manifest declared one. Dropped with the frame, so the scope ends when
+    /// the module body leaves the stack through any path.
+    package_guard: Option<crate::capability::PackageGuard>,
     /// Whether this frame is a user call, which is what the call-depth limit
     /// counts.
     is_call: bool,
@@ -1802,6 +1806,7 @@ impl BytecodeVm {
             pending_base: self.pending_objects.len(),
             module_body: None,
             module_exports: Vec::new(),
+            package_guard: None,
             is_call: false,
             loop_owner: None,
             globals_only: false,
@@ -5596,7 +5601,6 @@ impl BytecodeVm {
         this: Option<(Value, String)>,
     ) -> Result<()> {
         let package = function.package().cloned();
-        let _package_guard = crate::capability::enter_function_package(package.as_ref());
         // A decorated function answers from memory wherever it is called from:
         // a direct `CALL`, a method call, or one element of a `map`. Keeping
         // the lookup here rather than only on the direct-call path is what
@@ -5665,6 +5669,10 @@ impl BytecodeVm {
         new_frame.locals_base = locals_base;
         new_frame.stack_base = self.stack.len();
         new_frame.is_call = true;
+        // The package scope travels with the frame: a call only pushes a frame
+        // here and the body runs later in `drive`, so a guard held in a local
+        // would be dropped before the first instruction of the body.
+        new_frame.package_guard = Some(crate::capability::enter_function_package(package.as_ref()));
         if function.has_cache() {
             new_frame.cache = Some((function.clone(), args.to_vec()));
         }
@@ -6497,8 +6505,7 @@ impl BytecodeVm {
                 let allowed = module_package
                     .map(|package| package.allowed)
                     .unwrap_or_else(crate::capability::Capability::all);
-                let _module_package_guard =
-                    crate::capability::enter_package(name.clone(), allowed);
+                let _module_package_guard = crate::capability::enter_package(name.clone(), allowed);
                 let chunk = Arc::new(compiled);
                 self.record_chunk_invocation(&chunk);
                 // Read before the module runs, because the module's own `STORE`
@@ -6640,6 +6647,7 @@ impl BytecodeVm {
         }
 
         let exports = self.module_exports(&chunk, &path, &name)?;
+        let module_package = self.pins.declared_module_package(&name)?;
 
         // Registered before the body runs, so an `import` of this module from
         // inside its own body is a circular import rather than a second
@@ -6656,8 +6664,12 @@ impl BytecodeVm {
         // module's scope away is — the same arrangement a `catch` body's bound
         // name uses.
         module_frame.locals_base -= 1;
-        module_frame.module_body = Some(name);
+        module_frame.module_body = Some(name.clone());
         module_frame.module_exports = exports;
+        if let Some(package) = module_package {
+            module_frame.package_guard =
+                Some(crate::capability::enter_package(name, package.allowed));
+        }
         // The loop the declaration is written inside, read before the advance
         // below so it is the `MODULE` instruction itself the loop is looked up
         // from. A module body runs where it is written, so it is inside that

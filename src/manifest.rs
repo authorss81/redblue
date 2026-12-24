@@ -788,12 +788,31 @@ impl Manifest {
                             Span::unknown(),
                         ));
                     }
-                    let mut declared = manifest.capabilities.take().unwrap_or_default();
-                    for name in names {
-                        if name == "none" {
-                            // `none` is the explicit zero-authority declaration.
-                            continue;
+                    if manifest.capabilities.is_some() {
+                        return Err(Error::Runtime(
+                            format!(
+                                "{label} line {number}: 'capabilities' is declared twice; \
+                                 declare the package's capabilities once on a single line"
+                            ),
+                            Span::unknown(),
+                        ));
+                    }
+                    if names.iter().any(|name| name == "none") {
+                        if names.len() != 1 {
+                            return Err(Error::Runtime(
+                                format!(
+                                    "{label} line {number}: capabilities 'none' is exclusive \
+                                     and cannot be combined with other capability names"
+                                ),
+                                Span::unknown(),
+                            ));
                         }
+                        // `none` is the explicit zero-authority declaration.
+                        manifest.capabilities = Some(Vec::new());
+                        continue;
+                    }
+                    let mut declared = Vec::new();
+                    for name in names {
                         let Some(capability) = crate::capability::Capability::from_name(&name)
                         else {
                             return Err(Error::Runtime(
@@ -2343,6 +2362,35 @@ impl Registry for ProjectRegistry {
     }
 }
 
+/// Whether a manifest's raw text has a top-level `capabilities` or
+/// `capability` declaration.
+///
+/// Used only when the full parse failed: any such declaration means the
+/// manifest claimed authority limits, so the parse failure must fail closed
+/// rather than letting the program run with the caller's ambient authority.
+/// Top-level fields precede the first section, matching [`Manifest::parse`].
+fn manifest_declares_capabilities(text: &str) -> bool {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            break;
+        }
+        let keyword = line.split_whitespace().next().unwrap_or("");
+        if keyword == "capabilities" || keyword == "capability" {
+            let after = &line[keyword.len()..];
+            if after.is_empty() || after.starts_with(':') || after.starts_with(char::is_whitespace)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The manifest the program in `root` publishes, or `None` when it publishes
 /// none.
 ///
@@ -3119,13 +3167,32 @@ impl Pins {
     /// The package capability declaration of the program manifest in `root`,
     /// when that manifest declares one.
     ///
-    /// Read directly rather than through [`Pins::load`] so asking what the
+    /// Read directly rather than through `Pins::load` so asking what the
     /// program itself declared does not change what pins are resolved.
-    pub fn program_package(
-        &mut self,
-    ) -> Result<Option<crate::capability::PackageCapability>> {
-        let Some(manifest) = manifest_in(&self.root)? else {
-            return Ok(None);
+    ///
+    /// A manifest that fails to parse and declares no capabilities keeps the
+    /// historical behaviour: a zero-import program's parse error was already
+    /// raised by `check_program_language_for`, while an import-bearing program
+    /// reports it at the import so the program's own `try` can catch it. A
+    /// manifest that fails to parse *and* carries a top-level capability
+    /// declaration must not silently fall back to ambient authority, so its
+    /// parse error is returned here and the program does not run. A manifest
+    /// that cannot be read is likewise refused rather than treated as
+    /// unrestricted.
+    pub fn program_package(&mut self) -> Result<Option<crate::capability::PackageCapability>> {
+        let manifest = match manifest_in(&self.root) {
+            Ok(Some(manifest)) => manifest,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                let text = match fs::read_to_string(self.root.join(MANIFEST_FILE)) {
+                    Ok(text) => text,
+                    Err(_) => return Err(error),
+                };
+                if manifest_declares_capabilities(&text) {
+                    return Err(error);
+                }
+                return Ok(None);
+            }
         };
         let Some(allowed) = manifest.capabilities else {
             return Ok(None);
@@ -3134,6 +3201,32 @@ impl Pins {
             package: manifest.name.unwrap_or_else(|| "this program".to_string()),
             allowed,
         }))
+    }
+
+    /// The package capability declaration for a `module name ... end`
+    /// declaration, when `name` is also a manifest dependency whose resolved
+    /// module publishes a manifest with a capability declaration.
+    ///
+    /// A declared module is not loaded from the registry, so an unrelated
+    /// dependency graph must not be resolved just because the program wrote a
+    /// module declaration. Only a name the program actually depends on can have
+    /// a module manifest to consult.
+    pub fn declared_module_package(
+        &mut self,
+        name: &str,
+    ) -> Result<Option<crate::capability::PackageCapability>> {
+        let manifest = match manifest_in(&self.root) {
+            Ok(Some(manifest)) => manifest,
+            _ => return Ok(None),
+        };
+        if !manifest
+            .dependencies
+            .iter()
+            .any(|dependency| dependency.name == name)
+        {
+            return Ok(None);
+        }
+        self.module_package(name)
     }
 
     /// The package capability declaration of the module `name`, when the
