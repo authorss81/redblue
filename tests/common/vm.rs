@@ -13,11 +13,13 @@
 //! still compares equal, and an object names itself.
 
 use std::fmt;
-use std::sync::Once;
 
 use redblue::bytecode::vm::BytecodeVm;
 use redblue::bytecode::Chunk;
-use redblue::{compile_source, run_isolated, Error, Value, ValueKind};
+use redblue::{
+    compile_source, run_isolated_with_limits, Error, Value, ValueKind, MAX_CALL_DEPTH,
+    MAX_ITERATIONS, MAX_STEPS,
+};
 
 /// A value, with its type, comparable and printable.
 #[derive(Debug, Clone, PartialEq)]
@@ -315,23 +317,6 @@ fn failure_of(error: &Error, column_exact: bool) -> Failure {
     }
 }
 
-/// Clears the configurable limit overrides once for this test process so the
-/// in-process corpus cannot be altered by a developer or CI environment that
-/// exports one of them.
-static ENVIRONMENT_ISOLATED: Once = Once::new();
-
-fn isolate_process_environment() {
-    ENVIRONMENT_ISOLATED.call_once(|| {
-        for key in [
-            redblue::MAX_CALL_DEPTH_ENV,
-            redblue::MAX_ITERATIONS_ENV,
-            redblue::MAX_STEPS_ENV,
-        ] {
-            std::env::remove_var(key);
-        }
-    });
-}
-
 /// Runs `source` on the tree-walking VM, which is the specification.
 ///
 /// The pipeline runs **once**. A caller that recovered the value by running it a
@@ -339,7 +324,6 @@ fn isolate_process_environment() {
 /// verdict; `edge_one_run_of_a_program_is_all_the_harness_asks_for` runs a
 /// program that appends to a file and holds the harness to it.
 pub fn tree_walk(source: &str) -> Outcome {
-    isolate_process_environment();
     let tokens = match redblue::lexer::Lexer::tokenize(source) {
         Ok(tokens) => tokens,
         Err(error) => return Outcome::failed(failure_of(&error, true)),
@@ -351,7 +335,8 @@ pub fn tree_walk(source: &str) -> Outcome {
     if let Err(error) = redblue::analyzer::analyze(&ast) {
         return Outcome::failed(failure_of(&error, true));
     }
-    let (mut vm, result) = run_isolated(&ast);
+    let (mut vm, result) =
+        run_isolated_with_limits(&ast, MAX_CALL_DEPTH, MAX_ITERATIONS, MAX_STEPS);
     let output = vm.take_output();
     Outcome {
         output,
@@ -368,7 +353,6 @@ pub fn tree_walk(source: &str) -> Outcome {
 /// said so" channel: a caller comparing the two engines wants to know that both
 /// refused the program, not which half of the pipeline refused it.
 pub fn bytecode(source: &str) -> Outcome {
-    isolate_process_environment();
     match compile_source(source) {
         Ok(chunk) => run_chunk(&chunk),
         // A refusal of the compiler's own is exact: the compiler has the source it
@@ -379,8 +363,7 @@ pub fn bytecode(source: &str) -> Outcome {
 
 /// Runs an already-compiled chunk on the bytecode VM.
 pub fn run_chunk(chunk: &Chunk) -> Outcome {
-    isolate_process_environment();
-    let mut vm = BytecodeVm::new();
+    let mut vm = BytecodeVm::with_limits_and_depth(MAX_CALL_DEPTH, MAX_ITERATIONS, MAX_STEPS);
     // The lines are taken, not read off stdout: a test run that interleaved a
     // program's own output with the failure report is a test run nobody can read.
     vm.set_echo(false);
