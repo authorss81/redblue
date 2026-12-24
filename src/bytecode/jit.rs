@@ -25,8 +25,7 @@ use std::fmt;
 
 use crate::bytecode::format::{Chunk, Constant, Instruction, LoopSite};
 use crate::bytecode::ir::{
-    verify_function, BlockId, IrBlock, IrFunction, IrInstruction, IrOp, IrTerminator, LowerError,
-    ValueId,
+    verify_function, BlockId, IrBlock, IrFunction, IrOp, IrTerminator, LowerError, ValueId,
 };
 use crate::bytecode::opcode::Opcode;
 use crate::error::{Error, Result as RedblueResult, Span};
@@ -2390,7 +2389,7 @@ mod native {
         emitter: &mut Emitter,
         constants: &[Constant],
         prepared: &Prepared,
-        instruction: &IrInstruction,
+        instruction: &crate::bytecode::ir::IrInstruction,
         error_label: &usize,
     ) -> std::result::Result<(), JitError> {
         let offset = instruction.offset;
