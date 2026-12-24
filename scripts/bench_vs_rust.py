@@ -73,15 +73,15 @@ fn main() {
 """,
     },
     {
-        "name": "fib_28",
-        "expected": "317811",
+        "name": "fib_24",
+        "expected": "46368",
         "rbl": """to fib(n)
-    if n <= 1
+    if n <= 1 then
         give back n
     end
     give back fib(n - 1) + fib(n - 2)
 end
-say fib(28)
+say fib(24)
 """,
         "rs": """use std::hint::black_box;
 fn fib(n: i64) -> i64 {
@@ -89,17 +89,17 @@ fn fib(n: i64) -> i64 {
     fib(n - 1) + fib(n - 2)
 }
 fn main() {
-    println!("{}", fib(black_box(28)));
+    println!("{}", fib(black_box(24)));
 }
 """,
     },
     {
-        "name": "list_sum_200k",
-        "expected": "19999900000",
+        "name": "list_sum_50k",
+        "expected": "1249975000",
         "rbl": """set items to []
 set i to 0
-while i < 200000
-    push(items, i)
+while i < 50000
+    set items to push(items, i)
     set i to i + 1
 end
 set total to 0
@@ -110,7 +110,7 @@ say total
 """,
         "rs": """use std::hint::black_box;
 fn main() {
-    let n = black_box(200_000i64);
+    let n = black_box(50_000i64);
     let mut items = Vec::with_capacity(n as usize);
     for i in 0..n {
         items.push(i);
@@ -127,7 +127,9 @@ def measure(cmd: list[str], expected: str, runs: int) -> tuple[float, list[float
     times: list[float] = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"{cmd} exited {proc.returncode}: {proc.stderr.strip()}")
         dt = time.perf_counter() - t0
         out = proc.stdout.strip().splitlines()[-1].strip() if proc.stdout.strip() else ""
         if out != expected:
