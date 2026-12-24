@@ -1066,6 +1066,27 @@ fn edge_terse_alias_guard_reads_the_statement_shape_not_the_bare_word() {
     assert_eq!(terse_alias_lines("to f(\n"), None);
 }
 
+/// Post-135 language features compile to the same bytes in stage 2 as stage 1.
+#[test]
+fn edge_post_135_features_compile_identically_in_stage2() {
+    assert_identical(
+        "repeat_until",
+        "set i to 0\nrepeat\n    set i to i + 1\nuntil i is 3\nsay i\n",
+    );
+    assert_identical(
+        "when_literals",
+        "set x to 2\nwhen x matches 1 then\n    say \"one\"\nmatches 2 then\n    say \"two\"\notherwise\n    say \"other\"\nend\n",
+    );
+    assert_identical(
+        "when_patterns",
+        "set xs to [1, 2, {a: \"x\", b: yes}]\nwhen xs matches [1, 2, {a: name, b: yes}] then\n    say name\nend\n",
+    );
+    assert_identical(
+        "when_guard",
+        "set x to 4\nwhen x matches n if n > 3 then\n    say n\notherwise\n    say 0\nend\n",
+    );
+}
+
 /// A stage-2 compiler that cannot fail is not a compiler: it writes a file for
 /// every input, and the file is wrong for the inputs it did not understand.
 ///
