@@ -828,6 +828,12 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
     slices_hardened_per_hr = round(total_hardened_delta / hrs, 2) if hrs > 0 else 0.0
 
     rbops_delta = len(cur_rbops) - len(prev_rbops)
+    gui_comp_delta = cur_snap.get("gui_components", 0) - prev.get("gui_components", 0)
+    gui_ph_delta = cur_snap.get("gui_completed", 0) - prev.get("gui_completed", 0)
+    ide_files_delta = cur_snap.get("ide_files", 0) - prev.get("ide_files", 0)
+    ide_ph_delta = cur_snap.get("ide_completed", 0) - prev.get("ide_completed", 0)
+    rbl_os_files_delta = cur_snap.get("rbl_os_files", 0) - prev.get("rbl_os_files", 0)
+    rbl_os_ph_delta = cur_snap.get("rbl_os_completed", 0) - prev.get("rbl_os_completed", 0)
 
     return {
         "prev_timestamp": prev_ts,
@@ -840,6 +846,9 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
             f"+{pkg_new_cnt} packages ({new_pkgs_per_hr}/hr), "
             f"+{total_hardened_delta} slices hardened (pkg +{pkg_hardened_delta}, app +{app_hardened_delta}; {slices_hardened_per_hr}/hr), "
             f"+{rbops_delta} rbops phases completed ({len(cur_rbops)} done), "
+            f"+{rbl_os_ph_delta} rbl-os phases ({cur_snap.get('rbl_os_completed', 0)} done, +{rbl_os_files_delta} files/{cur_snap.get('rbl_os_files', 0)} total), "
+            f"+{gui_ph_delta} gui phases ({cur_snap.get('gui_completed', 0)} done, +{gui_comp_delta} comps/{cur_snap.get('gui_components', 0)} total), "
+            f"+{ide_ph_delta} ide phases ({cur_snap.get('ide_completed', 0)} done, +{ide_files_delta} files/{cur_snap.get('ide_files', 0)} total), "
             f"+{app_new_cnt} apps, +{lean_new_cnt} lean proofs, +{pkg_delta} pkg phases{tr_suffix}"
         ),
         "slices_hardened_this_window": {
@@ -885,6 +894,24 @@ def _compute_delta(cur_snap: dict[str, Any], save: bool) -> dict[str, Any]:
         "app_slice_transitions": app_tr_counts,
         "app_transition_details": app_tr_details,
         "app_slices_3plus_delta": cur_snap.get("app_slices_3plus", 0) - prev.get("app_slices_3plus", 0),
+        "gui_components_before": prev.get("gui_components", 0),
+        "gui_components_now": cur_snap.get("gui_components", 0),
+        "gui_components_delta": gui_comp_delta,
+        "gui_completed_before": prev.get("gui_completed", 0),
+        "gui_completed_now": cur_snap.get("gui_completed", 0),
+        "gui_completed_delta": gui_ph_delta,
+        "ide_files_before": prev.get("ide_files", 0),
+        "ide_files_now": cur_snap.get("ide_files", 0),
+        "ide_files_delta": ide_files_delta,
+        "ide_completed_before": prev.get("ide_completed", 0),
+        "ide_completed_now": cur_snap.get("ide_completed", 0),
+        "ide_completed_delta": ide_ph_delta,
+        "rbl_os_files_before": prev.get("rbl_os_files", 0),
+        "rbl_os_files_now": cur_snap.get("rbl_os_files", 0),
+        "rbl_os_files_delta": rbl_os_files_delta,
+        "rbl_os_completed_before": prev.get("rbl_os_completed", 0),
+        "rbl_os_completed_now": cur_snap.get("rbl_os_completed", 0),
+        "rbl_os_completed_delta": rbl_os_ph_delta,
         "new_packages_per_hour": new_pkgs_per_hr,
         "slices_hardened_per_hour": slices_hardened_per_hr,
         "pkg_phases_per_hour": round(pkg_delta / hrs, 2) if hrs > 0 else 0.0,
@@ -929,6 +956,12 @@ def main() -> int:
         f_gui_r = ex.submit(_workflow_runs_summary, "rbl-gui/ops", 100)
         f_gui_c24 = ex.submit(_commits_24h, "rbl-gui/gui")
         f_gui_repo_r = ex.submit(_workflow_runs_summary, "rbl-gui/gui", 50)
+        f_ide2_t = ex.submit(_tree_paths, "rbl-ide/ide")
+        f_ide2_ph = ex.submit(_phases_detail, "rbl-ide/ops", "component")
+        f_ide2_c24 = ex.submit(_commits_24h, "rbl-ide/ide")
+        f_os2_t = ex.submit(_tree_paths, "rbl-os/rbos")
+        f_os2_ph = ex.submit(_phases_detail, "rbl-os/ops", "component")
+        f_os2_c24 = ex.submit(_commits_24h, "rbl-os/rbos")
         f_rbos_repo_r = ex.submit(_workflow_runs_summary, "authorss81/rbos", 50)
         f_pkgs_repo_r = ex.submit(_workflow_runs_summary, "authorss81/rb-packages", 50)
         f_apps_repo_r = ex.submit(_workflow_runs_summary, "authorss81/rb-apps", 50)
@@ -1132,6 +1165,17 @@ def main() -> int:
     total_cancelled = sum(v["waste"].get("cancelled_runs", 0) for v in runs_map.values() if v.get("waste"))
     total_timed_out = sum(v["waste"].get("timed_out_runs", 0) for v in runs_map.values() if v.get("waste"))
 
+    gui_t = f_gui_t.result()
+    gui_ph = f_gui_ph.result() or {}
+    gui_ph.pop("_slice_map", None)
+    gui_components_cnt = len({p.split("/")[1] for p in gui_t if p.startswith("components/") and p.count("/") >= 2})
+    ide2_t = [p for p in f_ide2_t.result() if not p.endswith(".gitkeep")]
+    ide2_ph = f_ide2_ph.result() or {}
+    ide2_ph.pop("_slice_map", None)
+    os2_t = [p for p in f_os2_t.result() if not p.endswith(".gitkeep")]
+    os2_ph = f_os2_ph.result() or {}
+    os2_ph.pop("_slice_map", None)
+
     cur_snap = {
         "timestamp": now_iso,
         "packages": pkgs,
@@ -1139,6 +1183,12 @@ def main() -> int:
         "lean_proofs": rean_lean,
         "rbops_done": rbops_done,
         "rbos_file_count": len(rbos_f),
+        "gui_components": gui_components_cnt,
+        "gui_completed": (gui_ph.get("counts") or {}).get("completed", 0),
+        "ide_files": len(ide2_t),
+        "ide_completed": (ide2_ph.get("counts") or {}).get("completed", 0),
+        "rbl_os_files": len(os2_t),
+        "rbl_os_completed": (os2_ph.get("counts") or {}).get("completed", 0),
         "pkg_completed": (pkgs_ph.get("counts") or {}).get("completed", 0),
         "pkg_new_completed": pkgs_ph.get("new_completed", 0),
         "pkg_hardening_completed": pkgs_ph.get("hardening_completed", 0),
@@ -1438,15 +1488,21 @@ def main() -> int:
             "workflows": runs_map["rb_ide_ops"]["grouped"],
         },
         "rbl_gui": {
-            "component_count": len({p.split("/")[1] for p in f_gui_t.result() if p.startswith("components/") and p.count("/") >= 2}),
+            "component_count": gui_components_cnt,
             "commits_24h": f_gui_c24.result(),
-            "phases": f_gui_ph.result(),
+            "phases": gui_ph,
             "workflows": runs_map["rbl_gui_ops"]["grouped"],
         },
         "rbl_ide": {
+            "file_count": len(ide2_t),
+            "commits_24h": f_ide2_c24.result(),
+            "phases": ide2_ph,
             "workflows": runs_map.get("rbl-ide/ops", {}).get("grouped", {}),
         },
         "rbl_os": {
+            "file_count": len(os2_t),
+            "commits_24h": f_os2_c24.result(),
+            "phases": os2_ph,
             "workflows": runs_map.get("rbl-os/ops", {}).get("grouped", {}),
         },
         "last_10_workflow_runs_by_repo": {

@@ -2878,6 +2878,10 @@ __WORKER_ROUNDS__
             gh workflow run auditor.yml -R "$GITHUB_REPOSITORY" || echo "::warning::Auditor dispatch failed."
           fi
           if [ "$REMAINING" -gt 0 ]; then
+            if [ "${WID:-1}" -gt "__MAX_WORKERS__" ]; then
+              echo "Worker $WID exceeds __MAX_WORKERS__; stopping self-retrigger."
+              exit 0
+            fi
             if [ "$QHIT" = "true" ]; then
               NEXT_KEY=$(( (KSLOT % MKEYS) + 1 ))
               NEXT_STREAK=$(( QSTREAK + 1 ))
