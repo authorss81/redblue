@@ -10,6 +10,8 @@ $repos = @(
     "authorss81/rb-apps-ops",
     "authorss81/rbos-ops",
     "authorss81/rb-ide-ops",
+    "rbl-ide/ops",
+    "rbl-os/ops",
     "rbl-gui/ops",
     "rb-lean/rean-ops",
     "rb-pkg-sys/ops",

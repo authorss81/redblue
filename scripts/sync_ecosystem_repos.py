@@ -718,6 +718,10 @@ run_agent() {
     # another model name. The old loop only moved to the next model, so a
     # spent key took the whole phase down with it.
     local model_queue rotations turn_start turn_budget quota_seen
+    if [ "${RBOPS_JITTER_DONE:-0}" -eq 0 ]; then
+        RBOPS_JITTER_DONE=1
+        sleep $(( (RANDOM % 25) + 5 ))
+    fi
     model_queue="$(echo "$models" | tr ',' ' ')"
     rotations=0
     quota_seen=0
@@ -4875,7 +4879,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Synchronize all Redblue ecosystem repositories.")
     parser.add_argument("--dry-run", action="store_true", help="Print changes without pushing.")
     parser.add_argument("--init-targets", action="store_true", help="Also clone/re-scaffold target repos (rb-apps, rb-packages).")
+    parser.add_argument("--only", default="all", help="Comma-separated tracks to sync (all,pkg,apps,rbos,ide,gui,lean,fallbacks).")
     args = parser.parse_args()
+    only_set = {s.strip().lower() for s in args.only.split(",") if s.strip()}
+    def want(track: str) -> bool:
+        return "all" in only_set or track in only_set
 
     temp_root = Path(tempfile.mkdtemp(prefix="rb_ecosync_"))
     print(f"Sync staging root: {temp_root}")
@@ -4883,62 +4891,67 @@ def main() -> int:
 
     try:
         # 1. authorss81/rb-pkg
-        rb_pkg = prepare_repo_checkout("authorss81/rb-pkg", ROOT_WSL / "rb-pkg", temp_root, args.dry_run)
-        write_lf(rb_pkg / ".coderabbit.yaml", CODERABBIT_YAML)
-        write_lf(rb_pkg / "leases/.gitkeep", "")
-        for d in PKG_DOMAINS:
-            dom = d["domain"]
-            cat = d["taxonomy_category"]
-            tax_file = rb_pkg / f"taxonomy/{dom}/{cat}.json"
-            if not tax_file.exists():
-                write_json(tax_file, {
-                    "domain": dom,
-                    "category": cat,
-                    "benchmark_reference": " / ".join(d["benchmarks"]),
-                    "concepts": d["concepts"],
-                })
-        sh_list = list((rb_pkg / "scripts").glob("*.sh"))
-        if commit_and_push_if_changed(rb_pkg, "chore(taxonomy): populate all 9 domain taxonomies and lease dir [skip ci]", args.dry_run, sh_list):
-            updated.append("authorss81/rb-pkg")
+        rb_pkg = None
+        if want("pkg") or want("fallbacks"):
+            rb_pkg = prepare_repo_checkout("authorss81/rb-pkg", ROOT_WSL / "rb-pkg", temp_root, args.dry_run)
+        if want("pkg") and rb_pkg is not None:
+            write_lf(rb_pkg / ".coderabbit.yaml", CODERABBIT_YAML)
+            write_lf(rb_pkg / "leases/.gitkeep", "")
+            for d in PKG_DOMAINS:
+                dom = d["domain"]
+                cat = d["taxonomy_category"]
+                tax_file = rb_pkg / f"taxonomy/{dom}/{cat}.json"
+                if not tax_file.exists():
+                    write_json(tax_file, {
+                        "domain": dom,
+                        "category": cat,
+                        "benchmark_reference": " / ".join(d["benchmarks"]),
+                        "concepts": d["concepts"],
+                    })
+            sh_list = list((rb_pkg / "scripts").glob("*.sh"))
+            if commit_and_push_if_changed(rb_pkg, "chore(taxonomy): populate all 9 domain taxonomies and lease dir [skip ci]", args.dry_run, sh_list):
+                updated.append("authorss81/rb-pkg")
 
         # 2. 9 Domain Package Pairs
-        for i, d in enumerate(PKG_DOMAINS):
-            org = d["org"]
-            dom = d["domain"]
-            pkg_slug = f"{org}/packages"
-            ops_slug = f"{org}/ops"
+        if want("pkg"):
+            for i, d in enumerate(PKG_DOMAINS):
+                org = d["org"]
+                dom = d["domain"]
+                pkg_slug = f"{org}/packages"
+                ops_slug = f"{org}/ops"
 
-            local_pkg = ROOT_WSL / "rb-pkg-math-packages" if dom == "math" else None
-            local_ops = ROOT_WSL / "rb-pkg-math-ops" if dom == "math" else None
+                local_pkg = ROOT_WSL / "rb-pkg-math-packages" if dom == "math" else None
+                local_ops = ROOT_WSL / "rb-pkg-math-ops" if dom == "math" else None
 
-            pkg_repo = prepare_repo_checkout(pkg_slug, local_pkg, temp_root, args.dry_run)
-            write_lf(pkg_repo / ".coderabbit.yaml", CODERABBIT_YAML)
-            write_lf(pkg_repo / ".gitignore", PKG_TARGET_GITIGNORE)
-            write_lf(pkg_repo / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
-            write_lf(pkg_repo / "README.md", build_pkg_readme_md(d))
-            write_lf(pkg_repo / "AGENTS.md", build_pkg_agents_md(d))
-            write_lf(pkg_repo / "opencode.json", OPENCODE_PROJECT_JSON)
-            if not (pkg_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
-                write_lf(pkg_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
-            write_lf(pkg_repo / "packages/.gitkeep", "")
-            if commit_and_push_if_changed(pkg_repo, f"chore(init): complete {org}/packages layout, AGENTS.md and ledger [skip ci]", args.dry_run):
-                updated.append(pkg_slug)
+                pkg_repo = prepare_repo_checkout(pkg_slug, local_pkg, temp_root, args.dry_run)
+                write_lf(pkg_repo / ".coderabbit.yaml", CODERABBIT_YAML)
+                write_lf(pkg_repo / ".gitignore", PKG_TARGET_GITIGNORE)
+                write_lf(pkg_repo / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
+                write_lf(pkg_repo / "README.md", build_pkg_readme_md(d))
+                write_lf(pkg_repo / "AGENTS.md", build_pkg_agents_md(d))
+                write_lf(pkg_repo / "opencode.json", OPENCODE_PROJECT_JSON)
+                if not (pkg_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                    write_lf(pkg_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+                write_lf(pkg_repo / "packages/.gitkeep", "")
+                if commit_and_push_if_changed(pkg_repo, f"chore(init): complete {org}/packages layout, AGENTS.md and ledger [skip ci]", args.dry_run):
+                    updated.append(pkg_slug)
 
-            ops_repo = prepare_repo_checkout(ops_slug, local_ops, temp_root, args.dry_run)
-            cron_min = (i * 5) % 60
-            shs = populate_ops_common(
-                ops_repo, ops_slug, pkg_slug, "pkg", dom, f"{cron_min} */4 * * *", org,
-                d["title"], seed_pkg_phases(d, pkg_repo), overwrite_phases=True,
-            )
-            if commit_and_push_if_changed(ops_repo, f"feat(ops): deploy full 18-worker ops-core, workflows & domain phases for {org} [skip ci]", args.dry_run, shs):
-                updated.append(ops_slug)
+                ops_repo = prepare_repo_checkout(ops_slug, local_ops, temp_root, args.dry_run)
+                cron_min = (i * 5) % 60
+                shs = populate_ops_common(
+                    ops_repo, ops_slug, pkg_slug, "pkg", dom, f"{cron_min} */4 * * *", org,
+                    d["title"], seed_pkg_phases(d, pkg_repo), overwrite_phases=True,
+                )
+                if commit_and_push_if_changed(ops_repo, f"feat(ops): deploy full 18-worker ops-core, workflows & domain phases for {org} [skip ci]", args.dry_run, shs):
+                    updated.append(ops_slug)
 
         # 3. rb-apps-org/apps & rb-apps-org/ops
-        apps_repo = prepare_repo_checkout("rb-apps-org/apps", None, temp_root)
-        write_lf(apps_repo / ".coderabbit.yaml", CODERABBIT_YAML)
-        write_lf(apps_repo / ".gitignore", PKG_TARGET_GITIGNORE)
-        write_lf(apps_repo / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
-        write_lf(apps_repo / "README.md", """# Redblue Applications Incubator (`rb-apps-org/apps`)
+        if want("apps"):
+            apps_repo = prepare_repo_checkout("rb-apps-org/apps", None, temp_root)
+            write_lf(apps_repo / ".coderabbit.yaml", CODERABBIT_YAML)
+            write_lf(apps_repo / ".gitignore", PKG_TARGET_GITIGNORE)
+            write_lf(apps_repo / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
+            write_lf(apps_repo / "README.md", """# Redblue Applications Incubator (`rb-apps-org/apps`)
 
 Practical desktop, TUI, CLI, and production backend applications built natively in **Redblue**.
 
@@ -4975,24 +4988,26 @@ Practical desktop, TUI, CLI, and production backend applications built natively 
         if commit_and_push_if_changed(apps_repo, "chore(init): complete apps directory scaffolds, clean README & AGENTS.md [skip ci]", args.dry_run):
             updated.append("rb-apps-org/apps")
 
-        apps_ops = prepare_repo_checkout("rb-apps-org/ops", None, temp_root)
-        shs = populate_ops_common(
-            apps_ops, "rb-apps-org/ops", "rb-apps-org/apps", "app", "apps", "20 */4 * * *",
-            "rb-apps-org", "Practical Applications & Backends", apps_phases_data(), overwrite_phases=True,
-        )
-        if commit_and_push_if_changed(apps_ops, "feat(ops): sync full app phases (app-001..019) & parameterized workflows [skip ci]", args.dry_run, shs):
-            updated.append("rb-apps-org/ops")
+        if want("apps"):
+            apps_ops = prepare_repo_checkout("rb-apps-org/ops", None, temp_root)
+            shs = populate_ops_common(
+                apps_ops, "rb-apps-org/ops", "rb-apps-org/apps", "app", "apps", "20 */4 * * *",
+                "rb-apps-org", "Practical Applications & Backends", apps_phases_data(), overwrite_phases=True,
+            )
+            if commit_and_push_if_changed(apps_ops, "feat(ops): sync full app phases (app-001..019) & parameterized workflows [skip ci]", args.dry_run, shs):
+                updated.append("rb-apps-org/ops")
 
-        # 4. authorss81/rbos & authorss81/rbos-ops
-        rbos = prepare_repo_checkout("authorss81/rbos", None, temp_root)
-        write_lf(rbos / ".coderabbit.yaml", CODERABBIT_YAML)
-        write_lf(rbos / ".gitignore", (
-            "target/\n\n"
-            "# Generated build outputs. The build/ tree is recreated by `make`; it must\n"
-            "# never be tracked, or a stale object from one toolchain becomes part of the\n"
-            "# tree that the next build trusts. See tools/build_hygiene_test.sh.\n"
-            "/build/\n*.o\n*.d\n*.elf\n*.so\n*.img\n*.bin\n*.iso\n*.lock\n*.log\n*.rbc\n"
-        ))
+        # 4. authorss81/rbos & authorss81/rbos-ops + rbl-os/rbos & rbl-os/ops (12 workers, zero-deletion mirror)
+        if want("rbos"):
+            rbos = prepare_repo_checkout("authorss81/rbos", None, temp_root)
+            write_lf(rbos / ".coderabbit.yaml", CODERABBIT_YAML)
+            write_lf(rbos / ".gitignore", (
+                "target/\n\n"
+                "# Generated build outputs. The build/ tree is recreated by `make`; it must\n"
+                "# never be tracked, or a stale object from one toolchain becomes part of the\n"
+                "# tree that the next build trusts. See tools/build_hygiene_test.sh.\n"
+                "/build/\n*.o\n*.d\n*.elf\n*.so\n*.img\n*.bin\n*.iso\n*.lock\n*.log\n*.rbc\n"
+            ))
         write_lf(rbos / "README.md", """# Redblue Sovereign OS (`rbos`)
 
 The sovereign operating system simulator, kernel, and desktop workspace for the **Redblue** programming language.
@@ -5051,37 +5066,48 @@ clean:
         if commit_and_push_if_changed(rbos, "chore(init): scaffold Tier 1 sim & Tier 2 6-layer rbos tree, AGENTS.md & Makefile [skip ci]", args.dry_run):
             updated.append("authorss81/rbos")
 
-        rbos_ops = prepare_repo_checkout("authorss81/rbos-ops", None, temp_root)
-        shs = populate_ops_common(
-            rbos_ops, "authorss81/rbos-ops", "authorss81/rbos", "rbos", "rbos", "35 */6 * * *",
-            "authorss81", "Redblue Sovereign OS", rbos_phases_data(), overwrite_phases=True,
-        )
-        if commit_and_push_if_changed(rbos_ops, "feat(rbos-ops): populate roadmap phases rbos-001..014 & verification gates [skip ci]", args.dry_run, shs):
-            updated.append("authorss81/rbos-ops")
+        if want("rbos"):
+            rbos_ops = prepare_repo_checkout("authorss81/rbos-ops", None, temp_root)
+            shs = populate_ops_common(
+                rbos_ops, "authorss81/rbos-ops", "authorss81/rbos", "rbos", "rbos", "35 */6 * * *",
+                "authorss81", "Redblue Sovereign OS", rbos_phases_data(), overwrite_phases=True, max_workers=12,
+            )
+            if commit_and_push_if_changed(rbos_ops, "feat(rbos-ops): populate roadmap phases rbos-001..014 & 12-worker cap [skip ci]", args.dry_run, shs):
+                updated.append("authorss81/rbos-ops")
+
+            rbl_os_ops = prepare_repo_checkout("rbl-os/ops", None, temp_root)
+            shs = populate_ops_common(
+                rbl_os_ops, "rbl-os/ops", "rbl-os/rbos", "rbos", "rbos", "35 */4 * * *",
+                "rbl-os", "Redblue Sovereign OS (12-Worker Track)", rbos_phases_data(), overwrite_phases=False, max_workers=12,
+            )
+            if commit_and_push_if_changed(rbl_os_ops, "feat(rbl-os/ops): configure rbl-os/rbos target & 12-worker cap [skip ci]", args.dry_run, shs):
+                updated.append("rbl-os/ops")
 
         # 5. rb-lean/rean & rb-lean/rean-ops
-        rean = prepare_repo_checkout("rb-lean/rean", ROOT_WSL / "rean", temp_root, args.dry_run)
-        write_lf(rean / "opencode.json", OPENCODE_PROJECT_JSON)
-        if not (rean / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
-            write_lf(rean / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
-        if commit_and_push_if_changed(rean, "chore(init): add opencode config and out-of-scope ledger [skip ci]", args.dry_run):
-            updated.append("rb-lean/rean")
+        if want("lean"):
+            rean = prepare_repo_checkout("rb-lean/rean", ROOT_WSL / "rean", temp_root, args.dry_run)
+            write_lf(rean / "opencode.json", OPENCODE_PROJECT_JSON)
+            if not (rean / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                write_lf(rean / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+            if commit_and_push_if_changed(rean, "chore(init): add opencode config and out-of-scope ledger [skip ci]", args.dry_run):
+                updated.append("rb-lean/rean")
 
-        rean_ops = prepare_repo_checkout("rb-lean/rean-ops", ROOT_WSL / "rean-ops", temp_root, args.dry_run)
-        rean_ph = rean_phases_data()
-        rean_ph["locked"] = True
-        shs = populate_ops_common(
-            rean_ops, "rb-lean/rean-ops", "rb-lean/rean", "rean", "formal_math", "45 */4 * * *",
-            "rb-lean", "Lean 4 <-> Redblue Mathematical Bridge (PAUSED)", rean_ph, overwrite_phases=True,
-        )
-        write_lf(rean_ops / "phases/.stop", "Permanently stopped: rean theorem-translation track paused to preserve API keys & runners.\n")
-        for wf_file in (rean_ops / ".github/workflows").glob("*.yml"):
-            wf_file.unlink()
-        if commit_and_push_if_changed(rean_ops, "chore(rean-ops): permanently stop workflows and add phases/.stop marker [skip ci]", args.dry_run, shs):
-            updated.append("rb-lean/rean-ops")
+            rean_ops = prepare_repo_checkout("rb-lean/rean-ops", ROOT_WSL / "rean-ops", temp_root, args.dry_run)
+            rean_ph = rean_phases_data()
+            rean_ph["locked"] = True
+            shs = populate_ops_common(
+                rean_ops, "rb-lean/rean-ops", "rb-lean/rean", "rean", "formal_math", "45 */4 * * *",
+                "rb-lean", "Lean 4 <-> Redblue Mathematical Bridge (PAUSED)", rean_ph, overwrite_phases=True,
+            )
+            write_lf(rean_ops / "phases/.stop", "Permanently stopped: rean theorem-translation track paused to preserve API keys & runners.\n")
+            for wf_file in (rean_ops / ".github/workflows").glob("*.yml"):
+                wf_file.unlink()
+            if commit_and_push_if_changed(rean_ops, "chore(rean-ops): permanently stop workflows and add phases/.stop marker [skip ci]", args.dry_run, shs):
+                updated.append("rb-lean/rean-ops")
 
-        # 6. authorss81/rb-ide & authorss81/rb-ide-ops (Wave 2: keep locked=true!)
-        rb_ide = prepare_repo_checkout("authorss81/rb-ide", None, temp_root)
+        # 6. authorss81/rb-ide & authorss81/rb-ide-ops (Wave 2: keep locked=true!) + rbl-ide/ide & rbl-ide/ops (12 workers, active)
+        if want("ide"):
+            rb_ide = prepare_repo_checkout("authorss81/rb-ide", None, temp_root)
         write_lf(rb_ide / ".coderabbit.yaml", CODERABBIT_YAML)
         write_lf(rb_ide / ".gitignore", PKG_TARGET_GITIGNORE)
         write_lf(rb_ide / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
@@ -5098,16 +5124,45 @@ Unlocks at Milestone 1.5 once `rb-pkg` stabilizes and `rb-apps-org` ships flagsh
         if commit_and_push_if_changed(rb_ide, "chore(init): add AGENTS.md, component dirs & ledger to rb-ide [skip ci]", args.dry_run):
             updated.append("authorss81/rb-ide")
 
-        rb_ide_ops = prepare_repo_checkout("authorss81/rb-ide-ops", None, temp_root)
-        shs = populate_ops_common(
-            rb_ide_ops, "authorss81/rb-ide-ops", "authorss81/rb-ide", "ide", "ide", "50 4 * * *",
-            "authorss81", "Tooling & IDE Integrations (Wave 2)", ide_phases_data(), overwrite_phases=True,
-        )
-        if commit_and_push_if_changed(rb_ide_ops, "chore(ide-ops): strip BOM and sync workflows (Wave 2 Milestone 1.5 lock preserved) [skip ci]", args.dry_run, shs):
-            updated.append("authorss81/rb-ide-ops")
+        if want("ide"):
+            rb_ide_ops = prepare_repo_checkout("authorss81/rb-ide-ops", None, temp_root)
+            shs = populate_ops_common(
+                rb_ide_ops, "authorss81/rb-ide-ops", "authorss81/rb-ide", "ide", "ide", "50 4 * * *",
+                "authorss81", "Tooling & IDE Integrations (Wave 2)", ide_phases_data(), overwrite_phases=True,
+            )
+            if commit_and_push_if_changed(rb_ide_ops, "chore(ide-ops): strip BOM and sync workflows (Wave 2 Milestone 1.5 lock preserved) [skip ci]", args.dry_run, shs):
+                updated.append("authorss81/rb-ide-ops")
 
-        # 6b. rbl-gui/gui & rbl-gui/ops (18 parallel workers)
-        rb_gui = prepare_repo_checkout("rbl-gui/gui", None, temp_root)
+            rbl_ide = prepare_repo_checkout("rbl-ide/ide", None, temp_root)
+            write_lf(rbl_ide / ".coderabbit.yaml", CODERABBIT_YAML)
+            write_lf(rbl_ide / ".gitignore", PKG_TARGET_GITIGNORE)
+            write_lf(rbl_ide / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
+            write_lf(rbl_ide / "AGENTS.md", """# AGENTS.md - rbl-ide/ide
+
+Tooling & IDE Track (12-worker parallel orchestrator in `rbl-ide/ops`): LSP 3.17, diagnostics, TextMate/Tree-sitter grammars, VS Code integration.
+Log any missing core compiler/runtime primitives to `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` with `[BLOCKED_BY_CORE]` so `rbops` implements them upstream.
+""")
+            write_lf(rbl_ide / "opencode.json", OPENCODE_PROJECT_JSON)
+            if not (rbl_ide / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                write_lf(rbl_ide / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+            for comp in ["rb-lsp", "rb-lsp-diag", "textmate", "vscode-client", "tree-sitter-redblue"]:
+                write_lf(rbl_ide / f"{comp}/.gitkeep", "")
+            if commit_and_push_if_changed(rbl_ide, "chore(init): scaffold rbl-ide/ide AGENTS.md, component dirs & ledger [skip ci]", args.dry_run):
+                updated.append("rbl-ide/ide")
+
+            rbl_ide_ops = prepare_repo_checkout("rbl-ide/ops", None, temp_root)
+            rbl_ide_ph = dict(ide_phases_data())
+            rbl_ide_ph["locked"] = False
+            shs = populate_ops_common(
+                rbl_ide_ops, "rbl-ide/ops", "rbl-ide/ide", "ide", "ide", "15 */4 * * *",
+                "rbl-ide", "Tooling & IDE Integrations (12-Worker Track)", rbl_ide_ph, overwrite_phases=False, max_workers=12,
+            )
+            if commit_and_push_if_changed(rbl_ide_ops, "feat(rbl-ide/ops): scaffold 12-worker orchestrator & active IDE phases [skip ci]", args.dry_run, shs):
+                updated.append("rbl-ide/ops")
+
+        # 6b. rbl-gui/gui & rbl-gui/ops (12 parallel workers)
+        if want("gui"):
+            rb_gui = prepare_repo_checkout("rbl-gui/gui", None, temp_root)
         write_lf(rb_gui / ".coderabbit.yaml", CODERABBIT_YAML)
         write_lf(rb_gui / ".gitignore", PKG_TARGET_GITIGNORE)
         write_lf(rb_gui / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
@@ -5134,16 +5189,17 @@ Log any missing native windowing/GPU/runtime primitives to `docs/ledger/<name>.m
         if commit_and_push_if_changed(rb_gui, "chore(init): scaffold rbl-gui/gui README, AGENTS.md, config & components dir [skip ci]", args.dry_run):
             updated.append("rbl-gui/gui")
 
-        rb_gui_ops = prepare_repo_checkout("rbl-gui/ops", None, temp_root)
-        shs = populate_ops_common(
-            rb_gui_ops, "rbl-gui/ops", "rbl-gui/gui", "gui", "gui", "25 */4 * * *",
-            "rbl-gui", "Redblue Pure-.rbl GUI Components (18-Worker Track)", gui_phases_data(), overwrite_phases=False, max_workers=18,
-        )
-        if commit_and_push_if_changed(rb_gui_ops, "feat(gui-ops): scaffold 18-worker orchestrator & initial 24 GUI phases [skip ci]", args.dry_run, shs):
-            updated.append("rbl-gui/ops")
+        if want("gui"):
+            rb_gui_ops = prepare_repo_checkout("rbl-gui/ops", None, temp_root)
+            shs = populate_ops_common(
+                rb_gui_ops, "rbl-gui/ops", "rbl-gui/gui", "gui", "gui", "25 */4 * * *",
+                "rbl-gui", "Redblue Pure-.rbl GUI Components (12-Worker Track)", gui_phases_data(), overwrite_phases=False, max_workers=12,
+            )
+            if commit_and_push_if_changed(rb_gui_ops, "feat(gui-ops): update to 12-worker cap & sync ops-core [skip ci]", args.dry_run, shs):
+                updated.append("rbl-gui/ops")
 
         # 7. Consolidated Personal Account Repos (authorss81/rb-apps{,-ops} + authorss81/rb-packages{,-ops})
-        if args.init_targets:
+        if want("fallbacks") and args.init_targets:
             p_apps = prepare_repo_checkout("authorss81/rb-apps", None, temp_root)
             write_lf(p_apps / ".coderabbit.yaml", CODERABBIT_YAML)
             write_lf(p_apps / ".gitignore", PKG_TARGET_GITIGNORE)
@@ -5177,17 +5233,18 @@ Canonical practical CLI/TUI & core application incubator built natively in **Red
             if commit_and_push_if_changed(p_apps, "chore(init): scaffold authorss81/rb-apps canonical app workspace [skip ci]", args.dry_run):
                 updated.append("authorss81/rb-apps")
 
-        p_apps_ops = prepare_repo_checkout("authorss81/rb-apps-ops", None, temp_root)
-        shs = populate_ops_common(
-            p_apps_ops, "authorss81/rb-apps-ops", "authorss81/rb-apps", "app", "apps", "15 */3 * * *",
-            "authorss81", "Redblue Practical Apps (Personal Quota Safe <=2 Workers)", apps_phases_personal(),
-            overwrite_phases=True, max_workers=2,
-        )
-        if commit_and_push_if_changed(p_apps_ops, "feat(ops): deploy authorss81/rb-apps-ops workflows & app-001..014 phases [skip ci]", args.dry_run, shs):
-            updated.append("authorss81/rb-apps-ops")
+        if want("fallbacks"):
+            p_apps_ops = prepare_repo_checkout("authorss81/rb-apps-ops", None, temp_root)
+            shs = populate_ops_common(
+                p_apps_ops, "authorss81/rb-apps-ops", "authorss81/rb-apps", "app", "apps", "15 */3 * * *",
+                "authorss81", "Redblue Practical Apps (Personal Quota Safe <=2 Workers)", apps_phases_personal(),
+                overwrite_phases=True, max_workers=2,
+            )
+            if commit_and_push_if_changed(p_apps_ops, "feat(ops): deploy authorss81/rb-apps-ops workflows & app-001..014 phases [skip ci]", args.dry_run, shs):
+                updated.append("authorss81/rb-apps-ops")
 
-        if args.init_targets:
-            p_pkgs = prepare_repo_checkout("authorss81/rb-packages", None, temp_root)
+            if args.init_targets:
+                p_pkgs = prepare_repo_checkout("authorss81/rb-packages", None, temp_root)
             write_lf(p_pkgs / ".coderabbit.yaml", CODERABBIT_YAML)
             write_lf(p_pkgs / ".gitignore", PKG_TARGET_GITIGNORE)
             write_lf(p_pkgs / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
@@ -5208,14 +5265,14 @@ Pure-Redblue multi-domain packages synchronized via atomic CAS leases and capabi
             if commit_and_push_if_changed(p_pkgs, "chore(init): scaffold authorss81/rb-packages multi-domain repo [skip ci]", args.dry_run):
                 updated.append("authorss81/rb-packages")
 
-        p_pkgs_ops = prepare_repo_checkout("authorss81/rb-packages-ops", None, temp_root)
-        shs = populate_ops_common(
-            p_pkgs_ops, "authorss81/rb-packages-ops", "authorss81/rb-packages", "pkg", "all", "25 */3 * * *",
-            "authorss81", "Redblue Consolidated Packages (<=12 Independent Worker Workflows, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
-            overwrite_phases=True, max_workers=12,
-        )
-        if commit_and_push_if_changed(p_pkgs_ops, "feat(ops): deploy authorss81/rb-packages-ops workflows & 18 multi-domain phases [skip ci]", args.dry_run, shs):
-            updated.append("authorss81/rb-packages-ops")
+            p_pkgs_ops = prepare_repo_checkout("authorss81/rb-packages-ops", None, temp_root)
+            shs = populate_ops_common(
+                p_pkgs_ops, "authorss81/rb-packages-ops", "authorss81/rb-packages", "pkg", "all", "25 */3 * * *",
+                "authorss81", "Redblue Consolidated Packages (<=12 Independent Worker Workflows, CAS Synced to rb-pkg)", consolidated_pkg_phases(rb_pkg),
+                overwrite_phases=True, max_workers=12,
+            )
+            if commit_and_push_if_changed(p_pkgs_ops, "feat(ops): deploy authorss81/rb-packages-ops workflows & 18 multi-domain phases [skip ci]", args.dry_run, shs):
+                updated.append("authorss81/rb-packages-ops")
 
         print(f"\\nDONE. Repositories updated ({len(updated)}): {updated}")
         return 0
