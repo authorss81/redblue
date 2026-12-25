@@ -226,7 +226,7 @@ pub enum Statement {
     // give back value
     GiveBack(Option<Expr>),
 
-    // to function(args) ... end
+    // [public | private] to function(args) ... end
     Function {
         name: String,
         params: Vec<String>,
@@ -237,6 +237,10 @@ pub enum Statement {
         /// And `guarantees <cond>` postconditions written in the declaration.
         needs: Vec<Expr>,
         guarantees: Vec<Expr>,
+        /// The visibility the declaration carries. `private` keeps a module
+        /// helper out of the module's published surface; every legacy
+        /// declaration, which writes no modifier, is `Public`.
+        visibility: Visibility,
     },
 
     // to can method(args) ... end, or a bare `to method(...)` inside an object
@@ -458,6 +462,27 @@ impl std::fmt::Display for Pattern {
                 write!(f, "}}")
             }
         }
+    }
+}
+
+/// Whether a `to` declaration is published as part of its module's surface.
+///
+/// A declaration with no modifier is [`Visibility::Public`], which is what
+/// every module written before visibility existed is: the modifier adds a way
+/// to close a boundary, never a change to a legacy module's surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    /// Reachable from outside the module, as `Module.member`.
+    #[default]
+    Public,
+    /// Reachable only from inside the module that declares it.
+    Private,
+}
+
+impl Visibility {
+    /// Whether a member carrying this visibility is published to importers.
+    pub fn is_public(self) -> bool {
+        matches!(self, Visibility::Public)
     }
 }
 
@@ -723,6 +748,100 @@ pub fn module_declared_names(body: &[Stmt]) -> Vec<String> {
     names
 }
 
+/// The variable names a module body's top-level `set`, `constant` and
+/// multiple-assignment statements bind.
+///
+/// Split out from [`module_declared_names`] because a module file's variables
+/// are bound under their bare names while its functions are reached through
+/// `Name.member`, and an explicit export list has to decide the two surfaces
+/// separately.
+pub fn module_variable_names(body: &[Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in body {
+        match &stmt.statement {
+            Statement::Set { name, .. } | Statement::Constant { name, .. } => {
+                names.push(name.clone())
+            }
+            Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// The `object` declarations a module body's top-level statements make.
+///
+/// An object is declared in the module's own scope, but neither module loader
+/// publishes one, so an explicit `export` naming it is refused as a declaration
+/// that cannot be exported rather than as a name the module does not define.
+pub fn module_object_names(body: &[Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in body {
+        if let Statement::Object { name, .. } = &stmt.statement {
+            names.push(name.clone());
+        }
+    }
+    names
+}
+
+/// The names a module body declares that an importer may reach: every `to`
+/// declaration not marked `private`, plus every `set`, `constant` and name a
+/// multiple assignment binds.
+///
+/// The published half of [`module_declared_names`]: a `private to` declaration
+/// is still declared — its module calls it by name — and is deliberately absent
+/// here, which is what keeps it off the module's surface.
+pub fn module_public_names(body: &[Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in body {
+        match &stmt.statement {
+            Statement::Function {
+                name, visibility, ..
+            } if visibility.is_public() => names.push(name.clone()),
+            Statement::Set { name, .. } | Statement::Constant { name, .. } => {
+                names.push(name.clone())
+            }
+            Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// The names a module file publishes when it is loaded.
+///
+/// A file with no `export` at all keeps the blanket surface it has always had:
+/// every public declaration. `export all` asks for the same surface explicitly,
+/// minus the declarations the module marked `private`. An explicit
+/// `export a, b` publishes exactly the names it lists, so a public declaration
+/// left off the list stays inside the module.
+pub fn module_file_published_names(body: &[Stmt]) -> Vec<String> {
+    match module_exports(body) {
+        None | Some((_, true)) => module_public_names(body),
+        Some((names, false)) => names,
+    }
+}
+
+/// The `to` declarations a module body marks `private`.
+///
+/// Reachable inside the module that declares them, never from an importer:
+/// both VMs publish only [`module_public_names`], and a call to one of these
+/// from outside is refused by name.
+pub fn module_private_names(body: &[Stmt]) -> Vec<String> {
+    let mut names = Vec::new();
+    for stmt in body {
+        if let Statement::Function {
+            name, visibility, ..
+        } = &stmt.statement
+        {
+            if !visibility.is_public() {
+                names.push(name.clone());
+            }
+        }
+    }
+    names
+}
+
 /// What a module body's last `export` says: the names it lists, and whether it
 /// says `all`. `None` is a body with no `export` at all.
 ///
@@ -741,6 +860,41 @@ pub fn module_exports(body: &[Stmt]) -> Option<(Vec<String>, bool)> {
         }
     }
     found
+}
+
+/// The refusal a module body's last `export` list provokes, if any.
+///
+/// This is the same check `Vm::declare_module` makes before running a
+/// declared module: an explicit list may name only public
+/// declarations of the module. Imported module files and the bytecode
+/// compiler call this so a file cannot silently accept an export list naming a
+/// private helper instead of refusing it with the SPEC-mandated message.
+pub fn module_export_error(name: &str, body: &[Stmt]) -> Option<String> {
+    let (names, all) = module_exports(body)?;
+    if all {
+        return None;
+    }
+    let declared = module_declared_names(body);
+    let objects = module_object_names(body);
+    let private = module_private_names(body);
+    for exported in &names {
+        if !declared.contains(exported) {
+            if objects.contains(exported) {
+                return Some(format!(
+                    "Module '{name}' exports '{exported}', which is an object declaration and cannot be exported"
+                ));
+            }
+            return Some(format!(
+                "Module '{name}' exports '{exported}', which it does not define"
+            ));
+        }
+        if private.contains(exported) {
+            return Some(format!(
+                "Module '{name}' exports '{exported}', which is private"
+            ));
+        }
+    }
+    None
 }
 
 /// The deepest an expression may nest before the parser gives up with a
@@ -804,6 +958,7 @@ enum BlockStarter {
     While,
     To,
     Fn,
+    Visibility,
     Object,
     Try,
     Test,
@@ -847,6 +1002,12 @@ pub struct Parser {
     /// The source line of each `needs`/`guarantees` clause head, in the order
     /// the parser read them.
     contract_clause_lines: Vec<usize>,
+    /// Whether a `public`/`private` `to` declaration may appear where the
+    /// parser currently is: only at a module's top level (a bare module file
+    /// or directly inside a `module … end` body), never inside an object body,
+    /// function body or other block where the modifier would have no surface
+    /// to affect and would be silently ignored.
+    visibility_declaration_allowed: bool,
 }
 
 impl Parser {
@@ -860,6 +1021,7 @@ impl Parser {
             annotations: Vec::new(),
             terse_alias_lines: Vec::new(),
             contract_clause_lines: Vec::new(),
+            visibility_declaration_allowed: true,
         }
     }
 
@@ -994,6 +1156,7 @@ impl Parser {
             Some(TokenKind::Repeat) => Some(BlockStarter::Repeat),
             Some(TokenKind::While) => Some(BlockStarter::While),
             Some(TokenKind::To) => Some(BlockStarter::To),
+            Some(TokenKind::Public) | Some(TokenKind::Private) => Some(BlockStarter::Visibility),
             Some(TokenKind::Object) => Some(BlockStarter::Object),
             Some(TokenKind::Try) => Some(BlockStarter::Try),
             Some(TokenKind::Test) => Some(BlockStarter::Test),
@@ -1136,22 +1299,32 @@ impl Parser {
     /// overflowing it before the depth check can report the limit.
     fn parse_block_statement_inner(&mut self, starter: BlockStarter) -> Result<Option<Stmt>> {
         let span = self.span();
-        let stmt = match starter {
-            BlockStarter::If => self.parse_if()?,
-            BlockStarter::Unless => self.parse_unless()?,
-            BlockStarter::For => self.parse_for()?,
-            BlockStarter::Repeat => self.parse_repeat()?,
-            BlockStarter::While => self.parse_while()?,
-            BlockStarter::To => self.parse_function()?,
-            BlockStarter::Fn => self.parse_terse_function()?,
-            BlockStarter::Object => self.parse_object()?,
-            BlockStarter::Try => self.parse_try()?,
-            BlockStarter::Test => self.parse_test()?,
-            BlockStarter::Module => self.parse_module()?,
-            BlockStarter::Using => Some(self.parse_using()?),
-            BlockStarter::When => Some(self.parse_when()?),
-            BlockStarter::LruCache => Some(self.parse_cached_function()?),
-        };
+        let allowed_before = self.visibility_declaration_allowed;
+        // A module body is where a visibility modifier declares a module
+        // surface; every other block's body is not, so a `private to` or
+        // `public to` written in one is refused instead of parsed and discarded.
+        self.visibility_declaration_allowed = matches!(starter, BlockStarter::Module);
+        let stmt = (|| -> Result<Option<Statement>> {
+            Ok(match starter {
+                BlockStarter::If => self.parse_if()?,
+                BlockStarter::Unless => self.parse_unless()?,
+                BlockStarter::For => self.parse_for()?,
+                BlockStarter::Repeat => self.parse_repeat()?,
+                BlockStarter::While => self.parse_while()?,
+                BlockStarter::To => self.parse_function(Visibility::Public)?,
+                BlockStarter::Fn => self.parse_terse_function()?,
+                BlockStarter::Visibility => self.parse_visibility_declaration(allowed_before)?,
+                BlockStarter::Object => self.parse_object()?,
+                BlockStarter::Try => self.parse_try()?,
+                BlockStarter::Test => self.parse_test()?,
+                BlockStarter::Module => self.parse_module()?,
+                BlockStarter::Using => Some(self.parse_using()?),
+                BlockStarter::When => Some(self.parse_when()?),
+                BlockStarter::LruCache => Some(self.parse_cached_function()?),
+            })
+        })();
+        self.visibility_declaration_allowed = allowed_before;
+        let stmt = stmt?;
         Ok(self.wrap_statement(span, stmt))
     }
 
@@ -2831,7 +3004,7 @@ impl Parser {
         Ok(Some(Statement::While { condition, body }))
     }
 
-    fn parse_function(&mut self) -> Result<Option<Statement>> {
+    fn parse_function(&mut self, visibility: Visibility) -> Result<Option<Statement>> {
         let span = self.span();
         self.advance(); // consume 'to'
 
@@ -2843,6 +3016,7 @@ impl Parser {
             cache: None,
             needs,
             guarantees,
+            visibility,
         }))
     }
 
@@ -2869,6 +3043,7 @@ impl Parser {
             cache: None,
             needs,
             guarantees,
+            visibility: Visibility::Public,
         }))
     }
 
@@ -2885,6 +3060,54 @@ impl Parser {
     /// a clear diagnostic.
     fn terse_function_ahead(&self) -> bool {
         terse_function_ahead_in(self.tokens.get(self.pos..).unwrap_or_default())
+    }
+
+    /// `public to name(...)` or `private to name(...)` — a `to` declaration
+    /// carrying a visibility modifier.
+    ///
+    /// The modifier is a keyword so that `private to helper()` cannot be read
+    /// as a bare expression `private` followed by an ordinary public `to`, which
+    /// is what it meant when `private` was an ordinary word: the modifier was
+    /// silently discarded and the helper was published. Two modifiers on one
+    /// declaration, or a modifier on anything that is not a `to` declaration,
+    /// are parser errors naming what was written rather than being dropped.
+    fn parse_visibility_declaration(&mut self, allowed: bool) -> Result<Option<Statement>> {
+        if !allowed {
+            return Err(Error::Parser(
+                "`public` and `private` mark a `to` declaration that is a module member"
+                    .to_string(),
+                self.span(),
+            ));
+        }
+        let visibility = match self.current().map(|token| &token.kind) {
+            Some(TokenKind::Public) => Visibility::Public,
+            Some(TokenKind::Private) => Visibility::Private,
+            _ => {
+                return Err(Error::Parser(
+                    "Expected `public` or `private` to mark a declaration".to_string(),
+                    self.span(),
+                ))
+            }
+        };
+        self.advance();
+
+        if let Some(kind) = self.current().map(|token| &token.kind) {
+            if matches!(kind, TokenKind::Public | TokenKind::Private) {
+                return Err(Error::Parser(
+                    "A declaration may carry only one visibility modifier".to_string(),
+                    self.span(),
+                ));
+            }
+        }
+
+        match self.current().map(|token| &token.kind) {
+            Some(TokenKind::To) => self.parse_function(visibility),
+            _ => Err(Error::Parser(
+                "`public` and `private` mark a `to` declaration, as in `private to helper()`"
+                    .to_string(),
+                self.span(),
+            )),
+        }
     }
 
     /// The capacity an `lru_cache` decorator gets when it names none.
@@ -3008,6 +3231,7 @@ impl Parser {
                 cache: Some(capacity),
                 needs,
                 guarantees,
+                visibility: Visibility::Public,
             }
         };
         Ok(statement)
@@ -3113,7 +3337,11 @@ impl Parser {
         self.advance(); // consume 'to'
 
         let params = self.parse_optional_params(None)?;
-        let body = self.parse_literal_body(open_line)?;
+        let allowed_before = self.visibility_declaration_allowed;
+        self.visibility_declaration_allowed = false;
+        let body = self.parse_literal_body(open_line);
+        self.visibility_declaration_allowed = allowed_before;
+        let body = body?;
 
         match self.current().map(|t| &t.kind) {
             Some(TokenKind::End) => {

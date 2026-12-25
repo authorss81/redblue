@@ -1104,17 +1104,37 @@ pub(crate) fn module_bound_names(
         return Vec::new();
     };
 
-    let mut names = Vec::new();
-    for stmt in redblue_parser::module_body(&ast) {
-        match &stmt.statement {
-            Statement::Set { name, .. } | Statement::Constant { name, .. } => {
-                names.push(name.clone())
-            }
-            Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
-            _ => {}
-        }
-    }
-    names
+    let body = redblue_parser::module_body(&ast);
+    let published = redblue_parser::module_file_published_names(body);
+    redblue_parser::module_variable_names(body)
+        .into_iter()
+        .filter(|name| published.iter().any(|member| member == name))
+        .collect()
+}
+
+/// The `to` declarations an `import` of `name` under `root` marks `private`,
+/// read out of the module file the analyzer found.
+///
+/// The analyzer cannot see into the module file the VM will load, so this is
+/// how it knows which member a dotted call names is out of reach. A module that
+/// cannot be found, read or parsed marks nothing — the loader reports that at
+/// runtime, at the `import` that asked.
+pub(crate) fn module_private_names_in(
+    root: &Path,
+    pinned: Option<&str>,
+    name: &str,
+    span: crate::Span,
+) -> Vec<String> {
+    let Ok(Some(source)) = module_source(root, pinned, name, span) else {
+        return Vec::new();
+    };
+    let Ok(tokens) = Lexer::tokenize(&source) else {
+        return Vec::new();
+    };
+    let Ok(ast) = redblue_parser::Parser::new(tokens).parse() else {
+        return Vec::new();
+    };
+    redblue_parser::module_private_names(redblue_parser::module_body(&ast))
 }
 
 /// Binds a module's declarations into a [`Vm`] while [`runtime::module_bindings`]
@@ -1126,6 +1146,8 @@ pub(crate) fn module_bound_names(
 /// that fails later does not leave the earlier ones bound.
 struct VmModuleLoader<'a> {
     vm: &'a mut Vm,
+    published: &'a [String],
+    private_constants: HashSet<String>,
 }
 
 impl runtime::ModuleLoader for VmModuleLoader<'_> {
@@ -1134,6 +1156,21 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
     }
 
     fn check_bind(&self, name: &str, is_constant: bool) -> Result<()> {
+        if !self.published.iter().any(|member| member == name) {
+            if is_constant && self.private_constants.contains(name) {
+                return Err(Error::Runtime(
+                    format!("Constant '{name}' is already declared"),
+                    self.vm.span(),
+                ));
+            }
+            if !is_constant && self.private_constants.contains(name) {
+                return Err(Error::Runtime(
+                    format!("Cannot assign to constant '{name}'"),
+                    self.vm.span(),
+                ));
+            }
+            return Ok(());
+        }
         if is_constant {
             self.vm.refuse_duplicate_constant(name)
         } else {
@@ -1142,15 +1179,29 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
     }
 
     fn bind(&mut self, name: &str, value: Value, is_constant: bool) -> Result<()> {
+        let published = self.published.iter().any(|member| member == name);
         if is_constant {
-            self.vm.bind_constant(name, value)
-        } else {
+            if published {
+                self.vm.bind_constant(name, value)
+            } else {
+                self.private_constants.insert(name.to_string());
+                self.vm.bind_module_local(name, value);
+                Ok(())
+            }
+        } else if published {
             self.vm.bind_module_name(name, value)
+        } else {
+            self.vm.bind_module_local(name, value);
+            Ok(())
         }
     }
 
     fn bind_checked(&mut self, name: &str, value: Value) {
-        self.vm.bind_module_name_checked(name, value);
+        if self.published.iter().any(|member| member == name) {
+            self.vm.bind_module_name_checked(name, value);
+        } else {
+            self.vm.bind_module_local(name, value);
+        }
     }
 }
 
@@ -1894,7 +1945,8 @@ impl Vm {
         // rather than under a qualified name, so their ordinary binding is what
         // the import contributes and what `.env` lists under the module.
         if let Some(program) = self.context.modules.get(module) {
-            for member in crate::parser::module_declared_names(crate::parser::module_body(program))
+            for member in
+                crate::parser::module_file_published_names(crate::parser::module_body(program))
             {
                 let qualified = qualified_member(module, &member);
                 let value = if self.context.qualified_members.contains(&qualified) {
@@ -2055,9 +2107,28 @@ impl Vm {
             .map(|package| package.allowed.as_slice())
             .unwrap_or(crate::capability::Capability::ALL);
         let _module_package_guard = crate::capability::enter_package(name.to_string(), allowed);
+        if let Some(message) =
+            crate::parser::module_export_error(name, crate::parser::module_body(&program))
         {
-            let mut loader = VmModuleLoader { vm: self };
+            self.importing.pop();
+            self.rollback_import();
+            return Err(Error::Runtime(message, span));
+        }
+        let published =
+            crate::parser::module_file_published_names(crate::parser::module_body(&program));
+        // The module's variables and functions live in a scope of the module's
+        // own. A listed variable is also bound into the importing program's
+        // globals; one left out of an explicit export list stays here, where the
+        // module's functions capture it and the importer never sees it.
+        self.push_scope();
+        {
+            let mut loader = VmModuleLoader {
+                vm: self,
+                published: &published,
+                private_constants: HashSet::new(),
+            };
             if let Err(error) = runtime::module_bindings(&program, &mut loader) {
+                self.pop_scope();
                 self.importing.pop();
                 self.rollback_import();
                 return Err(error);
@@ -2072,7 +2143,6 @@ impl Vm {
         //
         // They are built in a scope of the module's own, so a function the
         // module declares is not a name the importing program reads.
-        self.push_scope();
         let mut failure = None;
         for stmt in crate::parser::module_body(&program) {
             if failure.is_some() {
@@ -2085,12 +2155,11 @@ impl Vm {
             }
         }
         if failure.is_none() {
-            for member in crate::parser::module_declared_names(crate::parser::module_body(&program))
-            {
-                let Some(value) = self.declare_member(&member) else {
+            for member in &published {
+                let Some(value) = self.declare_member(member) else {
                     continue;
                 };
-                self.publish_member(name, &member, value);
+                self.publish_member(name, member, value);
             }
         }
         self.pop_scope();
@@ -2105,6 +2174,22 @@ impl Vm {
             .insert(name.to_string(), Arc::new(program));
         self.commit_import();
         Ok(())
+    }
+
+    /// Whether `module` marked `member` a `private` declaration.
+    ///
+    /// A module file keeps its declaration beside its name in
+    /// `context.modules`, so the visibility a member was written with is read
+    /// back from there; a module the program declared publishes exactly what
+    /// its `export` named, and a name it does not publish is refused as a
+    /// member it has no function for.
+    fn member_is_private(&self, module: &str, member: &str) -> bool {
+        let Some(program) = self.context.modules.get(module) else {
+            return false;
+        };
+        crate::parser::module_private_names(crate::parser::module_body(program))
+            .iter()
+            .any(|private| private == member)
     }
 
     /// Whether `name` names a module this program built: a module file it
@@ -2164,25 +2249,24 @@ impl Vm {
         // before anything runs: an `export` of a name the module does not
         // define is a fault in the declaration, and reporting it here leaves
         // the module unregistered rather than half-declared.
+        if let Some(message) = crate::parser::module_export_error(name, body) {
+            return Err(Error::Runtime(message, self.span()));
+        }
         let declared = crate::parser::module_declared_names(body);
+        let private = crate::parser::module_private_names(body);
         let exported = match crate::parser::module_exports(body) {
             // No `export` at all: a module publishes nothing, which is not an
             // error — the declaration says what it offers and offers nothing.
             None => Vec::new(),
-            Some((_, true)) => declared.clone(),
-            Some((names, false)) => {
-                for exported in &names {
-                    if !declared.contains(exported) {
-                        return Err(Error::Runtime(
-                            format!(
-                                "Module '{name}' exports '{exported}', which it does not define"
-                            ),
-                            self.span(),
-                        ));
-                    }
-                }
-                names
-            }
+            // `export all` publishes what the module did not mark `private`:
+            // a private declaration is reachable inside the module and nowhere
+            // else, so a blanket export cannot take it out of the module.
+            Some((_, true)) => declared
+                .iter()
+                .filter(|member| !private.contains(member))
+                .cloned()
+                .collect(),
+            Some((names, false)) => names,
         };
 
         let module_package = self.pins.declared_module_package(name)?;
@@ -2738,6 +2822,14 @@ impl Vm {
             ));
         }
         Ok(())
+    }
+
+    /// Binds a file module's private variable in the module's own scope, where
+    /// its functions capture it and the importing program never reads it.
+    fn bind_module_local(&mut self, name: &str, value: Value) {
+        if let Some(scope) = self.locals.last_mut() {
+            crate::value::note_released_optional(scope.insert(name.to_string(), value));
+        }
     }
 
     /// Binds a name an `import` contributes to the program, refusing to write
@@ -3384,6 +3476,7 @@ impl Vm {
                 cache,
                 needs,
                 guarantees,
+                ..
             } => {
                 // The cache lives in the function value, so rebinding a name
                 // drops the memory of the declaration that had it and a loop
@@ -4250,6 +4343,18 @@ impl Vm {
                     .cloned()
                     .unwrap_or_else(|| name.clone());
                 let qualified = qualified_member(&module, method);
+                // A member the module marked `private` is not published, and
+                // the refusal names the boundary rather than pretending the
+                // member does not exist: the module defines it, and a reader
+                // who wrote `Module.member` needs to know why it is out of
+                // reach. Only an imported module file carries its declaration
+                // with it; a declared module publishes exactly its `export`.
+                if self.member_is_private(&module, method) {
+                    return Err(Error::Runtime(
+                        format!("Module '{module}' member '{method}' is private"),
+                        self.span(),
+                    ));
+                }
                 // A profile that omits this module refuses the call by name
                 // before the dotted-call rule, which would otherwise report the
                 // member as missing from a module the language does have. A
