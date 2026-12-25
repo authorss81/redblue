@@ -85,6 +85,7 @@ def _workflow_runs_summary(repo: str, limit: int = 100) -> dict[str, Any]:
     success_runs = 0
     active_runs = 0
     finished_runs: list[dict[str, Any]] = []
+    last_10_runs: list[dict[str, Any]] = []
 
     for r in runs:
         wf = r.get("workflowName") or "unknown"
@@ -101,6 +102,19 @@ def _workflow_runs_summary(repo: str, limit: int = 100) -> dict[str, Any]:
             count_by_concl[concl] += 1
             waste_by_concl[concl] += secs
             finished_runs.append({"at": r.get("updatedAt") or r.get("createdAt"), "secs": secs, "conclusion": concl})
+
+        if status == "completed" and not (concl == "cancelled" and secs < 120) and len(last_10_runs) < 10:
+            last_10_runs.append(
+                {
+                    "id": r.get("databaseId"),
+                    "workflow": wf,
+                    "conclusion": concl,
+                    "dur": _fmt_secs(secs),
+                    "secs": secs,
+                    "at": r.get("createdAt"),
+                    "ended_at": r.get("updatedAt"),
+                }
+            )
 
         lst = grouped.setdefault(wf, [])
         if len(lst) < 3:
@@ -133,7 +147,7 @@ def _workflow_runs_summary(repo: str, limit: int = 100) -> dict[str, Any]:
         "success_secs": success_secs,
         "waste_pct": round((wasted_secs * 100.0) / total_finished_secs, 1) if total_finished_secs else 0.0,
     }
-    return {"grouped": grouped, "waste": waste, "finished_runs": finished_runs}
+    return {"grouped": grouped, "waste": waste, "finished_runs": finished_runs, "last_10_runs": last_10_runs}
 
 
 def _failure_diagnostics(repo: str, grouped: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -930,6 +944,10 @@ def main() -> int:
         extra_waste_slugs = [
             "authorss81/rb-pkg",
             "authorss81/rb-ide",
+            "rbl-ide/ops",
+            "rbl-ide/ide",
+            "rbl-os/ops",
+            "rbl-os/rbos",
             "rb-pkg-sys/ops",
             "rb-pkg-web/ops",
             "rb-pkg-net/ops",
@@ -1424,6 +1442,17 @@ def main() -> int:
             "commits_24h": f_gui_c24.result(),
             "phases": f_gui_ph.result(),
             "workflows": runs_map["rbl_gui_ops"]["grouped"],
+        },
+        "rbl_ide": {
+            "workflows": runs_map.get("rbl-ide/ops", {}).get("grouped", {}),
+        },
+        "rbl_os": {
+            "workflows": runs_map.get("rbl-os/ops", {}).get("grouped", {}),
+        },
+        "last_10_workflow_runs_by_repo": {
+            repo_slugs.get(k, k): v.get("last_10_runs", [])
+            for k, v in runs_map.items()
+            if v.get("last_10_runs")
         },
     }
     print(json.dumps(report, indent=2))
