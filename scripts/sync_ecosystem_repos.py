@@ -4965,30 +4965,29 @@ Practical desktop, TUI, CLI, and production backend applications built natively 
 - **Core App-Phases (Roadmap Section 3)**: `app-httpd`, `app-markdown`, `app-kv`, `app-ssg`, `app-git`, `app-lsp`.
 - **Production Servers (Roadmap Section 37.2)**: `rb-redis`, `rb-express`, `rb-proxy`, `rb-auth`.
 """)
-        write_lf(apps_repo / "AGENTS.md", """# AGENTS.md - rb-apps-org/apps
+            write_lf(apps_repo / "AGENTS.md", """# AGENTS.md - rb-apps-org/apps
 
 1. All applications live under `apps/<app_name>/{README.md, src/, tests/}` and must be written in idiomatic pure Redblue (`.rb`).
 2. Every app must include deterministic tests in `apps/<app_name>/tests/` passing `rb test`.
 3. Missing core language features must be logged as `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` instead of hacks.
 """)
-        write_lf(apps_repo / "opencode.json", OPENCODE_PROJECT_JSON)
-        if not (apps_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
-            write_lf(apps_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
-        write_lf(apps_repo / "packages/.gitkeep", "")
-        write_lf(apps_repo / "tests/.gitkeep", "")
-        app_dirs = [
-            "sysmon", "todo_cli", "csv_inspector", "pass_manager", "api_tester",
-            "spreadsheet", "vector_canvas", "markdown_ide",
-            "app-httpd", "app-markdown", "app-kv", "app-ssg", "app-git", "app-lsp",
-            "rb-redis", "rb-express", "rb-proxy", "rb-auth", "lazygit-rb",
-        ]
-        for app_name in app_dirs:
-            write_lf(apps_repo / f"apps/{app_name}/src/.gitkeep", "")
-            write_lf(apps_repo / f"apps/{app_name}/tests/.gitkeep", "")
-        if commit_and_push_if_changed(apps_repo, "chore(init): complete apps directory scaffolds, clean README & AGENTS.md [skip ci]", args.dry_run):
-            updated.append("rb-apps-org/apps")
+            write_lf(apps_repo / "opencode.json", OPENCODE_PROJECT_JSON)
+            if not (apps_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                write_lf(apps_repo / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+            write_lf(apps_repo / "packages/.gitkeep", "")
+            write_lf(apps_repo / "tests/.gitkeep", "")
+            app_dirs = [
+                "sysmon", "todo_cli", "csv_inspector", "pass_manager", "api_tester",
+                "spreadsheet", "vector_canvas", "markdown_ide",
+                "app-httpd", "app-markdown", "app-kv", "app-ssg", "app-git", "app-lsp",
+                "rb-redis", "rb-express", "rb-proxy", "rb-auth", "lazygit-rb",
+            ]
+            for app_name in app_dirs:
+                write_lf(apps_repo / f"apps/{app_name}/src/.gitkeep", "")
+                write_lf(apps_repo / f"apps/{app_name}/tests/.gitkeep", "")
+            if commit_and_push_if_changed(apps_repo, "chore(init): complete apps directory scaffolds, clean README & AGENTS.md [skip ci]", args.dry_run):
+                updated.append("rb-apps-org/apps")
 
-        if want("apps"):
             apps_ops = prepare_repo_checkout("rb-apps-org/ops", None, temp_root)
             shs = populate_ops_common(
                 apps_ops, "rb-apps-org/ops", "rb-apps-org/apps", "app", "apps", "20 */4 * * *",
