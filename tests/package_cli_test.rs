@@ -1635,7 +1635,7 @@ fn edge_publish_reports_incomplete_version_directory_by_path() {
     let manifest = "name Foo\nversion 1.0.0\nlanguage 0.2.0 to 0.2.0\n";
     write(&publisher.join("redblue.manifest"), manifest);
     write(&publisher.join("src/Foo.rb"), FOO_V1);
-    let target_dir = registry.join("modules/Foo/1.0.0");
+    let target_dir = registry.join("modules").join("Foo").join("1.0.0");
     write(&target_dir.join("Foo.rb"), FOO_V1);
 
     for source in [FOO_V1.to_string(), module_source("2.0.0")] {
@@ -1674,7 +1674,7 @@ fn edge_failed_publish_second_write_rolls_back_version_file() {
     let manifest = "name Foo\nversion 1.0.0\nlanguage 0.2.0 to 0.2.0\n";
     write(&publisher.join("redblue.manifest"), manifest);
     write(&publisher.join("src/Foo.rb"), FOO_V1);
-    let target_dir = registry.join("modules/Foo/1.0.0");
+    let target_dir = registry.join("modules").join("Foo").join("1.0.0");
     let target_file = target_dir.join("Foo.rb");
     let target_manifest = target_dir.join("redblue.manifest");
     let old_manifest = "name Foo\nversion 1.0.0\n";
@@ -1768,7 +1768,7 @@ fn edge_publish_refuses_writable_manifest_without_module_file() {
     let manifest = "name Foo\nversion 1.0.0\nlanguage 0.2.0 to 0.2.0\n";
     write(&publisher.join("redblue.manifest"), manifest);
     write(&publisher.join("src/Foo.rb"), FOO_V1);
-    let target_dir = registry.join("modules/Foo/1.0.0");
+    let target_dir = registry.join("modules").join("Foo").join("1.0.0");
     let target_file = target_dir.join("Foo.rb");
     let target_manifest = target_dir.join("redblue.manifest");
     let old_manifest = "name Foo\nversion 1.0.0\n";
