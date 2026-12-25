@@ -5244,25 +5244,25 @@ Canonical practical CLI/TUI & core application incubator built natively in **Red
 
             if args.init_targets:
                 p_pkgs = prepare_repo_checkout("authorss81/rb-packages", None, temp_root)
-            write_lf(p_pkgs / ".coderabbit.yaml", CODERABBIT_YAML)
-            write_lf(p_pkgs / ".gitignore", PKG_TARGET_GITIGNORE)
-            write_lf(p_pkgs / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
-            write_lf(p_pkgs / "README.md", """# Redblue Consolidated Packages (`authorss81/rb-packages`)
+                write_lf(p_pkgs / ".coderabbit.yaml", CODERABBIT_YAML)
+                write_lf(p_pkgs / ".gitignore", PKG_TARGET_GITIGNORE)
+                write_lf(p_pkgs / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
+                write_lf(p_pkgs / "README.md", """# Redblue Consolidated Packages (`authorss81/rb-packages`)
 
 Pure-Redblue multi-domain packages synchronized via atomic CAS leases and capability registry in [`authorss81/rb-pkg`](https://github.com/authorss81/rb-pkg) (zero namespace collision with domain orgs).
 """)
-            write_lf(p_pkgs / "AGENTS.md", """# AGENTS.md - authorss81/rb-packages
+                write_lf(p_pkgs / "AGENTS.md", """# AGENTS.md - authorss81/rb-packages
 
 1. Pure Redblue `.rb` packages under `packages/<pkg_name>/{package.json, rb.toml, README.md, src/, tests/}`.
 2. Every package must pass `rb test packages/<pkg_name>/tests/`.
 3. Registered in `authorss81/rb-pkg` (`leases/`, `index/`, `capabilities/`) so domain orgs never duplicate packages.
 """)
-            write_lf(p_pkgs / "opencode.json", OPENCODE_PROJECT_JSON)
-            if not (p_pkgs / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
-                write_lf(p_pkgs / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
-            write_lf(p_pkgs / "packages/.gitkeep", "")
-            if commit_and_push_if_changed(p_pkgs, "chore(init): scaffold authorss81/rb-packages multi-domain repo [skip ci]", args.dry_run):
-                updated.append("authorss81/rb-packages")
+                write_lf(p_pkgs / "opencode.json", OPENCODE_PROJECT_JSON)
+                if not (p_pkgs / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                    write_lf(p_pkgs / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+                write_lf(p_pkgs / "packages/.gitkeep", "")
+                if commit_and_push_if_changed(p_pkgs, "chore(init): scaffold authorss81/rb-packages multi-domain repo [skip ci]", args.dry_run):
+                    updated.append("authorss81/rb-packages")
 
             p_pkgs_ops = prepare_repo_checkout("authorss81/rb-packages-ops", None, temp_root)
             shs = populate_ops_common(
