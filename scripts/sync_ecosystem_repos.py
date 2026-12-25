@@ -5118,23 +5118,22 @@ clean:
         # 6. authorss81/rb-ide & authorss81/rb-ide-ops (Wave 2: keep locked=true!) + rbl-ide/ide & rbl-ide/ops (12 workers, active)
         if want("ide"):
             rb_ide = prepare_repo_checkout("authorss81/rb-ide", None, temp_root)
-        write_lf(rb_ide / ".coderabbit.yaml", CODERABBIT_YAML)
-        write_lf(rb_ide / ".gitignore", PKG_TARGET_GITIGNORE)
-        write_lf(rb_ide / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
-        write_lf(rb_ide / "AGENTS.md", """# AGENTS.md - authorss81/rb-ide
+            write_lf(rb_ide / ".coderabbit.yaml", CODERABBIT_YAML)
+            write_lf(rb_ide / ".gitignore", PKG_TARGET_GITIGNORE)
+            write_lf(rb_ide / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
+            write_lf(rb_ide / "AGENTS.md", """# AGENTS.md - authorss81/rb-ide
 
 Wave 2 Tooling & IDE workspace (LSP 3.17, TextMate/Tree-sitter grammars, VS Code integration).
 Unlocks at Milestone 1.5 once `rb-pkg` stabilizes and `rb-apps-org` ships flagship dogfooding apps.
 """)
-        write_lf(rb_ide / "opencode.json", OPENCODE_PROJECT_JSON)
-        if not (rb_ide / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
-            write_lf(rb_ide / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
-        for comp in ["rb-lsp", "rb-lsp-diag", "textmate", "vscode-client", "tree-sitter-redblue"]:
-            write_lf(rb_ide / f"{comp}/.gitkeep", "")
-        if commit_and_push_if_changed(rb_ide, "chore(init): add AGENTS.md, component dirs & ledger to rb-ide [skip ci]", args.dry_run):
-            updated.append("authorss81/rb-ide")
+            write_lf(rb_ide / "opencode.json", OPENCODE_PROJECT_JSON)
+            if not (rb_ide / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                write_lf(rb_ide / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+            for comp in ["rb-lsp", "rb-lsp-diag", "textmate", "vscode-client", "tree-sitter-redblue"]:
+                write_lf(rb_ide / f"{comp}/.gitkeep", "")
+            if commit_and_push_if_changed(rb_ide, "chore(init): add AGENTS.md, component dirs & ledger to rb-ide [skip ci]", args.dry_run):
+                updated.append("authorss81/rb-ide")
 
-        if want("ide"):
             rb_ide_ops = prepare_repo_checkout("authorss81/rb-ide-ops", None, temp_root)
             shs = populate_ops_common(
                 rb_ide_ops, "authorss81/rb-ide-ops", "authorss81/rb-ide", "ide", "ide", "50 4 * * *",
@@ -5173,10 +5172,10 @@ Log any missing core compiler/runtime primitives to `docs/OUT_OF_SCOPE_FINDINGS_
         # 6b. rbl-gui/gui & rbl-gui/ops (12 parallel workers)
         if want("gui"):
             rb_gui = prepare_repo_checkout("rbl-gui/gui", None, temp_root)
-        write_lf(rb_gui / ".coderabbit.yaml", CODERABBIT_YAML)
-        write_lf(rb_gui / ".gitignore", PKG_TARGET_GITIGNORE)
-        write_lf(rb_gui / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
-        write_lf(rb_gui / "README.md", """# Redblue GUI Components (`rbl-gui/gui`)
+            write_lf(rb_gui / ".coderabbit.yaml", CODERABBIT_YAML)
+            write_lf(rb_gui / ".gitignore", PKG_TARGET_GITIGNORE)
+            write_lf(rb_gui / ".gitattributes", "* text=auto eol=lf\n*.rbc binary\n*.exe binary\n*.rb linguist-detectable=false\n")
+            write_lf(rb_gui / "README.md", """# Redblue GUI Components (`rbl-gui/gui`)
 
 Pure-`.rbl` GUI layout engine, reactive state, widgets, 2D canvas, TUI, `rbos` framebuffer, and WASM components for the **Redblue** programming language.
 
@@ -5186,20 +5185,19 @@ Pure-`.rbl` GUI layout engine, reactive state, widgets, 2D canvas, TUI, `rbos` f
 - `components/<name>/tests/<name>_test.rbl` — Unit, layout, and edge-case test suites
 - `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` — Missing native runtime/windowing primitives (`[BLOCKED_BY_CORE]`)
 """)
-        write_lf(rb_gui / "AGENTS.md", """# AGENTS.md - rbl-gui/gui
+            write_lf(rb_gui / "AGENTS.md", """# AGENTS.md - rbl-gui/gui
 
-Pure-Redblue GUI Components Track (18-worker parallel orchestrator in `rbl-gui/ops`).
+Pure-Redblue GUI Components Track (12-worker parallel orchestrator in `rbl-gui/ops`).
 Build pure-`.rbl` layout, widget, canvas, TUI, `rbos` framebuffer, and WASM components under `components/<name>/`.
 Log any missing native windowing/GPU/runtime primitives to `docs/ledger/<name>.md` with `[BLOCKED_BY_CORE]` so `rbops` implements them upstream.
 """)
-        write_lf(rb_gui / "opencode.json", OPENCODE_PROJECT_JSON)
-        if not (rb_gui / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
-            write_lf(rb_gui / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
-        write_lf(rb_gui / "components/.gitkeep", "")
-        if commit_and_push_if_changed(rb_gui, "chore(init): scaffold rbl-gui/gui README, AGENTS.md, config & components dir [skip ci]", args.dry_run):
-            updated.append("rbl-gui/gui")
+            write_lf(rb_gui / "opencode.json", OPENCODE_PROJECT_JSON)
+            if not (rb_gui / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                write_lf(rb_gui / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+            write_lf(rb_gui / "components/.gitkeep", "")
+            if commit_and_push_if_changed(rb_gui, "chore(init): scaffold rbl-gui/gui README, AGENTS.md, config & components dir [skip ci]", args.dry_run):
+                updated.append("rbl-gui/gui")
 
-        if want("gui"):
             rb_gui_ops = prepare_repo_checkout("rbl-gui/ops", None, temp_root)
             shs = populate_ops_common(
                 rb_gui_ops, "rbl-gui/ops", "rbl-gui/gui", "gui", "gui", "25 */4 * * *",
