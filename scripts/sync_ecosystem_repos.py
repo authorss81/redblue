@@ -5007,7 +5007,7 @@ Practical desktop, TUI, CLI, and production backend applications built natively 
                 "# tree that the next build trusts. See tools/build_hygiene_test.sh.\n"
                 "/build/\n*.o\n*.d\n*.elf\n*.so\n*.img\n*.bin\n*.iso\n*.lock\n*.log\n*.rbc\n"
             ))
-        write_lf(rbos / "README.md", """# Redblue Sovereign OS (`rbos`)
+            write_lf(rbos / "README.md", """# Redblue Sovereign OS (`rbos`)
 
 The sovereign operating system simulator, kernel, and desktop workspace for the **Redblue** programming language.
 
@@ -5022,22 +5022,22 @@ The sovereign operating system simulator, kernel, and desktop workspace for the 
   5. `fs/`: VFS, RAMFS, TarFS, DevFS & SimpleFS.
   6. `userland/`, `desktop/`: Sovereign `init`, `sh` & framebuffer window manager.
 """)
-        write_lf(rbos / "AGENTS.md", """# AGENTS.md - authorss81/rbos
+            write_lf(rbos / "AGENTS.md", """# AGENTS.md - authorss81/rbos
 
 1. **Bottom-Up Layer Discipline**: Tier 1 runs pure Redblue under `sim/{src,tests}/` via `rb test`; Tier 2 implements layers 1..6 under `kernel/`, `fs/`, `userland/`, `desktop/` and validates in headless QEMU (`qemu-system-x86_64 -cdrom rbos.iso -serial stdio -display none -no-reboot`).
 2. Never add placeholder mocks or bypass failed serial assertions.
 3. If a Tier 2 capability requires unimplemented compiler primitives (Perceus/native codegen), log `[BLOCKED_BY_CORE]` in `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`.
 """)
-        write_lf(rbos / "opencode.json", OPENCODE_PROJECT_JSON)
-        write_lf(rbos / "rb.toml", """[package]
+            write_lf(rbos / "opencode.json", OPENCODE_PROJECT_JSON)
+            write_lf(rbos / "rb.toml", """[package]
 name = "rbos"
 version = "0.1.0"
 description = "Redblue Sovereign OS Simulator and 6-Layer Bare-Metal Kernel"
 license = "MIT"
 repository = "https://github.com/authorss81/rbos"
 """)
-        if not (rbos / "Makefile").exists():
-            write_lf(rbos / "Makefile", """.PHONY: sim-test iso run-headless run clean
+            if not (rbos / "Makefile").exists():
+                write_lf(rbos / "Makefile", """.PHONY: sim-test iso run-headless run clean
 
 sim-test:
 \tfor f in sim/tests/*.rb; do rb test "$$f" || exit 1; done
@@ -5054,16 +5054,16 @@ run: iso
 clean:
 \trm -f rbos.iso *.bin
 """)
-        if not (rbos / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
-            write_lf(rbos / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
-        for sub in [
-            "sim/src", "sim/tests",
-            "kernel/boot", "kernel/arch/x86_64", "kernel/mem", "kernel/sched", "kernel/drivers",
-            "fs", "userland", "desktop", "tests/headless_qemu",
-        ]:
-            write_lf(rbos / f"{sub}/.gitkeep", "")
-        if commit_and_push_if_changed(rbos, "chore(init): scaffold Tier 1 sim & Tier 2 6-layer rbos tree, AGENTS.md & Makefile [skip ci]", args.dry_run):
-            updated.append("authorss81/rbos")
+            if not (rbos / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md").exists():
+                write_lf(rbos / "docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md", LEDGER_TEMPLATE)
+            for sub in [
+                "sim/src", "sim/tests",
+                "kernel/boot", "kernel/arch/x86_64", "kernel/mem", "kernel/sched", "kernel/drivers",
+                "fs", "userland", "desktop", "tests/headless_qemu",
+            ]:
+                write_lf(rbos / f"{sub}/.gitkeep", "")
+            if commit_and_push_if_changed(rbos, "chore(init): scaffold Tier 1 sim & Tier 2 6-layer rbos tree, AGENTS.md & Makefile [skip ci]", args.dry_run):
+                updated.append("authorss81/rbos")
 
         if want("rbos"):
             rbos_ops = prepare_repo_checkout("authorss81/rbos-ops", None, temp_root)
