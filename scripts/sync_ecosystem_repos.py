@@ -3071,8 +3071,9 @@ jobs:
           git config user.email "rbops-bot@users.noreply.github.com"
           ADDED_COUNT=0
           for attempt in 1 2 3 4 5; do
-            git checkout -- phases.json || true
-            git pull --rebase origin main || true
+            git rebase --abort 2>/dev/null || true
+            git fetch origin main || true
+            git reset --hard origin/main || true
             ADDED_COUNT=$(python3 - <<'PY'
           import json, os, subprocess
           from pathlib import Path
@@ -5164,9 +5165,9 @@ Log any missing core compiler/runtime primitives to `docs/OUT_OF_SCOPE_FINDINGS_
             rbl_ide_ph["locked"] = False
             shs = populate_ops_common(
                 rbl_ide_ops, "rbl-ide/ops", "rbl-ide/ide", "ide", "ide", "15 */4 * * *",
-                "rbl-ide", "Tooling & IDE Integrations (12-Worker Track)", rbl_ide_ph, overwrite_phases=False, max_workers=12,
+                "rbl-ide", "Tooling & IDE Integrations (6-Worker Track)", rbl_ide_ph, overwrite_phases=False, max_workers=6,
             )
-            if commit_and_push_if_changed(rbl_ide_ops, "feat(rbl-ide/ops): scaffold 12-worker orchestrator & active IDE phases [skip ci]", args.dry_run, shs):
+            if commit_and_push_if_changed(rbl_ide_ops, "feat(rbl-ide/ops): cap to 6 workers & fix auditor rebase conflict [skip ci]", args.dry_run, shs):
                 updated.append("rbl-ide/ops")
 
         # 6b. rbl-gui/gui & rbl-gui/ops (12 parallel workers)
@@ -5201,9 +5202,9 @@ Log any missing native windowing/GPU/runtime primitives to `docs/ledger/<name>.m
             rb_gui_ops = prepare_repo_checkout("rbl-gui/ops", None, temp_root)
             shs = populate_ops_common(
                 rb_gui_ops, "rbl-gui/ops", "rbl-gui/gui", "gui", "gui", "25 */4 * * *",
-                "rbl-gui", "Redblue Pure-.rbl GUI Components (12-Worker Track)", gui_phases_data(), overwrite_phases=False, max_workers=12,
+                "rbl-gui", "Redblue Pure-.rbl GUI Components (6-Worker Track)", gui_phases_data(), overwrite_phases=False, max_workers=6,
             )
-            if commit_and_push_if_changed(rb_gui_ops, "feat(gui-ops): update to 12-worker cap & sync ops-core [skip ci]", args.dry_run, shs):
+            if commit_and_push_if_changed(rb_gui_ops, "feat(gui-ops): cap to 6 workers & fix auditor rebase conflict [skip ci]", args.dry_run, shs):
                 updated.append("rbl-gui/ops")
 
         # 7. Consolidated Personal Account Repos (authorss81/rb-apps{,-ops} + authorss81/rb-packages{,-ops})
