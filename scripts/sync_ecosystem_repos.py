@@ -717,9 +717,10 @@ run_agent() {
     # and retry the SAME model, because capacity lives in the key, not in
     # another model name. The old loop only moved to the next model, so a
     # spent key took the whole phase down with it.
-    local model_queue rotations turn_start turn_budget
+    local model_queue rotations turn_start turn_budget quota_seen
     model_queue="$(echo "$models" | tr ',' ' ')"
     rotations=0
+    quota_seen=0
     turn_budget="${RBOPS_TURN_BUDGET:-5400}"
     turn_start=$(date +%s)
     while [ -n "$(echo "$model_queue" | tr -d ' ')" ]; do
@@ -840,10 +841,9 @@ ${eff_msg}"
 
         if [ "$quota_aborted" -eq 1 ] || tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | grep -qiE \
             '(Free usage limit reached|free usage limit|balance is empty|insufficient quota|quota exceeded|429 Too Many Requests|rate limit exceeded)'; then
-            [ -z "$pfile" ] || rm -f "$pfile"
-            QUOTA_HIT=1
-            log "quota/rate limit hit on $m; terminating turn immediately to checkpoint WIP and respawn on a fresh VM (skipping key/model fallback)."
-            return 1
+            quota_seen=1
+            log "quota/rate limit hit on $m; trying next fallback model on this VM..."
+            continue
         fi
 
         if [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && { [ "$growth" -ge "$min_output" ] || [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" = "1" ]; }; then
@@ -856,7 +856,12 @@ ${eff_msg}"
     done
 
     [ -z "$pfile" ] || rm -f "$pfile"
-    log "ERROR: all models in chain exhausted."
+    if [ "$quota_seen" -eq 1 ]; then
+        QUOTA_HIT=1
+        log "quota/rate limit hit across all models in chain; checkpointing WIP to respawn on a fresh VM."
+    else
+        log "ERROR: all models in chain exhausted."
+    fi
     return 1
 }
 
