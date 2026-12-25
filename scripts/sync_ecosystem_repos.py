@@ -845,9 +845,10 @@ ${eff_msg}"
 
         if [ "$quota_aborted" -eq 1 ] || tail -c "+$((pre + 1))" "$logfile" 2>/dev/null | grep -qiE \
             '(Free usage limit reached|free usage limit|balance is empty|insufficient quota|quota exceeded|429 Too Many Requests|rate limit exceeded)'; then
-            quota_seen=1
-            log "quota/rate limit hit on $m; trying next fallback model on this VM..."
-            continue
+            QUOTA_HIT=1
+            [ -z "$pfile" ] || rm -f "$pfile"
+            log "quota/rate limit hit on $m; terminating turn immediately to checkpoint WIP and respawn on a fresh VM (skipping model fallback)."
+            return 1
         fi
 
         if [ "$stalled" -eq 0 ] && [ "$code" -eq 0 ] && { [ "$growth" -ge "$min_output" ] || [ "${RBOPS_ALLOW_CLEAN_RESUME:-0}" = "1" ]; }; then
@@ -5067,11 +5068,21 @@ clean:
 
         if want("rbos"):
             rbos_ops = prepare_repo_checkout("authorss81/rbos-ops", None, temp_root)
+            rbos_legacy_ph = rbos_phases_data()
+            if (rbos_ops / "phases.json").exists():
+                try:
+                    rbos_legacy_ph = json.loads((rbos_ops / "phases.json").read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+            rbos_legacy_ph["locked"] = True
             shs = populate_ops_common(
                 rbos_ops, "authorss81/rbos-ops", "authorss81/rbos", "rbos", "rbos", "35 */6 * * *",
-                "authorss81", "Redblue Sovereign OS", rbos_phases_data(), overwrite_phases=True, max_workers=12,
+                "authorss81", "Redblue Sovereign OS (ARCHIVED - Migrated to rbl-os/ops)", rbos_legacy_ph, overwrite_phases=True, max_workers=12,
             )
-            if commit_and_push_if_changed(rbos_ops, "feat(rbos-ops): populate roadmap phases rbos-001..014 & 12-worker cap [skip ci]", args.dry_run, shs):
+            write_lf(rbos_ops / "phases/.stop", "Migrated to rbl-os/rbos and rbl-os/ops; authorss81/rbos-ops preserved as archive with workflows stopped.\n")
+            for wf_file in (rbos_ops / ".github/workflows").glob("*.yml"):
+                wf_file.unlink()
+            if commit_and_push_if_changed(rbos_ops, "chore(rbos-ops): stop legacy workflows after non-destructive migration to rbl-os/ops [skip ci]", args.dry_run, shs):
                 updated.append("authorss81/rbos-ops")
 
             rbl_os_ops = prepare_repo_checkout("rbl-os/ops", None, temp_root)
