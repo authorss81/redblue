@@ -600,7 +600,7 @@ def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: in
     """Verify 1-worker workflow termination on quota, API key rotation, and whether rotated keys load quota."""
     p = subprocess.run(
         ["gh", "run", "list", "-R", repo, "-w", "worker.yml", "--status", "completed",
-         "--limit", str(max_runs), "--json", "databaseId,status,conclusion,createdAt,updatedAt"],
+         "--limit", str(max(25, max_runs * 5)), "--json", "databaseId,status,conclusion,createdAt,updatedAt"],
         capture_output=True, text=True,
     )
     out: dict[str, Any] = {
@@ -621,7 +621,11 @@ def _rotation_quota_check(repo: str = "authorss81/rb-packages-ops", max_runs: in
     if p.returncode != 0 or not p.stdout.strip():
         return out
     try:
-        runs = json.loads(p.stdout)[:max_runs]
+        all_runs = json.loads(p.stdout)
+        runs = [
+            r for r in all_runs
+            if not (r.get("conclusion") == "cancelled" and _duration_secs(r.get("createdAt"), r.get("updatedAt")) < 120)
+        ][:max_runs]
     except Exception:
         return out
     if not runs:
@@ -1246,8 +1250,9 @@ def main() -> int:
         delta_info["failed_runs_this_window"] = win_failed
         delta_info["cancelled_runs_this_window"] = win_cancelled
         delta_info["timed_out_runs_this_window"] = win_timed_out
+        delta_info["total_runner_time_this_window"] = _fmt_secs(win_wasted_secs + win_success_secs)
         if delta_info.get("window_summary"):
-            delta_info["window_summary"] += f", wasted {_fmt_secs(win_wasted_secs)} ({win_waste_pct}% waste)"
+            delta_info["window_summary"] += f", wasted {_fmt_secs(win_wasted_secs)} runner-time of {_fmt_secs(win_wasted_secs + win_success_secs)} total ({win_waste_pct}% waste)"
     rbos_mk = f_rbos_mk.result()
     rbos_gi = f_rbos_gi.result()
     model_incidents: dict[str, Any] = {}
