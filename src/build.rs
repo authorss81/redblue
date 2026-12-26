@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bytecode;
+use crate::bytecode::jit::{AotRelocation, AotRelocationKind, AotSymbol};
 
 /// The magic that marks a native executable carrying an appended program.
 const EMBEDDED_MAGIC: &[u8; 8] = b"RBLDEXE1";
@@ -29,6 +30,14 @@ const EMBEDDED_MAGIC: &[u8; 8] = b"RBLDEXE1";
 /// The smallest possible trailer: the magic, the metadata length and the
 /// bytecode length, each with an empty payload.
 const EMBEDDED_TRAILER_MIN: u64 = 8 + 4 + 8;
+
+/// Magic prefixing an AOT native payload inside a `RBLDEXE1` trailer.
+const AOT_MAGIC: &[u8; 8] = b"RBAOT001";
+/// Fixed size of an AOT payload header: magic, chunk length, code length,
+/// relocation count and payload checksum.
+const AOT_HEADER_LEN: usize = 8 + 4 + 4 + 4 + 8;
+/// Encoded size of one AOT relocation: offset, kind tag and symbol/block id.
+const AOT_RELOCATION_LEN: usize = 9;
 
 /// The canonical host triples this build knows about.
 const KNOWN_HOST_TRIPLES: [&str; 10] = [
@@ -239,6 +248,7 @@ struct BuildArgs {
     output_flag: Option<String>,
     target: Option<String>,
     target_flag: Option<String>,
+    native: bool,
 }
 
 fn parse_build_args(rest: &[String]) -> Result<BuildArgs, String> {
@@ -248,6 +258,7 @@ fn parse_build_args(rest: &[String]) -> Result<BuildArgs, String> {
         output_flag: None,
         target: None,
         target_flag: None,
+        native: false,
     };
     let mut index = 0;
     let mut options_done = false;
@@ -289,6 +300,14 @@ fn parse_build_args(rest: &[String]) -> Result<BuildArgs, String> {
                 }
                 parsed.output = Some(value.to_string());
                 parsed.output_flag = Some("--output".to_string());
+                index += 1;
+                continue;
+            }
+            if argument == "--native" {
+                if parsed.native {
+                    return Err("rb build was given --native more than once".to_string());
+                }
+                parsed.native = true;
                 index += 1;
                 continue;
             }
@@ -364,10 +383,16 @@ fn default_output_path(source: &str, target: &BuildTarget) -> String {
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a64_parts(&[bytes])
+}
+
+fn fnv1a64_parts(parts: &[&[u8]]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    for part in parts {
+        for byte in *part {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
     }
     hash
 }
@@ -426,6 +451,183 @@ fn artifact_metadata(
         escape_metadata_value(root),
         escape_metadata_value(format)
     )
+}
+
+/// Encodes the build-time AOT payload: the verified bytecode, the machine code
+/// emitted for it, and the relocations the loader must patch.
+fn encode_aot_payload(
+    chunk_payload: &[u8],
+    machine_code: &[u8],
+    relocations: &[AotRelocation],
+) -> Result<Vec<u8>, String> {
+    let chunk_len = u32::try_from(chunk_payload.len())
+        .map_err(|_| "AOT payload bytecode is too large".to_string())?;
+    let code_len = u32::try_from(machine_code.len())
+        .map_err(|_| "AOT payload machine code is too large".to_string())?;
+    let reloc_count = u32::try_from(relocations.len())
+        .map_err(|_| "AOT payload has too many relocations".to_string())?;
+    let total = AOT_HEADER_LEN
+        .checked_add(chunk_payload.len())
+        .and_then(|len| len.checked_add(machine_code.len()))
+        .and_then(|len| len.checked_add(relocations.len().checked_mul(AOT_RELOCATION_LEN)?))
+        .ok_or_else(|| "AOT payload is too large".to_string())?;
+    let mut body = Vec::with_capacity(
+        chunk_payload.len() + machine_code.len() + relocations.len() * AOT_RELOCATION_LEN,
+    );
+    body.extend_from_slice(chunk_payload);
+    body.extend_from_slice(machine_code);
+    for relocation in relocations {
+        body.extend_from_slice(&relocation.offset.to_le_bytes());
+        match relocation.kind {
+            AotRelocationKind::Trampoline(symbol) => {
+                body.push(0);
+                body.extend_from_slice(&u32::from(symbol.tag()).to_le_bytes());
+            }
+            AotRelocationKind::LiveList(block) => {
+                body.push(1);
+                body.extend_from_slice(&block.to_le_bytes());
+            }
+        }
+    }
+    let chunk_len_bytes = chunk_len.to_le_bytes();
+    let code_len_bytes = code_len.to_le_bytes();
+    let reloc_count_bytes = reloc_count.to_le_bytes();
+    let checksum = fnv1a64_parts(&[
+        &chunk_len_bytes,
+        &code_len_bytes,
+        &reloc_count_bytes,
+        &body,
+    ]);
+    let mut payload = Vec::with_capacity(total);
+    payload.extend_from_slice(AOT_MAGIC);
+    payload.extend_from_slice(&chunk_len_bytes);
+    payload.extend_from_slice(&code_len_bytes);
+    payload.extend_from_slice(&reloc_count_bytes);
+    payload.extend_from_slice(&checksum.to_le_bytes());
+    payload.extend_from_slice(&body);
+    Ok(payload)
+}
+
+/// Decoded view of an AOT payload.
+struct DecodedAotPayload<'a> {
+    chunk: &'a [u8],
+    machine_code: &'a [u8],
+    relocations: Vec<AotRelocation>,
+}
+
+fn read_aot_u32(bytes: &[u8], cursor: &mut usize) -> Option<u32> {
+    let end = cursor.checked_add(4)?;
+    let value = u32::from_le_bytes(bytes.get(*cursor..end)?.try_into().ok()?);
+    *cursor = end;
+    Some(value)
+}
+
+/// Decodes and validates an AOT payload. Every length and relocation offset is
+/// bounds-checked so a corrupt artifact is reported, never indexed out of
+/// bounds.
+fn decode_aot_payload(bytes: &[u8]) -> Result<DecodedAotPayload<'_>, String> {
+    let magic = bytes
+        .get(0..8)
+        .ok_or_else(|| "AOT payload is shorter than its magic".to_string())?;
+    if magic != AOT_MAGIC {
+        return Err("AOT payload magic is not RBAOT001".to_string());
+    }
+    let mut cursor = 8usize;
+    let chunk_len = read_aot_u32(bytes, &mut cursor)
+        .ok_or_else(|| "AOT payload has a truncated header".to_string())? as usize;
+    let code_len = read_aot_u32(bytes, &mut cursor)
+        .ok_or_else(|| "AOT payload has a truncated header".to_string())? as usize;
+    let reloc_count = read_aot_u32(bytes, &mut cursor)
+        .ok_or_else(|| "AOT payload has a truncated header".to_string())? as usize;
+    let checksum_end = cursor
+        .checked_add(8)
+        .ok_or_else(|| "AOT payload checksum offset overflows".to_string())?;
+    let checksum = u64::from_le_bytes(
+        bytes
+            .get(cursor..checksum_end)
+            .ok_or_else(|| "AOT payload has a truncated checksum".to_string())?
+            .try_into()
+            .map_err(|_| "AOT payload has a truncated checksum".to_string())?,
+    );
+    cursor = checksum_end;
+    let body = bytes
+        .get(cursor..)
+        .ok_or_else(|| "AOT payload is truncated".to_string())?;
+    let expected = fnv1a64_parts(&[
+        bytes
+            .get(8..20)
+            .ok_or_else(|| "AOT payload has a truncated header".to_string())?,
+        body,
+    ]);
+    if expected != checksum {
+        return Err(format!(
+            "AOT payload checksum mismatch (expected {expected:016x}, found {checksum:016x})"
+        ));
+    }
+    let chunk_end = cursor
+        .checked_add(chunk_len)
+        .ok_or_else(|| "AOT payload bytecode length overflows".to_string())?;
+    let chunk = bytes
+        .get(cursor..chunk_end)
+        .ok_or_else(|| "AOT payload bytecode is truncated".to_string())?;
+    cursor = chunk_end;
+    let code_end = cursor
+        .checked_add(code_len)
+        .ok_or_else(|| "AOT payload machine-code length overflows".to_string())?;
+    let machine_code = bytes
+        .get(cursor..code_end)
+        .ok_or_else(|| "AOT payload machine code is truncated".to_string())?;
+    cursor = code_end;
+    let relocation_bytes = reloc_count
+        .checked_mul(AOT_RELOCATION_LEN)
+        .ok_or_else(|| "AOT relocation table length overflows".to_string())?;
+    let table_end = cursor
+        .checked_add(relocation_bytes)
+        .ok_or_else(|| "AOT relocation table length overflows".to_string())?;
+    if table_end != bytes.len() {
+        return Err("AOT payload has trailing or missing relocation bytes".to_string());
+    }
+    let mut relocations = Vec::with_capacity(reloc_count);
+    for _ in 0..reloc_count {
+        let offset = read_aot_u32(bytes, &mut cursor)
+            .ok_or_else(|| "AOT relocation entry is truncated".to_string())?;
+        let tag = *bytes
+            .get(cursor)
+            .ok_or_else(|| "AOT relocation entry is truncated".to_string())?;
+        cursor = cursor
+            .checked_add(1)
+            .ok_or_else(|| "AOT relocation cursor overflow".to_string())?;
+        let value = read_aot_u32(bytes, &mut cursor)
+            .ok_or_else(|| "AOT relocation entry is truncated".to_string())?;
+        let kind = match tag {
+            0 => {
+                let symbol = u8::try_from(value)
+                    .ok()
+                    .and_then(AotSymbol::from_tag)
+                    .ok_or_else(|| format!("AOT relocation names unknown symbol {value}"))?;
+                AotRelocationKind::Trampoline(symbol)
+            }
+            1 => AotRelocationKind::LiveList(value),
+            other => {
+                return Err(format!("AOT relocation has unknown kind tag {other}"));
+            }
+        };
+        let end = (offset as usize)
+            .checked_add(8)
+            .ok_or_else(|| "AOT relocation offset overflows".to_string())?;
+        if end > machine_code.len() {
+            return Err(format!(
+                "AOT relocation at offset {offset} is outside {} machine-code bytes",
+                machine_code.len()
+            ));
+        }
+        relocations.push(AotRelocation { offset, kind });
+    }
+    Ok(DecodedAotPayload {
+        chunk,
+        machine_code,
+        relocations,
+    })
 }
 
 /// Appends the program trailer to an executable image.
@@ -573,6 +775,54 @@ pub fn run_embedded_program() -> Option<Result<(), String>> {
             ))
         }
     };
+    crate::logging::reset();
+    crate::runtime::set_program_args(std::env::args().skip(1).collect());
+    let codegen = metadata_value(metadata, "codegen");
+    if codegen.as_deref() == Some("aot-native") {
+        let payload = match decode_aot_payload(&bytes[range]) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return Some(Err(format!(
+                    "This Redblue executable carries an AOT payload it cannot read: {error}"
+                )))
+            }
+        };
+        let chunk = match bytecode::Chunk::decode(payload.chunk) {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                return Some(Err(format!(
+                    "This Redblue executable carries bytecode it cannot decode: {error}"
+                )))
+            }
+        };
+        let program = match bytecode::jit::load_aot_chunk(
+            &chunk,
+            payload.machine_code,
+            &payload.relocations,
+        ) {
+            Ok(program) => program,
+            Err(error) => {
+                return Some(Err(format!(
+                    "This Redblue executable cannot load its AOT native code: {error}"
+                )))
+            }
+        };
+        if let Ok(output) = program.run(&[]) {
+            for line in output.output {
+                crate::wasm::emit(&format!("{line}\n"));
+            }
+            return Some(Ok(()));
+        }
+        // A native runtime failure is replayed on the bytecode VM so the
+        // built executable reports the exact same buffered output, diagnostic
+        // and exit status as `rb vm` / `rb run`.
+        let mut vm = bytecode::vm::BytecodeVm::new_in(Path::new(&root));
+        return Some(
+            vm.run(&chunk)
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+        );
+    }
     let chunk = match bytecode::Chunk::decode(&bytes[range]) {
         Ok(chunk) => chunk,
         Err(error) => {
@@ -581,8 +831,6 @@ pub fn run_embedded_program() -> Option<Result<(), String>> {
             )))
         }
     };
-    crate::logging::reset();
-    crate::runtime::set_program_args(std::env::args().skip(1).collect());
     let mut vm = bytecode::vm::BytecodeVm::new_in(Path::new(&root));
     Some(
         vm.run(&chunk)
@@ -649,13 +897,24 @@ fn write_artifact(output: &str, artifact: &[u8], host_executable: bool) -> Resul
     result
 }
 
-/// `rb build [--target <triple>] [-o <out>] <source.rb>` — the command.
+/// `rb build [--native] [--target <triple>] [-o <out>] <source.rb>` — the
+/// command.
 pub fn build_command(rest: &[String]) -> Result<(), String> {
     let parsed = parse_build_args(rest)?;
-    let target = resolve_target(parsed.target.as_deref().unwrap_or("bytecode"))?;
+    if parsed.native && parsed.target.is_some() {
+        return Err("rb build was given both --native and --target; choose one".to_string());
+    }
+    let target_spelling = if parsed.native {
+        "native".to_string()
+    } else {
+        parsed.target.clone().unwrap_or_else(|| "bytecode".to_string())
+    };
+    let target = resolve_target(&target_spelling)?;
+    let native_aot_requested = matches!(target, BuildTarget::Host(_))
+        && (parsed.native || target_spelling.eq_ignore_ascii_case("native"));
     let source = parsed.source.ok_or_else(|| {
         "rb build needs a source file, as in `rb build main.rb`; the default target is bytecode \
-         (.rbc), and `--target host` builds a native executable"
+         (.rbc), and `--target host` or `--native` builds a native executable"
             .to_string()
     })?;
 
@@ -673,7 +932,32 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
 
     let root = source_root(&source)?;
     let digest = fnv1a64(&payload);
-    let metadata = artifact_metadata(
+
+    // For `--native`, emit machine code at build time and embed it with the
+    // relocations needed to execute it in a fresh process. A program outside
+    // the verified native subset still builds, falling back to the bytecode
+    // VM so `rb build` always emits a working executable.
+    let mut codegen_line: Option<String> = None;
+    let mut native_code_bytes = 0usize;
+    let mut native_relocations = 0usize;
+    let mut artifact_payload = payload.clone();
+    if native_aot_requested {
+        match bytecode::jit::compile_chunk(&chunk) {
+            Ok(program) if !program.machine_code().is_empty() => {
+                let code = program.machine_code();
+                let relocations = program.aot_relocations();
+                artifact_payload = encode_aot_payload(&payload, code, relocations)?;
+                native_code_bytes = code.len();
+                native_relocations = relocations.len();
+                codegen_line = Some("aot-native".to_string());
+            }
+            _ => {
+                codegen_line = Some("bytecode-fallback".to_string());
+            }
+        }
+    }
+
+    let mut metadata = artifact_metadata(
         target.format_label(),
         target.canonical(),
         &source,
@@ -681,17 +965,20 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
         payload.len(),
         digest,
     );
+    if let Some(codegen) = &codegen_line {
+        metadata.push_str(&format!("codegen: {codegen}\n"));
+    }
     let output = parsed
         .output
         .unwrap_or_else(|| default_output_path(&source, &target));
     let artifact = match &target {
         BuildTarget::Bytecode => payload.clone(),
-        BuildTarget::Host(_) => encode_host_artifact(&metadata, &payload)?,
+        BuildTarget::Host(_) => encode_host_artifact(&metadata, &artifact_payload)?,
     };
     if matches!(target, BuildTarget::Host(_)) {
         let range = embedded_payload_range(&artifact)
             .ok_or_else(|| format!("Built artifact {output} lost its appended program trailer"))?;
-        if artifact[range] != payload[..] {
+        if artifact[range] != artifact_payload[..] {
             return Err(format!(
                 "Built artifact {output} does not carry the compiled program"
             ));
@@ -704,6 +991,13 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
     println!("Target: {}", target.canonical());
     println!("Format: {}", target.format_label());
     println!("Bytecode bytes: {}", payload.len());
+    if let Some(codegen) = &codegen_line {
+        println!("Codegen: {codegen}");
+        if codegen == "aot-native" {
+            println!("Native code bytes: {native_code_bytes}");
+            println!("Relocations: {native_relocations}");
+        }
+    }
     println!("Artifact bytes: {}", artifact.len());
     println!("Digest: fnv1a64:{digest:016x}");
     match &target {
@@ -1174,6 +1468,96 @@ mod tests {
             metadata.lines().count(),
             6,
             "escaped source control characters must not split metadata lines"
+        );
+    }
+
+    #[test]
+    fn parse_build_args_accepts_native_flag_and_rejects_repeats() {
+        let parsed = parse_build_args(&args(&["--native", "main.rbl"]))
+            .expect("--native must parse as a build flag");
+        assert!(parsed.native, "--native must set the native flag");
+        assert_eq!(parsed.source.as_deref(), Some("main.rbl"));
+
+        let repeated = parse_build_args(&args(&["--native", "--native", "main.rbl"]));
+        assert!(repeated.is_err(), "repeated --native must be refused");
+    }
+
+    #[test]
+    fn edge_aot_payload_round_trips_and_rejects_malformed_bytes() {
+        let chunk = b"chunk-bytes";
+        let code = b"\x90\x90\xc3\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90\x90";
+        let seal = |bytes: &mut Vec<u8>| {
+            let checksum = fnv1a64_parts(&[&bytes[8..20], &bytes[AOT_HEADER_LEN..]]);
+            bytes[20..28].copy_from_slice(&checksum.to_le_bytes());
+        };
+        let relocations = [
+            AotRelocation {
+                offset: 0,
+                kind: AotRelocationKind::Trampoline(AotSymbol::Say),
+            },
+            AotRelocation {
+                offset: 4,
+                kind: AotRelocationKind::LiveList(3),
+            },
+        ];
+        let encoded = encode_aot_payload(chunk, code, &relocations).expect("payload encodes");
+        let decoded = decode_aot_payload(&encoded).expect("payload decodes");
+        assert_eq!(decoded.chunk, chunk);
+        assert_eq!(decoded.machine_code, code);
+        assert_eq!(decoded.relocations, relocations);
+
+        for cut in 0..encoded.len() {
+            assert!(
+                decode_aot_payload(&encoded[..cut]).is_err(),
+                "prefix of {cut} bytes must not decode as a complete payload"
+            );
+        }
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(
+            decode_aot_payload(&trailing).is_err(),
+            "trailing bytes must be refused"
+        );
+
+        let mut corrupt_body = encoded.clone();
+        let code_at = AOT_HEADER_LEN + chunk.len();
+        corrupt_body[code_at + 2] ^= 0x01;
+        assert!(
+            decode_aot_payload(&corrupt_body).is_err(),
+            "a corrupted machine-code byte must fail the payload checksum"
+        );
+
+        let mut corrupt_length = encoded.clone();
+        corrupt_length[8] ^= 0x01;
+        assert!(
+            decode_aot_payload(&corrupt_length).is_err(),
+            "a corrupted header length must fail the payload checksum"
+        );
+
+        let mut bad_tag = encoded.clone();
+        bad_tag[AOT_HEADER_LEN + chunk.len() + code.len() + 4] = 9;
+        seal(&mut bad_tag);
+        assert!(
+            decode_aot_payload(&bad_tag).is_err(),
+            "unknown relocation tag must be refused"
+        );
+
+        let mut bad_symbol = encoded.clone();
+        let symbol_at = AOT_HEADER_LEN + chunk.len() + code.len() + 5;
+        bad_symbol[symbol_at..symbol_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        seal(&mut bad_symbol);
+        assert!(
+            decode_aot_payload(&bad_symbol).is_err(),
+            "unknown trampoline symbol must be refused"
+        );
+
+        let mut out_of_bounds = encoded.clone();
+        let offset_at = AOT_HEADER_LEN + chunk.len() + code.len();
+        out_of_bounds[offset_at..offset_at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        seal(&mut out_of_bounds);
+        assert!(
+            decode_aot_payload(&out_of_bounds).is_err(),
+            "relocation outside machine code must be refused"
         );
     }
 

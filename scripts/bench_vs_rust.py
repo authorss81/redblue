@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Compare Redblue (`rb run`) against `--release` Rust on the same machine.
-Measures median wall-clock of N runs, verifies exact output parity, and prints
-both a Markdown table for docs/PERFORMANCE_HISTORY.md and JSON results.
+Compare Redblue (`rb run` and `rb build --native` AOT executables) against
+`rustc -O` Rust on the same machine. Measures median wall-clock of N runs,
+verifies exact output parity, and prints a Markdown table for
+docs/PERFORMANCE_HISTORY.md and JSON results.
 """
 
 from __future__ import annotations
@@ -155,22 +156,40 @@ def main() -> int:
         for bm in BENCHMARKS:
             rbl_path = tdir / f"{bm['name']}.rbl"
             rs_path = tdir / f"{bm['name']}.rs"
-            rs_bin = tdir / (bm["name"] + (".exe" if os.name == "nt" else ""))
+            exe_ext = ".exe" if os.name == "nt" else ""
+            rs_bin = tdir / (bm["name"] + exe_ext)
+            aot_bin = tdir / (bm["name"] + "-aot" + exe_ext)
             rbl_path.write_text(bm["rbl"], encoding="utf-8")
             rs_path.write_text(bm["rs"], encoding="utf-8")
             subprocess.run(["rustc", "-O", str(rs_path), "-o", str(rs_bin)], check=True)
+            build = subprocess.run(
+                [args.rb, "build", "--native", str(rbl_path), "-o", str(aot_bin)],
+                capture_output=True,
+                text=True,
+            )
+            if build.returncode != 0:
+                raise RuntimeError(
+                    f"{args.rb} build --native exited {build.returncode}: {build.stderr.strip()}"
+                )
 
             rb_med, rb_all = measure([args.rb, "run", str(rbl_path)], bm["expected"], args.runs)
+            aot_med, aot_all = measure([str(aot_bin)], bm["expected"], args.runs)
             rs_med, rs_all = measure([str(rs_bin)], bm["expected"], args.runs)
             ratio = rb_med / max(rs_med, 1e-6)
+            aot_vs_rb = aot_med / max(rb_med, 1e-6)
+            aot_vs_rust = aot_med / max(rs_med, 1e-6)
             results.append(
                 {
                     "name": bm["name"],
                     "expected": bm["expected"],
                     "rb_median_s": round(rb_med, 4),
+                    "aot_median_s": round(aot_med, 4),
                     "rust_median_s": round(rs_med, 4),
                     "ratio_x": round(ratio, 1),
+                    "aot_vs_rb_x": round(aot_vs_rb, 3),
+                    "aot_vs_rust_x": round(aot_vs_rust, 1),
                     "rb_runs_s": [round(x, 4) for x in rb_all],
+                    "aot_runs_s": [round(x, 4) for x in aot_all],
                     "rust_runs_s": [round(x, 4) for x in rs_all],
                 }
             )
@@ -178,12 +197,14 @@ def main() -> int:
     md_lines = [
         f"## Compiler vs Rust (`--release`) Benchmark — {rb_ver} vs {rustc_ver}",
         "",
-        "| Benchmark | `rb run` (median) | `rustc -O` (median) | Ratio (`rb / rust`) |",
-        "|---|---:|---:|---:|",
+        "| Benchmark | `rb run` (median) | `rb build --native` AOT (median) | `rustc -O` (median) | AOT / `rb run` | AOT / `rustc -O` |",
+        "|---|---:|---:|---:|---:|---:|",
     ]
     for r in results:
         md_lines.append(
-            f"| `{r['name']}` | {r['rb_median_s']:.4f} s | {r['rust_median_s']:.4f} s | **{r['ratio_x']:.1f}×** |"
+            f"| `{r['name']}` | {r['rb_median_s']:.4f} s | {r['aot_median_s']:.4f} s | "
+            f"{r['rust_median_s']:.4f} s | **{r['aot_vs_rb_x']:.3f}×** | "
+            f"**{r['aot_vs_rust_x']:.1f}×** |"
         )
     md_text = "\n".join(md_lines) + "\n"
     print(md_text)
