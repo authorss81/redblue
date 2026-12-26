@@ -3487,11 +3487,12 @@ impl Scratch {
         let source_arg = source.to_string_lossy().into_owned();
         let chunk_arg = chunk.to_string_lossy().into_owned();
 
-        // `rb run` walks the tree and names a failure's exact statement
-        // column; `rb compile` refuses the source it has in front of it, so
-        // both are column-exact. `rb vm` runs line-granular bytecode
-        // instructions and therefore reports a failure at column 1.
-        let run = normalize_cli(&self.invoke(&["run", &source_arg]), true);
+        // `rb run` defaults to the bytecode VM, so a runtime failure is
+        // line-granular and reports column 1 like `rb vm`; a frontend refusal
+        // still carries the exact source column. `rb compile` refuses the
+        // source it has in front of it, so it is column-exact. `rb vm` runs
+        // line-granular bytecode instructions and reports column 1.
+        let run = normalize_run_cli(&self.invoke(&["run", &source_arg]));
         let compiled = self.invoke(&["compile", &source_arg, "-o", &chunk_arg]);
         let compile = if compiled.status.success() {
             Ok(())
@@ -3536,6 +3537,21 @@ fn diagnostic_position(stderr: &str) -> Option<(usize, usize)> {
     let column = parts.next()?.trim().parse().ok()?;
     let line = parts.next()?.trim().parse().ok()?;
     Some((line, column))
+}
+
+/// Normalizes a default `rb run` diagnostic.
+///
+/// The bytecode VM reports runtime failures at column 1, as `rb vm` does,
+/// while a lexer, parser or analyzer refusal still names its exact column.
+fn normalize_run_cli(output: &std::process::Output) -> CliOutcome {
+    let mut outcome = normalize_cli(output, false);
+    if let Err(failure) = &mut outcome.result {
+        failure.column_exact = matches!(
+            failure.title.split_once(':').map(|(label, _)| label),
+            Some("LexerError" | "ParserError" | "AnalyzerError")
+        );
+    }
+    outcome
 }
 
 fn normalize_cli(output: &std::process::Output, column_exact: bool) -> CliOutcome {

@@ -1362,6 +1362,43 @@ impl BytecodeVm {
         vm
     }
 
+    /// Builds a CLI program VM with OSR/JIT tiering enabled.
+    ///
+    /// This is the default engine for `rb run`: the chunk is compiled to
+    /// bytecode and hot loops tier into native code through OSR. The tree-walker
+    /// remains available through `--interpreter` for differential checks.
+    pub fn new_tiered_in(root: &std::path::Path) -> Self {
+        let mut vm = Self::new_in(root);
+        vm.set_osr_enabled(true);
+        vm
+    }
+
+    /// Builds a CLI program VM with OSR/JIT tiering and `profile`'s standard
+    /// library.
+    pub fn new_tiered_in_with_profile(
+        root: &std::path::Path,
+        profile: crate::stdlib::StdlibProfile,
+    ) -> Self {
+        let mut vm = Self::new_in_with_profile(root, profile);
+        vm.set_osr_enabled(true);
+        vm
+    }
+
+    /// Builds a test-suite VM rooted at `root` with `features` selected.
+    ///
+    /// Test runs resolve dev-dependencies and validate the production lock
+    /// without writing a lockfile for the test-only graph, matching
+    /// [`crate::manifest::Pins::for_test_with_features`]. OSR is enabled by the
+    /// caller when the test suite uses the tiered engine.
+    pub fn new_test_in_with_features(root: &std::path::Path, features: &[String]) -> Self {
+        // A test body is a program boundary, so the reader table starts empty
+        // just as it does for `new_in`.
+        crate::stream::reset();
+        let mut vm = Self::in_dir(root);
+        vm.pins = crate::manifest::Pins::for_test_with_features(root, features);
+        vm
+    }
+
     fn in_dir(root: &std::path::Path) -> Self {
         Self {
             profile: stdlib::StdlibProfile::Full,
@@ -3033,19 +3070,72 @@ impl BytecodeVm {
     }
 
     fn load_variable(&mut self, name: &str, frame: usize) -> Result<()> {
-        let value = self.get_var(name).ok_or_else(|| {
-            if name == "$_" {
+        let Some(value) = self.get_var(name) else {
+            // The tree-walking VM treats `set Missing.field to value` as a
+            // no-op when `Missing` is unbound: it evaluates the value, finds
+            // no binding to write back to, and leaves the program running.
+            // The compiler still emits a receiver `LOAD` so `SET_PROPERTY`
+            // can keep its stack effect. If this `LOAD` is that receiver,
+            // push `nothing` for it; the following `SET_PROPERTY` will find
+            // the binding absent and do nothing, exactly as the tree walker
+            // does. A `LOAD` used as a value still fails as before.
+            if self.is_unbound_set_property_receiver(frame, name) {
+                self.push(Value::Nothing());
+                self.advance(frame);
+                return Ok(());
+            }
+            return Err(if name == "$_" {
                 Error::Runtime(
                     "no last result yet; '$_' names the last successful value and no line has produced one.".to_string(),
                     self.span(),
                 )
             } else {
                 Error::Runtime(format!("Unknown variable '{}'", name), self.span())
-            }
-        })?;
+            });
+        };
         self.push(value);
         self.advance(frame);
         Ok(())
+    }
+
+    /// Whether the `LOAD` at this frame's current instruction is the receiver
+    /// the compiler emitted for the `set OBJECT.field to value` statement it
+    /// begins, so an unbound `OBJECT` behaves as the tree-walker's no-op.
+    fn is_unbound_set_property_receiver(&self, frame: usize, name: &str) -> bool {
+        let Some(ip) = self.frames.get(frame).map(|current| current.ip) else {
+            return false;
+        };
+        let Ok(Some(previous)) = (if ip > 0 {
+            self.instruction_at(frame, ip - 1)
+        } else {
+            Ok(None)
+        }) else {
+            return false;
+        };
+        if previous.opcode != Opcode::Nop || previous.arg != STATEMENT_MARKER {
+            return false;
+        }
+        let len = self.code_len(frame);
+        for index in ip + 1..len {
+            let Ok(Some(instruction)) = self.instruction_at(frame, index) else {
+                return false;
+            };
+            if instruction.opcode == Opcode::Nop && instruction.arg == STATEMENT_MARKER {
+                return false;
+            }
+            if instruction.opcode != Opcode::SetProperty {
+                continue;
+            }
+            let Ok(target) = self.constant_text(instruction.arg) else {
+                return false;
+            };
+            if let Some((object, _)) = target.split_once('.') {
+                if object == name {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Runs one instruction a scalar-replacement plan intercepts.

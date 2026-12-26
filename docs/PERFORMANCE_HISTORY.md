@@ -860,3 +860,64 @@ When executing any optimization phase, the agent must adhere to the following pr
     --rb "$PWD/target/debug/rb" --runs 1 \
     --md-out target/tmp/bench_md.md --json-out target/tmp/bench.json
   ```
+
+### Phase 213: Bytecode VM + OSR/JIT Tiering as the Default CLI Engine
+* **Optimization Mechanism**:
+  `rb run` and `rb test` now dispatch to `BytecodeVm` with OSR/JIT tiering
+  enabled by default, sharing the existing lexer, parser, analyzer, capability
+  sandbox, package-import root, say-flush behavior, and diagnostic renderer
+  with the tree-walker fallback (`--interpreter`). `scripts/bench_vs_rust.py`
+  invokes `rb run` and therefore measures the tiered bytecode CLI path instead
+  of the tree-walker. Test-suite execution uses the same default engine while
+  coverage collection keeps the tree-walker's instrumentation. The VM also
+  treats an unbound receiver in `set Missing.field to value` as the
+  tree-walker's no-op after evaluating the value, preserving `SPEC.md` block
+  parity and keeping ordinary loads of an unbound variable as errors.
+* **Hardware**: Intel Xeon Platinum 8573C (4 vCPU visible),
+  Linux 7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`,
+  release build (`cargo build --release --bin rb`), same machine back-to-back.
+* **Measured Timings (`scripts/bench_vs_rust.py`, release `rb run`, 5-run median, ms)**:
+
+  | Benchmark | `rb run` (median) | `rustc -O` (median) | Ratio (`rb / rust`) |
+  |---|---:|---:|---:|
+  | `tight_int_loop` | 154.6 ms | 0.6 ms | 241.4× |
+  | `call_loop_500k` | 80.7 ms | 1.4 ms | 55.9× |
+  | `fib_24` | 265.6 ms | 0.8 ms | 337.0× |
+  | `list_sum_50k` | 23911.2 ms | 0.9 ms | 27510.6× |
+
+* **Same-Machine Default vs `--interpreter` Control (release, 3-run median, ms)**:
+
+  | Benchmark | Default bytecode + OSR | `--interpreter` | Speedup (`interp / default`) |
+  |---|---:|---:|---:|
+  | `tight_int_loop` | 152.6 ms | 577.8 ms | **3.79×** |
+  | `call_loop_500k` | 79.2 ms | 540.2 ms | **6.82×** |
+  | `fib_24` | 266.5 ms | 153.9 ms | 0.58× |
+  | `list_sum_50k` | 23876.6 ms | 22755.4 ms | 0.95× |
+
+  The loop and direct-call workloads gain 3.79× and 6.82× respectively from
+  the default tiered bytecode engine. `fib_24` has no loop for OSR to tier and
+  `list_sum_50k` remains dominated by list-building builtin cost; those two
+  workloads are recorded honestly as slower than the tree-walker in this
+  release run and remain follow-up optimization candidates rather than hidden
+  from the report. The previous phase-209 baseline table measured the debug
+  tree-walker on a different host, so the same-machine A/B table above is the
+  authoritative engine comparison.
+* **Semantic Invariant**: output is identical on both engines for all four
+  benchmarks (`499999500000`, `500000`, `46368`, `1249975000`) and the benchmark
+  script verifies exact output on every timed run. `cargo test --lib`
+  (1020 passed), `tests/differential_test.rs` (85 passed),
+  `tests/doc_blocks_test.rs` (30 passed), `tests/spec_conformance_test.rs`
+  (31 passed), `tests/phase_213_default_engine_test.rs` (6 passed),
+  `tests/phase_208_say_flush_test.rs` (7 passed), `tests/capability_test.rs`
+  (19 passed), `tests/coverage_test.rs` (24 passed), `tests/package_cli_test.rs`
+  (34 passed), `tests/stdlib_profile_test.rs` (19 passed), and
+  `tests/bytecode_vm_test.rs` (86 passed) are green.
+* **Reproduction**:
+  ```bash
+  cargo build --release --bin rb
+  TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
+    --rb "$PWD/target/release/rb" --runs 5 \
+    --md-out target/tmp/phase213_bench.md \
+    --json-out target/tmp/phase213_bench.json
+  cargo test --test phase_213_default_engine_test
+  ```
