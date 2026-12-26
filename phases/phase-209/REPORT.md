@@ -3,10 +3,9 @@
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/bytecode/ir.rs | +93 −8 | Call-aware lowering retains `CALL` as `IrOp::Call` and `DEF_FUNCTION` declarations (with template metadata and `Copy`) for the JIT inlining pass while the default lowering still rejects unsupported opcodes |
-| src/bytecode/jit.rs | +1896 −98 | Direct-call inliner with callee source-span offsets and declaration pruning before IR verification; explicit public-API rejection of uninlined `IrOp::Call` with inlining guidance; lazily grown unboxed float tables sized from float constants plus a modest reserve; liveness-based float-slot recycling gated on an empty free stack and a dynamic-slot watermark; unboxed `f64` slots (`TAG_FLOAT`) with SSE2 arithmetic and exact safe-integer results; unboxed booleans (`TAG_BOOL`) so long loop conditions do not exhaust the monotonic box budget; call-aware `compile_block` so OSR inlines direct-call loops; native module and `ExecutableMemory` compiled strictly on Unix x86-64 (Win64 `cfg(windows)` source remains dormant scaffolding until Windows CI compiles it) |
-| src/bytecode/mod.rs | +1 −1 | Aligns the non-Unix-x86_64 dead-code allowance with the Unix-only native module |
-| tests/phase_209_jit_expansion_test.rs | +933 −0 | 25 integration tests for float loops, mixed numeric loops, zero-/two-arg/parameter-return/unary direct-call inlining, declaration-dominance refusals for forward or conditional calls, negative-zero preservation, inlined callee error spans, OSR float/direct-call completion, long int/float/call-loop slot-budget safety, non-finite float failures, refusal of impure/branching/value-observed callees, and public `compile_function*` rejection of retained `IrOp::Call` |
+| src/bytecode/ir.rs | +92 −7 | Call-aware lowering retains `CALL` as `IrOp::Call` and `DEF_FUNCTION` declarations (with template metadata and `Copy`) for the JIT inlining pass while the default lowering still rejects unsupported opcodes |
+| src/bytecode/jit.rs | +1771 −88 | Direct-call inliner with callee source-span offsets, declaration pruning before IR verification, and refusal when a dropped callee parameter is later loaded; explicit public-API rejection of uninlined `IrOp::Call` with inlining guidance; lazily grown unboxed float tables sized from float constants plus a modest reserve; liveness-based float-slot recycling gated on an empty free stack and a dynamic-slot watermark; unboxed `f64` slots (`TAG_FLOAT`) with SSE2 arithmetic and exact safe-integer results; unboxed booleans (`TAG_BOOL`) so long loop conditions do not exhaust the monotonic box budget; call-aware `compile_block` so OSR inlines direct-call loops; native module and `ExecutableMemory` compiled strictly on Unix x86-64, with the mapped executable page released on drop |
+| tests/phase_209_jit_expansion_test.rs | +1327 −0 | 30 integration tests for float loops, mixed numeric loops, zero-/two-arg/parameter-return/unary direct-call inlining, declaration-dominance and arity refusals for forward, conditional, or mismatched calls, unused declaration pruning, negative-zero preservation, inlined callee error spans, OSR float/direct-call completion, long int/float/call-loop slot-budget safety, non-finite float failures, refusal of impure/branching/value-observed callees, and public `compile_function*` rejection of retained `IrOp::Call` |
 | tests/phase_192_native_jit_test.rs | +5 −3 | Re-pins the boxed-value limit test to fresh text boxes now that floats use recycled unboxed slots |
 | docs/PERFORMANCE_HISTORY.md | +76 | Phase 209 cumulative table row and detailed same-machine measurements, including `scripts/bench_vs_rust.py` results and JIT-vs-portable/vs-bytecode timings |
 
@@ -40,6 +39,10 @@
 | edge_direct_call_unary_callee_inlines_neg_and_not | inlined callee containing `IrOp::Unary` negation and logical not |
 | edge_forward_direct_call_is_refused_before_declaration | failure assertion: call before its function declaration is refused, not inlined |
 | edge_call_not_dominated_by_conditional_declaration_is_refused | failure assertion: call not dominated by a conditional declaration is refused |
+| edge_direct_call_arity_mismatch_is_refused | failure assertion: direct call with wrong argument count is refused with expected arity |
+| edge_unused_direct_function_declaration_is_pruned_safely | unused function declaration pruned without changing runtime result |
+| edge_direct_call_mixed_float_callee_matches_bytecode | direct-call inlining with mixed int/float arithmetic and loop accumulation matches bytecode |
+| edge_inlined_callee_dropped_parameter_reload_is_refused | failure assertion: a callee whose parameter is dropped and then loaded refuses inlining |
 
 ## Edge-case matrix coverage
 - empty: covered by `edge_zero_iteration_float_loop_has_no_float_fast_path_hits` (loop body executes zero times).
@@ -58,14 +61,15 @@
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 1015 passed, 0 failed |
-| cargo test --test phase_209_jit_expansion_test | 25 passed, 0 failed |
+| cargo test --lib | 1016 passed, 0 failed |
+| cargo test --test phase_209_jit_expansion_test | 30 passed, 0 failed |
 | cargo test --test phase_192_native_jit_test | 28 passed, 0 failed |
 | cargo test --test phase_193_osr_deopt_test | 20 passed, 0 failed |
 | cargo test --test bytecode_test | 53 passed, 0 failed |
 | cargo test --test bytecode_vm_test | 86 passed, 0 failed |
 | cargo test --test phase_191_hot_loop_ir_test | 31 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209" | preflight clean: manifest, report, diff hygiene, test policy pass (14 new rust tests, 14 edge_*); build gates skipped under preflight |
+| cargo test --doc | 2 passed, 0 failed |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-209" | manifest, report, diff hygiene, test policy pass; build/test gates skipped under preflight (report-honesty preflight warns under-claim against a stale 4877-test `/tmp/test.log` from a prior full run; the full gate runs cargo test) |
 
 ## Invariants touched
 - Native and portable backends now execute unboxed `f64` arithmetic with `TAG_FLOAT` and exact integer re-encoding, and unboxed booleans with `TAG_BOOL`; float tables are allocated lazily from the float constant prefix plus a modest reserve and grow on demand, while loop headers recycle float slots from a liveness root set only after the free stack empties and the dynamic-slot watermark is crossed, so long int, float, and inlined-call loops above 65,536 iterations complete without boxed-value or float-slot limit failures and integer-only programs do not allocate float tables.

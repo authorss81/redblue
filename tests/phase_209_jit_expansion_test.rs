@@ -1236,3 +1236,92 @@ fn edge_float_slot_limit_reports_float_limit_not_box_limit() {
         assert_eq!(error.message(), expected);
     }
 }
+
+#[test]
+fn edge_direct_call_arity_mismatch_is_refused() {
+    let source = "to add_one(x)\n\
+         give back x + 1\n\
+     end\n\
+     say add_one(1, 2)\n";
+    let chunk = compile(source);
+    for backend in backends() {
+        let result = compile_chunk_with_backend(&chunk, backend);
+        assert!(
+            result.is_err(),
+            "an arity-mismatched direct call must be refused by {backend:?}"
+        );
+        let error = match result {
+            Ok(_) => panic!("arity mismatch must produce an error"),
+            Err(error) => error,
+        };
+        match error {
+            JitError::UnsupportedOperation(message) => {
+                assert!(
+                    message.contains("passes 2 argument(s), expected 1"),
+                    "{backend:?}: {message}"
+                );
+            }
+            other => panic!("expected UnsupportedOperation from {backend:?}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn edge_unused_direct_function_declaration_is_pruned_safely() {
+    let source = "to unused(x)\n\
+         give back x + 1\n\
+     end\n\
+     say 7\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert_eq!(
+            output.value,
+            bytecode_result.as_ref().unwrap().clone(),
+            "{backend:?} value parity"
+        );
+    }
+}
+
+#[test]
+fn edge_direct_call_mixed_float_callee_matches_bytecode() {
+    let source = "to mix(a, b)\n\
+         give back a * 1.5 + b\n\
+     end\n\
+     set total to 0.0\n\
+     set i to 0\n\
+     while i is less than 20\n\
+         set total to mix(total, 0.25)\n\
+         set i to i + 1\n\
+     end\n\
+     say total\n";
+    let (bytecode_result, bytecode_output) = bytecode_run(source);
+    assert!(
+        bytecode_result.is_ok(),
+        "bytecode must run: {bytecode_result:?}"
+    );
+    let chunk = compile(source);
+    for backend in backends() {
+        let program = compile_chunk_with_backend(&chunk, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} compile failed: {error}"));
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} run failed: {error}"));
+        assert_eq!(output.output, bytecode_output, "{backend:?} output parity");
+        assert_eq!(
+            output.value,
+            bytecode_result.as_ref().unwrap().clone(),
+            "{backend:?} value parity"
+        );
+    }
+}

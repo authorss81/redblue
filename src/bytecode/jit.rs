@@ -1581,6 +1581,7 @@ fn inline_callee_body(
         callee_block.params.iter().position(|param| param == name)
     };
     let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut dropped_params: BTreeSet<usize> = BTreeSet::new();
     let mut out = Vec::new();
     let line_for = |offset: u32| {
         callee_block
@@ -1596,11 +1597,18 @@ fn inline_callee_body(
         match &instruction.op {
             IrOp::Nop => {}
             IrOp::DropBinding(name) => {
-                // Releasing a parameter binding has no effect on a pure inline.
-                param_index(*name)?;
+                // Releasing a parameter binding is accepted only while that
+                // binding is never read again: a later `Load` would error on
+                // the VM as an unknown variable, so the callee cannot be
+                // inlined as if the caller's argument were still bound.
+                let index = param_index(*name)?;
+                dropped_params.insert(index);
             }
             IrOp::Load(name) => {
                 let index = param_index(*name)?;
+                if dropped_params.contains(&index) {
+                    return None;
+                }
                 let argument = *args.get(index)?;
                 let result = original?;
                 map.insert(result, argument);
@@ -3719,6 +3727,14 @@ mod native {
     }
 
     impl Drop for ExecutableMemory {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() && self.mapped_len > 0 {
+                unsafe {
+                    libc::munmap(self.ptr as *mut c_void, self.mapped_len);
+                }
+            }
+        }
+    }
 
     type JitFn =
         unsafe extern "C" fn(*mut i64, *mut i64, *const i64, *mut RuntimeState, i64) -> i64;
@@ -4835,6 +4851,83 @@ use native::ExecutableMemory;
 mod tests {
     use super::*;
     use crate::bytecode::ir::IrInstruction;
+
+    #[test]
+    fn edge_inlined_callee_dropped_parameter_reload_is_refused() {
+        use crate::bytecode::format::{Block, BlockKind, Instruction};
+
+        let constants = vec![Constant::Text("x".to_string())];
+        let callee_block = Block {
+            name: "f".to_string(),
+            kind: BlockKind::Function,
+            arity: 1,
+            params: vec!["x".to_string()],
+            code: vec![
+                Instruction {
+                    opcode: Opcode::Drop,
+                    arg: 0,
+                    aux: 0,
+                    line: 1,
+                },
+                Instruction {
+                    opcode: Opcode::Load,
+                    arg: 0,
+                    aux: 0,
+                    line: 2,
+                },
+                Instruction {
+                    opcode: Opcode::Return,
+                    arg: 0,
+                    aux: 0,
+                    line: 2,
+                },
+            ],
+            blocks: Vec::new(),
+        };
+        let callee = IrFunction {
+            name: "f".to_string(),
+            value_count: 1,
+            blocks: vec![IrBlock {
+                id: 0,
+                offset: 0,
+                stack_depth: 0,
+                phis: Vec::new(),
+                instructions: vec![
+                    IrInstruction {
+                        offset: 0,
+                        result: None,
+                        op: IrOp::DropBinding(0),
+                    },
+                    IrInstruction {
+                        offset: 1,
+                        result: Some(0),
+                        op: IrOp::Load(0),
+                    },
+                ],
+                terminator: IrTerminator::Return(Some(0)),
+            }],
+        };
+        let args = [7];
+        let site = InlineCallSite {
+            offset: 0,
+            line: 1,
+            result: Some(1),
+        };
+        let mut spans = Vec::new();
+        let mut inline_offsets = BTreeMap::new();
+        let mut next_value = 2;
+        let mut emit = InlineEmitter {
+            spans: &mut spans,
+            inline_offsets: &mut inline_offsets,
+            next_value: &mut next_value,
+        };
+        let inlined =
+            inline_callee_body(&callee_block, &callee, &args, site, &constants, &mut emit);
+        assert!(
+            inlined.is_none(),
+            "a parameter dropped before a later load must refuse inlining"
+        );
+    }
 
     #[test]
     fn edge_osr_region_rejects_value_defined_before_entry_block() {
