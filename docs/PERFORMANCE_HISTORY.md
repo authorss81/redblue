@@ -34,6 +34,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | **191** | *Hot-Loop Profiling Counters & Verified SSA/IR Lowering Skeleton* | 300,000-iteration `while` loop through `BytecodeVm` (debug build, same machine) | 2.827 s (**same post-phase build with profiling disabled — profiling baseline, not a pre-change build**) | 2.837 s counters on / 2.843 s with one lowering | **Not a speedup — overhead vs same-build profiling-off baseline: $0.997\times$ / $0.995\times$** | counters **−0.35%**, with lowering **−0.55%** (overhead); off mode 0.00% | Observable output (`total`) unchanged; `loop_sites`/lowering verified before return; profiling-off mode skips all counter work |
 | **207** | *Per-Package Capability Scope Fast Path* | 500,000 plain function calls through `rb run` (debug build, same machine) | 2.96 s (5-run median) | 2.88 s (5-run median) | **$1.028\times$** | **+2.7% faster** | Output `500000` unchanged; bytecode/codegen untouched; `cargo test --lib` 1009 passed; capability/package/registry suites green |
 | **209** | *Expanded SSA IR & Native JIT (unboxed f64/i64, inlined calls, full loops)* | `tight_int_loop` (1M iterations) and `call_loop_500k` (500k direct calls) through bytecode VM / portable IR / x86-64 native JIT (debug, same machine) | Native hit `Native boxed-value limit of 65536 reached` before finishing; portable 1335.04 ms / 709.44 ms; bytecode 5013.57 ms / 4579.83 ms | Native 524.44 ms / 270.01 ms (3-run medians) | **$2.55\times$ / $2.63\times$ vs portable; $9.56\times$ / $16.96\times$ vs bytecode** | tight int **+60.7%** vs portable / **+89.5%** vs bytecode; call loop **+61.9%** vs portable / **+94.1%** vs bytecode | Outputs `499999500000` and `500000` match bytecode/interpreter on both backends; 25 `phase_209_jit_expansion_test` tests green; unboxed bool + recycled float slots keep long int/float/call loops under the 65,536 cap |
+| **214** | *Unboxed Numeric Lists & Perceus In-Place Push* | `list_sum_50k` (50,000-element numeric list build + sum, debug `rb run`, same machine back-to-back) | 53.3645 s; 34,804,973,338 bytes allocated | 0.6122 s; 44,426,064 bytes allocated | **$87.17\times$ wall-clock; $783.4\times$ fewer allocated bytes** | **+98.9% faster; −99.87% allocated bytes** | Output `1249975000` unchanged; compile output byte-identical; 10 `phase_214_numeric_list_test` tests green; exact NaN/`-0.0`/i64-bound bits and COW parity on tree-walker and bytecode VM |
 
 ### 2b. Representation Size Ladder (memory, not wall-clock)
 
@@ -859,4 +860,53 @@ When executing any optimization phase, the agent must adhere to the following pr
   TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
     --rb "$PWD/target/debug/rb" --runs 1 \
     --md-out target/tmp/bench_md.md --json-out target/tmp/bench.json
+  ```
+
+### Phase 214: Unboxed Numeric Lists & Perceus In-Place Push
+* **Optimization Mechanism**:
+  `src/value.rs` gives homogeneous numeric lists their own contiguous layout:
+  `NumericList` chooses `Vec<i64>` when every value round-trips through `i64`
+  (`exact_i64`, excluding `-0.0`, `NaN`, infinities and values outside the exact
+  `i64` range) and promotes to `Vec<f64>` otherwise, so a 50,000-number list owns
+  one buffer instead of 50,000 `Arc<CycleCell>` element allocations. The storage
+  sits in the existing 24-byte `SmallList` union behind a typed `Shared` handle
+  (`SMALL_LIST_NUMERIC` marker), keeps copy-on-write through `Shared::make_mut`,
+  lazily materialises the boxed `&[Value]` slice view via `OnceLock`, and
+  invalidates that cache on every mutation. `src/interpreter.rs` recognises
+  `set x to push(x, v)` and appends in place on the uniquely bound variable node
+  after evaluating the argument in source order and preserving capability,
+  constant, shadowing and alias fallbacks; `src/runtime.rs` and
+  `src/bytecode/vm.rs` read list items through `value_at` instead of cloning a
+  boxed element per read.
+* **Hardware**: AMD EPYC 7763 64-Core Processor (4 vCPU visible),
+  Linux x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`, debug profile, same
+  machine back-to-back.
+* **Same-machine control**: baseline commit `1ef15d3` and the phase-214 tree
+  both built in the workspace; the identical `list_sum_50k` program
+  (`push` 0..49,999, then `for each` sum) run alternately for 3 samples each:
+  * Before: `53.3205, 53.3645, 53.4850 s` → median `53.3645 s`
+  * After: `0.6094, 0.6265, 0.6122 s` → median `0.6122 s`
+  * Wall-clock speedup: $53.3645 / 0.6122 = 87.17\times$ (+98.9% faster).
+* **Allocation reduction**: a counting global allocator wrapping the same
+  `list_sum_50k` `Vm::run` measured `34,804,973,338` allocated bytes before and
+  `44,426,064` bytes after — $34{,}804{,}973{,}338 / 44{,}426{,}064 =
+  783.4\times$ fewer allocated bytes (−99.87%); the 4,000-element push-loop
+  allocation test in `tests/phase_214_numeric_list_test.rs` likewise stays
+  under 6 MiB.
+* **Bytecode fixed point**: the change is runtime/list-representation only;
+  `rb compile examples/fizzbuzz.rb` and `rb compile` of the `list_sum_50k`
+  program from the baseline binary and the phase-214 binary compare
+  byte-identical (`cmp` exit 0).
+* **Semantic Invariant**: output `1249975000` matches the baseline and is
+  bit-exact for `NaN`, `±Infinity`, `-0.0`, `0.0`, fractional values and the
+  `i64` exact-integer boundaries; `tests/phase_214_numeric_list_test.rs` (10
+  tests) pins unboxed storage, copy-on-write aliasing and mixed-list fallback,
+  empty/singleton lists, integer-to-float promotion bit preservation,
+  builtins/indexing, out-of-bounds and bad-`push` failures (clean errors, no
+  panic), clone/cache invalidation, and allocation discipline on both the
+  tree-walker and bytecode VM.
+* **Reproduction**:
+  ```bash
+  cargo test --test phase_214_numeric_list_test
+  target/debug/rb run target/tmp/list_sum_50k.rbl
   ```

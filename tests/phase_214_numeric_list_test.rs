@@ -341,3 +341,105 @@ fn edge_numeric_list_clone_and_cache_invalidation_do_not_leak_values() {
         "cloning a numeric list shared a mutable buffer"
     );
 }
+
+#[test]
+fn edge_empty_and_singleton_numeric_lists_keep_values_and_lengths() {
+    let empty = both("set xs to []\n[length(xs), xs]\n");
+    assert_eq!(
+        empty,
+        Value::list(vec![Value::Number(0.0), Value::list(vec![])]),
+        "an empty list must have length zero and stay empty"
+    );
+
+    let single = both("set xs to []\nset xs to push(xs, -7)\n[length(xs), xs[0], xs]\n");
+    assert_eq!(
+        single,
+        Value::list(vec![
+            Value::Number(1.0),
+            Value::Number(-7.0),
+            Value::list(vec![Value::Number(-7.0)]),
+        ]),
+        "a one-element negative numeric list lost its value or length"
+    );
+
+    let literal = both("set xs to [4]\nxs[0]\n");
+    assert_eq!(
+        literal,
+        Value::Number(4.0),
+        "indexing a single-literal numeric list lost its value"
+    );
+}
+
+#[test]
+fn edge_numeric_list_fractional_promotion_preserves_prior_integers_and_signs() {
+    let originals = vec![
+        Value::Number(1.0),
+        Value::Number(-42.0),
+        Value::Number(0.5),
+        Value::Number(-2.25),
+        Value::Number(-0.0),
+    ];
+    let value = Value::list(originals.clone());
+    let ValueKind::List(items) = value.kind() else {
+        panic!("Value::list should produce a list");
+    };
+    assert!(
+        items.is_numeric(),
+        "a list promoted from ints to floats should remain an unboxed numeric list"
+    );
+    for (index, original) in originals.iter().enumerate() {
+        assert_eq!(
+            number_bits(items.value_at(index).expect("promoted item")),
+            number_bits(original.clone()),
+            "promoting to f64 changed the bits at index {index}"
+        );
+    }
+
+    let result = both(
+        "set xs to []\n\
+         set xs to push(xs, 0)\n\
+         set xs to push(xs, 1)\n\
+         set xs to push(xs, 0.5)\n\
+         set xs to push(xs, 0 - 2.25)\n\
+         [length(xs), xs[0], xs[1], xs[2], xs[3]]\n",
+    );
+    assert_eq!(
+        result,
+        Value::list(vec![
+            Value::Number(4.0),
+            Value::Number(0.0),
+            Value::Number(1.0),
+            Value::Number(0.5),
+            Value::Number(-2.25),
+        ]),
+        "the engines disagreed after a push promoted an integer list to floats"
+    );
+}
+
+#[test]
+fn edge_numeric_list_out_of_bounds_and_non_list_push_are_runtime_errors() {
+    let out_of_bounds = tree_walk("set xs to [1, 2, 3]\nxs[3]\n");
+    let error = out_of_bounds.expect_err("an out-of-bounds index must be refused");
+    assert!(
+        matches!(error, Error::Runtime(_, _)),
+        "an out-of-bounds numeric list index must be a runtime error, got {error:?}"
+    );
+
+    let compiled = bytecode("set xs to [1, 2, 3]\nxs[3]\n");
+    assert!(
+        compiled.is_err(),
+        "the bytecode VM accepted an out-of-bounds numeric list index"
+    );
+
+    let bad_push = tree_walk("set xs to [1, 2, 3]\npush(5, 1)\n");
+    assert!(
+        bad_push.is_err(),
+        "push accepted a non-list target in the tree-walker"
+    );
+
+    let bad_push_compiled = bytecode("set xs to [1, 2, 3]\npush(5, 1)\n");
+    assert!(
+        bad_push_compiled.is_err(),
+        "push accepted a non-list target in the bytecode VM"
+    );
+}
