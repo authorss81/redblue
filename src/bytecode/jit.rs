@@ -25,8 +25,8 @@ use std::fmt;
 
 use crate::bytecode::format::{Chunk, Constant, Instruction, LoopSite};
 use crate::bytecode::ir::{
-    lower_block, lower_block_with_calls_with_stack_layout, lower_block_with_stack_layout,
-    verify_function, BlockId, IrBlock, IrFunction, IrOp, IrTerminator, LowerError, ValueId,
+    lower_block, lower_block_with_calls_with_stack_layout, verify_function, BlockId, IrBlock,
+    IrFunction, IrOp, IrTerminator, LowerError, ValueId,
 };
 use crate::bytecode::opcode::Opcode;
 use crate::error::{Error, Result as RedblueResult, Span};
@@ -45,10 +45,22 @@ const TAG_UNBOUND: i64 = 2;
 /// Values are encoded as `(slot << 3) | TAG_FLOAT`; the slot indexes the
 /// fixed float table shared by constants and SSA results.
 const TAG_FLOAT: i64 = 6;
+/// Low-bit tag for an unboxed boolean (`(flag << 3) | TAG_BOOL`).
+///
+/// Comparisons produce booleans on every loop iteration; keeping them out of
+/// the monotonic heap-box table prevents long loops from exhausting the box
+/// budget just to evaluate their condition.
+const TAG_BOOL: i64 = 4;
 /// Mask selecting the low-bit tag class of a runtime value.
 const TAG_FLOAT_MASK: i64 = 7;
 /// Largest number of unboxed float slots a native program may reserve.
 const MAX_NATIVE_FLOATS: usize = MAX_NATIVE_BOXES;
+/// Initial unboxed-float capacity added beyond the constant prefix, and the
+/// minimum lazy-growth chunk allocated on first dynamic float creation.
+const FLOAT_SLOT_RESERVE: usize = 256;
+/// Number of new dynamic float slots that must be allocated before a loop
+/// header retries liveness-based slot recycling.
+const FLOAT_RECYCLE_BATCH: i64 = 64;
 /// Largest integer exactly representable in a Redblue `f64` (`2^53`).
 const MAX_SAFE_INT: i64 = 1 << 53;
 /// Smallest integer exactly representable in a Redblue `f64` (`-2^53`).
@@ -76,8 +88,11 @@ pub enum BackendKind {
 
 impl BackendKind {
     /// Whether this build can emit native x86-64 machine code.
+    ///
+    /// The native module and its executable-memory page are compiled only on
+    /// Unix x86-64; every other target uses the portable IR evaluator.
     pub const fn native_supported() -> bool {
-        cfg!(all(any(unix, windows), target_arch = "x86_64"))
+        cfg!(all(unix, target_arch = "x86_64"))
     }
 }
 
@@ -415,7 +430,13 @@ pub struct NativeProgram {
     pub(crate) loop_plan: LoopPlan,
     pub(crate) max_steps: usize,
     pub(crate) max_iterations: usize,
-    #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+    /// Synthetic inlined-instruction offsets mapped back to their call-site
+    /// bytecode offset for OSR deoptimization snapshots.
+    pub(crate) inline_offsets: BTreeMap<u32, u32>,
+    /// SSA value ids that must stay rooted when a loop header recycles float
+    /// slots, indexed by block id (`None` for blocks without a back edge).
+    pub(crate) recycle_live: Vec<Option<Box<[ValueId]>>>,
+    #[cfg(all(unix, target_arch = "x86_64"))]
     pub(crate) executable: Option<ExecutableMemory>,
 }
 
@@ -547,11 +568,11 @@ impl NativeProgram {
         match self.backend {
             BackendKind::Portable => execute_portable(self, state, values, entry_block),
             BackendKind::X86_64Native => {
-                #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+                #[cfg(all(unix, target_arch = "x86_64"))]
                 {
                     native::execute(self, state, values, entry_block)
                 }
-                #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
+                #[cfg(not(all(unix, target_arch = "x86_64")))]
                 {
                     let _ = (state, values, entry_block);
                     Err(JitError::UnsupportedPlatform(
@@ -737,7 +758,12 @@ impl NativeProgram {
                         }
                     }
                 }
-                if let Some(layout) = stack_layout.get(instruction.offset as usize) {
+                let layout_offset = self
+                    .inline_offsets
+                    .get(&instruction.offset)
+                    .copied()
+                    .unwrap_or(instruction.offset);
+                if let Some(layout) = stack_layout.get(layout_offset as usize) {
                     for value in layout {
                         require(*value, "operand stack")?;
                     }
@@ -881,10 +907,15 @@ impl NativeProgram {
                 let span = state.span_for_offset(request.offset);
                 let bindings = self.osr_bindings(&state, span)?;
                 let mut stack = Vec::new();
-                let layout = stack_layout.get(request.offset as usize).ok_or_else(|| {
+                let deopt_offset = self
+                    .inline_offsets
+                    .get(&request.offset)
+                    .copied()
+                    .unwrap_or(request.offset);
+                let layout = stack_layout.get(deopt_offset as usize).ok_or_else(|| {
                     JitError::InvalidIr(format!(
                         "deopt offset {} is outside the recorded stack layout",
-                        request.offset
+                        deopt_offset
                     ))
                 })?;
                 for value_id in layout {
@@ -904,7 +935,7 @@ impl NativeProgram {
                     .zip(state.loop_iterations.iter().copied())
                     .collect();
                 return Ok(OsrOutcome::Deoptimized(DeoptSnapshot {
-                    offset: request.offset,
+                    offset: deopt_offset,
                     reason: request.reason,
                     bindings,
                     constants: state.declared_constants(),
@@ -962,24 +993,250 @@ pub fn compile_chunk_with_backend(
 ) -> std::result::Result<NativeProgram, JitError> {
     let (mut function, stack_layout) =
         lower_block_with_calls_with_stack_layout(&chunk.main, &chunk.constants)?;
-    inline_direct_calls(&mut function, &chunk.main, &chunk.constants)?;
-    verify_function(&function)?;
-    let spans: Vec<Span> = chunk
+    let mut spans: Vec<Span> = chunk
         .main
         .code
         .iter()
         .map(|instruction| Span::new(instruction.line as usize, 1))
         .collect();
+    let mut inline_offsets = BTreeMap::new();
+    inline_direct_calls(
+        &mut function,
+        &chunk.main,
+        &chunk.constants,
+        &mut spans,
+        &mut inline_offsets,
+    )?;
+    verify_function(&function)?;
     let loop_sites = crate::bytecode::format::loop_sites(&chunk.main);
     compile_internal(
         &function,
         &chunk.constants,
         backend,
-        Some(spans),
-        Some(&chunk.main.code),
-        Some(&loop_sites),
-        Some(stack_layout),
+        CompileSource {
+            spans: Some(spans),
+            source: Some(&chunk.main.code),
+            source_sites: Some(&loop_sites),
+            stack_layout: Some(stack_layout),
+            inline_offsets,
+        },
     )
+}
+
+/// Where a top-level function declaration binds its name in the lowered IR.
+#[derive(Clone, Copy)]
+struct DeclarationSite {
+    block: BlockId,
+    store_index: usize,
+}
+
+/// Collects the paired `DEF_FUNCTION` + `STORE` declaration sites by name so
+/// direct calls can be checked against the declaration that actually executes.
+fn declaration_sites(
+    function: &IrFunction,
+    constants: &[Constant],
+) -> BTreeMap<String, Vec<DeclarationSite>> {
+    let mut sites: BTreeMap<String, Vec<DeclarationSite>> = BTreeMap::new();
+    for block in &function.blocks {
+        for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+            let IrOp::DefFunction { name, .. } = &instruction.op else {
+                continue;
+            };
+            let Some(result) = instruction.result else {
+                continue;
+            };
+            let store_index = instruction_index + 1;
+            let paired = block.instructions.get(store_index).is_some_and(|next| {
+                matches!(
+                    &next.op,
+                    IrOp::Store { name: name_const, value }
+                        if *value == result
+                            && matches!(
+                                constants.get(*name_const as usize),
+                                Some(Constant::Text(text)) if text == name
+                            )
+                )
+            });
+            if paired {
+                sites
+                    .entry(name.clone())
+                    .or_default()
+                    .push(DeclarationSite {
+                        block: block.id,
+                        store_index,
+                    });
+            }
+        }
+    }
+    sites
+}
+
+/// Block-entry and block-exit times of the dominator tree, so a declaration
+/// dominates a call site iff the declaration block's interval contains it.
+struct DominatorIntervals {
+    entry: Vec<usize>,
+    exit: Vec<usize>,
+    reachable: Vec<bool>,
+}
+
+impl DominatorIntervals {
+    fn dominates(&self, dominator: BlockId, block: BlockId) -> bool {
+        let dominator = dominator as usize;
+        let block = block as usize;
+        dominator < self.entry.len()
+            && block < self.entry.len()
+            && self.reachable[dominator]
+            && self.reachable[block]
+            && self.entry[dominator] <= self.entry[block]
+            && self.exit[block] <= self.exit[dominator]
+    }
+}
+
+/// Builds Cooper-Harvey-Kennedy dominator intervals over the function's CFG.
+fn dominator_intervals(function: &IrFunction) -> DominatorIntervals {
+    let count = function.blocks.len();
+    let mut successors = vec![Vec::new(); count];
+    let mut predecessors = vec![Vec::new(); count];
+    for block in &function.blocks {
+        let from = block.id as usize;
+        if from >= count {
+            continue;
+        }
+        let mut targets = Vec::new();
+        match &block.terminator {
+            IrTerminator::Jump(target) => targets.push(*target),
+            IrTerminator::Branch {
+                if_true, if_false, ..
+            } => {
+                targets.push(*if_true);
+                if if_false != if_true {
+                    targets.push(*if_false);
+                }
+            }
+            IrTerminator::Return(_) => {}
+        }
+        for target in targets {
+            let to = target as usize;
+            if to < count {
+                successors[from].push(to);
+                predecessors[to].push(from);
+            }
+        }
+    }
+
+    let mut visited = vec![false; count];
+    let mut postorder = Vec::with_capacity(count);
+    if count > 0 {
+        let mut dfs: Vec<(usize, usize)> = vec![(0, 0)];
+        visited[0] = true;
+        while let Some((block, next_successor)) = dfs.last_mut() {
+            let block = *block;
+            let successor = successors[block].get(*next_successor).copied();
+            if let Some(successor) = successor {
+                *next_successor += 1;
+                if !visited[successor] {
+                    visited[successor] = true;
+                    dfs.push((successor, 0));
+                }
+            } else {
+                postorder.push(block);
+                dfs.pop();
+            }
+        }
+    }
+    let mut rpo_order = postorder;
+    rpo_order.reverse();
+    let mut rpo_number = vec![usize::MAX; count];
+    for (number, &block) in rpo_order.iter().enumerate() {
+        rpo_number[block] = number;
+    }
+
+    fn intersect(
+        mut first: usize,
+        mut second: usize,
+        immediate_dominator: &[Option<usize>],
+        rpo_number: &[usize],
+    ) -> usize {
+        while first != second {
+            while rpo_number[first] > rpo_number[second] {
+                match immediate_dominator[first] {
+                    Some(parent) => first = parent,
+                    None => return first,
+                }
+            }
+            while rpo_number[second] > rpo_number[first] {
+                match immediate_dominator[second] {
+                    Some(parent) => second = parent,
+                    None => return second,
+                }
+            }
+        }
+        first
+    }
+
+    let mut immediate_dominator = vec![None; count];
+    if count > 0 {
+        immediate_dominator[0] = Some(0);
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &block in rpo_order.iter().skip(1) {
+            let mut new_dominator = None;
+            for &pred in &predecessors[block] {
+                if rpo_number[pred] == usize::MAX || immediate_dominator[pred].is_none() {
+                    continue;
+                }
+                new_dominator = Some(match new_dominator {
+                    None => pred,
+                    Some(current) => intersect(pred, current, &immediate_dominator, &rpo_number),
+                });
+            }
+            if let Some(new_dominator) = new_dominator {
+                if immediate_dominator[block] != Some(new_dominator) {
+                    immediate_dominator[block] = Some(new_dominator);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut dominator_children: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (block, dominator) in immediate_dominator.iter().enumerate().skip(1) {
+        if let Some(parent) = *dominator {
+            dominator_children[parent].push(block);
+        }
+    }
+    let mut entry = vec![0usize; count];
+    let mut exit = vec![0usize; count];
+    let mut timer = 0usize;
+    if count > 0 {
+        let mut dominator_dfs: Vec<(usize, usize)> = vec![(0, 0)];
+        entry[0] = timer;
+        timer += 1;
+        while let Some((block, next_child)) = dominator_dfs.last_mut() {
+            let block = *block;
+            let child = dominator_children[block].get(*next_child).copied();
+            if let Some(child) = child {
+                *next_child += 1;
+                entry[child] = timer;
+                timer += 1;
+                dominator_dfs.push((child, 0));
+            } else {
+                exit[block] = timer;
+                dominator_dfs.pop();
+            }
+        }
+    }
+    let mut reachable = vec![false; count];
+    for &block in &rpo_order {
+        reachable[block] = true;
+    }
+    DominatorIntervals {
+        entry,
+        exit,
+        reachable,
+    }
 }
 
 /// Inlines direct calls to small single-block pure functions at the IR level.
@@ -992,13 +1249,23 @@ fn inline_direct_calls(
     function: &mut IrFunction,
     main_block: &crate::bytecode::format::Block,
     constants: &[Constant],
+    spans: &mut Vec<Span>,
+    inline_offsets: &mut BTreeMap<u32, u32>,
 ) -> std::result::Result<(), JitError> {
+    let declarations = declaration_sites(function, constants);
+    let dominators = dominator_intervals(function);
     let mut next_value = function.value_count;
     for block_index in 0..function.blocks.len() {
+        let block_id = function.blocks[block_index].id;
         let old = std::mem::take(&mut function.blocks[block_index].instructions);
         let mut replacement = Vec::with_capacity(old.len());
-        for instruction in old {
+        for (instruction_index, instruction) in old.into_iter().enumerate() {
             let call_offset = instruction.offset;
+            let call_line = main_block
+                .code
+                .get(call_offset as usize)
+                .map(|site| site.line)
+                .unwrap_or(0);
             let call_result = instruction.result;
             let (name, args) = match &instruction.op {
                 IrOp::Call { name, args } => (*name, args.clone()),
@@ -1015,6 +1282,16 @@ fn inline_direct_calls(
                     )))
                 }
             };
+            let dominates_call = declarations.get(&callee_name).is_some_and(|sites| {
+                matches!(sites.as_slice(), [site]
+                    if dominators.dominates(site.block, block_id)
+                        && (site.block != block_id || site.store_index < instruction_index))
+            });
+            if !dominates_call {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "direct call to '{callee_name}' at offset {call_offset} is not dominated by the declaration of '{callee_name}'"
+                )));
+            }
             let Some(callee_block) = find_direct_callee(main_block, &callee_name) else {
                 return Err(JitError::UnsupportedOperation(format!(
                     "direct call to '{callee_name}' at offset {call_offset} has no inlinable declaration"
@@ -1032,16 +1309,20 @@ fn inline_direct_calls(
                     "'{callee_name}' at offset {call_offset} is not a pure inlineable function"
                 ))
             })?;
-            let inlined = inline_callee_body(
-                callee_block,
-                &callee,
-                &args,
-                call_offset,
-                call_result,
-                constants,
-                &mut next_value,
-            )
-            .ok_or_else(|| {
+            let site = InlineCallSite {
+                offset: call_offset,
+                line: call_line,
+                result: call_result,
+            };
+            let inlined = {
+                let mut emit = InlineEmitter {
+                    spans: &mut *spans,
+                    inline_offsets: &mut *inline_offsets,
+                    next_value: &mut next_value,
+                };
+                inline_callee_body(callee_block, &callee, &args, site, constants, &mut emit)
+            };
+            let inlined = inlined.ok_or_else(|| {
                 JitError::UnsupportedOperation(format!(
                     "'{callee_name}' at offset {call_offset} is not a pure inlineable function"
                 ))
@@ -1146,11 +1427,7 @@ fn ir_op_operands(op: &IrOp) -> Vec<ValueId> {
     }
 }
 
-fn value_used_outside(
-    function: &IrFunction,
-    value: ValueId,
-    skip: (usize, usize),
-) -> bool {
+fn value_used_outside(function: &IrFunction, value: ValueId, skip: (usize, usize)) -> bool {
     for (block_index, block) in function.blocks.iter().enumerate() {
         for phi in &block.phis {
             if phi.inputs.iter().any(|(_, input)| *input == value) {
@@ -1229,14 +1506,55 @@ fn find_direct_callee<'a>(
     found
 }
 
+/// Metadata for the direct call being expanded by [`inline_callee_body`].
+#[derive(Clone, Copy)]
+struct InlineCallSite {
+    offset: u32,
+    line: u32,
+    result: Option<ValueId>,
+}
+
+/// Mutable tables shared by every inlined instruction emission.
+struct InlineEmitter<'a> {
+    spans: &'a mut Vec<Span>,
+    inline_offsets: &'a mut BTreeMap<u32, u32>,
+    next_value: &'a mut u32,
+}
+
+impl InlineEmitter<'_> {
+    fn value_for(&mut self, original: ValueId, returned: ValueId, site: InlineCallSite) -> ValueId {
+        if original == returned {
+            if let Some(result) = site.result {
+                return result;
+            }
+        }
+        let fresh = *self.next_value;
+        *self.next_value += 1;
+        fresh
+    }
+
+    fn push(
+        &mut self,
+        out: &mut Vec<crate::bytecode::ir::IrInstruction>,
+        site: InlineCallSite,
+        line: u32,
+        result: Option<ValueId>,
+        op: IrOp,
+    ) {
+        let offset = self.spans.len() as u32;
+        self.spans.push(Span::new(line.max(1) as usize, 1));
+        self.inline_offsets.insert(offset, site.offset);
+        out.push(crate::bytecode::ir::IrInstruction { offset, result, op });
+    }
+}
+
 fn inline_callee_body(
     callee_block: &crate::bytecode::format::Block,
     callee: &IrFunction,
     args: &[ValueId],
-    call_offset: u32,
-    call_result: Option<ValueId>,
+    site: InlineCallSite,
     constants: &[Constant],
-    next_value: &mut u32,
+    emit: &mut InlineEmitter<'_>,
 ) -> Option<Vec<crate::bytecode::ir::IrInstruction>> {
     let block = callee.blocks.first()?;
     // Lowering anchors a block start just past a trailing `RETURN`, leaving
@@ -1264,24 +1582,17 @@ fn inline_callee_body(
     };
     let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let mut out = Vec::new();
-    let result_for = |original: ValueId, next_value: &mut u32| -> Option<ValueId> {
-        if original == returned {
-            match call_result {
-                Some(result) => Some(result),
-                None => {
-                    let fresh = *next_value;
-                    *next_value += 1;
-                    Some(fresh)
-                }
-            }
-        } else {
-            let fresh = *next_value;
-            *next_value += 1;
-            Some(fresh)
-        }
+    let line_for = |offset: u32| {
+        callee_block
+            .code
+            .get(offset as usize)
+            .map(|instruction| instruction.line)
+            .unwrap_or(site.line)
     };
+    let mut return_line = site.line;
     for instruction in &block.instructions {
         let original = instruction.result;
+        let line = line_for(instruction.offset);
         match &instruction.op {
             IrOp::Nop => {}
             IrOp::DropBinding(name) => {
@@ -1293,62 +1604,197 @@ fn inline_callee_body(
                 let argument = *args.get(index)?;
                 let result = original?;
                 map.insert(result, argument);
+                return_line = line;
             }
             IrOp::Const(index) => {
                 let result = original?;
-                let mapped = result_for(result, next_value)?;
-                out.push(crate::bytecode::ir::IrInstruction {
-                    offset: call_offset,
-                    result: Some(mapped),
-                    op: IrOp::Const(*index),
-                });
+                let mapped = emit.value_for(result, returned, site);
+                emit.push(&mut out, site, line, Some(mapped), IrOp::Const(*index));
                 map.insert(result, mapped);
+                return_line = line;
             }
-            IrOp::Binary { opcode, left, right } => {
+            IrOp::Binary {
+                opcode,
+                left,
+                right,
+            } => {
                 let result = original?;
                 let left = *map.get(left)?;
                 let right = *map.get(right)?;
-                let mapped = result_for(result, next_value)?;
-                out.push(crate::bytecode::ir::IrInstruction {
-                    offset: call_offset,
-                    result: Some(mapped),
-                    op: IrOp::Binary {
+                let mapped = emit.value_for(result, returned, site);
+                emit.push(
+                    &mut out,
+                    site,
+                    line,
+                    Some(mapped),
+                    IrOp::Binary {
                         opcode: *opcode,
                         left,
                         right,
                     },
-                });
+                );
                 map.insert(result, mapped);
+                return_line = line;
             }
             IrOp::Unary { opcode, operand } => {
                 let result = original?;
                 let operand = *map.get(operand)?;
-                let mapped = result_for(result, next_value)?;
-                out.push(crate::bytecode::ir::IrInstruction {
-                    offset: call_offset,
-                    result: Some(mapped),
-                    op: IrOp::Unary {
+                let mapped = emit.value_for(result, returned, site);
+                emit.push(
+                    &mut out,
+                    site,
+                    line,
+                    Some(mapped),
+                    IrOp::Unary {
                         opcode: *opcode,
                         operand,
                     },
-                });
+                );
                 map.insert(result, mapped);
+                return_line = line;
             }
             IrOp::Pop(_) => {}
             _ => return None,
         }
     }
     let mapped_return = *map.get(&returned)?;
-    if let Some(expected) = call_result {
+    if let Some(expected) = site.result {
         if mapped_return != expected {
-            out.push(crate::bytecode::ir::IrInstruction {
-                offset: call_offset,
-                result: Some(expected),
-                op: IrOp::Copy(mapped_return),
-            });
+            emit.push(
+                &mut out,
+                site,
+                return_line,
+                Some(expected),
+                IrOp::Copy(mapped_return),
+            );
         }
     }
     Some(out)
+}
+
+/// Computes the SSA values that must stay rooted when each loop header
+/// recycles unboxed float slots.
+///
+/// A float slot is only reused after every variable binding, every live SSA
+/// value, and the constant pool have been scanned for tags that still point at
+/// it. Only blocks that are the target of a back edge (loop headers) need a
+/// live set: executing a loop is the only way a run can allocate an unbounded
+/// number of float values.
+fn compute_recycle_live_sets(function: &IrFunction) -> Vec<Option<Box<[ValueId]>>> {
+    let block_count = function.blocks.len();
+    let mut loop_headers = BTreeSet::new();
+    for block in &function.blocks {
+        let mut mark_edge = |target: BlockId| {
+            if target <= block.id && (target as usize) < block_count {
+                loop_headers.insert(target);
+            }
+        };
+        match &block.terminator {
+            IrTerminator::Jump(target) => mark_edge(*target),
+            IrTerminator::Branch {
+                if_true, if_false, ..
+            } => {
+                mark_edge(*if_true);
+                mark_edge(*if_false);
+            }
+            IrTerminator::Return(_) => {}
+        }
+    }
+    if loop_headers.is_empty() {
+        return vec![None; block_count];
+    }
+
+    let mut defs: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); block_count];
+    let mut upward_uses: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); block_count];
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            defs[block_index].insert(phi.result);
+        }
+        for instruction in &block.instructions {
+            for operand in ir_op_operands(&instruction.op) {
+                if !defs[block_index].contains(&operand) {
+                    upward_uses[block_index].insert(operand);
+                }
+            }
+            if let Some(result) = instruction.result {
+                defs[block_index].insert(result);
+            }
+        }
+        match &block.terminator {
+            IrTerminator::Jump(_) => {}
+            IrTerminator::Branch { condition, .. } => {
+                if !defs[block_index].contains(condition) {
+                    upward_uses[block_index].insert(*condition);
+                }
+            }
+            IrTerminator::Return(Some(value)) => {
+                if !defs[block_index].contains(value) {
+                    upward_uses[block_index].insert(*value);
+                }
+            }
+            IrTerminator::Return(None) => {}
+        }
+    }
+
+    let mut live_in: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); block_count];
+    loop {
+        let mut changed = false;
+        for block_index in (0..block_count).rev() {
+            let block = &function.blocks[block_index];
+            let mut live_out: BTreeSet<ValueId> = BTreeSet::new();
+            let add_successor = |target: BlockId, live_out: &mut BTreeSet<ValueId>| {
+                if let Some(succ) = function.blocks.get(target as usize) {
+                    if let Some(succ_live) = live_in.get(target as usize) {
+                        live_out.extend(succ_live.iter().copied());
+                    }
+                    for phi in &succ.phis {
+                        if let Some((_, input)) =
+                            phi.inputs.iter().find(|(pred, _)| *pred == block.id)
+                        {
+                            live_out.insert(*input);
+                        }
+                    }
+                }
+            };
+            match &block.terminator {
+                IrTerminator::Jump(target) => add_successor(*target, &mut live_out),
+                IrTerminator::Branch {
+                    if_true, if_false, ..
+                } => {
+                    add_successor(*if_true, &mut live_out);
+                    add_successor(*if_false, &mut live_out);
+                }
+                IrTerminator::Return(_) => {}
+            }
+            let mut new_live = upward_uses[block_index].clone();
+            for value in live_out {
+                if !defs[block_index].contains(&value) {
+                    new_live.insert(value);
+                }
+            }
+            if new_live != live_in[block_index] {
+                live_in[block_index] = new_live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut result: Vec<Option<Box<[ValueId]>>> = vec![None; block_count];
+    for header in loop_headers {
+        let block = &function.blocks[header as usize];
+        let mut live = live_in[header as usize].clone();
+        // Phi results are already installed in the value table when the
+        // header is entered, so they are roots even though they are defs of
+        // the header block.
+        for phi in &block.phis {
+            live.insert(phi.result);
+        }
+        result[header as usize] = Some(live.into_iter().collect::<Vec<_>>().into_boxed_slice());
+    }
+    result
 }
 
 /// Compiles one bytecode block with the default backend for this target,
@@ -1366,21 +1812,32 @@ pub fn compile_block_with_backend(
     constants: &[Constant],
     backend: BackendKind,
 ) -> std::result::Result<NativeProgram, JitError> {
-    let (function, stack_layout) = lower_block_with_stack_layout(block, constants)?;
-    let spans: Vec<Span> = block
+    let (mut function, stack_layout) = lower_block_with_calls_with_stack_layout(block, constants)?;
+    let mut spans: Vec<Span> = block
         .code
         .iter()
         .map(|instruction| Span::new(instruction.line as usize, 1))
         .collect();
+    let mut inline_offsets = BTreeMap::new();
+    inline_direct_calls(
+        &mut function,
+        block,
+        constants,
+        &mut spans,
+        &mut inline_offsets,
+    )?;
     let loop_sites = crate::bytecode::format::loop_sites(block);
     compile_internal(
         &function,
         constants,
         backend,
-        Some(spans),
-        Some(&block.code),
-        Some(&loop_sites),
-        Some(stack_layout),
+        CompileSource {
+            spans: Some(spans),
+            source: Some(&block.code),
+            source_sites: Some(&loop_sites),
+            stack_layout: Some(stack_layout),
+            inline_offsets,
+        },
     )
 }
 
@@ -1405,24 +1862,70 @@ fn default_backend() -> BackendKind {
 }
 
 /// Compiles a verified IR function with an explicitly selected backend.
+///
+/// The direct-call inliner only runs for source-backed lowering through
+/// [`compile_block`] / [`compile_chunk_with_backend`]. A hand-built IR function
+/// that still contains [`IrOp::Call`] is rejected here rather than reaching the
+/// backend without having gone through inlining.
 pub fn compile_function_with_backend(
     function: &IrFunction,
     constants: &[Constant],
     backend: BackendKind,
 ) -> std::result::Result<NativeProgram, JitError> {
-    compile_internal(function, constants, backend, None, None, None, None)
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            if matches!(instruction.op, IrOp::Call { .. }) {
+                return Err(JitError::UnsupportedOperation(
+                    "lower through compile_block/compile_chunk for call inlining".to_string(),
+                ));
+            }
+        }
+    }
+    compile_internal(function, constants, backend, CompileSource::none())
+}
+
+/// Source-level metadata attached to a compiled function when it comes from a
+/// lowered bytecode block rather than a hand-built IR function.
+struct CompileSource<'a> {
+    spans: Option<Vec<Span>>,
+    source: Option<&'a [Instruction]>,
+    source_sites: Option<&'a [LoopSite]>,
+    stack_layout: Option<Vec<Vec<ValueId>>>,
+    inline_offsets: BTreeMap<u32, u32>,
+}
+
+impl CompileSource<'_> {
+    fn none() -> Self {
+        Self {
+            spans: None,
+            source: None,
+            source_sites: None,
+            stack_layout: None,
+            inline_offsets: BTreeMap::new(),
+        }
+    }
 }
 
 fn compile_internal(
     function: &IrFunction,
     constants: &[Constant],
     backend: BackendKind,
-    spans: Option<Vec<Span>>,
-    source: Option<&[Instruction]>,
-    source_sites: Option<&[LoopSite]>,
-    stack_layout: Option<Vec<Vec<ValueId>>>,
+    meta: CompileSource<'_>,
 ) -> std::result::Result<NativeProgram, JitError> {
+    if backend == BackendKind::X86_64Native && !BackendKind::native_supported() {
+        return Err(JitError::UnsupportedPlatform(
+            "native x86-64 code is only enabled on unix x86-64 targets".to_string(),
+        ));
+    }
+    let CompileSource {
+        spans,
+        source,
+        source_sites,
+        stack_layout,
+        inline_offsets,
+    } = meta;
     let prepared = prepare(function, constants, source, source_sites)?;
+    let recycle_live = compute_recycle_live_sets(function);
     let max_steps = crate::interpreter::resolve_max_steps();
     let max_iterations = crate::interpreter::resolve_max_iterations();
     match backend {
@@ -1441,13 +1944,16 @@ fn compile_internal(
             loop_plan: prepared.loop_plan,
             max_steps,
             max_iterations,
-            #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+            inline_offsets,
+            recycle_live,
+            #[cfg(all(unix, target_arch = "x86_64"))]
             executable: None,
         }),
         BackendKind::X86_64Native => {
-            #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+            #[cfg(all(unix, target_arch = "x86_64"))]
             {
-                let (machine_code, executable) = native::compile(function, constants, &prepared)?;
+                let (machine_code, executable) =
+                    native::compile(function, constants, &prepared, &recycle_live)?;
                 Ok(NativeProgram {
                     function: function.clone(),
                     constants: constants.to_vec(),
@@ -1463,12 +1969,14 @@ fn compile_internal(
                     loop_plan: prepared.loop_plan,
                     max_steps,
                     max_iterations,
+                    inline_offsets,
+                    recycle_live,
                     executable: Some(executable),
                 })
             }
-            #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
+            #[cfg(not(all(unix, target_arch = "x86_64")))]
             {
-                let _ = prepared;
+                let _ = (prepared, recycle_live, inline_offsets);
                 Err(JitError::UnsupportedPlatform(
                     "native x86-64 code is not available on this target".to_string(),
                 ))
@@ -2083,6 +2591,14 @@ fn inline_int(tag: i64) -> Option<i64> {
     (tag & TAG_INT != 0).then_some(tag >> 1)
 }
 
+fn encode_bool(value: bool) -> i64 {
+    (i64::from(value) << 3) | TAG_BOOL
+}
+
+fn decode_bool(tag: i64) -> Option<bool> {
+    (tag & TAG_FLOAT_MASK == TAG_BOOL).then_some((tag >> 3) != 0)
+}
+
 /// Decodes an inline integer or an unboxed float tag into an `f64`.
 ///
 /// Returns `None` for any non-number tag and for a malformed float slot, so
@@ -2128,6 +2644,15 @@ struct RuntimeState {
     float_count: i64,
     /// Hard slot cap for unboxed floats, matching the boxed-value limit.
     float_limit: i64,
+    /// First dynamic (non-constant) float slot; slot recycling never frees
+    /// the constant prefix below this index.
+    float_base: i64,
+    /// Number of slots available on the recycled float free stack.
+    float_free_len: i64,
+    /// Base pointer of the fixed-size recycled float slot stack.
+    float_free_data: *mut i64,
+    /// Dynamic float-slot count at which a loop header should attempt recycle.
+    float_recycle_at: i64,
     error: Option<Error>,
     trap: Option<TrapKind>,
     output: Vec<String>,
@@ -2148,6 +2673,15 @@ struct RuntimeState {
     spans: Option<Vec<Span>>,
     osr_mode: bool,
     deopt: Option<DeoptRequest>,
+    /// Backing storage for the recycled float slot stack (preallocated so
+    /// `float_free_data` stays valid for the whole run).
+    float_free_slots: Vec<i64>,
+    /// Generation-mark bitmap used to find live float slots during recycling.
+    float_mark: Vec<u32>,
+    float_generation: u32,
+    /// Number of SSA value slots in the values table (bound for recycling
+    /// root scans).
+    value_capacity: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2158,9 +2692,34 @@ struct DeoptRequest {
 
 impl RuntimeState {
     fn from_program(program: &NativeProgram) -> std::result::Result<Self, JitError> {
-        let float_values = vec![0.0f64; MAX_NATIVE_FLOATS];
-        let float_data = float_values.as_ptr() as *mut f64;
-        let reserved_constants = program.constants.len().min(MAX_NATIVE_FLOATS);
+        let float_const_slots =
+            program
+                .constants
+                .iter()
+                .enumerate()
+                .fold(0usize, |slots, (index, constant)| {
+                    if let Constant::Number(number) = constant {
+                        if index < MAX_NATIVE_FLOATS
+                            && number.is_finite()
+                            && exact_tag_int(*number).is_none()
+                        {
+                            return slots.max(index + 1);
+                        }
+                    }
+                    slots
+                });
+        let initial_float_capacity = if float_const_slots == 0 {
+            0
+        } else {
+            float_const_slots
+                .saturating_add(FLOAT_SLOT_RESERVE)
+                .min(MAX_NATIVE_FLOATS)
+        };
+        let mut float_values = vec![0.0f64; initial_float_capacity];
+        let float_data = float_values.as_mut_ptr();
+        let mut float_free_slots = vec![0i64; initial_float_capacity];
+        let float_free_data = float_free_slots.as_mut_ptr();
+        let float_mark = vec![0u32; initial_float_capacity];
         let mut state = Self {
             error_flag: 0,
             int_fast_path_hits: 0,
@@ -2168,8 +2727,13 @@ impl RuntimeState {
             float_fast_path_hits: 0,
             runtime_calls: 0,
             float_data,
-            float_count: reserved_constants as i64,
-            float_limit: MAX_NATIVE_FLOATS as i64,
+            float_count: float_const_slots as i64,
+            float_limit: initial_float_capacity as i64,
+            float_base: float_const_slots as i64,
+            float_free_len: 0,
+            float_free_data,
+            float_recycle_at: (float_const_slots as i64 + FLOAT_RECYCLE_BATCH)
+                .min(MAX_NATIVE_FLOATS as i64),
             error: None,
             trap: None,
             output: Vec::new(),
@@ -2195,6 +2759,10 @@ impl RuntimeState {
             spans: program.spans.clone(),
             osr_mode: false,
             deopt: None,
+            float_free_slots,
+            float_mark,
+            float_generation: 0,
+            value_capacity: program.function.value_count as usize,
         };
         let constant_span = state.span_for_offset(0);
         for (index, constant) in program.constants.iter().enumerate() {
@@ -2271,6 +2839,7 @@ impl RuntimeState {
     fn tag_value_at(&mut self, value: Value, span: Span) -> i64 {
         match value.kind() {
             ValueKind::Nothing => return TAG_NOTHING,
+            ValueKind::YesNo(flag) => return encode_bool(*flag),
             ValueKind::Number(number) => {
                 let number = *number;
                 if let Some(integer) = exact_tag_int(number) {
@@ -2295,28 +2864,144 @@ impl RuntimeState {
         pointer
     }
 
-    /// Reserves the next monotonic unboxed `f64` slot and returns its tag.
+    /// Grows the unboxed float tables lazily up to [`MAX_NATIVE_FLOATS`] and
+    /// refreshes the pointers read by generated SSE code.
+    fn ensure_float_capacity(&mut self, needed: usize) -> bool {
+        if needed > MAX_NATIVE_FLOATS {
+            return false;
+        }
+        if needed <= self.float_values.len() {
+            return true;
+        }
+        let current = self.float_values.len();
+        let target = current
+            .saturating_mul(2)
+            .max(needed)
+            .clamp(FLOAT_SLOT_RESERVE, MAX_NATIVE_FLOATS);
+        if target < needed {
+            return false;
+        }
+        self.float_values.resize(target, 0.0);
+        self.float_free_slots.resize(target, 0);
+        self.float_mark.resize(target, 0);
+        self.float_data = self.float_values.as_mut_ptr();
+        self.float_free_data = self.float_free_slots.as_mut_ptr();
+        self.float_limit = target as i64;
+        true
+    }
+
+    /// Reserves an unboxed `f64` slot and returns its tag.
     ///
-    /// Slots are never reused within one run: a value stored in several
-    /// variables (or across loop iterations) keeps its own immutable slot just
-    /// as a boxed value would. The monotonic table is bounded by
-    /// [`MAX_NATIVE_FLOATS`] and reports the same limit failure as heap boxes.
+    /// Loop headers recycle slots that are no longer reachable from variable
+    /// bindings, live SSA values, or the constant pool, so a long-running loop
+    /// reuses a small bounded number of slots instead of growing to the hard
+    /// [`MAX_NATIVE_FLOATS`] cap. A run that genuinely keeps more than the cap
+    /// live at once reports a float-slot limit failure.
     fn allocate_float(&mut self, number: f64, span: Span) -> i64 {
-        let index = self.float_count;
-        let limit = self.float_limit;
-        if index < 0
-            || index >= limit
-            || index as usize >= self.float_values.len()
-        {
+        let index = if self.float_free_len > 0 {
+            let position = (self.float_free_len - 1) as usize;
+            let slot = self.float_free_slots.get(position).copied().unwrap_or(-1);
+            self.float_free_len -= 1;
+            slot
+        } else {
+            let index = self.float_count;
+            if index < 0 || index as usize >= MAX_NATIVE_FLOATS {
+                self.set_error(Error::Limit(
+                    format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
+                    span,
+                ));
+                return TAG_NOTHING;
+            }
+            if !self.ensure_float_capacity(index as usize + 1) {
+                self.set_error(Error::Limit(
+                    format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
+                    span,
+                ));
+                return TAG_NOTHING;
+            }
+            self.float_count = index + 1;
+            index
+        };
+        if index < 0 || index as usize >= self.float_values.len() {
             self.set_error(Error::Limit(
-                format!("Native boxed-value limit of {MAX_NATIVE_BOXES} reached"),
+                format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
                 span,
             ));
             return TAG_NOTHING;
         }
         self.float_values[index as usize] = number;
-        self.float_count = index + 1;
         (index << 3) | TAG_FLOAT
+    }
+
+    /// Whether a loop header should rebuild the float free stack now.
+    ///
+    /// Recycling is deferred while the free stack still has reusable slots and
+    /// until the dynamic slot count has grown past the next watermark, instead
+    /// of rescanning every binding and live SSA value on every loop turn.
+    fn should_recycle_float_slots(&self) -> bool {
+        self.float_count > self.float_base
+            && self.float_free_len == 0
+            && self.float_count >= self.float_recycle_at
+    }
+
+    fn maybe_recycle_float_slots(&mut self, values: &[i64], live: &[u32]) {
+        if self.should_recycle_float_slots() {
+            self.recycle_float_slots(values, live);
+        }
+    }
+
+    /// Rebuilds the float free stack from slots no longer referenced by a
+    /// variable binding, a live SSA value, or the constant pool.
+    fn recycle_float_slots(&mut self, values: &[i64], live: &[u32]) {
+        if self.float_count <= self.float_base {
+            return;
+        }
+        let generation = self.float_generation.wrapping_add(1);
+        let generation = if generation == 0 {
+            self.float_mark.fill(0);
+            1
+        } else {
+            generation
+        };
+        self.float_generation = generation;
+        let mark_len = self.float_mark.len().min(self.float_values.len());
+        fn mark_tag(mark: &mut [u32], tag: i64, generation: u32) {
+            if tag & TAG_FLOAT_MASK == TAG_FLOAT {
+                let slot = (tag >> 3) as usize;
+                if slot < mark.len() {
+                    mark[slot] = generation;
+                }
+            }
+        }
+        for &tag in &self.constants {
+            mark_tag(&mut self.float_mark, tag, generation);
+        }
+        for &tag in &self.var_values {
+            mark_tag(&mut self.float_mark, tag, generation);
+        }
+        for &value_id in live {
+            if let Some(&tag) = values.get(value_id as usize) {
+                mark_tag(&mut self.float_mark, tag, generation);
+            }
+        }
+        let base = self.float_base.max(0) as usize;
+        let count = (self.float_count.max(0) as usize).min(mark_len);
+        let mut free_len = 0usize;
+        if base < count {
+            for slot in base..count {
+                if self.float_mark[slot] != generation {
+                    if let Some(target) = self.float_free_slots.get_mut(free_len) {
+                        *target = slot as i64;
+                        free_len += 1;
+                    }
+                }
+            }
+        }
+        self.float_free_len = free_len as i64;
+        self.float_recycle_at = self
+            .float_count
+            .saturating_add(FLOAT_RECYCLE_BATCH)
+            .min(MAX_NATIVE_FLOATS as i64);
     }
 
     fn float_at(&self, tag: i64, span: Span) -> RedblueResult<f64> {
@@ -2344,6 +3029,9 @@ impl RuntimeState {
         }
         if tag & TAG_FLOAT_MASK == TAG_FLOAT {
             return Ok(Value::Number(self.float_at(tag, span)?));
+        }
+        if let Some(flag) = decode_bool(tag) {
+            return Ok(Value::YesNo(flag));
         }
         let pointer = tag as *const Value;
         if pointer.is_null() {
@@ -2434,6 +3122,9 @@ fn unary_runtime(state: &mut RuntimeState, op_id: u32, operand: i64, span: Span)
 }
 
 fn truthy_runtime(state: &mut RuntimeState, value: i64, span: Span) -> i64 {
+    if let Some(flag) = decode_bool(value) {
+        return i64::from(flag);
+    }
     match state.decode_value(value, span) {
         Ok(value) => i64::from(value.is_truthy()),
         Err(error) => {
@@ -2590,10 +3281,9 @@ fn portable_binary(
             state.request_deopt(offset, reason);
             return 0;
         }
-        if let (Some(left_number), Some(right_number)) = (
-            numeric_tag_f64(state, left),
-            numeric_tag_f64(state, right),
-        ) {
+        if let (Some(left_number), Some(right_number)) =
+            (numeric_tag_f64(state, left), numeric_tag_f64(state, right))
+        {
             let result = match op_id {
                 0 => left_number + right_number,
                 1 => left_number - right_number,
@@ -2678,6 +3368,13 @@ fn execute_portable(
         let block: &IrBlock = function.blocks.get(current_block as usize).ok_or_else(|| {
             JitError::InvalidIr(format!("execution jumped to missing block {current_block}"))
         })?;
+        if let Some(live) = program
+            .recycle_live
+            .get(current_block as usize)
+            .and_then(|entry| entry.as_deref())
+        {
+            state.maybe_recycle_float_slots(values, live);
+        }
         if let Some(&loop_index) = program.loop_plan.entry_turns.get(&current_block) {
             let span = state.span_for_offset(block.offset);
             loop_turn_runtime(state, loop_index as u32, span);
@@ -2788,8 +3485,7 @@ fn execute_portable(
                 }
                 IrOp::Call { .. } => {
                     return Err(JitError::UnsupportedOperation(
-                        "a direct CALL reached the portable evaluator without inlining"
-                            .to_string(),
+                        "a direct CALL reached the portable evaluator without inlining".to_string(),
                     ));
                 }
                 IrOp::Say(value) => {
@@ -2893,7 +3589,7 @@ fn name_slot(
 // x86-64 native emitter, executable page, and C-ABI trampolines
 // ---------------------------------------------------------------------------
 
-#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+#[cfg(all(unix, target_arch = "x86_64"))]
 mod native {
     use super::*;
     use std::ffi::c_void;
@@ -2907,13 +3603,15 @@ mod native {
     const OFF_FLOAT_DATA: i32 = 40;
     const OFF_FLOAT_COUNT: i32 = 48;
     const OFF_FLOAT_LIMIT: i32 = 56;
+    const OFF_FLOAT_BASE: i32 = 64;
+    const OFF_FLOAT_FREE_LEN: i32 = 72;
+    const OFF_FLOAT_FREE_DATA: i32 = 80;
+    const OFF_FLOAT_RECYCLE_AT: i32 = 88;
 
     const RAX: u8 = 0;
     const RCX: u8 = 1;
     const RDX: u8 = 2;
     const RBX: u8 = 3;
-    #[cfg(windows)]
-    const RSP: u8 = 4;
     const RSI: u8 = 6;
     const RDI: u8 = 7;
     const R8: u8 = 8;
@@ -2927,30 +3625,16 @@ mod native {
     const XMM1: u8 = 1;
 
     /// First four integer argument registers of the platform C ABI.
-    #[cfg(not(windows))]
     const ARG0: u8 = RDI;
-    #[cfg(not(windows))]
     const ARG1: u8 = RSI;
-    #[cfg(not(windows))]
     const ARG2: u8 = RDX;
-    #[cfg(not(windows))]
     const ARG3: u8 = RCX;
-
-    #[cfg(windows)]
-    const ARG0: u8 = RCX;
-    #[cfg(windows)]
-    const ARG1: u8 = RDX;
-    #[cfg(windows)]
-    const ARG2: u8 = R8;
-    #[cfg(windows)]
-    const ARG3: u8 = R9;
 
     pub(crate) struct ExecutableMemory {
         ptr: *mut u8,
         mapped_len: usize,
     }
 
-    #[cfg(not(windows))]
     impl ExecutableMemory {
         fn new(code: &[u8]) -> std::result::Result<Self, JitError> {
             if code.is_empty() {
@@ -3034,114 +3718,7 @@ mod native {
         }
     }
 
-    #[cfg(windows)]
-    mod winapi {
-        use std::ffi::c_void;
-
-        pub const MEM_COMMIT: u32 = 0x1000;
-        pub const MEM_RESERVE: u32 = 0x2000;
-        pub const MEM_RELEASE: u32 = 0x8000;
-        pub const PAGE_READWRITE: u32 = 0x04;
-        pub const PAGE_EXECUTE_READ: u32 = 0x20;
-
-        extern "system" {
-            pub fn VirtualAlloc(
-                address: *mut c_void,
-                size: usize,
-                allocation_type: u32,
-                protect: u32,
-            ) -> *mut c_void;
-            pub fn VirtualProtect(
-                address: *mut c_void,
-                size: usize,
-                new_protect: u32,
-                old_protect: *mut u32,
-            ) -> i32;
-            pub fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
-        }
-    }
-
-    #[cfg(windows)]
-    impl ExecutableMemory {
-        fn new(code: &[u8]) -> std::result::Result<Self, JitError> {
-            if code.is_empty() {
-                return Err(JitError::Memory(
-                    "refusing to map an empty executable page".to_string(),
-                ));
-            }
-            // SAFETY: VirtualAlloc reserves and commits a fresh read/write
-            // page range owned by this value and released in Drop.
-            let ptr = unsafe {
-                winapi::VirtualAlloc(
-                    ptr::null_mut(),
-                    code.len(),
-                    winapi::MEM_COMMIT | winapi::MEM_RESERVE,
-                    winapi::PAGE_READWRITE,
-                )
-            };
-            if ptr.is_null() {
-                return Err(JitError::Memory(
-                    "VirtualAlloc failed for the native code page".to_string(),
-                ));
-            }
-            // SAFETY: `ptr` is a fresh mapping of at least `code.len()` bytes,
-            // and `code` is a live immutable slice.
-            unsafe {
-                ptr::copy_nonoverlapping(code.as_ptr(), ptr as *mut u8, code.len());
-            }
-            let mut old_protect = 0u32;
-            // W^X: remove write permission after copying the emitted bytes.
-            let protected = unsafe {
-                winapi::VirtualProtect(
-                    ptr,
-                    code.len(),
-                    winapi::PAGE_EXECUTE_READ,
-                    &mut old_protect,
-                )
-            };
-            if protected == 0 {
-                unsafe {
-                    winapi::VirtualFree(ptr, 0, winapi::MEM_RELEASE);
-                }
-                return Err(JitError::Memory(
-                    "VirtualProtect failed making the native code page executable".to_string(),
-                ));
-            }
-            Ok(Self {
-                ptr: ptr as *mut u8,
-                mapped_len: code.len(),
-            })
-        }
-
-        fn function(&self) -> JitFn {
-            // SAFETY: the page holds the emitted function for this ABI; it is
-            // read/execute-only and outlives the returned function pointer
-            // because `NativeProgram` owns this mapping.
-            unsafe { std::mem::transmute::<*mut u8, JitFn>(self.ptr) }
-        }
-    }
-
-    #[cfg(not(windows))]
     impl Drop for ExecutableMemory {
-        fn drop(&mut self) {
-            if !self.ptr.is_null() && self.mapped_len > 0 {
-                unsafe {
-                    libc::munmap(self.ptr as *mut c_void, self.mapped_len);
-                }
-            }
-        }
-    }
-
-    #[cfg(windows)]
-    impl Drop for ExecutableMemory {
-        fn drop(&mut self) {
-            if !self.ptr.is_null() && self.mapped_len > 0 {
-                unsafe {
-                    winapi::VirtualFree(self.ptr as *mut c_void, 0, winapi::MEM_RELEASE);
-                }
-            }
-        }
-    }
 
     type JitFn =
         unsafe extern "C" fn(*mut i64, *mut i64, *const i64, *mut RuntimeState, i64) -> i64;
@@ -3272,6 +3849,28 @@ mod native {
         // invoked with; no Rust reference aliases it across the call.
         let state = unsafe { &mut *ctx };
         loop_reset_runtime(state, loop_index)
+    }
+
+    extern "C" fn rt_recycle(
+        values: *mut i64,
+        live: *const u32,
+        live_len: usize,
+        ctx: *mut RuntimeState,
+    ) -> i64 {
+        if ctx.is_null() || values.is_null() || (live.is_null() && live_len != 0) {
+            return 0;
+        }
+        // SAFETY: generated code passes the live values table and a static
+        // list of value ids produced by liveness analysis for this program.
+        let state = unsafe { &mut *ctx };
+        let values = unsafe { std::slice::from_raw_parts(values, state.value_capacity) };
+        let live = if live_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(live, live_len) }
+        };
+        state.maybe_recycle_float_slots(values, live);
+        0
     }
 
     extern "C" fn rt_return_offset(offset: u32, ctx: *mut RuntimeState) -> i64 {
@@ -3495,9 +4094,8 @@ mod native {
         }
 
         fn rex_rb(reg_field: u8, rm_field: u8) -> Option<u8> {
-            let rex = 0x40
-                | if reg_field >= 8 { 0x04 } else { 0 }
-                | if rm_field >= 8 { 0x01 } else { 0 };
+            let rex =
+                0x40 | if reg_field >= 8 { 0x04 } else { 0 } | if rm_field >= 8 { 0x01 } else { 0 };
             Some(rex).filter(|byte| *byte != 0x40)
         }
 
@@ -3610,40 +4208,6 @@ mod native {
             self.call_r11();
         }
 
-        #[cfg(windows)]
-        fn mov_rm_rsp(&mut self, reg: u8, displacement: i32) {
-            self.push(Self::rex_w(reg, RSP));
-            self.push(0x8B);
-            self.push(0x80 | ((reg & 7) << 3) | 0x04);
-            self.push(0x24);
-            self.push_i32(displacement);
-        }
-
-        #[cfg(windows)]
-        fn mov_mr_rsp(&mut self, displacement: i32, reg: u8) {
-            self.push(Self::rex_w(reg, RSP));
-            self.push(0x89);
-            self.push(0x80 | ((reg & 7) << 3) | 0x04);
-            self.push(0x24);
-            self.push_i32(displacement);
-        }
-
-        #[cfg(windows)]
-        fn sub_rsp_imm8(&mut self, immediate: u8) {
-            self.push(0x48);
-            self.push(0x83);
-            self.push(0xEC);
-            self.push(immediate);
-        }
-
-        #[cfg(windows)]
-        fn add_rsp_imm8(&mut self, immediate: u8) {
-            self.push(0x48);
-            self.push(0x83);
-            self.push(0xC4);
-            self.push(immediate);
-        }
-
         /// Places an immediate in ABI argument slot `index` (0-4).
         fn mov_arg_ri(&mut self, index: u8, immediate: i64) {
             match index {
@@ -3651,15 +4215,7 @@ mod native {
                 1 => self.mov_ri(ARG1, immediate),
                 2 => self.mov_ri(ARG2, immediate),
                 3 => self.mov_ri(ARG3, immediate),
-                4 => {
-                    #[cfg(not(windows))]
-                    self.mov_ri(R8, immediate);
-                    #[cfg(windows)]
-                    {
-                        self.mov_ri(R10, immediate);
-                        self.mov_mr_rsp(32, R10);
-                    }
-                }
+                4 => self.mov_ri(R8, immediate),
                 _ => unreachable!(),
             }
         }
@@ -3671,15 +4227,7 @@ mod native {
                 1 => self.mov_rr(ARG1, source),
                 2 => self.mov_rr(ARG2, source),
                 3 => self.mov_rr(ARG3, source),
-                4 => {
-                    #[cfg(not(windows))]
-                    self.mov_rr(R8, source);
-                    #[cfg(windows)]
-                    {
-                        self.mov_rr(R10, source);
-                        self.mov_mr_rsp(32, R10);
-                    }
-                }
+                4 => self.mov_rr(R8, source),
                 _ => unreachable!(),
             }
         }
@@ -3691,15 +4239,7 @@ mod native {
                 1 => self.mov_rm(base, displacement, ARG1),
                 2 => self.mov_rm(base, displacement, ARG2),
                 3 => self.mov_rm(base, displacement, ARG3),
-                4 => {
-                    #[cfg(not(windows))]
-                    self.mov_rm(base, displacement, R8);
-                    #[cfg(windows)]
-                    {
-                        self.mov_rm(base, displacement, R10);
-                        self.mov_mr_rsp(32, R10);
-                    }
-                }
+                4 => self.mov_rm(base, displacement, R8),
                 _ => unreachable!(),
             }
         }
@@ -3734,6 +4274,7 @@ mod native {
         function: &IrFunction,
         constants: &[Constant],
         prepared: &Prepared,
+        recycle_live: &[Option<Box<[ValueId]>>],
     ) -> std::result::Result<(Vec<u8>, ExecutableMemory), JitError> {
         let mut emitter = Emitter::new();
         let block_labels: Vec<usize> = (0..function.blocks.len())
@@ -3744,39 +4285,16 @@ mod native {
 
         // Prologue: preserve callee-saved registers and bind the ABI pointers:
         // rbx=values, r13=vars, r14=constants, r15=RuntimeState.
-        #[cfg(not(windows))]
-        {
-            emitter.push(0x55); // push rbp
-            emitter.push(0x53); // push rbx
-            emitter.push_slice(&[0x41, 0x55]); // push r13
-            emitter.push_slice(&[0x41, 0x56]); // push r14
-            emitter.push_slice(&[0x41, 0x57]); // push r15
-            emitter.mov_rr(RBX, RDI);
-            emitter.mov_rr(R13, RSI);
-            emitter.mov_rr(R14, RDX);
-            emitter.mov_rr(R15, RCX);
-            emitter.mov_rr(RAX, R8);
-        }
-        #[cfg(windows)]
-        {
-            // Win64 passes values/vars/constants/state in rcx, rdx, r8, r9 and
-            // the fifth argument on the stack at [rsp+40] on entry. rdi/rsi
-            // are callee-saved on Windows and are saved because generated code
-            // uses them as scratch registers.
-            emitter.mov_rm_rsp(RAX, 40);
-            emitter.push(0x55); // push rbp
-            emitter.push(0x53); // push rbx
-            emitter.push(0x56); // push rsi
-            emitter.push(0x57); // push rdi
-            emitter.push_slice(&[0x41, 0x55]); // push r13
-            emitter.push_slice(&[0x41, 0x56]); // push r14
-            emitter.push_slice(&[0x41, 0x57]); // push r15
-            emitter.sub_rsp_imm8(32); // reserve Win64 shadow space
-            emitter.mov_rr(RBX, RCX);
-            emitter.mov_rr(R13, RDX);
-            emitter.mov_rr(R14, R8);
-            emitter.mov_rr(R15, R9);
-        }
+        emitter.push(0x55); // push rbp
+        emitter.push(0x53); // push rbx
+        emitter.push_slice(&[0x41, 0x55]); // push r13
+        emitter.push_slice(&[0x41, 0x56]); // push r14
+        emitter.push_slice(&[0x41, 0x57]); // push r15
+        emitter.mov_rr(RBX, RDI);
+        emitter.mov_rr(R13, RSI);
+        emitter.mov_rr(R14, RDX);
+        emitter.mov_rr(R15, RCX);
+        emitter.mov_rr(RAX, R8);
 
         // OSR entry: the fifth ABI argument selects the basic block to enter.
         // Normal execution passes 0 and falls through to block 0.
@@ -3788,6 +4306,25 @@ mod native {
 
         for (index, block) in function.blocks.iter().enumerate() {
             emitter.bind(block_labels[index]);
+            if let Some(live) = recycle_live.get(index).and_then(|entry| entry.as_deref()) {
+                let skip_recycle = emitter.new_label();
+                emitter.mov_rm(R15, OFF_FLOAT_COUNT, RDX);
+                emitter.mov_rm(R15, OFF_FLOAT_BASE, RSI);
+                emitter.cmp_rr(RDX, RSI);
+                emitter.jcc_label(0x8E, skip_recycle); // jle: no dynamic floats
+                emitter.mov_rm(R15, OFF_FLOAT_FREE_LEN, RSI);
+                emitter.test_rr(RSI, RSI);
+                emitter.jcc_label(0x85, skip_recycle); // jnz: free slots remain
+                emitter.mov_rm(R15, OFF_FLOAT_RECYCLE_AT, RSI);
+                emitter.cmp_rr(RDX, RSI);
+                emitter.jcc_label(0x8C, skip_recycle); // jl: below watermark
+                emitter.mov_arg_rr(0, RBX);
+                emitter.mov_arg_ri(1, live.as_ptr() as usize as i64);
+                emitter.mov_arg_ri(2, live.len() as i64);
+                emitter.mov_arg_rr(3, R15);
+                emitter.call_abs(rt_recycle as *const () as usize);
+                emitter.bind(skip_recycle);
+            }
             if let Some(&loop_index) = prepared.loop_plan.entry_turns.get(&block.id) {
                 emitter.mov_arg_ri(0, loop_index as i64);
                 emitter.mov_arg_ri(1, block.offset as i64);
@@ -3858,16 +4395,9 @@ mod native {
         emitter.bind(error_label);
         emitter.xor_rr(RAX, RAX);
         emitter.bind(epilogue_label);
-        #[cfg(windows)]
-        emitter.add_rsp_imm8(32);
         emitter.push_slice(&[0x41, 0x5F]); // pop r15
         emitter.push_slice(&[0x41, 0x5E]); // pop r14
         emitter.push_slice(&[0x41, 0x5D]); // pop r13
-        #[cfg(windows)]
-        {
-            emitter.push(0x5F); // pop rdi
-            emitter.push(0x5E); // pop rsi
-        }
         emitter.push(0x5B); // pop rbx
         emitter.push(0x5D); // pop rbp
         emitter.push(0xC3); // ret
@@ -4163,16 +4693,32 @@ mod native {
                     emitter.jmp_label(done);
 
                     emitter.bind(allocate_float);
+                    let allocate_new = emitter.new_label();
+                    let have_float_slot = emitter.new_label();
+                    emitter.mov_rm(R15, OFF_FLOAT_FREE_LEN, RDX);
+                    emitter.test_rr(RDX, RDX);
+                    emitter.jcc_label(0x84, allocate_new); // jz: free stack empty
+                    emitter.mov_rm(R15, OFF_FLOAT_FREE_DATA, R10);
+                    emitter.mov_rr(RSI, RDX);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.mov_rm(R10, -8, RDX);
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_FREE_LEN, 0xFF); // len -= 1
+                    emitter.jmp_label(have_float_slot);
+
+                    emitter.bind(allocate_new);
                     emitter.mov_rm(R15, OFF_FLOAT_COUNT, RDX);
                     emitter.mov_rm(R15, OFF_FLOAT_LIMIT, RSI);
                     emitter.cmp_rr(RDX, RSI);
                     emitter.jcc_label(0x8D, runtime_fallback); // jge cap
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_COUNT, 1);
+
+                    emitter.bind(have_float_slot);
                     emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
                     emitter.mov_rr(RSI, RDX);
                     emitter.shl_ri(RSI, 3);
                     emitter.add_rr(R10, RSI);
                     emitter.movsd_mem_xmm(R10, 0, XMM0);
-                    emitter.add_mem_imm8(R15, OFF_FLOAT_COUNT, 1);
                     emitter.add_mem_imm8(R15, OFF_FLOAT_HITS, 1);
                     emitter.mov_rr(RAX, RDX);
                     emitter.shl_ri(RAX, 3);
@@ -4282,7 +4828,7 @@ mod native {
     }
 }
 
-#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
+#[cfg(all(unix, target_arch = "x86_64"))]
 use native::ExecutableMemory;
 
 #[cfg(test)]
@@ -4339,10 +4885,13 @@ mod tests {
             &function,
             &constants,
             BackendKind::Portable,
-            None,
-            None,
-            None,
-            Some(stack_layout),
+            CompileSource {
+                spans: None,
+                source: None,
+                source_sites: None,
+                stack_layout: Some(stack_layout),
+                inline_offsets: BTreeMap::new(),
+            },
         )
         .expect("the control-flow graph must compile");
         let entry = OsrEntry {

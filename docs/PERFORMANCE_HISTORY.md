@@ -33,6 +33,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | **189** | *Contiguous In-Place Matrix Kernels (AVX2 + scalar fallback)* | Elementwise `matrix.add`/`scale` at 1M, 100k and 1k elements; tiny `matrix.matmul` | 1M: add 787.686 µs, scale 510.475 µs; 100k: add 49.923 µs, scale 20.163 µs | 1M: add 542.68 µs, scale 272.0 µs; 100k: add 17.282 µs, scale 13.783 µs | **$1.45\times$ add / $1.88\times$ scale (1M); $2.89\times$ / $1.46\times$ (100k); $2.85\times$ / $2.55\times$ (1k); dot $1.18\text{–}3.07\times$ at ≤4x4** | add **+31.1%**, scale **+46.7%** at 1M; large dot kept on `ndarray` (dense kernel was $0.236\times$) | Same scalar answers within `1e-12`; NaN/empty/overflow/malformed tests green; large matmul unchanged on matrixmultiply dgemm |
 | **191** | *Hot-Loop Profiling Counters & Verified SSA/IR Lowering Skeleton* | 300,000-iteration `while` loop through `BytecodeVm` (debug build, same machine) | 2.827 s (**same post-phase build with profiling disabled — profiling baseline, not a pre-change build**) | 2.837 s counters on / 2.843 s with one lowering | **Not a speedup — overhead vs same-build profiling-off baseline: $0.997\times$ / $0.995\times$** | counters **−0.35%**, with lowering **−0.55%** (overhead); off mode 0.00% | Observable output (`total`) unchanged; `loop_sites`/lowering verified before return; profiling-off mode skips all counter work |
 | **207** | *Per-Package Capability Scope Fast Path* | 500,000 plain function calls through `rb run` (debug build, same machine) | 2.96 s (5-run median) | 2.88 s (5-run median) | **$1.028\times$** | **+2.7% faster** | Output `500000` unchanged; bytecode/codegen untouched; `cargo test --lib` 1009 passed; capability/package/registry suites green |
+| **209** | *Expanded SSA IR & Native JIT (unboxed f64/i64, inlined calls, full loops)* | `tight_int_loop` (1M iterations) and `call_loop_500k` (500k direct calls) through bytecode VM / portable IR / x86-64 native JIT (debug, same machine) | Native hit `Native boxed-value limit of 65536 reached` before finishing; portable 1335.04 ms / 709.44 ms; bytecode 5013.57 ms / 4579.83 ms | Native 524.44 ms / 270.01 ms (3-run medians) | **$2.55\times$ / $2.63\times$ vs portable; $9.56\times$ / $16.96\times$ vs bytecode** | tight int **+60.7%** vs portable / **+89.5%** vs bytecode; call loop **+61.9%** vs portable / **+94.1%** vs bytecode | Outputs `499999500000` and `500000` match bytecode/interpreter on both backends; 25 `phase_209_jit_expansion_test` tests green; unboxed bool + recycled float slots keep long int/float/call loops under the 65,536 cap |
 
 ### 2b. Representation Size Ladder (memory, not wall-clock)
 
@@ -784,3 +785,78 @@ When executing any optimization phase, the agent must adhere to the following pr
   package scope, and fail-closed invalidation across reset; `cargo test --lib`
   (1009 passed), `remote_registry_test` (32 passed) and `package_security_test`
   (5 passed) are green.
+
+### Phase 209: Expanded SSA IR & Native JIT Backend (Full Loops, Unboxed Floats, Inlined Calls)
+* **Optimization Mechanism**:
+  Extends the verified SSA IR lowering to retain direct `CALL` operations and
+  `DEF_FUNCTION` declarations for a call-aware pass, then inlines pure
+  single-block callees at the IR level before verification and native
+  emission. The native/portable runtime now keeps booleans (`YesNo`) unboxed
+  via `TAG_BOOL`, so loop-comparison results no longer allocate one monotonic
+  heap box per iteration and exhaust `MAX_NATIVE_BOXES` at 65,536 loop turns.
+  Unboxed `f64` slots use `TAG_FLOAT` with SSE2 arithmetic on x86-64, inline
+  safe-integer encoding preserves exact integer results, and OSR block
+  compilation uses the same call-aware lowering and inlining. Float slots are
+  recycled at loop headers from a liveness root set (variable bindings, live
+  SSA values, and the constant pool), so long float loops reuse a bounded slot
+  set instead of exhausting the 65,536 cap; genuinely live exhaustion reports
+  a float-slot limit error rather than a boxed-value one. Inlined callee
+  instructions carry synthetic offsets with their own source spans (mapped
+  back to the call offset for OSR deopt), so runtime failures inside an inlined
+  callee report the callee body line. The native emitter is Unix x86-64 only
+  (SysV argument/stack handling and W^X executable pages);
+  `BackendKind::native_supported()` is true only on that target and every
+  other platform uses the portable IR evaluator.
+* **Hardware**: AMD EPYC 9V45 96-Core Processor (4 vCPU visible),
+  Linux 7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`,
+  debug test profile, same machine back-to-back.
+* **Measured Timings (`tight_int_loop`, 1,000,000 iterations; 3-run median, ms)**:
+  * Bytecode VM: `5013.5705 ms` (samples `4927.5639`, `5013.5705`, `5038.7959`)
+  * Portable IR: `1335.0399 ms` (samples `1328.1737`, `1335.0399`, `1364.3337`)
+  * Native x86-64 JIT: `524.4418 ms` (samples `521.2095`, `524.4418`, `532.6999`)
+  * Speedups: $1335.0399 / 524.4418 = 2.55\times$ vs portable;
+    $5013.5705 / 524.4418 = 9.56\times$ vs bytecode VM.
+* **Measured Timings (`call_loop_500k`, 500,000 direct calls; 3-run median, ms)**:
+  * Bytecode VM: `4579.8257 ms` (samples `4549.0507`, `4579.8257`, `4580.6673`)
+  * Portable IR: `709.4356 ms` (samples `701.0861`, `709.4356`, `729.5149`)
+  * Native x86-64 JIT: `270.0099 ms` (samples `265.7526`, `270.0099`, `273.9975`)
+  * Speedups: $709.4356 / 270.0099 = 2.63\times$ vs portable;
+    $4579.8257 / 270.0099 = 16.96\times$ vs bytecode VM.
+* **Before/After Fix**: Before the `TAG_BOOL` unboxing fix, both long native
+  loops aborted with `RuntimeError: Native boxed-value limit of 65536 reached`
+  before completing. After the fix both complete with exact outputs
+  (`499999500000` and `500000`) matching the bytecode VM and tree-walker. A
+  70,000-iteration float loop now also completes on both backends by recycling
+  float slots at the loop header; before recycling it exhausted the 65,536
+  monotonic float-slot table around iteration 65,536.
+* **`scripts/bench_vs_rust.py` parity check** (debug `rb run` vs
+  `rustc -O`, `--runs 1`, same machine; `rb run` executes the tree-walker, so
+  this records the host baseline rather than the JIT path):
+
+  | Benchmark | `rb run` (median) | `rustc -O` (median) | Ratio (`rb / rust`) |
+  |---|---:|---:|---:|
+  | `tight_int_loop` | 2.4823 s | 0.0011 s | 2282.3× |
+  | `call_loop_500k` | 2.3424 s | 0.0018 s | 1270.9× |
+  | `fib_24` | 0.5307 s | 0.0009 s | 585.6× |
+  | `list_sum_50k` | 39.4290 s | 0.0012 s | 33918.5× |
+
+* **Semantic Invariant**: `cargo test --lib` (1015 passed) and
+  `tests/phase_209_jit_expansion_test.rs` (25 tests) pin unboxed float paths,
+  mixed int/float loops (including exact integer re-encoding and `-0.0` sign
+  preservation), direct-call inlining on both
+  backends (including zero-arg, two-arg multi-instruction, parameter-return
+  `Copy`, and unary `-`/`not` callees), long int, float, and inlined-call loops
+  over the 65,536 slot budget, inlined callee runtime error span parity, OSR
+  float/direct-call completion, non-finite float runtime errors, the float-slot
+  limit message when slots are genuinely exhausted, refusal of forward or
+  conditional calls not dominated by their declarations, and refusal of impure /
+  branching / value-observed callees before native emission.
+  `phase_192_native_jit_test` (boxed-value limit re-pinned with fresh text
+  boxing rather than float slots) and `phase_193_osr_deopt_test` remain green.
+* **Reproduction**:
+  ```bash
+  cargo test --test phase_209_jit_expansion_test
+  TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
+    --rb "$PWD/target/debug/rb" --runs 1 \
+    --md-out target/tmp/bench_md.md --json-out target/tmp/bench.json
+  ```

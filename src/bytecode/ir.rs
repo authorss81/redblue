@@ -455,16 +455,13 @@ fn lower_block_internal(
                         op: IrOp::DropBinding(instruction.arg),
                     });
                 }
-                Opcode::DefFunction => {
-                    let child = block
-                        .blocks
-                        .get(instruction.arg as usize)
-                        .ok_or_else(|| {
-                            LowerError::Verification(format!(
-                                "DEF_FUNCTION at offset {offset_u32} names missing block {}",
-                                instruction.arg
-                            ))
-                        })?;
+                Opcode::DefFunction if allow_calls => {
+                    let child = block.blocks.get(instruction.arg as usize).ok_or_else(|| {
+                        LowerError::Verification(format!(
+                            "DEF_FUNCTION at offset {offset_u32} names missing block {}",
+                            instruction.arg
+                        ))
+                    })?;
                     let result = allocate(&mut next_value);
                     instructions[block_id].push(IrInstruction {
                         offset: offset_u32,
@@ -740,7 +737,6 @@ fn validate_instructions(
                 | Opcode::Store
                 | Opcode::Drop
                 | Opcode::DeclareConst
-                | Opcode::DefFunction
                 | Opcode::Say
                 | Opcode::Print
                 | Opcode::Add
@@ -768,7 +764,7 @@ fn validate_instructions(
                 | Opcode::Break
                 | Opcode::Skip
                 | Opcode::Return
-        ) || (allow_calls && opcode == Opcode::Call);
+        ) || (allow_calls && matches!(opcode, Opcode::Call | Opcode::DefFunction));
         if !supported {
             return Err(LowerError::UnsupportedOpcode { offset, opcode });
         }
@@ -947,8 +943,9 @@ fn stack_effect(
     let opcode = instruction.opcode;
     match opcode {
         Opcode::Call if allow_calls => Ok((instruction.aux as usize, 1)),
+        Opcode::DefFunction if allow_calls => Ok((0, 1)),
         Opcode::Nop | Opcode::Drop => Ok((0, 0)),
-        Opcode::PushConst | Opcode::Load | Opcode::DefFunction => Ok((0, 1)),
+        Opcode::PushConst | Opcode::Load => Ok((0, 1)),
         Opcode::Pop | Opcode::Say | Opcode::Print | Opcode::DeclareConst => Ok((1, 0)),
         Opcode::Store => {
             if is_loop_top {
