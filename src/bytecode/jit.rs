@@ -25,8 +25,8 @@ use std::fmt;
 
 use crate::bytecode::format::{Chunk, Constant, Instruction, LoopSite};
 use crate::bytecode::ir::{
-    lower_block_with_stack_layout, verify_function, BlockId, IrBlock, IrFunction, IrOp,
-    IrTerminator, LowerError, ValueId,
+    lower_block, lower_block_with_calls_with_stack_layout, lower_block_with_stack_layout,
+    verify_function, BlockId, IrBlock, IrFunction, IrOp, IrTerminator, LowerError, ValueId,
 };
 use crate::bytecode::opcode::Opcode;
 use crate::error::{Error, Result as RedblueResult, Span};
@@ -40,6 +40,15 @@ const TAG_INT: i64 = 1;
 const TAG_NOTHING: i64 = 0;
 /// An unaligned low-bit-zero sentinel for an unbound variable.
 const TAG_UNBOUND: i64 = 2;
+/// Low-bit tag for an unboxed `f64` held in a `NativeProgram` float slot.
+///
+/// Values are encoded as `(slot << 3) | TAG_FLOAT`; the slot indexes the
+/// fixed float table shared by constants and SSA results.
+const TAG_FLOAT: i64 = 6;
+/// Mask selecting the low-bit tag class of a runtime value.
+const TAG_FLOAT_MASK: i64 = 7;
+/// Largest number of unboxed float slots a native program may reserve.
+const MAX_NATIVE_FLOATS: usize = MAX_NATIVE_BOXES;
 /// Largest integer exactly representable in a Redblue `f64` (`2^53`).
 const MAX_SAFE_INT: i64 = 1 << 53;
 /// Smallest integer exactly representable in a Redblue `f64` (`-2^53`).
@@ -68,7 +77,7 @@ pub enum BackendKind {
 impl BackendKind {
     /// Whether this build can emit native x86-64 machine code.
     pub const fn native_supported() -> bool {
-        cfg!(all(unix, target_arch = "x86_64"))
+        cfg!(all(any(unix, windows), target_arch = "x86_64"))
     }
 }
 
@@ -201,6 +210,8 @@ pub struct NativeStats {
     pub int_fast_path_hits: u64,
     /// Integer fast paths declined by the overflow/range guard and fell back.
     pub overflow_fallbacks: u64,
+    /// Unboxed `f64` arithmetic operations that completed inline.
+    pub float_fast_path_hits: u64,
     /// Runtime operations invoked through the trampoline ABI.
     pub runtime_calls: u64,
 }
@@ -404,7 +415,7 @@ pub struct NativeProgram {
     pub(crate) loop_plan: LoopPlan,
     pub(crate) max_steps: usize,
     pub(crate) max_iterations: usize,
-    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
     pub(crate) executable: Option<ExecutableMemory>,
 }
 
@@ -536,11 +547,11 @@ impl NativeProgram {
         match self.backend {
             BackendKind::Portable => execute_portable(self, state, values, entry_block),
             BackendKind::X86_64Native => {
-                #[cfg(all(unix, target_arch = "x86_64"))]
+                #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
                 {
                     native::execute(self, state, values, entry_block)
                 }
-                #[cfg(not(all(unix, target_arch = "x86_64")))]
+                #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
                 {
                     let _ = (state, values, entry_block);
                     Err(JitError::UnsupportedPlatform(
@@ -590,6 +601,7 @@ impl NativeProgram {
         let stats = NativeStats {
             int_fast_path_hits: state.int_fast_path_hits.max(0) as u64,
             overflow_fallbacks: state.overflow_fallbacks.max(0) as u64,
+            float_fast_path_hits: state.float_fast_path_hits.max(0) as u64,
             runtime_calls: state.runtime_calls.max(0) as u64,
         };
         Ok(NativeOutput {
@@ -700,8 +712,10 @@ impl NativeProgram {
                     IrOp::Nop
                     | IrOp::Const(_)
                     | IrOp::Load(_)
+                    | IrOp::DefFunction { .. }
                     | IrOp::DropBinding(_)
                     | IrOp::StoreLoopVariable(_) => {}
+                    IrOp::Copy(value) => require(*value, "copy operand")?,
                     IrOp::Store { value, .. }
                     | IrOp::DeclareConst { value, .. }
                     | IrOp::Pop(value)
@@ -712,6 +726,11 @@ impl NativeProgram {
                         require(*right, "binary right operand")?;
                     }
                     IrOp::Unary { operand, .. } => require(*operand, "unary operand")?,
+                    IrOp::Call { args, .. } => {
+                        for value in args {
+                            require(*value, "call argument")?;
+                        }
+                    }
                     IrOp::LoopSetup { operands, .. } => {
                         for value in operands {
                             require(*value, "loop setup operand")?;
@@ -856,6 +875,7 @@ impl NativeProgram {
                 let stats = NativeStats {
                     int_fast_path_hits: state.int_fast_path_hits.max(0) as u64,
                     overflow_fallbacks: state.overflow_fallbacks.max(0) as u64,
+                    float_fast_path_hits: state.float_fast_path_hits.max(0) as u64,
                     runtime_calls: state.runtime_calls.max(0) as u64,
                 };
                 let span = state.span_for_offset(request.offset);
@@ -940,7 +960,395 @@ pub fn compile_chunk_with_backend(
     chunk: &Chunk,
     backend: BackendKind,
 ) -> std::result::Result<NativeProgram, JitError> {
-    compile_block_with_backend(&chunk.main, &chunk.constants, backend)
+    let (mut function, stack_layout) =
+        lower_block_with_calls_with_stack_layout(&chunk.main, &chunk.constants)?;
+    inline_direct_calls(&mut function, &chunk.main, &chunk.constants)?;
+    verify_function(&function)?;
+    let spans: Vec<Span> = chunk
+        .main
+        .code
+        .iter()
+        .map(|instruction| Span::new(instruction.line as usize, 1))
+        .collect();
+    let loop_sites = crate::bytecode::format::loop_sites(&chunk.main);
+    compile_internal(
+        &function,
+        &chunk.constants,
+        backend,
+        Some(spans),
+        Some(&chunk.main.code),
+        Some(&loop_sites),
+        Some(stack_layout),
+    )
+}
+
+/// Inlines direct calls to small single-block pure functions at the IR level.
+///
+/// A callee is eligible when it only loads its parameters, constants, and
+/// binary/unary arithmetic before returning. Any other callee (globals,
+/// calls, side effects, multi-block control flow) is refused so the caller
+/// keeps its original error/behaviour path through the interpreter.
+fn inline_direct_calls(
+    function: &mut IrFunction,
+    main_block: &crate::bytecode::format::Block,
+    constants: &[Constant],
+) -> std::result::Result<(), JitError> {
+    let mut next_value = function.value_count;
+    for block_index in 0..function.blocks.len() {
+        let old = std::mem::take(&mut function.blocks[block_index].instructions);
+        let mut replacement = Vec::with_capacity(old.len());
+        for instruction in old {
+            let call_offset = instruction.offset;
+            let call_result = instruction.result;
+            let (name, args) = match &instruction.op {
+                IrOp::Call { name, args } => (*name, args.clone()),
+                _ => {
+                    replacement.push(instruction);
+                    continue;
+                }
+            };
+            let callee_name = match constants.get(name as usize) {
+                Some(Constant::Text(text)) => text.clone(),
+                _ => {
+                    return Err(JitError::InvalidIr(format!(
+                        "direct call at offset {call_offset} does not name a text constant"
+                    )))
+                }
+            };
+            let Some(callee_block) = find_direct_callee(main_block, &callee_name) else {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "direct call to '{callee_name}' at offset {call_offset} has no inlinable declaration"
+                )));
+            };
+            if callee_block.arity as usize != args.len() {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "direct call to '{callee_name}' at offset {call_offset} passes {} argument(s), expected {}",
+                    args.len(),
+                    callee_block.arity
+                )));
+            }
+            let callee = lower_block(callee_block, constants).map_err(|_| {
+                JitError::UnsupportedOperation(format!(
+                    "'{callee_name}' at offset {call_offset} is not a pure inlineable function"
+                ))
+            })?;
+            let inlined = inline_callee_body(
+                callee_block,
+                &callee,
+                &args,
+                call_offset,
+                call_result,
+                constants,
+                &mut next_value,
+            )
+            .ok_or_else(|| {
+                JitError::UnsupportedOperation(format!(
+                    "'{callee_name}' at offset {call_offset} is not a pure inlineable function"
+                ))
+            })?;
+            replacement.extend(inlined);
+        }
+        function.blocks[block_index].instructions = replacement;
+    }
+    function.value_count = next_value;
+    prune_function_declarations(function, constants)?;
+    Ok(())
+}
+
+/// Removes the binding `STORE` of a top-level function declaration whose
+/// value is only ever used through inlined direct calls.
+///
+/// The declaration itself stays as an unused definition so SSA value ids stay
+/// dense and valid. It runs as a no-op marker, and because the name is never
+/// written into the native variable table, an OSR bailout leaves the VM's
+/// existing function binding intact.
+fn prune_function_declarations(
+    function: &mut IrFunction,
+    constants: &[Constant],
+) -> std::result::Result<(), JitError> {
+    let mut removals: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+            let name = match &instruction.op {
+                IrOp::DefFunction { name, .. } => name,
+                _ => continue,
+            };
+            let Some(result) = instruction.result else {
+                return Err(JitError::InvalidIr(format!(
+                    "function declaration '{name}' at offset {} has no result value",
+                    instruction.offset
+                )));
+            };
+            let store_index = instruction_index + 1;
+            let paired = block.instructions.get(store_index).is_some_and(|next| {
+                matches!(
+                    &next.op,
+                    IrOp::Store { name: name_const, value }
+                        if *value == result
+                            && matches!(
+                                constants.get(*name_const as usize),
+                                Some(Constant::Text(text)) if text == name
+                            )
+                )
+            });
+            if !paired {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "function declaration '{name}' at offset {} is not used only as a direct call",
+                    instruction.offset
+                )));
+            }
+            if value_used_outside(function, result, (block_index, store_index)) {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "function value '{name}' at offset {} is observed as a value",
+                    instruction.offset
+                )));
+            }
+            if name_referenced_outside(function, constants, name, (block_index, store_index)) {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "function binding '{name}' at offset {} is observed as a value",
+                    instruction.offset
+                )));
+            }
+            removals.insert((block_index, store_index));
+        }
+    }
+    if !removals.is_empty() {
+        for (block_index, block) in function.blocks.iter_mut().enumerate() {
+            let mut keep = Vec::with_capacity(block.instructions.len());
+            for (instruction_index, instruction) in block.instructions.drain(..).enumerate() {
+                if !removals.contains(&(block_index, instruction_index)) {
+                    keep.push(instruction);
+                }
+            }
+            block.instructions = keep;
+        }
+    }
+    Ok(())
+}
+
+fn ir_op_operands(op: &IrOp) -> Vec<ValueId> {
+    match op {
+        IrOp::Nop
+        | IrOp::Const(_)
+        | IrOp::Load(_)
+        | IrOp::DefFunction { .. }
+        | IrOp::DropBinding(_)
+        | IrOp::StoreLoopVariable(_) => Vec::new(),
+        IrOp::Copy(value)
+        | IrOp::Store { value, .. }
+        | IrOp::DeclareConst { value, .. }
+        | IrOp::Pop(value)
+        | IrOp::Say(value)
+        | IrOp::Print(value)
+        | IrOp::Unary { operand: value, .. } => vec![*value],
+        IrOp::Binary { left, right, .. } => vec![*left, *right],
+        IrOp::Call { args, .. } | IrOp::LoopSetup { operands: args, .. } => args.clone(),
+    }
+}
+
+fn value_used_outside(
+    function: &IrFunction,
+    value: ValueId,
+    skip: (usize, usize),
+) -> bool {
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            if phi.inputs.iter().any(|(_, input)| *input == value) {
+                return true;
+            }
+        }
+        for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+            if (block_index, instruction_index) == skip {
+                continue;
+            }
+            if ir_op_operands(&instruction.op).contains(&value) {
+                return true;
+            }
+        }
+        match &block.terminator {
+            IrTerminator::Jump(_) => {}
+            IrTerminator::Branch { condition, .. } if *condition == value => return true,
+            IrTerminator::Return(Some(returned)) if *returned == value => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn value_used_in_function(function: &IrFunction, value: ValueId) -> bool {
+    value_used_outside(function, value, (usize::MAX, usize::MAX))
+}
+
+fn name_referenced_outside(
+    function: &IrFunction,
+    constants: &[Constant],
+    name: &str,
+    skip: (usize, usize),
+) -> bool {
+    let matches_name = |constant: u32| {
+        matches!(
+            constants.get(constant as usize),
+            Some(Constant::Text(text)) if text == name
+        )
+    };
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+            if (block_index, instruction_index) == skip {
+                continue;
+            }
+            let referenced = match &instruction.op {
+                IrOp::Load(constant)
+                | IrOp::Store { name: constant, .. }
+                | IrOp::DeclareConst { name: constant, .. }
+                | IrOp::DropBinding(constant)
+                | IrOp::StoreLoopVariable(constant)
+                | IrOp::Call { name: constant, .. } => matches_name(*constant),
+                _ => false,
+            };
+            if referenced {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_direct_callee<'a>(
+    main_block: &'a crate::bytecode::format::Block,
+    name: &str,
+) -> Option<&'a crate::bytecode::format::Block> {
+    let mut found: Option<&crate::bytecode::format::Block> = None;
+    for block in &main_block.blocks {
+        if block.kind == crate::bytecode::BlockKind::Function && block.name == name {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(block);
+        }
+    }
+    found
+}
+
+fn inline_callee_body(
+    callee_block: &crate::bytecode::format::Block,
+    callee: &IrFunction,
+    args: &[ValueId],
+    call_offset: u32,
+    call_result: Option<ValueId>,
+    constants: &[Constant],
+    next_value: &mut u32,
+) -> Option<Vec<crate::bytecode::ir::IrInstruction>> {
+    let block = callee.blocks.first()?;
+    // Lowering anchors a block start just past a trailing `RETURN`, leaving
+    // unreachable empty blocks after the live body. Accept those dead blocks
+    // but still refuse any real control flow beyond the single return block.
+    if callee.blocks.iter().skip(1).any(|dead| {
+        !dead.phis.is_empty()
+            || !dead.instructions.is_empty()
+            || !matches!(dead.terminator, IrTerminator::Return(None))
+    }) {
+        return None;
+    }
+    if !block.phis.is_empty() {
+        return None;
+    }
+    let returned = match block.terminator {
+        IrTerminator::Return(Some(value)) => value,
+        _ => return None,
+    };
+    let param_index = |name_const: u32| -> Option<usize> {
+        let Some(Constant::Text(name)) = constants.get(name_const as usize) else {
+            return None;
+        };
+        callee_block.params.iter().position(|param| param == name)
+    };
+    let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut out = Vec::new();
+    let result_for = |original: ValueId, next_value: &mut u32| -> Option<ValueId> {
+        if original == returned {
+            match call_result {
+                Some(result) => Some(result),
+                None => {
+                    let fresh = *next_value;
+                    *next_value += 1;
+                    Some(fresh)
+                }
+            }
+        } else {
+            let fresh = *next_value;
+            *next_value += 1;
+            Some(fresh)
+        }
+    };
+    for instruction in &block.instructions {
+        let original = instruction.result;
+        match &instruction.op {
+            IrOp::Nop => {}
+            IrOp::DropBinding(name) => {
+                // Releasing a parameter binding has no effect on a pure inline.
+                param_index(*name)?;
+            }
+            IrOp::Load(name) => {
+                let index = param_index(*name)?;
+                let argument = *args.get(index)?;
+                let result = original?;
+                map.insert(result, argument);
+            }
+            IrOp::Const(index) => {
+                let result = original?;
+                let mapped = result_for(result, next_value)?;
+                out.push(crate::bytecode::ir::IrInstruction {
+                    offset: call_offset,
+                    result: Some(mapped),
+                    op: IrOp::Const(*index),
+                });
+                map.insert(result, mapped);
+            }
+            IrOp::Binary { opcode, left, right } => {
+                let result = original?;
+                let left = *map.get(left)?;
+                let right = *map.get(right)?;
+                let mapped = result_for(result, next_value)?;
+                out.push(crate::bytecode::ir::IrInstruction {
+                    offset: call_offset,
+                    result: Some(mapped),
+                    op: IrOp::Binary {
+                        opcode: *opcode,
+                        left,
+                        right,
+                    },
+                });
+                map.insert(result, mapped);
+            }
+            IrOp::Unary { opcode, operand } => {
+                let result = original?;
+                let operand = *map.get(operand)?;
+                let mapped = result_for(result, next_value)?;
+                out.push(crate::bytecode::ir::IrInstruction {
+                    offset: call_offset,
+                    result: Some(mapped),
+                    op: IrOp::Unary {
+                        opcode: *opcode,
+                        operand,
+                    },
+                });
+                map.insert(result, mapped);
+            }
+            IrOp::Pop(_) => {}
+            _ => return None,
+        }
+    }
+    let mapped_return = *map.get(&returned)?;
+    if let Some(expected) = call_result {
+        if mapped_return != expected {
+            out.push(crate::bytecode::ir::IrInstruction {
+                offset: call_offset,
+                result: Some(expected),
+                op: IrOp::Copy(mapped_return),
+            });
+        }
+    }
+    Some(out)
 }
 
 /// Compiles one bytecode block with the default backend for this target,
@@ -1033,11 +1441,11 @@ fn compile_internal(
             loop_plan: prepared.loop_plan,
             max_steps,
             max_iterations,
-            #[cfg(all(unix, target_arch = "x86_64"))]
+            #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
             executable: None,
         }),
         BackendKind::X86_64Native => {
-            #[cfg(all(unix, target_arch = "x86_64"))]
+            #[cfg(all(any(unix, windows), target_arch = "x86_64"))]
             {
                 let (machine_code, executable) = native::compile(function, constants, &prepared)?;
                 Ok(NativeProgram {
@@ -1058,7 +1466,7 @@ fn compile_internal(
                     executable: Some(executable),
                 })
             }
-            #[cfg(not(all(unix, target_arch = "x86_64")))]
+            #[cfg(not(all(any(unix, windows), target_arch = "x86_64")))]
             {
                 let _ = prepared;
                 Err(JitError::UnsupportedPlatform(
@@ -1222,6 +1630,16 @@ fn prepare(
             let offset = instruction.offset;
             match &instruction.op {
                 IrOp::Nop | IrOp::Pop(_) => {}
+                IrOp::Copy(value) => check_value(*value, "copy operand")?,
+                IrOp::DefFunction { name, .. } => {
+                    if let Some(result) = instruction.result {
+                        if value_used_in_function(function, result) {
+                            return Err(JitError::UnsupportedOperation(format!(
+                                "function value '{name}' at offset {offset} is not supported by the native backend"
+                            )));
+                        }
+                    }
+                }
                 IrOp::Const(index) => {
                     check_constant(*index, offset)?;
                     if matches!(check_constant(*index, offset)?, Constant::Pattern(_)) {
@@ -1280,6 +1698,15 @@ fn prepare(
                             opcode: *opcode,
                         });
                     }
+                }
+                IrOp::Call { name, args } => {
+                    check_name(*name, offset)?;
+                    for value in args {
+                        check_value(*value, "call argument")?;
+                    }
+                    return Err(JitError::UnsupportedOperation(format!(
+                        "direct call at offset {offset} was not inlined into the native function"
+                    )));
                 }
                 IrOp::Say(value) => check_value(*value, "say operand")?,
                 IrOp::Print(_) => {
@@ -1656,6 +2083,20 @@ fn inline_int(tag: i64) -> Option<i64> {
     (tag & TAG_INT != 0).then_some(tag >> 1)
 }
 
+/// Decodes an inline integer or an unboxed float tag into an `f64`.
+///
+/// Returns `None` for any non-number tag and for a malformed float slot, so
+/// the caller falls through to the general runtime path and its exact error.
+fn numeric_tag_f64(state: &RuntimeState, tag: i64) -> Option<f64> {
+    if let Some(integer) = inline_int(tag) {
+        return Some(integer as f64);
+    }
+    if tag & TAG_FLOAT_MASK == TAG_FLOAT {
+        return state.float_values.get((tag >> 3) as usize).copied();
+    }
+    None
+}
+
 fn exact_tag_int(number: f64) -> Option<i64> {
     if !number.is_finite() || number.fract() != 0.0 {
         return None;
@@ -1678,13 +2119,22 @@ struct RuntimeState {
     error_flag: i64,
     int_fast_path_hits: i64,
     overflow_fallbacks: i64,
+    float_fast_path_hits: i64,
     runtime_calls: i64,
+    /// Base pointer of `float_values`, read by generated code for inline SSE
+    /// load/store of unboxed `f64` operands.
+    float_data: *mut f64,
+    /// Next unused slot in `float_values`; constants reserve the prefix.
+    float_count: i64,
+    /// Hard slot cap for unboxed floats, matching the boxed-value limit.
+    float_limit: i64,
     error: Option<Error>,
     trap: Option<TrapKind>,
     output: Vec<String>,
     output_bytes: usize,
     output_full: bool,
     boxes: Vec<BoxedValue>,
+    float_values: Vec<f64>,
     constants: Vec<i64>,
     var_names: Vec<String>,
     var_values: Vec<i64>,
@@ -1708,17 +2158,25 @@ struct DeoptRequest {
 
 impl RuntimeState {
     fn from_program(program: &NativeProgram) -> std::result::Result<Self, JitError> {
+        let float_values = vec![0.0f64; MAX_NATIVE_FLOATS];
+        let float_data = float_values.as_ptr() as *mut f64;
+        let reserved_constants = program.constants.len().min(MAX_NATIVE_FLOATS);
         let mut state = Self {
             error_flag: 0,
             int_fast_path_hits: 0,
             overflow_fallbacks: 0,
+            float_fast_path_hits: 0,
             runtime_calls: 0,
+            float_data,
+            float_count: reserved_constants as i64,
+            float_limit: MAX_NATIVE_FLOATS as i64,
             error: None,
             trap: None,
             output: Vec::new(),
             output_bytes: 0,
             output_full: false,
             boxes: Vec::new(),
+            float_values,
             constants: Vec::with_capacity(program.constants.len()),
             var_names: program.var_names.clone(),
             var_values: vec![TAG_UNBOUND; program.var_names.len()],
@@ -1739,7 +2197,7 @@ impl RuntimeState {
             deopt: None,
         };
         let constant_span = state.span_for_offset(0);
-        for constant in &program.constants {
+        for (index, constant) in program.constants.iter().enumerate() {
             let value = match constant {
                 Constant::Number(number) => Value::Number(*number),
                 Constant::Text(text) => Value::Text(text.clone()),
@@ -1751,7 +2209,18 @@ impl RuntimeState {
                     ))
                 }
             };
-            let tag = state.tag_value_at(value, constant_span);
+            let tag = match constant {
+                Constant::Number(number)
+                    if index < MAX_NATIVE_FLOATS
+                        && number.is_finite()
+                        && exact_tag_int(*number).is_none() =>
+                {
+                    let tag = ((index as i64) << 3) | TAG_FLOAT;
+                    state.float_values[index] = *number;
+                    tag
+                }
+                _ => state.tag_value_at(value, constant_span),
+            };
             state.constants.push(tag);
         }
         if let Some(error) = state.error.take() {
@@ -1800,13 +2269,18 @@ impl RuntimeState {
     }
 
     fn tag_value_at(&mut self, value: Value, span: Span) -> i64 {
-        if matches!(value.kind(), ValueKind::Nothing) {
-            return TAG_NOTHING;
-        }
-        if let ValueKind::Number(number) = value.kind() {
-            if let Some(integer) = exact_tag_int(*number) {
-                return encode_int(integer);
+        match value.kind() {
+            ValueKind::Nothing => return TAG_NOTHING,
+            ValueKind::Number(number) => {
+                let number = *number;
+                if let Some(integer) = exact_tag_int(number) {
+                    return encode_int(integer);
+                }
+                if number.is_finite() {
+                    return self.allocate_float(number, span);
+                }
             }
+            _ => {}
         }
         if self.boxes.len() >= MAX_NATIVE_BOXES {
             self.set_error(Error::Limit(
@@ -1821,6 +2295,40 @@ impl RuntimeState {
         pointer
     }
 
+    /// Reserves the next monotonic unboxed `f64` slot and returns its tag.
+    ///
+    /// Slots are never reused within one run: a value stored in several
+    /// variables (or across loop iterations) keeps its own immutable slot just
+    /// as a boxed value would. The monotonic table is bounded by
+    /// [`MAX_NATIVE_FLOATS`] and reports the same limit failure as heap boxes.
+    fn allocate_float(&mut self, number: f64, span: Span) -> i64 {
+        let index = self.float_count;
+        let limit = self.float_limit;
+        if index < 0
+            || index >= limit
+            || index as usize >= self.float_values.len()
+        {
+            self.set_error(Error::Limit(
+                format!("Native boxed-value limit of {MAX_NATIVE_BOXES} reached"),
+                span,
+            ));
+            return TAG_NOTHING;
+        }
+        self.float_values[index as usize] = number;
+        self.float_count = index + 1;
+        (index << 3) | TAG_FLOAT
+    }
+
+    fn float_at(&self, tag: i64, span: Span) -> RedblueResult<f64> {
+        let slot = (tag >> 3) as usize;
+        self.float_values.get(slot).copied().ok_or_else(|| {
+            Error::Runtime(
+                format!("native code read float slot {slot} outside the float table"),
+                span,
+            )
+        })
+    }
+
     fn decode_value(&self, tag: i64, span: Span) -> RedblueResult<Value> {
         if tag == TAG_NOTHING {
             return Ok(Value::Nothing());
@@ -1833,6 +2341,9 @@ impl RuntimeState {
         }
         if let Some(integer) = inline_int(tag) {
             return Ok(Value::Number(integer as f64));
+        }
+        if tag & TAG_FLOAT_MASK == TAG_FLOAT {
+            return Ok(Value::Number(self.float_at(tag, span)?));
         }
         let pointer = tag as *const Value;
         if pointer.is_null() {
@@ -2079,6 +2590,32 @@ fn portable_binary(
             state.request_deopt(offset, reason);
             return 0;
         }
+        if let (Some(left_number), Some(right_number)) = (
+            numeric_tag_f64(state, left),
+            numeric_tag_f64(state, right),
+        ) {
+            let result = match op_id {
+                0 => left_number + right_number,
+                1 => left_number - right_number,
+                _ => left_number * right_number,
+            };
+            let result = match crate::value::finite_number(result, span) {
+                Ok(value) => value,
+                Err(error) => {
+                    state.set_error(error);
+                    return 0;
+                }
+            };
+            if let Some(integer) = exact_tag_int(result) {
+                state.float_fast_path_hits += 1;
+                return encode_int(integer);
+            }
+            let tag = state.allocate_float(result, span);
+            if state.error_flag == 0 {
+                state.float_fast_path_hits += 1;
+            }
+            return tag;
+        }
     }
     binary_runtime(state, op_id, left, right, span)
 }
@@ -2202,6 +2739,16 @@ fn execute_portable(
                     // part of the lowered IR.
                     let _slot = name_slot(program, *name, instruction.offset)?;
                 }
+                IrOp::DefFunction { .. } => {
+                    if let Some(result) = instruction.result {
+                        values[result as usize] = TAG_NOTHING;
+                    }
+                }
+                IrOp::Copy(value) => {
+                    if let Some(result) = instruction.result {
+                        values[result as usize] = values[*value as usize];
+                    }
+                }
                 IrOp::Binary {
                     opcode,
                     left,
@@ -2238,6 +2785,12 @@ fn execute_portable(
                     if let Some(result_slot) = instruction.result {
                         values[result_slot as usize] = result;
                     }
+                }
+                IrOp::Call { .. } => {
+                    return Err(JitError::UnsupportedOperation(
+                        "a direct CALL reached the portable evaluator without inlining"
+                            .to_string(),
+                    ));
                 }
                 IrOp::Say(value) => {
                     say_runtime(state, values[*value as usize], span);
@@ -2340,7 +2893,7 @@ fn name_slot(
 // x86-64 native emitter, executable page, and C-ABI trampolines
 // ---------------------------------------------------------------------------
 
-#[cfg(all(unix, target_arch = "x86_64"))]
+#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
 mod native {
     use super::*;
     use std::ffi::c_void;
@@ -2350,24 +2903,54 @@ mod native {
     const OFF_ERROR: i32 = 0;
     const OFF_INT_HITS: i32 = 8;
     const OFF_OVERFLOW: i32 = 16;
+    const OFF_FLOAT_HITS: i32 = 24;
+    const OFF_FLOAT_DATA: i32 = 40;
+    const OFF_FLOAT_COUNT: i32 = 48;
+    const OFF_FLOAT_LIMIT: i32 = 56;
 
     const RAX: u8 = 0;
     const RCX: u8 = 1;
     const RDX: u8 = 2;
     const RBX: u8 = 3;
+    #[cfg(windows)]
+    const RSP: u8 = 4;
     const RSI: u8 = 6;
-    const R8: u8 = 8;
     const RDI: u8 = 7;
+    const R8: u8 = 8;
+    const R9: u8 = 9;
+    const R10: u8 = 10;
     const R11: u8 = 11;
     const R13: u8 = 13;
     const R14: u8 = 14;
     const R15: u8 = 15;
+    const XMM0: u8 = 0;
+    const XMM1: u8 = 1;
+
+    /// First four integer argument registers of the platform C ABI.
+    #[cfg(not(windows))]
+    const ARG0: u8 = RDI;
+    #[cfg(not(windows))]
+    const ARG1: u8 = RSI;
+    #[cfg(not(windows))]
+    const ARG2: u8 = RDX;
+    #[cfg(not(windows))]
+    const ARG3: u8 = RCX;
+
+    #[cfg(windows)]
+    const ARG0: u8 = RCX;
+    #[cfg(windows)]
+    const ARG1: u8 = RDX;
+    #[cfg(windows)]
+    const ARG2: u8 = R8;
+    #[cfg(windows)]
+    const ARG3: u8 = R9;
 
     pub(crate) struct ExecutableMemory {
         ptr: *mut u8,
         mapped_len: usize,
     }
 
+    #[cfg(not(windows))]
     impl ExecutableMemory {
         fn new(code: &[u8]) -> std::result::Result<Self, JitError> {
             if code.is_empty() {
@@ -2451,11 +3034,110 @@ mod native {
         }
     }
 
+    #[cfg(windows)]
+    mod winapi {
+        use std::ffi::c_void;
+
+        pub const MEM_COMMIT: u32 = 0x1000;
+        pub const MEM_RESERVE: u32 = 0x2000;
+        pub const MEM_RELEASE: u32 = 0x8000;
+        pub const PAGE_READWRITE: u32 = 0x04;
+        pub const PAGE_EXECUTE_READ: u32 = 0x20;
+
+        extern "system" {
+            pub fn VirtualAlloc(
+                address: *mut c_void,
+                size: usize,
+                allocation_type: u32,
+                protect: u32,
+            ) -> *mut c_void;
+            pub fn VirtualProtect(
+                address: *mut c_void,
+                size: usize,
+                new_protect: u32,
+                old_protect: *mut u32,
+            ) -> i32;
+            pub fn VirtualFree(address: *mut c_void, size: usize, free_type: u32) -> i32;
+        }
+    }
+
+    #[cfg(windows)]
+    impl ExecutableMemory {
+        fn new(code: &[u8]) -> std::result::Result<Self, JitError> {
+            if code.is_empty() {
+                return Err(JitError::Memory(
+                    "refusing to map an empty executable page".to_string(),
+                ));
+            }
+            // SAFETY: VirtualAlloc reserves and commits a fresh read/write
+            // page range owned by this value and released in Drop.
+            let ptr = unsafe {
+                winapi::VirtualAlloc(
+                    ptr::null_mut(),
+                    code.len(),
+                    winapi::MEM_COMMIT | winapi::MEM_RESERVE,
+                    winapi::PAGE_READWRITE,
+                )
+            };
+            if ptr.is_null() {
+                return Err(JitError::Memory(
+                    "VirtualAlloc failed for the native code page".to_string(),
+                ));
+            }
+            // SAFETY: `ptr` is a fresh mapping of at least `code.len()` bytes,
+            // and `code` is a live immutable slice.
+            unsafe {
+                ptr::copy_nonoverlapping(code.as_ptr(), ptr as *mut u8, code.len());
+            }
+            let mut old_protect = 0u32;
+            // W^X: remove write permission after copying the emitted bytes.
+            let protected = unsafe {
+                winapi::VirtualProtect(
+                    ptr,
+                    code.len(),
+                    winapi::PAGE_EXECUTE_READ,
+                    &mut old_protect,
+                )
+            };
+            if protected == 0 {
+                unsafe {
+                    winapi::VirtualFree(ptr, 0, winapi::MEM_RELEASE);
+                }
+                return Err(JitError::Memory(
+                    "VirtualProtect failed making the native code page executable".to_string(),
+                ));
+            }
+            Ok(Self {
+                ptr: ptr as *mut u8,
+                mapped_len: code.len(),
+            })
+        }
+
+        fn function(&self) -> JitFn {
+            // SAFETY: the page holds the emitted function for this ABI; it is
+            // read/execute-only and outlives the returned function pointer
+            // because `NativeProgram` owns this mapping.
+            unsafe { std::mem::transmute::<*mut u8, JitFn>(self.ptr) }
+        }
+    }
+
+    #[cfg(not(windows))]
     impl Drop for ExecutableMemory {
         fn drop(&mut self) {
             if !self.ptr.is_null() && self.mapped_len > 0 {
                 unsafe {
                     libc::munmap(self.ptr as *mut c_void, self.mapped_len);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for ExecutableMemory {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() && self.mapped_len > 0 {
+                unsafe {
+                    winapi::VirtualFree(self.ptr as *mut c_void, 0, winapi::MEM_RELEASE);
                 }
             }
         }
@@ -2790,6 +3472,102 @@ mod native {
             self.push(immediate);
         }
 
+        fn and_ri8(&mut self, reg: u8, immediate: u8) {
+            let mut rex = 0x48;
+            if reg >= 8 {
+                rex |= 0x01;
+            }
+            self.push(rex);
+            self.push(0x83);
+            self.push(0xE0 | (reg & 7));
+            self.push(immediate);
+        }
+
+        fn shl_ri(&mut self, reg: u8, shift: u8) {
+            let mut rex = 0x48;
+            if reg >= 8 {
+                rex |= 0x01;
+            }
+            self.push(rex);
+            self.push(0xC1);
+            self.push(0xE0 | (reg & 7));
+            self.push(shift);
+        }
+
+        fn rex_rb(reg_field: u8, rm_field: u8) -> Option<u8> {
+            let rex = 0x40
+                | if reg_field >= 8 { 0x04 } else { 0 }
+                | if rm_field >= 8 { 0x01 } else { 0 };
+            Some(rex).filter(|byte| *byte != 0x40)
+        }
+
+        /// Scalar double SSE2 arithmetic (`addsd`/`subsd`/`mulsd`).
+        fn sse_binary(&mut self, opcode: u8, dst: u8, src: u8) {
+            self.push(0xF2);
+            if let Some(rex) = Self::rex_rb(dst, src) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(opcode);
+            self.push(0xC0 | ((dst & 7) << 3) | (src & 7));
+        }
+
+        fn movsd_xmm_mem(&mut self, xmm: u8, base: u8, displacement: i32) {
+            self.push(0xF2);
+            if let Some(rex) = Self::rex_rb(xmm, base) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(0x10);
+            self.push(0x80 | ((xmm & 7) << 3) | (base & 7));
+            self.push_i32(displacement);
+        }
+
+        fn movsd_mem_xmm(&mut self, base: u8, displacement: i32, xmm: u8) {
+            self.push(0xF2);
+            if let Some(rex) = Self::rex_rb(xmm, base) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(0x11);
+            self.push(0x80 | ((xmm & 7) << 3) | (base & 7));
+            self.push_i32(displacement);
+        }
+
+        fn cvtsi2sd(&mut self, xmm: u8, gpr: u8) {
+            self.push(0xF2);
+            self.push(Self::rex_w(xmm, gpr));
+            self.push(0x0F);
+            self.push(0x2A);
+            self.push(0xC0 | ((xmm & 7) << 3) | (gpr & 7));
+        }
+
+        fn cvttsd2si(&mut self, gpr: u8, xmm: u8) {
+            self.push(0xF2);
+            self.push(Self::rex_w(gpr, xmm));
+            self.push(0x0F);
+            self.push(0x2C);
+            self.push(0xC0 | ((gpr & 7) << 3) | (xmm & 7));
+        }
+
+        fn movq_gpr_xmm(&mut self, gpr: u8, xmm: u8) {
+            self.push(0x66);
+            self.push(Self::rex_w(xmm, gpr));
+            self.push(0x0F);
+            self.push(0x7E);
+            self.push(0xC0 | ((xmm & 7) << 3) | (gpr & 7));
+        }
+
+        fn ucomisd(&mut self, left: u8, right: u8) {
+            self.push(0x66);
+            if let Some(rex) = Self::rex_rb(left, right) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(0x2E);
+            self.push(0xC0 | ((left & 7) << 3) | (right & 7));
+        }
+
         fn xor_rr(&mut self, dst: u8, src: u8) {
             self.push(Self::rex_w(src, dst));
             self.push(0x31);
@@ -2832,6 +3610,100 @@ mod native {
             self.call_r11();
         }
 
+        #[cfg(windows)]
+        fn mov_rm_rsp(&mut self, reg: u8, displacement: i32) {
+            self.push(Self::rex_w(reg, RSP));
+            self.push(0x8B);
+            self.push(0x80 | ((reg & 7) << 3) | 0x04);
+            self.push(0x24);
+            self.push_i32(displacement);
+        }
+
+        #[cfg(windows)]
+        fn mov_mr_rsp(&mut self, displacement: i32, reg: u8) {
+            self.push(Self::rex_w(reg, RSP));
+            self.push(0x89);
+            self.push(0x80 | ((reg & 7) << 3) | 0x04);
+            self.push(0x24);
+            self.push_i32(displacement);
+        }
+
+        #[cfg(windows)]
+        fn sub_rsp_imm8(&mut self, immediate: u8) {
+            self.push(0x48);
+            self.push(0x83);
+            self.push(0xEC);
+            self.push(immediate);
+        }
+
+        #[cfg(windows)]
+        fn add_rsp_imm8(&mut self, immediate: u8) {
+            self.push(0x48);
+            self.push(0x83);
+            self.push(0xC4);
+            self.push(immediate);
+        }
+
+        /// Places an immediate in ABI argument slot `index` (0-4).
+        fn mov_arg_ri(&mut self, index: u8, immediate: i64) {
+            match index {
+                0 => self.mov_ri(ARG0, immediate),
+                1 => self.mov_ri(ARG1, immediate),
+                2 => self.mov_ri(ARG2, immediate),
+                3 => self.mov_ri(ARG3, immediate),
+                4 => {
+                    #[cfg(not(windows))]
+                    self.mov_ri(R8, immediate);
+                    #[cfg(windows)]
+                    {
+                        self.mov_ri(R10, immediate);
+                        self.mov_mr_rsp(32, R10);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        /// Places a register value in ABI argument slot `index` (0-4).
+        fn mov_arg_rr(&mut self, index: u8, source: u8) {
+            match index {
+                0 => self.mov_rr(ARG0, source),
+                1 => self.mov_rr(ARG1, source),
+                2 => self.mov_rr(ARG2, source),
+                3 => self.mov_rr(ARG3, source),
+                4 => {
+                    #[cfg(not(windows))]
+                    self.mov_rr(R8, source);
+                    #[cfg(windows)]
+                    {
+                        self.mov_rr(R10, source);
+                        self.mov_mr_rsp(32, R10);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        /// Loads a memory operand into ABI argument slot `index` (0-4).
+        fn mov_arg_rm(&mut self, index: u8, base: u8, displacement: i32) {
+            match index {
+                0 => self.mov_rm(base, displacement, ARG0),
+                1 => self.mov_rm(base, displacement, ARG1),
+                2 => self.mov_rm(base, displacement, ARG2),
+                3 => self.mov_rm(base, displacement, ARG3),
+                4 => {
+                    #[cfg(not(windows))]
+                    self.mov_rm(base, displacement, R8);
+                    #[cfg(windows)]
+                    {
+                        self.mov_rm(base, displacement, R10);
+                        self.mov_mr_rsp(32, R10);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+
         fn finish(mut self) -> std::result::Result<Vec<u8>, JitError> {
             if let Some(projected) = self.overflow {
                 return Err(JitError::TooLarge(format!(
@@ -2870,22 +3742,46 @@ mod native {
         let error_label = emitter.new_label();
         let epilogue_label = emitter.new_label();
 
-        // Prologue: preserve rbp, rbx, r13, r14, r15 and bind the four ABI
-        // pointers: rbx=values, r13=vars, r14=constants, r15=RuntimeState.
-        emitter.push(0x55); // push rbp
-        emitter.push(0x53); // push rbx
-        emitter.push_slice(&[0x41, 0x55]); // push r13
-        emitter.push_slice(&[0x41, 0x56]); // push r14
-        emitter.push_slice(&[0x41, 0x57]); // push r15
-        emitter.mov_rr(RBX, RDI);
-        emitter.mov_rr(R13, RSI);
-        emitter.mov_rr(R14, RDX);
-        emitter.mov_rr(R15, RCX);
+        // Prologue: preserve callee-saved registers and bind the ABI pointers:
+        // rbx=values, r13=vars, r14=constants, r15=RuntimeState.
+        #[cfg(not(windows))]
+        {
+            emitter.push(0x55); // push rbp
+            emitter.push(0x53); // push rbx
+            emitter.push_slice(&[0x41, 0x55]); // push r13
+            emitter.push_slice(&[0x41, 0x56]); // push r14
+            emitter.push_slice(&[0x41, 0x57]); // push r15
+            emitter.mov_rr(RBX, RDI);
+            emitter.mov_rr(R13, RSI);
+            emitter.mov_rr(R14, RDX);
+            emitter.mov_rr(R15, RCX);
+            emitter.mov_rr(RAX, R8);
+        }
+        #[cfg(windows)]
+        {
+            // Win64 passes values/vars/constants/state in rcx, rdx, r8, r9 and
+            // the fifth argument on the stack at [rsp+40] on entry. rdi/rsi
+            // are callee-saved on Windows and are saved because generated code
+            // uses them as scratch registers.
+            emitter.mov_rm_rsp(RAX, 40);
+            emitter.push(0x55); // push rbp
+            emitter.push(0x53); // push rbx
+            emitter.push(0x56); // push rsi
+            emitter.push(0x57); // push rdi
+            emitter.push_slice(&[0x41, 0x55]); // push r13
+            emitter.push_slice(&[0x41, 0x56]); // push r14
+            emitter.push_slice(&[0x41, 0x57]); // push r15
+            emitter.sub_rsp_imm8(32); // reserve Win64 shadow space
+            emitter.mov_rr(RBX, RCX);
+            emitter.mov_rr(R13, RDX);
+            emitter.mov_rr(R14, R8);
+            emitter.mov_rr(R15, R9);
+        }
 
-        // OSR entry: the fifth ABI argument (r8) selects the basic block to
-        // enter. Normal execution passes 0 and falls through to block 0.
+        // OSR entry: the fifth ABI argument selects the basic block to enter.
+        // Normal execution passes 0 and falls through to block 0.
         for (index, label) in block_labels.iter().enumerate().skip(1) {
-            emitter.cmp_ri32(R8, index as i32);
+            emitter.cmp_ri32(RAX, index as i32);
             emitter.jcc_label(0x84, *label); // je
         }
         emitter.jmp_label(block_labels[0]);
@@ -2893,9 +3789,9 @@ mod native {
         for (index, block) in function.blocks.iter().enumerate() {
             emitter.bind(block_labels[index]);
             if let Some(&loop_index) = prepared.loop_plan.entry_turns.get(&block.id) {
-                emitter.mov_ri(RDI, loop_index as i64);
-                emitter.mov_ri(RSI, block.offset as i64);
-                emitter.mov_rr(RDX, R15);
+                emitter.mov_arg_ri(0, loop_index as i64);
+                emitter.mov_arg_ri(1, block.offset as i64);
+                emitter.mov_arg_rr(2, R15);
                 emitter.call_abs(rt_loop_turn as *const () as usize);
                 emit_error_check(&mut emitter, &error_label);
             }
@@ -2915,18 +3811,18 @@ mod native {
                     if_true,
                     if_false,
                 } => {
-                    emitter.mov_rm(RBX, (*condition as i32) * 8, RDI);
-                    emitter.mov_ri(RSI, block.offset as i64);
-                    emitter.mov_rr(RDX, R15);
+                    emitter.mov_arg_rm(0, RBX, (*condition as i32) * 8);
+                    emitter.mov_arg_ri(1, block.offset as i64);
+                    emitter.mov_arg_rr(2, R15);
                     emitter.call_abs(rt_truthy as *const () as usize);
                     emit_error_check(&mut emitter, &error_label);
                     emitter.test_eax_eax();
                     let false_edge = emitter.new_label();
                     emitter.jcc_label(0x84, false_edge); // jz
                     if let Some(&loop_index) = prepared.loop_plan.true_turns.get(&block.id) {
-                        emitter.mov_ri(RDI, loop_index as i64);
-                        emitter.mov_ri(RSI, block.offset as i64);
-                        emitter.mov_rr(RDX, R15);
+                        emitter.mov_arg_ri(0, loop_index as i64);
+                        emitter.mov_arg_ri(1, block.offset as i64);
+                        emitter.mov_arg_rr(2, R15);
                         emitter.call_abs(rt_loop_turn as *const () as usize);
                         emit_error_check(&mut emitter, &error_label);
                     }
@@ -2943,15 +3839,15 @@ mod native {
                     emit_edge(&mut emitter, function, block.id, *if_false, &block_labels)?;
                 }
                 IrTerminator::Return(Some(value)) => {
-                    emitter.mov_ri(RDI, block.offset as i64);
-                    emitter.mov_rr(RSI, R15);
+                    emitter.mov_arg_ri(0, block.offset as i64);
+                    emitter.mov_arg_rr(1, R15);
                     emitter.call_abs(rt_return_offset as *const () as usize);
                     emitter.mov_rm(RBX, (*value as i32) * 8, RAX);
                     emitter.jmp_label(epilogue_label);
                 }
                 IrTerminator::Return(None) => {
-                    emitter.mov_ri(RDI, block.offset as i64);
-                    emitter.mov_rr(RSI, R15);
+                    emitter.mov_arg_ri(0, block.offset as i64);
+                    emitter.mov_arg_rr(1, R15);
                     emitter.call_abs(rt_return_offset as *const () as usize);
                     emitter.xor_rr(RAX, RAX);
                     emitter.jmp_label(epilogue_label);
@@ -2962,9 +3858,16 @@ mod native {
         emitter.bind(error_label);
         emitter.xor_rr(RAX, RAX);
         emitter.bind(epilogue_label);
+        #[cfg(windows)]
+        emitter.add_rsp_imm8(32);
         emitter.push_slice(&[0x41, 0x5F]); // pop r15
         emitter.push_slice(&[0x41, 0x5E]); // pop r14
         emitter.push_slice(&[0x41, 0x5D]); // pop r13
+        #[cfg(windows)]
+        {
+            emitter.push(0x5F); // pop rdi
+            emitter.push(0x5E); // pop rsi
+        }
         emitter.push(0x5B); // pop rbx
         emitter.push(0x5D); // pop rbp
         emitter.push(0xC3); // ret
@@ -2985,8 +3888,8 @@ mod native {
             return;
         };
         for &loop_index in indices {
-            emitter.mov_ri(RDI, loop_index as i64);
-            emitter.mov_rr(RSI, R15);
+            emitter.mov_arg_ri(0, loop_index as i64);
+            emitter.mov_arg_rr(1, R15);
             emitter.call_abs(rt_loop_reset as *const () as usize);
         }
     }
@@ -3056,8 +3959,8 @@ mod native {
     ) -> std::result::Result<(), JitError> {
         let offset = instruction.offset;
         if prepared.charge_every_instruction || prepared.statement_offsets.contains(&offset) {
-            emitter.mov_ri(RDI, offset as i64);
-            emitter.mov_rr(RSI, R15);
+            emitter.mov_arg_ri(0, offset as i64);
+            emitter.mov_arg_rr(1, R15);
             emitter.call_abs(rt_step as *const () as usize);
             emit_error_check(emitter, error_label);
         }
@@ -3073,9 +3976,9 @@ mod native {
                 emitter.mov_rm(R13, (slot as i32) * 8, RAX);
                 emitter.cmp_ri32(RAX, TAG_UNBOUND as i32);
                 emitter.jcc_label(0x85, ok); // jne
-                emitter.mov_ri(RDI, slot as i64);
-                emitter.mov_ri(RSI, offset as i64);
-                emitter.mov_rr(RDX, R15);
+                emitter.mov_arg_ri(0, slot as i64);
+                emitter.mov_arg_ri(1, offset as i64);
+                emitter.mov_arg_rr(2, R15);
                 emitter.call_abs(rt_unknown_var as *const () as usize);
                 emitter.jmp_label(*error_label);
                 emitter.bind(ok);
@@ -3083,21 +3986,21 @@ mod native {
             }
             IrOp::Store { name, value } => {
                 let slot = name_slot_of(constants, prepared, *name, offset)?;
-                emitter.mov_rm(RBX, (*value as i32) * 8, RDI);
-                emitter.mov_ri(RSI, slot as i64);
-                emitter.mov_ri(RDX, 0);
-                emitter.mov_ri(RCX, offset as i64);
-                emitter.mov_rr(R8, R15);
+                emitter.mov_arg_rm(0, RBX, (*value as i32) * 8);
+                emitter.mov_arg_ri(1, slot as i64);
+                emitter.mov_arg_ri(2, 0);
+                emitter.mov_arg_ri(3, offset as i64);
+                emitter.mov_arg_rr(4, R15);
                 emitter.call_abs(rt_store as *const () as usize);
                 emit_error_check(emitter, error_label);
             }
             IrOp::DeclareConst { name, value } => {
                 let slot = name_slot_of(constants, prepared, *name, offset)?;
-                emitter.mov_rm(RBX, (*value as i32) * 8, RDI);
-                emitter.mov_ri(RSI, slot as i64);
-                emitter.mov_ri(RDX, 1);
-                emitter.mov_ri(RCX, offset as i64);
-                emitter.mov_rr(R8, R15);
+                emitter.mov_arg_rm(0, RBX, (*value as i32) * 8);
+                emitter.mov_arg_ri(1, slot as i64);
+                emitter.mov_arg_ri(2, 1);
+                emitter.mov_arg_ri(3, offset as i64);
+                emitter.mov_arg_rr(4, R15);
                 emitter.call_abs(rt_store as *const () as usize);
                 emit_error_check(emitter, error_label);
             }
@@ -3105,6 +4008,14 @@ mod native {
                 // See the portable evaluator: top-level `DROP` is a no-op
                 // because only globals exist in the supported native subset.
                 let _slot = name_slot_of(constants, prepared, *name, offset)?;
+            }
+            IrOp::DefFunction { .. } => {
+                emitter.mov_ri(RAX, TAG_NOTHING);
+                store_result(emitter, instruction.result);
+            }
+            IrOp::Copy(value) => {
+                emitter.mov_rm(RBX, (*value as i32) * 8, RAX);
+                store_result(emitter, instruction.result);
             }
             IrOp::Binary {
                 opcode,
@@ -3116,7 +4027,9 @@ mod native {
                     opcode: *opcode,
                 })?;
                 if matches!(op_id, 0..=2) {
-                    let fallback = emitter.new_label();
+                    let guarded_fallback = emitter.new_label();
+                    let runtime_fallback = emitter.new_label();
+                    let not_both_ints = emitter.new_label();
                     let overflow = emitter.new_label();
                     let done = emitter.new_label();
                     emitter.mov_rm(RBX, (*left as i32) * 8, RAX);
@@ -3124,7 +4037,7 @@ mod native {
                     emitter.mov_rr(RDX, RAX);
                     emitter.and_rr(RDX, RCX);
                     emitter.test_ri32(RDX, 1);
-                    emitter.jcc_label(0x84, fallback); // jz -> not both ints
+                    emitter.jcc_label(0x84, not_both_ints); // jz -> not both ints
                     emitter.sar_ri(RAX, 1);
                     emitter.sar_ri(RCX, 1);
                     match op_id {
@@ -3151,23 +4064,146 @@ mod native {
                     emitter.or_ri8(RAX, 1);
                     emitter.add_mem_imm8(R15, OFF_INT_HITS, 1);
                     emitter.jmp_label(done);
+
                     emitter.bind(overflow);
                     emitter.add_mem_imm8(R15, OFF_OVERFLOW, 1);
-                    emitter.bind(fallback);
-                    emitter.mov_ri(RDI, op_id as i64);
-                    emitter.mov_rm(RBX, (*left as i32) * 8, RSI);
-                    emitter.mov_rm(RBX, (*right as i32) * 8, RDX);
-                    emitter.mov_ri(RCX, offset as i64);
-                    emitter.mov_rr(R8, R15);
+                    emitter.jmp_label(guarded_fallback);
+
+                    emitter.bind(not_both_ints);
+                    // A numeric operand is either an inline int (low bit set)
+                    // or an unboxed float (low three bits `TAG_FLOAT`).
+                    let left_is_int = emitter.new_label();
+                    emitter.test_ri32(RAX, 1);
+                    emitter.jcc_label(0x85, left_is_int);
+                    emitter.mov_rr(RSI, RAX);
+                    emitter.and_ri8(RSI, 7);
+                    emitter.cmp_ri32(RSI, TAG_FLOAT as i32);
+                    emitter.jcc_label(0x85, guarded_fallback);
+                    emitter.bind(left_is_int);
+                    let right_is_int = emitter.new_label();
+                    emitter.test_ri32(RCX, 1);
+                    emitter.jcc_label(0x85, right_is_int);
+                    emitter.mov_rr(RSI, RCX);
+                    emitter.and_ri8(RSI, 7);
+                    emitter.cmp_ri32(RSI, TAG_FLOAT as i32);
+                    emitter.jcc_label(0x85, guarded_fallback);
+                    emitter.bind(right_is_int);
+
+                    // Convert both operands to XMM0/XMM1 as unboxed `f64`.
+                    let left_float = emitter.new_label();
+                    let left_done = emitter.new_label();
+                    emitter.test_ri32(RAX, 1);
+                    emitter.jcc_label(0x84, left_float);
+                    emitter.mov_rr(RSI, RAX);
+                    emitter.sar_ri(RSI, 1);
+                    emitter.cvtsi2sd(XMM0, RSI);
+                    emitter.jmp_label(left_done);
+                    emitter.bind(left_float);
+                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+                    emitter.mov_rr(RSI, RAX);
+                    emitter.sar_ri(RSI, 3);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.movsd_xmm_mem(XMM0, R10, 0);
+                    emitter.bind(left_done);
+
+                    let right_float = emitter.new_label();
+                    let right_done = emitter.new_label();
+                    emitter.test_ri32(RCX, 1);
+                    emitter.jcc_label(0x84, right_float);
+                    emitter.mov_rr(RSI, RCX);
+                    emitter.sar_ri(RSI, 1);
+                    emitter.cvtsi2sd(XMM1, RSI);
+                    emitter.jmp_label(right_done);
+                    emitter.bind(right_float);
+                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+                    emitter.mov_rr(RSI, RCX);
+                    emitter.sar_ri(RSI, 3);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.movsd_xmm_mem(XMM1, R10, 0);
+                    emitter.bind(right_done);
+
+                    match op_id {
+                        0 => emitter.sse_binary(0x58, XMM0, XMM1),
+                        1 => emitter.sse_binary(0x5C, XMM0, XMM1),
+                        _ => emitter.sse_binary(0x59, XMM0, XMM1),
+                    }
+
+                    // A non-finite result must take the runtime path so the
+                    // exact `Error::Runtime` message and span are produced.
+                    emitter.movq_gpr_xmm(R10, XMM0);
+                    emitter.mov_ri(R8, 0x7ff0_0000_0000_0000_u64 as i64);
+                    emitter.mov_rr(R9, R10);
+                    emitter.and_rr(R9, R8);
+                    emitter.cmp_rr(R9, R8);
+                    emitter.jcc_label(0x84, runtime_fallback);
+
+                    // Encode an exact safe integer result inline, like
+                    // `tag_value_at`, so long loops do not consume float slots
+                    // for values that are integers.
+                    let allocate_float = emitter.new_label();
+                    emitter.mov_ri(R8, i64::MIN);
+                    emitter.cmp_rr(R10, R8);
+                    emitter.jcc_label(0x84, allocate_float); // -0.0 keeps its sign
+                    emitter.cvttsd2si(R9, XMM0);
+                    emitter.cvtsi2sd(XMM1, R9);
+                    emitter.ucomisd(XMM0, XMM1);
+                    emitter.jcc_label(0x85, allocate_float); // not integral
+                    emitter.mov_ri(R8, MAX_SAFE_INT);
+                    emitter.cmp_rr(R9, R8);
+                    emitter.jcc_label(0x8F, allocate_float);
+                    emitter.mov_ri(R8, MIN_SAFE_INT);
+                    emitter.cmp_rr(R9, R8);
+                    emitter.jcc_label(0x8C, allocate_float);
+                    emitter.mov_rr(RAX, R9);
+                    emitter.shl_ri(RAX, 1);
+                    emitter.or_ri8(RAX, 1);
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_HITS, 1);
+                    emitter.jmp_label(done);
+
+                    emitter.bind(allocate_float);
+                    emitter.mov_rm(R15, OFF_FLOAT_COUNT, RDX);
+                    emitter.mov_rm(R15, OFF_FLOAT_LIMIT, RSI);
+                    emitter.cmp_rr(RDX, RSI);
+                    emitter.jcc_label(0x8D, runtime_fallback); // jge cap
+                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+                    emitter.mov_rr(RSI, RDX);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.movsd_mem_xmm(R10, 0, XMM0);
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_COUNT, 1);
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_HITS, 1);
+                    emitter.mov_rr(RAX, RDX);
+                    emitter.shl_ri(RAX, 3);
+                    emitter.or_ri8(RAX, TAG_FLOAT as u8);
+                    emitter.jmp_label(done);
+
+                    emitter.bind(guarded_fallback);
+                    emitter.mov_arg_ri(0, op_id as i64);
+                    emitter.mov_arg_rm(1, RBX, (*left as i32) * 8);
+                    emitter.mov_arg_rm(2, RBX, (*right as i32) * 8);
+                    emitter.mov_arg_ri(3, offset as i64);
+                    emitter.mov_arg_rr(4, R15);
                     emitter.call_abs(rt_binary_guarded as *const () as usize);
+                    emitter.jmp_label(done);
+
+                    emitter.bind(runtime_fallback);
+                    emitter.mov_arg_ri(0, op_id as i64);
+                    emitter.mov_arg_rm(1, RBX, (*left as i32) * 8);
+                    emitter.mov_arg_rm(2, RBX, (*right as i32) * 8);
+                    emitter.mov_arg_ri(3, offset as i64);
+                    emitter.mov_arg_rr(4, R15);
+                    emitter.call_abs(rt_binary as *const () as usize);
+
                     emitter.bind(done);
                     emit_error_check(emitter, error_label);
                 } else {
-                    emitter.mov_ri(RDI, op_id as i64);
-                    emitter.mov_rm(RBX, (*left as i32) * 8, RSI);
-                    emitter.mov_rm(RBX, (*right as i32) * 8, RDX);
-                    emitter.mov_ri(RCX, offset as i64);
-                    emitter.mov_rr(R8, R15);
+                    emitter.mov_arg_ri(0, op_id as i64);
+                    emitter.mov_arg_rm(1, RBX, (*left as i32) * 8);
+                    emitter.mov_arg_rm(2, RBX, (*right as i32) * 8);
+                    emitter.mov_arg_ri(3, offset as i64);
+                    emitter.mov_arg_rr(4, R15);
                     emitter.call_abs(rt_binary as *const () as usize);
                     emit_error_check(emitter, error_label);
                 }
@@ -3178,18 +4214,23 @@ mod native {
                     offset,
                     opcode: *opcode,
                 })?;
-                emitter.mov_ri(RDI, op_id as i64);
-                emitter.mov_rm(RBX, (*operand as i32) * 8, RSI);
-                emitter.mov_ri(RDX, offset as i64);
-                emitter.mov_rr(RCX, R15);
+                emitter.mov_arg_ri(0, op_id as i64);
+                emitter.mov_arg_rm(1, RBX, (*operand as i32) * 8);
+                emitter.mov_arg_ri(2, offset as i64);
+                emitter.mov_arg_rr(3, R15);
                 emitter.call_abs(rt_unary as *const () as usize);
                 emit_error_check(emitter, error_label);
                 store_result(emitter, instruction.result);
             }
+            IrOp::Call { .. } => {
+                return Err(JitError::UnsupportedOperation(
+                    "a direct CALL reached native emission without inlining".to_string(),
+                ));
+            }
             IrOp::Say(value) => {
-                emitter.mov_rm(RBX, (*value as i32) * 8, RDI);
-                emitter.mov_ri(RSI, offset as i64);
-                emitter.mov_rr(RDX, R15);
+                emitter.mov_arg_rm(0, RBX, (*value as i32) * 8);
+                emitter.mov_arg_ri(1, offset as i64);
+                emitter.mov_arg_rr(2, R15);
                 emitter.call_abs(rt_say as *const () as usize);
                 emit_error_check(emitter, error_label);
             }
@@ -3241,7 +4282,7 @@ mod native {
     }
 }
 
-#[cfg(all(unix, target_arch = "x86_64"))]
+#[cfg(all(any(unix, windows), target_arch = "x86_64"))]
 use native::ExecutableMemory;
 
 #[cfg(test)]
