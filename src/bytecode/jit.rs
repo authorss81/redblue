@@ -96,6 +96,84 @@ impl BackendKind {
     }
 }
 
+/// A runtime trampoline referenced by emitted machine code.
+///
+/// Machine code emitted by the x86-64 backend embeds the absolute address of
+/// each runtime helper. AOT artifacts are built in one process and executed in
+/// another, so those immediate operands are recorded as relocations and patched
+/// with the executing process's addresses when the artifact is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AotSymbol {
+    Truthy,
+    Binary,
+    BinaryGuarded,
+    Unary,
+    Say,
+    Store,
+    UnknownVar,
+    Step,
+    LoopTurn,
+    LoopReset,
+    Recycle,
+    ReturnOffset,
+}
+
+impl AotSymbol {
+    /// Stable one-byte tag used by the AOT payload encoding.
+    pub fn tag(self) -> u8 {
+        match self {
+            AotSymbol::Truthy => 0,
+            AotSymbol::Binary => 1,
+            AotSymbol::BinaryGuarded => 2,
+            AotSymbol::Unary => 3,
+            AotSymbol::Say => 4,
+            AotSymbol::Store => 5,
+            AotSymbol::UnknownVar => 6,
+            AotSymbol::Step => 7,
+            AotSymbol::LoopTurn => 8,
+            AotSymbol::LoopReset => 9,
+            AotSymbol::Recycle => 10,
+            AotSymbol::ReturnOffset => 11,
+        }
+    }
+
+    /// Parses a tag produced by [`AotSymbol::tag`].
+    pub fn from_tag(tag: u8) -> Option<Self> {
+        Some(match tag {
+            0 => AotSymbol::Truthy,
+            1 => AotSymbol::Binary,
+            2 => AotSymbol::BinaryGuarded,
+            3 => AotSymbol::Unary,
+            4 => AotSymbol::Say,
+            5 => AotSymbol::Store,
+            6 => AotSymbol::UnknownVar,
+            7 => AotSymbol::Step,
+            8 => AotSymbol::LoopTurn,
+            9 => AotSymbol::LoopReset,
+            10 => AotSymbol::Recycle,
+            11 => AotSymbol::ReturnOffset,
+            _ => return None,
+        })
+    }
+}
+
+/// What an eight-byte immediate in AOT machine code must be patched to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AotRelocationKind {
+    /// The address of a runtime trampoline.
+    Trampoline(AotSymbol),
+    /// The pointer to a loop header's liveness-root slice.
+    LiveList(u32),
+}
+
+/// One eight-byte absolute immediate in emitted machine code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AotRelocation {
+    /// Byte offset of the little-endian 64-bit immediate in the code buffer.
+    pub offset: u32,
+    pub kind: AotRelocationKind,
+}
+
 /// A clean, typed failure from compiling or running native IR.
 #[derive(Debug, Clone)]
 pub enum JitError {
@@ -438,6 +516,9 @@ pub struct NativeProgram {
     pub(crate) recycle_live: Vec<Option<Box<[ValueId]>>>,
     #[cfg(all(unix, target_arch = "x86_64"))]
     pub(crate) executable: Option<ExecutableMemory>,
+    /// Relocations for the emitted machine code. Valid on every target as an
+    /// empty list for the portable backend.
+    pub(crate) aot_relocations: Vec<AotRelocation>,
 }
 
 impl NativeProgram {
@@ -450,6 +531,12 @@ impl NativeProgram {
     /// backend.
     pub fn machine_code(&self) -> &[u8] {
         &self.machine_code
+    }
+
+    /// Absolute-address relocations in [`NativeProgram::machine_code`], used
+    /// by the AOT executable loader to patch build-time addresses.
+    pub fn aot_relocations(&self) -> &[AotRelocation] {
+        &self.aot_relocations
     }
 
     /// The returned SSA value count reserved by this program.
@@ -1021,6 +1108,89 @@ pub fn compile_chunk_with_backend(
             inline_offsets,
         },
     )
+}
+
+/// Loads a previously compiled AOT machine-code payload for `chunk`.
+///
+/// The machine code was emitted at build time. Loading reconstructs the same
+/// verified IR and trampoline metadata the emitter used, then patches every
+/// recorded absolute address (runtime helpers and liveness-root pointers) to
+/// this process before mapping the code read/execute-only. No machine code is
+/// emitted on this path.
+pub fn load_aot_chunk(
+    chunk: &Chunk,
+    machine_code: &[u8],
+    relocations: &[AotRelocation],
+) -> std::result::Result<NativeProgram, JitError> {
+    if !BackendKind::native_supported() {
+        return Err(JitError::UnsupportedPlatform(
+            "native x86-64 AOT code is only available on unix x86-64 targets".to_string(),
+        ));
+    }
+    let (mut function, stack_layout) =
+        lower_block_with_calls_with_stack_layout(&chunk.main, &chunk.constants)?;
+    let mut spans: Vec<Span> = chunk
+        .main
+        .code
+        .iter()
+        .map(|instruction| Span::new(instruction.line as usize, 1))
+        .collect();
+    let mut inline_offsets = BTreeMap::new();
+    inline_direct_calls(
+        &mut function,
+        &chunk.main,
+        &chunk.constants,
+        &mut spans,
+        &mut inline_offsets,
+    )?;
+    verify_function(&function)?;
+    let loop_sites = crate::bytecode::format::loop_sites(&chunk.main);
+    let prepared = prepare(
+        &function,
+        &chunk.constants,
+        Some(&chunk.main.code),
+        Some(&loop_sites),
+    )?;
+    let recycle_live = compute_recycle_live_sets(&function);
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    {
+        let patched = native::relocate(machine_code, relocations, &recycle_live)?;
+        if patched.len() > MAX_NATIVE_CODE_BYTES {
+            return Err(JitError::TooLarge(format!(
+                "AOT machine code is {} bytes, above limit {MAX_NATIVE_CODE_BYTES}",
+                patched.len()
+            )));
+        }
+        let executable = native::map_code(&patched)?;
+        Ok(NativeProgram {
+            function,
+            constants: chunk.constants.clone(),
+            var_names: prepared.var_names,
+            name_slots: prepared.name_slots,
+            backend: BackendKind::X86_64Native,
+            max_phis: prepared.max_phis,
+            machine_code: patched,
+            spans: Some(spans),
+            stack_layout: Some(stack_layout),
+            statement_offsets: prepared.statement_offsets,
+            charge_every_instruction: prepared.charge_every_instruction,
+            loop_plan: prepared.loop_plan,
+            max_steps: crate::interpreter::resolve_max_steps(),
+            max_iterations: crate::interpreter::resolve_max_iterations(),
+            inline_offsets,
+            recycle_live,
+            executable: Some(executable),
+            aot_relocations: relocations.to_vec(),
+        })
+    }
+    #[cfg(not(all(unix, target_arch = "x86_64")))]
+    {
+        let _ = (prepared, recycle_live, machine_code, relocations);
+        let _ = (spans, stack_layout, inline_offsets);
+        Err(JitError::UnsupportedPlatform(
+            "native x86-64 AOT code is not available on this target".to_string(),
+        ))
+    }
 }
 
 /// Where a top-level function declaration binds its name in the lowered IR.
@@ -1956,11 +2126,12 @@ fn compile_internal(
             recycle_live,
             #[cfg(all(unix, target_arch = "x86_64"))]
             executable: None,
+            aot_relocations: Vec::new(),
         }),
         BackendKind::X86_64Native => {
             #[cfg(all(unix, target_arch = "x86_64"))]
             {
-                let (machine_code, executable) =
+                let (machine_code, executable, aot_relocations) =
                     native::compile(function, constants, &prepared, &recycle_live)?;
                 Ok(NativeProgram {
                     function: function.clone(),
@@ -1980,6 +2151,7 @@ fn compile_internal(
                     inline_offsets,
                     recycle_live,
                     executable: Some(executable),
+                    aot_relocations,
                 })
             }
             #[cfg(not(all(unix, target_arch = "x86_64")))]
@@ -3909,6 +4081,8 @@ mod native {
         bytes: Vec<u8>,
         labels: Vec<Option<usize>>,
         patches: Vec<Patch>,
+        relocations: Vec<AotRelocation>,
+        unresolved_relocation: bool,
         overflow: Option<usize>,
     }
 
@@ -3918,6 +4092,8 @@ mod native {
                 bytes: Vec::new(),
                 labels: Vec::new(),
                 patches: Vec::new(),
+                relocations: Vec::new(),
+                unresolved_relocation: false,
                 overflow: None,
             }
         }
@@ -4219,9 +4395,61 @@ mod native {
             self.push_slice(&[0x41, 0xFF, 0xD3]);
         }
 
+        fn symbol_for_trampoline(address: usize) -> Option<AotSymbol> {
+            let candidates = [
+                (AotSymbol::Truthy, rt_truthy as *const () as usize),
+                (AotSymbol::Binary, rt_binary as *const () as usize),
+                (
+                    AotSymbol::BinaryGuarded,
+                    rt_binary_guarded as *const () as usize,
+                ),
+                (AotSymbol::Unary, rt_unary as *const () as usize),
+                (AotSymbol::Say, rt_say as *const () as usize),
+                (AotSymbol::Store, rt_store as *const () as usize),
+                (AotSymbol::UnknownVar, rt_unknown_var as *const () as usize),
+                (AotSymbol::Step, rt_step as *const () as usize),
+                (AotSymbol::LoopTurn, rt_loop_turn as *const () as usize),
+                (AotSymbol::LoopReset, rt_loop_reset as *const () as usize),
+                (AotSymbol::Recycle, rt_recycle as *const () as usize),
+                (
+                    AotSymbol::ReturnOffset,
+                    rt_return_offset as *const () as usize,
+                ),
+            ];
+            candidates
+                .iter()
+                .find(|(_, candidate)| *candidate == address)
+                .map(|(symbol, _)| *symbol)
+        }
+
         fn call_abs(&mut self, address: usize) {
+            // `mov_ri` emits REX, opcode, then the eight-byte immediate.
+            let offset = self.bytes.len().saturating_add(2);
             self.mov_ri(R11, address as i64);
+            match Self::symbol_for_trampoline(address) {
+                Some(symbol) if offset <= u32::MAX as usize => {
+                    self.relocations.push(AotRelocation {
+                        offset: offset as u32,
+                        kind: AotRelocationKind::Trampoline(symbol),
+                    });
+                }
+                _ => self.unresolved_relocation = true,
+            }
             self.call_r11();
+        }
+
+        /// Emits a value immediate and records it as a relocation.
+        fn mov_arg_ri_reloc(&mut self, index: u8, immediate: i64, kind: AotRelocationKind) {
+            let offset = self.bytes.len().saturating_add(2);
+            self.mov_arg_ri(index, immediate);
+            if offset <= u32::MAX as usize {
+                self.relocations.push(AotRelocation {
+                    offset: offset as u32,
+                    kind,
+                });
+            } else {
+                self.unresolved_relocation = true;
+            }
         }
 
         /// Places an immediate in ABI argument slot `index` (0-4).
@@ -4260,7 +4488,12 @@ mod native {
             }
         }
 
-        fn finish(mut self) -> std::result::Result<Vec<u8>, JitError> {
+        fn finish(mut self) -> std::result::Result<(Vec<u8>, Vec<AotRelocation>), JitError> {
+            if self.unresolved_relocation {
+                return Err(JitError::InvalidIr(
+                    "native emitter referenced an unknown runtime trampoline".to_string(),
+                ));
+            }
             if let Some(projected) = self.overflow {
                 return Err(JitError::TooLarge(format!(
                     "emitted native code would exceed limit {MAX_NATIVE_CODE_BYTES} (projected {projected} bytes)"
@@ -4282,7 +4515,7 @@ mod native {
                 })?;
                 self.bytes[patch.at..patch.at + 4].copy_from_slice(&relative.to_le_bytes());
             }
-            Ok(self.bytes)
+            Ok((self.bytes, self.relocations))
         }
     }
 
@@ -4291,7 +4524,7 @@ mod native {
         constants: &[Constant],
         prepared: &Prepared,
         recycle_live: &[Option<Box<[ValueId]>>],
-    ) -> std::result::Result<(Vec<u8>, ExecutableMemory), JitError> {
+    ) -> std::result::Result<(Vec<u8>, ExecutableMemory, Vec<AotRelocation>), JitError> {
         let mut emitter = Emitter::new();
         let block_labels: Vec<usize> = (0..function.blocks.len())
             .map(|_| emitter.new_label())
@@ -4335,7 +4568,11 @@ mod native {
                 emitter.cmp_rr(RDX, RSI);
                 emitter.jcc_label(0x8C, skip_recycle); // jl: below watermark
                 emitter.mov_arg_rr(0, RBX);
-                emitter.mov_arg_ri(1, live.as_ptr() as usize as i64);
+                emitter.mov_arg_ri_reloc(
+                    1,
+                    live.as_ptr() as usize as i64,
+                    AotRelocationKind::LiveList(block.id),
+                );
                 emitter.mov_arg_ri(2, live.len() as i64);
                 emitter.mov_arg_rr(3, R15);
                 emitter.call_abs(rt_recycle as *const () as usize);
@@ -4418,7 +4655,7 @@ mod native {
         emitter.push(0x5D); // pop rbp
         emitter.push(0xC3); // ret
 
-        let code = emitter.finish()?;
+        let (code, relocations) = emitter.finish()?;
         if code.len() > MAX_NATIVE_CODE_BYTES {
             return Err(JitError::TooLarge(format!(
                 "emitted {} bytes of native code, above limit {MAX_NATIVE_CODE_BYTES}",
@@ -4426,7 +4663,72 @@ mod native {
             )));
         }
         let executable = ExecutableMemory::new(&code)?;
-        Ok((code, executable))
+        Ok((code, executable, relocations))
+    }
+
+    fn trampoline_address(symbol: AotSymbol) -> usize {
+        match symbol {
+            AotSymbol::Truthy => rt_truthy as *const () as usize,
+            AotSymbol::Binary => rt_binary as *const () as usize,
+            AotSymbol::BinaryGuarded => rt_binary_guarded as *const () as usize,
+            AotSymbol::Unary => rt_unary as *const () as usize,
+            AotSymbol::Say => rt_say as *const () as usize,
+            AotSymbol::Store => rt_store as *const () as usize,
+            AotSymbol::UnknownVar => rt_unknown_var as *const () as usize,
+            AotSymbol::Step => rt_step as *const () as usize,
+            AotSymbol::LoopTurn => rt_loop_turn as *const () as usize,
+            AotSymbol::LoopReset => rt_loop_reset as *const () as usize,
+            AotSymbol::Recycle => rt_recycle as *const () as usize,
+            AotSymbol::ReturnOffset => rt_return_offset as *const () as usize,
+        }
+    }
+
+    pub(crate) fn map_code(code: &[u8]) -> std::result::Result<ExecutableMemory, JitError> {
+        ExecutableMemory::new(code)
+    }
+
+    /// Patches an AOT machine-code buffer's absolute immediates for this
+    /// process.
+    pub(crate) fn relocate(
+        code: &[u8],
+        relocations: &[AotRelocation],
+        recycle_live: &[Option<Box<[ValueId]>>],
+    ) -> std::result::Result<Vec<u8>, JitError> {
+        if code.is_empty() {
+            return Err(JitError::InvalidIr(
+                "AOT payload carries no machine code".to_string(),
+            ));
+        }
+        let mut patched = code.to_vec();
+        for relocation in relocations {
+            let offset = relocation.offset as usize;
+            let end = offset
+                .checked_add(8)
+                .ok_or_else(|| JitError::InvalidIr("AOT relocation offset overflow".to_string()))?;
+            if end > patched.len() {
+                return Err(JitError::InvalidIr(format!(
+                    "AOT relocation at offset {} is outside {} code bytes",
+                    relocation.offset,
+                    patched.len()
+                )));
+            }
+            let address = match relocation.kind {
+                AotRelocationKind::Trampoline(symbol) => trampoline_address(symbol),
+                AotRelocationKind::LiveList(block) => {
+                    let live = recycle_live
+                        .get(block as usize)
+                        .and_then(|entry| entry.as_deref())
+                        .ok_or_else(|| {
+                            JitError::InvalidIr(format!(
+                                "AOT live-list relocation names block {block}, which has no root list"
+                            ))
+                        })?;
+                    live.as_ptr() as usize
+                }
+            };
+            patched[offset..end].copy_from_slice(&(address as i64).to_le_bytes());
+        }
+        Ok(patched)
     }
 
     fn emit_loop_resets(emitter: &mut Emitter, resets: Option<&Vec<usize>>) {

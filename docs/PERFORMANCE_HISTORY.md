@@ -860,3 +860,52 @@ When executing any optimization phase, the agent must adhere to the following pr
     --rb "$PWD/target/debug/rb" --runs 1 \
     --md-out target/tmp/bench_md.md --json-out target/tmp/bench.json
   ```
+
+### Phase 210: AOT Native Machine-Code Backend (`rb build --native`)
+* **Optimization Mechanism**:
+  `rb build --native <source.rbl> -o <bin>` now emits verified bytecode through
+  the SSA IR lowerer and the x86-64 native emitter at build time, then embeds
+  the resulting machine code, relocation table, and bytecode fallback in the
+  native executable trailer (`RBAOT001` payload inside `RBLDEXE1`, protected by
+  an FNV-1a checksum). Each absolute runtime trampoline address and loop-header
+  liveness-root pointer emitted by the backend is recorded as an AOT relocation
+  and patched to the executing process's addresses before the W^X page is
+  mapped. Loading reconstructs only verified IR/metadata for the runtime
+  helpers and executes the build-time machine code; it does not re-emit machine
+  code. Programs outside the verified native subset (for example recursive
+  calls or list construction) still build cleanly and fall back to the bytecode
+  VM at runtime, preserving parity with `rb run`. The default `--target host`
+  artifact keeps its bytecode-only payload.
+* **Hardware**: AMD EPYC 9V45 96-Core Processor (4 vCPU visible),
+  Linux 7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`,
+  debug test profile, same machine back-to-back.
+* **Measured Timings (`scripts/bench_vs_rust.py --runs 3`, medians)**:
+  `rb run` tree-walker vs `rb build --native` standalone AOT executable vs
+  `rustc -O`:
+
+  | Benchmark | `rb run` (median) | `rb build --native` AOT (median) | `rustc -O` (median) | AOT / `rb run` | AOT / `rustc -O` |
+  |---|---:|---:|---:|---:|---:|
+  | `tight_int_loop` | 2.4202 s | 0.5429 s | 0.0006 s | **0.224×** (4.46× faster) | **969.3×** |
+  | `call_loop_500k` | 2.8703 s | 0.2790 s | 0.0007 s | **0.097×** (10.29× faster) | **391.2×** |
+  | `fib_24` | 0.6209 s | 1.2702 s | 0.0007 s | **2.046×** | **1842.5×** |
+  | `list_sum_50k` | 42.4201 s | 45.3450 s | 0.0008 s | **1.069×** | **59415.6×** |
+
+  `tight_int_loop` and `call_loop_500k` ran their build-time emitted x86-64
+  machine code (unboxed integer fast paths and inlined direct calls);
+  `fib_24` (recursive) and `list_sum_50k` (list construction) exercised the
+  bytecode fallback path, which is why their AOT timings track the bytecode VM
+  rather than the unboxed native fast path. Samples:
+  `tight_int_loop` AOT `[0.5460, 0.5429, 0.5425]` s,
+  `call_loop_500k` AOT `[0.2805, 0.2790, 0.2790]` s.
+* **Semantic Invariant**: every built artifact matches `rb run` on stdout and
+  exit status, including runtime errors whose message must name the original
+  failure; corrupt payload magic, header lengths, machine-code bytes, and
+  relocation tables are rejected rather than executed or silently replaced by
+  the CLI.
+* **Reproduction**:
+  ```bash
+  cargo test --test phase_210_aot_native_test
+  TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
+    --rb "$PWD/target/debug/rb" --runs 3 \
+    --md-out target/tmp/bench_phase210.md --json-out target/tmp/bench_phase210.json
+  ```

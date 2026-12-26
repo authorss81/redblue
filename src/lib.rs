@@ -1835,7 +1835,7 @@ fn print_help() {
     );
     println!("  rb compile <file> [-o out.rbc]  Compile to bytecode");
     println!(
-        "  rb build [--target <triple>] [-o <out>] <file>  Build a runnable artifact (default target: bytecode; `--target host` builds a native executable)"
+        "  rb build [--native] [--target <triple>] [-o <out>] <file>  Build a runnable artifact (default target: bytecode; `--native` / `--target host` builds a native executable)"
     );
     println!("  rb dis <file.rbc>  Disassemble bytecode");
     println!("  rb disasm <file.rb|file.rbc>  Annotated disassembly with labeled jumps");
