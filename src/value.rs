@@ -1758,19 +1758,25 @@ impl NumericList {
     }
 
     fn numeric_eq(&self, other: &Self) -> bool {
-        let len = self.len();
-        if len != other.len() {
-            return false;
-        }
-        for index in 0..len {
-            let (Some(left), Some(right)) = (self.number_at(index), other.number_at(index)) else {
-                return false;
-            };
-            if left != right {
-                return false;
+        // Match `Value`'s number equality exactly (`step_eq` compares two
+        // `ValueKind::Number` payloads with `f64` equality, not bit equality):
+        // `NaN` differs from itself and `-0.0` equals `0.0` whichever storage
+        // variant a list uses. `Ints` holds only values that round-trip
+        // exactly through `f64`, so comparing them directly as `i64` and
+        // promoting only across the `Ints`/`Floats` boundary preserves the
+        // same answers as the boxed `Value` path.
+        match (&self.data, &other.data) {
+            (NumericData::Ints(left), NumericData::Ints(right)) => left == right,
+            (NumericData::Floats(left), NumericData::Floats(right)) => left == right,
+            (NumericData::Ints(ints), NumericData::Floats(floats))
+            | (NumericData::Floats(floats), NumericData::Ints(ints)) => {
+                ints.len() == floats.len()
+                    && ints
+                        .iter()
+                        .zip(floats.iter())
+                        .all(|(&integer, &float)| integer as f64 == float)
             }
         }
-        true
     }
 }
 
@@ -1803,6 +1809,12 @@ union SmallListRepr {
 /// behaviour its cheap reads. `Deref` to a slice means every read sees the same
 /// items whichever variant holds them.
 ///
+/// `SMALL_LIST_CAPACITY` is 2 so the inline payload (two `Value` handles plus
+/// the live length) fits the 24-byte slot; a list of three or more items is
+/// therefore never inline, even when it is a homogeneous numeric list. The
+/// numeric storage saves the boxing allocations of a long numeric list rather
+/// than moving the inline boundary.
+///
 /// The storage is private so the length can never disagree with the initialized
 /// prefix; external code builds a list through [`SmallList::new`] or
 /// [`SmallList::from_values`], never by naming a variant.
@@ -1814,7 +1826,7 @@ const _: () = assert!(std::mem::size_of::<Shared<Vec<Value>>>() < SMALL_LIST_SLO
 const _: () = assert!(std::mem::size_of::<Shared<NumericList>>() < SMALL_LIST_SLOT);
 
 impl SmallList {
-    /// A list holding `items`, inline when it is short enough.
+    /// A list holding `items`, inline when `items.len() <= SMALL_LIST_CAPACITY`.
     pub fn new(items: Vec<Value>) -> Self {
         if items.len() <= SMALL_LIST_CAPACITY {
             Self::from_values(items)
@@ -1826,7 +1838,8 @@ impl SmallList {
         }
     }
 
-    /// A list built directly from an iterator, inline when it is short enough.
+    /// A list built directly from an iterator, inline when it yields at most
+    /// [`SMALL_LIST_CAPACITY`] items.
     ///
     /// Building from the iterator rather than from a `Vec` is what lets a short
     /// list literal skip the temporary storage allocation: only the first
@@ -1838,10 +1851,10 @@ impl SmallList {
     {
         let mut values = values.into_iter();
         // A source that already knows it is longer than the inline slot (a
-        // four-item `split`, say) goes straight to the shared `Vec` instead of
-        // reading three values only to discard the inline work.
+        // four-item `split`, say) goes straight to the shared storage instead
+        // of reading two values only to discard the inline work.
         if values.size_hint().0 > SMALL_LIST_CAPACITY {
-            return Self::new(values.collect());
+            return Self::from_long_values(values);
         }
         let first = values.next();
         let second = values.next();
@@ -1851,13 +1864,92 @@ impl SmallList {
             (Some(first), None, _) => Self::from_inline([Some(first), None], 1),
             (Some(first), Some(second), None) => Self::from_inline([Some(first), Some(second)], 2),
             (Some(first), Some(second), Some(third)) => {
-                let mut items = Vec::with_capacity(3 + values.size_hint().0);
-                items.push(first);
-                items.push(second);
-                items.push(third);
+                let capacity = 3 + values.size_hint().0;
+                let staged = [first, second, third];
+                if staged
+                    .iter()
+                    .all(|value| matches!(value.kind(), ValueKind::Number(_)))
+                {
+                    let mut numeric = NumericList {
+                        data: NumericData::Ints(Vec::with_capacity(capacity)),
+                        materialized: OnceLock::new(),
+                    };
+                    for value in staged {
+                        if let ValueKind::Number(number) = value.kind() {
+                            numeric.data.push_number(*number);
+                        }
+                    }
+                    let mut overflow: Option<Vec<Value>> = None;
+                    for value in values {
+                        if overflow.is_none() && matches!(value.kind(), ValueKind::Number(_)) {
+                            if let ValueKind::Number(number) = value.kind() {
+                                numeric.data.push_number(*number);
+                            }
+                        } else {
+                            let items = overflow.get_or_insert_with(|| {
+                                let mut items = Vec::with_capacity(capacity);
+                                items.extend(numeric.data.to_values());
+                                items
+                            });
+                            items.push(value);
+                        }
+                    }
+                    return match overflow {
+                        Some(items) => Self::new(items),
+                        None => Self::from_numeric(Shared::new_typed(numeric, TYPE_LIST)),
+                    };
+                }
+                let mut items = Vec::with_capacity(capacity);
+                items.extend(staged);
                 items.extend(values);
                 Self::new(items)
             }
+        }
+    }
+
+    /// Builds a list from an iterator known to hold more than the inline
+    /// capacity, streaming homogeneous numbers straight into the unboxed
+    /// numeric buffer without a temporary `Vec<Value>` allocation.
+    fn from_long_values<I>(values: I) -> Self
+    where
+        I: IntoIterator<Item = Value>,
+    {
+        let values = values.into_iter();
+        let capacity = values.size_hint().0.max(SMALL_LIST_CAPACITY + 1);
+        let mut numeric: Option<NumericList> = None;
+        let mut items: Option<Vec<Value>> = None;
+        for value in values {
+            if let Some(vec) = items.as_mut() {
+                vec.push(value);
+                continue;
+            }
+            if let ValueKind::Number(number) = value.kind() {
+                let number = *number;
+                let numeric = numeric.get_or_insert_with(|| {
+                    let data = if exact_i64(number).is_some() {
+                        NumericData::Ints(Vec::with_capacity(capacity))
+                    } else {
+                        NumericData::Floats(Vec::with_capacity(capacity))
+                    };
+                    NumericList {
+                        data,
+                        materialized: OnceLock::new(),
+                    }
+                });
+                numeric.data.push_number(number);
+            } else {
+                let mut vec = Vec::with_capacity(capacity);
+                if let Some(mut numeric) = numeric.take() {
+                    vec.extend(numeric.take_boxed_values());
+                }
+                vec.push(value);
+                items = Some(vec);
+            }
+        }
+        match (numeric, items) {
+            (_, Some(items)) => Self::from_arc(Shared::new_typed(items, TYPE_LIST)),
+            (Some(numeric), None) => Self::from_numeric(Shared::new_typed(numeric, TYPE_LIST)),
+            (None, None) => Self::from_inline([None, None], 0),
         }
     }
 

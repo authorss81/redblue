@@ -34,7 +34,7 @@ In high-performance language runtimes (such as V8, LuaJIT, PyPy, and Julia), per
 | **191** | *Hot-Loop Profiling Counters & Verified SSA/IR Lowering Skeleton* | 300,000-iteration `while` loop through `BytecodeVm` (debug build, same machine) | 2.827 s (**same post-phase build with profiling disabled — profiling baseline, not a pre-change build**) | 2.837 s counters on / 2.843 s with one lowering | **Not a speedup — overhead vs same-build profiling-off baseline: $0.997\times$ / $0.995\times$** | counters **−0.35%**, with lowering **−0.55%** (overhead); off mode 0.00% | Observable output (`total`) unchanged; `loop_sites`/lowering verified before return; profiling-off mode skips all counter work |
 | **207** | *Per-Package Capability Scope Fast Path* | 500,000 plain function calls through `rb run` (debug build, same machine) | 2.96 s (5-run median) | 2.88 s (5-run median) | **$1.028\times$** | **+2.7% faster** | Output `500000` unchanged; bytecode/codegen untouched; `cargo test --lib` 1009 passed; capability/package/registry suites green |
 | **209** | *Expanded SSA IR & Native JIT (unboxed f64/i64, inlined calls, full loops)* | `tight_int_loop` (1M iterations) and `call_loop_500k` (500k direct calls) through bytecode VM / portable IR / x86-64 native JIT (debug, same machine) | Native hit `Native boxed-value limit of 65536 reached` before finishing; portable 1335.04 ms / 709.44 ms; bytecode 5013.57 ms / 4579.83 ms | Native 524.44 ms / 270.01 ms (3-run medians) | **$2.55\times$ / $2.63\times$ vs portable; $9.56\times$ / $16.96\times$ vs bytecode** | tight int **+60.7%** vs portable / **+89.5%** vs bytecode; call loop **+61.9%** vs portable / **+94.1%** vs bytecode | Outputs `499999500000` and `500000` match bytecode/interpreter on both backends; 25 `phase_209_jit_expansion_test` tests green; unboxed bool + recycled float slots keep long int/float/call loops under the 65,536 cap |
-| **214** | *Unboxed Numeric Lists & Perceus In-Place Push* | `list_sum_50k` (50,000-element numeric list build + sum, debug `rb run`, same machine back-to-back) | 53.3645 s; 34,804,973,338 bytes allocated | 0.6122 s; 44,426,064 bytes allocated | **$87.17\times$ wall-clock; $783.4\times$ fewer allocated bytes** | **+98.9% faster; −99.87% allocated bytes** | Output `1249975000` unchanged; compile output byte-identical; 10 `phase_214_numeric_list_test` tests green; exact NaN/`-0.0`/i64-bound bits and COW parity on tree-walker and bytecode VM |
+| **214** | *Unboxed Numeric Lists & Perceus In-Place Push* | `list_sum_50k` (50,000-element numeric list build + sum, debug `rb run`, same machine back-to-back) | 53.3645 s; 34,804,973,338 bytes allocated | 0.6122 s; 44,426,064 bytes allocated | **$87.17\times$ wall-clock; $783.4\times$ fewer allocated bytes** | **+98.9% faster; −99.87% allocated bytes** | Output `1249975000` unchanged; compile output byte-identical; 19 `phase_214_numeric_list_test` tests green, including long-iterator streaming/mixed fallback, inline-capacity boundary, numeric equality parity, shadowed-`push` fallback, builtin-name shadowing inside questions and constant-rebind edge tests; exact NaN/`-0.0`/i64-bound bits and COW parity on tree-walker and bytecode VM |
 
 ### 2b. Representation Size Ladder (memory, not wall-clock)
 
@@ -899,11 +899,15 @@ When executing any optimization phase, the agent must adhere to the following pr
   byte-identical (`cmp` exit 0).
 * **Semantic Invariant**: output `1249975000` matches the baseline and is
   bit-exact for `NaN`, `±Infinity`, `-0.0`, `0.0`, fractional values and the
-  `i64` exact-integer boundaries; `tests/phase_214_numeric_list_test.rs` (10
+  `i64` exact-integer boundaries; `tests/phase_214_numeric_list_test.rs` (19
   tests) pins unboxed storage, copy-on-write aliasing and mixed-list fallback,
   empty/singleton lists, integer-to-float promotion bit preservation,
-  builtins/indexing, out-of-bounds and bad-`push` failures (clean errors, no
-  panic), clone/cache invalidation, and allocation discipline on both the
+  long-iterator streaming/mixed fallback, the inline-capacity boundary,
+  numeric-list equality parity with boxed `Value` semantics, builtins/indexing,
+  out-of-bounds and bad-`push` failures (clean errors, no panic), clone/cache
+  invalidation, shadowed-`push` fallback for function-scope and top-level
+  declarations, top-level builtin-name shadowing on both engines and inside a
+  question, constant-rebind refusal, and allocation discipline on both the
   tree-walker and bytecode VM.
 * **Reproduction**:
   ```bash

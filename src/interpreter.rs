@@ -2472,6 +2472,23 @@ impl Vm {
         None
     }
 
+    /// A function the program declared in `globals`, if `name` holds one.
+    ///
+    /// Builtins live in `globals` too, but as [`ValueKind::Builtin`]
+    /// placeholders, so a [`ValueKind::Function`] under a builtin's spelling is
+    /// a declaration that replaced it. A call resolves this after
+    /// [`Vm::local_function`] and before the builtin table, matching
+    /// `BytecodeVm::global_function`, so a global binding installed by an
+    /// argument expression shadows the builtin on both engines.
+    fn global_function(&self, name: &str) -> Option<FunctionValue> {
+        if let Some(value) = self.globals.get(name) {
+            if let ValueKind::Function(function) = value.kind() {
+                return Some((**function).clone());
+            }
+        }
+        None
+    }
+
     /// The binding a read of `name` resolves to, mutably.
     ///
     /// This is the one door a value is changed *through* rather than copied
@@ -3082,7 +3099,25 @@ impl Vm {
         // taking the target's old handle exactly as evaluating the first
         // argument would have.
         let appended = self.evaluate(&args[1])?;
-        let must_fall_back = self.local_function("push").is_some()
+        // Any user binding named `push` — in a local scope or in the globals
+        // table — shadows the standard builtin, exactly as it does on the
+        // ordinary call path. This check runs *after* evaluating the argument
+        // above because that expression can call a function that rebinds a
+        // global `push` with `set`; deciding earlier would append in place and
+        // ignore the new shadow that the ordinary call path resolves.
+        // `globals` also holds the builtin placeholders
+        // (`stdlib::builtins_for` binds every one as `Value::Builtin(name)`),
+        // so checking `get_var("push").is_some()` alone would always be true
+        // and disable this path; only a binding other than the placeholder
+        // counts as a user shadow.
+        let push_is_shadowed = self.local_function("push").is_some()
+            || self.get_var_ref("push").is_some_and(|bound| {
+                !matches!(
+                    bound.kind(),
+                    ValueKind::Builtin(name) if name.as_str() == "push"
+                )
+            });
+        let must_fall_back = push_is_shadowed
             || (self.asking_a_question && stdlib::is_effectful("push"))
             || !self
                 .get_var_ref(target)
@@ -3104,16 +3139,7 @@ impl Vm {
             // before the binding is mutated in place, exactly as `set_var` would.
             self.record_global(target);
         }
-        let appended_ok = self
-            .get_var_mut(target)
-            .map(|slot| slot.append(appended))
-            .unwrap_or(false);
-        if !appended_ok {
-            return Err(Error::Runtime(
-                "push requires a list and a value".to_string(),
-                self.span(),
-            ));
-        }
+        runtime::append_through(span, target, self.get_var_mut(target), appended)?;
         if !target_is_local {
             if let Some(writes) = self.frame_writes.last_mut() {
                 writes.insert(target.to_string());
@@ -4047,7 +4073,10 @@ impl Vm {
         // this name, exactly as it is for a read of it. Asking the builtins
         // first would let a standard-library function answer a call the
         // program wrote — see [`Vm::local_function`].
-        if let Some(function) = self.local_function(name) {
+        if let Some(function) = self
+            .local_function(name)
+            .or_else(|| self.global_function(name))
+        {
             return self.call_user_function(name, &function, &args);
         }
         if !from_module && stdlib::is_module_only_builtin(name) {
