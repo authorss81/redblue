@@ -3034,6 +3034,95 @@ impl Vm {
         self.current_span
     }
 
+    /// `set x to push(x, value)` grows `x`'s list in place when the binding is
+    /// still the same value and no other binding shares its storage.
+    ///
+    /// `push` has to remain a value operation: reading `x` normally clones its
+    /// handle, so the builtin's copy-on-write check sees two owners and copies
+    /// the whole buffer every turn of `set items to push(items, i)` — the
+    /// quadratic churn that made the 50k list-sum benchmark 33,918x slower than
+    /// Rust. This path evaluates the second argument in source order, confirms
+    /// the binding still names the same value node, checks the capability
+    /// guard, and then applies [`Value::append`] to that node. Aliasing is
+    /// preserved because `append` still runs `kind_mut` / `Shared::make_mut`
+    /// copy-on-write whenever another binding or argument handle shares the
+    /// storage. Any shape this path does not recognise (a shadowed `push`, a
+    /// non-list target, an unbound name, a binding mutated by the argument
+    /// expression) falls back to the ordinary call path without re-evaluating
+    /// either argument.
+    fn try_fast_push_set(&mut self, target: &str, value: &Expr) -> Result<bool> {
+        let Expr::Call { name, args } = value else {
+            return Ok(false);
+        };
+        if name != "push" || args.len() != 2 {
+            return Ok(false);
+        }
+        let Expr::Variable(first_name, _) = &args[0] else {
+            return Ok(false);
+        };
+        if first_name != target {
+            return Ok(false);
+        }
+        let target_is_local = self.locals.iter().any(|scope| scope.contains_key(target));
+        if !target_is_local {
+            // A module body writes its own scope, not a global of the program,
+            // and a constant cannot be rebound at all. Both shapes are left to
+            // the ordinary `set` path so its refusal and shadowing rules hold.
+            if self.module_depth > 0 || self.constants.contains(target) {
+                return Ok(false);
+            }
+        }
+        let Some(before) = self.get_var_ref(target).cloned() else {
+            return Ok(false);
+        };
+        if !matches!(before.kind(), ValueKind::List(_)) {
+            return Ok(false);
+        }
+        // Evaluate the argument the ordinary path would evaluate second, after
+        // taking the target's old handle exactly as evaluating the first
+        // argument would have.
+        let appended = self.evaluate(&args[1])?;
+        let must_fall_back = self.local_function("push").is_some()
+            || (self.asking_a_question && stdlib::is_effectful("push"))
+            || !self
+                .get_var_ref(target)
+                .is_some_and(|current| current.ptr_eq(&before));
+        if must_fall_back {
+            // `self.call` resolves a user-declared `push`, enforces the question
+            // guard, and sees the old left handle a real call would have had.
+            let ordinary = self.call("push", vec![before, appended], false)?;
+            self.set_var(target, ordinary)?;
+            return Ok(true);
+        }
+        let span = self.span();
+        let guard_args = [before.clone(), appended.clone()];
+        crate::capability::guard("push", &guard_args, span)?;
+        drop(guard_args);
+        drop(before);
+        if !target_is_local {
+            // Record the write for import rollback and debugger frame listings
+            // before the binding is mutated in place, exactly as `set_var` would.
+            self.record_global(target);
+        }
+        let appended_ok = self
+            .get_var_mut(target)
+            .map(|slot| slot.append(appended))
+            .unwrap_or(false);
+        if !appended_ok {
+            return Err(Error::Runtime(
+                "push requires a list and a value".to_string(),
+                self.span(),
+            ));
+        }
+        if !target_is_local {
+            if let Some(writes) = self.frame_writes.last_mut() {
+                writes.insert(target.to_string());
+            }
+        }
+        self.profile_builtin("push");
+        Ok(true)
+    }
+
     fn execute_statement_body(&mut self, stmt: &Statement) -> Result<Value> {
         match stmt {
             Statement::Say(expr) => {
@@ -3059,8 +3148,10 @@ impl Vm {
                 Ok(Value::Nothing())
             }
             Statement::Set { name, value } => {
-                let val = self.evaluate(value)?;
-                self.set_var(name, val)?;
+                if !self.try_fast_push_set(name, value)? {
+                    let val = self.evaluate(value)?;
+                    self.set_var(name, val)?;
+                }
                 Ok(Value::Nothing())
             }
             Statement::SetMultiple { names, values } => {
@@ -3235,9 +3326,13 @@ impl Vm {
             } => {
                 let items = expect_for_each_list(self.evaluate(iterable)?, self.span())?;
                 let mut loop_iterations = 0;
-                for item in items.iter() {
+                let len = items.len();
+                for index in 0..len {
+                    let Some(item) = items.value_at(index) else {
+                        break;
+                    };
                     self.charge_iteration(&mut loop_iterations, "for each")?;
-                    if self.run_iteration(Some(variable), Some(item.clone()), body)?
+                    if self.run_iteration(Some(variable), Some(item), body)?
                         == Some(LoopControl::Break)
                         || self.return_is_pending()
                     {

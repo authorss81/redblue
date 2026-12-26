@@ -179,7 +179,7 @@ enum Sequence {
 /// Whether `sequence` has a value left, and what it is.
 fn peek(sequence: &Sequence) -> Option<Value> {
     match sequence {
-        Sequence::Each { items, index } => items.get(*index).cloned(),
+        Sequence::Each { items, index } => items.value_at(*index),
         Sequence::Range {
             current, end, step, ..
         } => {
@@ -208,7 +208,7 @@ fn peek(sequence: &Sequence) -> Option<Value> {
 fn take(sequence: &mut Sequence, span: Span) -> Result<Option<Value>> {
     match sequence {
         Sequence::Each { items, index } => {
-            let Some(value) = items.get(*index).cloned() else {
+            let Some(value) = items.value_at(*index) else {
                 return Ok(None);
             };
             *index += 1;
