@@ -12,6 +12,10 @@ pub struct TestHarness {
     _globals: HashMap<String, crate::value::Value>,
     _test_context: HashMap<String, crate::value::Value>,
     source_name: String,
+    /// Which VM executes each test body. The tiered bytecode VM is the default;
+    /// `rb test --interpreter` selects the tree-walker. Coverage collection
+    /// always uses the tree-walker because its instrumentation lives there.
+    engine: crate::Engine,
     /// The directory the source came from, when it came from a file. A test
     /// body with a directory is analyzed against that directory's manifest; an
     /// inline body with none is analyzed without consulting a manifest at all.
@@ -33,6 +37,7 @@ impl TestHarness {
             _globals: crate::stdlib::builtins(),
             _test_context: HashMap::new(),
             source_name: "inline".to_string(),
+            engine: crate::Engine::Bytecode,
             root: None,
             coverage_enabled: false,
             features: Vec::new(),
@@ -44,6 +49,11 @@ impl TestHarness {
     /// Turns coverage collection on for subsequent file runs.
     pub fn enable_coverage(&mut self) {
         self.coverage_enabled = true;
+    }
+
+    /// Selects which execution engine runs subsequent test bodies.
+    pub fn set_engine(&mut self, engine: crate::Engine) {
+        self.engine = engine;
     }
 
     /// Selects manifest features for subsequent file runs.
@@ -331,6 +341,25 @@ impl TestHarness {
     }
 
     fn execute_test_program(&mut self, program: &Program) -> std::result::Result<(), TestFailure> {
+        if self.engine == crate::Engine::Bytecode && !self.coverage_enabled {
+            crate::logging::reset();
+            let chunk = crate::bytecode::compile_program(program).map_err(TestFailure::Error)?;
+            let mut vm = match &self.root {
+                Some(root) => {
+                    crate::bytecode::vm::BytecodeVm::new_test_in_with_features(root, &self.features)
+                }
+                None => crate::bytecode::vm::BytecodeVm::new_in(std::path::Path::new(".")),
+            };
+            vm.set_osr_enabled(true);
+            let run = vm.run(&chunk);
+            if run.is_err() {
+                if let Some(failure) = vm.take_expectation_failure() {
+                    return Err(TestFailure::Assertion(failure));
+                }
+            }
+            return run.map(|_| ()).map_err(TestFailure::Error);
+        }
+
         let (mut vm, run) = match &self.root {
             Some(root) => crate::interpreter::run_isolated_in_for_test_with_features(
                 program,

@@ -171,21 +171,35 @@ fn root_of(path: &str) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// Which execution engine runs a program.
+///
+/// The bytecode VM is the default: it tiers hot loops through OSR/JIT.
+/// [`Engine::Interpreter`] is the tree-walking fallback used by
+/// `--interpreter` for differential checks and for features that rely on the
+/// tree-walker's instrumentation (such as `rb test --coverage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Bytecode,
+    Interpreter,
+}
+
 /// What `rb run` was asked to do, parsed from the arguments after `run`.
 ///
 /// Every flag has to come ahead of the file: once the path is reached the rest
 /// belongs to the program, and `sys.argv()` is how it reads it.
+#[derive(Debug)]
 struct RunOptions {
     profile: stdlib::StdlibProfile,
     sandbox: capability::Sandbox,
     file: String,
     arguments: Vec<String>,
+    engine: Engine,
 }
 
 /// Parses `rb run`'s arguments.
 ///
-/// Recognises `--profile <core|full>`, `--profile=<core|full>` and the five
-/// capability flags (`--allow-read`, `--allow-write`, `--allow-net`,
+/// Recognises `--profile <core|full>`, `--profile=<core|full>`, `--interpreter`
+/// and the five capability flags (`--allow-read`, `--allow-write`, `--allow-net`,
 /// `--allow-env`, `--allow-ffi`, the first two optionally scoped with
 /// `=<path>`). Anything
 /// else ahead of the file is refused rather than read as a file path. A known
@@ -196,6 +210,7 @@ struct RunOptions {
 fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
     let mut profile = stdlib::StdlibProfile::Full;
     let mut sandbox = capability::Sandbox::default();
+    let mut engine = Engine::Bytecode;
     let mut saw_profile = false;
     let mut index = 0;
     while index < tokens.len() {
@@ -218,13 +233,17 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
             saw_profile = true;
             profile = stdlib::StdlibProfile::parse(value)?;
             index += 1;
+        } else if token == "--interpreter" {
+            engine = Engine::Interpreter;
+            index += 1;
         } else if token.starts_with("--allow-") {
             sandbox.grant(token)?;
             index += 1;
         } else {
             return Err(format!(
                 "`{token}` is not a flag `rb run` knows; it accepts --profile, \
-                 --allow-read, --allow-write, --allow-net, --allow-env and --allow-ffi"
+                 --interpreter, --allow-read, --allow-write, --allow-net, \
+                 --allow-env and --allow-ffi"
             ));
         }
     }
@@ -245,6 +264,11 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
                  rb run --profile <core|full> <file> [args...]"
                 .to_string());
         }
+        if argument == "--interpreter" {
+            return Err("`--interpreter` must come before the file: \
+                 rb run --interpreter <file> [args...]"
+                .to_string());
+        }
         if let Some(flag) = capability_spelling(argument) {
             return Err(format!(
                 "`{flag}` must come before the file: rb run {flag} <file> [args...]"
@@ -259,6 +283,51 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
         sandbox,
         file,
         arguments,
+        engine,
+    })
+}
+
+/// What `rb test` was asked to do, parsed from the arguments after `test`.
+#[derive(Debug)]
+struct TestOptions {
+    path: Option<String>,
+    coverage: bool,
+    engine: Engine,
+}
+
+/// Parses `rb test`'s arguments.
+///
+/// Supports `--coverage`, `--interpreter` and an optional path in any order.
+/// Unknown flags are refused rather than read as a file path, and a second
+/// path is refused so the command never silently drops an argument.
+fn test_options(tokens: &[String]) -> std::result::Result<TestOptions, String> {
+    let mut path: Option<String> = None;
+    let mut coverage = false;
+    let mut engine = Engine::Bytecode;
+    let mut options_ended = false;
+    for token in tokens {
+        if !options_ended && token == "--" {
+            options_ended = true;
+            continue;
+        }
+        if !options_ended && token == "--coverage" {
+            coverage = true;
+        } else if !options_ended && token == "--interpreter" {
+            engine = Engine::Interpreter;
+        } else if !options_ended && token.starts_with('-') && token != "-" {
+            return Err(format!(
+                "`{token}` is not a flag `rb test` knows; it accepts --coverage and --interpreter"
+            ));
+        } else if path.is_some() {
+            return Err("`rb test` accepts at most one file path".to_string());
+        } else {
+            path = Some(token.clone());
+        }
+    }
+    Ok(TestOptions {
+        path,
+        coverage,
+        engine,
     })
 }
 
@@ -426,6 +495,82 @@ fn profile_command(path: &str, folded: bool) -> std::result::Result<(), String> 
 }
 
 #[cfg(test)]
+mod run_engine_tests {
+    use super::*;
+
+    fn tokens(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_string()).collect()
+    }
+
+    #[test]
+    fn edge_run_options_default_to_bytecode_and_accept_interpreter() {
+        let default = run_options(&tokens(&["program.rbl"])).expect("a plain file should parse");
+        assert_eq!(
+            default.engine,
+            Engine::Bytecode,
+            "rb run must default to the tiered bytecode VM"
+        );
+        let fallback = run_options(&tokens(&["--interpreter", "program.rbl"]))
+            .expect("--interpreter before the file should parse");
+        assert_eq!(
+            fallback.engine,
+            Engine::Interpreter,
+            "--interpreter must select the tree-walking VM"
+        );
+        assert_eq!(fallback.file, "program.rbl");
+    }
+
+    #[test]
+    fn edge_run_options_refuse_interpreter_after_file_unless_separated() {
+        let error = run_options(&tokens(&["program.rbl", "--interpreter"]))
+            .expect_err("an engine flag after the file must be refused");
+        assert!(
+            error.contains("--interpreter") && error.contains("before the file"),
+            "the refusal must name the flag and its position: {error}"
+        );
+        let passed = run_options(&tokens(&["program.rbl", "--", "--interpreter"]))
+            .expect("a separator must pass the flag to the program");
+        assert_eq!(passed.arguments, vec!["--interpreter".to_string()]);
+        let missing = run_options(&tokens(&["--interpreter"]))
+            .expect_err("--interpreter without a file must be refused");
+        assert!(
+            missing.contains("needs a file"),
+            "missing file refusal should mention the file: {missing}"
+        );
+    }
+
+    #[test]
+    fn edge_test_options_default_to_bytecode_and_parse_coverage_and_interpreter() {
+        let default = test_options(&tokens(&[])).expect("bare rb test options should parse");
+        assert_eq!(default.engine, Engine::Bytecode);
+        assert_eq!(default.path, None);
+        assert!(!default.coverage);
+
+        let both = test_options(&tokens(&["--coverage", "suite.rbl", "--interpreter"]))
+            .expect("flags in any order should parse");
+        assert_eq!(both.engine, Engine::Interpreter);
+        assert_eq!(both.path.as_deref(), Some("suite.rbl"));
+        assert!(both.coverage);
+    }
+
+    #[test]
+    fn edge_test_options_refuse_unknown_flags_and_extra_paths() {
+        let unknown =
+            test_options(&tokens(&["--bogus"])).expect_err("an unknown flag must be refused");
+        assert!(
+            unknown.contains("--bogus") && unknown.contains("--coverage"),
+            "the refusal should name the flag and accepted flags: {unknown}"
+        );
+        let extra = test_options(&tokens(&["first.rbl", "second.rbl"]))
+            .expect_err("a second path must be refused");
+        assert!(
+            extra.contains("at most one file path"),
+            "the refusal should explain the extra path: {extra}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod profile_cli_tests {
     use super::*;
 
@@ -585,21 +730,23 @@ fn capability_spelling(argument: &str) -> Option<&str> {
 }
 
 /// Runs `path` and, when it fails, renders the source line and caret for the
-/// failure next to the message.
+/// failure next to the message. This is the default CLI path: the bytecode VM
+/// with OSR/JIT tiering.
 fn run_file_with_diagnostic(path: &str) -> std::result::Result<(), String> {
-    run_file_with_diagnostic_and_profile(path, stdlib::StdlibProfile::Full)
+    run_file_with_diagnostic_and_profile(path, stdlib::StdlibProfile::Full, Engine::Bytecode)
 }
 
 fn run_file_with_diagnostic_and_profile(
     path: &str,
     profile: stdlib::StdlibProfile,
+    engine: Engine,
 ) -> std::result::Result<(), String> {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(e) => return Err(Error::Io(e.to_string()).to_string()),
     };
 
-    run_source_in_with_profile(&source, root_of(path), profile)
+    run_source_in_with_profile_engine(&source, root_of(path), profile, engine)
         .map_err(|e| e.render(&source, Some(path)))
 }
 
@@ -641,13 +788,37 @@ pub fn run_source_in_with_profile(
     root: &Path,
     profile: stdlib::StdlibProfile,
 ) -> Result<(), Error> {
+    run_source_in_with_profile_engine(source, root, profile, Engine::Interpreter)
+}
+
+/// [`run_source_in_with_profile`] selecting the execution engine.
+///
+/// The CLI uses [`Engine::Bytecode`] by default and `--interpreter` selects the
+/// tree-walking VM. Both paths share the same lexer, parser and analyzer, and
+/// a diagnostics-producing failure is returned as the same [`Error`] so the
+/// caller renders identical spans and messages.
+pub fn run_source_in_with_profile_engine(
+    source: &str,
+    root: &Path,
+    profile: stdlib::StdlibProfile,
+    engine: Engine,
+) -> Result<(), Error> {
     logging::reset();
     let tokens = Lexer::tokenize(source)?;
     let ast = parser::parse(tokens)?;
     analyzer::analyze_in(&ast, root)?;
 
-    let (_vm, result) = interpreter::run_isolated_in_with_profile(&ast, root, profile);
-    result.map(|_| ())
+    match engine {
+        Engine::Interpreter => {
+            let (_vm, result) = interpreter::run_isolated_in_with_profile(&ast, root, profile);
+            result.map(|_| ())
+        }
+        Engine::Bytecode => {
+            let chunk = bytecode::compile_program(&ast)?;
+            let mut vm = bytecode::vm::BytecodeVm::new_tiered_in_with_profile(root, profile);
+            vm.run(&chunk).map(|_| ())
+        }
+    }
 }
 
 /// The whole pipeline on `source` — lexer, parser, analyzer, then the VM — and
@@ -724,9 +895,22 @@ pub fn run_test(path: Option<&str>) -> Result<(), Error> {
 /// Runs a test file or project, optionally collecting statement and branch
 /// coverage and printing a per-file summary.
 pub fn run_test_with_coverage(path: Option<&str>, coverage: bool) -> Result<(), Error> {
+    run_test_with_options(path, coverage, Engine::Bytecode)
+}
+
+/// Runs a test file or project with an explicit coverage flag and execution
+/// engine. `rb test` defaults to the tiered bytecode VM; `--interpreter`
+/// selects the tree-walker, and coverage collection uses the tree-walker's
+/// instrumentation regardless of engine.
+pub fn run_test_with_options(
+    path: Option<&str>,
+    coverage: bool,
+    engine: Engine,
+) -> Result<(), Error> {
     match path {
         Some(p) => {
             let mut harness = testing::TestHarness::new();
+            harness.set_engine(engine);
             if coverage {
                 harness.enable_coverage();
             }
@@ -774,9 +958,20 @@ pub fn run_test_with_coverage(path: Option<&str>, coverage: bool) -> Result<(), 
             // `run_tests_in` here would walk the whole tree again and could even
             // disagree with the emptiness check if a file changed between walks.
             let (results, reports) = if coverage {
-                testing::run_test_files_with_coverage(&test_files)?
+                let mut harness = testing::TestHarness::new();
+                harness.set_engine(engine);
+                harness.enable_coverage();
+                for file in &test_files {
+                    if let Err(error) = harness.run_file(file) {
+                        harness.add_source_error_at(file, &error);
+                    }
+                }
+                (harness.results(), harness.coverage_reports().to_vec())
             } else {
-                (testing::run_test_files(&test_files)?, Vec::new())
+                (
+                    testing::run_test_files_with_engine(&test_files, engine)?,
+                    Vec::new(),
+                )
             };
             if coverage {
                 print_coverage(&reports);
@@ -889,7 +1084,6 @@ fn update_is_package_invocation(rest: &[String], in_project: impl FnOnce() -> bo
 
 pub fn run_cli() {
     let args: Vec<String> = env::args().collect();
-
     // A `rb build --target <host>` executable is this binary with a compiled
     // program appended to it. Running it must run that program rather than the
     // CLI, so the trailer is checked before any command dispatch.
@@ -946,6 +1140,27 @@ pub fn run_cli() {
         return;
     }
 
+    // `rb test [--coverage] [--interpreter] [<file>]` — one parser handles
+    // every flag order. It must run before the plain `3` arm, which would read
+    // `--coverage` or `--interpreter` as a file name.
+    if args.get(1).map(String::as_str) == Some("test") {
+        match test_options(&args[2..]) {
+            Ok(options) => {
+                if let Err(e) =
+                    run_test_with_options(options.path.as_deref(), options.coverage, options.engine)
+                {
+                    eprintln!("Error: {}", e);
+                    process::exit(1);
+                }
+            }
+            Err(message) => {
+                eprintln!("Error: {}", message);
+                process::exit(1);
+            }
+        }
+        return;
+    }
+
     match args.len() {
         1 => run_repl(),
         n if n >= 2 && (args[1] == "upgrade" || args[1] == "update") => {
@@ -985,12 +1200,6 @@ pub fn run_cli() {
             match cmd.as_str() {
                 "help" | "--help" | "-h" => print_help(),
                 "version" | "--version" | "-v" => print_version(),
-                "test" => {
-                    if let Err(e) = run_test(None) {
-                        eprintln!("Error: {}", e);
-                        process::exit(1);
-                    }
-                }
                 // Bare `rb new` names no project, and guessing one would create
                 // a directory the caller did not ask for.
                 "new" => {
@@ -1143,15 +1352,6 @@ pub fn run_cli() {
                 process::exit(1);
             }
         }
-        // `rb test --coverage` — the project suite with coverage collection.
-        // Matched before the `3` arm, which would otherwise read `--coverage`
-        // as the name of a file to run.
-        3 if args[1] == "test" && args[2] == "--coverage" => {
-            if let Err(e) = run_test_with_coverage(None, true) {
-                eprintln!("Error: {}", e);
-                process::exit(1);
-            }
-        }
         // `rb bootstrap <out-dir>` — before the `3` arm, which would read the
         // directory as a file to run. Bare `rb bootstrap` is the `bootstrap`
         // arm in the `2` match above.
@@ -1189,12 +1389,6 @@ pub fn run_cli() {
                             eprintln!("Error: {}", error);
                             process::exit(1);
                         }
-                    }
-                }
-                "test" => {
-                    if let Err(e) = run_test(Some(path)) {
-                        eprintln!("Error: {}", e);
-                        process::exit(1);
                     }
                 }
                 "run" => {
@@ -1316,7 +1510,11 @@ pub fn run_cli() {
                 if !options.sandbox.is_empty() {
                     capability::install(options.sandbox);
                 }
-                let outcome = run_file_with_diagnostic_and_profile(&options.file, options.profile);
+                let outcome = run_file_with_diagnostic_and_profile(
+                    &options.file,
+                    options.profile,
+                    options.engine,
+                );
                 capability::restore(previous);
                 if let Err(rendered) = outcome {
                     report(&rendered);
@@ -1343,13 +1541,6 @@ pub fn run_cli() {
             runtime::set_program_args(args[3..].to_vec());
             if let Err(rendered) = vm_command(&path) {
                 report(&rendered);
-            }
-        }
-        // `rb test --coverage <file>` — one file with coverage collection.
-        4 if args[1] == "test" && args[2] == "--coverage" => {
-            if let Err(e) = run_test_with_coverage(Some(&args[3]), true) {
-                eprintln!("Error: {}", e);
-                process::exit(1);
             }
         }
         // Reaching here is a usage error — a command with arguments no arm
@@ -1807,16 +1998,16 @@ fn print_help() {
     println!("Usage:");
     println!("  rb              Start interactive REPL");
     println!("  rb <file>      Run a Redblue file");
-    println!("  rb run <file>  Run a Redblue file");
+    println!("  rb run <file>  Run a Redblue file on the tiered bytecode VM");
     println!(
-        "  rb run --profile <core|full> <file> [args...]  Run with a standard library profile"
+        "  rb run [--profile <core|full>] [--interpreter] <file> [args...]  Run with a profile or tree-walking fallback"
     );
     println!(
         "  rb profile [--folded|--flamegraph] [--allow-*] <file> [args...]  Profile function calls (report on stderr)"
     );
     println!("  rb new <name>  Create a project with src/, tests/ and a manifest");
-    println!("  rb test        Run the current project's tests");
-    println!("  rb test <file> Run specific test file");
+    println!("  rb test [--coverage] [--interpreter]  Run the current project's tests");
+    println!("  rb test [--coverage] [--interpreter] <file>  Run a specific test file");
     println!("  rb doc <file>  Generate Markdown API reference from /// doc-comments");
     println!(
         "  rb doc --serve [--root <dir>] [--port <n>]  Serve generated documentation over HTTP"
