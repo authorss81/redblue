@@ -375,8 +375,7 @@ pub fn index(span: Span, list: Value, index_value: Value) -> Result<Value> {
         Some(n as i64)
     }
     .and_then(|offset| usize::try_from(offset).ok())
-    .and_then(|offset| items.get(offset))
-    .cloned();
+    .and_then(|offset| items.value_at(offset));
     element.ok_or_else(|| {
         Error::Runtime(
             format!(

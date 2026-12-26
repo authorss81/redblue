@@ -467,6 +467,9 @@ fn reset_caches_in(value: &Value, seen: &mut std::collections::HashSet<usize>) {
             }
         }
         ValueKind::List(items) => {
+            if items.is_numeric() {
+                return;
+            }
             for item in items.iter() {
                 reset_caches_in(item, seen);
             }
@@ -844,6 +847,17 @@ impl SmallList {
     /// Moves every item into `work` as a backing handle, leaving this list
     /// empty so its own destructor has nothing left to drop.
     fn take_items_into(&mut self, work: &mut Vec<Arc<CycleCell>>) {
+        if self.is_numeric() {
+            let handle = unsafe {
+                let handle = std::ptr::read(&self.repr.numeric);
+                self.repr = Self::inline_repr(std::array::from_fn(|_| MaybeUninit::uninit()), 0);
+                ManuallyDrop::into_inner(handle)
+            };
+            // Unboxed numeric storage has only primitive leaves, so releasing
+            // it never needs to push child handles onto the dismantle worklist.
+            drop(handle);
+            return;
+        }
         if self.is_heap() {
             let handle = unsafe {
                 // Move the shared handle out, then overwrite the union with an
@@ -1538,24 +1552,256 @@ struct SmallListInline {
 /// and [`SMALL_LIST_HEAP`] only on the heap.
 const SMALL_LIST_HEAP: u8 = 0xFE;
 
-/// The size of the widest [`SmallList`] payload. The union is this wide whatever
+/// The marker byte for a heap-allocated, contiguous unboxed numeric list.
+///
+/// Like [`SMALL_LIST_HEAP`] it lives in the last byte of the 24-byte union,
+/// past the pointer-sized shared handle, and is never produced by the zeroed
+/// inline padding.
+const SMALL_LIST_NUMERIC: u8 = 0xFD;
+
+///The size of the widest [`SmallList`] payload. The union is this wide whatever
 /// it holds, so a list value is the same 24 bytes a short text is and does not
 /// grow [`ValueKind`] past the pre-phase footprint.
 const SMALL_LIST_SLOT: usize = std::mem::size_of::<SmallListInline>();
+
+/// Contiguous unboxed storage for a homogeneous list of numbers.
+enum NumericData {
+    Ints(Vec<i64>),
+    Floats(Vec<f64>),
+}
+
+/// A shared homogeneous numeric list buffer plus its lazy boxed view.
+///
+/// The buffer is the real storage: appending a `Value::Number` writes an
+/// `i64` or `f64` directly, so a list of 50,000 numbers owns one contiguous
+/// allocation rather than 50,000 `Arc<CycleCell>` element allocations. The
+/// slice-based list API still has to be able to hand out `&[Value]`; the lazy
+/// [`OnceLock`] materialises that view at most once and is invalidated whenever
+/// the buffer is mutated through [`Shared::make_mut`].
+struct NumericList {
+    data: NumericData,
+    materialized: OnceLock<Vec<Value>>,
+}
+
+/// Whether `n` is an `f64` that round-trips through `i64` bit-for-bit.
+///
+/// Negative zero is excluded because `i64` cannot carry its sign; `NaN` and
+/// infinities fail the finite check; values beyond the `i64` range fall back to
+/// the `f64` buffer rather than saturating.
+fn exact_i64(n: f64) -> Option<i64> {
+    if !n.is_finite() || n.fract() != 0.0 {
+        return None;
+    }
+    if n == 0.0 && n.is_sign_negative() {
+        return None;
+    }
+    if n < -9_223_372_036_854_775_808.0 || n >= 9_223_372_036_854_775_808.0 {
+        return None;
+    }
+    let integer = n as i64;
+    if (integer as f64) == n {
+        Some(integer)
+    } else {
+        None
+    }
+}
+
+impl NumericData {
+    fn len(&self) -> usize {
+        match self {
+            NumericData::Ints(values) => values.len(),
+            NumericData::Floats(values) => values.len(),
+        }
+    }
+
+    fn number_at(&self, index: usize) -> Option<f64> {
+        match self {
+            NumericData::Ints(values) => values.get(index).map(|&v| v as f64),
+            NumericData::Floats(values) => values.get(index).copied(),
+        }
+    }
+
+    fn push_number(&mut self, n: f64) {
+        match self {
+            NumericData::Ints(values) => {
+                if let Some(integer) = exact_i64(n) {
+                    values.push(integer);
+                } else {
+                    let mut floats: Vec<f64> = values.iter().map(|&v| v as f64).collect();
+                    floats.push(n);
+                    *self = NumericData::Floats(floats);
+                }
+            }
+            NumericData::Floats(values) => values.push(n),
+        }
+    }
+
+    fn reverse(&mut self) {
+        match self {
+            NumericData::Ints(values) => values.reverse(),
+            NumericData::Floats(values) => values.reverse(),
+        }
+    }
+
+    fn truncate(&mut self, count: usize) {
+        match self {
+            NumericData::Ints(values) => values.truncate(count),
+            NumericData::Floats(values) => values.truncate(count),
+        }
+    }
+
+    fn skip(&mut self, count: usize) {
+        match self {
+            NumericData::Ints(values) => {
+                let drop = count.min(values.len());
+                values.drain(..drop);
+            }
+            NumericData::Floats(values) => {
+                let drop = count.min(values.len());
+                values.drain(..drop);
+            }
+        }
+    }
+
+    fn pop_number(&mut self) -> Option<f64> {
+        match self {
+            NumericData::Ints(values) => values.pop().map(|v| v as f64),
+            NumericData::Floats(values) => values.pop(),
+        }
+    }
+
+    fn to_values(&self) -> Vec<Value> {
+        match self {
+            NumericData::Ints(values) => values.iter().map(|&v| Value::Number(v as f64)).collect(),
+            NumericData::Floats(values) => values.iter().map(|&v| Value::Number(v)).collect(),
+        }
+    }
+}
+
+impl NumericList {
+    fn from_numbers(numbers: &[f64]) -> Self {
+        let mut data = NumericData::Ints(Vec::with_capacity(numbers.len()));
+        for &number in numbers {
+            data.push_number(number);
+        }
+        Self {
+            data,
+            materialized: OnceLock::new(),
+        }
+    }
+
+    fn from_values(values: &[Value]) -> Option<Self> {
+        // Check homogeneity before allocating the numeric buffer, so building a
+        // mixed or non-numeric list does not pay for a rejected `Vec<i64>`.
+        if !values
+            .iter()
+            .all(|value| matches!(value.kind(), ValueKind::Number(_)))
+        {
+            return None;
+        }
+        let mut data = NumericData::Ints(Vec::with_capacity(values.len()));
+        for value in values {
+            let ValueKind::Number(number) = value.kind() else {
+                return None;
+            };
+            data.push_number(*number);
+        }
+        Some(Self {
+            data,
+            materialized: OnceLock::new(),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    fn number_at(&self, index: usize) -> Option<f64> {
+        self.data.number_at(index)
+    }
+
+    fn push_number(&mut self, number: f64) {
+        self.materialized.take();
+        self.data.push_number(number);
+    }
+
+    fn reverse(&mut self) {
+        self.materialized.take();
+        self.data.reverse();
+    }
+
+    fn truncate(&mut self, count: usize) {
+        self.materialized.take();
+        self.data.truncate(count);
+    }
+
+    fn skip(&mut self, count: usize) {
+        self.materialized.take();
+        self.data.skip(count);
+    }
+
+    fn pop_number(&mut self) -> Option<f64> {
+        self.materialized.take();
+        self.data.pop_number()
+    }
+
+    fn materialize(&self) -> &[Value] {
+        self.materialized
+            .get_or_init(|| self.data.to_values())
+            .as_slice()
+    }
+
+    fn take_boxed_values(&mut self) -> Vec<Value> {
+        self.materialized
+            .take()
+            .unwrap_or_else(|| self.data.to_values())
+    }
+
+    fn numeric_eq(&self, other: &Self) -> bool {
+        let len = self.len();
+        if len != other.len() {
+            return false;
+        }
+        for index in 0..len {
+            let (Some(left), Some(right)) = (self.number_at(index), other.number_at(index)) else {
+                return false;
+            };
+            if left != right {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Clone for NumericList {
+    fn clone(&self) -> Self {
+        Self {
+            data: match &self.data {
+                NumericData::Ints(values) => NumericData::Ints(values.clone()),
+                NumericData::Floats(values) => NumericData::Floats(values.clone()),
+            },
+            materialized: OnceLock::new(),
+        }
+    }
+}
 
 /// The union behind [`SmallList`].
 #[repr(C)]
 union SmallListRepr {
     inline: std::mem::ManuallyDrop<SmallListInline>,
     heap: std::mem::ManuallyDrop<Shared<Vec<Value>>>,
+    numeric: std::mem::ManuallyDrop<Shared<NumericList>>,
 }
 
 /// A list that keeps up to [`SMALL_LIST_CAPACITY`] items inline.
 ///
 /// Like [`SmallString`], the inline variant removes the storage allocation for
-/// small lists; a list with more items keeps the shared `Vec` that gives the
-/// copy-on-write behaviour its cheap reads. `Deref` to a slice means every read
-/// sees the same items whichever variant holds them.
+/// small lists; a homogeneous numeric list longer than that keeps its numbers
+/// in a contiguous unboxed `Vec<i64>` / `Vec<f64>` buffer behind a shared handle,
+/// and a mixed list keeps the shared `Vec<Value>` that gives the copy-on-write
+/// behaviour its cheap reads. `Deref` to a slice means every read sees the same
+/// items whichever variant holds them.
 ///
 /// The storage is private so the length can never disagree with the initialized
 /// prefix; external code builds a list through [`SmallList::new`] or
@@ -1565,12 +1811,16 @@ pub struct SmallList {
 }
 
 const _: () = assert!(std::mem::size_of::<Shared<Vec<Value>>>() < SMALL_LIST_SLOT);
+const _: () = assert!(std::mem::size_of::<Shared<NumericList>>() < SMALL_LIST_SLOT);
 
 impl SmallList {
     /// A list holding `items`, inline when it is short enough.
     pub fn new(items: Vec<Value>) -> Self {
         if items.len() <= SMALL_LIST_CAPACITY {
             Self::from_values(items)
+        } else if let Some(numeric) = NumericList::from_values(&items) {
+            drop(items);
+            Self::from_numeric(Shared::new_typed(numeric, TYPE_LIST))
         } else {
             Self::from_arc(Shared::new_typed(items, TYPE_LIST))
         }
@@ -1591,7 +1841,7 @@ impl SmallList {
         // four-item `split`, say) goes straight to the shared `Vec` instead of
         // reading three values only to discard the inline work.
         if values.size_hint().0 > SMALL_LIST_CAPACITY {
-            return Self::from_arc(Shared::new_typed(values.collect(), TYPE_LIST));
+            return Self::new(values.collect());
         }
         let first = values.next();
         let second = values.next();
@@ -1606,7 +1856,7 @@ impl SmallList {
                 items.push(second);
                 items.push(third);
                 items.extend(values);
-                Self::from_arc(Shared::new_typed(items, TYPE_LIST))
+                Self::new(items)
             }
         }
     }
@@ -1666,17 +1916,49 @@ impl SmallList {
         repr
     }
 
-    /// Whether the heap variant is live.
-    fn is_heap(&self) -> bool {
+    /// The unboxed numeric storage, with the variant marker written.
+    fn numeric_repr(items: Shared<NumericList>) -> SmallListRepr {
+        let mut repr = SmallListRepr {
+            numeric: std::mem::ManuallyDrop::new(items),
+        };
+        unsafe {
+            let bytes = &mut repr as *mut SmallListRepr as *mut u8;
+            *bytes.add(SMALL_LIST_SLOT - 1) = SMALL_LIST_NUMERIC;
+        }
+        repr
+    }
+
+    fn from_numeric(items: Shared<NumericList>) -> Self {
+        Self {
+            repr: Self::numeric_repr(items),
+        }
+    }
+
+    /// The marker byte at the end of the union, which distinguishes the three
+    /// representations without growing the payload.
+    fn marker(&self) -> u8 {
         unsafe {
             let bytes = &self.repr as *const SmallListRepr as *const u8;
-            *bytes.add(SMALL_LIST_SLOT - 1) == SMALL_LIST_HEAP
+            *bytes.add(SMALL_LIST_SLOT - 1)
         }
+    }
+
+    /// Whether the heap variant is live.
+    fn is_heap(&self) -> bool {
+        self.marker() == SMALL_LIST_HEAP
+    }
+
+    /// Whether the contiguous unboxed numeric variant is live.
+    pub fn is_numeric(&self) -> bool {
+        self.marker() == SMALL_LIST_NUMERIC
     }
 
     /// The items, whichever variant holds them.
     pub fn as_slice(&self) -> &[Value] {
-        if self.is_heap() {
+        if self.is_numeric() {
+            let items: &Shared<NumericList> = unsafe { &self.repr.numeric };
+            items.materialize()
+        } else if self.is_heap() {
             let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
             items.as_slice()
         } else {
@@ -1690,9 +1972,37 @@ impl SmallList {
         }
     }
 
+    /// The value at `index`, reading an unboxed numeric element directly
+    /// without materialising the boxed slice cache.
+    pub fn value_at(&self, index: usize) -> Option<Value> {
+        if self.is_numeric() {
+            let items: &Shared<NumericList> = unsafe { &self.repr.numeric };
+            return items.number_at(index).map(Value::Number);
+        }
+        self.as_slice().get(index).cloned()
+    }
+
     /// Whether this list is stored inline rather than on the heap.
     pub fn is_inline(&self) -> bool {
-        !self.is_heap()
+        !self.is_heap() && !self.is_numeric()
+    }
+
+    /// Drops whichever representation is live, leaving the union logically
+    /// empty until the caller writes a new representation over it.
+    fn drop_repr(&mut self) {
+        unsafe {
+            match self.marker() {
+                SMALL_LIST_NUMERIC => std::mem::ManuallyDrop::drop(&mut self.repr.numeric),
+                SMALL_LIST_HEAP => std::mem::ManuallyDrop::drop(&mut self.repr.heap),
+                _ => {
+                    let inline = &mut self.repr.inline;
+                    let len = inline.len as usize;
+                    let pointer = inline.items.as_mut_ptr() as *mut Value;
+                    std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(pointer, len));
+                    inline.len = 0;
+                }
+            }
+        }
     }
 
     /// A process-unique address for cycle detection.
@@ -1704,7 +2014,10 @@ impl SmallList {
     /// Keying on `owner` rather than on `self`'s own address means moving the
     /// `SmallList` within a stack frame cannot change its identity.
     pub fn identity(&self, owner: &ValueKind) -> usize {
-        if self.is_heap() {
+        if self.is_numeric() {
+            let items: &Shared<NumericList> = unsafe { &self.repr.numeric };
+            Shared::as_ptr(items) as *const () as usize
+        } else if self.is_heap() {
             let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
             Shared::as_ptr(items) as *const () as usize
         } else {
@@ -1717,7 +2030,10 @@ impl SmallList {
     /// An inline list lives inside its owning node and cannot be held by a
     /// container outside the value graph, so it answers `None`.
     fn heap_strong_count(&self) -> Option<usize> {
-        if self.is_heap() {
+        if self.is_numeric() {
+            let items: &Shared<NumericList> = unsafe { &self.repr.numeric };
+            Some(Shared::strong_count(items))
+        } else if self.is_heap() {
             let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
             Some(Shared::strong_count(items))
         } else {
@@ -1727,7 +2043,16 @@ impl SmallList {
 
     /// The number of items.
     pub fn len(&self) -> usize {
-        self.as_slice().len()
+        if self.is_numeric() {
+            let items: &Shared<NumericList> = unsafe { &self.repr.numeric };
+            items.len()
+        } else if self.is_heap() {
+            let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
+            items.len()
+        } else {
+            let inline = unsafe { &self.repr.inline };
+            inline.len as usize
+        }
     }
 
     /// Whether the list holds no items.
@@ -1751,6 +2076,17 @@ impl SmallList {
     /// dismantle a deep chain of one-element lists without the recursive drop
     /// that would overflow the stack.
     pub fn pop_last(&mut self) -> Option<Value> {
+        if self.is_numeric() {
+            let empty = {
+                let items: &Shared<NumericList> = unsafe { &self.repr.numeric };
+                items.len() == 0
+            };
+            if empty {
+                return None;
+            }
+            let items: &mut Shared<NumericList> = unsafe { &mut self.repr.numeric };
+            return Shared::make_mut(items).pop_number().map(Value::Number);
+        }
         if self.is_heap() {
             let items: &mut Shared<Vec<Value>> = unsafe { &mut self.repr.heap };
             return Shared::make_mut(items).pop();
@@ -1770,21 +2106,74 @@ impl SmallList {
     ///
     /// A heap-backed list keeps the copy-on-write rule: when another handle to
     /// the `Vec` still exists, `Arc::make_mut` clones it before writing, so the
-    /// append is never visible through another binding.
+    /// append is never visible through another binding. A homogeneous numeric
+    /// list grows its contiguous unboxed `i64`/`f64` buffer instead.
     pub fn push(&mut self, value: Value) {
+        if self.is_numeric() {
+            let numeric_value = match value.kind() {
+                ValueKind::Number(number) => Some(*number),
+                _ => None,
+            };
+            if let Some(number) = numeric_value {
+                let items: &mut Shared<NumericList> = unsafe { &mut self.repr.numeric };
+                Shared::make_mut(items).push_number(number);
+                return;
+            }
+            let boxed = {
+                let items: &mut Shared<NumericList> = unsafe { &mut self.repr.numeric };
+                let mut values = Shared::make_mut(items).take_boxed_values();
+                values.push(value);
+                values
+            };
+            self.drop_repr();
+            self.repr = Self::heap_repr(Shared::new_typed(boxed, TYPE_LIST));
+            return;
+        }
         if self.is_heap() {
             let items: &mut Shared<Vec<Value>> = unsafe { &mut self.repr.heap };
             Shared::make_mut(items).push(value);
             return;
         }
-        let grown = {
-            let inline = unsafe { &mut self.repr.inline };
-            let used = inline.len as usize;
+        if self.is_inline() {
+            let used = unsafe { self.repr.inline.len as usize };
             if used < SMALL_LIST_CAPACITY {
+                let inline = unsafe { &mut self.repr.inline };
                 inline.items[used].write(value);
                 inline.len += 1;
                 return;
             }
+        }
+        // The inline list is full. If all three values are numbers, switch to
+        // the unboxed numeric buffer instead of allocating a boxed `Vec<Value>`.
+        let mut numbers = [0.0f64; SMALL_LIST_CAPACITY + 1];
+        let mut all_numbers = true;
+        {
+            let inline = unsafe { &self.repr.inline };
+            let used = inline.len as usize;
+            for (index, slot) in inline.items.iter().take(used).enumerate() {
+                match unsafe { slot.assume_init_ref() }.kind() {
+                    ValueKind::Number(number) => numbers[index] = *number,
+                    _ => {
+                        all_numbers = false;
+                        break;
+                    }
+                }
+            }
+            match value.kind() {
+                ValueKind::Number(number) => numbers[used] = *number,
+                _ => all_numbers = false,
+            }
+            if all_numbers {
+                let numeric = NumericList::from_numbers(&numbers[..=used]);
+                let replacement = Self::numeric_repr(Shared::new_typed(numeric, TYPE_LIST));
+                self.drop_repr();
+                self.repr = replacement;
+                return;
+            }
+        }
+        let grown = {
+            let inline = unsafe { &mut self.repr.inline };
+            let used = inline.len as usize;
             let mut grown = Vec::with_capacity(used + 1);
             for slot in inline.items.iter().take(used) {
                 grown.push(unsafe { slot.assume_init_ref() }.clone());
@@ -1835,6 +2224,13 @@ impl SmallList {
     /// own. An inline list reverses its slots through a fresh inline list —
     /// there is no heap buffer to allocate either way.
     pub fn into_reversed(mut self) -> Self {
+        if self.is_numeric() {
+            if self.len() > 1 {
+                let items: &mut Shared<NumericList> = unsafe { &mut self.repr.numeric };
+                Shared::make_mut(items).reverse();
+            }
+            return self;
+        }
         let rewritten = match self.unique_buffer() {
             Some(items) => {
                 items.reverse();
@@ -1856,6 +2252,11 @@ impl SmallList {
     /// kept prefix, leaving the other binding's items where they are.
     pub fn into_taken(mut self, count: usize) -> Self {
         if count >= self.len() {
+            return self;
+        }
+        if self.is_numeric() {
+            let items: &mut Shared<NumericList> = unsafe { &mut self.repr.numeric };
+            Shared::make_mut(items).truncate(count);
             return self;
         }
         let rewritten = match self.unique_buffer() {
@@ -1880,6 +2281,11 @@ impl SmallList {
         if count == 0 {
             return self;
         }
+        if self.is_numeric() {
+            let items: &mut Shared<NumericList> = unsafe { &mut self.repr.numeric };
+            Shared::make_mut(items).skip(count);
+            return self;
+        }
         let rewritten = match self.unique_buffer() {
             Some(items) => {
                 let drop = count.min(items.len());
@@ -1897,7 +2303,10 @@ impl SmallList {
 
 impl Clone for SmallList {
     fn clone(&self) -> Self {
-        if self.is_heap() {
+        if self.is_numeric() {
+            let items: &Shared<NumericList> = unsafe { &self.repr.numeric };
+            Self::from_numeric(items.clone())
+        } else if self.is_heap() {
             let items: &Shared<Vec<Value>> = unsafe { &self.repr.heap };
             Self::from_arc(items.clone())
         } else {
@@ -1914,17 +2323,7 @@ impl Clone for SmallList {
 
 impl Drop for SmallList {
     fn drop(&mut self) {
-        unsafe {
-            if self.is_heap() {
-                std::mem::ManuallyDrop::drop(&mut self.repr.heap);
-            } else {
-                let inline = &mut self.repr.inline;
-                let len = inline.len as usize;
-                let pointer = inline.items.as_mut_ptr() as *mut Value;
-                // Drop only the live prefix; the padding is uninitialized.
-                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(pointer, len));
-            }
-        }
+        self.drop_repr();
     }
 }
 
@@ -1963,6 +2362,11 @@ impl FromIterator<Value> for SmallList {
 
 impl PartialEq for SmallList {
     fn eq(&self, other: &Self) -> bool {
+        if self.is_numeric() && other.is_numeric() {
+            let left: &Shared<NumericList> = unsafe { &self.repr.numeric };
+            let right: &Shared<NumericList> = unsafe { &other.repr.numeric };
+            return left.numeric_eq(right);
+        }
         self.as_slice() == other.as_slice()
     }
 }
@@ -2087,6 +2491,16 @@ impl Value {
     /// The `nothing` value.
     pub fn Nothing() -> Value {
         Value::from_kind(ValueKind::Nothing)
+    }
+
+    /// Whether two handles refer to the same value node.
+    ///
+    /// Used by the interpreter's owned-push path to confirm that a target
+    /// binding still holds the same list it read before evaluating the
+    /// appended value; a different handle means the value changed underneath
+    /// and the normal copy-on-write call path must run.
+    pub(crate) fn ptr_eq(&self, other: &Value) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// A number, as a `f64`.
@@ -2862,6 +3276,12 @@ fn note_dropped_node_edges(kind: &ValueKind) {
             }
         }
         ValueKind::List(items) => {
+            // A numeric list holds only unboxed primitive numbers; no element
+            // can be a cycle node and materialising the boxed view here would
+            // allocate during drop.
+            if items.is_numeric() {
+                return;
+            }
             let released = items.heap_strong_count().is_none_or(|count| count == 1);
             if released {
                 for value in items.iter() {
@@ -3163,6 +3583,9 @@ fn visit_cycle_edges(
             }
         }
         ValueKind::List(items) => {
+            if items.is_numeric() {
+                return;
+            }
             let address = items.identity(kind);
             if counted.insert(address) {
                 for value in items.iter() {
@@ -3294,7 +3717,7 @@ fn visit_external_container_edges(
             }
         }
         ValueKind::List(items) => {
-            if items.is_inline() {
+            if items.is_inline() || items.is_numeric() {
                 return;
             }
             let address = items.identity(kind);
