@@ -2740,7 +2740,10 @@ jobs:
       - name: Install System Utilities & OpenCode CLI (latest)
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq jq ripgrep curl__INSTALL_OS_TOOLS__
-          curl -fsSL https://opencode.ai/install | bash
+          for _i in 1 2 3 4 5; do
+            curl -fsSL --retry 4 --retry-delay 5 https://opencode.ai/install | bash && break
+            sleep 5
+          done
           "$HOME/.opencode/bin/opencode" --version
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 __INSTALL_LEAN4__
@@ -3402,7 +3405,7 @@ jobs:
               import re, shutil, time
               if not shutil.which("opencode"):
                   subprocess.run(
-                      ["bash", "-c", "curl -fsSL https://opencode.ai/install | bash"],
+                      ["bash", "-c", "for _i in 1 2 3 4 5; do curl -fsSL --retry 4 --retry-delay 5 https://opencode.ai/install | bash && break; sleep 5; done"],
                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
                   )
               oc_bin = shutil.which("opencode") or os.path.expanduser("~/.opencode/bin/opencode")
