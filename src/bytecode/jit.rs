@@ -25,8 +25,8 @@ use std::fmt;
 
 use crate::bytecode::format::{Chunk, Constant, Instruction, LoopSite};
 use crate::bytecode::ir::{
-    lower_block_with_stack_layout, verify_function, BlockId, IrBlock, IrFunction, IrOp,
-    IrTerminator, LowerError, ValueId,
+    lower_block, lower_block_with_calls_with_stack_layout, verify_function, BlockId, IrBlock,
+    IrFunction, IrOp, IrTerminator, LowerError, ValueId,
 };
 use crate::bytecode::opcode::Opcode;
 use crate::error::{Error, Result as RedblueResult, Span};
@@ -40,6 +40,27 @@ const TAG_INT: i64 = 1;
 const TAG_NOTHING: i64 = 0;
 /// An unaligned low-bit-zero sentinel for an unbound variable.
 const TAG_UNBOUND: i64 = 2;
+/// Low-bit tag for an unboxed `f64` held in a `NativeProgram` float slot.
+///
+/// Values are encoded as `(slot << 3) | TAG_FLOAT`; the slot indexes the
+/// fixed float table shared by constants and SSA results.
+const TAG_FLOAT: i64 = 6;
+/// Low-bit tag for an unboxed boolean (`(flag << 3) | TAG_BOOL`).
+///
+/// Comparisons produce booleans on every loop iteration; keeping them out of
+/// the monotonic heap-box table prevents long loops from exhausting the box
+/// budget just to evaluate their condition.
+const TAG_BOOL: i64 = 4;
+/// Mask selecting the low-bit tag class of a runtime value.
+const TAG_FLOAT_MASK: i64 = 7;
+/// Largest number of unboxed float slots a native program may reserve.
+const MAX_NATIVE_FLOATS: usize = MAX_NATIVE_BOXES;
+/// Initial unboxed-float capacity added beyond the constant prefix, and the
+/// minimum lazy-growth chunk allocated on first dynamic float creation.
+const FLOAT_SLOT_RESERVE: usize = 256;
+/// Number of new dynamic float slots that must be allocated before a loop
+/// header retries liveness-based slot recycling.
+const FLOAT_RECYCLE_BATCH: i64 = 64;
 /// Largest integer exactly representable in a Redblue `f64` (`2^53`).
 const MAX_SAFE_INT: i64 = 1 << 53;
 /// Smallest integer exactly representable in a Redblue `f64` (`-2^53`).
@@ -67,6 +88,9 @@ pub enum BackendKind {
 
 impl BackendKind {
     /// Whether this build can emit native x86-64 machine code.
+    ///
+    /// The native module and its executable-memory page are compiled only on
+    /// Unix x86-64; every other target uses the portable IR evaluator.
     pub const fn native_supported() -> bool {
         cfg!(all(unix, target_arch = "x86_64"))
     }
@@ -201,6 +225,8 @@ pub struct NativeStats {
     pub int_fast_path_hits: u64,
     /// Integer fast paths declined by the overflow/range guard and fell back.
     pub overflow_fallbacks: u64,
+    /// Unboxed `f64` arithmetic operations that completed inline.
+    pub float_fast_path_hits: u64,
     /// Runtime operations invoked through the trampoline ABI.
     pub runtime_calls: u64,
 }
@@ -404,6 +430,12 @@ pub struct NativeProgram {
     pub(crate) loop_plan: LoopPlan,
     pub(crate) max_steps: usize,
     pub(crate) max_iterations: usize,
+    /// Synthetic inlined-instruction offsets mapped back to their call-site
+    /// bytecode offset for OSR deoptimization snapshots.
+    pub(crate) inline_offsets: BTreeMap<u32, u32>,
+    /// SSA value ids that must stay rooted when a loop header recycles float
+    /// slots, indexed by block id (`None` for blocks without a back edge).
+    pub(crate) recycle_live: Vec<Option<Box<[ValueId]>>>,
     #[cfg(all(unix, target_arch = "x86_64"))]
     pub(crate) executable: Option<ExecutableMemory>,
 }
@@ -590,6 +622,7 @@ impl NativeProgram {
         let stats = NativeStats {
             int_fast_path_hits: state.int_fast_path_hits.max(0) as u64,
             overflow_fallbacks: state.overflow_fallbacks.max(0) as u64,
+            float_fast_path_hits: state.float_fast_path_hits.max(0) as u64,
             runtime_calls: state.runtime_calls.max(0) as u64,
         };
         Ok(NativeOutput {
@@ -700,8 +733,10 @@ impl NativeProgram {
                     IrOp::Nop
                     | IrOp::Const(_)
                     | IrOp::Load(_)
+                    | IrOp::DefFunction { .. }
                     | IrOp::DropBinding(_)
                     | IrOp::StoreLoopVariable(_) => {}
+                    IrOp::Copy(value) => require(*value, "copy operand")?,
                     IrOp::Store { value, .. }
                     | IrOp::DeclareConst { value, .. }
                     | IrOp::Pop(value)
@@ -712,13 +747,23 @@ impl NativeProgram {
                         require(*right, "binary right operand")?;
                     }
                     IrOp::Unary { operand, .. } => require(*operand, "unary operand")?,
+                    IrOp::Call { args, .. } => {
+                        for value in args {
+                            require(*value, "call argument")?;
+                        }
+                    }
                     IrOp::LoopSetup { operands, .. } => {
                         for value in operands {
                             require(*value, "loop setup operand")?;
                         }
                     }
                 }
-                if let Some(layout) = stack_layout.get(instruction.offset as usize) {
+                let layout_offset = self
+                    .inline_offsets
+                    .get(&instruction.offset)
+                    .copied()
+                    .unwrap_or(instruction.offset);
+                if let Some(layout) = stack_layout.get(layout_offset as usize) {
                     for value in layout {
                         require(*value, "operand stack")?;
                     }
@@ -856,15 +901,21 @@ impl NativeProgram {
                 let stats = NativeStats {
                     int_fast_path_hits: state.int_fast_path_hits.max(0) as u64,
                     overflow_fallbacks: state.overflow_fallbacks.max(0) as u64,
+                    float_fast_path_hits: state.float_fast_path_hits.max(0) as u64,
                     runtime_calls: state.runtime_calls.max(0) as u64,
                 };
                 let span = state.span_for_offset(request.offset);
                 let bindings = self.osr_bindings(&state, span)?;
                 let mut stack = Vec::new();
-                let layout = stack_layout.get(request.offset as usize).ok_or_else(|| {
+                let deopt_offset = self
+                    .inline_offsets
+                    .get(&request.offset)
+                    .copied()
+                    .unwrap_or(request.offset);
+                let layout = stack_layout.get(deopt_offset as usize).ok_or_else(|| {
                     JitError::InvalidIr(format!(
                         "deopt offset {} is outside the recorded stack layout",
-                        request.offset
+                        deopt_offset
                     ))
                 })?;
                 for value_id in layout {
@@ -884,7 +935,7 @@ impl NativeProgram {
                     .zip(state.loop_iterations.iter().copied())
                     .collect();
                 return Ok(OsrOutcome::Deoptimized(DeoptSnapshot {
-                    offset: request.offset,
+                    offset: deopt_offset,
                     reason: request.reason,
                     bindings,
                     constants: state.declared_constants(),
@@ -940,7 +991,810 @@ pub fn compile_chunk_with_backend(
     chunk: &Chunk,
     backend: BackendKind,
 ) -> std::result::Result<NativeProgram, JitError> {
-    compile_block_with_backend(&chunk.main, &chunk.constants, backend)
+    let (mut function, stack_layout) =
+        lower_block_with_calls_with_stack_layout(&chunk.main, &chunk.constants)?;
+    let mut spans: Vec<Span> = chunk
+        .main
+        .code
+        .iter()
+        .map(|instruction| Span::new(instruction.line as usize, 1))
+        .collect();
+    let mut inline_offsets = BTreeMap::new();
+    inline_direct_calls(
+        &mut function,
+        &chunk.main,
+        &chunk.constants,
+        &mut spans,
+        &mut inline_offsets,
+    )?;
+    verify_function(&function)?;
+    let loop_sites = crate::bytecode::format::loop_sites(&chunk.main);
+    compile_internal(
+        &function,
+        &chunk.constants,
+        backend,
+        CompileSource {
+            spans: Some(spans),
+            source: Some(&chunk.main.code),
+            source_sites: Some(&loop_sites),
+            stack_layout: Some(stack_layout),
+            inline_offsets,
+        },
+    )
+}
+
+/// Where a top-level function declaration binds its name in the lowered IR.
+#[derive(Clone, Copy)]
+struct DeclarationSite {
+    block: BlockId,
+    store_index: usize,
+}
+
+/// Collects the paired `DEF_FUNCTION` + `STORE` declaration sites by name so
+/// direct calls can be checked against the declaration that actually executes.
+fn declaration_sites(
+    function: &IrFunction,
+    constants: &[Constant],
+) -> BTreeMap<String, Vec<DeclarationSite>> {
+    let mut sites: BTreeMap<String, Vec<DeclarationSite>> = BTreeMap::new();
+    for block in &function.blocks {
+        for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+            let IrOp::DefFunction { name, .. } = &instruction.op else {
+                continue;
+            };
+            let Some(result) = instruction.result else {
+                continue;
+            };
+            let store_index = instruction_index + 1;
+            let paired = block.instructions.get(store_index).is_some_and(|next| {
+                matches!(
+                    &next.op,
+                    IrOp::Store { name: name_const, value }
+                        if *value == result
+                            && matches!(
+                                constants.get(*name_const as usize),
+                                Some(Constant::Text(text)) if text == name
+                            )
+                )
+            });
+            if paired {
+                sites
+                    .entry(name.clone())
+                    .or_default()
+                    .push(DeclarationSite {
+                        block: block.id,
+                        store_index,
+                    });
+            }
+        }
+    }
+    sites
+}
+
+/// Block-entry and block-exit times of the dominator tree, so a declaration
+/// dominates a call site iff the declaration block's interval contains it.
+struct DominatorIntervals {
+    entry: Vec<usize>,
+    exit: Vec<usize>,
+    reachable: Vec<bool>,
+}
+
+impl DominatorIntervals {
+    fn dominates(&self, dominator: BlockId, block: BlockId) -> bool {
+        let dominator = dominator as usize;
+        let block = block as usize;
+        dominator < self.entry.len()
+            && block < self.entry.len()
+            && self.reachable[dominator]
+            && self.reachable[block]
+            && self.entry[dominator] <= self.entry[block]
+            && self.exit[block] <= self.exit[dominator]
+    }
+}
+
+/// Builds Cooper-Harvey-Kennedy dominator intervals over the function's CFG.
+fn dominator_intervals(function: &IrFunction) -> DominatorIntervals {
+    let count = function.blocks.len();
+    let mut successors = vec![Vec::new(); count];
+    let mut predecessors = vec![Vec::new(); count];
+    for block in &function.blocks {
+        let from = block.id as usize;
+        if from >= count {
+            continue;
+        }
+        let mut targets = Vec::new();
+        match &block.terminator {
+            IrTerminator::Jump(target) => targets.push(*target),
+            IrTerminator::Branch {
+                if_true, if_false, ..
+            } => {
+                targets.push(*if_true);
+                if if_false != if_true {
+                    targets.push(*if_false);
+                }
+            }
+            IrTerminator::Return(_) => {}
+        }
+        for target in targets {
+            let to = target as usize;
+            if to < count {
+                successors[from].push(to);
+                predecessors[to].push(from);
+            }
+        }
+    }
+
+    let mut visited = vec![false; count];
+    let mut postorder = Vec::with_capacity(count);
+    if count > 0 {
+        let mut dfs: Vec<(usize, usize)> = vec![(0, 0)];
+        visited[0] = true;
+        while let Some((block, next_successor)) = dfs.last_mut() {
+            let block = *block;
+            let successor = successors[block].get(*next_successor).copied();
+            if let Some(successor) = successor {
+                *next_successor += 1;
+                if !visited[successor] {
+                    visited[successor] = true;
+                    dfs.push((successor, 0));
+                }
+            } else {
+                postorder.push(block);
+                dfs.pop();
+            }
+        }
+    }
+    let mut rpo_order = postorder;
+    rpo_order.reverse();
+    let mut rpo_number = vec![usize::MAX; count];
+    for (number, &block) in rpo_order.iter().enumerate() {
+        rpo_number[block] = number;
+    }
+
+    fn intersect(
+        mut first: usize,
+        mut second: usize,
+        immediate_dominator: &[Option<usize>],
+        rpo_number: &[usize],
+    ) -> usize {
+        while first != second {
+            while rpo_number[first] > rpo_number[second] {
+                match immediate_dominator[first] {
+                    Some(parent) => first = parent,
+                    None => return first,
+                }
+            }
+            while rpo_number[second] > rpo_number[first] {
+                match immediate_dominator[second] {
+                    Some(parent) => second = parent,
+                    None => return second,
+                }
+            }
+        }
+        first
+    }
+
+    let mut immediate_dominator = vec![None; count];
+    if count > 0 {
+        immediate_dominator[0] = Some(0);
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &block in rpo_order.iter().skip(1) {
+            let mut new_dominator = None;
+            for &pred in &predecessors[block] {
+                if rpo_number[pred] == usize::MAX || immediate_dominator[pred].is_none() {
+                    continue;
+                }
+                new_dominator = Some(match new_dominator {
+                    None => pred,
+                    Some(current) => intersect(pred, current, &immediate_dominator, &rpo_number),
+                });
+            }
+            if let Some(new_dominator) = new_dominator {
+                if immediate_dominator[block] != Some(new_dominator) {
+                    immediate_dominator[block] = Some(new_dominator);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    let mut dominator_children: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for (block, dominator) in immediate_dominator.iter().enumerate().skip(1) {
+        if let Some(parent) = *dominator {
+            dominator_children[parent].push(block);
+        }
+    }
+    let mut entry = vec![0usize; count];
+    let mut exit = vec![0usize; count];
+    let mut timer = 0usize;
+    if count > 0 {
+        let mut dominator_dfs: Vec<(usize, usize)> = vec![(0, 0)];
+        entry[0] = timer;
+        timer += 1;
+        while let Some((block, next_child)) = dominator_dfs.last_mut() {
+            let block = *block;
+            let child = dominator_children[block].get(*next_child).copied();
+            if let Some(child) = child {
+                *next_child += 1;
+                entry[child] = timer;
+                timer += 1;
+                dominator_dfs.push((child, 0));
+            } else {
+                exit[block] = timer;
+                dominator_dfs.pop();
+            }
+        }
+    }
+    let mut reachable = vec![false; count];
+    for &block in &rpo_order {
+        reachable[block] = true;
+    }
+    DominatorIntervals {
+        entry,
+        exit,
+        reachable,
+    }
+}
+
+/// Inlines direct calls to small single-block pure functions at the IR level.
+///
+/// A callee is eligible when it only loads its parameters, constants, and
+/// binary/unary arithmetic before returning. Any other callee (globals,
+/// calls, side effects, multi-block control flow) is refused so the caller
+/// keeps its original error/behaviour path through the interpreter.
+fn inline_direct_calls(
+    function: &mut IrFunction,
+    main_block: &crate::bytecode::format::Block,
+    constants: &[Constant],
+    spans: &mut Vec<Span>,
+    inline_offsets: &mut BTreeMap<u32, u32>,
+) -> std::result::Result<(), JitError> {
+    let declarations = declaration_sites(function, constants);
+    let dominators = dominator_intervals(function);
+    let mut next_value = function.value_count;
+    for block_index in 0..function.blocks.len() {
+        let block_id = function.blocks[block_index].id;
+        let old = std::mem::take(&mut function.blocks[block_index].instructions);
+        let mut replacement = Vec::with_capacity(old.len());
+        for (instruction_index, instruction) in old.into_iter().enumerate() {
+            let call_offset = instruction.offset;
+            let call_line = main_block
+                .code
+                .get(call_offset as usize)
+                .map(|site| site.line)
+                .unwrap_or(0);
+            let call_result = instruction.result;
+            let (name, args) = match &instruction.op {
+                IrOp::Call { name, args } => (*name, args.clone()),
+                _ => {
+                    replacement.push(instruction);
+                    continue;
+                }
+            };
+            let callee_name = match constants.get(name as usize) {
+                Some(Constant::Text(text)) => text.clone(),
+                _ => {
+                    return Err(JitError::InvalidIr(format!(
+                        "direct call at offset {call_offset} does not name a text constant"
+                    )))
+                }
+            };
+            let dominates_call = declarations.get(&callee_name).is_some_and(|sites| {
+                matches!(sites.as_slice(), [site]
+                    if dominators.dominates(site.block, block_id)
+                        && (site.block != block_id || site.store_index < instruction_index))
+            });
+            if !dominates_call {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "direct call to '{callee_name}' at offset {call_offset} is not dominated by the declaration of '{callee_name}'"
+                )));
+            }
+            let Some(callee_block) = find_direct_callee(main_block, &callee_name) else {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "direct call to '{callee_name}' at offset {call_offset} has no inlinable declaration"
+                )));
+            };
+            if callee_block.arity as usize != args.len() {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "direct call to '{callee_name}' at offset {call_offset} passes {} argument(s), expected {}",
+                    args.len(),
+                    callee_block.arity
+                )));
+            }
+            let callee = lower_block(callee_block, constants).map_err(|_| {
+                JitError::UnsupportedOperation(format!(
+                    "'{callee_name}' at offset {call_offset} is not a pure inlineable function"
+                ))
+            })?;
+            let site = InlineCallSite {
+                offset: call_offset,
+                line: call_line,
+                result: call_result,
+            };
+            let inlined = {
+                let mut emit = InlineEmitter {
+                    spans: &mut *spans,
+                    inline_offsets: &mut *inline_offsets,
+                    next_value: &mut next_value,
+                };
+                inline_callee_body(callee_block, &callee, &args, site, constants, &mut emit)
+            };
+            let inlined = inlined.ok_or_else(|| {
+                JitError::UnsupportedOperation(format!(
+                    "'{callee_name}' at offset {call_offset} is not a pure inlineable function"
+                ))
+            })?;
+            replacement.extend(inlined);
+        }
+        function.blocks[block_index].instructions = replacement;
+    }
+    function.value_count = next_value;
+    prune_function_declarations(function, constants)?;
+    Ok(())
+}
+
+/// Removes the binding `STORE` of a top-level function declaration whose
+/// value is only ever used through inlined direct calls.
+///
+/// The declaration itself stays as an unused definition so SSA value ids stay
+/// dense and valid. It runs as a no-op marker, and because the name is never
+/// written into the native variable table, an OSR bailout leaves the VM's
+/// existing function binding intact.
+fn prune_function_declarations(
+    function: &mut IrFunction,
+    constants: &[Constant],
+) -> std::result::Result<(), JitError> {
+    let mut removals: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+            let name = match &instruction.op {
+                IrOp::DefFunction { name, .. } => name,
+                _ => continue,
+            };
+            let Some(result) = instruction.result else {
+                return Err(JitError::InvalidIr(format!(
+                    "function declaration '{name}' at offset {} has no result value",
+                    instruction.offset
+                )));
+            };
+            let store_index = instruction_index + 1;
+            let paired = block.instructions.get(store_index).is_some_and(|next| {
+                matches!(
+                    &next.op,
+                    IrOp::Store { name: name_const, value }
+                        if *value == result
+                            && matches!(
+                                constants.get(*name_const as usize),
+                                Some(Constant::Text(text)) if text == name
+                            )
+                )
+            });
+            if !paired {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "function declaration '{name}' at offset {} is not used only as a direct call",
+                    instruction.offset
+                )));
+            }
+            if value_used_outside(function, result, (block_index, store_index)) {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "function value '{name}' at offset {} is observed as a value",
+                    instruction.offset
+                )));
+            }
+            if name_referenced_outside(function, constants, name, (block_index, store_index)) {
+                return Err(JitError::UnsupportedOperation(format!(
+                    "function binding '{name}' at offset {} is observed as a value",
+                    instruction.offset
+                )));
+            }
+            removals.insert((block_index, store_index));
+        }
+    }
+    if !removals.is_empty() {
+        for (block_index, block) in function.blocks.iter_mut().enumerate() {
+            let mut keep = Vec::with_capacity(block.instructions.len());
+            for (instruction_index, instruction) in block.instructions.drain(..).enumerate() {
+                if !removals.contains(&(block_index, instruction_index)) {
+                    keep.push(instruction);
+                }
+            }
+            block.instructions = keep;
+        }
+    }
+    Ok(())
+}
+
+fn ir_op_operands(op: &IrOp) -> Vec<ValueId> {
+    match op {
+        IrOp::Nop
+        | IrOp::Const(_)
+        | IrOp::Load(_)
+        | IrOp::DefFunction { .. }
+        | IrOp::DropBinding(_)
+        | IrOp::StoreLoopVariable(_) => Vec::new(),
+        IrOp::Copy(value)
+        | IrOp::Store { value, .. }
+        | IrOp::DeclareConst { value, .. }
+        | IrOp::Pop(value)
+        | IrOp::Say(value)
+        | IrOp::Print(value)
+        | IrOp::Unary { operand: value, .. } => vec![*value],
+        IrOp::Binary { left, right, .. } => vec![*left, *right],
+        IrOp::Call { args, .. } | IrOp::LoopSetup { operands: args, .. } => args.clone(),
+    }
+}
+
+fn value_used_outside(function: &IrFunction, value: ValueId, skip: (usize, usize)) -> bool {
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            if phi.inputs.iter().any(|(_, input)| *input == value) {
+                return true;
+            }
+        }
+        for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+            if (block_index, instruction_index) == skip {
+                continue;
+            }
+            if ir_op_operands(&instruction.op).contains(&value) {
+                return true;
+            }
+        }
+        match &block.terminator {
+            IrTerminator::Jump(_) => {}
+            IrTerminator::Branch { condition, .. } if *condition == value => return true,
+            IrTerminator::Return(Some(returned)) if *returned == value => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn value_used_in_function(function: &IrFunction, value: ValueId) -> bool {
+    value_used_outside(function, value, (usize::MAX, usize::MAX))
+}
+
+fn name_referenced_outside(
+    function: &IrFunction,
+    constants: &[Constant],
+    name: &str,
+    skip: (usize, usize),
+) -> bool {
+    let matches_name = |constant: u32| {
+        matches!(
+            constants.get(constant as usize),
+            Some(Constant::Text(text)) if text == name
+        )
+    };
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for (instruction_index, instruction) in block.instructions.iter().enumerate() {
+            if (block_index, instruction_index) == skip {
+                continue;
+            }
+            let referenced = match &instruction.op {
+                IrOp::Load(constant)
+                | IrOp::Store { name: constant, .. }
+                | IrOp::DeclareConst { name: constant, .. }
+                | IrOp::DropBinding(constant)
+                | IrOp::StoreLoopVariable(constant)
+                | IrOp::Call { name: constant, .. } => matches_name(*constant),
+                _ => false,
+            };
+            if referenced {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_direct_callee<'a>(
+    main_block: &'a crate::bytecode::format::Block,
+    name: &str,
+) -> Option<&'a crate::bytecode::format::Block> {
+    let mut found: Option<&crate::bytecode::format::Block> = None;
+    for block in &main_block.blocks {
+        if block.kind == crate::bytecode::BlockKind::Function && block.name == name {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(block);
+        }
+    }
+    found
+}
+
+/// Metadata for the direct call being expanded by [`inline_callee_body`].
+#[derive(Clone, Copy)]
+struct InlineCallSite {
+    offset: u32,
+    line: u32,
+    result: Option<ValueId>,
+}
+
+/// Mutable tables shared by every inlined instruction emission.
+struct InlineEmitter<'a> {
+    spans: &'a mut Vec<Span>,
+    inline_offsets: &'a mut BTreeMap<u32, u32>,
+    next_value: &'a mut u32,
+}
+
+impl InlineEmitter<'_> {
+    fn value_for(&mut self, original: ValueId, returned: ValueId, site: InlineCallSite) -> ValueId {
+        if original == returned {
+            if let Some(result) = site.result {
+                return result;
+            }
+        }
+        let fresh = *self.next_value;
+        *self.next_value += 1;
+        fresh
+    }
+
+    fn push(
+        &mut self,
+        out: &mut Vec<crate::bytecode::ir::IrInstruction>,
+        site: InlineCallSite,
+        line: u32,
+        result: Option<ValueId>,
+        op: IrOp,
+    ) {
+        let offset = self.spans.len() as u32;
+        self.spans.push(Span::new(line.max(1) as usize, 1));
+        self.inline_offsets.insert(offset, site.offset);
+        out.push(crate::bytecode::ir::IrInstruction { offset, result, op });
+    }
+}
+
+fn inline_callee_body(
+    callee_block: &crate::bytecode::format::Block,
+    callee: &IrFunction,
+    args: &[ValueId],
+    site: InlineCallSite,
+    constants: &[Constant],
+    emit: &mut InlineEmitter<'_>,
+) -> Option<Vec<crate::bytecode::ir::IrInstruction>> {
+    let block = callee.blocks.first()?;
+    // Lowering anchors a block start just past a trailing `RETURN`, leaving
+    // unreachable empty blocks after the live body. Accept those dead blocks
+    // but still refuse any real control flow beyond the single return block.
+    if callee.blocks.iter().skip(1).any(|dead| {
+        !dead.phis.is_empty()
+            || !dead.instructions.is_empty()
+            || !matches!(dead.terminator, IrTerminator::Return(None))
+    }) {
+        return None;
+    }
+    if !block.phis.is_empty() {
+        return None;
+    }
+    let returned = match block.terminator {
+        IrTerminator::Return(Some(value)) => value,
+        _ => return None,
+    };
+    let param_index = |name_const: u32| -> Option<usize> {
+        let Some(Constant::Text(name)) = constants.get(name_const as usize) else {
+            return None;
+        };
+        callee_block.params.iter().position(|param| param == name)
+    };
+    let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut out = Vec::new();
+    let line_for = |offset: u32| {
+        callee_block
+            .code
+            .get(offset as usize)
+            .map(|instruction| instruction.line)
+            .unwrap_or(site.line)
+    };
+    let mut return_line = site.line;
+    for instruction in &block.instructions {
+        let original = instruction.result;
+        let line = line_for(instruction.offset);
+        match &instruction.op {
+            IrOp::Nop => {}
+            IrOp::DropBinding(name) => {
+                // Releasing a parameter binding has no effect on a pure inline.
+                param_index(*name)?;
+            }
+            IrOp::Load(name) => {
+                let index = param_index(*name)?;
+                let argument = *args.get(index)?;
+                let result = original?;
+                map.insert(result, argument);
+                return_line = line;
+            }
+            IrOp::Const(index) => {
+                let result = original?;
+                let mapped = emit.value_for(result, returned, site);
+                emit.push(&mut out, site, line, Some(mapped), IrOp::Const(*index));
+                map.insert(result, mapped);
+                return_line = line;
+            }
+            IrOp::Binary {
+                opcode,
+                left,
+                right,
+            } => {
+                let result = original?;
+                let left = *map.get(left)?;
+                let right = *map.get(right)?;
+                let mapped = emit.value_for(result, returned, site);
+                emit.push(
+                    &mut out,
+                    site,
+                    line,
+                    Some(mapped),
+                    IrOp::Binary {
+                        opcode: *opcode,
+                        left,
+                        right,
+                    },
+                );
+                map.insert(result, mapped);
+                return_line = line;
+            }
+            IrOp::Unary { opcode, operand } => {
+                let result = original?;
+                let operand = *map.get(operand)?;
+                let mapped = emit.value_for(result, returned, site);
+                emit.push(
+                    &mut out,
+                    site,
+                    line,
+                    Some(mapped),
+                    IrOp::Unary {
+                        opcode: *opcode,
+                        operand,
+                    },
+                );
+                map.insert(result, mapped);
+                return_line = line;
+            }
+            IrOp::Pop(_) => {}
+            _ => return None,
+        }
+    }
+    let mapped_return = *map.get(&returned)?;
+    if let Some(expected) = site.result {
+        if mapped_return != expected {
+            emit.push(
+                &mut out,
+                site,
+                return_line,
+                Some(expected),
+                IrOp::Copy(mapped_return),
+            );
+        }
+    }
+    Some(out)
+}
+
+/// Computes the SSA values that must stay rooted when each loop header
+/// recycles unboxed float slots.
+///
+/// A float slot is only reused after every variable binding, every live SSA
+/// value, and the constant pool have been scanned for tags that still point at
+/// it. Only blocks that are the target of a back edge (loop headers) need a
+/// live set: executing a loop is the only way a run can allocate an unbounded
+/// number of float values.
+fn compute_recycle_live_sets(function: &IrFunction) -> Vec<Option<Box<[ValueId]>>> {
+    let block_count = function.blocks.len();
+    let mut loop_headers = BTreeSet::new();
+    for block in &function.blocks {
+        let mut mark_edge = |target: BlockId| {
+            if target <= block.id && (target as usize) < block_count {
+                loop_headers.insert(target);
+            }
+        };
+        match &block.terminator {
+            IrTerminator::Jump(target) => mark_edge(*target),
+            IrTerminator::Branch {
+                if_true, if_false, ..
+            } => {
+                mark_edge(*if_true);
+                mark_edge(*if_false);
+            }
+            IrTerminator::Return(_) => {}
+        }
+    }
+    if loop_headers.is_empty() {
+        return vec![None; block_count];
+    }
+
+    let mut defs: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); block_count];
+    let mut upward_uses: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); block_count];
+    for (block_index, block) in function.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            defs[block_index].insert(phi.result);
+        }
+        for instruction in &block.instructions {
+            for operand in ir_op_operands(&instruction.op) {
+                if !defs[block_index].contains(&operand) {
+                    upward_uses[block_index].insert(operand);
+                }
+            }
+            if let Some(result) = instruction.result {
+                defs[block_index].insert(result);
+            }
+        }
+        match &block.terminator {
+            IrTerminator::Jump(_) => {}
+            IrTerminator::Branch { condition, .. } => {
+                if !defs[block_index].contains(condition) {
+                    upward_uses[block_index].insert(*condition);
+                }
+            }
+            IrTerminator::Return(Some(value)) => {
+                if !defs[block_index].contains(value) {
+                    upward_uses[block_index].insert(*value);
+                }
+            }
+            IrTerminator::Return(None) => {}
+        }
+    }
+
+    let mut live_in: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); block_count];
+    loop {
+        let mut changed = false;
+        for block_index in (0..block_count).rev() {
+            let block = &function.blocks[block_index];
+            let mut live_out: BTreeSet<ValueId> = BTreeSet::new();
+            let add_successor = |target: BlockId, live_out: &mut BTreeSet<ValueId>| {
+                if let Some(succ) = function.blocks.get(target as usize) {
+                    if let Some(succ_live) = live_in.get(target as usize) {
+                        live_out.extend(succ_live.iter().copied());
+                    }
+                    for phi in &succ.phis {
+                        if let Some((_, input)) =
+                            phi.inputs.iter().find(|(pred, _)| *pred == block.id)
+                        {
+                            live_out.insert(*input);
+                        }
+                    }
+                }
+            };
+            match &block.terminator {
+                IrTerminator::Jump(target) => add_successor(*target, &mut live_out),
+                IrTerminator::Branch {
+                    if_true, if_false, ..
+                } => {
+                    add_successor(*if_true, &mut live_out);
+                    add_successor(*if_false, &mut live_out);
+                }
+                IrTerminator::Return(_) => {}
+            }
+            let mut new_live = upward_uses[block_index].clone();
+            for value in live_out {
+                if !defs[block_index].contains(&value) {
+                    new_live.insert(value);
+                }
+            }
+            if new_live != live_in[block_index] {
+                live_in[block_index] = new_live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut result: Vec<Option<Box<[ValueId]>>> = vec![None; block_count];
+    for header in loop_headers {
+        let block = &function.blocks[header as usize];
+        let mut live = live_in[header as usize].clone();
+        // Phi results are already installed in the value table when the
+        // header is entered, so they are roots even though they are defs of
+        // the header block.
+        for phi in &block.phis {
+            live.insert(phi.result);
+        }
+        result[header as usize] = Some(live.into_iter().collect::<Vec<_>>().into_boxed_slice());
+    }
+    result
 }
 
 /// Compiles one bytecode block with the default backend for this target,
@@ -958,21 +1812,32 @@ pub fn compile_block_with_backend(
     constants: &[Constant],
     backend: BackendKind,
 ) -> std::result::Result<NativeProgram, JitError> {
-    let (function, stack_layout) = lower_block_with_stack_layout(block, constants)?;
-    let spans: Vec<Span> = block
+    let (mut function, stack_layout) = lower_block_with_calls_with_stack_layout(block, constants)?;
+    let mut spans: Vec<Span> = block
         .code
         .iter()
         .map(|instruction| Span::new(instruction.line as usize, 1))
         .collect();
+    let mut inline_offsets = BTreeMap::new();
+    inline_direct_calls(
+        &mut function,
+        block,
+        constants,
+        &mut spans,
+        &mut inline_offsets,
+    )?;
     let loop_sites = crate::bytecode::format::loop_sites(block);
     compile_internal(
         &function,
         constants,
         backend,
-        Some(spans),
-        Some(&block.code),
-        Some(&loop_sites),
-        Some(stack_layout),
+        CompileSource {
+            spans: Some(spans),
+            source: Some(&block.code),
+            source_sites: Some(&loop_sites),
+            stack_layout: Some(stack_layout),
+            inline_offsets,
+        },
     )
 }
 
@@ -997,24 +1862,70 @@ fn default_backend() -> BackendKind {
 }
 
 /// Compiles a verified IR function with an explicitly selected backend.
+///
+/// The direct-call inliner only runs for source-backed lowering through
+/// [`compile_block`] / [`compile_chunk_with_backend`]. A hand-built IR function
+/// that still contains [`IrOp::Call`] is rejected here rather than reaching the
+/// backend without having gone through inlining.
 pub fn compile_function_with_backend(
     function: &IrFunction,
     constants: &[Constant],
     backend: BackendKind,
 ) -> std::result::Result<NativeProgram, JitError> {
-    compile_internal(function, constants, backend, None, None, None, None)
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            if matches!(instruction.op, IrOp::Call { .. }) {
+                return Err(JitError::UnsupportedOperation(
+                    "lower through compile_block/compile_chunk for call inlining".to_string(),
+                ));
+            }
+        }
+    }
+    compile_internal(function, constants, backend, CompileSource::none())
+}
+
+/// Source-level metadata attached to a compiled function when it comes from a
+/// lowered bytecode block rather than a hand-built IR function.
+struct CompileSource<'a> {
+    spans: Option<Vec<Span>>,
+    source: Option<&'a [Instruction]>,
+    source_sites: Option<&'a [LoopSite]>,
+    stack_layout: Option<Vec<Vec<ValueId>>>,
+    inline_offsets: BTreeMap<u32, u32>,
+}
+
+impl CompileSource<'_> {
+    fn none() -> Self {
+        Self {
+            spans: None,
+            source: None,
+            source_sites: None,
+            stack_layout: None,
+            inline_offsets: BTreeMap::new(),
+        }
+    }
 }
 
 fn compile_internal(
     function: &IrFunction,
     constants: &[Constant],
     backend: BackendKind,
-    spans: Option<Vec<Span>>,
-    source: Option<&[Instruction]>,
-    source_sites: Option<&[LoopSite]>,
-    stack_layout: Option<Vec<Vec<ValueId>>>,
+    meta: CompileSource<'_>,
 ) -> std::result::Result<NativeProgram, JitError> {
+    if backend == BackendKind::X86_64Native && !BackendKind::native_supported() {
+        return Err(JitError::UnsupportedPlatform(
+            "native x86-64 code is only enabled on unix x86-64 targets".to_string(),
+        ));
+    }
+    let CompileSource {
+        spans,
+        source,
+        source_sites,
+        stack_layout,
+        inline_offsets,
+    } = meta;
     let prepared = prepare(function, constants, source, source_sites)?;
+    let recycle_live = compute_recycle_live_sets(function);
     let max_steps = crate::interpreter::resolve_max_steps();
     let max_iterations = crate::interpreter::resolve_max_iterations();
     match backend {
@@ -1033,13 +1944,16 @@ fn compile_internal(
             loop_plan: prepared.loop_plan,
             max_steps,
             max_iterations,
+            inline_offsets,
+            recycle_live,
             #[cfg(all(unix, target_arch = "x86_64"))]
             executable: None,
         }),
         BackendKind::X86_64Native => {
             #[cfg(all(unix, target_arch = "x86_64"))]
             {
-                let (machine_code, executable) = native::compile(function, constants, &prepared)?;
+                let (machine_code, executable) =
+                    native::compile(function, constants, &prepared, &recycle_live)?;
                 Ok(NativeProgram {
                     function: function.clone(),
                     constants: constants.to_vec(),
@@ -1055,12 +1969,14 @@ fn compile_internal(
                     loop_plan: prepared.loop_plan,
                     max_steps,
                     max_iterations,
+                    inline_offsets,
+                    recycle_live,
                     executable: Some(executable),
                 })
             }
             #[cfg(not(all(unix, target_arch = "x86_64")))]
             {
-                let _ = prepared;
+                let _ = (prepared, recycle_live, inline_offsets);
                 Err(JitError::UnsupportedPlatform(
                     "native x86-64 code is not available on this target".to_string(),
                 ))
@@ -1222,6 +2138,16 @@ fn prepare(
             let offset = instruction.offset;
             match &instruction.op {
                 IrOp::Nop | IrOp::Pop(_) => {}
+                IrOp::Copy(value) => check_value(*value, "copy operand")?,
+                IrOp::DefFunction { name, .. } => {
+                    if let Some(result) = instruction.result {
+                        if value_used_in_function(function, result) {
+                            return Err(JitError::UnsupportedOperation(format!(
+                                "function value '{name}' at offset {offset} is not supported by the native backend"
+                            )));
+                        }
+                    }
+                }
                 IrOp::Const(index) => {
                     check_constant(*index, offset)?;
                     if matches!(check_constant(*index, offset)?, Constant::Pattern(_)) {
@@ -1280,6 +2206,15 @@ fn prepare(
                             opcode: *opcode,
                         });
                     }
+                }
+                IrOp::Call { name, args } => {
+                    check_name(*name, offset)?;
+                    for value in args {
+                        check_value(*value, "call argument")?;
+                    }
+                    return Err(JitError::UnsupportedOperation(format!(
+                        "direct call at offset {offset} was not inlined into the native function"
+                    )));
                 }
                 IrOp::Say(value) => check_value(*value, "say operand")?,
                 IrOp::Print(_) => {
@@ -1656,6 +2591,28 @@ fn inline_int(tag: i64) -> Option<i64> {
     (tag & TAG_INT != 0).then_some(tag >> 1)
 }
 
+fn encode_bool(value: bool) -> i64 {
+    (i64::from(value) << 3) | TAG_BOOL
+}
+
+fn decode_bool(tag: i64) -> Option<bool> {
+    (tag & TAG_FLOAT_MASK == TAG_BOOL).then_some((tag >> 3) != 0)
+}
+
+/// Decodes an inline integer or an unboxed float tag into an `f64`.
+///
+/// Returns `None` for any non-number tag and for a malformed float slot, so
+/// the caller falls through to the general runtime path and its exact error.
+fn numeric_tag_f64(state: &RuntimeState, tag: i64) -> Option<f64> {
+    if let Some(integer) = inline_int(tag) {
+        return Some(integer as f64);
+    }
+    if tag & TAG_FLOAT_MASK == TAG_FLOAT {
+        return state.float_values.get((tag >> 3) as usize).copied();
+    }
+    None
+}
+
 fn exact_tag_int(number: f64) -> Option<i64> {
     if !number.is_finite() || number.fract() != 0.0 {
         return None;
@@ -1678,13 +2635,31 @@ struct RuntimeState {
     error_flag: i64,
     int_fast_path_hits: i64,
     overflow_fallbacks: i64,
+    float_fast_path_hits: i64,
     runtime_calls: i64,
+    /// Base pointer of `float_values`, read by generated code for inline SSE
+    /// load/store of unboxed `f64` operands.
+    float_data: *mut f64,
+    /// Next unused slot in `float_values`; constants reserve the prefix.
+    float_count: i64,
+    /// Hard slot cap for unboxed floats, matching the boxed-value limit.
+    float_limit: i64,
+    /// First dynamic (non-constant) float slot; slot recycling never frees
+    /// the constant prefix below this index.
+    float_base: i64,
+    /// Number of slots available on the recycled float free stack.
+    float_free_len: i64,
+    /// Base pointer of the fixed-size recycled float slot stack.
+    float_free_data: *mut i64,
+    /// Dynamic float-slot count at which a loop header should attempt recycle.
+    float_recycle_at: i64,
     error: Option<Error>,
     trap: Option<TrapKind>,
     output: Vec<String>,
     output_bytes: usize,
     output_full: bool,
     boxes: Vec<BoxedValue>,
+    float_values: Vec<f64>,
     constants: Vec<i64>,
     var_names: Vec<String>,
     var_values: Vec<i64>,
@@ -1698,6 +2673,15 @@ struct RuntimeState {
     spans: Option<Vec<Span>>,
     osr_mode: bool,
     deopt: Option<DeoptRequest>,
+    /// Backing storage for the recycled float slot stack (preallocated so
+    /// `float_free_data` stays valid for the whole run).
+    float_free_slots: Vec<i64>,
+    /// Generation-mark bitmap used to find live float slots during recycling.
+    float_mark: Vec<u32>,
+    float_generation: u32,
+    /// Number of SSA value slots in the values table (bound for recycling
+    /// root scans).
+    value_capacity: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1708,17 +2692,55 @@ struct DeoptRequest {
 
 impl RuntimeState {
     fn from_program(program: &NativeProgram) -> std::result::Result<Self, JitError> {
+        let float_const_slots =
+            program
+                .constants
+                .iter()
+                .enumerate()
+                .fold(0usize, |slots, (index, constant)| {
+                    if let Constant::Number(number) = constant {
+                        if index < MAX_NATIVE_FLOATS
+                            && number.is_finite()
+                            && exact_tag_int(*number).is_none()
+                        {
+                            return slots.max(index + 1);
+                        }
+                    }
+                    slots
+                });
+        let initial_float_capacity = if float_const_slots == 0 {
+            0
+        } else {
+            float_const_slots
+                .saturating_add(FLOAT_SLOT_RESERVE)
+                .min(MAX_NATIVE_FLOATS)
+        };
+        let mut float_values = vec![0.0f64; initial_float_capacity];
+        let float_data = float_values.as_mut_ptr();
+        let mut float_free_slots = vec![0i64; initial_float_capacity];
+        let float_free_data = float_free_slots.as_mut_ptr();
+        let float_mark = vec![0u32; initial_float_capacity];
         let mut state = Self {
             error_flag: 0,
             int_fast_path_hits: 0,
             overflow_fallbacks: 0,
+            float_fast_path_hits: 0,
             runtime_calls: 0,
+            float_data,
+            float_count: float_const_slots as i64,
+            float_limit: initial_float_capacity as i64,
+            float_base: float_const_slots as i64,
+            float_free_len: 0,
+            float_free_data,
+            float_recycle_at: (float_const_slots as i64 + FLOAT_RECYCLE_BATCH)
+                .min(MAX_NATIVE_FLOATS as i64),
             error: None,
             trap: None,
             output: Vec::new(),
             output_bytes: 0,
             output_full: false,
             boxes: Vec::new(),
+            float_values,
             constants: Vec::with_capacity(program.constants.len()),
             var_names: program.var_names.clone(),
             var_values: vec![TAG_UNBOUND; program.var_names.len()],
@@ -1737,9 +2759,13 @@ impl RuntimeState {
             spans: program.spans.clone(),
             osr_mode: false,
             deopt: None,
+            float_free_slots,
+            float_mark,
+            float_generation: 0,
+            value_capacity: program.function.value_count as usize,
         };
         let constant_span = state.span_for_offset(0);
-        for constant in &program.constants {
+        for (index, constant) in program.constants.iter().enumerate() {
             let value = match constant {
                 Constant::Number(number) => Value::Number(*number),
                 Constant::Text(text) => Value::Text(text.clone()),
@@ -1751,7 +2777,18 @@ impl RuntimeState {
                     ))
                 }
             };
-            let tag = state.tag_value_at(value, constant_span);
+            let tag = match constant {
+                Constant::Number(number)
+                    if index < MAX_NATIVE_FLOATS
+                        && number.is_finite()
+                        && exact_tag_int(*number).is_none() =>
+                {
+                    let tag = ((index as i64) << 3) | TAG_FLOAT;
+                    state.float_values[index] = *number;
+                    tag
+                }
+                _ => state.tag_value_at(value, constant_span),
+            };
             state.constants.push(tag);
         }
         if let Some(error) = state.error.take() {
@@ -1800,13 +2837,19 @@ impl RuntimeState {
     }
 
     fn tag_value_at(&mut self, value: Value, span: Span) -> i64 {
-        if matches!(value.kind(), ValueKind::Nothing) {
-            return TAG_NOTHING;
-        }
-        if let ValueKind::Number(number) = value.kind() {
-            if let Some(integer) = exact_tag_int(*number) {
-                return encode_int(integer);
+        match value.kind() {
+            ValueKind::Nothing => return TAG_NOTHING,
+            ValueKind::YesNo(flag) => return encode_bool(*flag),
+            ValueKind::Number(number) => {
+                let number = *number;
+                if let Some(integer) = exact_tag_int(number) {
+                    return encode_int(integer);
+                }
+                if number.is_finite() {
+                    return self.allocate_float(number, span);
+                }
             }
+            _ => {}
         }
         if self.boxes.len() >= MAX_NATIVE_BOXES {
             self.set_error(Error::Limit(
@@ -1821,6 +2864,156 @@ impl RuntimeState {
         pointer
     }
 
+    /// Grows the unboxed float tables lazily up to [`MAX_NATIVE_FLOATS`] and
+    /// refreshes the pointers read by generated SSE code.
+    fn ensure_float_capacity(&mut self, needed: usize) -> bool {
+        if needed > MAX_NATIVE_FLOATS {
+            return false;
+        }
+        if needed <= self.float_values.len() {
+            return true;
+        }
+        let current = self.float_values.len();
+        let target = current
+            .saturating_mul(2)
+            .max(needed)
+            .clamp(FLOAT_SLOT_RESERVE, MAX_NATIVE_FLOATS);
+        if target < needed {
+            return false;
+        }
+        self.float_values.resize(target, 0.0);
+        self.float_free_slots.resize(target, 0);
+        self.float_mark.resize(target, 0);
+        self.float_data = self.float_values.as_mut_ptr();
+        self.float_free_data = self.float_free_slots.as_mut_ptr();
+        self.float_limit = target as i64;
+        true
+    }
+
+    /// Reserves an unboxed `f64` slot and returns its tag.
+    ///
+    /// Loop headers recycle slots that are no longer reachable from variable
+    /// bindings, live SSA values, or the constant pool, so a long-running loop
+    /// reuses a small bounded number of slots instead of growing to the hard
+    /// [`MAX_NATIVE_FLOATS`] cap. A run that genuinely keeps more than the cap
+    /// live at once reports a float-slot limit failure.
+    fn allocate_float(&mut self, number: f64, span: Span) -> i64 {
+        let index = if self.float_free_len > 0 {
+            let position = (self.float_free_len - 1) as usize;
+            let slot = self.float_free_slots.get(position).copied().unwrap_or(-1);
+            self.float_free_len -= 1;
+            slot
+        } else {
+            let index = self.float_count;
+            if index < 0 || index as usize >= MAX_NATIVE_FLOATS {
+                self.set_error(Error::Limit(
+                    format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
+                    span,
+                ));
+                return TAG_NOTHING;
+            }
+            if !self.ensure_float_capacity(index as usize + 1) {
+                self.set_error(Error::Limit(
+                    format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
+                    span,
+                ));
+                return TAG_NOTHING;
+            }
+            self.float_count = index + 1;
+            index
+        };
+        if index < 0 || index as usize >= self.float_values.len() {
+            self.set_error(Error::Limit(
+                format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
+                span,
+            ));
+            return TAG_NOTHING;
+        }
+        self.float_values[index as usize] = number;
+        (index << 3) | TAG_FLOAT
+    }
+
+    /// Whether a loop header should rebuild the float free stack now.
+    ///
+    /// Recycling is deferred while the free stack still has reusable slots and
+    /// until the dynamic slot count has grown past the next watermark, instead
+    /// of rescanning every binding and live SSA value on every loop turn.
+    fn should_recycle_float_slots(&self) -> bool {
+        self.float_count > self.float_base
+            && self.float_free_len == 0
+            && self.float_count >= self.float_recycle_at
+    }
+
+    fn maybe_recycle_float_slots(&mut self, values: &[i64], live: &[u32]) {
+        if self.should_recycle_float_slots() {
+            self.recycle_float_slots(values, live);
+        }
+    }
+
+    /// Rebuilds the float free stack from slots no longer referenced by a
+    /// variable binding, a live SSA value, or the constant pool.
+    fn recycle_float_slots(&mut self, values: &[i64], live: &[u32]) {
+        if self.float_count <= self.float_base {
+            return;
+        }
+        let generation = self.float_generation.wrapping_add(1);
+        let generation = if generation == 0 {
+            self.float_mark.fill(0);
+            1
+        } else {
+            generation
+        };
+        self.float_generation = generation;
+        let mark_len = self.float_mark.len().min(self.float_values.len());
+        fn mark_tag(mark: &mut [u32], tag: i64, generation: u32) {
+            if tag & TAG_FLOAT_MASK == TAG_FLOAT {
+                let slot = (tag >> 3) as usize;
+                if slot < mark.len() {
+                    mark[slot] = generation;
+                }
+            }
+        }
+        for &tag in &self.constants {
+            mark_tag(&mut self.float_mark, tag, generation);
+        }
+        for &tag in &self.var_values {
+            mark_tag(&mut self.float_mark, tag, generation);
+        }
+        for &value_id in live {
+            if let Some(&tag) = values.get(value_id as usize) {
+                mark_tag(&mut self.float_mark, tag, generation);
+            }
+        }
+        let base = self.float_base.max(0) as usize;
+        let count = (self.float_count.max(0) as usize).min(mark_len);
+        let mut free_len = 0usize;
+        if base < count {
+            for slot in base..count {
+                if self.float_mark[slot] != generation {
+                    if let Some(target) = self.float_free_slots.get_mut(free_len) {
+                        *target = slot as i64;
+                        free_len += 1;
+                    }
+                }
+            }
+        }
+        self.float_free_len = free_len as i64;
+        self.float_recycle_at = self
+            .float_count
+            .saturating_add(FLOAT_RECYCLE_BATCH)
+            .min(MAX_NATIVE_FLOATS as i64);
+    }
+
+    fn float_at(&self, tag: i64, span: Span) -> RedblueResult<f64> {
+        let slot = (tag >> 3) as usize;
+        self.float_values.get(slot).copied().ok_or_else(|| {
+            Error::Runtime(
+                format!("native code read float slot {slot} outside the float table"),
+                span,
+            )
+        })
+    }
+
     fn decode_value(&self, tag: i64, span: Span) -> RedblueResult<Value> {
         if tag == TAG_NOTHING {
             return Ok(Value::Nothing());
@@ -1833,6 +3026,12 @@ impl RuntimeState {
         }
         if let Some(integer) = inline_int(tag) {
             return Ok(Value::Number(integer as f64));
+        }
+        if tag & TAG_FLOAT_MASK == TAG_FLOAT {
+            return Ok(Value::Number(self.float_at(tag, span)?));
+        }
+        if let Some(flag) = decode_bool(tag) {
+            return Ok(Value::YesNo(flag));
         }
         let pointer = tag as *const Value;
         if pointer.is_null() {
@@ -1923,6 +3122,9 @@ fn unary_runtime(state: &mut RuntimeState, op_id: u32, operand: i64, span: Span)
 }
 
 fn truthy_runtime(state: &mut RuntimeState, value: i64, span: Span) -> i64 {
+    if let Some(flag) = decode_bool(value) {
+        return i64::from(flag);
+    }
     match state.decode_value(value, span) {
         Ok(value) => i64::from(value.is_truthy()),
         Err(error) => {
@@ -2079,6 +3281,31 @@ fn portable_binary(
             state.request_deopt(offset, reason);
             return 0;
         }
+        if let (Some(left_number), Some(right_number)) =
+            (numeric_tag_f64(state, left), numeric_tag_f64(state, right))
+        {
+            let result = match op_id {
+                0 => left_number + right_number,
+                1 => left_number - right_number,
+                _ => left_number * right_number,
+            };
+            let result = match crate::value::finite_number(result, span) {
+                Ok(value) => value,
+                Err(error) => {
+                    state.set_error(error);
+                    return 0;
+                }
+            };
+            if let Some(integer) = exact_tag_int(result) {
+                state.float_fast_path_hits += 1;
+                return encode_int(integer);
+            }
+            let tag = state.allocate_float(result, span);
+            if state.error_flag == 0 {
+                state.float_fast_path_hits += 1;
+            }
+            return tag;
+        }
     }
     binary_runtime(state, op_id, left, right, span)
 }
@@ -2141,6 +3368,13 @@ fn execute_portable(
         let block: &IrBlock = function.blocks.get(current_block as usize).ok_or_else(|| {
             JitError::InvalidIr(format!("execution jumped to missing block {current_block}"))
         })?;
+        if let Some(live) = program
+            .recycle_live
+            .get(current_block as usize)
+            .and_then(|entry| entry.as_deref())
+        {
+            state.maybe_recycle_float_slots(values, live);
+        }
         if let Some(&loop_index) = program.loop_plan.entry_turns.get(&current_block) {
             let span = state.span_for_offset(block.offset);
             loop_turn_runtime(state, loop_index as u32, span);
@@ -2202,6 +3436,16 @@ fn execute_portable(
                     // part of the lowered IR.
                     let _slot = name_slot(program, *name, instruction.offset)?;
                 }
+                IrOp::DefFunction { .. } => {
+                    if let Some(result) = instruction.result {
+                        values[result as usize] = TAG_NOTHING;
+                    }
+                }
+                IrOp::Copy(value) => {
+                    if let Some(result) = instruction.result {
+                        values[result as usize] = values[*value as usize];
+                    }
+                }
                 IrOp::Binary {
                     opcode,
                     left,
@@ -2238,6 +3482,11 @@ fn execute_portable(
                     if let Some(result_slot) = instruction.result {
                         values[result_slot as usize] = result;
                     }
+                }
+                IrOp::Call { .. } => {
+                    return Err(JitError::UnsupportedOperation(
+                        "a direct CALL reached the portable evaluator without inlining".to_string(),
+                    ));
                 }
                 IrOp::Say(value) => {
                     say_runtime(state, values[*value as usize], span);
@@ -2350,18 +3599,36 @@ mod native {
     const OFF_ERROR: i32 = 0;
     const OFF_INT_HITS: i32 = 8;
     const OFF_OVERFLOW: i32 = 16;
+    const OFF_FLOAT_HITS: i32 = 24;
+    const OFF_FLOAT_DATA: i32 = 40;
+    const OFF_FLOAT_COUNT: i32 = 48;
+    const OFF_FLOAT_LIMIT: i32 = 56;
+    const OFF_FLOAT_BASE: i32 = 64;
+    const OFF_FLOAT_FREE_LEN: i32 = 72;
+    const OFF_FLOAT_FREE_DATA: i32 = 80;
+    const OFF_FLOAT_RECYCLE_AT: i32 = 88;
 
     const RAX: u8 = 0;
     const RCX: u8 = 1;
     const RDX: u8 = 2;
     const RBX: u8 = 3;
     const RSI: u8 = 6;
-    const R8: u8 = 8;
     const RDI: u8 = 7;
+    const R8: u8 = 8;
+    const R9: u8 = 9;
+    const R10: u8 = 10;
     const R11: u8 = 11;
     const R13: u8 = 13;
     const R14: u8 = 14;
     const R15: u8 = 15;
+    const XMM0: u8 = 0;
+    const XMM1: u8 = 1;
+
+    /// First four integer argument registers of the platform C ABI.
+    const ARG0: u8 = RDI;
+    const ARG1: u8 = RSI;
+    const ARG2: u8 = RDX;
+    const ARG3: u8 = RCX;
 
     pub(crate) struct ExecutableMemory {
         ptr: *mut u8,
@@ -2452,14 +3719,6 @@ mod native {
     }
 
     impl Drop for ExecutableMemory {
-        fn drop(&mut self) {
-            if !self.ptr.is_null() && self.mapped_len > 0 {
-                unsafe {
-                    libc::munmap(self.ptr as *mut c_void, self.mapped_len);
-                }
-            }
-        }
-    }
 
     type JitFn =
         unsafe extern "C" fn(*mut i64, *mut i64, *const i64, *mut RuntimeState, i64) -> i64;
@@ -2590,6 +3849,28 @@ mod native {
         // invoked with; no Rust reference aliases it across the call.
         let state = unsafe { &mut *ctx };
         loop_reset_runtime(state, loop_index)
+    }
+
+    extern "C" fn rt_recycle(
+        values: *mut i64,
+        live: *const u32,
+        live_len: usize,
+        ctx: *mut RuntimeState,
+    ) -> i64 {
+        if ctx.is_null() || values.is_null() || (live.is_null() && live_len != 0) {
+            return 0;
+        }
+        // SAFETY: generated code passes the live values table and a static
+        // list of value ids produced by liveness analysis for this program.
+        let state = unsafe { &mut *ctx };
+        let values = unsafe { std::slice::from_raw_parts(values, state.value_capacity) };
+        let live = if live_len == 0 {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(live, live_len) }
+        };
+        state.maybe_recycle_float_slots(values, live);
+        0
     }
 
     extern "C" fn rt_return_offset(offset: u32, ctx: *mut RuntimeState) -> i64 {
@@ -2790,6 +4071,101 @@ mod native {
             self.push(immediate);
         }
 
+        fn and_ri8(&mut self, reg: u8, immediate: u8) {
+            let mut rex = 0x48;
+            if reg >= 8 {
+                rex |= 0x01;
+            }
+            self.push(rex);
+            self.push(0x83);
+            self.push(0xE0 | (reg & 7));
+            self.push(immediate);
+        }
+
+        fn shl_ri(&mut self, reg: u8, shift: u8) {
+            let mut rex = 0x48;
+            if reg >= 8 {
+                rex |= 0x01;
+            }
+            self.push(rex);
+            self.push(0xC1);
+            self.push(0xE0 | (reg & 7));
+            self.push(shift);
+        }
+
+        fn rex_rb(reg_field: u8, rm_field: u8) -> Option<u8> {
+            let rex =
+                0x40 | if reg_field >= 8 { 0x04 } else { 0 } | if rm_field >= 8 { 0x01 } else { 0 };
+            Some(rex).filter(|byte| *byte != 0x40)
+        }
+
+        /// Scalar double SSE2 arithmetic (`addsd`/`subsd`/`mulsd`).
+        fn sse_binary(&mut self, opcode: u8, dst: u8, src: u8) {
+            self.push(0xF2);
+            if let Some(rex) = Self::rex_rb(dst, src) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(opcode);
+            self.push(0xC0 | ((dst & 7) << 3) | (src & 7));
+        }
+
+        fn movsd_xmm_mem(&mut self, xmm: u8, base: u8, displacement: i32) {
+            self.push(0xF2);
+            if let Some(rex) = Self::rex_rb(xmm, base) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(0x10);
+            self.push(0x80 | ((xmm & 7) << 3) | (base & 7));
+            self.push_i32(displacement);
+        }
+
+        fn movsd_mem_xmm(&mut self, base: u8, displacement: i32, xmm: u8) {
+            self.push(0xF2);
+            if let Some(rex) = Self::rex_rb(xmm, base) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(0x11);
+            self.push(0x80 | ((xmm & 7) << 3) | (base & 7));
+            self.push_i32(displacement);
+        }
+
+        fn cvtsi2sd(&mut self, xmm: u8, gpr: u8) {
+            self.push(0xF2);
+            self.push(Self::rex_w(xmm, gpr));
+            self.push(0x0F);
+            self.push(0x2A);
+            self.push(0xC0 | ((xmm & 7) << 3) | (gpr & 7));
+        }
+
+        fn cvttsd2si(&mut self, gpr: u8, xmm: u8) {
+            self.push(0xF2);
+            self.push(Self::rex_w(gpr, xmm));
+            self.push(0x0F);
+            self.push(0x2C);
+            self.push(0xC0 | ((gpr & 7) << 3) | (xmm & 7));
+        }
+
+        fn movq_gpr_xmm(&mut self, gpr: u8, xmm: u8) {
+            self.push(0x66);
+            self.push(Self::rex_w(xmm, gpr));
+            self.push(0x0F);
+            self.push(0x7E);
+            self.push(0xC0 | ((xmm & 7) << 3) | (gpr & 7));
+        }
+
+        fn ucomisd(&mut self, left: u8, right: u8) {
+            self.push(0x66);
+            if let Some(rex) = Self::rex_rb(left, right) {
+                self.push(rex);
+            }
+            self.push(0x0F);
+            self.push(0x2E);
+            self.push(0xC0 | ((left & 7) << 3) | (right & 7));
+        }
+
         fn xor_rr(&mut self, dst: u8, src: u8) {
             self.push(Self::rex_w(src, dst));
             self.push(0x31);
@@ -2832,6 +4208,42 @@ mod native {
             self.call_r11();
         }
 
+        /// Places an immediate in ABI argument slot `index` (0-4).
+        fn mov_arg_ri(&mut self, index: u8, immediate: i64) {
+            match index {
+                0 => self.mov_ri(ARG0, immediate),
+                1 => self.mov_ri(ARG1, immediate),
+                2 => self.mov_ri(ARG2, immediate),
+                3 => self.mov_ri(ARG3, immediate),
+                4 => self.mov_ri(R8, immediate),
+                _ => unreachable!(),
+            }
+        }
+
+        /// Places a register value in ABI argument slot `index` (0-4).
+        fn mov_arg_rr(&mut self, index: u8, source: u8) {
+            match index {
+                0 => self.mov_rr(ARG0, source),
+                1 => self.mov_rr(ARG1, source),
+                2 => self.mov_rr(ARG2, source),
+                3 => self.mov_rr(ARG3, source),
+                4 => self.mov_rr(R8, source),
+                _ => unreachable!(),
+            }
+        }
+
+        /// Loads a memory operand into ABI argument slot `index` (0-4).
+        fn mov_arg_rm(&mut self, index: u8, base: u8, displacement: i32) {
+            match index {
+                0 => self.mov_rm(base, displacement, ARG0),
+                1 => self.mov_rm(base, displacement, ARG1),
+                2 => self.mov_rm(base, displacement, ARG2),
+                3 => self.mov_rm(base, displacement, ARG3),
+                4 => self.mov_rm(base, displacement, R8),
+                _ => unreachable!(),
+            }
+        }
+
         fn finish(mut self) -> std::result::Result<Vec<u8>, JitError> {
             if let Some(projected) = self.overflow {
                 return Err(JitError::TooLarge(format!(
@@ -2862,6 +4274,7 @@ mod native {
         function: &IrFunction,
         constants: &[Constant],
         prepared: &Prepared,
+        recycle_live: &[Option<Box<[ValueId]>>],
     ) -> std::result::Result<(Vec<u8>, ExecutableMemory), JitError> {
         let mut emitter = Emitter::new();
         let block_labels: Vec<usize> = (0..function.blocks.len())
@@ -2870,8 +4283,8 @@ mod native {
         let error_label = emitter.new_label();
         let epilogue_label = emitter.new_label();
 
-        // Prologue: preserve rbp, rbx, r13, r14, r15 and bind the four ABI
-        // pointers: rbx=values, r13=vars, r14=constants, r15=RuntimeState.
+        // Prologue: preserve callee-saved registers and bind the ABI pointers:
+        // rbx=values, r13=vars, r14=constants, r15=RuntimeState.
         emitter.push(0x55); // push rbp
         emitter.push(0x53); // push rbx
         emitter.push_slice(&[0x41, 0x55]); // push r13
@@ -2881,21 +4294,41 @@ mod native {
         emitter.mov_rr(R13, RSI);
         emitter.mov_rr(R14, RDX);
         emitter.mov_rr(R15, RCX);
+        emitter.mov_rr(RAX, R8);
 
-        // OSR entry: the fifth ABI argument (r8) selects the basic block to
-        // enter. Normal execution passes 0 and falls through to block 0.
+        // OSR entry: the fifth ABI argument selects the basic block to enter.
+        // Normal execution passes 0 and falls through to block 0.
         for (index, label) in block_labels.iter().enumerate().skip(1) {
-            emitter.cmp_ri32(R8, index as i32);
+            emitter.cmp_ri32(RAX, index as i32);
             emitter.jcc_label(0x84, *label); // je
         }
         emitter.jmp_label(block_labels[0]);
 
         for (index, block) in function.blocks.iter().enumerate() {
             emitter.bind(block_labels[index]);
+            if let Some(live) = recycle_live.get(index).and_then(|entry| entry.as_deref()) {
+                let skip_recycle = emitter.new_label();
+                emitter.mov_rm(R15, OFF_FLOAT_COUNT, RDX);
+                emitter.mov_rm(R15, OFF_FLOAT_BASE, RSI);
+                emitter.cmp_rr(RDX, RSI);
+                emitter.jcc_label(0x8E, skip_recycle); // jle: no dynamic floats
+                emitter.mov_rm(R15, OFF_FLOAT_FREE_LEN, RSI);
+                emitter.test_rr(RSI, RSI);
+                emitter.jcc_label(0x85, skip_recycle); // jnz: free slots remain
+                emitter.mov_rm(R15, OFF_FLOAT_RECYCLE_AT, RSI);
+                emitter.cmp_rr(RDX, RSI);
+                emitter.jcc_label(0x8C, skip_recycle); // jl: below watermark
+                emitter.mov_arg_rr(0, RBX);
+                emitter.mov_arg_ri(1, live.as_ptr() as usize as i64);
+                emitter.mov_arg_ri(2, live.len() as i64);
+                emitter.mov_arg_rr(3, R15);
+                emitter.call_abs(rt_recycle as *const () as usize);
+                emitter.bind(skip_recycle);
+            }
             if let Some(&loop_index) = prepared.loop_plan.entry_turns.get(&block.id) {
-                emitter.mov_ri(RDI, loop_index as i64);
-                emitter.mov_ri(RSI, block.offset as i64);
-                emitter.mov_rr(RDX, R15);
+                emitter.mov_arg_ri(0, loop_index as i64);
+                emitter.mov_arg_ri(1, block.offset as i64);
+                emitter.mov_arg_rr(2, R15);
                 emitter.call_abs(rt_loop_turn as *const () as usize);
                 emit_error_check(&mut emitter, &error_label);
             }
@@ -2915,18 +4348,18 @@ mod native {
                     if_true,
                     if_false,
                 } => {
-                    emitter.mov_rm(RBX, (*condition as i32) * 8, RDI);
-                    emitter.mov_ri(RSI, block.offset as i64);
-                    emitter.mov_rr(RDX, R15);
+                    emitter.mov_arg_rm(0, RBX, (*condition as i32) * 8);
+                    emitter.mov_arg_ri(1, block.offset as i64);
+                    emitter.mov_arg_rr(2, R15);
                     emitter.call_abs(rt_truthy as *const () as usize);
                     emit_error_check(&mut emitter, &error_label);
                     emitter.test_eax_eax();
                     let false_edge = emitter.new_label();
                     emitter.jcc_label(0x84, false_edge); // jz
                     if let Some(&loop_index) = prepared.loop_plan.true_turns.get(&block.id) {
-                        emitter.mov_ri(RDI, loop_index as i64);
-                        emitter.mov_ri(RSI, block.offset as i64);
-                        emitter.mov_rr(RDX, R15);
+                        emitter.mov_arg_ri(0, loop_index as i64);
+                        emitter.mov_arg_ri(1, block.offset as i64);
+                        emitter.mov_arg_rr(2, R15);
                         emitter.call_abs(rt_loop_turn as *const () as usize);
                         emit_error_check(&mut emitter, &error_label);
                     }
@@ -2943,15 +4376,15 @@ mod native {
                     emit_edge(&mut emitter, function, block.id, *if_false, &block_labels)?;
                 }
                 IrTerminator::Return(Some(value)) => {
-                    emitter.mov_ri(RDI, block.offset as i64);
-                    emitter.mov_rr(RSI, R15);
+                    emitter.mov_arg_ri(0, block.offset as i64);
+                    emitter.mov_arg_rr(1, R15);
                     emitter.call_abs(rt_return_offset as *const () as usize);
                     emitter.mov_rm(RBX, (*value as i32) * 8, RAX);
                     emitter.jmp_label(epilogue_label);
                 }
                 IrTerminator::Return(None) => {
-                    emitter.mov_ri(RDI, block.offset as i64);
-                    emitter.mov_rr(RSI, R15);
+                    emitter.mov_arg_ri(0, block.offset as i64);
+                    emitter.mov_arg_rr(1, R15);
                     emitter.call_abs(rt_return_offset as *const () as usize);
                     emitter.xor_rr(RAX, RAX);
                     emitter.jmp_label(epilogue_label);
@@ -2985,8 +4418,8 @@ mod native {
             return;
         };
         for &loop_index in indices {
-            emitter.mov_ri(RDI, loop_index as i64);
-            emitter.mov_rr(RSI, R15);
+            emitter.mov_arg_ri(0, loop_index as i64);
+            emitter.mov_arg_rr(1, R15);
             emitter.call_abs(rt_loop_reset as *const () as usize);
         }
     }
@@ -3056,8 +4489,8 @@ mod native {
     ) -> std::result::Result<(), JitError> {
         let offset = instruction.offset;
         if prepared.charge_every_instruction || prepared.statement_offsets.contains(&offset) {
-            emitter.mov_ri(RDI, offset as i64);
-            emitter.mov_rr(RSI, R15);
+            emitter.mov_arg_ri(0, offset as i64);
+            emitter.mov_arg_rr(1, R15);
             emitter.call_abs(rt_step as *const () as usize);
             emit_error_check(emitter, error_label);
         }
@@ -3073,9 +4506,9 @@ mod native {
                 emitter.mov_rm(R13, (slot as i32) * 8, RAX);
                 emitter.cmp_ri32(RAX, TAG_UNBOUND as i32);
                 emitter.jcc_label(0x85, ok); // jne
-                emitter.mov_ri(RDI, slot as i64);
-                emitter.mov_ri(RSI, offset as i64);
-                emitter.mov_rr(RDX, R15);
+                emitter.mov_arg_ri(0, slot as i64);
+                emitter.mov_arg_ri(1, offset as i64);
+                emitter.mov_arg_rr(2, R15);
                 emitter.call_abs(rt_unknown_var as *const () as usize);
                 emitter.jmp_label(*error_label);
                 emitter.bind(ok);
@@ -3083,21 +4516,21 @@ mod native {
             }
             IrOp::Store { name, value } => {
                 let slot = name_slot_of(constants, prepared, *name, offset)?;
-                emitter.mov_rm(RBX, (*value as i32) * 8, RDI);
-                emitter.mov_ri(RSI, slot as i64);
-                emitter.mov_ri(RDX, 0);
-                emitter.mov_ri(RCX, offset as i64);
-                emitter.mov_rr(R8, R15);
+                emitter.mov_arg_rm(0, RBX, (*value as i32) * 8);
+                emitter.mov_arg_ri(1, slot as i64);
+                emitter.mov_arg_ri(2, 0);
+                emitter.mov_arg_ri(3, offset as i64);
+                emitter.mov_arg_rr(4, R15);
                 emitter.call_abs(rt_store as *const () as usize);
                 emit_error_check(emitter, error_label);
             }
             IrOp::DeclareConst { name, value } => {
                 let slot = name_slot_of(constants, prepared, *name, offset)?;
-                emitter.mov_rm(RBX, (*value as i32) * 8, RDI);
-                emitter.mov_ri(RSI, slot as i64);
-                emitter.mov_ri(RDX, 1);
-                emitter.mov_ri(RCX, offset as i64);
-                emitter.mov_rr(R8, R15);
+                emitter.mov_arg_rm(0, RBX, (*value as i32) * 8);
+                emitter.mov_arg_ri(1, slot as i64);
+                emitter.mov_arg_ri(2, 1);
+                emitter.mov_arg_ri(3, offset as i64);
+                emitter.mov_arg_rr(4, R15);
                 emitter.call_abs(rt_store as *const () as usize);
                 emit_error_check(emitter, error_label);
             }
@@ -3105,6 +4538,14 @@ mod native {
                 // See the portable evaluator: top-level `DROP` is a no-op
                 // because only globals exist in the supported native subset.
                 let _slot = name_slot_of(constants, prepared, *name, offset)?;
+            }
+            IrOp::DefFunction { .. } => {
+                emitter.mov_ri(RAX, TAG_NOTHING);
+                store_result(emitter, instruction.result);
+            }
+            IrOp::Copy(value) => {
+                emitter.mov_rm(RBX, (*value as i32) * 8, RAX);
+                store_result(emitter, instruction.result);
             }
             IrOp::Binary {
                 opcode,
@@ -3116,7 +4557,9 @@ mod native {
                     opcode: *opcode,
                 })?;
                 if matches!(op_id, 0..=2) {
-                    let fallback = emitter.new_label();
+                    let guarded_fallback = emitter.new_label();
+                    let runtime_fallback = emitter.new_label();
+                    let not_both_ints = emitter.new_label();
                     let overflow = emitter.new_label();
                     let done = emitter.new_label();
                     emitter.mov_rm(RBX, (*left as i32) * 8, RAX);
@@ -3124,7 +4567,7 @@ mod native {
                     emitter.mov_rr(RDX, RAX);
                     emitter.and_rr(RDX, RCX);
                     emitter.test_ri32(RDX, 1);
-                    emitter.jcc_label(0x84, fallback); // jz -> not both ints
+                    emitter.jcc_label(0x84, not_both_ints); // jz -> not both ints
                     emitter.sar_ri(RAX, 1);
                     emitter.sar_ri(RCX, 1);
                     match op_id {
@@ -3151,23 +4594,162 @@ mod native {
                     emitter.or_ri8(RAX, 1);
                     emitter.add_mem_imm8(R15, OFF_INT_HITS, 1);
                     emitter.jmp_label(done);
+
                     emitter.bind(overflow);
                     emitter.add_mem_imm8(R15, OFF_OVERFLOW, 1);
-                    emitter.bind(fallback);
-                    emitter.mov_ri(RDI, op_id as i64);
-                    emitter.mov_rm(RBX, (*left as i32) * 8, RSI);
-                    emitter.mov_rm(RBX, (*right as i32) * 8, RDX);
-                    emitter.mov_ri(RCX, offset as i64);
-                    emitter.mov_rr(R8, R15);
+                    emitter.jmp_label(guarded_fallback);
+
+                    emitter.bind(not_both_ints);
+                    // A numeric operand is either an inline int (low bit set)
+                    // or an unboxed float (low three bits `TAG_FLOAT`).
+                    let left_is_int = emitter.new_label();
+                    emitter.test_ri32(RAX, 1);
+                    emitter.jcc_label(0x85, left_is_int);
+                    emitter.mov_rr(RSI, RAX);
+                    emitter.and_ri8(RSI, 7);
+                    emitter.cmp_ri32(RSI, TAG_FLOAT as i32);
+                    emitter.jcc_label(0x85, guarded_fallback);
+                    emitter.bind(left_is_int);
+                    let right_is_int = emitter.new_label();
+                    emitter.test_ri32(RCX, 1);
+                    emitter.jcc_label(0x85, right_is_int);
+                    emitter.mov_rr(RSI, RCX);
+                    emitter.and_ri8(RSI, 7);
+                    emitter.cmp_ri32(RSI, TAG_FLOAT as i32);
+                    emitter.jcc_label(0x85, guarded_fallback);
+                    emitter.bind(right_is_int);
+
+                    // Convert both operands to XMM0/XMM1 as unboxed `f64`.
+                    let left_float = emitter.new_label();
+                    let left_done = emitter.new_label();
+                    emitter.test_ri32(RAX, 1);
+                    emitter.jcc_label(0x84, left_float);
+                    emitter.mov_rr(RSI, RAX);
+                    emitter.sar_ri(RSI, 1);
+                    emitter.cvtsi2sd(XMM0, RSI);
+                    emitter.jmp_label(left_done);
+                    emitter.bind(left_float);
+                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+                    emitter.mov_rr(RSI, RAX);
+                    emitter.sar_ri(RSI, 3);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.movsd_xmm_mem(XMM0, R10, 0);
+                    emitter.bind(left_done);
+
+                    let right_float = emitter.new_label();
+                    let right_done = emitter.new_label();
+                    emitter.test_ri32(RCX, 1);
+                    emitter.jcc_label(0x84, right_float);
+                    emitter.mov_rr(RSI, RCX);
+                    emitter.sar_ri(RSI, 1);
+                    emitter.cvtsi2sd(XMM1, RSI);
+                    emitter.jmp_label(right_done);
+                    emitter.bind(right_float);
+                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+                    emitter.mov_rr(RSI, RCX);
+                    emitter.sar_ri(RSI, 3);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.movsd_xmm_mem(XMM1, R10, 0);
+                    emitter.bind(right_done);
+
+                    match op_id {
+                        0 => emitter.sse_binary(0x58, XMM0, XMM1),
+                        1 => emitter.sse_binary(0x5C, XMM0, XMM1),
+                        _ => emitter.sse_binary(0x59, XMM0, XMM1),
+                    }
+
+                    // A non-finite result must take the runtime path so the
+                    // exact `Error::Runtime` message and span are produced.
+                    emitter.movq_gpr_xmm(R10, XMM0);
+                    emitter.mov_ri(R8, 0x7ff0_0000_0000_0000_u64 as i64);
+                    emitter.mov_rr(R9, R10);
+                    emitter.and_rr(R9, R8);
+                    emitter.cmp_rr(R9, R8);
+                    emitter.jcc_label(0x84, runtime_fallback);
+
+                    // Encode an exact safe integer result inline, like
+                    // `tag_value_at`, so long loops do not consume float slots
+                    // for values that are integers.
+                    let allocate_float = emitter.new_label();
+                    emitter.mov_ri(R8, i64::MIN);
+                    emitter.cmp_rr(R10, R8);
+                    emitter.jcc_label(0x84, allocate_float); // -0.0 keeps its sign
+                    emitter.cvttsd2si(R9, XMM0);
+                    emitter.cvtsi2sd(XMM1, R9);
+                    emitter.ucomisd(XMM0, XMM1);
+                    emitter.jcc_label(0x85, allocate_float); // not integral
+                    emitter.mov_ri(R8, MAX_SAFE_INT);
+                    emitter.cmp_rr(R9, R8);
+                    emitter.jcc_label(0x8F, allocate_float);
+                    emitter.mov_ri(R8, MIN_SAFE_INT);
+                    emitter.cmp_rr(R9, R8);
+                    emitter.jcc_label(0x8C, allocate_float);
+                    emitter.mov_rr(RAX, R9);
+                    emitter.shl_ri(RAX, 1);
+                    emitter.or_ri8(RAX, 1);
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_HITS, 1);
+                    emitter.jmp_label(done);
+
+                    emitter.bind(allocate_float);
+                    let allocate_new = emitter.new_label();
+                    let have_float_slot = emitter.new_label();
+                    emitter.mov_rm(R15, OFF_FLOAT_FREE_LEN, RDX);
+                    emitter.test_rr(RDX, RDX);
+                    emitter.jcc_label(0x84, allocate_new); // jz: free stack empty
+                    emitter.mov_rm(R15, OFF_FLOAT_FREE_DATA, R10);
+                    emitter.mov_rr(RSI, RDX);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.mov_rm(R10, -8, RDX);
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_FREE_LEN, 0xFF); // len -= 1
+                    emitter.jmp_label(have_float_slot);
+
+                    emitter.bind(allocate_new);
+                    emitter.mov_rm(R15, OFF_FLOAT_COUNT, RDX);
+                    emitter.mov_rm(R15, OFF_FLOAT_LIMIT, RSI);
+                    emitter.cmp_rr(RDX, RSI);
+                    emitter.jcc_label(0x8D, runtime_fallback); // jge cap
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_COUNT, 1);
+
+                    emitter.bind(have_float_slot);
+                    emitter.mov_rm(R15, OFF_FLOAT_DATA, R10);
+                    emitter.mov_rr(RSI, RDX);
+                    emitter.shl_ri(RSI, 3);
+                    emitter.add_rr(R10, RSI);
+                    emitter.movsd_mem_xmm(R10, 0, XMM0);
+                    emitter.add_mem_imm8(R15, OFF_FLOAT_HITS, 1);
+                    emitter.mov_rr(RAX, RDX);
+                    emitter.shl_ri(RAX, 3);
+                    emitter.or_ri8(RAX, TAG_FLOAT as u8);
+                    emitter.jmp_label(done);
+
+                    emitter.bind(guarded_fallback);
+                    emitter.mov_arg_ri(0, op_id as i64);
+                    emitter.mov_arg_rm(1, RBX, (*left as i32) * 8);
+                    emitter.mov_arg_rm(2, RBX, (*right as i32) * 8);
+                    emitter.mov_arg_ri(3, offset as i64);
+                    emitter.mov_arg_rr(4, R15);
                     emitter.call_abs(rt_binary_guarded as *const () as usize);
+                    emitter.jmp_label(done);
+
+                    emitter.bind(runtime_fallback);
+                    emitter.mov_arg_ri(0, op_id as i64);
+                    emitter.mov_arg_rm(1, RBX, (*left as i32) * 8);
+                    emitter.mov_arg_rm(2, RBX, (*right as i32) * 8);
+                    emitter.mov_arg_ri(3, offset as i64);
+                    emitter.mov_arg_rr(4, R15);
+                    emitter.call_abs(rt_binary as *const () as usize);
+
                     emitter.bind(done);
                     emit_error_check(emitter, error_label);
                 } else {
-                    emitter.mov_ri(RDI, op_id as i64);
-                    emitter.mov_rm(RBX, (*left as i32) * 8, RSI);
-                    emitter.mov_rm(RBX, (*right as i32) * 8, RDX);
-                    emitter.mov_ri(RCX, offset as i64);
-                    emitter.mov_rr(R8, R15);
+                    emitter.mov_arg_ri(0, op_id as i64);
+                    emitter.mov_arg_rm(1, RBX, (*left as i32) * 8);
+                    emitter.mov_arg_rm(2, RBX, (*right as i32) * 8);
+                    emitter.mov_arg_ri(3, offset as i64);
+                    emitter.mov_arg_rr(4, R15);
                     emitter.call_abs(rt_binary as *const () as usize);
                     emit_error_check(emitter, error_label);
                 }
@@ -3178,18 +4760,23 @@ mod native {
                     offset,
                     opcode: *opcode,
                 })?;
-                emitter.mov_ri(RDI, op_id as i64);
-                emitter.mov_rm(RBX, (*operand as i32) * 8, RSI);
-                emitter.mov_ri(RDX, offset as i64);
-                emitter.mov_rr(RCX, R15);
+                emitter.mov_arg_ri(0, op_id as i64);
+                emitter.mov_arg_rm(1, RBX, (*operand as i32) * 8);
+                emitter.mov_arg_ri(2, offset as i64);
+                emitter.mov_arg_rr(3, R15);
                 emitter.call_abs(rt_unary as *const () as usize);
                 emit_error_check(emitter, error_label);
                 store_result(emitter, instruction.result);
             }
+            IrOp::Call { .. } => {
+                return Err(JitError::UnsupportedOperation(
+                    "a direct CALL reached native emission without inlining".to_string(),
+                ));
+            }
             IrOp::Say(value) => {
-                emitter.mov_rm(RBX, (*value as i32) * 8, RDI);
-                emitter.mov_ri(RSI, offset as i64);
-                emitter.mov_rr(RDX, R15);
+                emitter.mov_arg_rm(0, RBX, (*value as i32) * 8);
+                emitter.mov_arg_ri(1, offset as i64);
+                emitter.mov_arg_rr(2, R15);
                 emitter.call_abs(rt_say as *const () as usize);
                 emit_error_check(emitter, error_label);
             }
@@ -3298,10 +4885,13 @@ mod tests {
             &function,
             &constants,
             BackendKind::Portable,
-            None,
-            None,
-            None,
-            Some(stack_layout),
+            CompileSource {
+                spans: None,
+                source: None,
+                source_sites: None,
+                stack_layout: Some(stack_layout),
+                inline_offsets: BTreeMap::new(),
+            },
         )
         .expect("the control-flow graph must compile");
         let entry = OsrEntry {

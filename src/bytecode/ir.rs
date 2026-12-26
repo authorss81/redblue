@@ -233,6 +233,18 @@ pub enum IrOp {
     },
     /// A unary `NEG` or `NOT` opcode.
     Unary { opcode: Opcode, operand: ValueId },
+    /// A direct function call retained only in the call-aware lowering pass
+    /// before direct-call inlining.
+    Call { name: u32, args: Vec<ValueId> },
+    /// Declares a function value for `DEF_FUNCTION`. `template` indexes the
+    /// compile-time function declaration table.
+    DefFunction {
+        template: u32,
+        name: String,
+        params: Vec<String>,
+    },
+    /// Copies one SSA value into a fresh result slot.
+    Copy(ValueId),
     /// Discards a stack value.
     Pop(ValueId),
     /// Prints a line to the program output.
@@ -279,6 +291,23 @@ pub fn lower_block_with_stack_layout(
     block: &Block,
     constants: &[Constant],
 ) -> Result<(IrFunction, Vec<Vec<ValueId>>), LowerError> {
+    lower_block_internal(block, constants, false)
+}
+
+/// Lowers a block that may contain direct `CALL` instructions, leaving them as
+/// [`IrOp::Call`] so the JIT can inline monomorphic targets.
+pub fn lower_block_with_calls_with_stack_layout(
+    block: &Block,
+    constants: &[Constant],
+) -> Result<(IrFunction, Vec<Vec<ValueId>>), LowerError> {
+    lower_block_internal(block, constants, true)
+}
+
+fn lower_block_internal(
+    block: &Block,
+    constants: &[Constant],
+    allow_calls: bool,
+) -> Result<(IrFunction, Vec<Vec<ValueId>>), LowerError> {
     let code = &block.code;
     let len = code.len();
     if len > MAX_LOWERED_INSTRUCTIONS {
@@ -289,7 +318,7 @@ pub fn lower_block_with_stack_layout(
             max_blocks: MAX_LOWERED_BLOCKS,
         });
     }
-    validate_instructions(code, constants)?;
+    validate_instructions(code, constants, allow_calls)?;
 
     let loop_tops = loop_top_stores(code);
     let sites = loop_sites(block);
@@ -312,7 +341,7 @@ pub fn lower_block_with_stack_layout(
     let block_count = starts.len();
 
     let edges = block_edges(code, len, &starts, &break_targets, &block_of)?;
-    let depths = stack_depths(code, len, &starts, &loop_tops, &edges)?;
+    let depths = stack_depths(code, len, &starts, &loop_tops, &edges, allow_calls)?;
 
     let mut predecessors: Vec<Vec<BlockId>> = vec![Vec::new(); block_count];
     for (from, successors) in edges.iter().enumerate() {
@@ -333,6 +362,7 @@ pub fn lower_block_with_stack_layout(
     }
 
     let mut next_value: ValueId = 0;
+    let mut next_template: u32 = 0;
     let mut phis: Vec<Vec<IrPhi>> = Vec::with_capacity(block_count);
     for block_id in 0..block_count {
         let mut block_phis = Vec::new();
@@ -425,6 +455,26 @@ pub fn lower_block_with_stack_layout(
                         op: IrOp::DropBinding(instruction.arg),
                     });
                 }
+                Opcode::DefFunction if allow_calls => {
+                    let child = block.blocks.get(instruction.arg as usize).ok_or_else(|| {
+                        LowerError::Verification(format!(
+                            "DEF_FUNCTION at offset {offset_u32} names missing block {}",
+                            instruction.arg
+                        ))
+                    })?;
+                    let result = allocate(&mut next_value);
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: Some(result),
+                        op: IrOp::DefFunction {
+                            template: next_template,
+                            name: child.name.clone(),
+                            params: child.params.clone(),
+                        },
+                    });
+                    next_template += 1;
+                    stack.push(result);
+                }
                 Opcode::DeclareConst => {
                     let values = pop_values(&mut stack, 1, offset_u32, opcode)?;
                     instructions[block_id].push(IrInstruction {
@@ -474,6 +524,20 @@ pub fn lower_block_with_stack_layout(
                         op: IrOp::Unary {
                             opcode,
                             operand: values[0],
+                        },
+                    });
+                    stack.push(result);
+                }
+                Opcode::Call if allow_calls => {
+                    let values =
+                        pop_values(&mut stack, instruction.aux as usize, offset_u32, opcode)?;
+                    let result = allocate(&mut next_value);
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: Some(result),
+                        op: IrOp::Call {
+                            name: instruction.arg,
+                            args: values,
                         },
                     });
                     stack.push(result);
@@ -656,7 +720,11 @@ fn pop_values(
     Ok(stack.split_off(start))
 }
 
-fn validate_instructions(code: &[Instruction], constants: &[Constant]) -> Result<(), LowerError> {
+fn validate_instructions(
+    code: &[Instruction],
+    constants: &[Constant],
+    allow_calls: bool,
+) -> Result<(), LowerError> {
     for (offset, instruction) in code.iter().enumerate() {
         let offset = offset as u32;
         let opcode = instruction.opcode;
@@ -696,14 +764,14 @@ fn validate_instructions(code: &[Instruction], constants: &[Constant]) -> Result
                 | Opcode::Break
                 | Opcode::Skip
                 | Opcode::Return
-        );
+        ) || (allow_calls && matches!(opcode, Opcode::Call | Opcode::DefFunction));
         if !supported {
             return Err(LowerError::UnsupportedOpcode { offset, opcode });
         }
         let names_constant = matches!(
             opcode,
             Opcode::PushConst | Opcode::Load | Opcode::Store | Opcode::Drop | Opcode::DeclareConst
-        );
+        ) || (opcode == Opcode::Call && allow_calls);
         if names_constant && instruction.arg as usize >= constants.len() {
             return Err(LowerError::ConstantOutOfBounds {
                 offset,
@@ -870,9 +938,12 @@ fn stack_effect(
     instruction: Instruction,
     is_loop_top: bool,
     offset: u32,
+    allow_calls: bool,
 ) -> Result<(usize, usize), LowerError> {
     let opcode = instruction.opcode;
     match opcode {
+        Opcode::Call if allow_calls => Ok((instruction.aux as usize, 1)),
+        Opcode::DefFunction if allow_calls => Ok((0, 1)),
         Opcode::Nop | Opcode::Drop => Ok((0, 0)),
         Opcode::PushConst | Opcode::Load => Ok((0, 1)),
         Opcode::Pop | Opcode::Say | Opcode::Print | Opcode::DeclareConst => Ok((1, 0)),
@@ -915,6 +986,7 @@ fn stack_depths(
     starts: &[usize],
     loop_tops: &[bool],
     edges: &[Vec<BlockId>],
+    allow_calls: bool,
 ) -> Result<Vec<Option<usize>>, LowerError> {
     let mut depths: Vec<Option<usize>> = vec![None; starts.len()];
     depths[0] = Some(0);
@@ -929,7 +1001,8 @@ fn stack_depths(
         };
         for offset in start..end {
             let instruction = code[offset];
-            let (pop, push) = stack_effect(instruction, loop_tops[offset], offset as u32)?;
+            let (pop, push) =
+                stack_effect(instruction, loop_tops[offset], offset as u32, allow_calls)?;
             if depth < pop {
                 return Err(LowerError::StackUnderflow {
                     offset: offset as u32,
@@ -1043,8 +1116,11 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
                             instruction.op,
                             IrOp::Const(_)
                                 | IrOp::Load(_)
+                                | IrOp::DefFunction { .. }
+                                | IrOp::Copy(_)
                                 | IrOp::Binary { .. }
                                 | IrOp::Unary { .. }
+                                | IrOp::Call { .. }
                         )
                     })
                     .count()
@@ -1117,7 +1193,13 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
         for (position, instruction) in block.instructions.iter().enumerate() {
             let produces = matches!(
                 instruction.op,
-                IrOp::Const(_) | IrOp::Load(_) | IrOp::Binary { .. } | IrOp::Unary { .. }
+                IrOp::Const(_)
+                    | IrOp::Load(_)
+                    | IrOp::DefFunction { .. }
+                    | IrOp::Copy(_)
+                    | IrOp::Binary { .. }
+                    | IrOp::Unary { .. }
+                    | IrOp::Call { .. }
             );
             match (instruction.result, produces) {
                 (Some(result), true) => define(result, block_index, position + 1)?,
@@ -1302,11 +1384,14 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
                 IrOp::Nop
                 | IrOp::Const(_)
                 | IrOp::Load(_)
+                | IrOp::DefFunction { .. }
                 | IrOp::StoreLoopVariable(_)
                 | IrOp::DropBinding(_) => Vec::new(),
+                IrOp::Copy(value) => vec![*value],
                 IrOp::Store { value, .. } => vec![*value],
                 IrOp::Binary { left, right, .. } => vec![*left, *right],
                 IrOp::Unary { operand, .. } => vec![*operand],
+                IrOp::Call { args, .. } => args.clone(),
                 IrOp::Pop(value)
                 | IrOp::Say(value)
                 | IrOp::Print(value)

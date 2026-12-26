@@ -947,10 +947,12 @@ fn edge_nested_loop_resets_counter_between_outer_entries() {
 
 #[test]
 fn edge_boxed_value_limit_is_enforced() {
-    let source = "set x to 0.1\n\
+    // Floats are recycled unboxed slots, so drive the heap-box table with a
+    // text value created fresh on every loop turn instead of a float.
+    let source = "set text to \"a\"\n\
          set guard to 0\n\
-         while x is greater than 0\n\
-             set x to x + 0.3\n\
+         while guard is less than 100000\n\
+             set text to \"a\" + \"b\"\n\
              set guard to guard + 1\n\
          end\n\
          say guard\n";
