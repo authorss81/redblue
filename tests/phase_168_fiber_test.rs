@@ -37,9 +37,61 @@ fn both_output(source: &str) -> Vec<String> {
 }
 
 fn both_error(source: &str) -> String {
-    let walked = walker_output(source)
-        .expect_err("the tree-walking engine must refuse the program");
+    let walked =
+        walker_output(source).expect_err("the tree-walking engine must refuse the program");
     let vmmed = vm_output(source).expect_err("the bytecode VM must refuse the program");
+    assert_eq!(
+        walked, vmmed,
+        "the two engines must refuse with the same message"
+    );
+    walked
+}
+
+/// Runs a program without flushing its `say` lines to stdout, for tests that
+/// deliberately fill the multi-megabyte output limit.
+fn both_output_quiet(source: &str) -> (Vec<String>, String) {
+    let program = parse(source).expect("source should parse");
+    let mut walker = redblue::Vm::new();
+    let walked_result = walker
+        .run_quietly(&program)
+        .unwrap_or_else(|error| panic!("walker failed: {error}\n{source}"));
+    let walked_output = walker.take_output();
+
+    let chunk = redblue::bytecode::compile_program(&program).expect("source should compile");
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    let vmmed_result = vm
+        .run(&chunk)
+        .unwrap_or_else(|error| panic!("bytecode VM failed: {error}\n{source}"));
+    let vmmed_output = vm.take_output();
+
+    assert_eq!(
+        walked_output, vmmed_output,
+        "the two engines must agree on the buffered output"
+    );
+    assert_eq!(
+        walked_result.to_string(),
+        vmmed_result.to_string(),
+        "the two engines must agree on the program result"
+    );
+    (walked_output, walked_result.to_string())
+}
+
+fn both_error_quiet(source: &str) -> String {
+    let program = parse(source).expect("source should parse");
+    let mut walker = redblue::Vm::new();
+    let walked = walker
+        .run_quietly(&program)
+        .expect_err("the tree-walking engine must refuse the program")
+        .to_string();
+
+    let chunk = redblue::bytecode::compile_program(&program).expect("source should compile");
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    let vmmed = vm
+        .run(&chunk)
+        .expect_err("the bytecode VM must refuse the program")
+        .to_string();
     assert_eq!(
         walked, vmmed,
         "the two engines must refuse with the same message"
@@ -50,8 +102,7 @@ fn both_error(source: &str) -> String {
 #[test]
 fn fibers_interleave_deterministically_and_preserve_locals() {
     let source = r#"
-to counter(label)
-  set n to 1
+to counter(label, n)
   say label + ":" + to_text(n)
   fiber.yield(n)
   set n to n + 4
@@ -62,8 +113,8 @@ to counter(label)
   give back n
 end
 
-set a to fiber.spawn(counter, "a")
-set b to fiber.spawn(counter, "b")
+set a to fiber.spawn(counter, "a", 1)
+set b to fiber.spawn(counter, "b", 1)
 say "resume a -> " + to_text(fiber.resume(a))
 say "resume b -> " + to_text(fiber.resume(b))
 say "resume a -> " + to_text(fiber.resume(a))
@@ -143,7 +194,7 @@ say "done " + to_text(fiber.resume(f, 7))
     let output = both_output(source);
     assert_eq!(
         output,
-        vec!["y1 11", "y2 105", "done 107"],
+        vec!["y1 11", "y2 116", "done 107"],
         "nested yields must resume with the supplied values and preserve locals"
     );
 }
@@ -159,7 +210,7 @@ say "first " + to_text(fiber.resume(f))
 try
   fiber.resume(f)
   say "not reached"
-catch error
+catch error of Runtime
   say "caught " + error.kind
   say "before "
   say error.message
@@ -173,6 +224,7 @@ say "after"
             "first 1",
             "caught Runtime",
             "before ",
+            "Division by zero",
             "after",
         ],
         "an unhandled fiber error must be catchable by the joiner"
@@ -197,7 +249,7 @@ set f to fiber.spawn(to () give back recurse(0) end)
 try
   fiber.resume(f)
   say "no error"
-catch error
+catch error of Limit
   say error.kind
 end
 say "survived"
@@ -212,33 +264,29 @@ say "survived"
 
 #[test]
 fn edge_yield_outside_fiber_and_bad_handles_are_refused() {
-    let messages = [
-        both_error("say fiber.yield(1)\n"),
-        both_error("say fiber.spawn(42)\n"),
-        both_error("say fiber.resume(42)\n"),
-        both_error("say fiber.resume({\"fiber\": 1})\n"),
-    ];
-    for message in &messages {
+    let yield_outside = both_error("say fiber.yield(1)\n");
+    assert!(
+        yield_outside.contains("fiber.yield can only be called inside a fiber"),
+        "yielding outside a fiber must name the yield restriction, got: {yield_outside}"
+    );
+
+    let spawn_number = both_error("say fiber.spawn(42)\n");
+    assert!(
+        spawn_number.contains("fiber.spawn requires a function"),
+        "spawning a non-function must name the missing function, got: {spawn_number}"
+    );
+
+    for source in [
+        "say fiber.resume(42)\n",
+        "say fiber.resume({fiber: 1})\n",
+        "say fiber.resume({__fiber_handle: 0})\n",
+    ] {
+        let message = both_error(source);
         assert!(
-            message.to_lowercase().contains("fiber"),
-            "the refusal must name fiber, got: {message}"
+            message.contains("fiber.resume requires a fiber handle"),
+            "resuming a non-handle must be refused as such for {source}, got: {message}"
         );
     }
-    assert!(
-        messages[0].to_lowercase().contains("yield"),
-        "yielding outside a fiber must name yield, got: {}",
-        messages[0]
-    );
-    assert!(
-        messages[1].contains("function"),
-        "spawning a non-function must name function, got: {}",
-        messages[1]
-    );
-    assert!(
-        messages[2].contains("handle") || messages[2].contains("fiber"),
-        "resuming a non-handle must name the handle, got: {}",
-        messages[2]
-    );
 }
 
 #[test]
@@ -253,4 +301,263 @@ say fiber.resume(f, "世界")
 "#;
     let output = both_output(source);
     assert_eq!(output, vec!["nothing", "héllo 世界"]);
+}
+
+#[test]
+fn edge_fiber_arity_and_unknown_members_are_refused() {
+    let spawn_no_args = both_error("say fiber.spawn()\n");
+    assert!(
+        spawn_no_args.contains("fiber.spawn requires a function"),
+        "spawning with no arguments must name the missing function, got: {spawn_no_args}"
+    );
+
+    let yield_two = both_error("say fiber.yield(1, 2)\n");
+    assert!(
+        yield_two.contains("fiber.yield expects at most one value"),
+        "yielding two values must be refused by arity, got: {yield_two}"
+    );
+
+    let resume_three =
+        both_error("set f to fiber.spawn(to () give back 1 end)\nsay fiber.resume(f, 1, 2)\n");
+    assert!(
+        resume_three.contains("fiber.resume expects a handle and an optional value"),
+        "resuming with two payloads must be refused by arity, got: {resume_three}"
+    );
+
+    let unknown = both_error("say fiber.missing()\n");
+    assert!(
+        unknown.contains("missing") && unknown.contains("fiber"),
+        "an unknown fiber member must name the member and module, got: {unknown}"
+    );
+}
+
+#[test]
+fn edge_declared_fiber_module_takes_precedence() {
+    let source = r#"
+module fiber
+  to spawn(n)
+    give back "declared " + to_text(n)
+  end
+  to custom()
+    give back "custom"
+  end
+  export all
+end
+say fiber.spawn(5)
+say fiber.custom()
+"#;
+    let program = parse(source).expect("declared module should parse");
+    redblue::analyzer::analyze(&program)
+        .expect("a declared fiber module must analyze as a bound module name");
+    let output = both_output(source);
+    assert_eq!(
+        output,
+        vec!["declared 5", "custom"],
+        "a program-declared `fiber` module must shadow the built-in fiber primitive"
+    );
+}
+
+#[test]
+fn edge_analyzer_accepts_primitive_fiber_and_refuses_unknown_modules() {
+    let builtin = parse("say fiber.spawn(to () give back 1 end)\n")
+        .expect("primitive fiber program should parse");
+    redblue::analyzer::analyze(&builtin)
+        .expect("the built-in `fiber` module must be accepted as a module receiver");
+
+    let unknown = parse("say no_such_module.call()\n").expect("unknown receiver should parse");
+    let error = redblue::analyzer::analyze(&unknown)
+        .expect_err("a receiver that is neither bound nor a module must still be refused");
+    assert!(
+        error.to_string().contains("no_such_module"),
+        "the analyzer must still name an unknown module receiver, got: {error}"
+    );
+}
+
+#[test]
+fn edge_fiber_output_interleaves_with_resume_order() {
+    let source = r#"
+set f to fiber.spawn(to ()
+  say "start"
+  fiber.yield("mid")
+  say "worker end"
+  give back "done"
+end)
+say "before"
+say "got " + to_text(fiber.resume(f))
+say "between"
+say "got " + to_text(fiber.resume(f))
+say "after"
+"#;
+    let output = both_output(source);
+    assert_eq!(
+        output,
+        vec![
+            "before",
+            "start",
+            "got mid",
+            "between",
+            "worker end",
+            "got done",
+            "after",
+        ],
+        "fiber output must appear at the resume that produced it"
+    );
+}
+
+#[test]
+fn edge_fiber_handle_display_is_deterministic_across_vms() {
+    let source = r#"
+set f to fiber.spawn(to () give back 1 end)
+say f
+say fiber.resume(f)
+"#;
+    let first = both_output(source);
+    let second = both_output(source);
+    assert_eq!(
+        first,
+        vec!["{__fiber_handle: <object>}", "1"],
+        "printing a fiber handle must not leak a process-wide counter"
+    );
+    assert_eq!(
+        first, second,
+        "two programs run in the same process must print the same handle form"
+    );
+}
+
+#[test]
+fn edge_fiber_output_limit_across_yields() {
+    let uncaught = r#"
+set line to text.pad("x", 1000000, "x")
+say line
+say line
+say line
+set f to fiber.spawn(to ()
+  repeat 2 times
+    say line
+    fiber.yield("y")
+  end
+  give back "done"
+end)
+set first to fiber.resume(f)
+set second to fiber.resume(f)
+"#;
+    let message = both_error_quiet(uncaught);
+    assert!(
+        message.contains("Output past the limit")
+            && message.contains(&redblue::wasm::MAX_OUTPUT_BYTES.to_string()),
+        "output from a fiber across yields must be charged to the joiner's running limit, got: {message}"
+    );
+
+    let caught = r#"
+set line to text.pad("x", 1000000, "x")
+say line
+say line
+say line
+set f to fiber.spawn(to ()
+  repeat 2 times
+    say line
+    fiber.yield("y")
+  end
+  give back "done"
+end)
+set caught to "none"
+try
+  set first to fiber.resume(f)
+  set second to fiber.resume(f)
+catch error of Limit
+  set caught to error.kind + ":" + error.message
+end
+give back caught
+"#;
+    let (output, result) = both_output_quiet(caught);
+    assert!(
+        result.starts_with("Limit:Output past the limit")
+            && result.contains(&redblue::wasm::MAX_OUTPUT_BYTES.to_string()),
+        "the joiner must catch the across-yield overflow as a Limit error, got: {result}"
+    );
+    assert_eq!(
+        output.len(),
+        4,
+        "the line that overflowed the budget must not be pushed, got {} buffered lines",
+        output.len()
+    );
+    assert!(
+        output.iter().all(|line| line.len() == 1_000_000),
+        "the buffered lines must all be complete lines already under the limit"
+    );
+}
+
+#[test]
+fn edge_readable_marker_cannot_retarget_a_handle() {
+    let source = r#"
+set first to fiber.spawn(to () give back "one" end)
+set second to fiber.spawn(to () give back "two" end)
+set marker to first.__fiber_handle
+set marker.id to 1
+set forged to {__fiber_handle: marker}
+say fiber.resume(forged)
+"#;
+    let output = both_output(source);
+    assert_eq!(
+        output,
+        vec!["one"],
+        "writing fields on a copied marker must not retarget the handle to another fiber"
+    );
+}
+
+#[test]
+fn edge_many_unresumed_fibers_are_bounded() {
+    let source = r#"
+set spawned to 0
+try
+  repeat 100 times
+    set f to fiber.spawn(to () give back 1 end)
+    set spawned to spawned + 1
+  end
+  say "unbounded"
+catch error of Limit
+  say "limit"
+end
+say spawned
+"#;
+    let output = both_output(source);
+    assert_eq!(
+        output,
+        vec!["limit", "16"],
+        "spawning fibers whose handles are discarded must stop cleanly at the live-fiber cap"
+    );
+}
+
+#[test]
+fn edge_fiber_global_updates_are_visible_between_resumes() {
+    let source = r#"
+set shared to 1
+set f to fiber.spawn(to ()
+  say "worker sees " + to_text(shared)
+  set shared to shared + 10
+  fiber.yield(shared)
+  say "worker after " + to_text(shared)
+  give back shared
+end)
+say "joiner before " + to_text(shared)
+say "yielded " + to_text(fiber.resume(f))
+say "joiner mid " + to_text(shared)
+set shared to shared + 100
+say "final " + to_text(fiber.resume(f))
+say "joiner end " + to_text(shared)
+"#;
+    let output = both_output(source);
+    assert_eq!(
+        output,
+        vec![
+            "joiner before 1",
+            "worker sees 1",
+            "yielded 11",
+            "joiner mid 11",
+            "worker after 111",
+            "final 111",
+            "joiner end 111",
+        ],
+        "global state must flow between the fiber and its joiner at each resume"
+    );
 }
