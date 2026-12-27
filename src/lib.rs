@@ -33,6 +33,7 @@ mod pattern;
 pub mod profiler;
 pub mod project;
 mod random;
+pub mod reactor;
 pub mod registry;
 pub mod repl;
 mod runtime;
