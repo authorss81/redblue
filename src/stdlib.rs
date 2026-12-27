@@ -26,6 +26,7 @@ pub const MODULES: &[&str] = &[
     "csv",
     "decimal",
     "ffi",
+    "fiber",
     "files",
     "hash",
     "hex",
@@ -208,6 +209,7 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
     // call is a capability-gated operation and not a name a program should find
     // offered beside `files.read`.
     ("ffi", &["open", "symbol", "call", "close"]),
+    ("fiber", &["spawn", "yield", "resume"]),
     (
         "files",
         &[
@@ -2704,6 +2706,9 @@ pub const MODULE_ONLY_BUILTINS: &[&str] = &[
     "logging_set_timestamps",
     "logging_set_destination",
     "logging_reset",
+    "fiber_spawn",
+    "fiber_yield",
+    "fiber_resume",
 ];
 
 /// Whether `name` is an internal builtin whose only spelling is as a member of a

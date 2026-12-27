@@ -716,6 +716,10 @@ pub struct Vm {
     /// depend on how its earlier lines divided the limit, which is not a
     /// property anyone can rely on or write a test against.
     output_full: bool,
+    /// Whether [`Vm::run`] prints the buffered `say` lines. On by default, as it
+    /// is for the bytecode VM; a worker VM turns it off so its lines are only
+    /// replayed by the joiner that merges them.
+    echo: bool,
     /// How many `break` statements have been evaluated, including one that was
     /// then refused for being outside every loop. See
     /// [`Vm::loop_control_counts`].
@@ -897,6 +901,60 @@ pub struct Vm {
     /// `None` for every ordinary run, so the profiler costs nothing when it is
     /// not selected.
     profiler: Option<Profiler>,
+    /// The shared fiber namespace this VM belongs to.
+    ///
+    /// A root VM owns the program; a VM built for a fiber inherits a weak
+    /// reference to the same one, so nested spawns share its live-fiber budget,
+    /// handle token and task table. The worker holds no strong reference, so a
+    /// task in the shared table cannot keep its own program alive.
+    fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
+    /// The yielding side of the fiber currently executing on this VM, if any.
+    active_yield: Option<FiberYieldContext>,
+}
+
+/// The parent side of one spawned fiber: its command channel and its event
+/// channel. The worker thread and its channels are dropped as soon as the fiber
+/// finishes; only the lightweight id tombstone remains.
+struct FiberTask {
+    sender: std::sync::mpsc::Sender<FiberCommand>,
+    receiver: std::sync::mpsc::Receiver<FiberEvent>,
+}
+
+/// The worker side of one yield: where to announce the yielded value and where
+/// the next resume command arrives.
+struct FiberYieldContext {
+    sender: std::sync::mpsc::Sender<FiberEvent>,
+    receiver: std::sync::mpsc::Receiver<FiberCommand>,
+}
+
+/// The shared program state a fiber worker synchronises with its joiner at
+/// every resume and yield.
+#[derive(Clone)]
+struct FiberSnapshot {
+    globals: HashMap<String, Value>,
+    constants: HashSet<String>,
+    context: CallContext,
+    output: Vec<String>,
+}
+
+/// A command sent from the joiner to a suspended fiber.
+enum FiberCommand {
+    Resume {
+        value: Value,
+        snapshot: FiberSnapshot,
+    },
+}
+
+/// An event sent from a fiber back to its joiner at a yield or completion.
+enum FiberEvent {
+    Yielded {
+        value: Value,
+        snapshot: FiberSnapshot,
+    },
+    Finished {
+        result: Result<Value>,
+        snapshot: FiberSnapshot,
+    },
 }
 
 /// One statement's clock reading, while it is executing.
@@ -1229,6 +1287,7 @@ impl Vm {
             output: Vec::new(),
             output_bytes: 0,
             output_full: false,
+            echo: true,
             break_statements: 0,
             skip_statements: 0,
             context: CallContext::default(),
@@ -1260,6 +1319,8 @@ impl Vm {
             line_timer: None,
             coverage: None,
             profiler: None,
+            fiber_program: crate::fiber::FiberProgramRef::new_owner(),
+            active_yield: None,
         }
     }
 
@@ -1296,6 +1357,7 @@ impl Vm {
         forked.constants = self.constants.clone();
         forked.locals = self.locals.clone();
         forked.context = self.context.clone();
+        forked.echo = self.echo;
         forked
     }
 
@@ -1716,10 +1778,7 @@ impl Vm {
         if self.output_full || self.output_bytes.saturating_add(needed) > limit {
             self.output_full = true;
             return Err(Error::Limit(
-                format!(
-                    "Output past the limit of {limit} bytes: this program said more than the \
-                     interpreter will hold"
-                ),
+                crate::fiber::output_limit_message(limit),
                 self.span(),
             ));
         }
@@ -2284,11 +2343,18 @@ impl Vm {
         // binary would have printed. Flushed on failure too: a line that ran
         // before an uncaught error was said, and losing it hides what the
         // program did before it stopped.
-        for line in &self.output {
-            crate::wasm::emit(&format!("{}\n", line));
+        if self.echo {
+            for line in &self.output {
+                crate::wasm::emit(&format!("{}\n", line));
+            }
         }
 
         result
+    }
+
+    /// Whether [`Vm::run`] prints the buffered `say` lines. On by default.
+    pub fn set_echo(&mut self, echo: bool) {
+        self.echo = echo;
     }
 
     /// Runs `program` and answers with what it returned, printing nothing.
@@ -4373,6 +4439,9 @@ impl Vm {
                     .get(&name)
                     .cloned()
                     .unwrap_or_else(|| name.clone());
+                if module == crate::fiber::MODULE && !self.declares_module(&module) {
+                    return self.call_fiber_module(method, args);
+                }
                 let qualified = qualified_member(&module, method);
                 // A profile that omits this module refuses the call by name
                 // before the dotted-call rule, which would otherwise report the
@@ -4609,6 +4678,280 @@ impl Vm {
         Ok(())
     }
 
+    /// Dispatches the three `fiber.*` primitives. The receiver is handled here
+    /// before module lookup because fiber operations need the live call stack
+    /// rather than an ordinary Rust-level builtin call.
+    fn call_fiber_module(&mut self, method: &str, args: Vec<Value>) -> Result<Value> {
+        match method {
+            "spawn" => self.spawn_fiber(args),
+            "yield" => {
+                let value = match args.len() {
+                    0 => Value::Nothing(),
+                    1 => args[0].clone(),
+                    count => {
+                        return Err(Error::Runtime(
+                            crate::fiber::wrong_arity("yield", "at most one value", count),
+                            self.span(),
+                        ))
+                    }
+                };
+                self.yield_fiber(value)
+            }
+            "resume" => self.resume_fiber(args),
+            _ => Err(Error::Runtime(
+                format!("Module 'fiber' has no function '{method}'"),
+                self.span(),
+            )),
+        }
+    }
+
+    /// Builds a VM for a new fiber: same bindings and declarations, but its own
+    /// empty local stack and output buffer so the worker executes only the
+    /// spawned function's own frames.
+    fn fork_for_fiber(&self) -> Vm {
+        let mut vm = self.fork();
+        vm.fiber_program = self.fiber_program.inherit();
+        vm.echo = false;
+        vm.locals = vec![CapturedScope::new()];
+        vm.output.clear();
+        vm.output_bytes = 0;
+        vm.output_full = false;
+        vm.call_depth = 0;
+        vm.call_stack.clear();
+        vm.frame_scope_base = 0;
+        vm.frame_writes.clear();
+        vm.loop_depth = 0;
+        vm.loop_control = None;
+        vm.return_value = None;
+        vm.statement_depth = 0;
+        vm.steps = 0;
+        vm.max_call_depth = self.max_call_depth;
+        vm.max_steps = self.max_steps;
+        vm.max_iterations = self.max_iterations;
+        vm.context = self.context.clone();
+        vm.globals = self.globals.clone();
+        vm.constants = self.constants.clone();
+        vm.active_yield = None;
+        vm
+    }
+
+    fn fiber_state_snapshot(&self) -> FiberSnapshot {
+        FiberSnapshot {
+            globals: self.globals.clone(),
+            constants: self.constants.clone(),
+            context: self.context.clone(),
+            output: Vec::new(),
+        }
+    }
+
+    fn fiber_event_snapshot(&mut self) -> FiberSnapshot {
+        let output = std::mem::take(&mut self.output);
+        FiberSnapshot {
+            globals: self.globals.clone(),
+            constants: self.constants.clone(),
+            context: self.context.clone(),
+            output,
+        }
+    }
+
+    fn apply_fiber_snapshot(&mut self, snapshot: FiberSnapshot) {
+        self.globals = snapshot.globals;
+        self.constants = snapshot.constants;
+        self.context = snapshot.context;
+    }
+
+    /// Merges the worker's yielded output into the joiner's buffer, charging the
+    /// joiner's running total rather than starting a fresh budget per yield.
+    fn merge_fiber_snapshot(&mut self, snapshot: FiberSnapshot) -> Result<()> {
+        self.apply_fiber_snapshot(snapshot.clone());
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        for line in snapshot.output {
+            let needed = line.len().saturating_add(1);
+            if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                self.output_full = true;
+                return Err(Error::Limit(
+                    crate::fiber::output_limit_message(limit),
+                    self.span(),
+                ));
+            }
+            self.output_bytes += needed;
+            self.output.push(line);
+        }
+        Ok(())
+    }
+
+    fn spawn_fiber(&mut self, args: Vec<Value>) -> Result<Value> {
+        let Some(first) = args.first() else {
+            return Err(Error::Runtime(
+                crate::fiber::spawn_requires_function(None),
+                self.span(),
+            ));
+        };
+        let function = match first.kind() {
+            ValueKind::Function(function) => (**function).clone(),
+            _ => {
+                return Err(Error::Runtime(
+                    crate::fiber::spawn_requires_function(Some(first)),
+                    self.span(),
+                ))
+            }
+        };
+        let Some(program) = self.fiber_program.upgrade() else {
+            return Err(Error::Runtime(
+                "fiber was resumed after its joiner ended".to_string(),
+                self.span(),
+            ));
+        };
+        let Some(charge) = program.charge_live() else {
+            return Err(Error::Limit(crate::fiber::too_many_fibers(), self.span()));
+        };
+        let call_args = args[1..].to_vec();
+        let id = program.next_id();
+        let (command_sender, command_receiver) = std::sync::mpsc::channel();
+        let (event_sender, event_receiver) = std::sync::mpsc::channel();
+        let (stack_size, fiber_depth) =
+            crate::fiber::fiber_stack_and_depth(self.max_call_depth);
+        let mut worker_vm = self.fork_for_fiber();
+        worker_vm.max_call_depth = fiber_depth;
+        let spawned = std::thread::Builder::new()
+            .name(format!("redblue-fiber-{id}"))
+            .stack_size(stack_size)
+            .spawn(move || {
+                run_fiber_worker(
+                    worker_vm,
+                    command_receiver,
+                    event_sender,
+                    function,
+                    call_args,
+                )
+            });
+        if let Err(error) = spawned {
+            return Err(Error::Runtime(
+                format!("fiber.spawn could not start a fiber: {error}"),
+                self.span(),
+            ));
+        }
+        program.insert(
+            id,
+            FiberTask {
+                sender: command_sender,
+                receiver: event_receiver,
+            },
+            charge,
+        );
+        Ok(crate::fiber::make_handle(id, program.token()))
+    }
+
+    fn yield_fiber(&mut self, value: Value) -> Result<Value> {
+        let Some(context) = self.active_yield.take() else {
+            return Err(Error::Runtime(
+                crate::fiber::yield_outside_fiber(),
+                self.span(),
+            ));
+        };
+        let snapshot = self.fiber_event_snapshot();
+        let span = self.span();
+        if context
+            .sender
+            .send(FiberEvent::Yielded { value, snapshot })
+            .is_err()
+        {
+            return Err(Error::Runtime(
+                "fiber.yield could not reach its joiner".to_string(),
+                span,
+            ));
+        }
+        match context.receiver.recv() {
+            Ok(FiberCommand::Resume { value, snapshot }) => {
+                self.apply_fiber_snapshot(snapshot);
+                self.active_yield = Some(context);
+                Ok(value)
+            }
+            Err(_) => Err(Error::Runtime(
+                "fiber was resumed after its joiner ended".to_string(),
+                span,
+            )),
+        }
+    }
+
+    fn resume_fiber(&mut self, args: Vec<Value>) -> Result<Value> {
+        let Some(program) = self.fiber_program.upgrade() else {
+            return Err(Error::Runtime(
+                "fiber was resumed after its joiner ended".to_string(),
+                self.span(),
+            ));
+        };
+        let handle_value = args.first();
+        let vm_token = program.token();
+        let id = handle_value
+            .and_then(|value| crate::fiber::handle_id(value, vm_token))
+            .ok_or_else(|| {
+                Error::Runtime(
+                    crate::fiber::resume_requires_handle(handle_value),
+                    self.span(),
+                )
+            })?;
+        if args.len() > 2 {
+            return Err(Error::Runtime(
+                crate::fiber::wrong_arity("resume", "a handle and an optional value", args.len()),
+                self.span(),
+            ));
+        }
+        let resume_value = args.get(1).cloned().unwrap_or(Value::Nothing());
+        let Some(slot) = program.take(id) else {
+            if program.take_finished(id) {
+                return Err(Error::Runtime(crate::fiber::finished(), self.span()));
+            }
+            return Err(Error::Runtime(
+                crate::fiber::resume_requires_handle(handle_value),
+                self.span(),
+            ));
+        };
+        let snapshot = self.fiber_state_snapshot();
+        if slot
+            .task
+            .sender
+            .send(FiberCommand::Resume {
+                value: resume_value,
+                snapshot,
+            })
+            .is_err()
+        {
+            program.remember_finished(id);
+            return Err(Error::Runtime(
+                "fiber is no longer running".to_string(),
+                self.span(),
+            ));
+        }
+        match slot.task.receiver.recv() {
+            Ok(FiberEvent::Yielded { value, snapshot }) => {
+                match self.merge_fiber_snapshot(snapshot) {
+                    Ok(()) => {
+                        program.put(id, slot);
+                        Ok(value)
+                    }
+                    Err(error) => {
+                        program.remember_finished(id);
+                        Err(error)
+                    }
+                }
+            }
+            Ok(FiberEvent::Finished { result, snapshot }) => {
+                let merged = self.merge_fiber_snapshot(snapshot);
+                program.remember_finished(id);
+                merged?;
+                result.map_err(|error| crate::fiber::with_span(error, self.span()))
+            }
+            Err(_) => {
+                program.remember_finished(id);
+                Err(Error::Runtime(
+                    "fiber ended without producing a result".to_string(),
+                    self.span(),
+                ))
+            }
+        }
+    }
+
     fn call_user_function(
         &mut self,
         name: &str,
@@ -4815,6 +5158,32 @@ impl Vm {
         )
         .map(|()| value)
     }
+}
+
+/// Runs one spawned fiber on its dedicated stack until it yields or finishes.
+///
+/// The fiber blocks inside `yield_fiber` waiting for its joiner's next command,
+/// so a single OS thread is active at a time and the interleaving is
+/// deterministic. Shared program state is synchronised at every resume and
+/// yield, while the fiber's own Rust call stack preserves its locals.
+fn run_fiber_worker(
+    mut vm: Vm,
+    command_receiver: std::sync::mpsc::Receiver<FiberCommand>,
+    event_sender: std::sync::mpsc::Sender<FiberEvent>,
+    function: FunctionValue,
+    args: Vec<Value>,
+) {
+    let Ok(FiberCommand::Resume { snapshot, .. }) = command_receiver.recv() else {
+        return;
+    };
+    vm.apply_fiber_snapshot(snapshot);
+    vm.active_yield = Some(FiberYieldContext {
+        sender: event_sender.clone(),
+        receiver: command_receiver,
+    });
+    let result = vm.call_user_function(&function.name, &function, &args);
+    let snapshot = vm.fiber_event_snapshot();
+    let _ = event_sender.send(FiberEvent::Finished { result, snapshot });
 }
 
 impl Default for Vm {
@@ -5300,5 +5669,27 @@ classify({})
         assert_eq!(vm.max_call_depth, 7);
         assert_eq!(vm.max_iterations, 11);
         assert_eq!(vm.max_steps, 13);
+    }
+
+    #[test]
+    fn edge_a_fiber_handle_from_another_vm_is_refused() {
+        let source = "set f to fiber.spawn(to () give back 1 end)\n";
+        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+        let program = crate::parser::parse(tokens).expect("source parses");
+        let mut first = Vm::new();
+        first.run(&program).expect("the program spawns a fiber");
+        let handle = first.get_var("f").expect("f is bound to a fiber handle");
+        drop(first);
+
+        let mut second = Vm::new();
+        let error = second
+            .resume_fiber(vec![handle])
+            .expect_err("a handle from another VM must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("fiber.resume requires a fiber handle"),
+            "a foreign VM's handle must not resolve in this VM, got: {error}"
+        );
     }
 }
