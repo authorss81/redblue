@@ -6886,37 +6886,36 @@ pub fn take_requested_exit() -> Option<i32> {
     (code != NO_EXIT).then_some(code as i32)
 }
 
-/// Runs one blocking I/O task on a scheduler worker while the calling thread
-/// parks in the reactor event loop.
+/// Runs one blocking I/O task on a bounded persistent dedicated worker while
+/// the calling thread parks on the shared reactor event loop.
 ///
-/// The scheduler owns a small shared worker pool and submits the closure to it;
-/// [`crate::scheduler::Scheduler::run_io_batch`] then blocks the caller in
-/// [`crate::reactor::Reactor::park`] on a shared reactor's manual completion
-/// handle until the worker signals it. When the caller is already one of the
-/// scheduler's workers the task runs inline, so nested I/O cannot self-deadlock.
-/// If the scheduler or reactor cannot be created the closure runs directly,
-/// keeping the call total. WebAssembly has no threads and stays on the direct
-/// path.
+/// Calls reuse a fixed pool of dedicated workers capped at
+/// [`crate::scheduler::MAX_DEDICATED_IO_WORKERS`] threads split into reserved
+/// timed and no-timeout pools; additional calls queue for a slot instead of
+/// spawning an unbounded number of OS threads. Timed calls (`network.get` /
+/// `network.post`) can never be starved by blocked no-timeout calls
+/// (`files.read` on a FIFO or device file), and vice versa. The worker signals
+/// a manual reactor handle and [`crate::reactor::Reactor::park`] waits for it;
+/// `timeout` bounds both the queue wait and the reactor wait, while `None`
+/// preserves the blocking completion contract of `files.read` after a slot is
+/// acquired (its queue wait is still bounded by
+/// [`crate::scheduler::UNTIMED_IO_QUEUE_WAIT`]). If the reactor or its manual
+/// handle cannot be created the caller waits on the worker's result condition
+/// variable under the same timeout instead, and a worker dispatch failure runs
+/// the closure directly on this thread while retaining the slot permit, keeping
+/// the call total without exceeding the worker cap. Nested calls made from a
+/// dedicated worker execute inline so they cannot self-deadlock. WebAssembly
+/// has no threads and stays on the direct path.
 #[cfg(not(target_arch = "wasm32"))]
-fn run_blocking_io<T, F>(task: F) -> std::result::Result<T, crate::scheduler::TaskError>
+fn run_blocking_io<T, F>(
+    task: F,
+    timeout: Option<std::time::Duration>,
+) -> std::result::Result<T, crate::scheduler::TaskError>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    use std::sync::OnceLock;
-
-    use crate::scheduler::{Scheduler, SchedulerConfig};
-
-    static IO_SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
-    let scheduler = IO_SCHEDULER.get_or_init(|| Scheduler::new(SchedulerConfig::new(2, 64)).ok());
-    match scheduler {
-        Some(scheduler) => scheduler
-            .run_io_batch(vec![task])
-            .into_iter()
-            .next()
-            .unwrap_or(Err(crate::scheduler::TaskError::Cancelled)),
-        None => Ok(task()),
-    }
+    crate::scheduler::run_dedicated_io(task, timeout)
 }
 
 /// Reads `path` as text through the reactor-backed blocking I/O path.
@@ -6928,7 +6927,7 @@ fn read_file_through_reactor(path: &str) -> std::io::Result<String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let owned = path.to_string();
-        match run_blocking_io(move || crate::vfs::read_to_string(&owned)) {
+        match run_blocking_io(move || crate::vfs::read_to_string(&owned), None) {
             Ok(result) => result,
             Err(error) => Err(std::io::Error::other(error.to_string())),
         }
@@ -6942,6 +6941,13 @@ fn read_file_through_reactor(path: &str) -> std::io::Result<String> {
 /// two and a half minutes on Linux, and forever on a connection that is
 /// accepted and never answered.
 pub const NETWORK_TIMEOUT_SECS: u64 = 10;
+
+/// Extra time allowed for the dedicated blocking-I/O worker to report a
+/// completed request back through the reactor after the HTTP client's own
+/// `NETWORK_TIMEOUT_SECS` bound has elapsed. This keeps the reactor wait bounded
+/// too, so a lost completion signal becomes a clean `Error::Runtime` instead of
+/// an indefinite park.
+const NETWORK_COMPLETION_GRACE_SECS: u64 = 5;
 
 /// The connect timeout for the same two functions, so a host that drops
 /// packets is given up on before the whole-request timeout is reached.
@@ -7127,15 +7133,47 @@ fn network_refused(call: &str, span: Span) -> Error {
     )
 }
 
+/// Maps a blocking-I/O worker failure to a runtime error that names where the
+/// call actually stopped instead of blaming the HTTP request for a queue wait.
+#[cfg(not(target_arch = "wasm32"))]
+fn network_worker_error(call: &str, error: crate::scheduler::TaskError, span: Span) -> Error {
+    use crate::scheduler::TaskError;
+
+    match error {
+        TaskError::PoolBusy => Error::Runtime(
+            format!("network.{call} could not start: all blocking I/O worker slots are busy"),
+            span,
+        ),
+        TaskError::Timeout => Error::Runtime(
+            format!("network.{call} timed out waiting for the blocking I/O worker: {error}"),
+            span,
+        ),
+        other => Error::Runtime(format!("HTTP request failed: {}", other), span),
+    }
+}
+
+/// Test seam exposing the runtime's blocking-I/O worker error mapping so
+/// integration tests can pin the exact user-visible `Error::Runtime` wording
+/// without having to keep a real worker pool saturated for a network timeout.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub fn network_worker_error_for_test(
+    call: &str,
+    error: crate::scheduler::TaskError,
+    span: Span,
+) -> Error {
+    network_worker_error(call, error, span)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn network_get(url: &str, span: Span) -> Result<Value> {
     let owned = url.to_string();
-    match run_blocking_io(move || network_get_blocking(&owned, span)) {
+    let wait = Some(std::time::Duration::from_secs(
+        NETWORK_TIMEOUT_SECS.saturating_add(NETWORK_COMPLETION_GRACE_SECS),
+    ));
+    match run_blocking_io(move || network_get_blocking(&owned, span), wait) {
         Ok(result) => result,
-        Err(error) => Err(Error::Runtime(
-            format!("HTTP request failed: {}", error),
-            span,
-        )),
+        Err(error) => Err(network_worker_error("get", error, span)),
     }
 }
 
@@ -7159,12 +7197,15 @@ fn network_get(_url: &str, span: Span) -> Result<Value> {
 fn network_post(url: &str, data: &str, span: Span) -> Result<Value> {
     let owned_url = url.to_string();
     let owned_data = data.to_string();
-    match run_blocking_io(move || network_post_blocking(&owned_url, &owned_data, span)) {
+    let wait = Some(std::time::Duration::from_secs(
+        NETWORK_TIMEOUT_SECS.saturating_add(NETWORK_COMPLETION_GRACE_SECS),
+    ));
+    match run_blocking_io(
+        move || network_post_blocking(&owned_url, &owned_data, span),
+        wait,
+    ) {
         Ok(result) => result,
-        Err(error) => Err(Error::Runtime(
-            format!("HTTP request failed: {}", error),
-            span,
-        )),
+        Err(error) => Err(network_worker_error("post", error, span)),
     }
 }
 

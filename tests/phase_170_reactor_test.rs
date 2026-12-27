@@ -814,3 +814,59 @@ fn edge_max_duration_wait_events_clamps_deadline_and_wakes_on_timer() {
         "the clamped backend deadline must not delay the timer wakeup"
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn edge_network_worker_error_maps_pool_busy_and_timeout_to_runtime_with_span() {
+    use redblue::scheduler::TaskError;
+    use redblue::{Error, Span};
+
+    let span = Span::new(4, 7);
+    let check = |call: &str, error: TaskError, expected: &str| {
+        let mapped = redblue::network_worker_error_for_test(call, error, span);
+        match mapped {
+            Error::Runtime(message, actual_span) => {
+                assert_eq!(message, expected, "unexpected runtime error wording");
+                assert_eq!(actual_span, span, "the source span must be preserved");
+            }
+            other => panic!("expected Error::Runtime, got {other:?}"),
+        }
+    };
+
+    check(
+        "get",
+        TaskError::PoolBusy,
+        "network.get could not start: all blocking I/O worker slots are busy",
+    );
+    check(
+        "post",
+        TaskError::PoolBusy,
+        "network.post could not start: all blocking I/O worker slots are busy",
+    );
+    check(
+        "get",
+        TaskError::Timeout,
+        "network.get timed out waiting for the blocking I/O worker: task timed out waiting for completion",
+    );
+    check(
+        "post",
+        TaskError::Timeout,
+        "network.post timed out waiting for the blocking I/O worker: task timed out waiting for completion",
+    );
+    check(
+        "get",
+        TaskError::Cancelled,
+        "HTTP request failed: task was cancelled",
+    );
+    check(
+        "post",
+        TaskError::Panicked("boom".to_string()),
+        "HTTP request failed: task panicked: boom",
+    );
+
+    let busy = redblue::network_worker_error_for_test("get", TaskError::PoolBusy, span);
+    assert!(
+        !busy.message().contains("HTTP request failed"),
+        "a saturated worker pool must not be reported as an HTTP request failure"
+    );
+}

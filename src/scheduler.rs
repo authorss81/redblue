@@ -19,7 +19,7 @@ use std::ptr;
 use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, ThreadId};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::reactor::{Reactor, ReactorError, Token};
 
@@ -33,11 +33,145 @@ fn shared_io_reactor() -> Option<&'static Reactor> {
         .as_ref()
 }
 
+/// The maximum number of dedicated blocking-I/O worker threads that may run
+/// concurrently. Additional calls wait in a bounded queue that honours their
+/// timeout instead of spawning an unbounded number of OS threads.
+pub const MAX_DEDICATED_IO_WORKERS: usize = 16;
+
+/// Slots reserved for timed blocking-I/O calls such as `network.get` and
+/// `network.post`. No-timeout calls such as `files.read` cannot consume these,
+/// so blocked file readers can never turn timed network calls into queue
+/// failures.
+const MAX_TIMED_DEDICATED_IO_WORKERS: usize = 8;
+
+/// Slots reserved for no-timeout blocking-I/O calls such as `files.read`.
+const MAX_UNTIMED_DEDICATED_IO_WORKERS: usize =
+    MAX_DEDICATED_IO_WORKERS - MAX_TIMED_DEDICATED_IO_WORKERS;
+
+/// The longest a no-timeout blocking-I/O call waits for a free worker slot
+/// before returning [`TaskError::PoolBusy`].
+///
+/// A call that has acquired a slot still waits for its blocking syscall for as
+/// long as it takes (`files.read` keeps its blocking contract), but queueing
+/// cannot starve every later file read in the process forever when the untimed
+/// pool is saturated by stuck descriptors.
+pub const UNTIMED_IO_QUEUE_WAIT: Duration = Duration::from_secs(30);
+
+/// Bounds concurrent dedicated blocking-I/O worker threads.
+struct IoWorkerSemaphore {
+    capacity: usize,
+    available: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl IoWorkerSemaphore {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            available: Mutex::new(capacity),
+            ready: Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn acquire(self: &Arc<Self>, timeout: Option<Duration>) -> Option<IoWorkerPermit> {
+        let started = Instant::now();
+        let mut available = self
+            .available
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if *available > 0 {
+                *available -= 1;
+                return Some(IoWorkerPermit {
+                    semaphore: Arc::clone(self),
+                });
+            }
+            match timeout {
+                None => {
+                    available = self
+                        .ready
+                        .wait(available)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                Some(limit) => {
+                    let remaining = limit.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        return None;
+                    }
+                    let (next, result) = self
+                        .ready
+                        .wait_timeout(available, remaining)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    available = next;
+                    if result.timed_out() && *available == 0 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    fn release(&self) {
+        let mut available = self
+            .available
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *available = available.saturating_add(1).min(self.capacity);
+        self.ready.notify_one();
+    }
+}
+
+/// Releases one dedicated blocking-I/O worker slot when its thread exits.
+struct IoWorkerPermit {
+    semaphore: Arc<IoWorkerSemaphore>,
+}
+
+impl Drop for IoWorkerPermit {
+    fn drop(&mut self) {
+        self.semaphore.release();
+    }
+}
+
+static SHARED_TIMED_IO_SEMAPHORE: OnceLock<Arc<IoWorkerSemaphore>> = OnceLock::new();
+static SHARED_UNTIMED_IO_SEMAPHORE: OnceLock<Arc<IoWorkerSemaphore>> = OnceLock::new();
+
+fn shared_io_semaphore(
+    cell: &'static OnceLock<Arc<IoWorkerSemaphore>>,
+    capacity: usize,
+) -> Arc<IoWorkerSemaphore> {
+    Arc::clone(cell.get_or_init(|| Arc::new(IoWorkerSemaphore::new(capacity))))
+}
+
+fn shared_timed_io_semaphore() -> Arc<IoWorkerSemaphore> {
+    shared_io_semaphore(&SHARED_TIMED_IO_SEMAPHORE, MAX_TIMED_DEDICATED_IO_WORKERS)
+}
+
+fn shared_untimed_io_semaphore() -> Arc<IoWorkerSemaphore> {
+    shared_io_semaphore(
+        &SHARED_UNTIMED_IO_SEMAPHORE,
+        MAX_UNTIMED_DEDICATED_IO_WORKERS,
+    )
+}
+
+/// Returns the portion of `timeout` still left since `started`.
+fn timeout_remaining(started: Instant, timeout: Option<Duration>) -> Option<Duration> {
+    timeout.map(|limit| limit.saturating_sub(started.elapsed()))
+}
+
 /// The largest number of worker threads a scheduler accepts.
 pub const MAX_WORKERS: usize = 64;
 
 /// The default bounded capacity of each worker's local run queue.
 pub const DEFAULT_QUEUE_CAPACITY: usize = 256;
+
+/// How long [`Scheduler::run_io_batch`] waits for a reactor completion signal
+/// before returning [`TaskError::Timeout`] for tasks that have not finished.
+pub const DEFAULT_IO_BATCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The largest local queue capacity a scheduler or deque accepts.
 ///
@@ -224,6 +358,10 @@ pub enum TaskError {
     Panicked(String),
     /// The task was still queued when the scheduler was cancelled or shut down.
     Cancelled,
+    /// The caller's bounded wait elapsed before the task produced a result.
+    Timeout,
+    /// No blocking-I/O worker slot became free before the caller's timeout.
+    PoolBusy,
 }
 
 impl fmt::Display for TaskError {
@@ -231,6 +369,13 @@ impl fmt::Display for TaskError {
         match self {
             TaskError::Panicked(message) => write!(formatter, "task panicked: {message}"),
             TaskError::Cancelled => write!(formatter, "task was cancelled"),
+            TaskError::Timeout => write!(formatter, "task timed out waiting for completion"),
+            TaskError::PoolBusy => {
+                write!(
+                    formatter,
+                    "task timed out waiting for a free blocking I/O worker slot"
+                )
+            }
         }
     }
 }
@@ -948,6 +1093,32 @@ impl Scheduler {
         batch.take_results()
     }
 
+    /// Runs a batch on scheduler workers with an optional completion timeout.
+    ///
+    /// Callers from a worker thread are handled before this helper is reached.
+    /// Unfinished slots become [`TaskError::Timeout`] when the limit elapses.
+    fn run_batch_with_timeout<F, R>(
+        &self,
+        tasks: Vec<F>,
+        timeout: Option<Duration>,
+    ) -> Vec<TaskResult<R>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let total = tasks.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        let batch = Arc::new(TaskBatch::new(total, Arc::clone(&self.inner), None));
+        self.submit_batch(tasks, &batch);
+        if batch.wait_until_done_with_timeout(timeout) {
+            batch.take_results_with_missing(TaskError::Timeout)
+        } else {
+            batch.take_results()
+        }
+    }
+
     /// Runs a batch of blocking I/O tasks on scheduler workers and waits for
     /// their completion through the reactor event loop.
     ///
@@ -956,8 +1127,26 @@ impl Scheduler {
     /// process-wide [`Reactor`] for the manual completion handle signalled by
     /// the last finishing task. Results are returned in input order and a task
     /// panic is captured as [`TaskError::Panicked`] without losing the
-    /// completion signal.
+    /// completion signal. The wait is bounded by [`DEFAULT_IO_BATCH_TIMEOUT`]
+    /// so a stuck task yields [`TaskError::Timeout`] instead of parking the
+    /// caller forever.
     pub fn run_io_batch<F, R>(&self, tasks: Vec<F>) -> Vec<TaskResult<R>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.run_io_batch_with_timeout(tasks, Some(DEFAULT_IO_BATCH_TIMEOUT))
+    }
+
+    /// Like [`Scheduler::run_io_batch`] but with an explicit reactor wait
+    /// bound. `None` waits until the tasks complete; `Some(limit)` returns
+    /// [`TaskError::Timeout`] for every task that has not produced a result
+    /// when the limit elapses.
+    pub fn run_io_batch_with_timeout<F, R>(
+        &self,
+        tasks: Vec<F>,
+        timeout: Option<Duration>,
+    ) -> Vec<TaskResult<R>>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
@@ -966,7 +1155,8 @@ impl Scheduler {
             tasks,
             shared_io_reactor(),
             |reactor| reactor.manual(),
-            |reactor, token| reactor.park(token, None).map(|_| ()),
+            |reactor, token, limit| reactor.park(token, limit).map(|_| ()),
+            timeout,
         )
     }
 
@@ -976,12 +1166,13 @@ impl Scheduler {
         reactor: Option<&Reactor>,
         acquire_token: M,
         wait: W,
+        timeout: Option<Duration>,
     ) -> Vec<TaskResult<R>>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
         M: FnOnce(&Reactor) -> Result<Token, ReactorError>,
-        W: FnOnce(&Reactor, Token) -> Result<(), ReactorError>,
+        W: FnOnce(&Reactor, Token, Option<Duration>) -> Result<(), ReactorError>,
     {
         let total = tasks.len();
         if total == 0 {
@@ -996,12 +1187,15 @@ impl Scheduler {
             }
             return tasks.into_iter().map(execute_task).collect();
         }
+        let started = Instant::now();
         let Some(reactor) = reactor else {
-            return self.run_batch(tasks);
+            return self.run_batch_with_timeout(tasks, timeout_remaining(started, timeout));
         };
         let token = match acquire_token(reactor) {
             Ok(token) => token,
-            Err(_) => return self.run_batch(tasks),
+            Err(_) => {
+                return self.run_batch_with_timeout(tasks, timeout_remaining(started, timeout))
+            }
         };
         let handle = reactor.handle();
         let completion = Box::new(move || {
@@ -1013,15 +1207,32 @@ impl Scheduler {
             Some(completion),
         ));
         self.submit_batch(tasks, &batch);
-        if wait(reactor, token).is_err() {
-            // The reactor could not drive the completion wait, but the batch
-            // is already submitted; wait on the scheduler's condition variable
-            // so no task result is ever lost, then release the manual handle.
-            let _ = reactor.cancel(token);
-            let _ = reactor.park(token, Some(Duration::ZERO));
-            batch.wait_until_done();
+        match wait(reactor, token, timeout_remaining(started, timeout)) {
+            Ok(()) => batch.take_results(),
+            Err(ReactorError::Timeout) => {
+                if batch.is_done() {
+                    return batch.take_results();
+                }
+                // Release the manual handle and consume its terminal outcome
+                // so a completion arriving later cannot leak an outcome.
+                let _ = reactor.cancel(token);
+                let _ = reactor.park(token, Some(Duration::ZERO));
+                batch.take_results_with_missing(TaskError::Timeout)
+            }
+            Err(_) => {
+                // The reactor could not drive the completion wait, but the
+                // batch is already submitted; wait on the scheduler's condition
+                // variable under the same timeout so a stuck task still yields
+                // Timeout instead of parking the caller forever.
+                let _ = reactor.cancel(token);
+                let _ = reactor.park(token, Some(Duration::ZERO));
+                if batch.wait_until_done_with_timeout(timeout_remaining(started, timeout)) {
+                    batch.take_results_with_missing(TaskError::Timeout)
+                } else {
+                    batch.take_results()
+                }
+            }
         }
-        batch.take_results()
     }
 
     fn submit_batch<F, R>(&self, tasks: Vec<F>, batch: &Arc<TaskBatch<R>>)
@@ -1332,7 +1543,14 @@ impl<R> TaskBatch<R> {
     }
 
     fn wait_until_done(&self) {
+        let _ = self.wait_until_done_with_timeout(None);
+    }
+
+    /// Waits for completion or the optional limit. Returns `true` only when the
+    /// limit elapsed while tasks were still outstanding and workers alive.
+    fn wait_until_done_with_timeout(&self, timeout: Option<Duration>) -> bool {
         let _waiter = WaitCounter::new(&self.inner.batch_waiters);
+        let started = Instant::now();
         let mut sched_state = self
             .inner
             .state
@@ -1345,17 +1563,45 @@ impl<R> TaskBatch<R> {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remaining;
             if remaining == 0 || self.inner.live_workers.load(Ordering::Acquire) == 0 {
-                break;
+                return false;
             }
-            sched_state = self
-                .inner
-                .batch_progress
-                .wait(sched_state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match timeout {
+                None => {
+                    sched_state = self
+                        .inner
+                        .batch_progress
+                        .wait(sched_state)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                Some(limit) => {
+                    let left = limit.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return true;
+                    }
+                    let (next, _) = self
+                        .inner
+                        .batch_progress
+                        .wait_timeout(sched_state, left)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    sched_state = next;
+                }
+            }
         }
     }
 
+    fn is_done(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remaining
+            == 0
+    }
+
     fn take_results(&self) -> Vec<TaskResult<R>> {
+        self.take_results_with_missing(TaskError::Cancelled)
+    }
+
+    fn take_results_with_missing(&self, missing: TaskError) -> Vec<TaskResult<R>> {
         let mut state = self
             .state
             .lock()
@@ -1363,7 +1609,7 @@ impl<R> TaskBatch<R> {
         let results = std::mem::take(&mut state.results);
         results
             .into_iter()
-            .map(|slot| slot.unwrap_or(Err(TaskError::Cancelled)))
+            .map(|slot| slot.unwrap_or_else(|| Err(missing.clone())))
             .collect()
     }
 }
@@ -1419,6 +1665,397 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
     message
 }
 
+/// Removes a completed task result from its result slot, if present.
+fn take_result_slot<T>(slot: &(Mutex<Option<TaskResult<T>>>, Condvar)) -> Option<TaskResult<T>> {
+    slot.0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()
+}
+
+/// Waits on a dedicated worker's result condition variable, bounded by the
+/// optional timeout. Returns `None` only when a bound elapsed first.
+fn wait_for_result_slot<T>(
+    slot: &(Mutex<Option<TaskResult<T>>>, Condvar),
+    timeout: Option<Duration>,
+) -> Option<TaskResult<T>> {
+    let started = Instant::now();
+    let mut guard = slot
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if let Some(result) = guard.take() {
+            return Some(result);
+        }
+        match timeout {
+            None => {
+                guard = slot
+                    .1
+                    .wait(guard)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            Some(limit) => {
+                let remaining = limit.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return guard.take();
+                }
+                let (next, wait) = slot
+                    .1
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard = next;
+                if let Some(result) = guard.take() {
+                    return Some(result);
+                }
+                if wait.timed_out() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// A fixed-size pool of persistent blocking-I/O worker threads fed by one
+/// bounded-semaphore-guarded job queue. Workers are spawned once and reused so
+/// repeated calls such as `files.read` or `network.get` do not create and detach
+/// an OS thread per call while concurrency stays capped by the reserved
+/// semaphores.
+struct DedicatedIoPool {
+    queue: Mutex<VecDeque<Job>>,
+    ready: Condvar,
+    workers: AtomicUsize,
+}
+
+impl DedicatedIoPool {
+    fn new(capacity: usize) -> Arc<Self> {
+        let pool = Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            workers: AtomicUsize::new(0),
+        });
+        for index in 0..capacity {
+            let worker_pool = Arc::clone(&pool);
+            let name = format!("redblue-blocking-io-{index}");
+            if thread::Builder::new()
+                .name(name)
+                .spawn(move || worker_pool.worker_loop())
+                .is_ok()
+            {
+                pool.workers.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        pool
+    }
+
+    fn live_workers(&self) -> usize {
+        self.workers.load(Ordering::Acquire)
+    }
+
+    fn submit(&self, work: Job) -> std::io::Result<()> {
+        if self.live_workers() == 0 {
+            drop_without_unwinding(work);
+            return Err(std::io::Error::other(
+                "no dedicated blocking I/O worker threads are available",
+            ));
+        }
+        self.queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push_back(work);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let job = {
+                let mut queue = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                loop {
+                    if let Some(job) = queue.pop_front() {
+                        break job;
+                    }
+                    queue = self
+                        .ready
+                        .wait(queue)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+            };
+            let _worker_guard = DedicatedIoWorkerGuard::enter();
+            let _ = catch_unwind(AssertUnwindSafe(job));
+        }
+    }
+}
+
+thread_local! {
+    /// True while the current thread is executing a job from the dedicated
+    /// blocking-I/O pool, so a nested blocking call runs inline instead of
+    /// queueing behind (or waiting on a permit held by) its own worker.
+    static IN_DEDICATED_IO_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+struct DedicatedIoWorkerGuard {
+    previous: bool,
+}
+
+impl DedicatedIoWorkerGuard {
+    fn enter() -> Self {
+        let previous = IN_DEDICATED_IO_WORKER.with(|flag| flag.replace(true));
+        Self { previous }
+    }
+}
+
+impl Drop for DedicatedIoWorkerGuard {
+    fn drop(&mut self) {
+        IN_DEDICATED_IO_WORKER.with(|flag| flag.set(self.previous));
+    }
+}
+
+fn on_dedicated_io_worker() -> bool {
+    IN_DEDICATED_IO_WORKER.with(|flag| flag.get())
+}
+
+static SHARED_DEDICATED_IO_POOL: OnceLock<Arc<DedicatedIoPool>> = OnceLock::new();
+
+fn shared_dedicated_io_pool() -> Arc<DedicatedIoPool> {
+    Arc::clone(
+        SHARED_DEDICATED_IO_POOL.get_or_init(|| DedicatedIoPool::new(MAX_DEDICATED_IO_WORKERS)),
+    )
+}
+
+/// Submits one blocking-I/O job to the shared persistent worker pool.
+fn dispatch_dedicated_io_worker(
+    _name: &str,
+    work: Box<dyn FnOnce() + Send + 'static>,
+) -> std::io::Result<()> {
+    shared_dedicated_io_pool().submit(work)
+}
+
+/// Runs one blocking I/O task on a persistent dedicated worker thread while the
+/// calling thread parks on the shared reactor's manual completion handle.
+///
+/// Dedicated workers are capped by [`MAX_DEDICATED_IO_WORKERS`] across two
+/// reserved pools: timed calls (`network.get` / `network.post`) and no-timeout
+/// calls (`files.read`) each get a fixed budget, so blocked file readers can
+/// never starve timed network calls and vice versa. Calls beyond a pool's cap
+/// queue for a slot instead of spawning an unbounded number of OS threads; a
+/// timed call returns [`TaskError::PoolBusy`] when its timeout elapses while a
+/// no-timeout call waits at most [`UNTIMED_IO_QUEUE_WAIT`] for a slot and then
+/// returns [`TaskError::PoolBusy`], so a saturated untimed pool cannot hang every
+/// later file read in the process forever. The reactor wait keeps concurrent
+/// calls parallel rather than serialising them behind a fixed two-worker pool.
+/// A nested call made from a dedicated worker thread executes inline, so it
+/// cannot deadlock waiting for a permit its own caller holds.
+///
+/// `timeout` bounds both the queue wait and the completion wait: when the
+/// completion wait elapses the caller receives [`TaskError::Timeout`] and the
+/// manual handle is cancelled so a later completion signal cannot leak an
+/// outcome; `None` waits as long as the task does after obtaining a slot,
+/// preserving the blocking contract of calls such as `files.read`. A timed-out
+/// worker is left running but retains its slot permit until the task exits,
+/// keeping the live thread count bounded. If the reactor or its manual handle
+/// is unavailable the caller waits on the result condition variable under the
+/// same timeout, and a worker dispatch failure runs the task inline on this
+/// thread while keeping the slot permit until the inline call returns.
+pub(crate) fn run_dedicated_io<T, F>(task: F, timeout: Option<Duration>) -> TaskResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    run_dedicated_io_on_pools(
+        task,
+        timeout,
+        shared_timed_io_semaphore(),
+        shared_untimed_io_semaphore(),
+    )
+}
+
+/// Routes a call to its reserved worker pool: timed calls use the timed budget
+/// and no-timeout calls use the untimed budget, so neither can starve the
+/// other.
+fn run_dedicated_io_on_pools<T, F>(
+    task: F,
+    timeout: Option<Duration>,
+    timed: Arc<IoWorkerSemaphore>,
+    untimed: Arc<IoWorkerSemaphore>,
+) -> TaskResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let semaphore = match timeout {
+        Some(_) => timed,
+        None => untimed,
+    };
+    run_dedicated_io_with_semaphore(task, timeout, semaphore)
+}
+
+fn run_dedicated_io_with_semaphore<T, F>(
+    task: F,
+    timeout: Option<Duration>,
+    semaphore: Arc<IoWorkerSemaphore>,
+) -> TaskResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    run_dedicated_io_with(
+        task,
+        timeout,
+        semaphore,
+        shared_io_reactor(),
+        |reactor, token, limit| reactor.park(token, limit).map(|_| ()),
+        dispatch_dedicated_io_worker,
+    )
+}
+
+fn run_dedicated_io_with<T, F, W, S>(
+    task: F,
+    timeout: Option<Duration>,
+    semaphore: Arc<IoWorkerSemaphore>,
+    reactor: Option<&Reactor>,
+    wait: W,
+    dispatch_worker: S,
+) -> TaskResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    W: FnOnce(&Reactor, Token, Option<Duration>) -> Result<(), ReactorError>,
+    S: FnOnce(&str, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+{
+    let queue_wait = timeout.unwrap_or(UNTIMED_IO_QUEUE_WAIT);
+    run_dedicated_io_with_queue_wait(
+        task,
+        timeout,
+        queue_wait,
+        semaphore,
+        reactor,
+        wait,
+        dispatch_worker,
+    )
+}
+
+fn run_dedicated_io_with_queue_wait<T, F, W, S>(
+    task: F,
+    timeout: Option<Duration>,
+    queue_wait: Duration,
+    semaphore: Arc<IoWorkerSemaphore>,
+    reactor: Option<&Reactor>,
+    wait: W,
+    dispatch_worker: S,
+) -> TaskResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+    W: FnOnce(&Reactor, Token, Option<Duration>) -> Result<(), ReactorError>,
+    S: FnOnce(&str, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>,
+{
+    if on_dedicated_io_worker() {
+        return execute_task(task);
+    }
+    let started = Instant::now();
+    let Some(permit) = semaphore.acquire(Some(queue_wait)) else {
+        return Err(TaskError::PoolBusy);
+    };
+    let reactor_token =
+        reactor.and_then(|reactor| reactor.manual().ok().map(|token| (reactor, token)));
+    let task_slot = Arc::new(Mutex::new(Some(task)));
+    let permit_slot = Arc::new(Mutex::new(Some(permit)));
+    let result_slot: Arc<(Mutex<Option<TaskResult<T>>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+    let worker_signal = reactor_token.map(|(reactor, token)| (reactor.handle(), token));
+    let worker_task = Arc::clone(&task_slot);
+    let worker_permit = Arc::clone(&permit_slot);
+    let worker_result = Arc::clone(&result_slot);
+    let worker_work: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+        let _permit = worker_permit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let task = worker_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let result = match task {
+            Some(task) => execute_task(task),
+            None => Err(TaskError::Panicked(
+                "blocking I/O task was already taken".to_string(),
+            )),
+        };
+        {
+            let (lock, ready) = &*worker_result;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+            ready.notify_all();
+        }
+        if let Some((handle, token)) = worker_signal {
+            let _ = handle.signal(token);
+        }
+    });
+    if dispatch_worker("redblue-blocking-io", worker_work).is_err() {
+        // The dispatch failed and dropped the closure without running it, so
+        // the task is still in `task_slot` and the permit is still in
+        // `permit_slot`. Release the manual handle and run it inline on this
+        // thread, keeping the permit held until the inline call returns so a
+        // concurrent caller cannot acquire the slot and exceed the pool cap.
+        if let Some((reactor, token)) = reactor_token {
+            let _ = reactor.cancel(token);
+            let _ = reactor.park(token, Some(Duration::ZERO));
+        }
+        let inline_permit = permit_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let task = task_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let result = match task {
+            Some(task) => execute_task(task),
+            None => Err(TaskError::Cancelled),
+        };
+        drop(inline_permit);
+        return result;
+    }
+    // The worker reports its result before signalling the reactor, so on a
+    // successful park the result is already in the slot. A worker that outlives
+    // a timeout keeps running detached; its permit keeps the total live worker
+    // count bounded until the task exits.
+    match reactor_token {
+        Some((reactor, token)) => match wait(reactor, token, timeout_remaining(started, timeout)) {
+            Ok(()) => match take_result_slot(&result_slot) {
+                Some(result) => result,
+                None => Err(TaskError::Panicked(
+                    "the blocking I/O worker stopped before reporting a result".to_string(),
+                )),
+            },
+            Err(ReactorError::Timeout) => {
+                let completed = take_result_slot(&result_slot);
+                let _ = reactor.cancel(token);
+                let _ = reactor.park(token, Some(Duration::ZERO));
+                match completed.or_else(|| take_result_slot(&result_slot)) {
+                    Some(result) => result,
+                    None => Err(TaskError::Timeout),
+                }
+            }
+            Err(_) => {
+                let _ = reactor.cancel(token);
+                let _ = reactor.park(token, Some(Duration::ZERO));
+                match wait_for_result_slot(&result_slot, timeout_remaining(started, timeout)) {
+                    Some(result) => result,
+                    None => Err(TaskError::Timeout),
+                }
+            }
+        },
+        None => match wait_for_result_slot(&result_slot, timeout_remaining(started, timeout)) {
+            Some(result) => result,
+            None => Err(TaskError::Timeout),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1453,7 +2090,8 @@ mod tests {
             vec![|| 11, || 22],
             None,
             |_| Err(ReactorError::Unsupported),
-            |_, _| Err(ReactorError::Unsupported),
+            |_, _, _| Err(ReactorError::Unsupported),
+            None,
         );
         assert_eq!(
             results,
@@ -1471,7 +2109,8 @@ mod tests {
             vec![|| 3, || 4],
             Some(&reactor),
             |_| Err(ReactorError::TooManyHandles { max: 0 }),
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
+            None,
         );
         assert_eq!(
             results,
@@ -1492,12 +2131,13 @@ mod tests {
             }],
             Some(&reactor),
             |reactor| reactor.manual(),
-            |_, _| {
+            |_, _, _| {
                 Err(ReactorError::Io {
                     operation: "injected wait",
                     message: "simulated reactor wait failure".to_string(),
                 })
             },
+            None,
         );
         assert_eq!(
             results,
@@ -1505,6 +2145,847 @@ mod tests {
             "a failed reactor wait still returns every submitted task result"
         );
         scheduler.shutdown().expect("scheduler shuts down cleanly");
+    }
+
+    #[test]
+    fn edge_run_io_batch_timeout_bounds_unavailable_reactor_fallback() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::clone(&gate);
+        let scheduler = Scheduler::new(SchedulerConfig::new(2, 8)).expect("scheduler starts");
+        let started = std::time::Instant::now();
+        let results = scheduler.run_io_batch_with(
+            vec![move || {
+                let (lock, condvar) = &*release;
+                let mut open = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*open {
+                    open = condvar
+                        .wait(open)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                9
+            }],
+            None,
+            |_| Err(ReactorError::Unsupported),
+            |_, _, _| Err(ReactorError::Unsupported),
+            Some(Duration::from_millis(25)),
+        );
+        assert_eq!(
+            results,
+            vec![Err(TaskError::Timeout)],
+            "the unavailable-reactor fallback must honour the supplied timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the fallback wait must not park indefinitely: {:?}",
+            started.elapsed()
+        );
+        {
+            let (lock, condvar) = &*gate;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+        scheduler.shutdown().expect("scheduler shuts down cleanly");
+    }
+
+    #[test]
+    fn edge_run_io_batch_timeout_bounds_refused_token_fallback() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::clone(&gate);
+        let reactor = Reactor::new().expect("reactor starts");
+        let scheduler = Scheduler::new(SchedulerConfig::new(2, 8)).expect("scheduler starts");
+        let started = std::time::Instant::now();
+        let results = scheduler.run_io_batch_with(
+            vec![move || {
+                let (lock, condvar) = &*release;
+                let mut open = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*open {
+                    open = condvar
+                        .wait(open)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                10
+            }],
+            Some(&reactor),
+            |_| Err(ReactorError::TooManyHandles { max: 0 }),
+            |_, _, _| Ok(()),
+            Some(Duration::from_millis(25)),
+        );
+        assert_eq!(
+            results,
+            vec![Err(TaskError::Timeout)],
+            "the refused-token fallback must honour the supplied timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the refused-token fallback must not park indefinitely: {:?}",
+            started.elapsed()
+        );
+        {
+            let (lock, condvar) = &*gate;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+        scheduler.shutdown().expect("scheduler shuts down cleanly");
+    }
+
+    #[test]
+    fn edge_run_io_batch_timeout_bounds_reactor_wait_failure_fallback() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::clone(&gate);
+        let reactor = Reactor::new().expect("reactor starts");
+        let scheduler = Scheduler::new(SchedulerConfig::new(2, 8)).expect("scheduler starts");
+        let started = std::time::Instant::now();
+        let results = scheduler.run_io_batch_with(
+            vec![move || {
+                let (lock, condvar) = &*release;
+                let mut open = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*open {
+                    open = condvar
+                        .wait(open)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                11
+            }],
+            Some(&reactor),
+            |reactor| reactor.manual(),
+            |_, _, _| {
+                Err(ReactorError::Io {
+                    operation: "injected wait",
+                    message: "simulated reactor wait failure".to_string(),
+                })
+            },
+            Some(Duration::from_millis(25)),
+        );
+        assert_eq!(
+            results,
+            vec![Err(TaskError::Timeout)],
+            "the failed-wait fallback must honour the supplied timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the failed-wait fallback must not park indefinitely: {:?}",
+            started.elapsed()
+        );
+        {
+            let (lock, condvar) = &*gate;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+        scheduler.shutdown().expect("scheduler shuts down cleanly");
+    }
+
+    #[test]
+    fn edge_run_io_batch_times_out_without_parking_forever() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::clone(&gate);
+        let scheduler = Scheduler::new(SchedulerConfig::new(2, 8)).expect("scheduler starts");
+        let started = std::time::Instant::now();
+        let results = scheduler.run_io_batch_with_timeout(
+            vec![move || {
+                let (lock, condvar) = &*release;
+                let mut open = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*open {
+                    open = condvar
+                        .wait(open)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                9
+            }],
+            Some(Duration::from_millis(25)),
+        );
+        assert_eq!(
+            results,
+            vec![Err(TaskError::Timeout)],
+            "a task that outlives the reactor wait reports a clean timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the bounded reactor wait must not park indefinitely: {:?}",
+            started.elapsed()
+        );
+        {
+            let (lock, condvar) = &*gate;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+        scheduler.shutdown().expect("scheduler shuts down cleanly");
+    }
+
+    #[test]
+    fn edge_dedicated_io_calls_do_not_starve_behind_blocked_workers() {
+        let gate = Arc::new((Mutex::new((0usize, false)), Condvar::new()));
+        let mut callers = Vec::new();
+        for _ in 0..4 {
+            let release = Arc::clone(&gate);
+            callers.push(thread::spawn(move || {
+                run_dedicated_io(
+                    move || {
+                        let (lock, condvar) = &*release;
+                        let mut state =
+                            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state.0 += 1;
+                        condvar.notify_all();
+                        while !state.1 {
+                            state = condvar
+                                .wait(state)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                        42
+                    },
+                    Some(Duration::from_secs(5)),
+                )
+            }));
+        }
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while state.0 < 4 {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "all four dedicated I/O calls must start concurrently, only {} did",
+                    state.0
+                );
+                let (next, timeout) = condvar
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
+                assert!(
+                    !timeout.timed_out() || state.0 >= 4,
+                    "only {} of four dedicated I/O calls started before the deadline",
+                    state.0
+                );
+            }
+            state.1 = true;
+            condvar.notify_all();
+        }
+        for caller in callers {
+            assert_eq!(
+                caller.join().expect("caller thread joins"),
+                Ok(42),
+                "every concurrent blocking call completes on its own worker"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_dedicated_io_timeout_reports_clean_error() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::clone(&gate);
+        let started = std::time::Instant::now();
+        let result = run_dedicated_io(
+            move || {
+                let (lock, condvar) = &*release;
+                let mut open = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*open {
+                    open = condvar
+                        .wait(open)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                5
+            },
+            Some(Duration::from_millis(20)),
+        );
+        assert_eq!(
+            result,
+            Err(TaskError::Timeout),
+            "the dedicated I/O reactor wait returns a clean timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the bounded reactor wait must not park indefinitely: {:?}",
+            started.elapsed()
+        );
+        {
+            let (lock, condvar) = &*gate;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+    }
+
+    #[test]
+    fn edge_dedicated_io_worker_cap_queues_and_honours_timeout() {
+        let semaphore = Arc::new(IoWorkerSemaphore::new(1));
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let release = Arc::clone(&gate);
+        let first_semaphore = Arc::clone(&semaphore);
+        let first = thread::spawn(move || {
+            run_dedicated_io_with_semaphore(
+                move || {
+                    let (lock, condvar) = &*release;
+                    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.0 = true;
+                    condvar.notify_all();
+                    while !state.1 {
+                        state = condvar
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    42
+                },
+                Some(Duration::from_secs(5)),
+                first_semaphore,
+            )
+        });
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !state.0 {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, _) = condvar
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
+            }
+            assert!(
+                state.0,
+                "the first dedicated worker must start and hold the only slot"
+            );
+        }
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_flag = Arc::clone(&ran);
+        let queued_started = std::time::Instant::now();
+        let queued = run_dedicated_io_with_semaphore(
+            move || {
+                ran_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                7
+            },
+            Some(Duration::from_millis(25)),
+            Arc::clone(&semaphore),
+        );
+        let queued_elapsed = queued_started.elapsed();
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.1 = true;
+            condvar.notify_all();
+        }
+        assert_eq!(
+            queued,
+            Err(TaskError::PoolBusy),
+            "a queued dedicated call must report a busy pool cleanly instead of spawning past the cap"
+        );
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "a queued call that times out before acquiring a slot must not run"
+        );
+        assert!(
+            queued_elapsed < Duration::from_secs(2),
+            "the queued timeout must be bounded: {:?}",
+            queued_elapsed
+        );
+        assert_eq!(
+            first.join().expect("first caller joins"),
+            Ok(42),
+            "the first dedicated worker completes once released"
+        );
+        let third = run_dedicated_io_with_semaphore(|| 9, Some(Duration::from_secs(1)), semaphore);
+        assert_eq!(
+            third,
+            Ok(9),
+            "a slot released by a finished worker can be reused"
+        );
+    }
+
+    #[test]
+    fn edge_dedicated_io_reserves_timed_and_untimed_worker_pools() {
+        let timed = shared_timed_io_semaphore();
+        let untimed = shared_untimed_io_semaphore();
+        assert!(
+            !Arc::ptr_eq(&timed, &untimed),
+            "timed network calls and no-timeout files.read calls must not share one worker pool"
+        );
+        let timed_capacity = timed.capacity();
+        let untimed_capacity = untimed.capacity();
+        assert_eq!(timed_capacity, MAX_TIMED_DEDICATED_IO_WORKERS);
+        assert_eq!(untimed_capacity, MAX_UNTIMED_DEDICATED_IO_WORKERS);
+        assert!(
+            timed_capacity > 0,
+            "the timed worker pool must reserve at least one slot"
+        );
+        assert!(
+            untimed_capacity > 0,
+            "the untimed worker pool must reserve at least one slot"
+        );
+        assert_eq!(
+            timed_capacity + untimed_capacity,
+            MAX_DEDICATED_IO_WORKERS,
+            "the two reserved pools must stay within the process-wide worker cap"
+        );
+    }
+
+    #[test]
+    fn edge_dedicated_io_pools_isolate_blocked_untimed_and_timed_calls() {
+        let timed = Arc::new(IoWorkerSemaphore::new(1));
+        let untimed = Arc::new(IoWorkerSemaphore::new(1));
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let release_untimed = Arc::clone(&gate);
+        let untimed_pool = Arc::clone(&untimed);
+        let blocked_untimed = thread::spawn(move || {
+            run_dedicated_io_on_pools(
+                move || {
+                    let (lock, condvar) = &*release_untimed;
+                    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.0 = true;
+                    condvar.notify_all();
+                    while !state.1 {
+                        state = condvar
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    31
+                },
+                None,
+                Arc::new(IoWorkerSemaphore::new(1)),
+                untimed_pool,
+            )
+        });
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !state.0 {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "the blocked untimed worker must start before the deadline"
+                );
+                let (next, _) = condvar
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
+            }
+        }
+        let timed_result = run_dedicated_io_on_pools(
+            || 32,
+            Some(Duration::from_millis(200)),
+            Arc::clone(&timed),
+            Arc::clone(&untimed),
+        );
+        assert_eq!(
+            timed_result,
+            Ok(32),
+            "a blocked untimed worker must not occupy the reserved timed pool"
+        );
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.1 = true;
+            condvar.notify_all();
+        }
+        assert_eq!(
+            blocked_untimed.join().expect("untimed caller joins"),
+            Ok(31),
+            "the untimed worker completes once released"
+        );
+
+        let timed_gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let release_timed = Arc::clone(&timed_gate);
+        let timed_pool = Arc::clone(&timed);
+        let blocked_timed = thread::spawn(move || {
+            run_dedicated_io_on_pools(
+                move || {
+                    let (lock, condvar) = &*release_timed;
+                    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.0 = true;
+                    condvar.notify_all();
+                    while !state.1 {
+                        state = condvar
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    33
+                },
+                Some(Duration::from_secs(5)),
+                timed_pool,
+                Arc::new(IoWorkerSemaphore::new(1)),
+            )
+        });
+        {
+            let (lock, condvar) = &*timed_gate;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !state.0 {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "the blocked timed worker must start before the deadline"
+                );
+                let (next, _) = condvar
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
+            }
+        }
+        let untimed_result = run_dedicated_io_on_pools(
+            || 34,
+            None,
+            Arc::new(IoWorkerSemaphore::new(1)),
+            Arc::clone(&untimed),
+        );
+        assert_eq!(
+            untimed_result,
+            Ok(34),
+            "a blocked timed worker must not occupy the reserved untimed pool"
+        );
+        {
+            let (lock, condvar) = &*timed_gate;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.1 = true;
+            condvar.notify_all();
+        }
+        assert_eq!(
+            blocked_timed.join().expect("timed caller joins"),
+            Ok(33),
+            "the timed worker completes once released"
+        );
+    }
+
+    #[test]
+    fn edge_dedicated_io_falls_back_when_reactor_is_unavailable() {
+        let semaphore = Arc::new(IoWorkerSemaphore::new(1));
+        let result = run_dedicated_io_with(
+            || 17,
+            Some(Duration::from_secs(2)),
+            semaphore,
+            None,
+            |_, _, _| Err(ReactorError::Unsupported),
+            dispatch_dedicated_io_worker,
+        );
+        assert_eq!(
+            result,
+            Ok(17),
+            "a missing reactor must fall back to the result condition variable and still return the result"
+        );
+    }
+
+    #[test]
+    fn edge_dedicated_io_falls_back_when_reactor_wait_fails() {
+        let reactor = Reactor::new().expect("reactor starts");
+        let semaphore = Arc::new(IoWorkerSemaphore::new(1));
+        let result = run_dedicated_io_with(
+            || 19,
+            Some(Duration::from_secs(2)),
+            semaphore,
+            Some(&reactor),
+            |_, _, _| {
+                Err(ReactorError::Io {
+                    operation: "injected wait",
+                    message: "simulated reactor wait failure".to_string(),
+                })
+            },
+            dispatch_dedicated_io_worker,
+        );
+        assert_eq!(
+            result,
+            Ok(19),
+            "a failed reactor wait must fall back to the result condition variable and still return the result"
+        );
+    }
+
+    #[test]
+    fn edge_dedicated_io_falls_back_when_reactor_wait_is_cancelled() {
+        let reactor = Reactor::new().expect("reactor starts");
+        let semaphore = Arc::new(IoWorkerSemaphore::new(1));
+        let result = run_dedicated_io_with(
+            || 21,
+            Some(Duration::from_secs(2)),
+            semaphore,
+            Some(&reactor),
+            |_, _, _| Err(ReactorError::Cancelled),
+            dispatch_dedicated_io_worker,
+        );
+        assert_eq!(
+            result,
+            Ok(21),
+            "a cancelled reactor wait must fall back to the result condition variable and still return the result"
+        );
+    }
+
+    #[test]
+    fn edge_dedicated_io_timeout_bounds_unavailable_reactor_fallback() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::clone(&gate);
+        let semaphore = Arc::new(IoWorkerSemaphore::new(1));
+        let started = std::time::Instant::now();
+        let result = run_dedicated_io_with(
+            move || {
+                let (lock, condvar) = &*release;
+                let mut open = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*open {
+                    open = condvar
+                        .wait(open)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                25
+            },
+            Some(Duration::from_millis(25)),
+            semaphore,
+            None,
+            |_, _, _| Err(ReactorError::Unsupported),
+            dispatch_dedicated_io_worker,
+        );
+        assert_eq!(
+            result,
+            Err(TaskError::Timeout),
+            "the unavailable-reactor fallback must honour the supplied timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the unavailable-reactor fallback must not park indefinitely: {:?}",
+            started.elapsed()
+        );
+        {
+            let (lock, condvar) = &*gate;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+    }
+
+    #[test]
+    fn edge_dedicated_io_timeout_bounds_failed_reactor_wait_fallback() {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::clone(&gate);
+        let reactor = Reactor::new().expect("reactor starts");
+        let semaphore = Arc::new(IoWorkerSemaphore::new(1));
+        let started = std::time::Instant::now();
+        let result = run_dedicated_io_with(
+            move || {
+                let (lock, condvar) = &*release;
+                let mut open = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                while !*open {
+                    open = condvar
+                        .wait(open)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                }
+                27
+            },
+            Some(Duration::from_millis(25)),
+            semaphore,
+            Some(&reactor),
+            |_, _, _| {
+                Err(ReactorError::Io {
+                    operation: "injected wait",
+                    message: "simulated reactor wait failure".to_string(),
+                })
+            },
+            dispatch_dedicated_io_worker,
+        );
+        assert_eq!(
+            result,
+            Err(TaskError::Timeout),
+            "the failed-wait fallback must honour the supplied timeout"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the failed-wait fallback must not park indefinitely: {:?}",
+            started.elapsed()
+        );
+        {
+            let (lock, condvar) = &*gate;
+            *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+            condvar.notify_all();
+        }
+    }
+
+    #[test]
+    fn edge_dedicated_io_runs_inline_when_worker_spawn_fails() {
+        let reactor = Reactor::new().expect("reactor starts");
+        let semaphore = Arc::new(IoWorkerSemaphore::new(1));
+        let queued_semaphore = Arc::clone(&semaphore);
+        let result = run_dedicated_io_with(
+            move || {
+                let other_semaphore = Arc::clone(&queued_semaphore);
+                let concurrent = thread::spawn(move || {
+                    run_dedicated_io_with(
+                        || 99,
+                        Some(Duration::from_millis(50)),
+                        other_semaphore,
+                        None,
+                        |_, _, _| Ok(()),
+                        dispatch_dedicated_io_worker,
+                    )
+                });
+                let concurrent = concurrent.join().expect("concurrent caller joins");
+                assert_eq!(
+                    concurrent,
+                    Err(TaskError::PoolBusy),
+                    "the permit must stay held while the inline task runs so the pool cap still holds"
+                );
+                23
+            },
+            Some(Duration::from_secs(2)),
+            Arc::clone(&semaphore),
+            Some(&reactor),
+            |_, _, _| Ok(()),
+            |_, work| {
+                drop(work);
+                Err(std::io::Error::other("simulated spawn failure"))
+            },
+        );
+        assert_eq!(
+            result,
+            Ok(23),
+            "a thread spawn failure must run the task inline and return its result"
+        );
+        let next = run_dedicated_io_with(
+            || 24,
+            Some(Duration::from_millis(200)),
+            semaphore,
+            None,
+            |_, _, _| Ok(()),
+            dispatch_dedicated_io_worker,
+        );
+        assert_eq!(
+            next,
+            Ok(24),
+            "a failed spawn must release its worker slot for later calls"
+        );
+    }
+
+    #[test]
+    fn edge_dedicated_io_untimed_queue_wait_is_bounded_and_reports_pool_busy() {
+        let semaphore = Arc::new(IoWorkerSemaphore::new(1));
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let release = Arc::clone(&gate);
+        let first_semaphore = Arc::clone(&semaphore);
+        let first = thread::spawn(move || {
+            run_dedicated_io_with_queue_wait(
+                move || {
+                    let (lock, condvar) = &*release;
+                    let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.0 = true;
+                    condvar.notify_all();
+                    while !state.1 {
+                        state = condvar
+                            .wait(state)
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    }
+                    41
+                },
+                None,
+                UNTIMED_IO_QUEUE_WAIT,
+                first_semaphore,
+                None,
+                |_, _, _| Ok(()),
+                dispatch_dedicated_io_worker,
+            )
+        });
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !state.0 {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "the blocking untimed worker must acquire the only slot before the deadline"
+                );
+                let (next, _) = condvar
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next;
+            }
+        }
+        let queued_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let queued_flag = Arc::clone(&queued_ran);
+        let started = std::time::Instant::now();
+        let queued = run_dedicated_io_with_queue_wait(
+            move || {
+                queued_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                42
+            },
+            None,
+            Duration::from_millis(25),
+            Arc::clone(&semaphore),
+            None,
+            |_, _, _| Ok(()),
+            dispatch_dedicated_io_worker,
+        );
+        let elapsed = started.elapsed();
+        {
+            let (lock, condvar) = &*gate;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.1 = true;
+            condvar.notify_all();
+        }
+        assert_eq!(
+            queued,
+            Err(TaskError::PoolBusy),
+            "a queued no-timeout call must return PoolBusy when its bounded queue wait elapses"
+        );
+        assert!(
+            !queued_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "a queued untimed call that times out before acquiring a slot must not run"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the untimed queue wait bound must return promptly instead of hanging: {elapsed:?}"
+        );
+        assert!(
+            UNTIMED_IO_QUEUE_WAIT > Duration::ZERO
+                && UNTIMED_IO_QUEUE_WAIT <= Duration::from_secs(60),
+            "the untimed queue wait must be a finite, documented cap"
+        );
+        assert_eq!(
+            first.join().expect("blocked untimed caller joins"),
+            Ok(41),
+            "the blocking untimed call still completes once released"
+        );
+    }
+
+    #[test]
+    fn edge_dedicated_io_reuses_persistent_workers_without_thread_churn() {
+        let mut thread_ids = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let id = run_dedicated_io(|| thread::current().id(), Some(Duration::from_secs(5)))
+                .expect("dedicated call completes");
+            thread_ids.insert(id);
+        }
+        assert!(
+            thread_ids.len() <= MAX_DEDICATED_IO_WORKERS,
+            "dedicated I/O must run on a bounded pool, saw {} distinct threads",
+            thread_ids.len()
+        );
+        assert!(
+            thread_ids.len() < 32,
+            "dedicated I/O must reuse persistent workers instead of spawning one thread per call, saw {} distinct threads",
+            thread_ids.len()
+        );
+    }
+
+    #[test]
+    fn edge_dedicated_io_nested_call_on_worker_runs_inline() {
+        let semaphore = Arc::new(IoWorkerSemaphore::new(1));
+        let inner_semaphore = Arc::clone(&semaphore);
+        let result = run_dedicated_io_with_semaphore(
+            move || {
+                let outer_thread = thread::current().id();
+                let inner = run_dedicated_io_with_semaphore(
+                    move || (thread::current().id(), 77),
+                    Some(Duration::from_millis(200)),
+                    Arc::clone(&inner_semaphore),
+                );
+                let (inner_thread, value) = inner.expect("nested call succeeds inline");
+                assert_eq!(
+                    inner_thread, outer_thread,
+                    "a nested blocking call on a dedicated worker must run inline on the same thread"
+                );
+                value
+            },
+            Some(Duration::from_secs(2)),
+            semaphore,
+        );
+        assert_eq!(
+            result,
+            Ok(77),
+            "a nested blocking call must not self-deadlock waiting for its own permit"
+        );
     }
 
     #[test]

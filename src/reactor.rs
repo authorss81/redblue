@@ -683,15 +683,20 @@ impl Reactor {
     /// Waits until at least one handle fires, or `timeout` elapses.
     ///
     /// Outcomes are returned in ascending token order and consumed. A ready,
-    /// cancelled, or closed outcome whose token currently has a thread parked
-    /// in [`Reactor::park`] is left for that waiter, so mixed `park` and
-    /// `wait_events` use never steals an event. Otherwise a cancellation is
-    /// reported as [`ReactorEvent::Cancelled`] so a scheduler-driven loop sees
-    /// it immediately even when no waiter was parked, and an externally closed
-    /// descriptor returns [`ReactorError::ClosedHandle`]. An empty vector means
-    /// the timeout elapsed without any event. This is the entry point a
-    /// scheduler loop can call to turn reactor readiness into wakeups for the
-    /// waiters that registered the handles.
+    /// cancelled, or closed outcome whose token already has a thread parked in
+    /// [`Reactor::park`] when this call inspects the outcome map is left for
+    /// that waiter, so mixed `park` and `wait_events` do not steal an event
+    /// from an active waiter. The guarantee applies only while a waiter is
+    /// already parked: a handle completed before its owner enters `park` has an
+    /// unclaimed outcome that this method may consume, as can a direct caller
+    /// using a mix of `wait_events` and `park` without coordinating the two.
+    /// Otherwise a cancellation is reported as [`ReactorEvent::Cancelled`] so a
+    /// scheduler-driven loop sees it immediately even when no waiter was
+    /// parked, and an externally closed descriptor returns
+    /// [`ReactorError::ClosedHandle`]. An empty vector means the timeout
+    /// elapsed without any event. This is the entry point a scheduler loop can
+    /// call to turn reactor readiness into wakeups for the waiters that
+    /// registered the handles.
     pub fn wait_events(
         &self,
         timeout: Option<Duration>,
