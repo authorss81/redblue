@@ -5668,7 +5668,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            crate::vfs::read_to_string(path)
+            read_file_through_reactor(path)
                 .map(Value::Text)
                 .map(Some)
                 .map_err(|e| Error::Io(format!("Failed to read '{}': {}", path, e)))
@@ -6886,6 +6886,55 @@ pub fn take_requested_exit() -> Option<i32> {
     (code != NO_EXIT).then_some(code as i32)
 }
 
+/// Runs one blocking I/O task on a scheduler worker while the calling thread
+/// parks in the reactor event loop.
+///
+/// The scheduler owns a small shared worker pool and submits the closure to it;
+/// [`crate::scheduler::Scheduler::run_io_batch`] then blocks the caller in
+/// [`crate::reactor::Reactor::park`] on a shared reactor's manual completion
+/// handle until the worker signals it. When the caller is already one of the
+/// scheduler's workers the task runs inline, so nested I/O cannot self-deadlock.
+/// If the scheduler or reactor cannot be created the closure runs directly,
+/// keeping the call total. WebAssembly has no threads and stays on the direct
+/// path.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_blocking_io<T, F>(task: F) -> std::result::Result<T, crate::scheduler::TaskError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    use std::sync::OnceLock;
+
+    use crate::scheduler::{Scheduler, SchedulerConfig};
+
+    static IO_SCHEDULER: OnceLock<Option<Scheduler>> = OnceLock::new();
+    let scheduler = IO_SCHEDULER.get_or_init(|| Scheduler::new(SchedulerConfig::new(2, 64)).ok());
+    match scheduler {
+        Some(scheduler) => scheduler
+            .run_io_batch(vec![task])
+            .into_iter()
+            .next()
+            .unwrap_or(Err(crate::scheduler::TaskError::Cancelled)),
+        None => Ok(task()),
+    }
+}
+
+/// Reads `path` as text through the reactor-backed blocking I/O path.
+fn read_file_through_reactor(path: &str) -> std::io::Result<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::vfs::read_to_string(path)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let owned = path.to_string();
+        match run_blocking_io(move || crate::vfs::read_to_string(&owned)) {
+            Ok(result) => result,
+            Err(error) => Err(std::io::Error::other(error.to_string())),
+        }
+    }
+}
+
 /// The whole-request timeout for `network.get` and `network.post`: connect,
 /// send, headers and body read together. It is here because
 /// `reqwest::blocking::Client::new()` has no timeout of its own, and a client
@@ -7080,6 +7129,18 @@ fn network_refused(call: &str, span: Span) -> Error {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn network_get(url: &str, span: Span) -> Result<Value> {
+    let owned = url.to_string();
+    match run_blocking_io(move || network_get_blocking(&owned, span)) {
+        Ok(result) => result,
+        Err(error) => Err(Error::Runtime(
+            format!("HTTP request failed: {}", error),
+            span,
+        )),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn network_get_blocking(url: &str, span: Span) -> Result<Value> {
     let client = network_client(span)?;
     let response = client
         .get(url)
@@ -7096,6 +7157,19 @@ fn network_get(_url: &str, span: Span) -> Result<Value> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn network_post(url: &str, data: &str, span: Span) -> Result<Value> {
+    let owned_url = url.to_string();
+    let owned_data = data.to_string();
+    match run_blocking_io(move || network_post_blocking(&owned_url, &owned_data, span)) {
+        Ok(result) => result,
+        Err(error) => Err(Error::Runtime(
+            format!("HTTP request failed: {}", error),
+            span,
+        )),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn network_post_blocking(url: &str, data: &str, span: Span) -> Result<Value> {
     let client = network_client(span)?;
     let response = client
         .post(url)

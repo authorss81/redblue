@@ -17,8 +17,21 @@ use std::marker::PhantomData;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle, ThreadId};
+use std::time::Duration;
+
+use crate::reactor::{Reactor, ReactorError, Token};
+
+/// One process-wide reactor drives every blocking-I/O completion wait, so
+/// repeated calls do not create and destroy a backend descriptor each time.
+static SHARED_IO_REACTOR: OnceLock<Option<Reactor>> = OnceLock::new();
+
+fn shared_io_reactor() -> Option<&'static Reactor> {
+    SHARED_IO_REACTOR
+        .get_or_init(|| Reactor::new().ok())
+        .as_ref()
+}
 
 /// The largest number of worker threads a scheduler accepts.
 pub const MAX_WORKERS: usize = 64;
@@ -929,12 +942,98 @@ impl Scheduler {
             }
             return tasks.into_iter().map(execute_task).collect();
         }
-        let batch = Arc::new(TaskBatch::new(total, Arc::clone(&self.inner)));
+        let batch = Arc::new(TaskBatch::new(total, Arc::clone(&self.inner), None));
+        self.submit_batch(tasks, &batch);
+        batch.wait_until_done();
+        batch.take_results()
+    }
+
+    /// Runs a batch of blocking I/O tasks on scheduler workers and waits for
+    /// their completion through the reactor event loop.
+    ///
+    /// Each closure runs on a worker thread so the blocking syscall never
+    /// occupies the caller, while the calling thread parks on the shared
+    /// process-wide [`Reactor`] for the manual completion handle signalled by
+    /// the last finishing task. Results are returned in input order and a task
+    /// panic is captured as [`TaskError::Panicked`] without losing the
+    /// completion signal.
+    pub fn run_io_batch<F, R>(&self, tasks: Vec<F>) -> Vec<TaskResult<R>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.run_io_batch_with(
+            tasks,
+            shared_io_reactor(),
+            |reactor| reactor.manual(),
+            |reactor, token| reactor.park(token, None).map(|_| ()),
+        )
+    }
+
+    fn run_io_batch_with<F, R, M, W>(
+        &self,
+        tasks: Vec<F>,
+        reactor: Option<&Reactor>,
+        acquire_token: M,
+        wait: W,
+    ) -> Vec<TaskResult<R>>
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+        M: FnOnce(&Reactor) -> Result<Token, ReactorError>,
+        W: FnOnce(&Reactor, Token) -> Result<(), ReactorError>,
+    {
+        let total = tasks.len();
+        if total == 0 {
+            return Vec::new();
+        }
+        if self.worker_ids.contains(&thread::current().id()) {
+            if self.inner.is_closed() {
+                for task in tasks {
+                    drop_without_unwinding(task);
+                }
+                return (0..total).map(|_| Err(TaskError::Cancelled)).collect();
+            }
+            return tasks.into_iter().map(execute_task).collect();
+        }
+        let Some(reactor) = reactor else {
+            return self.run_batch(tasks);
+        };
+        let token = match acquire_token(reactor) {
+            Ok(token) => token,
+            Err(_) => return self.run_batch(tasks),
+        };
+        let handle = reactor.handle();
+        let completion = Box::new(move || {
+            let _ = handle.signal(token);
+        });
+        let batch = Arc::new(TaskBatch::new(
+            total,
+            Arc::clone(&self.inner),
+            Some(completion),
+        ));
+        self.submit_batch(tasks, &batch);
+        if wait(reactor, token).is_err() {
+            // The reactor could not drive the completion wait, but the batch
+            // is already submitted; wait on the scheduler's condition variable
+            // so no task result is ever lost, then release the manual handle.
+            let _ = reactor.cancel(token);
+            let _ = reactor.park(token, Some(Duration::ZERO));
+            batch.wait_until_done();
+        }
+        batch.take_results()
+    }
+
+    fn submit_batch<F, R>(&self, tasks: Vec<F>, batch: &Arc<TaskBatch<R>>)
+    where
+        F: FnOnce() -> R + Send + 'static,
+        R: Send + 'static,
+    {
         let mut jobs: VecDeque<Job> = tasks
             .into_iter()
             .enumerate()
             .map(|(index, task)| {
-                let guard = CompletionGuard::new(Arc::clone(&batch), index);
+                let guard = CompletionGuard::new(Arc::clone(batch), index);
                 Box::new(move || {
                     let result = execute_task(task);
                     guard.complete(result);
@@ -964,8 +1063,6 @@ impl Scheduler {
                 }
             }
         }
-        batch.wait_until_done();
-        batch.take_results()
     }
 
     /// Cancels queued work, joins every worker, and drops any remaining queued
@@ -1174,21 +1271,28 @@ struct BatchState<R> {
 struct TaskBatch<R> {
     state: Mutex<BatchState<R>>,
     inner: Arc<SchedulerInner>,
+    on_complete: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl<R> TaskBatch<R> {
-    fn new(total: usize, inner: Arc<SchedulerInner>) -> Self {
+    fn new(
+        total: usize,
+        inner: Arc<SchedulerInner>,
+        on_complete: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
         Self {
             state: Mutex::new(BatchState {
                 results: (0..total).map(|_| None).collect(),
                 remaining: total,
             }),
             inner,
+            on_complete: Mutex::new(on_complete),
         }
     }
 
     fn complete(&self, index: usize, result: TaskResult<R>) {
         let mut updated = false;
+        let mut finished = false;
         {
             let mut state = self
                 .state
@@ -1199,18 +1303,31 @@ impl<R> TaskBatch<R> {
                     *slot = Some(result);
                     state.remaining = state.remaining.saturating_sub(1);
                     updated = true;
+                    finished = state.remaining == 0;
                 }
             }
         }
         if updated {
             // Synchronise with waiters through the scheduler state mutex so a
             // completion cannot be lost between a waiter's check and its park.
-            let _sched = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.inner.batch_progress.notify_all();
+            {
+                let _sched = self
+                    .inner
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.inner.batch_progress.notify_all();
+            }
+            if finished {
+                let callback = self
+                    .on_complete
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                if let Some(callback) = callback {
+                    callback();
+                }
+            }
         }
     }
 
@@ -1327,6 +1444,67 @@ mod tests {
         assert_eq!(deque.steal(), Some(10), "thieves take the oldest value");
         assert_eq!(deque.pop(), Some(20), "the owner takes the newest value");
         assert_eq!(deque.pop(), None);
+    }
+
+    #[test]
+    fn edge_run_io_batch_falls_back_when_reactor_is_unavailable() {
+        let scheduler = Scheduler::new(SchedulerConfig::new(2, 8)).expect("scheduler starts");
+        let results = scheduler.run_io_batch_with(
+            vec![|| 11, || 22],
+            None,
+            |_| Err(ReactorError::Unsupported),
+            |_, _| Err(ReactorError::Unsupported),
+        );
+        assert_eq!(
+            results,
+            vec![Ok(11), Ok(22)],
+            "a missing reactor falls back to the scheduler batch path"
+        );
+        scheduler.shutdown().expect("scheduler shuts down cleanly");
+    }
+
+    #[test]
+    fn edge_run_io_batch_falls_back_when_manual_token_is_refused() {
+        let reactor = Reactor::new().expect("reactor starts");
+        let scheduler = Scheduler::new(SchedulerConfig::new(2, 8)).expect("scheduler starts");
+        let results = scheduler.run_io_batch_with(
+            vec![|| 3, || 4],
+            Some(&reactor),
+            |_| Err(ReactorError::TooManyHandles { max: 0 }),
+            |_, _| Ok(()),
+        );
+        assert_eq!(
+            results,
+            vec![Ok(3), Ok(4)],
+            "a refused manual handle falls back without losing task results"
+        );
+        scheduler.shutdown().expect("scheduler shuts down cleanly");
+    }
+
+    #[test]
+    fn edge_run_io_batch_falls_back_when_reactor_wait_fails() {
+        let reactor = Reactor::new().expect("reactor starts");
+        let scheduler = Scheduler::new(SchedulerConfig::new(2, 8)).expect("scheduler starts");
+        let results = scheduler.run_io_batch_with(
+            vec![|| 5, || {
+                thread::sleep(Duration::from_millis(20));
+                6
+            }],
+            Some(&reactor),
+            |reactor| reactor.manual(),
+            |_, _| {
+                Err(ReactorError::Io {
+                    operation: "injected wait",
+                    message: "simulated reactor wait failure".to_string(),
+                })
+            },
+        );
+        assert_eq!(
+            results,
+            vec![Ok(5), Ok(6)],
+            "a failed reactor wait still returns every submitted task result"
+        );
+        scheduler.shutdown().expect("scheduler shuts down cleanly");
     }
 
     #[test]
