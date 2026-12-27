@@ -33,6 +33,7 @@ mod pattern;
 pub mod profiler;
 pub mod project;
 mod random;
+pub mod reactor;
 pub mod registry;
 pub mod repl;
 mod runtime;
@@ -76,6 +77,9 @@ pub use interpreter::{
     CallContext, Vm, MAX_CALL_DEPTH, MAX_CALL_DEPTH_ENV, MAX_ITERATIONS, MAX_ITERATIONS_ENV,
     MAX_STEPS, MAX_STEPS_ENV, NETWORK_CONNECT_TIMEOUT_SECS, NETWORK_TIMEOUT_SECS,
 };
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub use runtime::network_worker_error_for_test;
 pub use runtime::{ArenaScope, ArenaSlice, RegionArena};
 pub use shape::ShapeId;
 pub use value::{
