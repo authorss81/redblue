@@ -1297,6 +1297,52 @@ pub struct BytecodeVm {
     /// How many hot loops were rejected by the OSR entry checks and stayed in
     /// the bytecode VM.
     osr_rejections: usize,
+    /// The shared fiber namespace this VM belongs to.
+    ///
+    /// A root VM owns the program; a fiber's VM inherits a weak reference to
+    /// the same one, so nested spawns share the live-fiber budget, handle token
+    /// and task table without a task in that table keeping the program alive.
+    fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
+    /// Whether this VM is the worker side of a fiber.
+    in_fiber: bool,
+    /// The value a fiber is yielding with, while its worker is suspended at
+    /// `fiber.yield`. `None` while the fiber is running or between resumes.
+    fiber_yielded: Option<Value>,
+    /// The frame whose `CALL_METHOD` is `fiber.yield`, so resuming can deliver
+    /// the resume value and step past the call.
+    fiber_yield_frame: Option<usize>,
+    /// How many nested instruction drivers are active. A top-level run or a
+    /// resume enters `drive` once; `run_catch`, `run_finally` and imported
+    /// module execution enter it again. `fiber.yield` is refused below depth 1
+    /// so a nested driver cannot keep executing past the suspension point.
+    drive_depth: usize,
+}
+
+/// One spawned fiber and its suspended bytecode VM. The whole VM clone is
+/// dropped as soon as the fiber finishes; only a lightweight id tombstone is
+/// kept for the next "finished" refusal.
+struct FiberTask {
+    vm: BytecodeVm,
+    started: bool,
+    function: FunctionValue,
+    args: Vec<Value>,
+}
+
+/// The shared program state a fiber synchronises with its joiner at every
+/// resume, yield and completion.
+struct FiberSnapshot {
+    globals: HashMap<String, Value>,
+    constants: HashSet<String>,
+    modules: HashMap<String, Arc<Program>>,
+    module_aliases: HashMap<String, String>,
+    declared_modules: HashMap<String, DeclaredModule>,
+    published_members: HashSet<String>,
+    objects: HashMap<String, ObjectType>,
+    output: Vec<String>,
+    /// Total statements spent by the joiner and its fibers when this handoff
+    /// was made, so every fiber stays inside the program's shared `max_steps`
+    /// budget instead of receiving a fresh one.
+    steps: usize,
 }
 
 impl Default for BytecodeVm {
@@ -1363,6 +1409,13 @@ impl BytecodeVm {
     }
 
     fn in_dir(root: &std::path::Path) -> Self {
+        Self::in_dir_with_program(root, crate::fiber::FiberProgramRef::new_owner())
+    }
+
+    fn in_dir_with_program(
+        root: &std::path::Path,
+        fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
+    ) -> Self {
         Self {
             profile: stdlib::StdlibProfile::Full,
             root: root.to_path_buf(),
@@ -1435,6 +1488,11 @@ impl BytecodeVm {
             osr_completions: 0,
             osr_deopts: Vec::new(),
             osr_rejections: 0,
+            fiber_program,
+            in_fiber: false,
+            fiber_yielded: None,
+            fiber_yield_frame: None,
+            drive_depth: 0,
         }
     }
 
@@ -1865,13 +1923,7 @@ impl BytecodeVm {
 
     fn output_limit_error(&self) -> Error {
         let limit = crate::wasm::MAX_OUTPUT_BYTES;
-        Error::Limit(
-            format!(
-                "Output past the limit of {limit} bytes: this program said more than the \
-                 interpreter will hold"
-            ),
-            self.span(),
-        )
+        Error::Limit(crate::fiber::output_limit_message(limit), self.span())
     }
 
     /// Checks that every line captured by native OSR output can be charged to
@@ -2648,7 +2700,10 @@ impl BytecodeVm {
     /// body, or the program itself — is the one told, rather than whichever
     /// driver happened to stop first. See [`Exit::Left`].
     fn drive(&mut self, base: usize) -> Result<Exit> {
-        self.step_frames(base).map(|ran_out| {
+        self.drive_depth += 1;
+        let stepped = self.step_frames(base);
+        self.drive_depth -= 1;
+        stepped.map(|ran_out| {
             if ran_out && self.pending_return.is_some() {
                 // A return that has reached a driver below its own target is
                 // the target's to deliver, so this driver reports the exit
@@ -2711,6 +2766,9 @@ impl BytecodeVm {
                 if !self.handle_failure(&error)? {
                     return Err(error);
                 }
+            }
+            if self.fiber_yielded.is_some() {
+                return Ok(true);
             }
         }
     }
@@ -5373,6 +5431,301 @@ impl BytecodeVm {
         self.call_owned(&name, args, frame, false)
     }
 
+    /// Dispatches the three `fiber.*` primitives on the bytecode side.
+    fn call_fiber_module(&mut self, method: &str, args: Vec<Value>, frame: usize) -> Result<()> {
+        match method {
+            "spawn" => {
+                let value = self.spawn_fiber(args)?;
+                self.push(value);
+                self.advance(frame);
+                Ok(())
+            }
+            "yield" => {
+                let value = match args.len() {
+                    0 => Value::Nothing(),
+                    1 => args[0].clone(),
+                    count => {
+                        return Err(Error::Runtime(
+                            crate::fiber::wrong_arity("yield", "at most one value", count),
+                            self.span(),
+                        ))
+                    }
+                };
+                if !self.in_fiber {
+                    return Err(Error::Runtime(
+                        crate::fiber::yield_outside_fiber(),
+                        self.span(),
+                    ));
+                }
+                if self.drive_depth > 1 {
+                    return Err(Error::Runtime(
+                        crate::fiber::yield_inside_driver(),
+                        self.span(),
+                    ));
+                }
+                self.fiber_yielded = Some(value);
+                self.fiber_yield_frame = Some(frame);
+                Ok(())
+            }
+            "resume" => {
+                let value = self.resume_fiber(args)?;
+                self.push(value);
+                self.advance(frame);
+                Ok(())
+            }
+            _ => Err(Error::Runtime(
+                format!("Module 'fiber' has no function '{method}'"),
+                self.span(),
+            )),
+        }
+    }
+
+    fn fork_for_fiber(&self) -> BytecodeVm {
+        let mut vm = BytecodeVm::in_dir_with_program(&self.root, self.fiber_program.inherit());
+        vm.profile = self.profile;
+        vm.pins = self.pins.rebased(&self.root);
+        vm.globals = self.globals.clone();
+        vm.constants = self.constants.clone();
+        vm.modules = self.modules.clone();
+        vm.module_aliases = self.module_aliases.clone();
+        vm.declared_modules = self.declared_modules.clone();
+        vm.published_members = self.published_members.clone();
+        vm.objects = self.objects.clone();
+        vm.max_call_depth = crate::fiber::fiber_stack_and_depth(self.max_call_depth).1;
+        vm.steps = self.steps;
+        vm.max_steps = self.max_steps;
+        vm.max_iterations = self.max_iterations;
+        vm.hot_loop_threshold = self.hot_loop_threshold;
+        vm.hot_loop_profiling = self.hot_loop_profiling;
+        vm.echo = false;
+        vm.drive_depth = 0;
+        vm
+    }
+
+    fn fiber_snapshot(&self) -> FiberSnapshot {
+        FiberSnapshot {
+            globals: self.globals.clone(),
+            constants: self.constants.clone(),
+            modules: self.modules.clone(),
+            module_aliases: self.module_aliases.clone(),
+            declared_modules: self.declared_modules.clone(),
+            published_members: self.published_members.clone(),
+            objects: self.objects.clone(),
+            output: Vec::new(),
+            steps: self.steps,
+        }
+    }
+
+    fn fiber_event_snapshot(&mut self) -> FiberSnapshot {
+        let output = std::mem::take(&mut self.output);
+        FiberSnapshot {
+            globals: self.globals.clone(),
+            constants: self.constants.clone(),
+            modules: self.modules.clone(),
+            module_aliases: self.module_aliases.clone(),
+            declared_modules: self.declared_modules.clone(),
+            published_members: self.published_members.clone(),
+            objects: self.objects.clone(),
+            output,
+            steps: self.steps,
+        }
+    }
+
+    fn apply_fiber_snapshot(&mut self, snapshot: FiberSnapshot) {
+        self.globals = snapshot.globals;
+        self.constants = snapshot.constants;
+        self.modules = snapshot.modules;
+        self.module_aliases = snapshot.module_aliases;
+        self.declared_modules = snapshot.declared_modules;
+        self.published_members = snapshot.published_members;
+        self.objects = snapshot.objects;
+        // The snapshot carries the shared total spent so far. A handoff must
+        // never move the counter backwards, so keep the larger of the two.
+        self.steps = self.steps.max(snapshot.steps);
+    }
+
+    /// Merges the worker's yielded output and spent steps into the joiner,
+    /// charging the joiner's running totals rather than starting a fresh budget
+    /// per yield or per fiber.
+    fn merge_fiber_snapshot(&mut self, snapshot: FiberSnapshot) -> Result<()> {
+        let FiberSnapshot {
+            globals,
+            constants,
+            modules,
+            module_aliases,
+            declared_modules,
+            published_members,
+            objects,
+            output,
+            steps,
+        } = snapshot;
+        if steps > self.max_steps {
+            return Err(Error::Limit(
+                format!(
+                    "Step budget of {} reached before the program finished",
+                    self.max_steps
+                ),
+                self.span(),
+            ));
+        }
+        self.steps = self.steps.max(steps);
+        self.globals = globals;
+        self.constants = constants;
+        self.modules = modules;
+        self.module_aliases = module_aliases;
+        self.declared_modules = declared_modules;
+        self.published_members = published_members;
+        self.objects = objects;
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        for line in output {
+            let needed = line.len().saturating_add(1);
+            if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                self.output_full = true;
+                return Err(self.output_limit_error());
+            }
+            self.output_bytes += needed;
+            self.output.push(line);
+        }
+        Ok(())
+    }
+
+    fn spawn_fiber(&mut self, args: Vec<Value>) -> Result<Value> {
+        let Some(first) = args.first() else {
+            return Err(Error::Runtime(
+                crate::fiber::spawn_requires_function(None),
+                self.span(),
+            ));
+        };
+        let function = match first.kind() {
+            ValueKind::Function(function) => (**function).clone(),
+            _ => {
+                return Err(Error::Runtime(
+                    crate::fiber::spawn_requires_function(Some(first)),
+                    self.span(),
+                ))
+            }
+        };
+        let Some(program) = self.fiber_program.upgrade() else {
+            return Err(Error::Runtime(
+                "fiber was resumed after its joiner ended".to_string(),
+                self.span(),
+            ));
+        };
+        let Some(charge) = program.charge_live() else {
+            return Err(Error::Limit(crate::fiber::too_many_fibers(), self.span()));
+        };
+        let call_args = args[1..].to_vec();
+        let Some(id) = program.next_id() else {
+            return Err(Error::Limit(
+                crate::fiber::fiber_id_exhausted(),
+                self.span(),
+            ));
+        };
+        let vm = self.fork_for_fiber();
+        program.insert(
+            id,
+            FiberTask {
+                vm,
+                started: false,
+                function,
+                args: call_args,
+            },
+            charge,
+        );
+        Ok(crate::fiber::make_handle(id, program.token()))
+    }
+
+    fn resume_fiber(&mut self, args: Vec<Value>) -> Result<Value> {
+        let Some(program) = self.fiber_program.upgrade() else {
+            return Err(Error::Runtime(
+                "fiber was resumed after its joiner ended".to_string(),
+                self.span(),
+            ));
+        };
+        let handle_value = args.first();
+        let vm_token = program.token();
+        let id = handle_value
+            .and_then(|value| crate::fiber::handle_id(value, vm_token))
+            .ok_or_else(|| {
+                Error::Runtime(
+                    crate::fiber::resume_requires_handle(handle_value),
+                    self.span(),
+                )
+            })?;
+        if args.len() > 2 {
+            return Err(Error::Runtime(
+                crate::fiber::wrong_arity("resume", "a handle and an optional value", args.len()),
+                self.span(),
+            ));
+        }
+        let resume_value = args.get(1).cloned().unwrap_or(Value::Nothing());
+        let Some(mut slot) = program.take(id) else {
+            if program.is_finished(id) {
+                return Err(Error::Runtime(crate::fiber::finished(), self.span()));
+            }
+            return Err(Error::Runtime(
+                crate::fiber::resume_requires_handle(handle_value),
+                self.span(),
+            ));
+        };
+        let snapshot = self.fiber_snapshot();
+        slot.task.vm.apply_fiber_snapshot(snapshot);
+        slot.task.vm.in_fiber = true;
+        let mut immediate = None;
+        if !slot.task.started {
+            slot.task.started = true;
+            if let Err(error) = slot.task.vm.call_function(
+                &slot.task.function.name,
+                &slot.task.function,
+                &slot.task.args,
+                None,
+            ) {
+                let snapshot = slot.task.vm.fiber_event_snapshot();
+                let merged = self.merge_fiber_snapshot(snapshot);
+                program.remember_finished(id);
+                merged?;
+                return Err(crate::fiber::with_span(error, self.span()));
+            }
+            if slot.task.vm.frames.is_empty() {
+                immediate = Some(slot.task.vm.stack.pop().unwrap_or(Value::Nothing()));
+            }
+        } else if let Some(frame) = slot.task.vm.fiber_yield_frame.take() {
+            slot.task.vm.fiber_yielded = None;
+            slot.task.vm.push(resume_value);
+            slot.task.vm.advance(frame);
+        }
+        let outcome = match immediate {
+            Some(value) => Ok(value),
+            None => match slot.task.vm.drive(0) {
+                Ok(_) => {
+                    if let Some(value) = slot.task.vm.fiber_yielded.take() {
+                        let snapshot = slot.task.vm.fiber_event_snapshot();
+                        match self.merge_fiber_snapshot(snapshot) {
+                            Ok(()) => {
+                                program.put(id, slot);
+                                return Ok(value);
+                            }
+                            Err(error) => {
+                                program.remember_finished(id);
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Ok(std::mem::replace(
+                        &mut slot.task.vm.outcome,
+                        Value::Nothing(),
+                    ))
+                }
+                Err(error) => Err(error),
+            },
+        };
+        let snapshot = slot.task.vm.fiber_event_snapshot();
+        let merged = self.merge_fiber_snapshot(snapshot);
+        program.remember_finished(id);
+        merged?;
+        outcome.map_err(|error| crate::fiber::with_span(error, self.span()))
+    }
+
     /// Calls `name`, which is either a builtin or a declared function.
     ///
     /// The arguments are owned: a `CALL` popped them off the stack, so no
@@ -5738,13 +6091,17 @@ impl BytecodeVm {
                 .unwrap_or_else(|| receiver_name.to_string());
             let qualified = qualified_member(&module, method);
             // A profile that omits this module refuses the call by name before
-            // the dotted-call rule, which would otherwise report the member as
-            // missing from a module the language does have. A module the
+            // the dotted-call rule or the internal fiber dispatch, which would
+            // otherwise report the member as missing from a module the language
+            // does have or run a primitive the profile withheld. A module the
             // program declared itself is left to that rule.
             if !self.is_declared_module(&module) {
                 if let Some(message) = crate::stdlib::profile_module_error(self.profile, &module) {
                     return Err(Error::Runtime(message, self.span()));
                 }
+            }
+            if module == crate::fiber::MODULE && !self.is_declared_module(&module) {
+                return self.call_fiber_module(method, args, frame);
             }
             // The whole rule for a receiver that is not an object lives in
             // `stdlib::dotted_call_reaches`, which the tree-walking VM asks
@@ -7789,5 +8146,32 @@ mod explicit_limits_tests {
         assert_eq!(vm.max_call_depth, 7);
         assert_eq!(vm.max_iterations, 11);
         assert_eq!(vm.max_steps, 13);
+    }
+
+    #[test]
+    fn edge_a_fiber_handle_from_another_vm_is_refused() {
+        let chunk = crate::bytecode::compile_source("to worker()\n    give back 1\nend\n")
+            .expect("source should compile");
+        let mut first = BytecodeVm::new();
+        first.set_echo(false);
+        first.run(&chunk).expect("the program declares worker");
+        let worker = first
+            .get_var("worker")
+            .expect("worker is bound after its declaration runs");
+        let handle = first
+            .spawn_fiber(vec![worker])
+            .expect("spawning worker yields a handle");
+        drop(first);
+
+        let mut second = BytecodeVm::new();
+        let error = second
+            .resume_fiber(vec![handle])
+            .expect_err("a handle from another VM must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains("fiber.resume requires a fiber handle"),
+            "a foreign VM's handle must not resolve in this VM, got: {error}"
+        );
     }
 }

@@ -15,6 +15,7 @@ pub mod doc_server;
 mod error;
 pub mod failure;
 pub mod ffi;
+mod fiber;
 mod formats;
 pub mod formatter;
 mod interpreter;

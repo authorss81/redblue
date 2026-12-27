@@ -1424,8 +1424,11 @@ impl Analyzer {
                     // A bare receiver may be a module rather than a variable —
                     // `json.parse` is a module function — so it is an unknown
                     // variable only when it is neither in scope nor a module.
+                    // The analyzer has no stdlib profile: a profile that omits
+                    // a module is refused at runtime with the profile message.
                     Expr::Variable(name, name_span)
-                        if !self.name_is_bound(name) && !stdlib::is_module(name) =>
+                        if !self.name_is_bound(name)
+                            && !stdlib::profile_binds_module(stdlib::StdlibProfile::Full, name) =>
                     {
                         self.add_unknown_variable(name, Self::name_position(name_span, span));
                     }
