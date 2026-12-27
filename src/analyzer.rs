@@ -1425,7 +1425,9 @@ impl Analyzer {
                     // `json.parse` is a module function — so it is an unknown
                     // variable only when it is neither in scope nor a module.
                     Expr::Variable(name, name_span)
-                        if !self.name_is_bound(name) && !stdlib::is_module(name) =>
+                        if !self.name_is_bound(name)
+                            && !stdlib::is_module(name)
+                            && name != crate::fiber::MODULE =>
                     {
                         self.add_unknown_variable(name, Self::name_position(name_span, span));
                     }
