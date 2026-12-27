@@ -26,7 +26,6 @@ pub const MODULES: &[&str] = &[
     "csv",
     "decimal",
     "ffi",
-    "fiber",
     "files",
     "hash",
     "hex",
@@ -209,7 +208,6 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
     // call is a capability-gated operation and not a name a program should find
     // offered beside `files.read`.
     ("ffi", &["open", "symbol", "call", "close"]),
-    ("fiber", &["spawn", "yield", "resume"]),
     (
         "files",
         &[
@@ -1439,6 +1437,20 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
     }
 }
 
+/// Whether `profile` binds `module`.
+///
+/// The public [`MODULES`] table plus the internal `fiber` primitive, which the
+/// runtime resolves itself instead of through a builtin table entry. `fiber`
+/// is a `Full`-profile capability: like any other optional module, `Core`
+/// accepts the name at analysis time and both runtime engines refuse the call
+/// with the profile message.
+pub fn profile_binds_module(profile: StdlibProfile, module: &str) -> bool {
+    if module == crate::fiber::MODULE {
+        return matches!(profile, StdlibProfile::Full);
+    }
+    is_module(module) && profile.includes(module)
+}
+
 /// The message a call into `module` earns when `profile` does not bind it.
 ///
 /// Shared by the call resolver and the dotted-call path in both engines, so a
@@ -1448,7 +1460,8 @@ pub fn profile_module_error(profile: StdlibProfile, module: &str) -> Option<Stri
     // A receiver that is not a module is not this rule's to refuse; the caller
     // has its own message for it (`random.seed` is a builtin name, not a
     // namespace).
-    if !is_module(module) || profile.includes(module) {
+    let is_runtime_module = module == crate::fiber::MODULE;
+    if (!is_module(module) && !is_runtime_module) || profile_binds_module(profile, module) {
         return None;
     }
     Some(format!(
@@ -2706,9 +2719,6 @@ pub const MODULE_ONLY_BUILTINS: &[&str] = &[
     "logging_set_timestamps",
     "logging_set_destination",
     "logging_reset",
-    "fiber_spawn",
-    "fiber_yield",
-    "fiber_resume",
 ];
 
 /// Whether `name` is an internal builtin whose only spelling is as a member of a

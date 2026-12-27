@@ -140,10 +140,26 @@ impl<T> FiberProgram<T> {
     }
 
     /// Reserves the next fiber id in this program's shared namespace.
-    pub(crate) fn next_id(&self) -> usize {
-        self.next_id
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .unwrap_or(usize::MAX)
+    ///
+    /// Returns `None` when the id space is exhausted rather than reusing
+    /// `usize::MAX`, which would let `insert` replace a live task slot and
+    /// drop its live-fiber charge.
+    pub(crate) fn next_id(&self) -> Option<usize> {
+        let mut current = self.next_id.load(Ordering::Relaxed);
+        loop {
+            if current == usize::MAX {
+                return None;
+            }
+            match self.next_id.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(current),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Charges one live-fiber slot, or returns `None` when the program is at
@@ -175,7 +191,13 @@ impl<T> FiberProgram<T> {
             .tasks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tasks.insert(id, FiberSlot { task, _charge: charge });
+        tasks.insert(
+            id,
+            FiberSlot {
+                task,
+                _charge: charge,
+            },
+        );
     }
 
     pub(crate) fn take(&self, id: usize) -> Option<FiberSlot<T>> {
@@ -202,17 +224,12 @@ impl<T> FiberProgram<T> {
         finished.remember(id);
     }
 
-    pub(crate) fn take_finished(&self, id: usize) -> bool {
-        let mut finished = self
+    pub(crate) fn is_finished(&self, id: usize) -> bool {
+        let finished = self
             .finished
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        finished.take(id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn live_count(&self) -> usize {
-        self.live.load(Ordering::Acquire)
+        finished.contains(id)
     }
 }
 
@@ -253,21 +270,23 @@ pub(crate) struct FinishedFibers {
 
 impl FinishedFibers {
     /// Remembers `id`, dropping the oldest tombstone if the bound is reached.
+    ///
+    /// A tombstone stays until the bound evicts it, so every later resume of
+    /// the same handle still reports the finished refusal rather than forgetting
+    /// the fiber after one lookup.
     pub(crate) fn remember(&mut self, id: usize) {
+        if self.contains(id) {
+            return;
+        }
         self.ids.push_back(id);
         while self.ids.len() > MAX_FINISHED_FIBERS {
             self.ids.pop_front();
         }
     }
 
-    /// Consumes the tombstone for `id`; true when it was remembered.
-    pub(crate) fn take(&mut self, id: usize) -> bool {
-        if let Some(position) = self.ids.iter().position(|known| *known == id) {
-            self.ids.remove(position);
-            true
-        } else {
-            false
-        }
+    /// Whether `id` was remembered as finished.
+    pub(crate) fn contains(&self, id: usize) -> bool {
+        self.ids.contains(&id)
     }
 }
 
@@ -319,6 +338,14 @@ pub(crate) fn spawn_requires_function(got: Option<&Value>) -> String {
 
 pub(crate) fn yield_outside_fiber() -> String {
     "fiber.yield can only be called inside a fiber".to_string()
+}
+
+pub(crate) fn yield_inside_driver() -> String {
+    "fiber.yield cannot be called inside a catch, finally, or imported module body".to_string()
+}
+
+pub(crate) fn fiber_id_exhausted() -> String {
+    "fiber.spawn could not allocate a fiber id: the fiber id space is exhausted".to_string()
 }
 
 pub(crate) fn resume_requires_handle(got: Option<&Value>) -> String {
@@ -419,6 +446,58 @@ mod tests {
             "{__fiber_handle: <object>}",
             "printing a handle must not leak a process-wide counter"
         );
+    }
+
+    #[test]
+    fn edge_fiber_id_allocation_refuses_exhaustion_instead_of_reusing_id() {
+        let program = FiberProgram::<()>::new();
+        program.next_id.store(usize::MAX - 1, Ordering::Relaxed);
+        assert_eq!(
+            program.next_id(),
+            Some(usize::MAX - 1),
+            "the last free id may still be minted"
+        );
+        assert_eq!(
+            program.next_id(),
+            None,
+            "exhaustion must be reported rather than reusing usize::MAX"
+        );
+        assert_eq!(
+            program.next_id(),
+            None,
+            "the exhausted allocator must keep refusing instead of minting again"
+        );
+    }
+
+    #[test]
+    fn edge_finished_fiber_tombstones_survive_lookups_until_evicted() {
+        let mut finished = FinishedFibers::default();
+        finished.remember(7);
+        finished.remember(7);
+        assert_eq!(
+            finished.ids.len(),
+            1,
+            "remembering the same finished id twice must not duplicate its tombstone"
+        );
+        assert!(finished.contains(7));
+        assert!(
+            finished.contains(7),
+            "a second lookup must not consume the finished tombstone"
+        );
+
+        for id in 100..100 + (MAX_FINISHED_FIBERS - 1) {
+            finished.remember(id);
+        }
+        assert!(
+            finished.contains(7),
+            "tombstones stay until the bounded ring evicts them"
+        );
+        finished.remember(999);
+        assert!(
+            !finished.contains(7),
+            "the oldest tombstone must be evicted once the bound is exceeded"
+        );
+        assert!(finished.contains(999));
     }
 
     #[test]

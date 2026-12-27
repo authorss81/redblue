@@ -1295,9 +1295,6 @@ mod tests {
             "text_grapheme_count",
             "sys_parse",
             "logging_level",
-            "fiber_spawn",
-            "fiber_yield",
-            "fiber_resume",
         ];
 
         for &name in BUILTIN_NAMES.iter().chain(MODULE_ONLY_BUILTINS.iter()) {

@@ -561,3 +561,398 @@ say "joiner end " + to_text(shared)
         "global state must flow between the fiber and its joiner at each resume"
     );
 }
+
+#[test]
+fn edge_fiber_error_after_yield_finishes_the_fiber() {
+    let source = r#"
+set f to fiber.spawn(to ()
+  fiber.yield("paused")
+  give back 1 / 0
+end)
+say "yield " + to_text(fiber.resume(f))
+try
+  fiber.resume(f)
+  say "unreachable"
+catch error of Runtime
+  say "caught " + error.kind
+end
+try
+  fiber.resume(f)
+  say "unreachable2"
+catch error of Runtime
+  say "after " + error.kind
+end
+say "done"
+"#;
+    let output = both_output(source);
+    assert_eq!(
+        output,
+        vec!["yield paused", "caught Runtime", "after Runtime", "done"],
+        "a fiber that failed must be remembered as finished for the joiner"
+    );
+}
+
+#[test]
+fn edge_fiber_payloads_and_nested_spawns_keep_local_state() {
+    let source = r#"
+set outer to fiber.spawn(to (prefix)
+  set local to prefix + ":"
+  set child to fiber.spawn(to (tag)
+    set seen to fiber.yield(tag + " start")
+    give back tag + " got " + seen
+  end, "child")
+  set inner_first to fiber.resume(child)
+  set inner_done to fiber.resume(child, "αβ")
+  set waited to fiber.yield(local + inner_first)
+  give back local + inner_done + ":" + waited
+end, "outer")
+say fiber.resume(outer)
+say fiber.resume(outer, "done")
+"#;
+    let output = both_output(source);
+    assert_eq!(
+        output,
+        vec!["outer:child start", "outer:child got αβ:done"],
+        "nested spawns must share the budget and preserve outer and inner locals"
+    );
+}
+
+#[test]
+fn edge_fiber_spawn_type_and_resume_arity_failures_are_errors() {
+    let bad_spawn = "set f to fiber.spawn(42)\n";
+    let program = parse(bad_spawn).expect("non-function spawn should parse");
+    let walked = redblue::run_isolated(&program).1;
+    assert!(
+        walked.is_err(),
+        "spawning a number must fail instead of panicking: {walked:?}"
+    );
+    let message = both_error(bad_spawn);
+    assert!(
+        message.contains("fiber.spawn") && message.contains("function"),
+        "a non-function spawn must name the function requirement, got: {message}"
+    );
+
+    let too_many = r#"
+set f to fiber.spawn(to () give back 1 end)
+say fiber.resume(f, 1, 2)
+"#;
+    let message = both_error(too_many);
+    assert!(
+        message.contains("fiber.resume") && message.contains("argument"),
+        "extra resume arguments must be refused by arity, got: {message}"
+    );
+}
+
+/// Runs `source` on both engines with explicit iteration and step limits and
+/// returns each engine's output or refusal message.
+fn both_with_limits(
+    source: &str,
+    max_iterations: usize,
+    max_steps: usize,
+) -> (Result<Vec<String>, String>, Result<Vec<String>, String>) {
+    let program = parse(source).expect("source should parse");
+
+    let mut walker = redblue::Vm::with_limits(max_iterations, max_steps);
+    let walked = match walker.run_quietly(&program) {
+        Ok(_) => Ok(walker.take_output()),
+        Err(error) => Err(error.to_string()),
+    };
+
+    let chunk = redblue::bytecode::compile_program(&program).expect("source should compile");
+    let mut vm = BytecodeVm::with_limits(max_iterations, max_steps);
+    vm.set_echo(false);
+    let vmmed = match vm.run(&chunk) {
+        Ok(_) => Ok(vm.take_output()),
+        Err(error) => Err(error.to_string()),
+    };
+
+    (walked, vmmed)
+}
+
+#[test]
+fn edge_fiber_worker_steps_are_charged_to_shared_budget() {
+    let source = r#"
+set f to fiber.spawn(to ()
+  set n to 0
+  repeat 4 times
+    set n to n + 1
+  end
+  give back n
+end)
+say fiber.resume(f)
+"#;
+    let (walked, vmmed) = both_with_limits(source, 1_000, 100);
+    assert_eq!(
+        walked.as_deref(),
+        Ok(&["4".to_string()][..]),
+        "a fiber under a generous budget must finish with 4, got {walked:?}"
+    );
+    assert_eq!(
+        vmmed, walked,
+        "both engines must agree under a generous step budget"
+    );
+
+    // The worker needs 11 statements and the joiner 2; a budget of 12 fits
+    // either side alone but not the shared program.
+    let (walked, vmmed) = both_with_limits(source, 1_000, 12);
+    let walked_error =
+        walked.expect_err("the worker's steps must count against the joiner's budget");
+    let vmmed_error =
+        vmmed.expect_err("the bytecode worker's steps must count against the joiner's budget");
+    assert_eq!(
+        walked_error, vmmed_error,
+        "both engines must report the same shared step-budget refusal"
+    );
+    assert!(
+        walked_error.contains("Step budget of 12"),
+        "the refusal must name the shared step budget, got: {walked_error}"
+    );
+}
+
+#[test]
+fn edge_repeated_fiber_spawns_share_one_step_budget() {
+    // Top-level spawn/resume pairs keep the failing statement at column one so
+    // both engines report the same call-site span.
+    let source = r#"
+set f1 to fiber.spawn(to ()
+  set n to 0
+  repeat 4 times
+    set n to n + 1
+  end
+  give back n
+end)
+set total to fiber.resume(f1)
+set f2 to fiber.spawn(to ()
+  set n to 0
+  repeat 4 times
+    set n to n + 1
+  end
+  give back n
+end)
+set total to total + fiber.resume(f2)
+say total
+"#;
+    let (walked, vmmed) = both_with_limits(source, 1_000, 100);
+    assert_eq!(
+        walked.as_deref(),
+        Ok(&["8".to_string()][..]),
+        "two fibers under a generous budget must sum to 8, got {walked:?}"
+    );
+    assert_eq!(vmmed, walked);
+
+    // A budget of 20 covers either side alone but not both fibers together, so
+    // a fresh per-fiber budget would wrongly pass.
+    let (walked, vmmed) = both_with_limits(source, 1_000, 20);
+    let walked_error = walked.expect_err("each spawned fiber must share the joiner's budget");
+    let vmmed_error = vmmed.expect_err("each bytecode fiber must share the joiner's budget");
+    assert_eq!(walked_error, vmmed_error);
+    assert!(
+        walked_error.contains("Step budget of 20"),
+        "repeated spawns must report the shared step budget, got: {walked_error}"
+    );
+}
+
+#[test]
+fn edge_fiber_yield_inside_higher_order_map_resumes_both_engines() {
+    let source = r#"
+set f to fiber.spawn(to ()
+  give back [1, 2].map(to (x)
+    give back fiber.yield(x * 10)
+  end)
+end)
+say fiber.resume(f)
+say fiber.resume(f, 5)
+say fiber.resume(f, 6)
+"#;
+    let output = both_output(source);
+    assert_eq!(
+        output,
+        vec!["10", "20", "[5, 6]"],
+        "a yield inside a frame-driven map callback must suspend and resume like the tree-walker, got {output:?}"
+    );
+}
+
+#[test]
+fn edge_yield_inside_catch_and_finally_is_refused_in_both_engines() {
+    let catch_source = r#"
+set f to fiber.spawn(to ()
+  try
+    set x to 1 / 0
+  catch error of Runtime
+    fiber.yield("catch")
+  end
+  give back 1
+end)
+say fiber.resume(f)
+"#;
+    let message = both_error(catch_source);
+    assert!(
+        message
+            .contains("fiber.yield cannot be called inside a catch, finally, or imported module"),
+        "yielding in a catch body must be refused by wording, got: {message}"
+    );
+
+    let finally_source = r#"
+set f to fiber.spawn(to ()
+  try
+    set x to 1
+  finally
+    fiber.yield("finally")
+  end
+  give back 1
+end)
+say fiber.resume(f)
+"#;
+    let message = both_error(finally_source);
+    assert!(
+        message
+            .contains("fiber.yield cannot be called inside a catch, finally, or imported module"),
+        "yielding in a finally body must be refused by wording, got: {message}"
+    );
+}
+
+/// A scratch module tree under `target/tmp/`, unique per process and call.
+fn scratch_module_root(tag: &str, module: &str, source: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let serial = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp/phase-168-fiber")
+        .join(format!("{tag}-{}-{serial}", std::process::id()));
+    let modules = root.join("modules");
+    std::fs::create_dir_all(&modules).expect("scratch module directory should be creatable");
+    std::fs::write(modules.join(format!("{module}.rbl")), source)
+        .expect("scratch module should be writable");
+    root
+}
+
+#[test]
+fn edge_yield_inside_imported_module_is_refused_in_both_engines() {
+    let root = scratch_module_root(
+        "yield-module",
+        "Yielding",
+        "set yielded to fiber.yield(\"module\")\n",
+    );
+    let source = r#"
+set f to fiber.spawn(to ()
+  import Yielding
+  give back "done"
+end)
+say fiber.resume(f)
+"#;
+    let program = parse(source).expect("source should parse");
+
+    let mut walker = redblue::Vm::new_in(&root);
+    let walked = walker
+        .run_quietly(&program)
+        .expect_err("yielding in an imported module must fail in the tree-walking engine")
+        .to_string();
+
+    let chunk = redblue::bytecode::compile_program(&program).expect("source should compile");
+    let mut vm = BytecodeVm::new_in(&root);
+    vm.set_echo(false);
+    let vmmed = vm
+        .run(&chunk)
+        .expect_err("yielding in an imported module must fail in the bytecode VM")
+        .to_string();
+
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(
+        walked, vmmed,
+        "both engines must refuse a yield inside an imported module the same way"
+    );
+    assert!(
+        walked.contains("fiber.yield cannot be called inside a catch, finally, or imported module"),
+        "the refusal must explain the nested module driver, got: {walked}"
+    );
+}
+
+#[test]
+fn edge_fiber_is_refused_by_core_profile_in_both_engines() {
+    use std::path::Path;
+
+    use redblue::stdlib::{profile_binds_module, profile_module_error, StdlibProfile};
+
+    assert!(
+        !profile_binds_module(StdlibProfile::Core, "fiber"),
+        "the core profile must not bind the fiber primitive"
+    );
+    assert!(
+        profile_binds_module(StdlibProfile::Full, "fiber"),
+        "the full profile must bind the fiber primitive"
+    );
+    assert!(
+        profile_module_error(StdlibProfile::Core, "fiber").is_some(),
+        "the core profile must report the fiber module as withheld"
+    );
+    assert!(
+        profile_module_error(StdlibProfile::Full, "fiber").is_none(),
+        "the full profile must allow the fiber module"
+    );
+
+    let source = r#"
+set f to fiber.spawn(to () give back 1 end)
+say fiber.resume(f)
+"#;
+    let program = parse(source).expect("source should parse");
+
+    let mut walker = redblue::Vm::new_in_with_profile(Path::new("."), StdlibProfile::Core);
+    let walked = walker
+        .run_quietly(&program)
+        .expect_err("the core profile must refuse fiber.spawn in the tree-walking engine")
+        .to_string();
+
+    let chunk = redblue::bytecode::compile_program(&program).expect("source should compile");
+    let mut vm = BytecodeVm::new_in_with_profile(Path::new("."), StdlibProfile::Core);
+    vm.set_echo(false);
+    let vmmed = vm
+        .run(&chunk)
+        .expect_err("the core profile must refuse fiber.spawn in the bytecode VM")
+        .to_string();
+
+    assert_eq!(
+        walked, vmmed,
+        "both engines must refuse fiber under the core profile with the same message"
+    );
+    assert!(
+        walked.contains("fiber") && walked.contains("core"),
+        "the profile refusal must name fiber and the core profile, got: {walked}"
+    );
+
+    let through_pipeline =
+        redblue::run_source_in_with_profile(source, Path::new("."), StdlibProfile::Core)
+            .expect_err("the whole pipeline must refuse fiber under the core profile")
+            .to_string();
+    assert!(
+        through_pipeline.contains("fiber") && through_pipeline.contains("core"),
+        "the pipeline refusal must name the withheld fiber module, got: {through_pipeline}"
+    );
+}
+
+#[test]
+fn edge_finished_fiber_refusal_survives_repeated_resume_attempts() {
+    let source = r#"
+set f to fiber.spawn(to () give back 1 end)
+say fiber.resume(f)
+try
+  fiber.resume(f)
+catch error of Runtime
+  say "first " + error.message
+end
+try
+  fiber.resume(f)
+catch error of Runtime
+  say "second " + error.message
+end
+"#;
+    let output = both_output(source);
+    assert_eq!(
+        output,
+        vec![
+            "1",
+            "first fiber is finished and cannot be resumed",
+            "second fiber is finished and cannot be resumed",
+        ],
+        "every later resume of a finished handle must still report it as finished"
+    );
+}
