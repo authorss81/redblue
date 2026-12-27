@@ -956,3 +956,95 @@ end
         "every later resume of a finished handle must still report it as finished"
     );
 }
+
+#[test]
+fn edge_fiber_resume_without_handle_is_a_catchable_error() {
+    let source = "say fiber.resume()\n";
+    let program = parse(source).expect("zero-argument resume should parse");
+    let (_, walked) = redblue::run_isolated(&program);
+    assert!(
+        walked.is_err(),
+        "the tree-walking engine must refuse fiber.resume() without a handle: {walked:?}"
+    );
+    let chunk = redblue::bytecode::compile_program(&program).expect("source should compile");
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    let vmmed = vm.run(&chunk);
+    assert!(
+        vmmed.is_err(),
+        "the bytecode VM must refuse fiber.resume() without a handle: {vmmed:?}"
+    );
+    let message = both_error(source);
+    assert!(
+        message.contains("fiber.resume") && message.contains("argument"),
+        "zero-argument resume must name the missing handle argument, got: {message}"
+    );
+}
+
+#[test]
+fn edge_fiber_finished_handles_do_not_affect_sibling_fibers() {
+    let source = r#"
+set a to fiber.spawn(to () give back "a" end)
+set b to fiber.spawn(to ()
+  set got to fiber.yield("b-ready")
+  give back "b-" + got
+end)
+say fiber.resume(a)
+say fiber.resume(b)
+try
+  fiber.resume(a)
+catch error of Runtime
+  say "a-finished"
+end
+say fiber.resume(b, "done")
+"#;
+    let output = both_output(source);
+    assert_eq!(
+        output,
+        vec!["a", "b-ready", "a-finished", "b-done"],
+        "finishing one handle must not disturb a sibling fiber's suspended frame"
+    );
+}
+
+#[test]
+fn edge_fiber_yield_arity_error_inside_worker_reaches_joiner() {
+    let source = r#"
+set f to fiber.spawn(to ()
+  fiber.yield(1, 2)
+end)
+say fiber.resume(f)
+"#;
+    let message = both_error(source);
+    assert!(
+        message.contains("fiber.yield expects at most one value"),
+        "a yield arity failure inside a worker must surface at resume, got: {message}"
+    );
+}
+
+#[test]
+fn edge_fiber_marker_inspection_output_is_opaque_and_deterministic() {
+    let source = r#"
+set f to fiber.spawn(to () give back 1 end)
+say type_of(f.__fiber_handle)
+say f.__fiber_handle
+say to_text(f.__fiber_handle)
+say json.stringify({marker: f.__fiber_handle})
+"#;
+    let first = both_output(source);
+    let second = both_output(source);
+    assert_eq!(
+        first,
+        vec!["object", "<object>", "<object>", "{\"marker\": null}",],
+        "a fiber marker must print as an opaque object, never its internal tag"
+    );
+    assert_eq!(
+        first, second,
+        "two programs run in the same process must render the marker identically"
+    );
+    assert!(
+        first
+            .iter()
+            .all(|line| !line.contains("__fiber_handle_marker")),
+        "the handle's internal marker name must not reach program output: {first:?}"
+    );
+}

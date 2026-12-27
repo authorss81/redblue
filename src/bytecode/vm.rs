@@ -1300,7 +1300,7 @@ pub struct BytecodeVm {
     /// The shared fiber namespace this VM belongs to.
     ///
     /// A root VM owns the program; a fiber's VM inherits a weak reference to
-    /// the same one, so nested spawns share the live-fiber budget, handle token
+    /// the same one, so nested spawns share the live-fiber budget, handle table
     /// and task table without a task in that table keeping the program alive.
     fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
     /// Whether this VM is the worker side of a fiber.
@@ -5632,7 +5632,7 @@ impl BytecodeVm {
             },
             charge,
         );
-        Ok(crate::fiber::make_handle(id, program.token()))
+        Ok(program.make_handle(id))
     }
 
     fn resume_fiber(&mut self, args: Vec<Value>) -> Result<Value> {
@@ -5643,9 +5643,8 @@ impl BytecodeVm {
             ));
         };
         let handle_value = args.first();
-        let vm_token = program.token();
         let id = handle_value
-            .and_then(|value| crate::fiber::handle_id(value, vm_token))
+            .and_then(|value| program.handle_id(value))
             .ok_or_else(|| {
                 Error::Runtime(
                     crate::fiber::resume_requires_handle(handle_value),

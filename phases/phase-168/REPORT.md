@@ -3,13 +3,15 @@
 ## What changed
 | File | Lines | What |
 |---|---|---|
-| src/fiber.rs | +526 | Shared `fiber` module name, hidden `Value::object` handle marker, per-VM handle namespace token, fallible id allocation that refuses exhaustion instead of reusing `usize::MAX`, non-consuming bounded `FinishedFibers` tombstones, `MAX_LIVE_FIBERS` / `MAX_FIBER_STACK_BYTES`, shared error messages (including nested-driver yield refusal), and unit tests for forged, cross-VM, field-mutated, exhausted-id, and repeated-lookup handles |
+| src/fiber.rs | +611 | Shared `fiber` module name, hidden `Value::object` handle marker backed by a per-program side table keyed by opaque fixed-width tags (no id or token encoded in the object name), side-table cleanup when finished tombstones evict, fallible id allocation that refuses exhaustion instead of reusing `usize::MAX`, non-consuming bounded `FinishedFibers` tombstones, `MAX_LIVE_FIBERS` / `MAX_FIBER_STACK_BYTES`, shared error messages (including nested-driver yield refusal), and unit tests for forged, cross-VM, field-mutated, exhausted-id, evicted-marker, and repeated-lookup handles |
 | src/lib.rs | +1 | Registers the internal `fiber` module |
 | src/analyzer.rs | +4 −1 | Accepts the primitive `fiber` module through the shared module-name predicate while keeping declared `module fiber` and unknown-module checks intact; omitted modules remain a runtime profile refusal |
 | src/stdlib.rs | +16 −1 | Keeps `fiber` out of the public module tables (unique runtime primitive), adds `profile_binds_module`, and makes `profile_module_error` refuse `fiber` under the `core` profile in both engines |
-| src/interpreter.rs | +457 −10 | Tree-walking `fiber.spawn` / `fiber.yield` / `fiber.resume`: isolated worker stacks capped at `MAX_FIBER_STACK_BYTES` with scaled call depth, bounded live fibers, per-VM deterministic ids/handles, dropped worker tasks on completion, cumulative output-budget charging across yields, deterministic blocking yields, shared-state snapshots carrying the shared `max_steps` budget, nested catch/finally/module-import yield refusal, `core`-profile gating before `fiber.*` dispatch, and non-consuming finished tombstones |
-| src/bytecode/vm.rs | +394 −10 | Bytecode VM fiber tasks backed by suspended VM instances: live-fiber cap, per-VM handle ids/tokens, dropped task VMs on completion, yield-frame resume delivery, cumulative output-budget charging across yields, snapshots carrying the shared `max_steps` budget, nested-driver yield refusal via drive depth, `core`-profile gating before `fiber.*` dispatch, id-exhaustion refusal, and non-consuming finished tombstones |
-| tests/phase_168_fiber_test.rs | +958 | Restored/corrected fiber coverage plus cross-engine edge tests for shadowing, caps, output limits, forged/mutated handles, analyzer/profile refusals, arity/error paths, post-yield failure, nested spawns, shared step budgets, nested-driver yield refusal, map-callback yields, repeated finished refusals, and explicit failure assertions |
+| src/interpreter.rs | +463 −11 | Tree-walking `fiber.spawn` / `fiber.yield` / `fiber.resume`: isolated worker stacks capped at `MAX_FIBER_STACK_BYTES` with scaled call depth, bounded live fibers, per-program side-table handles that cannot leak a process counter or resolve cross-VM, dropped worker tasks on completion, cumulative output-budget charging across yields, deterministic blocking yields, shared-state snapshots carrying the shared `max_steps` budget, nested catch/finally/module-import yield refusal, `core`-profile gating before `fiber.*` dispatch, non-consuming finished tombstones, and opaque object-type inspection for internal markers |
+| src/bytecode/vm.rs | +393 −10 | Bytecode VM fiber tasks backed by suspended VM instances: live-fiber cap, per-program side-table handles, dropped task VMs on completion, yield-frame resume delivery, cumulative output-budget charging across yields, snapshots carrying the shared `max_steps` budget, nested-driver yield refusal via drive depth, `core`-profile gating before `fiber.*` dispatch, id-exhaustion refusal, and non-consuming finished tombstones |
+| src/repl/mod.rs | +69 | Treats fiber handle marker objects as opaque in `.dir`/`.types` inspection so the internal allocation tag never appears in session output, and tests `.dir`, `.types`, and `.mem` determinism across two sessions |
+| tests/phase_168_fiber_test.rs | +1050 | Restored/corrected fiber coverage plus cross-engine edge tests for shadowing, caps, output limits, forged/mutated handles, analyzer/profile refusals, arity/error paths, post-yield failure, nested spawns, shared step budgets, nested-driver yield refusal, map-callback yields, repeated finished refusals, zero-argument resume, sibling-fiber independence, opaque deterministic marker inspection, and explicit failure assertions |
+| SURVEY.md | +1 −1 | Re-anchored the `regex_builtin` citation from `src/stdlib.rs:2422` to `src/stdlib.rs:2437` after the stdlib line shift from this phase |
 | phases/phase-168/REPORT.md | +75 | Phase evidence report |
 
 ## Tests added
@@ -43,26 +45,34 @@
 | edge_fiber_yield_inside_higher_order_map_resumes_both_engines | Frame-driven higher-order `map` callbacks suspend and resume yields identically in both engines |
 | fiber::tests::edge_fiber_id_allocation_refuses_exhaustion_instead_of_reusing_id | Unit: id allocation returns `None` at exhaustion instead of reusing `usize::MAX` |
 | fiber::tests::edge_finished_fiber_tombstones_survive_lookups_until_evicted | Unit: repeated lookups keep tombstones until bounded FIFO eviction |
-| fiber::tests::edge_forged_fiber_handle_records_are_refused | Unit: numeric field, unrelated object marker, and truncated marker names are refused |
+| fiber::tests::edge_forged_fiber_handle_records_are_refused | Unit: numeric field, unrelated object marker, and a marker tag never minted by the program are refused |
 | fiber::tests::edge_fiber_handle_is_scoped_to_its_vm | Unit: handles resolve only in their owning VM namespace |
-| fiber::tests::edge_mutating_a_marker_field_cannot_retarget_a_handle | Unit: marker fields are writable but the opaque marker name still carries the original identity |
+| fiber::tests::edge_mutating_a_marker_field_cannot_retarget_a_handle | Unit: marker fields are writable but the opaque marker's side-table identity still resolves the original fiber |
 | interpreter::tests::edge_a_fiber_handle_from_another_vm_is_refused | Unit: tree-walking VM refuses a handle minted by another VM |
 | bytecode::vm::explicit_limits_tests::edge_a_fiber_handle_from_another_vm_is_refused | Unit: bytecode VM refuses a handle minted by another VM |
+| edge_fiber_resume_without_handle_is_a_catchable_error | Explicit `is_err()` failure assertion for zero-argument `fiber.resume()` in both engines |
+| edge_fiber_finished_handles_do_not_affect_sibling_fibers | Finishing one fiber does not disturb a sibling's suspended frame |
+| edge_fiber_yield_arity_error_inside_worker_reaches_joiner | Arity failure inside a worker propagates to the joiner as a catchable error |
+| edge_fiber_marker_inspection_output_is_opaque_and_deterministic | Marker `type_of`, display, `to_text`, and JSON output stay opaque and identical across programs |
+| fiber::tests::edge_finished_tombstone_eviction_releases_its_marker_mapping | Unit: evicting a finished tombstone also releases its side-table marker mapping |
+| repl::tests::environment_map::edge_fiber_handle_inspection_does_not_leak_the_marker_name | REPL `.dir` / `.types` / `.mem` outputs are marker-free and identical across two sessions |
 
 ## Gates
 | Gate | Result |
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 1023 passed, 0 failed, 0 ignored |
-| cargo test --test phase_168_fiber_test | 26 passed, 0 failed, 0 ignored |
+| cargo test --lib | 1025 passed, 0 failed, 0 ignored |
+| cargo test --test phase_168_fiber_test | 30 passed, 0 failed, 0 ignored |
+| cargo test --test stdlib_gap_survey_test | 6 passed, 0 failed |
 | cargo test --test stdlib_profile_test | 19 passed, 0 failed |
 | cargo test --test stdlib_module_names_test | 24 passed, 0 failed |
-| RBOPS_PREFLIGHT=1 rbops/verify.sh "phase-168" | PREFLIGHT CLEAN — manifest, dependencies, diff hygiene, test policy pass; fmt/examples and cargo test skipped by preflight; report-honesty warns only that the stale /tmp/test.log count (4921) exceeds this targeted lib run count (1023) |
+| RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-168" | PREFLIGHT CLEAN — manifest, dependencies, diff hygiene, test policy pass; fmt/examples and cargo test skipped by preflight; report-honesty warns only that the stale /tmp/test.log count (4933) exceeds this targeted lib run count (1025) |
 
 ## Invariants touched
 - No `Value` variants or language invariants changed; fiber handles use a hidden record field carrying an unforgeable `Value::object` marker.
-- Fiber handle ids are per-VM deterministic; the hidden object marker also carries a VM namespace token so handles cannot be forged in source or replayed in another VM.
+- Fiber handle ids live in a per-program side table keyed by an opaque fixed-width marker tag; handles cannot be forged in source, the tag encodes no id/token layout, and a handle from another VM does not resolve.
+- User-visible inspection (`type_of`, display, JSON, REPL `.dir` / `.types`) treats fiber marker objects as opaque and never prints the internal marker tag.
 - `fiber` is accepted as a runtime/analyzer module receiver; existing declared modules of the same name still take precedence.
 - Worker failures are surfaced at the joiner's resume call as catchable runtime/limit failures.
 - Live fibers are bounded at 16; finished tasks/threads/VM clones are dropped immediately, with a bounded non-consuming tombstone retaining the "finished" refusal until evicted.

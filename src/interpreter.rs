@@ -905,7 +905,7 @@ pub struct Vm {
     ///
     /// A root VM owns the program; a VM built for a fiber inherits a weak
     /// reference to the same one, so nested spawns share its live-fiber budget,
-    /// handle token and task table. The worker holds no strong reference, so a
+    /// handle table and task table. The worker holds no strong reference, so a
     /// task in the shared table cannot keep its own program alive.
     fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
     /// The yielding side of the fiber currently executing on this VM, if any.
@@ -2001,7 +2001,13 @@ impl Vm {
     /// ambiguous shape is a plain record rather than a guess.
     pub fn object_type_of_value(&self, value: &Value, hint: Option<&str>) -> Option<String> {
         match (value).kind() {
-            ValueKind::Object(object) => Some(object.name.clone()),
+            ValueKind::Object(object) => {
+                if crate::fiber::is_handle_marker_name(&object.name) {
+                    None
+                } else {
+                    Some(object.name.clone())
+                }
+            }
             ValueKind::Record(fields) => {
                 let mut matches: Vec<&String> = self
                     .context
@@ -4883,7 +4889,7 @@ impl Vm {
             },
             charge,
         );
-        Ok(crate::fiber::make_handle(id, program.token()))
+        Ok(program.make_handle(id))
     }
 
     fn yield_fiber(&mut self, value: Value) -> Result<Value> {
@@ -4938,9 +4944,8 @@ impl Vm {
             ));
         };
         let handle_value = args.first();
-        let vm_token = program.token();
         let id = handle_value
-            .and_then(|value| crate::fiber::handle_id(value, vm_token))
+            .and_then(|value| program.handle_id(value))
             .ok_or_else(|| {
                 Error::Runtime(
                     crate::fiber::resume_requires_handle(handle_value),

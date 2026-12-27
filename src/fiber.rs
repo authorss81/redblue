@@ -22,16 +22,20 @@ pub(crate) const MODULE: &str = "fiber";
 /// an ordinary record such as `{fiber: 1}` is refused by the handle check.
 pub(crate) const HANDLE_FIELD: &str = "__fiber_handle";
 
-/// The hidden object type that marks a real fiber handle.
+/// Prefix of the opaque object name that marks a real fiber handle.
 ///
 /// Redblue source cannot construct an `Object` value, so a hand-written record
-/// such as `{__fiber_handle: 0}` cannot pass [`handle_id`]. The identity is in
-/// the object's immutable name rather than in its fields: a program can pull
-/// the marker out of a handle record with `f.__fiber_handle` and write fields
-/// on it with `set marker.id to ...`, but it cannot change the object's name.
-/// Encoding the owning VM's token and the fiber id in that name keeps a marker
-/// from being retargeted to another fiber or accepted by another VM even though
-/// per-VM ids start at zero.
+/// such as `{__fiber_handle: 0}` cannot pass [`FiberProgram::handle_id`]. The
+/// identity is in the object's immutable name rather than in its fields: a
+/// program can pull the marker out of a handle record with `f.__fiber_handle`
+/// and write fields on it with `set marker.id to ...`, but it cannot change the
+/// object's name.
+///
+/// The name is an opaque fixed-width allocation tag with no readable structure.
+/// The owning program's side table maps that tag to its per-VM fiber id, so the
+/// id is never printed or encoded in a spelling a program can read back. The
+/// fixed width also keeps byte-weight reports independent of how many handles a
+/// process has minted.
 const HANDLE_MARKER_PREFIX: &str = "__fiber_handle_marker:";
 
 /// The most live (spawned but unfinished) fibers one VM may hold at once.
@@ -79,13 +83,25 @@ pub(crate) fn fiber_stack_and_depth(max_call_depth: usize) -> (usize, usize) {
     (1024 * 1024, max_call_depth.max(1))
 }
 
-/// Allocates a token that identifies one VM's fiber-handle namespace.
+/// Mints the opaque fixed-width tag for one handle marker.
 ///
-/// The token is never printed: a handle renders as `{__fiber_handle: <object>}`,
-/// so process-wide allocation order does not leak into program output.
-pub(crate) fn next_vm_token() -> usize {
-    static NEXT_VM_TOKEN: AtomicUsize = AtomicUsize::new(1);
-    NEXT_VM_TOKEN.fetch_add(1, Ordering::Relaxed)
+/// The serial is an internal allocation tag, not a value a program can read:
+/// a handle renders as `{__fiber_handle: <object>}`, and the inspection helpers
+/// treat marker objects as opaque. The owning program maps this tag to the
+/// fiber id in its side table instead of encoding the id in the name.
+fn next_marker_name() -> String {
+    static NEXT_MARKER: AtomicUsize = AtomicUsize::new(1);
+    let serial = NEXT_MARKER.fetch_add(1, Ordering::Relaxed);
+    format!("{HANDLE_MARKER_PREFIX}{serial:016x}")
+}
+
+/// Whether `name` is an internal fiber-handle marker object name.
+///
+/// User-facing inspection paths (`.dir`, `.types`, `type_of`) use this to keep
+/// the internal allocation tag out of program-visible output.
+pub(crate) fn is_handle_marker_name(name: &str) -> bool {
+    name.strip_prefix(HANDLE_MARKER_PREFIX)
+        .is_some_and(|tag| tag.len() == 16 && tag.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// A live-fiber budget charge held by a task slot while the fiber is alive.
@@ -112,31 +128,80 @@ pub(crate) struct FiberSlot<T> {
 /// State shared by every VM in one fiber tree.
 ///
 /// A `fiber.spawn` inside a fiber belongs to the same program as the spawn that
-/// created its parent: it charges the same live-fiber budget, mints handles in
-/// the same token namespace and stores its task where any VM in the tree can
+/// created its parent: it charges the same live-fiber budget, resolves handles
+/// through the same side table and stores its task where any VM in the tree can
 /// resume it. Root VMs own this through an `Arc`; worker VMs hold only a `Weak`
 /// so a task stored in the map cannot keep its own program alive.
 pub(crate) struct FiberProgram<T> {
-    vm_token: usize,
     next_id: AtomicUsize,
     live: Arc<AtomicUsize>,
     tasks: Mutex<HashMap<usize, FiberSlot<T>>>,
     finished: Mutex<FinishedFibers>,
+    markers: Mutex<HandleMarkers>,
+}
+
+/// The side table that maps opaque marker names to fiber ids for one program.
+///
+/// Keeping the ids here rather than in the marker's spelling means a program
+/// never sees a process-wide counter or the marker layout. Entries are dropped
+/// when their fiber's finished tombstone is evicted, so the table stays bounded
+/// by the live-fiber cap plus the finished-tombstone cap.
+#[derive(Default)]
+struct HandleMarkers {
+    by_name: HashMap<String, usize>,
+    name_by_id: HashMap<usize, String>,
 }
 
 impl<T> FiberProgram<T> {
     fn new() -> Self {
         Self {
-            vm_token: next_vm_token(),
             next_id: AtomicUsize::new(0),
             live: Arc::new(AtomicUsize::new(0)),
             tasks: Mutex::new(HashMap::new()),
             finished: Mutex::new(FinishedFibers::default()),
+            markers: Mutex::new(HandleMarkers::default()),
         }
     }
 
-    pub(crate) fn token(&self) -> usize {
-        self.vm_token
+    /// Builds the record a program holds for fiber `id` and records its opaque
+    /// marker in this program's side table.
+    pub(crate) fn make_handle(&self, id: usize) -> Value {
+        let name = next_marker_name();
+        {
+            let mut markers = self
+                .markers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(previous) = markers.name_by_id.insert(id, name.clone()) {
+                markers.by_name.remove(&previous);
+            }
+            markers.by_name.insert(name.clone(), id);
+        }
+        let mut fields = Fields::new();
+        fields.insert(HANDLE_FIELD.to_string(), Value::object(name, Fields::new()));
+        Value::record(fields)
+    }
+
+    /// The fiber id a handle value names in this program, or `None` for anything
+    /// else: an ordinary record, a forged record, or a handle from another VM.
+    pub(crate) fn handle_id(&self, value: &Value) -> Option<usize> {
+        let ValueKind::Record(fields) = value.kind() else {
+            return None;
+        };
+        if fields.len() != 1 {
+            return None;
+        }
+        let ValueKind::Object(marker) = fields.get(HANDLE_FIELD)?.kind() else {
+            return None;
+        };
+        if !is_handle_marker_name(&marker.name) {
+            return None;
+        }
+        let markers = self
+            .markers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        markers.by_name.get(&marker.name).copied()
     }
 
     /// Reserves the next fiber id in this program's shared namespace.
@@ -217,11 +282,22 @@ impl<T> FiberProgram<T> {
     }
 
     pub(crate) fn remember_finished(&self, id: usize) {
-        let mut finished = self
-            .finished
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        finished.remember(id);
+        let evicted = {
+            let mut finished = self
+                .finished
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            finished.remember(id)
+        };
+        if let Some(evicted_id) = evicted {
+            let mut markers = self
+                .markers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(name) = markers.name_by_id.remove(&evicted_id) {
+                markers.by_name.remove(&name);
+            }
+        }
     }
 
     pub(crate) fn is_finished(&self, id: usize) -> bool {
@@ -269,18 +345,22 @@ pub(crate) struct FinishedFibers {
 }
 
 impl FinishedFibers {
-    /// Remembers `id`, dropping the oldest tombstone if the bound is reached.
+    /// Remembers `id`, dropping and returning the oldest tombstone if the bound
+    /// is reached.
     ///
     /// A tombstone stays until the bound evicts it, so every later resume of
     /// the same handle still reports the finished refusal rather than forgetting
-    /// the fiber after one lookup.
-    pub(crate) fn remember(&mut self, id: usize) {
+    /// the fiber after one lookup. The returned id lets the owning program drop
+    /// its marker side-table entry at the same time.
+    pub(crate) fn remember(&mut self, id: usize) -> Option<usize> {
         if self.contains(id) {
-            return;
+            return None;
         }
         self.ids.push_back(id);
-        while self.ids.len() > MAX_FINISHED_FIBERS {
-            self.ids.pop_front();
+        if self.ids.len() > MAX_FINISHED_FIBERS {
+            self.ids.pop_front()
+        } else {
+            None
         }
     }
 
@@ -288,45 +368,6 @@ impl FinishedFibers {
     pub(crate) fn contains(&self, id: usize) -> bool {
         self.ids.contains(&id)
     }
-}
-
-/// Builds the value a program holds for fiber `id` in the VM identified by
-/// `vm_token`.
-pub(crate) fn make_handle(id: usize, vm_token: usize) -> Value {
-    let mut fields = Fields::new();
-    fields.insert(
-        HANDLE_FIELD.to_string(),
-        Value::object(
-            format!("{HANDLE_MARKER_PREFIX}{vm_token}:{id}"),
-            Fields::new(),
-        ),
-    );
-    Value::record(fields)
-}
-
-/// The fiber id a handle value names for `vm_token`, or `None` for anything
-/// else: an ordinary record, a forged record, or a handle from another VM.
-pub(crate) fn handle_id(value: &Value, vm_token: usize) -> Option<usize> {
-    let ValueKind::Record(fields) = value.kind() else {
-        return None;
-    };
-    if fields.len() != 1 {
-        return None;
-    }
-    let ValueKind::Object(marker) = fields.get(HANDLE_FIELD)?.kind() else {
-        return None;
-    };
-    let rest = marker.name.strip_prefix(HANDLE_MARKER_PREFIX)?;
-    let (token_text, id_text) = rest.split_once(':')?;
-    let token: usize = token_text.parse().ok()?;
-    if token != vm_token {
-        return None;
-    }
-    let id: usize = id_text.parse().ok()?;
-    if marker.name != format!("{HANDLE_MARKER_PREFIX}{vm_token}:{id}") {
-        return None;
-    }
-    Some(id)
 }
 
 pub(crate) fn spawn_requires_function(got: Option<&Value>) -> String {
@@ -396,12 +437,12 @@ mod tests {
 
     #[test]
     fn edge_forged_fiber_handle_records_are_refused() {
-        let token = next_vm_token();
+        let program = FiberProgram::<()>::new();
 
         let mut numeric = Fields::new();
         numeric.insert(HANDLE_FIELD.to_string(), Value::Number(0.0));
         assert_eq!(
-            handle_id(&Value::record(numeric), token),
+            program.handle_id(&Value::record(numeric)),
             None,
             "a record spelling the hidden field with a guessed number is not a handle"
         );
@@ -412,7 +453,7 @@ mod tests {
             Value::object("deque".to_string(), Fields::new()),
         );
         assert_eq!(
-            handle_id(&Value::record(wrong_marker), token),
+            program.handle_id(&Value::record(wrong_marker)),
             None,
             "a record carrying an unrelated object under the hidden field is not a handle"
         );
@@ -420,24 +461,23 @@ mod tests {
         let mut incomplete = Fields::new();
         incomplete.insert(
             HANDLE_FIELD.to_string(),
-            Value::object(format!("{HANDLE_MARKER_PREFIX}{token}"), Fields::new()),
+            Value::object(format!("{HANDLE_MARKER_PREFIX}{:016x}", 1), Fields::new()),
         );
         assert_eq!(
-            handle_id(&Value::record(incomplete), token),
+            program.handle_id(&Value::record(incomplete)),
             None,
-            "a marker without its fiber id is not a handle"
+            "a marker this program never minted is not a handle"
         );
     }
 
     #[test]
     fn edge_fiber_handle_is_scoped_to_its_vm() {
-        let first = next_vm_token();
-        let second = next_vm_token();
-        assert_ne!(first, second, "each VM gets its own handle namespace");
-        let handle = make_handle(7, first);
-        assert_eq!(handle_id(&handle, first), Some(7));
+        let first = FiberProgram::<()>::new();
+        let second = FiberProgram::<()>::new();
+        let handle = first.make_handle(7);
+        assert_eq!(first.handle_id(&handle), Some(7));
         assert_eq!(
-            handle_id(&handle, second),
+            second.handle_id(&handle),
             None,
             "a handle from one VM must not resolve in another VM"
         );
@@ -445,6 +485,25 @@ mod tests {
             handle.to_string(),
             "{__fiber_handle: <object>}",
             "printing a handle must not leak a process-wide counter"
+        );
+        let ValueKind::Record(fields) = handle.kind() else {
+            panic!("a handle must be a record");
+        };
+        let ValueKind::Object(marker) = fields
+            .get(HANDLE_FIELD)
+            .expect("a handle has the hidden field")
+            .kind()
+        else {
+            panic!("the marker must be an object");
+        };
+        assert!(
+            is_handle_marker_name(&marker.name),
+            "the marker object's name is the internal opaque tag"
+        );
+        assert!(
+            !marker.name.contains(":7") && !marker.name.contains("::"),
+            "the marker name must not encode the fiber id or a token:id layout: {}",
+            marker.name
         );
     }
 
@@ -502,8 +561,8 @@ mod tests {
 
     #[test]
     fn edge_mutating_a_marker_field_cannot_retarget_a_handle() {
-        let token = next_vm_token();
-        let handle = make_handle(7, token);
+        let program = FiberProgram::<()>::new();
+        let handle = program.make_handle(7);
         let ValueKind::Record(fields) = handle.kind() else {
             panic!("a handle must be a record");
         };
@@ -518,9 +577,35 @@ mod tests {
         let mut forged = Fields::new();
         forged.insert(HANDLE_FIELD.to_string(), marker);
         assert_eq!(
-            handle_id(&Value::record(forged), token),
+            program.handle_id(&Value::record(forged)),
             Some(7),
-            "a written field must not change the id baked into the marker name"
+            "a written field must not change the identity behind the marker object"
+        );
+    }
+
+    #[test]
+    fn edge_finished_tombstone_eviction_releases_its_marker_mapping() {
+        let program = FiberProgram::<()>::new();
+        let first = program.make_handle(0);
+        program.remember_finished(0);
+        for id in 1..MAX_FINISHED_FIBERS {
+            let handle = program.make_handle(id);
+            assert_eq!(program.handle_id(&handle), Some(id));
+            program.remember_finished(id);
+        }
+        assert_eq!(program.handle_id(&first), Some(0));
+        let newest = program.make_handle(MAX_FINISHED_FIBERS);
+        assert_eq!(program.handle_id(&newest), Some(MAX_FINISHED_FIBERS));
+        program.remember_finished(MAX_FINISHED_FIBERS);
+        assert_eq!(
+            program.handle_id(&first),
+            None,
+            "evicting the oldest finished tombstone must also drop its marker mapping"
+        );
+        assert_eq!(
+            program.handle_id(&newest),
+            Some(MAX_FINISHED_FIBERS),
+            "the newest finished marker stays resolvable with its tombstone"
         );
     }
 }

@@ -984,6 +984,10 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
                 );
                 shapes.entry(label.clone()).or_insert(label);
             }
+            ValueKind::Object(object) if crate::fiber::is_handle_marker_name(&object.name) => {
+                // A fiber handle's marker object is internal machinery: its
+                // opaque allocation tag is not a session shape to list.
+            }
             ValueKind::Object(object) => {
                 let label = format!(
                     "object {} {{{}}}",
@@ -15316,6 +15320,71 @@ mod tests {
             assert!(
                 !hints.iter().any(|line| line == "  files: nothing"),
                 "an import's Nothing placeholder is not a user binding: {hints:?}"
+            );
+        }
+
+        #[test]
+        fn edge_fiber_handle_inspection_does_not_leak_the_marker_name() {
+            let lines = &[
+                "set f to fiber.spawn(to () give back 1 end)",
+                "set marker to f.__fiber_handle",
+            ];
+            let mut first = Repl::new();
+            let mut second = Repl::new();
+            feed(&mut first, lines);
+            feed(&mut second, lines);
+
+            let first_dir = first
+                .dir_answer("marker")
+                .expect("the marker is a value to describe");
+            let second_dir = second
+                .dir_answer("marker")
+                .expect("the marker is a value to describe");
+            assert_eq!(
+                first_dir, second_dir,
+                "two sessions must describe a fiber marker identically"
+            );
+            assert!(
+                first_dir.iter().any(|line| line == "kind: object"),
+                "the marker is still an object: {first_dir:?}"
+            );
+            assert!(
+                first_dir
+                    .iter()
+                    .all(|line| line != "type: __fiber_handle_marker"),
+                "the internal marker tag is not a user-facing type: {first_dir:?}"
+            );
+            assert!(
+                first_dir
+                    .iter()
+                    .all(|line| !line.contains("__fiber_handle_marker")),
+                "the marker name must not appear in .dir: {first_dir:?}"
+            );
+
+            let first_types = first.types_lines();
+            let second_types = second.types_lines();
+            assert_eq!(
+                first_types, second_types,
+                "two sessions must list the same shapes for a fiber handle"
+            );
+            assert!(
+                first_types
+                    .iter()
+                    .all(|line| !line.contains("__fiber_handle_marker")),
+                "the marker name must not appear in .types: {first_types:?}"
+            );
+
+            let first_mem = first.memory_answer();
+            let second_mem = second.memory_answer();
+            assert_eq!(
+                first_mem, second_mem,
+                "a handle's byte weight must not depend on the internal allocation tag"
+            );
+            assert!(
+                first_mem
+                    .iter()
+                    .all(|line| !line.contains("__fiber_handle_marker")),
+                "the marker name must not appear in .mem: {first_mem:?}"
             );
         }
     }
