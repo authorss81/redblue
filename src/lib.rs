@@ -36,6 +36,7 @@ mod random;
 pub mod registry;
 pub mod repl;
 mod runtime;
+pub mod scheduler;
 pub mod shape;
 pub mod statistics;
 pub mod stdlib;
