@@ -4,8 +4,9 @@
 //! engines, so the handle representation and the refusal wording live here once
 //! rather than being written twice and drifting.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::error::{Error, Span};
 use crate::value::{Fields, Value, ValueKind};
@@ -54,6 +55,30 @@ const MAX_FINISHED_FIBERS: usize = 64;
 /// fiber still hits a catchable `Limit` instead of overflowing the native stack.
 pub(crate) const MAX_FIBER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
+/// The stack size and logical call-depth limit one fiber gets on this target.
+///
+/// Both engines use this one calculation so a program recursing inside a fiber
+/// succeeds or fails at the same depth whichever engine runs it:
+/// `stack_size` is the parent's stack budget clamped to a fiber-sized stack,
+/// and the depth is the number of frames that stack can physically hold,
+/// never more than the parent's own limit. On `wasm32` there is no worker
+/// thread stack to size, so the logical limit stays the parent's.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn fiber_stack_and_depth(max_call_depth: usize) -> (usize, usize) {
+    let stack_size = max_call_depth
+        .saturating_mul(crate::interpreter::STACK_BYTES_PER_CALL)
+        .clamp(1024 * 1024, MAX_FIBER_STACK_BYTES);
+    let depth = (stack_size / crate::interpreter::STACK_BYTES_PER_CALL)
+        .min(max_call_depth)
+        .max(1);
+    (stack_size, depth)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn fiber_stack_and_depth(max_call_depth: usize) -> (usize, usize) {
+    (1024 * 1024, max_call_depth.max(1))
+}
+
 /// Allocates a token that identifies one VM's fiber-handle namespace.
 ///
 /// The token is never printed: a handle renders as `{__fiber_handle: <object>}`,
@@ -63,6 +88,163 @@ pub(crate) fn next_vm_token() -> usize {
     NEXT_VM_TOKEN.fetch_add(1, Ordering::Relaxed)
 }
 
+/// A live-fiber budget charge held by a task slot while the fiber is alive.
+///
+/// Kept together with the task rather than with the map entry, so taking a
+/// fiber out of the map to resume it does not free its slot in the cap: the
+/// fiber is still alive until it finishes or its task is dropped.
+pub(crate) struct LiveFiberCharge {
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for LiveFiberCharge {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// One live fiber and the charge that accounts for it in the program's cap.
+pub(crate) struct FiberSlot<T> {
+    pub(crate) task: T,
+    _charge: LiveFiberCharge,
+}
+
+/// State shared by every VM in one fiber tree.
+///
+/// A `fiber.spawn` inside a fiber belongs to the same program as the spawn that
+/// created its parent: it charges the same live-fiber budget, mints handles in
+/// the same token namespace and stores its task where any VM in the tree can
+/// resume it. Root VMs own this through an `Arc`; worker VMs hold only a `Weak`
+/// so a task stored in the map cannot keep its own program alive.
+pub(crate) struct FiberProgram<T> {
+    vm_token: usize,
+    next_id: AtomicUsize,
+    live: Arc<AtomicUsize>,
+    tasks: Mutex<HashMap<usize, FiberSlot<T>>>,
+    finished: Mutex<FinishedFibers>,
+}
+
+impl<T> FiberProgram<T> {
+    fn new() -> Self {
+        Self {
+            vm_token: next_vm_token(),
+            next_id: AtomicUsize::new(0),
+            live: Arc::new(AtomicUsize::new(0)),
+            tasks: Mutex::new(HashMap::new()),
+            finished: Mutex::new(FinishedFibers::default()),
+        }
+    }
+
+    pub(crate) fn token(&self) -> usize {
+        self.vm_token
+    }
+
+    /// Reserves the next fiber id in this program's shared namespace.
+    pub(crate) fn next_id(&self) -> usize {
+        self.next_id
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Charges one live-fiber slot, or returns `None` when the program is at
+    /// [`MAX_LIVE_FIBERS`].
+    pub(crate) fn charge_live(&self) -> Option<LiveFiberCharge> {
+        let mut current = self.live.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_LIVE_FIBERS {
+                return None;
+            }
+            match self.live.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(LiveFiberCharge {
+                        live: Arc::clone(&self.live),
+                    })
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub(crate) fn insert(&self, id: usize, task: T, charge: LiveFiberCharge) {
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.insert(id, FiberSlot { task, _charge: charge });
+    }
+
+    pub(crate) fn take(&self, id: usize) -> Option<FiberSlot<T>> {
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.remove(&id)
+    }
+
+    pub(crate) fn put(&self, id: usize, slot: FiberSlot<T>) {
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.insert(id, slot);
+    }
+
+    pub(crate) fn remember_finished(&self, id: usize) {
+        let mut finished = self
+            .finished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        finished.remember(id);
+    }
+
+    pub(crate) fn take_finished(&self, id: usize) -> bool {
+        let mut finished = self
+            .finished
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        finished.take(id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_count(&self) -> usize {
+        self.live.load(Ordering::Acquire)
+    }
+}
+
+/// Whether a VM owns a fiber program or belongs to one owned by an ancestor.
+pub(crate) enum FiberProgramRef<T> {
+    Owner(Arc<FiberProgram<T>>),
+    Inherited(Weak<FiberProgram<T>>),
+}
+
+impl<T> FiberProgramRef<T> {
+    pub(crate) fn new_owner() -> Self {
+        FiberProgramRef::Owner(Arc::new(FiberProgram::new()))
+    }
+
+    /// A reference to the same program for a child VM, without taking an
+    /// owning `Arc` that would form a cycle through the shared task map.
+    pub(crate) fn inherit(&self) -> Self {
+        let weak = match self {
+            FiberProgramRef::Owner(program) => Arc::downgrade(program),
+            FiberProgramRef::Inherited(program) => program.clone(),
+        };
+        FiberProgramRef::Inherited(weak)
+    }
+
+    pub(crate) fn upgrade(&self) -> Option<Arc<FiberProgram<T>>> {
+        match self {
+            FiberProgramRef::Owner(program) => Some(Arc::clone(program)),
+            FiberProgramRef::Inherited(program) => program.upgrade(),
+        }
+    }
+}
+
 /// Finished fiber ids remembered for the "already finished" refusal.
 #[derive(Default)]
 pub(crate) struct FinishedFibers {
@@ -70,10 +252,6 @@ pub(crate) struct FinishedFibers {
 }
 
 impl FinishedFibers {
-    pub(crate) fn clear(&mut self) {
-        self.ids.clear();
-    }
-
     /// Remembers `id`, dropping the oldest tombstone if the bound is reached.
     pub(crate) fn remember(&mut self, id: usize) {
         self.ids.push_back(id);

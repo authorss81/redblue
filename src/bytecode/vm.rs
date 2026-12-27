@@ -1297,16 +1297,12 @@ pub struct BytecodeVm {
     /// How many hot loops were rejected by the OSR entry checks and stayed in
     /// the bytecode VM.
     osr_rejections: usize,
-    /// Live cooperative fibers spawned by this VM, by handle id.
-    fibers: HashMap<usize, FiberTask>,
-    /// Finished fiber ids remembered briefly so one later resume can still say
-    /// "finished" rather than "not a handle".
-    finished_fibers: crate::fiber::FinishedFibers,
-    /// The next fiber id this VM hands out, per VM so handles are deterministic
-    /// per program.
-    next_fiber_id: usize,
-    /// The token that scopes this VM's fiber handles to this VM.
-    fiber_vm_token: usize,
+    /// The shared fiber namespace this VM belongs to.
+    ///
+    /// A root VM owns the program; a fiber's VM inherits a weak reference to
+    /// the same one, so nested spawns share the live-fiber budget, handle token
+    /// and task table without a task in that table keeping the program alive.
+    fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
     /// Whether this VM is the worker side of a fiber.
     in_fiber: bool,
     /// The value a fiber is yielding with, while its worker is suspended at
@@ -1404,6 +1400,13 @@ impl BytecodeVm {
     }
 
     fn in_dir(root: &std::path::Path) -> Self {
+        Self::in_dir_with_program(root, crate::fiber::FiberProgramRef::new_owner())
+    }
+
+    fn in_dir_with_program(
+        root: &std::path::Path,
+        fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
+    ) -> Self {
         Self {
             profile: stdlib::StdlibProfile::Full,
             root: root.to_path_buf(),
@@ -1476,10 +1479,7 @@ impl BytecodeVm {
             osr_completions: 0,
             osr_deopts: Vec::new(),
             osr_rejections: 0,
-            fibers: HashMap::new(),
-            finished_fibers: crate::fiber::FinishedFibers::default(),
-            next_fiber_id: 0,
-            fiber_vm_token: crate::fiber::next_vm_token(),
+            fiber_program,
             in_fiber: false,
             fiber_yielded: None,
             fiber_yield_frame: None,
@@ -5462,7 +5462,7 @@ impl BytecodeVm {
     }
 
     fn fork_for_fiber(&self) -> BytecodeVm {
-        let mut vm = BytecodeVm::in_dir(&self.root);
+        let mut vm = BytecodeVm::in_dir_with_program(&self.root, self.fiber_program.inherit());
         vm.profile = self.profile;
         vm.pins = self.pins.rebased(&self.root);
         vm.globals = self.globals.clone();
@@ -5472,7 +5472,7 @@ impl BytecodeVm {
         vm.declared_modules = self.declared_modules.clone();
         vm.published_members = self.published_members.clone();
         vm.objects = self.objects.clone();
-        vm.max_call_depth = self.max_call_depth;
+        vm.max_call_depth = crate::fiber::fiber_stack_and_depth(self.max_call_depth).1;
         vm.max_steps = self.max_steps;
         vm.max_iterations = self.max_iterations;
         vm.hot_loop_threshold = self.hot_loop_threshold;
@@ -5567,14 +5567,19 @@ impl BytecodeVm {
                 ))
             }
         };
-        if self.fibers.len() >= crate::fiber::MAX_LIVE_FIBERS {
+        let Some(program) = self.fiber_program.upgrade() else {
+            return Err(Error::Runtime(
+                "fiber was resumed after its joiner ended".to_string(),
+                self.span(),
+            ));
+        };
+        let Some(charge) = program.charge_live() else {
             return Err(Error::Limit(crate::fiber::too_many_fibers(), self.span()));
-        }
+        };
         let call_args = args[1..].to_vec();
-        let id = self.next_fiber_id;
-        self.next_fiber_id = self.next_fiber_id.saturating_add(1);
+        let id = program.next_id();
         let vm = self.fork_for_fiber();
-        self.fibers.insert(
+        program.insert(
             id,
             FiberTask {
                 vm,
@@ -5582,13 +5587,20 @@ impl BytecodeVm {
                 function,
                 args: call_args,
             },
+            charge,
         );
-        Ok(crate::fiber::make_handle(id, self.fiber_vm_token))
+        Ok(crate::fiber::make_handle(id, program.token()))
     }
 
     fn resume_fiber(&mut self, args: Vec<Value>) -> Result<Value> {
+        let Some(program) = self.fiber_program.upgrade() else {
+            return Err(Error::Runtime(
+                "fiber was resumed after its joiner ended".to_string(),
+                self.span(),
+            ));
+        };
         let handle_value = args.first();
-        let vm_token = self.fiber_vm_token;
+        let vm_token = program.token();
         let id = handle_value
             .and_then(|value| crate::fiber::handle_id(value, vm_token))
             .ok_or_else(|| {
@@ -5604,8 +5616,8 @@ impl BytecodeVm {
             ));
         }
         let resume_value = args.get(1).cloned().unwrap_or(Value::Nothing());
-        let Some(mut task) = self.fibers.remove(&id) else {
-            if self.finished_fibers.take(id) {
+        let Some(mut slot) = program.take(id) else {
+            if program.take_finished(id) {
                 return Err(Error::Runtime(crate::fiber::finished(), self.span()));
             }
             return Err(Error::Runtime(
@@ -5614,48 +5626,56 @@ impl BytecodeVm {
             ));
         };
         let snapshot = self.fiber_snapshot();
-        task.vm.apply_fiber_snapshot(snapshot);
-        task.vm.in_fiber = true;
+        slot.task.vm.apply_fiber_snapshot(snapshot);
+        slot.task.vm.in_fiber = true;
         let mut immediate = None;
-        if !task.started {
-            task.started = true;
-            if let Err(error) =
-                task.vm
-                    .call_function(&task.function.name, &task.function, &task.args, None)
-            {
-                let snapshot = task.vm.fiber_event_snapshot();
+        if !slot.task.started {
+            slot.task.started = true;
+            if let Err(error) = slot.task.vm.call_function(
+                &slot.task.function.name,
+                &slot.task.function,
+                &slot.task.args,
+                None,
+            ) {
+                let snapshot = slot.task.vm.fiber_event_snapshot();
                 let merged = self.merge_fiber_snapshot(snapshot);
-                self.finished_fibers.remember(id);
+                program.remember_finished(id);
                 merged?;
                 return Err(crate::fiber::with_span(error, self.span()));
             }
-            if task.vm.frames.is_empty() {
-                immediate = Some(task.vm.stack.pop().unwrap_or(Value::Nothing()));
+            if slot.task.vm.frames.is_empty() {
+                immediate = Some(slot.task.vm.stack.pop().unwrap_or(Value::Nothing()));
             }
-        } else if let Some(frame) = task.vm.fiber_yield_frame.take() {
-            task.vm.fiber_yielded = None;
-            task.vm.push(resume_value);
-            task.vm.advance(frame);
+        } else if let Some(frame) = slot.task.vm.fiber_yield_frame.take() {
+            slot.task.vm.fiber_yielded = None;
+            slot.task.vm.push(resume_value);
+            slot.task.vm.advance(frame);
         }
         let outcome = match immediate {
             Some(value) => Ok(value),
-            None => match task.vm.drive(0) {
+            None => match slot.task.vm.drive(0) {
                 Ok(_) => {
-                    if let Some(value) = task.vm.fiber_yielded.take() {
-                        let snapshot = task.vm.fiber_event_snapshot();
-                        let merged = self.merge_fiber_snapshot(snapshot);
-                        self.fibers.insert(id, task);
-                        merged?;
-                        return Ok(value);
+                    if let Some(value) = slot.task.vm.fiber_yielded.take() {
+                        let snapshot = slot.task.vm.fiber_event_snapshot();
+                        match self.merge_fiber_snapshot(snapshot) {
+                            Ok(()) => {
+                                program.put(id, slot);
+                                return Ok(value);
+                            }
+                            Err(error) => {
+                                program.remember_finished(id);
+                                return Err(error);
+                            }
+                        }
                     }
-                    Ok(std::mem::replace(&mut task.vm.outcome, Value::Nothing()))
+                    Ok(std::mem::replace(&mut slot.task.vm.outcome, Value::Nothing()))
                 }
                 Err(error) => Err(error),
             },
         };
-        let snapshot = task.vm.fiber_event_snapshot();
+        let snapshot = slot.task.vm.fiber_event_snapshot();
         let merged = self.merge_fiber_snapshot(snapshot);
-        self.finished_fibers.remember(id);
+        program.remember_finished(id);
         merged?;
         outcome.map_err(|error| crate::fiber::with_span(error, self.span()))
     }
