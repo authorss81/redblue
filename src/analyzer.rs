@@ -290,6 +290,7 @@ impl Analyzer {
             &mut self.pins,
             &mut self.later,
             false,
+            true,
         );
         self.load_annotations(program);
 
@@ -1792,22 +1793,23 @@ fn collect_later_names(
     pins: &mut crate::manifest::Pins,
     out: &mut LaterNames,
     inside_parallel: bool,
+    record_outer: bool,
 ) {
     for stmt in statements {
         match &stmt.statement {
             Statement::Constant { name, .. } => {
                 out.constants.insert(name.clone());
-                if !inside_parallel {
+                if record_outer && !inside_parallel {
                     out.declared_outside_parallel.insert(name.clone());
                 }
             }
             Statement::Set { name, .. } => {
-                if !inside_parallel {
+                if record_outer && !inside_parallel {
                     out.declared_outside_parallel.insert(name.clone());
                 }
             }
             Statement::SetMultiple { names, .. } => {
-                if !inside_parallel {
+                if record_outer && !inside_parallel {
                     out.declared_outside_parallel.extend(names.iter().cloned());
                 }
             }
@@ -1825,7 +1827,7 @@ fn collect_later_names(
                         &item.name,
                         stmt.span,
                     );
-                    if !inside_parallel {
+                    if record_outer && !inside_parallel {
                         out.declared_outside_parallel.insert(item.name.clone());
                         if let Some(alias) = &item.alias {
                             out.declared_outside_parallel.insert(alias.clone());
@@ -1840,41 +1842,34 @@ fn collect_later_names(
                 else_branch,
                 ..
             } => {
-                collect_later_names(
-                    then_branch,
-                    root,
-                    pins,
-                    out,
-                    inside_parallel,
-                );
-                collect_later_names(
-                    else_branch,
-                    root,
-                    pins,
-                    out,
-                    inside_parallel,
-                );
+                collect_later_names(then_branch, root, pins, out, inside_parallel, record_outer);
+                collect_later_names(else_branch, root, pins, out, inside_parallel, record_outer);
             }
             Statement::Unless { body, .. } => {
-                collect_later_names(body, root, pins, out, inside_parallel);
+                collect_later_names(body, root, pins, out, inside_parallel, record_outer);
             }
             Statement::ForEach { body, .. }
             | Statement::ForRange { body, .. }
             | Statement::Repeat { body, .. }
             | Statement::RepeatUntil { body, .. }
             | Statement::While { body, .. } => {
-                collect_later_names(body, root, pins, out, inside_parallel)
+                collect_later_names(body, root, pins, out, inside_parallel, record_outer)
             }
             Statement::ParallelForEach { body, .. } => {
-                collect_later_names(body, root, pins, out, true)
+                collect_later_names(body, root, pins, out, true, record_outer)
             }
+            // A callable or module body owns its own local bindings, so those
+            // `set`/`constant`/`import` names are not program-scope outer
+            // bindings that a parallel loop elsewhere could collide with. The
+            // walk still collects `constants`/`imported` names from inside the
+            // body for deferred reads, but never marks them as outer bindings.
             Statement::Function { body, .. }
             | Statement::Method { body, .. }
             | Statement::Object { body, .. }
             | Statement::Module { body, .. }
             | Statement::Test { body, .. }
             | Statement::Using { body, .. } => {
-                collect_later_names(body, root, pins, out, inside_parallel)
+                collect_later_names(body, root, pins, out, inside_parallel, false)
             }
             Statement::Try {
                 body,
@@ -1882,18 +1877,18 @@ fn collect_later_names(
                 finally_body,
                 ..
             } => {
-                collect_later_names(body, root, pins, out, inside_parallel);
-                collect_later_names(catch_body, root, pins, out, inside_parallel);
-                collect_later_names(finally_body, root, pins, out, inside_parallel);
+                collect_later_names(body, root, pins, out, inside_parallel, record_outer);
+                collect_later_names(catch_body, root, pins, out, inside_parallel, record_outer);
+                collect_later_names(finally_body, root, pins, out, inside_parallel, record_outer);
             }
             Statement::When {
                 arms, otherwise, ..
             } => {
                 for arm in arms {
-                    collect_later_names(&arm.body, root, pins, out, inside_parallel);
+                    collect_later_names(&arm.body, root, pins, out, inside_parallel, record_outer);
                 }
                 if let Some(body) = otherwise {
-                    collect_later_names(body, root, pins, out, inside_parallel);
+                    collect_later_names(body, root, pins, out, inside_parallel, record_outer);
                 }
             }
             Statement::Say(_)

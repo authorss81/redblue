@@ -781,6 +781,27 @@ end
 }
 
 #[test]
+fn edge_parallel_loop_local_collides_with_function_local_binding() {
+    let source = r#"
+parallel for each x in [1, 2]
+    set count to x
+    say to_text(count)
+end
+to foo()
+    set count to 0
+    give back count
+end
+say to_text(foo())
+"#;
+    let program = parse(source).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program).expect(
+        "a function-local binding elsewhere in the program must not make the loop-local name \
+         look like an outer binding",
+    );
+    assert_eq!(both_output(source), vec!["1", "2", "0"]);
+}
+
+#[test]
 fn edge_parallel_nested_callable_may_assign_outer_binding() {
     let source = r#"
 set total to 0
@@ -802,9 +823,10 @@ say to_text(total)
 #[test]
 fn edge_parallel_output_aggregate_cap_bounds_every_chunk() {
     let source = r#"
-set line to text.pad("x", 3000000, "x")
+set line to text.pad("x", 1000000, "x")
+set big to line + line
 set noisy to to (x)
-    say line
+    say big
     give back x
 end
 set values to parallel.map([1, 2, 3], noisy)
@@ -817,13 +839,145 @@ set values to parallel.map([1, 2, 3], noisy)
         walked_error.contains("Output past the limit"),
         "unexpected error: {walked_error}"
     );
+    assert_eq!(
+        walked_output, vmmed_output,
+        "both engines must agree on the ordered merged output prefix"
+    );
+    assert_eq!(
+        walked_output.len(),
+        2,
+        "the ordered merge must admit exactly the first two 2 MB lines before the third trips the cap"
+    );
+    for line in &walked_output {
+        assert_eq!(line.len(), 2_000_000);
+        assert!(line.bytes().all(|byte| byte == b'x'));
+    }
+    let expected_error = error_message(&walked_error).to_string();
+    for run in 0..8 {
+        let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(source);
+        let walked_error =
+            walked.expect_err("walker must refuse aggregate output past the limit on every run");
+        let vmmed_error = vmmed
+            .expect_err("bytecode VM must refuse aggregate output past the limit on every run");
+        assert_eq!(
+            error_message(&walked_error),
+            expected_error,
+            "aggregate output refusal must not depend on thread scheduling on run {run}"
+        );
+        assert_eq!(
+            error_message(&vmmed_error),
+            expected_error,
+            "bytecode aggregate output refusal must not depend on thread scheduling on run {run}"
+        );
+        assert_eq!(
+            walked_output.len(),
+            2,
+            "walker merged output must be deterministic on run {run}"
+        );
+        assert_eq!(
+            vmmed_output.len(),
+            2,
+            "bytecode merged output must be deterministic on run {run}"
+        );
+        for output in [&walked_output, &vmmed_output] {
+            let bytes: usize = output.iter().map(|line| line.len() + 1).sum();
+            assert!(
+                bytes <= redblue::wasm::MAX_OUTPUT_BYTES,
+                "aggregate worker output must never exceed the program limit, got {bytes} bytes"
+            );
+            assert!(
+                output
+                    .iter()
+                    .all(|line| line.len() == 2_000_000 && line.bytes().all(|byte| byte == b'x')),
+                "merged output must contain only the first two 2 MB lines on run {run}"
+            );
+        }
+    }
+}
+
+#[test]
+fn edge_parallel_output_cap_counts_newline_bytes() {
+    let source = r#"
+set line to text.pad("x", 1000000, "x")
+set noisy to to (x)
+    say line
+    say line
+    say line
+    say line
+    say line
+    give back x
+end
+set values to parallel.map([1], noisy)
+"#;
+    let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(source);
+    assert!(
+        walked.is_err(),
+        "walker must count newline bytes toward the cap"
+    );
+    assert!(
+        vmmed.is_err(),
+        "bytecode VM must count newline bytes toward the cap"
+    );
+    let walked_error = walked.expect_err("walker must fail once the fifth line exceeds the cap");
+    let vmmed_error = vmmed.expect_err("bytecode VM must fail once the fifth line exceeds the cap");
+    assert_eq!(error_message(&walked_error), error_message(&vmmed_error));
+    assert!(
+        walked_error.contains("Output past the limit"),
+        "unexpected error: {walked_error}"
+    );
     for output in [&walked_output, &vmmed_output] {
         let bytes: usize = output.iter().map(|line| line.len() + 1).sum();
         assert!(
             bytes <= redblue::wasm::MAX_OUTPUT_BYTES,
-            "aggregate worker output must never exceed the program limit, got {bytes} bytes"
+            "merged output must respect the cap including newlines, got {bytes} bytes"
         );
     }
+}
+
+#[test]
+fn edge_parallel_map_crosses_chunk_boundary_in_order() {
+    let items: Vec<String> = (1..=70).map(|number| number.to_string()).collect();
+    let source = format!(
+        r#"
+set items to [{}]
+set double to to (x) give back x * 2 end
+set mapped to parallel.map(items, double)
+say to_text(length(mapped))
+say to_text(mapped[0])
+say to_text(mapped[63])
+say to_text(mapped[64])
+say to_text(mapped[69])
+"#,
+        items.join(", ")
+    );
+    assert_eq!(both_output(&source), vec!["70", "2", "128", "130", "140"]);
+}
+
+#[test]
+fn edge_parallel_map_rejects_non_list_iterable_with_failure() {
+    let source = r#"
+set double to to (x) give back x * 2 end
+set values to parallel.map(42, double)
+say "unreachable"
+"#;
+    let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(source);
+    assert!(
+        walked.is_err(),
+        "map must refuse a non-list iterable on the walker"
+    );
+    assert!(
+        vmmed.is_err(),
+        "map must refuse a non-list iterable on the bytecode VM"
+    );
+    let walked_error = walked.expect_err("walker must report the non-list iterable");
+    let vmmed_error = vmmed.expect_err("bytecode VM must report the non-list iterable");
+    assert_eq!(error_message(&walked_error), error_message(&vmmed_error));
+    assert!(
+        walked_error.contains("parallel.map expects a list as its first argument"),
+        "unexpected error: {walked_error}"
+    );
+    assert!(walked_output.is_empty());
+    assert!(vmmed_output.is_empty());
 }
 
 #[test]
@@ -832,10 +986,7 @@ fn edge_parallel_chunk_step_budget_bounds_work_per_chunk() {
 
     static SERIAL: AtomicUsize = AtomicUsize::new(0);
     let tag = SERIAL.fetch_add(1, Ordering::Relaxed);
-    let base = std::env::temp_dir().join(format!(
-        "rb-phase190-step-{}-{tag}",
-        std::process::id()
-    ));
+    let base = std::env::temp_dir().join(format!("rb-phase190-step-{}-{tag}", std::process::id()));
     let items: Vec<String> = (1..=640).map(|number| number.to_string()).collect();
     let source_for = |dir: &std::path::Path| {
         std::fs::create_dir_all(dir).expect("temp dir for bounded work");
@@ -895,5 +1046,9 @@ set values to parallel.map([{}], work)
     assert!(
         walker_count < 640,
         "a later item in a chunk must inherit the chunk's consumed step count, not reset it; ran {walker_count} items"
+    );
+    assert!(
+        walker_count <= 12,
+        "chunks must share a deterministic partition of the 12-step budget instead of each spending it; ran {walker_count} items"
     );
 }

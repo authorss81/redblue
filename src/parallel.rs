@@ -5,7 +5,7 @@
 //! returns, so no child outlives the block that started it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::error::{Error, Span};
 use crate::value::{FunctionValue, Value, ValueKind};
@@ -71,19 +71,41 @@ pub(crate) fn charge_shared_step(shared: &SharedStepBudget, max_steps: usize) ->
     }
 }
 
-/// The step counter a chunk item starts from, given steps already spent by
-/// earlier items of the same chunk.
+/// The deterministic step allowance for chunk `chunk_index` of `chunk_count`,
+/// partitioning `remaining_steps` across the chunks so their combined in-flight
+/// work can never exceed the remaining program budget.
 ///
-/// Item outcomes are charged in order at the merge, but per-item execution
-/// must also stay inside the same budget: a later item of a chunk starts where
-/// the chunk has reached, capped at the program limit, so no chunk can spend
-/// more than the remaining program budget.
+/// The split depends only on the chunk count and remaining budget, never on
+/// thread scheduling, so which item exhausts the budget stays deterministic.
+pub(crate) fn planned_chunk_step_allowance(
+    remaining_steps: usize,
+    chunk_index: usize,
+    chunk_count: usize,
+) -> usize {
+    if chunk_count == 0 || chunk_index >= chunk_count {
+        return 0;
+    }
+    let base = remaining_steps / chunk_count;
+    let extra = remaining_steps % chunk_count;
+    base + usize::from(chunk_index < extra)
+}
+
+/// The step counter a chunk item starts from, given the start of the chunk's
+/// allocated step window and the steps already spent by earlier items of the
+/// same chunk.
+///
+/// Each chunk gets a deterministic share of the remaining program budget via
+/// [`planned_chunk_step_allowance`], so a chunk's window starts at
+/// `max_steps - allowance` and its items advance through that window. The
+/// sum of all chunk allowances is at most the remaining budget, so no chunk
+/// can spend another chunk's share and the total in-flight work cannot exceed
+/// the program budget.
 pub(crate) fn next_chunk_step_start(
-    start_steps: usize,
+    chunk_start: usize,
     chunk_consumed: usize,
     max_steps: usize,
 ) -> usize {
-    start_steps.saturating_add(chunk_consumed).min(max_steps)
+    chunk_start.saturating_add(chunk_consumed).min(max_steps)
 }
 
 /// Advances a shared step budget by `amount` without moving it backwards or
@@ -119,47 +141,131 @@ pub(crate) fn accumulate_output_bytes(buffered: usize, lines: &[String], limit: 
     })
 }
 
-/// A hard program-wide cap on the bytes buffered in parallel workers' output
-/// vectors while a collection call is in flight.
+/// A real program-wide cap on the bytes retained by parallel collection
+/// workers while a collection call is in flight.
 ///
-/// Workers still charge their own deterministic private budgets so item
-/// admission and errors are independent of thread timing, but every reserved
-/// line is also charged here. If concurrent chunks together would retain more
-/// than the program output limit, the excess worker is refused before its
-/// buffer can grow past the cap. The ordered merge re-checks the program limit
-/// deterministically as the sole authority on what output survives.
-pub(crate) struct SharedOutputBudget {
-    used: AtomicUsize,
-    limit: usize,
+/// The gate hands output admission to chunks in deterministically increasing
+/// chunk order: chunk `i` may charge bytes only after every earlier chunk has
+/// finished, and only one chunk can charge at a time. The bytes retained by
+/// finished chunks stay counted, so the sum of every chunk's buffered output
+/// plus the parent's already-committed output can never exceed the program
+/// output limit, regardless of how many chunks run concurrently. A later chunk
+/// that needs output waits on the condition variable until its turn, which
+/// keeps admission independent of thread scheduling while still letting
+/// output-free work run in parallel.
+pub(crate) struct ChunkOutputGate {
+    state: Mutex<ChunkOutputState>,
+    ready: Condvar,
 }
 
-impl SharedOutputBudget {
-    pub(crate) fn new(base_bytes: usize, limit: usize) -> Self {
+struct ChunkOutputState {
+    limit: usize,
+    used: usize,
+    base_full: bool,
+    next_chunk: usize,
+    done: Vec<bool>,
+}
+
+impl ChunkOutputGate {
+    pub(crate) fn new(
+        base_bytes: usize,
+        base_full: bool,
+        chunk_count: usize,
+        limit: usize,
+    ) -> Self {
         Self {
-            used: AtomicUsize::new(base_bytes.min(limit)),
-            limit,
+            state: Mutex::new(ChunkOutputState {
+                limit,
+                used: base_bytes.min(limit),
+                base_full,
+                next_chunk: 0,
+                done: vec![false; chunk_count],
+            }),
+            ready: Condvar::new(),
         }
     }
 
-    /// Reserves `amount` bytes against the aggregate buffer cap. Returns false
-    /// without changing the count when the cap would be exceeded.
-    pub(crate) fn reserve(&self, amount: usize) -> bool {
-        loop {
-            let used = self.used.load(Ordering::Acquire);
-            let Some(next) = used.checked_add(amount) else {
-                return false;
-            };
-            if next > self.limit {
-                return false;
-            }
-            if self
-                .used
-                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return true;
-            }
+    /// Charges `amount` output bytes for `chunk_index`, waiting until every
+    /// earlier chunk has finished. Returns false without changing the count
+    /// when the program output limit would be exceeded.
+    pub(crate) fn charge(&self, chunk_index: usize, amount: usize) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if chunk_index >= state.done.len() {
+            return false;
         }
+        while chunk_index > state.next_chunk {
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if chunk_index < state.next_chunk || state.base_full {
+            return false;
+        }
+        let Some(next) = state.used.checked_add(amount) else {
+            return false;
+        };
+        if next > state.limit {
+            return false;
+        }
+        state.used = next;
+        true
+    }
+
+    /// Marks `chunk_index` finished, releasing the next chunk's output turn.
+    pub(crate) fn finish(&self, chunk_index: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if chunk_index >= state.done.len() || state.done[chunk_index] {
+            return;
+        }
+        state.done[chunk_index] = true;
+        while state.next_chunk < state.done.len() && state.done[state.next_chunk] {
+            state.next_chunk += 1;
+        }
+        drop(state);
+        self.ready.notify_all();
+    }
+
+    /// Bytes currently accounted against the aggregate output cap.
+    pub(crate) fn used(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .used
+    }
+
+    /// Whether the parent's output budget was already full when this gate was
+    /// created.
+    pub(crate) fn base_is_full(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .base_full
+    }
+}
+
+/// Marks one chunk finished when its task ends, including on unwind, so a
+/// later chunk waiting for its output turn cannot hang.
+pub(crate) struct ChunkOutputGuard {
+    gate: Arc<ChunkOutputGate>,
+    index: usize,
+}
+
+impl ChunkOutputGuard {
+    pub(crate) fn new(gate: Arc<ChunkOutputGate>, index: usize) -> Self {
+        Self { gate, index }
+    }
+}
+
+impl Drop for ChunkOutputGuard {
+    fn drop(&mut self) {
+        self.gate.finish(self.index);
     }
 }
 
@@ -374,7 +480,7 @@ pub(crate) fn plan_collection(
 /// Runs chunk tasks on the phase-169 Chase-Lev work-stealing scheduler and
 /// returns their results in submission order.
 pub(crate) fn run_work_stealing<R>(
-    tasks: Vec<Box<dyn FnOnce() -> R + Send + 'static>>,
+    mut tasks: Vec<Box<dyn FnOnce() -> R + Send + 'static>>,
     workers: usize,
 ) -> Result<Vec<R>, String>
 where
@@ -383,13 +489,46 @@ where
     if tasks.is_empty() {
         return Ok(Vec::new());
     }
-    if tasks.len() == 1 {
-        if let Some(task) = tasks.into_iter().next() {
-            return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
-                Ok(value) => Ok(vec![value]),
-                Err(_) => Err("parallel loop worker failed: task panicked".to_string()),
-            };
-        }
+    let first = tasks.remove(0);
+    if tasks.is_empty() {
+        return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(first)) {
+            Ok(value) => Ok(vec![value]),
+            Err(_) => Err("parallel loop worker failed: task panicked".to_string()),
+        };
+    }
+    // The first task runs on the calling thread while the remaining tasks run
+    // on the scheduler pool. Ordered output admission lets chunk `i` emit only
+    // after chunks `0..i` finish; keeping chunk zero on the caller guarantees
+    // that chain always makes progress even when every pool worker is waiting
+    // on an earlier chunk's turn.
+    let (first_result, rest_result) = std::thread::scope(|scope| {
+        let rest = scope.spawn(move || run_work_stealing_rest(tasks, workers));
+        let first_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(first));
+        let rest_result = match rest.join() {
+            Ok(result) => result,
+            Err(_) => Err("parallel loop worker failed: task panicked".to_string()),
+        };
+        (first_result, rest_result)
+    });
+    let first_value = match first_result {
+        Ok(value) => value,
+        Err(_) => return Err("parallel loop worker failed: task panicked".to_string()),
+    };
+    let rest_values = rest_result?;
+    let mut values = Vec::with_capacity(rest_values.len() + 1);
+    values.push(first_value);
+    values.extend(rest_values);
+    Ok(values)
+}
+
+fn run_work_stealing_rest<R>(
+    tasks: Vec<Box<dyn FnOnce() -> R + Send + 'static>>,
+    workers: usize,
+) -> Result<Vec<R>, String>
+where
+    R: Send + 'static,
+{
+    if tasks.is_empty() {
         return Ok(Vec::new());
     }
     let worker_count = workers
@@ -671,29 +810,55 @@ mod tests {
     }
 
     #[test]
+    fn edge_chunk_step_allowances_sum_to_remaining_budget() {
+        for (remaining, chunks) in [(0usize, 1usize), (1, 64), (25, 8), (100, 64)] {
+            let allowances: Vec<usize> = (0..chunks)
+                .map(|index| planned_chunk_step_allowance(remaining, index, chunks))
+                .collect();
+            assert_eq!(
+                allowances.iter().sum::<usize>(),
+                remaining,
+                "chunk allowances must partition the remaining budget exactly"
+            );
+            assert!(allowances.iter().all(|allowance| *allowance <= remaining));
+        }
+        assert_eq!(planned_chunk_step_allowance(25, 0, 0), 0);
+        assert_eq!(planned_chunk_step_allowance(25, 8, 8), 0);
+    }
+
+    #[test]
     fn edge_shared_output_budget_caps_aggregate_bytes() {
-        let budget = SharedOutputBudget::new(4, 10);
-        assert!(budget.reserve(6), "reservation up to the cap succeeds");
+        let budget = ChunkOutputGate::new(4, false, 2, 10);
         assert!(
-            !budget.reserve(1),
+            budget.charge(0, 6),
+            "reservation up to the cap succeeds"
+        );
+        assert!(
+            !budget.charge(0, 1),
             "a reservation past the aggregate cap is refused"
         );
-        assert!(budget.reserve(0), "zero bytes stay admissible at the cap");
-        let clamped = SharedOutputBudget::new(20, 10);
-        assert!(!clamped.reserve(1));
+        assert!(
+            budget.charge(0, 0),
+            "zero bytes stay admissible at the cap"
+        );
+        budget.finish(0);
+        let clamped = ChunkOutputGate::new(20, false, 1, 10);
+        assert!(!clamped.charge(0, 0));
+        assert_eq!(clamped.used(), 10);
     }
 
     #[test]
     fn edge_shared_output_budget_races_without_overspending() {
-        let budget: Arc<SharedOutputBudget> = Arc::new(SharedOutputBudget::new(4, 40));
+        let budget = Arc::new(ChunkOutputGate::new(4, false, 4, 40));
         let mut handles = Vec::new();
-        for _ in 0..4 {
+        for index in 0..4 {
             let budget = Arc::clone(&budget);
             handles.push(std::thread::spawn(move || {
                 let mut granted = 0usize;
-                while budget.reserve(5) {
+                while budget.charge(index, 5) {
                     granted += 1;
                 }
+                budget.finish(index);
                 granted
             }));
         }
@@ -703,10 +868,11 @@ mod tests {
             .sum();
         assert_eq!(
             total, 7,
-            "four threads may reserve only the 35 bytes that fit under the cap"
+            "four chunks may reserve only the 35 bytes that fit under the cap"
         );
-        assert!(budget.reserve(1));
-        assert!(!budget.reserve(1));
+        assert_eq!(budget.used(), 39);
+        let remainder = ChunkOutputGate::new(39, false, 1, 40);
+        assert!(remainder.charge(0, 1));
+        assert!(!remainder.charge(0, 1));
     }
-
 }

@@ -1310,9 +1310,6 @@ pub struct BytecodeVm {
     /// The shared step counter when this VM is a parallel child or runs inside
     /// one. `None` on a root VM, which charges its own `steps` directly.
     shared_steps: Option<crate::parallel::SharedStepBudget>,
-    /// The aggregate hard cap on bytes buffered by parallel collection workers
-    /// in this scope. `None` outside a collection call.
-    shared_output: Option<Arc<crate::parallel::SharedOutputBudget>>,
     /// The cancellation flag of the parallel scope this VM belongs to, if any.
     cancel_token: Option<Arc<crate::channel::CancelToken>>,
     /// Whether this execution context owns one of the channel subsystem's
@@ -1507,7 +1504,6 @@ impl BytecodeVm {
             fiber_program,
             channel_program: crate::channel::ChannelProgram::new_owner(),
             shared_steps: None,
-            shared_output: None,
             cancel_token: None,
             holds_runnable_slot: true,
             in_fiber: false,
@@ -1942,12 +1938,6 @@ impl BytecodeVm {
         ) {
             return Err(self.output_limit_error());
         }
-        if let Some(shared) = self.shared_output.as_ref() {
-            if !shared.reserve(needed) {
-                self.output_full = true;
-                return Err(self.output_limit_error());
-            }
-        }
         Ok(())
     }
 
@@ -1970,11 +1960,6 @@ impl BytecodeVm {
             }
             projected = projected.saturating_add(needed);
             total = total.saturating_add(needed);
-        }
-        if let Some(shared) = self.shared_output.as_ref() {
-            if !shared.reserve(total) {
-                return Err(self.output_limit_error());
-            }
         }
         Ok(total)
     }
@@ -5642,18 +5627,18 @@ impl BytecodeVm {
         let function = call.function;
         let items = call.items;
         let limit = crate::wasm::MAX_OUTPUT_BYTES;
-        let shared_output = match self.shared_output.as_ref() {
-            Some(shared) => Arc::clone(shared),
-            None => Arc::new(crate::parallel::SharedOutputBudget::new(
-                self.output_bytes,
-                limit,
-            )),
-        };
+        let chunk_count = chunks.len();
+        let remaining_step_budget = max_steps.saturating_sub(start_steps);
         let mut tasks: Vec<Box<dyn FnOnce() -> Vec<crate::parallel::ItemOutcome> + Send>> =
             Vec::with_capacity(chunks.len());
-        for range in chunks {
-            let mut base = self.fork_for_parallel_worker();
-            base.shared_output = Some(Arc::clone(&shared_output));
+        for (chunk_index, range) in chunks.into_iter().enumerate() {
+            let chunk_allowance = crate::parallel::planned_chunk_step_allowance(
+                remaining_step_budget,
+                chunk_index,
+                chunk_count,
+            );
+            let chunk_step_start = max_steps.saturating_sub(chunk_allowance);
+            let base = self.fork_for_parallel_worker();
             let base_output_bytes = base.output_bytes;
             let base_output_full = base.output_full;
             let function = function.clone();
@@ -5665,7 +5650,7 @@ impl BytecodeVm {
                 let mut chunk_consumed = 0usize;
                 for item in chunk_items {
                     let item_start = crate::parallel::next_chunk_step_start(
-                        start_steps,
+                        chunk_step_start,
                         chunk_consumed,
                         max_steps,
                     );
@@ -5808,19 +5793,19 @@ impl BytecodeVm {
         let max_steps = self.max_steps;
         let (_, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
         let limit = crate::wasm::MAX_OUTPUT_BYTES;
-        let shared_output = match self.shared_output.as_ref() {
-            Some(shared) => Arc::clone(shared),
-            None => Arc::new(crate::parallel::SharedOutputBudget::new(
-                self.output_bytes,
-                limit,
-            )),
-        };
+        let chunk_count = chunks.len();
+        let remaining_step_budget = max_steps.saturating_sub(start_steps);
         let overall_start = start.clone();
         let mut tasks: Vec<Box<dyn FnOnce() -> ReduceChunk + Send>> =
             Vec::with_capacity(chunks.len());
-        for range in chunks {
-            let mut base = self.fork_for_parallel_worker();
-            base.shared_output = Some(Arc::clone(&shared_output));
+        for (chunk_index, range) in chunks.into_iter().enumerate() {
+            let chunk_allowance = crate::parallel::planned_chunk_step_allowance(
+                remaining_step_budget,
+                chunk_index,
+                chunk_count,
+            );
+            let chunk_step_start = max_steps.saturating_sub(chunk_allowance);
+            let base = self.fork_for_parallel_worker();
             let base_output_bytes = base.output_bytes;
             let base_output_full = base.output_full;
             let function = function.clone();
@@ -5840,7 +5825,7 @@ impl BytecodeVm {
                 for item in chunk_items {
                     if let Some(current) = acc.take() {
                         let item_start = crate::parallel::next_chunk_step_start(
-                            start_steps,
+                            chunk_step_start,
                             chunk_consumed,
                             max_steps,
                         );
@@ -5980,7 +5965,6 @@ impl BytecodeVm {
             worker.steps = self.steps;
             worker.max_steps = max_steps;
             worker.shared_steps = None;
-            worker.shared_output = Some(Arc::clone(&shared_output));
             worker.cancel_token = Some(Arc::clone(&scope_cancel));
             let before_steps = worker.steps;
             let (outcome, output) =
@@ -6209,7 +6193,6 @@ impl BytecodeVm {
         vm.hot_loop_threshold = self.hot_loop_threshold;
         vm.hot_loop_profiling = self.hot_loop_profiling;
         vm.shared_steps = self.shared_steps.clone();
-        vm.shared_output = self.shared_output.clone();
         vm.cancel_token = self.cancel_token.clone();
         vm.holds_runnable_slot = self.holds_runnable_slot;
         vm.echo = false;
@@ -6225,9 +6208,10 @@ impl BytecodeVm {
         let mut vm = self.fork_for_fiber();
         vm.locals = self.locals.clone();
         // A worker gets a deterministic private output budget seeded with the
-        // bytes the parent has already committed. The shared cap only guards
-        // aggregate memory across chunks; the ordered merge remains the
-        // deterministic authority on which lines survive.
+        // bytes the parent has already committed. Each chunk carries its own
+        // cumulative budget, so no scheduling-dependent shared reservation
+        // decides admission; the ordered merge remains the sole authority on
+        // which lines survive.
         vm.output_bytes = self.output_bytes;
         vm.output_full = self.output_full;
         vm
