@@ -1303,6 +1303,9 @@ pub struct BytecodeVm {
     /// the same one, so nested spawns share the live-fiber budget, handle table
     /// and task table without a task in that table keeping the program alive.
     fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
+    /// The shared channel namespace this VM belongs to. A forked VM shares the
+    /// same table so handles created in any task resolve across the program.
+    channel_program: std::sync::Arc<crate::channel::ChannelProgram>,
     /// Whether this VM is the worker side of a fiber.
     in_fiber: bool,
     /// The value a fiber is yielding with, while its worker is suspended at
@@ -1489,6 +1492,7 @@ impl BytecodeVm {
             osr_deopts: Vec::new(),
             osr_rejections: 0,
             fiber_program,
+            channel_program: crate::channel::ChannelProgram::new_owner(),
             in_fiber: false,
             fiber_yielded: None,
             fiber_yield_frame: None,
@@ -5480,8 +5484,152 @@ impl BytecodeVm {
         }
     }
 
+    /// Dispatches `channel.*` on the bytecode side.
+    fn call_channel_module(&mut self, method: &str, args: Vec<Value>, frame: usize) -> Result<()> {
+        let outcome = match method {
+            "create" => crate::channel::create(&self.channel_program, &args),
+            "send" => crate::channel::send(&self.channel_program, &args),
+            "receive" => crate::channel::receive(&self.channel_program, &args),
+            "close" => crate::channel::close(&self.channel_program, &args),
+            _ => {
+                return Err(Error::Runtime(
+                    format!("Module 'channel' has no function '{method}'"),
+                    self.span(),
+                ))
+            }
+        };
+        let value = outcome.map_err(|failure| failure.into_error(self.span()))?;
+        self.push(value);
+        self.advance(frame);
+        Ok(())
+    }
+
+    /// Dispatches `parallel.run` on the bytecode side.
+    fn call_parallel_module(&mut self, method: &str, args: Vec<Value>, frame: usize) -> Result<()> {
+        match method {
+            "run" => {
+                let value = self.run_parallel(args)?;
+                self.push(value);
+                self.advance(frame);
+                Ok(())
+            }
+            _ => Err(Error::Runtime(
+                format!("Module 'parallel' has no function '{method}'"),
+                self.span(),
+            )),
+        }
+    }
+
+    /// Runs each zero-argument child on its own bytecode VM clone, joins all
+    /// of them, and merges their output in argument order. The first failing
+    /// child's error is returned only after every child has completed.
+    fn run_parallel(&mut self, args: Vec<Value>) -> Result<Value> {
+        let functions = crate::parallel::parse_tasks(&args)
+            .map_err(|failure| failure.into_error(self.span()))?;
+        if functions.is_empty() {
+            return Ok(Value::list(Vec::new()));
+        }
+        let span = self.span();
+        let remaining = self.max_steps.saturating_sub(self.steps);
+        let (stack_size, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
+        let mut handles = Vec::with_capacity(functions.len());
+        for (index, function) in functions.into_iter().enumerate() {
+            let name = function.name.clone();
+            let mut worker = self.fork_for_fiber();
+            worker.steps = 0;
+            worker.max_steps = remaining;
+            worker.max_call_depth = child_depth;
+            let spawned = std::thread::Builder::new()
+                .name(format!("redblue-parallel-{index}"))
+                .stack_size(stack_size)
+                .spawn(move || {
+                    let outcome = (|| -> Result<Value> {
+                        worker.call_function(&function.name, &function, &[], None)?;
+                        if worker.frames.is_empty() {
+                            return Ok(worker.stack.pop().unwrap_or(Value::Nothing()));
+                        }
+                        worker.drive(0)?;
+                        Ok(std::mem::replace(&mut worker.outcome, Value::Nothing()))
+                    })();
+                    let output = worker.take_output();
+                    let steps = worker.steps;
+                    (outcome, output, steps)
+                });
+            let entry = match spawned {
+                Ok(handle) => Ok(handle),
+                Err(error) => Err(format!(
+                    "parallel.run could not start child '{name}': {error}"
+                )),
+            };
+            handles.push((name, entry));
+        }
+        let mut joined = Vec::with_capacity(handles.len());
+        for (name, handle) in handles {
+            match handle {
+                Ok(handle) => match handle.join() {
+                    Ok(outcome) => joined.push(outcome),
+                    Err(_) => joined.push((
+                        Err(Error::Runtime(
+                            format!("parallel child '{name}' panicked before finishing"),
+                            span,
+                        )),
+                        Vec::new(),
+                        0,
+                    )),
+                },
+                Err(message) => joined.push((Err(Error::Runtime(message, span)), Vec::new(), 0)),
+            }
+        }
+        let mut total_steps = 0usize;
+        for (_, _, steps) in &joined {
+            total_steps = total_steps.saturating_add(*steps);
+        }
+        let projected = self.steps.saturating_add(total_steps);
+        if projected > self.max_steps {
+            return Err(Error::Limit(
+                format!(
+                    "Step budget of {} reached before the program finished",
+                    self.max_steps
+                ),
+                span,
+            ));
+        }
+        self.steps = projected;
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let mut values = Vec::with_capacity(joined.len());
+        let mut first_error = None;
+        for (outcome, output, _steps) in joined {
+            for line in output {
+                let needed = line.len().saturating_add(1);
+                if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                    self.output_full = true;
+                    return Err(Error::Limit(
+                        crate::fiber::output_limit_message(limit),
+                        span,
+                    ));
+                }
+                self.output_bytes += needed;
+                self.output.push(line);
+            }
+            match outcome {
+                Ok(value) => values.push(value),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(crate::fiber::with_span(error, span));
+                    }
+                    values.push(Value::Nothing());
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(Value::list(values))
+    }
+
     fn fork_for_fiber(&self) -> BytecodeVm {
         let mut vm = BytecodeVm::in_dir_with_program(&self.root, self.fiber_program.inherit());
+        vm.channel_program = std::sync::Arc::clone(&self.channel_program);
         vm.profile = self.profile;
         vm.pins = self.pins.rebased(&self.root);
         vm.globals = self.globals.clone();
@@ -6101,6 +6249,12 @@ impl BytecodeVm {
             }
             if module == crate::fiber::MODULE && !self.is_declared_module(&module) {
                 return self.call_fiber_module(method, args, frame);
+            }
+            if module == crate::channel::MODULE && !self.is_declared_module(&module) {
+                return self.call_channel_module(method, args, frame);
+            }
+            if module == crate::parallel::MODULE && !self.is_declared_module(&module) {
+                return self.call_parallel_module(method, args, frame);
             }
             // The whole rule for a receiver that is not an object lives in
             // `stdlib::dotted_call_reaches`, which the tree-walking VM asks
