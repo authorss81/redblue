@@ -1338,7 +1338,8 @@ impl Parser {
             Ok(match starter {
                 BlockStarter::If => self.parse_if()?,
                 BlockStarter::Unless => self.parse_unless()?,
-                BlockStarter::For => self.parse_for()?,
+                BlockStarter::For => self.parse_for(false)?,
+                BlockStarter::ParallelFor => self.parse_parallel_for()?,
                 BlockStarter::Repeat => self.parse_repeat()?,
                 BlockStarter::While => self.parse_while()?,
                 BlockStarter::To => self.parse_function(Visibility::Public)?,

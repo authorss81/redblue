@@ -1310,6 +1310,29 @@ struct VmModuleLoader<'a> {
     private_constants: HashSet<String>,
 }
 
+impl VmModuleLoader<'_> {
+    /// Refuses an unpublished module binding that collides with a constant the
+    /// module already bound in its own scope, with the same wording the
+    /// published path gives through `refuse_duplicate_constant` and
+    /// `refuse_constant_rebind`.
+    fn refuse_private_constant(&self, name: &str, is_constant: bool) -> Result<()> {
+        if !self.private_constants.contains(name) {
+            return Ok(());
+        }
+        if is_constant {
+            Err(Error::Runtime(
+                format!("Constant '{name}' is already declared"),
+                self.vm.span(),
+            ))
+        } else {
+            Err(Error::Runtime(
+                format!("Cannot assign to constant '{name}'"),
+                self.vm.span(),
+            ))
+        }
+    }
+}
+
 impl runtime::ModuleLoader for VmModuleLoader<'_> {
     fn evaluate(&mut self, expression: &Expr) -> Result<Value> {
         self.vm.evaluate(expression)
@@ -1317,19 +1340,7 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
 
     fn check_bind(&self, name: &str, is_constant: bool) -> Result<()> {
         if !self.published.iter().any(|member| member == name) {
-            if is_constant && self.private_constants.contains(name) {
-                return Err(Error::Runtime(
-                    format!("Constant '{name}' is already declared"),
-                    self.vm.span(),
-                ));
-            }
-            if !is_constant && self.private_constants.contains(name) {
-                return Err(Error::Runtime(
-                    format!("Cannot assign to constant '{name}'"),
-                    self.vm.span(),
-                ));
-            }
-            return Ok(());
+            return self.refuse_private_constant(name, is_constant);
         }
         if is_constant {
             self.vm.refuse_duplicate_constant(name)
@@ -1344,6 +1355,7 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
             if published {
                 self.vm.bind_constant(name, value)
             } else {
+                self.refuse_private_constant(name, true)?;
                 self.private_constants.insert(name.to_string());
                 self.vm.bind_module_local(name, value);
                 Ok(())
@@ -1351,6 +1363,7 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
         } else if published {
             self.vm.bind_module_name(name, value)
         } else {
+            self.refuse_private_constant(name, false)?;
             self.vm.bind_module_local(name, value);
             Ok(())
         }

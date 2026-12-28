@@ -3016,3 +3016,9 @@ The rules:
 - The modifier marks a `to` declaration only. `private set`, `private constant`
   and two modifiers on one declaration (`public private to f()`) are
   `ParserError`s naming the offending word.
+- A top-level `private to` or `public to` is accepted in any file because a
+  bare file is indistinguishable from a module until another program imports
+  it. In a standalone script that nothing imports the modifier is inert: the
+  declaration remains callable inside its own file, and there is no external
+  surface for it to hide. Inside an object body, a function body or any other
+  non-module block the modifier is still a `ParserError`.

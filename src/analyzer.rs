@@ -715,6 +715,9 @@ impl Analyzer {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_string());
         }
+        if let Some(scope) = self.effectful_callable_scopes.last_mut() {
+            scope.remove(name);
+        }
         let token = self.take_binding_token();
         if let Some(tokens) = self.binding_tokens.last_mut() {
             tokens.insert(name.to_string(), token);
@@ -753,6 +756,9 @@ impl Analyzer {
             }
             if let Some(tokens) = self.binding_tokens.first_mut() {
                 tokens.insert(name.to_string(), token);
+            }
+            if let Some(scope) = self.effectful_callable_scopes.first_mut() {
+                scope.remove(name);
             }
             if let Some(scope) = self.typed_scopes.first_mut() {
                 scope.insert(name.to_string(), TypeExpr::Anything);
@@ -1881,6 +1887,23 @@ impl Analyzer {
                         ) {
                             let _ = self.declare_import_binding(&name);
                         }
+                        let imported_effectful: Vec<String> = self
+                            .parallel_effects
+                            .modules
+                            .get(&item.name)
+                            .map(|effects| {
+                                effects
+                                    .flat_callables
+                                    .iter()
+                                    .filter_map(|(name, effectful)| {
+                                        effectful.then_some(name.clone())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for name in imported_effectful {
+                            self.mark_effectful_callable(&name, true);
+                        }
                         self.module_privates.insert(
                             item.name.clone(),
                             crate::interpreter::module_private_names_in(
@@ -1914,6 +1937,16 @@ impl Analyzer {
                         self.module_alias_scopes
                             .insert(alias.clone(), alias_scope_id);
                         self.module_alias_tokens.insert(alias.clone(), alias_token);
+                    }
+                    if !self.declared_modules.contains(&item.name)
+                        && (stdlib::is_module(&item.name)
+                            || self.parallel_effects.modules.contains_key(&item.name))
+                    {
+                        let module = item.name.clone();
+                        self.record_import_alias(&module, &module);
+                        if let Some(alias) = &item.alias {
+                            self.record_import_alias(alias, &module);
+                        }
                     }
                 }
             }

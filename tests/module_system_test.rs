@@ -745,6 +745,39 @@ mod visibility {
         }
     }
 
+    /// Both engines must refuse with exactly `expected` at a known span. Unlike
+    /// `both_engines`, this does not require the two engines' error spans to be
+    /// textually identical: a runtime error inside a module file is located at
+    /// the module line by the walker and at the import by the bytecode VM.
+    #[track_caller]
+    fn both_refuse_with(source: &str, root: &std::path::Path, expected: &str) {
+        let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+        let ast = redblue::parser::parse(tokens).expect("source should parse");
+
+        let (mut walker, walked) = redblue::run_isolated_in(&ast, root);
+        let _ = walker.take_output();
+        match walked {
+            Err(Error::Runtime(message, span)) => {
+                assert_eq!(message, expected, "walker message for `{source}`");
+                assert!(span.is_known(), "walker should report a known span");
+            }
+            other => panic!("walker should refuse `{source}`, got {other:?}"),
+        }
+
+        let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+        let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(root);
+        vm.set_echo(false);
+        let compiled = vm.run(&chunk);
+        let _ = vm.take_output();
+        match compiled {
+            Err(Error::Runtime(message, span)) => {
+                assert_eq!(message, expected, "bytecode message for `{source}`");
+                assert!(span.is_known(), "bytecode should report a known span");
+            }
+            other => panic!("bytecode should refuse `{source}`, got {other:?}"),
+        }
+    }
+
     #[test]
     fn edge_a_private_module_helper_is_refused_from_outside() {
         let root = module_root(
@@ -2077,6 +2110,168 @@ mod visibility {
                       X.hidden()\n";
         analysis_refusal(source, &root, expected);
         runtime_refusal(source, &root, expected);
+    }
+
+    /// An unlisted module-file variable follows the same constant rules as a
+    /// published one: a second `constant` is a duplicate declaration and a
+    /// `set` after a `constant` is refused, rather than the module's own scope
+    /// silently overwriting the first value.
+    #[test]
+    fn edge_unlisted_module_file_variables_keep_constant_refusals() {
+        for (case, body, expected) in [
+            (
+                "unlisted-duplicate-constant",
+                "constant x to 1\n\
+                 constant x to 2",
+                "Constant 'x' is already declared",
+            ),
+            (
+                "unlisted-set-after-constant",
+                "constant x to 1\n\
+                 set x to 2",
+                "Cannot assign to constant 'x'",
+            ),
+        ] {
+            let root = module_root(
+                case,
+                "Hidden.rb",
+                &format!(
+                    "module Hidden\n\
+                         {body}\n\
+                         to read_x()\n\
+                             give back x\n\
+                         end\n\
+                         export read_x\n\
+                     end\n"
+                ),
+            );
+            both_refuse_with("import Hidden as H\nH.read_x()", &root, expected);
+        }
+
+        // Exporting the same name must not change the declaration from an
+        // error into a silent overwrite: the published spelling refuses the
+        // same two bodies with the same messages.
+        for (case, body, expected) in [
+            (
+                "exported-duplicate-constant",
+                "constant x to 1\n\
+                 constant x to 2",
+                "Constant 'x' is already declared",
+            ),
+            (
+                "exported-set-after-constant",
+                "constant x to 1\n\
+                 set x to 2",
+                "Cannot assign to constant 'x'",
+            ),
+        ] {
+            let root = module_root(
+                case,
+                "Shown.rb",
+                &format!(
+                    "module Shown\n\
+                         {body}\n\
+                         export x\n\
+                     end\n"
+                ),
+            );
+            both_refuse_with("import Shown\nsay x", &root, expected);
+        }
+
+        // `set` followed by `constant` is allowed in both spellings, matching
+        // a plain program, and the constant's value is what the module reads.
+        for (case, name) in [
+            ("unlisted-set-then-constant", "Hidden2"),
+            ("exported-set-then-constant", "Shown2"),
+        ] {
+            let unlisted = case.starts_with("unlisted");
+            let export = if unlisted { "read_x" } else { "x" };
+            let root = module_root(
+                case,
+                &format!("{name}.rb"),
+                &format!(
+                    "module {name}\n\
+                         set x to 1\n\
+                         constant x to 2\n\
+                         to read_x()\n\
+                             give back x\n\
+                         end\n\
+                         export {export}\n\
+                     end\n"
+                ),
+            );
+            let source = if unlisted {
+                "import Hidden2 as H\nH.read_x()"
+            } else {
+                "import Shown2\nx"
+            };
+            assert_eq!(
+                both_engines(source, &root).expect("set then constant should run"),
+                number("2"),
+                "both engines should keep the constant's value in `{case}`"
+            );
+        }
+    }
+
+    /// A multiple assignment is checked before any target is written, so an
+    /// unlisted module-file constant refuses a later `set x, y to ...` with the
+    /// published path's message on both engines instead of silently replacing
+    /// the constant through `bind_checked`.
+    #[test]
+    fn edge_unlisted_module_file_constant_refuses_multiple_assignment_rebind() {
+        for (case, name, export, source) in [
+            (
+                "unlisted-multiple-rebind",
+                "HiddenMulti",
+                "read_x",
+                "import HiddenMulti as H\nH.read_x()",
+            ),
+            (
+                "exported-multiple-rebind",
+                "ShownMulti",
+                "x",
+                "import ShownMulti\nx",
+            ),
+        ] {
+            let root = module_root(
+                case,
+                &format!("{name}.rb"),
+                &format!(
+                    "module {name}\n\
+                         constant x to 1\n\
+                         set x, y to 2, 3\n\
+                         to read_x()\n\
+                             give back x\n\
+                         end\n\
+                         export {export}\n\
+                     end\n"
+                ),
+            );
+            both_refuse_with(source, &root, "Cannot assign to constant 'x'");
+        }
+    }
+
+    /// A top-level `private to` is accepted because a bare file may be imported
+    /// as a module; in a script with no importer the modifier has no observable
+    /// effect, and the function remains callable inside its own file.
+    #[test]
+    fn edge_top_level_private_declaration_is_accepted_and_inert() {
+        let source = "private to hidden()\n\
+                          give back 7\n\
+                      end\n\
+                      hidden()\n";
+        assert_eq!(
+            eval(source),
+            number("7"),
+            "a top-level private declaration in a standalone script should still run"
+        );
+
+        let tokens = redblue::lexer::Lexer::tokenize("private to helper()\n    give back 1\nend\n")
+            .expect("top-level private source should lex");
+        assert!(
+            redblue::parser::parse(tokens).is_ok(),
+            "a top-level private declaration is a valid bare-module declaration"
+        );
     }
 }
 
