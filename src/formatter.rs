@@ -568,6 +568,19 @@ impl Formatter {
                 self.format_block(body);
                 self.write_keyword_line("end");
             }
+            Statement::ParallelForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                self.write("parallel for each ");
+                self.write(variable);
+                self.write(" in ");
+                self.format_expression(iterable);
+                self.open_line(stmt.span.line);
+                self.format_block(body);
+                self.write_keyword_line("end");
+            }
             Statement::ForRange {
                 variable,
                 start,

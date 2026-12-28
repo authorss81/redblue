@@ -171,6 +171,28 @@ pub struct Analyzer {
     /// return, so the walk stops at `None` instead of checking it against the
     /// enclosing declaration's type.
     return_stack: Vec<Option<(String, TypeExpr, Span)>>,
+    /// Outer-scope counts at each enclosing `parallel for each` body. Any
+    /// assignment that resolves to a scope below the barrier is mutable
+    /// shared-state escape and is refused by the analyzer.
+    parallel_barriers: Vec<usize>,
+    /// Whether each enclosing loop body in the current callable is a
+    /// `parallel for each`, innermost last. `break` and `skip` are refused in
+    /// a parallel body, while an inner ordinary loop still owns its own.
+    parallel_loops: Vec<bool>,
+    /// The `parallel_barriers` depth at each enclosing callable body, so a
+    /// `return`/`give back` inside a function literal nested in a parallel loop
+    /// still belongs to that literal rather than the parallel callback.
+    callable_parallel_barriers: Vec<usize>,
+    /// Module aliases brought in by `import`, in scope order. Used by the
+    /// parallel purity check so `import files as f` followed by `f.write(...)`
+    /// is recognised as the effectful `files.write` builtin.
+    import_aliases: Vec<HashMap<String, String>>,
+    /// Function and binding names whose bodies transitively call an effectful
+    /// standard-library function. Parallel collection callbacks are replayed
+    /// on an incomplete chunk, so a callback reaching any of these names is
+    /// refused by the analyzer before either engine can execute the side effect
+    /// twice.
+    parallel_effect_names: HashSet<String>,
 }
 
 /// A statement's position, which is what an annotation is keyed by.
@@ -237,6 +259,11 @@ impl Analyzer {
             object_scopes: HashMap::new(),
             current_object: None,
             return_stack: Vec::new(),
+            parallel_barriers: Vec::new(),
+            parallel_loops: Vec::new(),
+            callable_parallel_barriers: Vec::new(),
+            import_aliases: vec![HashMap::new()],
+            parallel_effect_names: HashSet::new(),
         }
     }
 
@@ -269,7 +296,14 @@ impl Analyzer {
         // import the program has, and a failure found here is a failure of the
         // program rather than of one statement in it.
         let root = self.root.clone();
-        collect_later_names(&program.statements, &root, &mut self.pins, &mut self.later);
+        collect_later_names(
+            &program.statements,
+            &root,
+            &mut self.pins,
+            &mut self.later,
+            false,
+            true,
+        );
         self.load_annotations(program);
 
         for statement in &program.statements {
@@ -300,12 +334,14 @@ impl Analyzer {
         self.scopes.push(HashSet::new());
         self.typed_scopes.push(HashMap::new());
         self.function_signatures.push(HashMap::new());
+        self.import_aliases.push(HashMap::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
         self.typed_scopes.pop();
         self.function_signatures.pop();
+        self.import_aliases.pop();
     }
 
     /// The position an annotation is keyed by: where its statement starts.
@@ -337,6 +373,8 @@ impl Analyzer {
         // the gradual unknown, rather than being checked against the types of a
         // program that is no longer here.
         self.typed_scopes = vec![HashMap::new()];
+        self.import_aliases = vec![HashMap::new()];
+        self.parallel_effect_names = collect_parallel_effect_names(program);
         for annotation in &program.annotations {
             let ty = annotation.ty.clone();
             let span = annotation.span;
@@ -605,7 +643,32 @@ impl Analyzer {
                 return;
             }
         }
-        self.declare_in_program_scope(name);
+        if self.parallel_barriers.is_empty() {
+            self.declare_in_program_scope(name);
+        } else {
+            // Inside a parallel loop body a fresh name is iteration-local, not
+            // program-global shared state.
+            self.declare(name);
+        }
+    }
+
+    /// Whether assigning `name` here would escape a `parallel for each` body
+    /// and mutate a binding declared outside it.
+    ///
+    /// A name not yet bound in any visible scope is still an outer binding when
+    /// the program declares it later outside a parallel body: the assignment
+    /// sits inside the loop body while the declaration names a shared
+    /// program-level variable, which SPEC.md refuses.
+    fn parallel_escapes(&self, name: &str) -> bool {
+        let Some(&barrier) = self.parallel_barriers.last() else {
+            return false;
+        };
+        for (index, scope) in self.scopes.iter().enumerate().rev() {
+            if scope.contains(name) {
+                return index < barrier;
+            }
+        }
+        self.later.declared_outside_parallel(name)
     }
 
     /// Declares a name a `constant` binds.
@@ -613,9 +676,66 @@ impl Analyzer {
     /// The VM binds a constant to a global whatever scope the declaration is
     /// written in, so the analyzer does the same: `constant LIMIT to 5` inside
     /// a function body is a name of the whole program, and the second call of
-    /// that body is the duplicate declaration.
+    /// that body is the duplicate declaration. Inside a parallel loop the
+    /// worker runs on a forked VM whose globals never reach the parent, so a
+    /// constant declared there is iteration-local instead of program-global.
     fn declare_constant(&mut self, name: &str) {
-        self.declare_in_program_scope(name);
+        if self.parallel_barriers.is_empty() {
+            self.declare_in_program_scope(name);
+        } else {
+            self.declare(name);
+        }
+    }
+
+    /// Whether the walk is directly inside a `parallel for each` body rather
+    /// than inside a function or method body nested within one.
+    fn in_parallel_body(&self) -> bool {
+        self.parallel_barriers.len() > self.callable_parallel_barriers.last().copied().unwrap_or(0)
+    }
+
+    /// Records that `alias` names the stdlib module `module` in the current
+    /// scope, so a dotted call through the alias is checked against the same
+    /// effectful members as the direct module spelling.
+    fn record_import_alias(&mut self, alias: &str, module: &str) {
+        if let Some(scope) = self.import_aliases.last_mut() {
+            scope.insert(alias.to_string(), module.to_string());
+        }
+    }
+
+    /// Resolves a receiver name to the stdlib module it names, if any.
+    ///
+    /// An import alias wins first. Otherwise a bare name is a stdlib module
+    /// only when the program has not bound it as a variable, function, object
+    /// or declared module — those shadow the module exactly as both engines
+    /// resolve them at runtime.
+    fn stdlib_module_of(&self, name: &str) -> Option<String> {
+        if let Some(module) = self
+            .import_aliases
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+        {
+            return Some(module.clone());
+        }
+        if !self.lookup(name) && !self.declared_modules.contains(name) && stdlib::is_module(name) {
+            return Some(name.to_string());
+        }
+        None
+    }
+
+    /// Refuses an effectful stdlib call written lexically inside a parallel
+    /// collection body, where speculative execution and ordered replay would
+    /// otherwise perform the external side effect more than once.
+    fn refuse_parallel_effect(&mut self, qualified: &str, span: Span) {
+        if self.parallel_barriers.is_empty() || !stdlib::is_effectful(qualified) {
+            return;
+        }
+        self.add_error(
+            &format!(
+                "parallel for each cannot call effectful function '{qualified}'; keep the loop pure"
+            ),
+            span,
+        );
     }
 
     fn declare_in_program_scope(&mut self, name: &str) {
@@ -761,6 +881,19 @@ impl Analyzer {
         self.deferred_depth -= 1;
     }
 
+    /// Analyzes a function, method or function-literal body, which is its own
+    /// loop and return context: a `break`/`skip` inside it does not belong to
+    /// an enclosing parallel loop, and a `return` is its own rather than one
+    /// that would leave a parallel callback.
+    fn analyze_callable_body(&mut self, body: &[Stmt]) {
+        let outer_loops = std::mem::take(&mut self.parallel_loops);
+        self.callable_parallel_barriers
+            .push(self.parallel_barriers.len());
+        self.analyze_deferred_body(body);
+        self.callable_parallel_barriers.pop();
+        self.parallel_loops = outer_loops;
+    }
+
     /// Declares `result` and analyzes a callable's `guarantees` clauses.
     ///
     /// Called after the body, because the VM evaluates the clauses in the frame
@@ -804,10 +937,30 @@ impl Analyzer {
             Statement::Send { value, channel } => {
                 self.analyze_expr(value, &span);
                 self.analyze_expr(channel, &span);
+                // Unlike `break`/`return`, a `send` is forbidden anywhere
+                // lexically inside a parallel body, including inside a nested
+                // callable declared there: the channel handle is shared state
+                // that must not escape a worker.
+                if !self.parallel_barriers.is_empty() {
+                    self.add_error(
+                        "parallel for each cannot send to a channel; keep the loop pure",
+                        span,
+                    );
+                }
             }
             Statement::Set { name, value } => {
                 self.analyze_expr(value, &span);
                 self.refuse_last_value_target(name, span);
+                if self.in_parallel_body() && self.parallel_escapes(name) {
+                    self.add_error(
+                        &format!(
+                            "parallel for each cannot mutate outer variable '{}'; keep the loop pure or use parallel.reduce for an ordered reduction",
+                            name
+                        ),
+                        span,
+                    );
+                    return;
+                }
                 self.declare_assigned(name);
                 let key = Self::stmt_key(span);
                 if let Some((ty, annotation_span)) = self.binding_annotations.get(&key).cloned() {
@@ -829,6 +982,16 @@ impl Analyzer {
                 // instead would turn a contradiction into silent acceptance.
                 for (name, value) in names.iter().zip(values) {
                     self.refuse_last_value_target(name, span);
+                    if self.in_parallel_body() && self.parallel_escapes(name) {
+                        self.add_error(
+                            &format!(
+                                "parallel for each cannot mutate outer variable '{}'; keep the loop pure or use parallel.reduce for an ordered reduction",
+                                name
+                            ),
+                            span,
+                        );
+                        return;
+                    }
                     self.declare_assigned(name);
                     if let Some(ty) = self.variable_type(name) {
                         self.check_value(name, &ty, span, value);
@@ -844,6 +1007,16 @@ impl Analyzer {
             Statement::Constant { name, value } => {
                 self.analyze_expr(value, &span);
                 self.refuse_last_value_target(name, span);
+                if self.in_parallel_body() && self.parallel_escapes(name) {
+                    self.add_error(
+                        &format!(
+                            "parallel for each cannot mutate outer variable '{}'; keep the loop pure or use parallel.reduce for an ordered reduction",
+                            name
+                        ),
+                        span,
+                    );
+                    return;
+                }
                 self.declare_constant(name);
                 let key = Self::stmt_key(span);
                 if let Some((ty, annotation_span)) = self.constant_annotations.get(&key).cloned() {
@@ -859,6 +1032,19 @@ impl Analyzer {
                 value,
             } => {
                 self.analyze_expr(value, &span);
+                let shared_this = object == "this"
+                    && self.current_object.is_some()
+                    && self.parallel_escapes("this");
+                if self.in_parallel_body() && (shared_this || self.parallel_escapes(object)) {
+                    self.add_error(
+                        &format!(
+                            "parallel for each cannot mutate shared object '{}'; keep the loop pure",
+                            object
+                        ),
+                        span,
+                    );
+                    return;
+                }
                 // A method mutates its own fields as `set this.x to …`, so
                 // `this` names the object whose body the walk is inside rather
                 // than an object called `this`. Resolving it here is what puts
@@ -956,8 +1142,29 @@ impl Analyzer {
                 self.refuse_last_value_target(variable, span);
                 self.push_scope();
                 self.declare(variable);
+                self.parallel_loops.push(false);
                 self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
                 self.pop_scope();
+            }
+            Statement::ParallelForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                self.analyze_expr(iterable, &span);
+                self.refuse_last_value_target(variable, span);
+                let barrier = self.scopes.len();
+                self.parallel_barriers.push(barrier);
+                self.push_scope();
+                self.declare(variable);
+                self.return_stack.push(None);
+                self.parallel_loops.push(true);
+                self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
+                self.return_stack.pop();
+                self.pop_scope();
+                self.parallel_barriers.pop();
             }
             Statement::ForRange {
                 variable,
@@ -974,19 +1181,25 @@ impl Analyzer {
                 self.refuse_last_value_target(variable, span);
                 self.push_scope();
                 self.declare(variable);
+                self.parallel_loops.push(false);
                 self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
                 self.pop_scope();
             }
             Statement::Repeat { count, body } => {
                 self.analyze_expr(count, &span);
                 self.push_scope();
+                self.parallel_loops.push(false);
                 self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
                 self.pop_scope();
             }
             Statement::While { condition, body } => {
                 self.analyze_expr(condition, &span);
                 self.push_scope();
+                self.parallel_loops.push(false);
                 self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
                 self.pop_scope();
             }
             Statement::RepeatUntil {
@@ -1000,15 +1213,41 @@ impl Analyzer {
                 // `repeat / set t to 1 / until t is 1` as an unknown variable,
                 // refusing a program the language runs on both engines.
                 self.push_scope();
+                self.parallel_loops.push(false);
                 self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
                 self.pop_scope();
                 if self.stopped() {
                     return;
                 }
                 self.analyze_expr(condition, &span);
             }
-            Statement::Break | Statement::Skip => {}
+            Statement::Break | Statement::Skip => {
+                if self.parallel_loops.last().copied() == Some(true) {
+                    let keyword = if matches!(&stmt.statement, Statement::Break) {
+                        "break"
+                    } else {
+                        "skip"
+                    };
+                    self.add_error(
+                        &format!("'{keyword}' is not allowed inside a 'parallel for each' body"),
+                        span,
+                    );
+                }
+            }
             Statement::Return(expr) | Statement::GiveBack(expr) => {
+                let parallel_body = self.in_parallel_body();
+                if parallel_body {
+                    let keyword = if matches!(&stmt.statement, Statement::Return(_)) {
+                        "return"
+                    } else {
+                        "give back"
+                    };
+                    self.add_error(
+                        &format!("'{keyword}' is not allowed inside a 'parallel for each' body"),
+                        span,
+                    );
+                }
                 if let Some(e) = expr {
                     self.analyze_expr(e, &span);
                 }
@@ -1077,7 +1316,7 @@ impl Analyzer {
                     .clone()
                     .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
                 self.return_stack.push(return_entry);
-                self.analyze_deferred_body(body);
+                self.analyze_callable_body(body);
                 // The postconditions are analyzed *after* the body, because the
                 // VM evaluates them in the frame the body just ran in: a clause
                 // may name a binding the body introduced, and the value the
@@ -1129,7 +1368,7 @@ impl Analyzer {
                     .clone()
                     .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
                 self.return_stack.push(return_entry);
-                self.analyze_deferred_body(body);
+                self.analyze_callable_body(body);
                 // The postconditions see the body's bindings and `result`, for
                 // the same reason a function's do.
                 self.declare_guarantees(guarantees, &span);
@@ -1268,6 +1507,14 @@ impl Analyzer {
                     // `json.parse` working), so both are declared.
                     self.refuse_last_value_target(&item.name, span);
                     self.declare(&item.name);
+                    if stdlib::is_module(&item.name) && !self.declared_modules.contains(&item.name)
+                    {
+                        let module = item.name.clone();
+                        self.record_import_alias(&module, &module);
+                        if let Some(alias) = &item.alias {
+                            self.record_import_alias(alias, &module);
+                        }
+                    }
                     if let Some(alias) = &item.alias {
                         self.refuse_last_value_target(alias, span);
                         self.declare(alias);
@@ -1395,6 +1642,11 @@ impl Analyzer {
                 if !self.name_is_bound(name) {
                     self.add_unknown_variable(name, Self::name_position(name_span, span));
                 }
+                if !self.parallel_barriers.is_empty()
+                    && self.parallel_effect_names.contains(name)
+                {
+                    self.refuse_parallel_effect(name, *span);
+                }
             }
             Expr::Binary { op, left, right } => {
                 self.check_binary_op(op, left, right);
@@ -1407,6 +1659,16 @@ impl Analyzer {
             Expr::Call { name, args } => {
                 for arg in args {
                     self.analyze_expr(arg, span);
+                }
+                if !self.parallel_barriers.is_empty()
+                    && self.parallel_effect_names.contains(name)
+                {
+                    self.refuse_parallel_effect(name, *span);
+                } else if !self.lookup(name)
+                    && self.function_signature(name).is_none()
+                    && !self.functions.contains_key(name)
+                {
+                    self.refuse_parallel_effect(name, *span);
                 }
                 // Function existence is checked at runtime for builtins
                 if let Some(signature) = self.function_signature(name) {
@@ -1424,23 +1686,53 @@ impl Analyzer {
                 method,
                 args,
             } => {
-                match &**receiver {
+                let module_target = match &**receiver {
                     // A bare receiver may be a module rather than a variable —
                     // `json.parse` is a module function — so it is an unknown
                     // variable only when it is neither in scope nor a module.
                     // The analyzer has no stdlib profile: a profile that omits
                     // a module is refused at runtime with the profile message.
-                    Expr::Variable(name, name_span)
+                    Expr::Variable(name, name_span) => {
                         if !self.name_is_bound(name)
-                            && !stdlib::profile_binds_module(stdlib::StdlibProfile::Full, name) =>
-                    {
-                        self.add_unknown_variable(name, Self::name_position(name_span, span));
+                            && !stdlib::profile_binds_module(
+                                stdlib::StdlibProfile::Full,
+                                name,
+                            )
+                        {
+                            self.add_unknown_variable(
+                                name,
+                                Self::name_position(name_span, span),
+                            );
+                        }
+                        self.stdlib_module_of(name)
                     }
-                    Expr::Variable(..) => {}
-                    other => self.analyze_expr(other, span),
+                    other => {
+                        self.analyze_expr(other, span);
+                        None
+                    }
+                };
+                if let Some(module) = module_target {
+                    self.refuse_parallel_effect(&format!("{module}.{method}"), *span);
                 }
-                for arg in args {
-                    self.analyze_expr(arg, span);
+                let parallel_collection = matches!(method.as_str(), "map" | "reduce" | "for_each")
+                    && matches!(
+                        &**receiver,
+                        Expr::Variable(name, _)
+                            if self.stdlib_module_of(name).as_deref() == Some("parallel")
+                    );
+                for (index, arg) in args.iter().enumerate() {
+                    if parallel_collection && index == 1 {
+                        // The callback passed to `parallel.map` / `for_each` /
+                        // `reduce` runs in a collection worker and may be
+                        // replayed at the ordered merge, so it follows the same
+                        // purity rule as a `parallel for each` body.
+                        let barrier = self.scopes.len();
+                        self.parallel_barriers.push(barrier);
+                        self.analyze_expr(arg, span);
+                        self.parallel_barriers.pop();
+                    } else {
+                        self.analyze_expr(arg, span);
+                    }
                 }
                 if let Some(object) = self.receiver_object(receiver) {
                     if let Some(signature) = self.resolve_method_signature(&object, method) {
@@ -1480,7 +1772,7 @@ impl Analyzer {
                 // barrier: a `give back` inside it is the literal's own and is
                 // not checked against an enclosing annotated declaration.
                 self.return_stack.push(None);
-                self.analyze_deferred_body(body);
+                self.analyze_callable_body(body);
                 self.return_stack.pop();
                 self.pop_scope();
             }
@@ -1543,11 +1835,20 @@ struct LaterNames {
     constants: HashSet<String>,
     /// Every name an `import` brings in, read out of the module files.
     imported: HashSet<String>,
+    /// Every name bound by a `set`, `set ... to ...`, `constant` or `import`
+    /// outside any `parallel for each` body. A parallel-body assignment to one
+    /// of these is refused even when the declaration is written later in the
+    /// program and is not in a visible scope yet.
+    declared_outside_parallel: HashSet<String>,
 }
 
 impl LaterNames {
     fn bound(&self, name: &str) -> bool {
         self.constants.contains(name) || self.imported.contains(name)
+    }
+
+    fn declared_outside_parallel(&self, name: &str) -> bool {
+        self.declared_outside_parallel.contains(name)
     }
 }
 
@@ -1566,6 +1867,7 @@ pub(crate) fn program_has_import(statements: &[Stmt]) -> bool {
         } => program_has_import(then_branch) || program_has_import(else_branch),
         Statement::Unless { body, .. }
         | Statement::ForEach { body, .. }
+        | Statement::ParallelForEach { body, .. }
         | Statement::ForRange { body, .. }
         | Statement::Repeat { body, .. }
         | Statement::RepeatUntil { body, .. }
@@ -1614,11 +1916,26 @@ fn collect_later_names(
     root: &std::path::Path,
     pins: &mut crate::manifest::Pins,
     out: &mut LaterNames,
+    inside_parallel: bool,
+    record_outer: bool,
 ) {
     for stmt in statements {
         match &stmt.statement {
             Statement::Constant { name, .. } => {
                 out.constants.insert(name.clone());
+                if record_outer && !inside_parallel {
+                    out.declared_outside_parallel.insert(name.clone());
+                }
+            }
+            Statement::Set { name, .. } => {
+                if record_outer && !inside_parallel {
+                    out.declared_outside_parallel.insert(name.clone());
+                }
+            }
+            Statement::SetMultiple { names, .. } => {
+                if record_outer && !inside_parallel {
+                    out.declared_outside_parallel.extend(names.iter().cloned());
+                }
             }
             Statement::Import(items) => {
                 for item in items {
@@ -1628,12 +1945,20 @@ fn collect_later_names(
                     // before the walk reaches them, and the walk is what reports
                     // the conflict.
                     let pinned = pins.module(&item.name).unwrap_or(None);
-                    out.imported.extend(crate::interpreter::module_bound_names(
+                    let names = crate::interpreter::module_bound_names(
                         root,
                         pinned.as_deref(),
                         &item.name,
                         stmt.span,
-                    ));
+                    );
+                    if record_outer && !inside_parallel {
+                        out.declared_outside_parallel.insert(item.name.clone());
+                        if let Some(alias) = &item.alias {
+                            out.declared_outside_parallel.insert(alias.clone());
+                        }
+                        out.declared_outside_parallel.extend(names.iter().cloned());
+                    }
+                    out.imported.extend(names);
                 }
             }
             Statement::If {
@@ -1641,47 +1966,57 @@ fn collect_later_names(
                 else_branch,
                 ..
             } => {
-                collect_later_names(then_branch, root, pins, out);
-                collect_later_names(else_branch, root, pins, out);
+                collect_later_names(then_branch, root, pins, out, inside_parallel, record_outer);
+                collect_later_names(else_branch, root, pins, out, inside_parallel, record_outer);
             }
             Statement::Unless { body, .. } => {
-                collect_later_names(body, root, pins, out);
+                collect_later_names(body, root, pins, out, inside_parallel, record_outer);
             }
             Statement::ForEach { body, .. }
             | Statement::ForRange { body, .. }
             | Statement::Repeat { body, .. }
             | Statement::RepeatUntil { body, .. }
-            | Statement::While { body, .. } => collect_later_names(body, root, pins, out),
+            | Statement::While { body, .. } => {
+                collect_later_names(body, root, pins, out, inside_parallel, record_outer)
+            }
+            Statement::ParallelForEach { body, .. } => {
+                collect_later_names(body, root, pins, out, true, record_outer)
+            }
+            // A callable or module body owns its own local bindings, so those
+            // `set`/`constant`/`import` names are not program-scope outer
+            // bindings that a parallel loop elsewhere could collide with. The
+            // walk still collects `constants`/`imported` names from inside the
+            // body for deferred reads, but never marks them as outer bindings.
             Statement::Function { body, .. }
             | Statement::Method { body, .. }
             | Statement::Object { body, .. }
             | Statement::Module { body, .. }
             | Statement::Test { body, .. }
-            | Statement::Using { body, .. } => collect_later_names(body, root, pins, out),
+            | Statement::Using { body, .. } => {
+                collect_later_names(body, root, pins, out, inside_parallel, false)
+            }
             Statement::Try {
                 body,
                 catch_body,
                 finally_body,
                 ..
             } => {
-                collect_later_names(body, root, pins, out);
-                collect_later_names(catch_body, root, pins, out);
-                collect_later_names(finally_body, root, pins, out);
+                collect_later_names(body, root, pins, out, inside_parallel, record_outer);
+                collect_later_names(catch_body, root, pins, out, inside_parallel, record_outer);
+                collect_later_names(finally_body, root, pins, out, inside_parallel, record_outer);
             }
             Statement::When {
                 arms, otherwise, ..
             } => {
                 for arm in arms {
-                    collect_later_names(&arm.body, root, pins, out);
+                    collect_later_names(&arm.body, root, pins, out, inside_parallel, record_outer);
                 }
                 if let Some(body) = otherwise {
-                    collect_later_names(body, root, pins, out);
+                    collect_later_names(body, root, pins, out, inside_parallel, record_outer);
                 }
             }
             Statement::Say(_)
             | Statement::Print(_)
-            | Statement::Set { .. }
-            | Statement::SetMultiple { .. }
             | Statement::SetProperty { .. }
             | Statement::Send { .. }
             | Statement::Return(_)
@@ -1693,6 +2028,759 @@ fn collect_later_names(
             | Statement::Expr(_) => {}
         }
     }
+}
+
+/// The direct and transitive effects of one callable or binding definition.
+#[derive(Default)]
+struct ParallelEffectInfo {
+    /// Whether the body itself calls an effectful standard-library function.
+    direct: bool,
+    /// Names the body references or calls; a reference to an effectful
+    /// definition makes this definition effectful too.
+    refs: HashSet<String>,
+}
+
+impl ParallelEffectInfo {
+    fn merge(&mut self, other: Self) {
+        self.direct |= other.direct;
+        self.refs.extend(other.refs);
+    }
+}
+
+/// Collects the module declarations and `import` aliases anywhere in the
+/// program, so effect scanning resolves `import files as f; f.write(...)` the
+/// same way the runtime resolves a dotted call.
+fn collect_effect_scope(
+    statements: &[Stmt],
+    declared_modules: &mut HashSet<String>,
+    imports: &mut Vec<(String, Option<String>)>,
+) {
+    for stmt in statements {
+        match &stmt.statement {
+            Statement::Module { name, body } => {
+                declared_modules.insert(name.clone());
+                collect_effect_scope(body, declared_modules, imports);
+            }
+            Statement::Import(items) => {
+                for item in items {
+                    imports.push((item.name.clone(), item.alias.clone()));
+                }
+            }
+            Statement::Function {
+                body,
+                needs,
+                guarantees,
+                ..
+            }
+            | Statement::Method {
+                body,
+                needs,
+                guarantees,
+                ..
+            } => {
+                for condition in needs.iter().chain(guarantees.iter()) {
+                    collect_effect_scope_expr(condition, declared_modules, imports);
+                }
+                collect_effect_scope(body, declared_modules, imports);
+            }
+            Statement::Object { body, .. }
+            | Statement::Test { body, .. }
+            | Statement::Using { body, .. } => {
+                collect_effect_scope(body, declared_modules, imports);
+            }
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                collect_effect_scope_expr(condition, declared_modules, imports);
+                collect_effect_scope(then_branch, declared_modules, imports);
+                collect_effect_scope(else_branch, declared_modules, imports);
+            }
+            Statement::Unless { condition, body } => {
+                collect_effect_scope_expr(condition, declared_modules, imports);
+                collect_effect_scope(body, declared_modules, imports);
+            }
+            Statement::ForEach { iterable, body, .. }
+            | Statement::ParallelForEach { iterable, body, .. } => {
+                collect_effect_scope_expr(iterable, declared_modules, imports);
+                collect_effect_scope(body, declared_modules, imports);
+            }
+            Statement::ForRange {
+                start, end, step, body, ..
+            } => {
+                collect_effect_scope_expr(start, declared_modules, imports);
+                collect_effect_scope_expr(end, declared_modules, imports);
+                if let Some(step) = step {
+                    collect_effect_scope_expr(step, declared_modules, imports);
+                }
+                collect_effect_scope(body, declared_modules, imports);
+            }
+            Statement::Repeat { count, body } => {
+                collect_effect_scope_expr(count, declared_modules, imports);
+                collect_effect_scope(body, declared_modules, imports);
+            }
+            Statement::While { condition, body } => {
+                collect_effect_scope_expr(condition, declared_modules, imports);
+                collect_effect_scope(body, declared_modules, imports);
+            }
+            Statement::RepeatUntil { body, condition, .. } => {
+                collect_effect_scope(body, declared_modules, imports);
+                collect_effect_scope_expr(condition, declared_modules, imports);
+            }
+            Statement::Try {
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                collect_effect_scope(body, declared_modules, imports);
+                collect_effect_scope(catch_body, declared_modules, imports);
+                collect_effect_scope(finally_body, declared_modules, imports);
+            }
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                collect_effect_scope_expr(value, declared_modules, imports);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        collect_effect_scope_expr(guard, declared_modules, imports);
+                    }
+                    collect_effect_scope(&arm.body, declared_modules, imports);
+                }
+                if let Some(body) = otherwise {
+                    collect_effect_scope(body, declared_modules, imports);
+                }
+            }
+            Statement::Say(expr)
+            | Statement::Print(expr)
+            | Statement::Expr(expr)
+            | Statement::Return(Some(expr))
+            | Statement::GiveBack(Some(expr)) => {
+                collect_effect_scope_expr(expr, declared_modules, imports);
+            }
+            Statement::Send { value, channel } => {
+                collect_effect_scope_expr(value, declared_modules, imports);
+                collect_effect_scope_expr(channel, declared_modules, imports);
+            }
+            Statement::Set { value, .. }
+            | Statement::Constant { value, .. }
+            | Statement::SetProperty { value, .. } => {
+                collect_effect_scope_expr(value, declared_modules, imports);
+            }
+            Statement::SetMultiple { values, .. } => {
+                for value in values {
+                    collect_effect_scope_expr(value, declared_modules, imports);
+                }
+            }
+            Statement::Has { default, .. } => {
+                if let Some(expr) = default {
+                    collect_effect_scope_expr(expr, declared_modules, imports);
+                }
+            }
+            Statement::Break
+            | Statement::Skip
+            | Statement::Return(None)
+            | Statement::GiveBack(None)
+            | Statement::Export { .. } => {}
+        }
+    }
+}
+
+fn collect_effect_scope_expr(
+    expr: &Expr,
+    declared_modules: &mut HashSet<String>,
+    imports: &mut Vec<(String, Option<String>)>,
+) {
+    match expr {
+        Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing
+        | Expr::Variable(_, _) => {}
+        Expr::Binary { left, right, .. } => {
+            collect_effect_scope_expr(left, declared_modules, imports);
+            collect_effect_scope_expr(right, declared_modules, imports);
+        }
+        Expr::Unary { expr, .. } | Expr::Property { object: expr, .. } => {
+            collect_effect_scope_expr(expr, declared_modules, imports);
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_effect_scope_expr(arg, declared_modules, imports);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_effect_scope_expr(receiver, declared_modules, imports);
+            for arg in args {
+                collect_effect_scope_expr(arg, declared_modules, imports);
+            }
+        }
+        Expr::Index { object, index } => {
+            collect_effect_scope_expr(object, declared_modules, imports);
+            collect_effect_scope_expr(index, declared_modules, imports);
+        }
+        Expr::InterpolatedText(parts) | Expr::List(parts) => {
+            for part in parts {
+                collect_effect_scope_expr(part, declared_modules, imports);
+            }
+        }
+        Expr::Record(fields) => {
+            for (_, value) in fields {
+                collect_effect_scope_expr(value, declared_modules, imports);
+            }
+        }
+        Expr::FunctionLiteral { body, .. } => {
+            collect_effect_scope(body, declared_modules, imports);
+        }
+        Expr::Expect { actual, expected } => {
+            collect_effect_scope_expr(actual, declared_modules, imports);
+            collect_effect_scope_expr(expected, declared_modules, imports);
+        }
+        Expr::MightFail(inner) => {
+            collect_effect_scope_expr(inner, declared_modules, imports);
+        }
+        Expr::ChannelCreate { capacity } => {
+            if let Some(capacity) = capacity {
+                collect_effect_scope_expr(capacity, declared_modules, imports);
+            }
+        }
+        Expr::ChannelReceive { channel } => {
+            collect_effect_scope_expr(channel, declared_modules, imports);
+        }
+    }
+}
+
+/// The standard-library module a receiver name resolves to in the effect
+/// pre-pass, mirroring both VMs: an import alias wins, then an unshadowed
+/// stdlib module name.
+fn effect_module_of(
+    name: &str,
+    aliases: &HashMap<String, String>,
+    declared_modules: &HashSet<String>,
+) -> Option<String> {
+    if let Some(module) = aliases.get(name) {
+        return Some(module.clone());
+    }
+    if !declared_modules.contains(name) && stdlib::is_module(name) {
+        return Some(name.to_string());
+    }
+    None
+}
+
+struct EffectScan<'a> {
+    aliases: &'a HashMap<String, String>,
+    declared_modules: &'a HashSet<String>,
+    info: ParallelEffectInfo,
+}
+
+impl EffectScan<'_> {
+    fn scan_statements(&mut self, statements: &[Stmt]) {
+        for stmt in statements {
+            self.scan_statement(stmt);
+        }
+    }
+
+    fn scan_statement(&mut self, stmt: &Stmt) {
+        match &stmt.statement {
+            Statement::Say(expr)
+            | Statement::Print(expr)
+            | Statement::Expr(expr)
+            | Statement::Return(Some(expr))
+            | Statement::GiveBack(Some(expr)) => self.scan_expr(expr),
+            Statement::Send { value, channel } => {
+                self.scan_expr(value);
+                self.scan_expr(channel);
+            }
+            Statement::Set { value, .. }
+            | Statement::Constant { value, .. }
+            | Statement::SetProperty { value, .. } => self.scan_expr(value),
+            Statement::SetMultiple { values, .. } => {
+                for value in values {
+                    self.scan_expr(value);
+                }
+            }
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                self.scan_expr(condition);
+                self.scan_statements(then_branch);
+                self.scan_statements(else_branch);
+            }
+            Statement::Unless { condition, body } => {
+                self.scan_expr(condition);
+                self.scan_statements(body);
+            }
+            Statement::ForEach { iterable, body, .. }
+            | Statement::ParallelForEach { iterable, body, .. } => {
+                self.scan_expr(iterable);
+                self.scan_statements(body);
+            }
+            Statement::ForRange {
+                start, end, step, body, ..
+            } => {
+                self.scan_expr(start);
+                self.scan_expr(end);
+                if let Some(step) = step {
+                    self.scan_expr(step);
+                }
+                self.scan_statements(body);
+            }
+            Statement::Repeat { count, body } => {
+                self.scan_expr(count);
+                self.scan_statements(body);
+            }
+            Statement::While { condition, body } => {
+                self.scan_expr(condition);
+                self.scan_statements(body);
+            }
+            Statement::RepeatUntil { body, condition, .. } => {
+                self.scan_statements(body);
+                self.scan_expr(condition);
+            }
+            Statement::Try {
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                self.scan_statements(body);
+                self.scan_statements(catch_body);
+                self.scan_statements(finally_body);
+            }
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                self.scan_expr(value);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        self.scan_expr(guard);
+                    }
+                    self.scan_statements(&arm.body);
+                }
+                if let Some(body) = otherwise {
+                    self.scan_statements(body);
+                }
+            }
+            // A nested named declaration is summarized under its own name and
+            // does not itself run when its enclosing body runs. Its `needs`
+            // and `guarantees` are likewise checked only on a call.
+            Statement::Function { .. } | Statement::Method { .. } => {}
+            Statement::Object { body, .. } => {
+                for member in body {
+                    if matches!(member.statement, Statement::Has { .. }) {
+                        self.scan_statement(member);
+                    }
+                }
+            }
+            Statement::Using { resource, body, .. } => {
+                self.scan_expr(resource);
+                self.scan_statements(body);
+            }
+            Statement::Has { default, .. } => {
+                if let Some(expr) = default {
+                    self.scan_expr(expr);
+                }
+            }
+            Statement::Module { body, .. }
+            | Statement::Test { body, .. } => self.scan_statements(body),
+            Statement::Break
+            | Statement::Skip
+            | Statement::Return(None)
+            | Statement::GiveBack(None)
+            | Statement::Import(_)
+            | Statement::Export { .. } => {}
+        }
+    }
+
+    fn scan_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing => {}
+            Expr::Variable(name, _) => {
+                self.info.refs.insert(name.clone());
+            }
+            Expr::Binary { left, right, .. } => {
+                self.scan_expr(left);
+                self.scan_expr(right);
+            }
+            Expr::Unary { expr, .. } => self.scan_expr(expr),
+            Expr::Call { name, args } => {
+                if stdlib::is_effectful(name) {
+                    self.info.direct = true;
+                }
+                self.info.refs.insert(name.clone());
+                for arg in args {
+                    self.scan_expr(arg);
+                }
+            }
+            Expr::Property { object, .. } => self.scan_expr(object),
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                self.scan_expr(receiver);
+                for arg in args {
+                    self.scan_expr(arg);
+                }
+                if let Expr::Variable(name, _) = &**receiver {
+                    if let Some(module) =
+                        effect_module_of(name, self.aliases, self.declared_modules)
+                    {
+                        if stdlib::is_effectful(&format!("{module}.{method}")) {
+                            self.info.direct = true;
+                        }
+                    }
+                }
+            }
+            Expr::Index { object, index } => {
+                self.scan_expr(object);
+                self.scan_expr(index);
+            }
+            Expr::InterpolatedText(parts) | Expr::List(parts) => {
+                for part in parts {
+                    self.scan_expr(part);
+                }
+            }
+            Expr::Record(fields) => {
+                for (_, value) in fields {
+                    self.scan_expr(value);
+                }
+            }
+            Expr::FunctionLiteral { body, .. } => self.scan_statements(body),
+            Expr::Expect { actual, expected } => {
+                self.scan_expr(actual);
+                self.scan_expr(expected);
+            }
+            Expr::MightFail(inner) => self.scan_expr(inner),
+            Expr::ChannelCreate { capacity } => {
+                if let Some(capacity) = capacity {
+                    self.scan_expr(capacity);
+                }
+            }
+            Expr::ChannelReceive { channel } => self.scan_expr(channel),
+        }
+    }
+}
+
+fn scan_effect_body(
+    body: &[Stmt],
+    aliases: &HashMap<String, String>,
+    declared_modules: &HashSet<String>,
+) -> ParallelEffectInfo {
+    let mut scan = EffectScan {
+        aliases,
+        declared_modules,
+        info: ParallelEffectInfo::default(),
+    };
+    scan.scan_statements(body);
+    scan.info
+}
+
+fn scan_effect_expr(
+    expr: &Expr,
+    aliases: &HashMap<String, String>,
+    declared_modules: &HashSet<String>,
+) -> ParallelEffectInfo {
+    let mut scan = EffectScan {
+        aliases,
+        declared_modules,
+        info: ParallelEffectInfo::default(),
+    };
+    scan.scan_expr(expr);
+    scan.info
+}
+
+fn merge_effect_def(
+    defs: &mut HashMap<String, ParallelEffectInfo>,
+    name: &str,
+    info: ParallelEffectInfo,
+) {
+    defs.entry(name.to_string()).or_default().merge(info);
+}
+
+fn collect_effect_defs(
+    statements: &[Stmt],
+    aliases: &HashMap<String, String>,
+    declared_modules: &HashSet<String>,
+    defs: &mut HashMap<String, ParallelEffectInfo>,
+) {
+    for stmt in statements {
+        match &stmt.statement {
+            Statement::Function {
+                name,
+                body,
+                needs,
+                guarantees,
+                ..
+            } => {
+                let mut info = scan_effect_body(body, aliases, declared_modules);
+                for condition in needs.iter().chain(guarantees.iter()) {
+                    info.merge(scan_effect_expr(condition, aliases, declared_modules));
+                }
+                merge_effect_def(defs, name, info);
+                collect_effect_defs(body, aliases, declared_modules, defs);
+                for condition in needs.iter().chain(guarantees.iter()) {
+                    collect_effect_expr_defs(condition, aliases, declared_modules, defs);
+                }
+            }
+            Statement::Method {
+                name,
+                body,
+                needs,
+                guarantees,
+                ..
+            } => {
+                let mut info = scan_effect_body(body, aliases, declared_modules);
+                for condition in needs.iter().chain(guarantees.iter()) {
+                    info.merge(scan_effect_expr(condition, aliases, declared_modules));
+                }
+                merge_effect_def(defs, name, info);
+                collect_effect_defs(body, aliases, declared_modules, defs);
+            }
+            Statement::Set { name, value } => {
+                merge_effect_def(
+                    defs,
+                    name,
+                    scan_effect_expr(value, aliases, declared_modules),
+                );
+                collect_effect_expr_defs(value, aliases, declared_modules, defs);
+            }
+            Statement::Constant { name, value } => {
+                merge_effect_def(
+                    defs,
+                    name,
+                    scan_effect_expr(value, aliases, declared_modules),
+                );
+                collect_effect_expr_defs(value, aliases, declared_modules, defs);
+            }
+            Statement::SetMultiple { names, values } => {
+                for (index, name) in names.iter().enumerate() {
+                    if let Some(value) = values.get(index) {
+                        let info = scan_effect_expr(value, aliases, declared_modules);
+                        merge_effect_def(defs, name, info);
+                    } else {
+                        for value in values {
+                            let info = scan_effect_expr(value, aliases, declared_modules);
+                            merge_effect_def(defs, name, info);
+                        }
+                    }
+                }
+                for value in values {
+                    collect_effect_expr_defs(value, aliases, declared_modules, defs);
+                }
+            }
+            Statement::Say(expr)
+            | Statement::Print(expr)
+            | Statement::Expr(expr)
+            | Statement::Return(Some(expr))
+            | Statement::GiveBack(Some(expr))
+            | Statement::SetProperty { value: expr, .. } => {
+                collect_effect_expr_defs(expr, aliases, declared_modules, defs);
+            }
+            Statement::Send { value, channel } => {
+                collect_effect_expr_defs(value, aliases, declared_modules, defs);
+                collect_effect_expr_defs(channel, aliases, declared_modules, defs);
+            }
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                collect_effect_expr_defs(condition, aliases, declared_modules, defs);
+                collect_effect_defs(then_branch, aliases, declared_modules, defs);
+                collect_effect_defs(else_branch, aliases, declared_modules, defs);
+            }
+            Statement::Unless { condition, body } => {
+                collect_effect_expr_defs(condition, aliases, declared_modules, defs);
+                collect_effect_defs(body, aliases, declared_modules, defs);
+            }
+            Statement::ForEach { iterable, body, .. }
+            | Statement::ParallelForEach { iterable, body, .. } => {
+                collect_effect_expr_defs(iterable, aliases, declared_modules, defs);
+                collect_effect_defs(body, aliases, declared_modules, defs);
+            }
+            Statement::ForRange {
+                start, end, step, body, ..
+            } => {
+                collect_effect_expr_defs(start, aliases, declared_modules, defs);
+                collect_effect_expr_defs(end, aliases, declared_modules, defs);
+                if let Some(step) = step {
+                    collect_effect_expr_defs(step, aliases, declared_modules, defs);
+                }
+                collect_effect_defs(body, aliases, declared_modules, defs);
+            }
+            Statement::Repeat { count, body } => {
+                collect_effect_expr_defs(count, aliases, declared_modules, defs);
+                collect_effect_defs(body, aliases, declared_modules, defs);
+            }
+            Statement::While { condition, body } => {
+                collect_effect_expr_defs(condition, aliases, declared_modules, defs);
+                collect_effect_defs(body, aliases, declared_modules, defs);
+            }
+            Statement::RepeatUntil { body, condition, .. } => {
+                collect_effect_defs(body, aliases, declared_modules, defs);
+                collect_effect_expr_defs(condition, aliases, declared_modules, defs);
+            }
+            Statement::Try {
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                collect_effect_defs(body, aliases, declared_modules, defs);
+                collect_effect_defs(catch_body, aliases, declared_modules, defs);
+                collect_effect_defs(finally_body, aliases, declared_modules, defs);
+            }
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                collect_effect_expr_defs(value, aliases, declared_modules, defs);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        collect_effect_expr_defs(guard, aliases, declared_modules, defs);
+                    }
+                    collect_effect_defs(&arm.body, aliases, declared_modules, defs);
+                }
+                if let Some(body) = otherwise {
+                    collect_effect_defs(body, aliases, declared_modules, defs);
+                }
+            }
+            Statement::Object { body, .. }
+            | Statement::Using { body, .. }
+            | Statement::Module { body, .. }
+            | Statement::Test { body, .. } => {
+                collect_effect_defs(body, aliases, declared_modules, defs);
+            }
+            Statement::Has { default, .. } => {
+                if let Some(expr) = default {
+                    collect_effect_expr_defs(expr, aliases, declared_modules, defs);
+                }
+            }
+            Statement::Break
+            | Statement::Skip
+            | Statement::Return(None)
+            | Statement::GiveBack(None)
+            | Statement::Import(_)
+            | Statement::Export { .. } => {}
+        }
+    }
+}
+
+fn collect_effect_expr_defs(
+    expr: &Expr,
+    aliases: &HashMap<String, String>,
+    declared_modules: &HashSet<String>,
+    defs: &mut HashMap<String, ParallelEffectInfo>,
+) {
+    match expr {
+        Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing
+        | Expr::Variable(_, _) => {}
+        Expr::Binary { left, right, .. } => {
+            collect_effect_expr_defs(left, aliases, declared_modules, defs);
+            collect_effect_expr_defs(right, aliases, declared_modules, defs);
+        }
+        Expr::Unary { expr, .. } | Expr::Property { object: expr, .. } => {
+            collect_effect_expr_defs(expr, aliases, declared_modules, defs);
+        }
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_effect_expr_defs(arg, aliases, declared_modules, defs);
+            }
+        }
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_effect_expr_defs(receiver, aliases, declared_modules, defs);
+            for arg in args {
+                collect_effect_expr_defs(arg, aliases, declared_modules, defs);
+            }
+        }
+        Expr::Index { object, index } => {
+            collect_effect_expr_defs(object, aliases, declared_modules, defs);
+            collect_effect_expr_defs(index, aliases, declared_modules, defs);
+        }
+        Expr::InterpolatedText(parts) | Expr::List(parts) => {
+            for part in parts {
+                collect_effect_expr_defs(part, aliases, declared_modules, defs);
+            }
+        }
+        Expr::Record(fields) => {
+            for (_, value) in fields {
+                collect_effect_expr_defs(value, aliases, declared_modules, defs);
+            }
+        }
+        Expr::FunctionLiteral { body, .. } => {
+            collect_effect_defs(body, aliases, declared_modules, defs);
+        }
+        Expr::Expect { actual, expected } => {
+            collect_effect_expr_defs(actual, aliases, declared_modules, defs);
+            collect_effect_expr_defs(expected, aliases, declared_modules, defs);
+        }
+        Expr::MightFail(inner) => {
+            collect_effect_expr_defs(inner, aliases, declared_modules, defs);
+        }
+        Expr::ChannelCreate { capacity } => {
+            if let Some(capacity) = capacity {
+                collect_effect_expr_defs(capacity, aliases, declared_modules, defs);
+            }
+        }
+        Expr::ChannelReceive { channel } => {
+            collect_effect_expr_defs(channel, aliases, declared_modules, defs);
+        }
+    }
+}
+
+/// Finds every named function/binding whose body transitively calls an
+/// effectful standard-library function.
+///
+/// The walk is a fixed point over direct effectful calls and references to
+/// already-known effectful definitions, so a helper that wraps `files.write`
+/// or a named callback that calls that helper is classified the same as an
+/// inline `files.write(...)`.
+fn collect_parallel_effect_names(program: &Program) -> HashSet<String> {
+    let mut declared_modules = HashSet::new();
+    let mut imports = Vec::new();
+    collect_effect_scope(&program.statements, &mut declared_modules, &mut imports);
+    let mut aliases = HashMap::new();
+    for (name, alias) in imports {
+        if stdlib::is_module(&name) && !declared_modules.contains(&name) {
+            aliases.insert(name.clone(), name.clone());
+            if let Some(alias) = alias {
+                aliases.insert(alias, name);
+            }
+        }
+    }
+    let mut defs = HashMap::new();
+    collect_effect_defs(
+        &program.statements,
+        &aliases,
+        &declared_modules,
+        &mut defs,
+    );
+    let mut effectful: HashSet<String> = defs
+        .iter()
+        .filter_map(|(name, info)| info.direct.then_some(name.clone()))
+        .collect();
+    loop {
+        let mut changed = false;
+        for (name, info) in &defs {
+            if effectful.contains(name) {
+                continue;
+            }
+            if info.refs.iter().any(|reference| effectful.contains(reference)) {
+                effectful.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    effectful
 }
 
 /// Analyzes `program` without a program-level language check.
