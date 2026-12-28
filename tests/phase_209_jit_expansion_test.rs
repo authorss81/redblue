@@ -1225,7 +1225,7 @@ fn edge_float_slot_limit_reports_float_limit_not_box_limit() {
             .expect_err("an exhausted float-slot table must fail cleanly");
         match &error {
             JitError::Runtime(inner) => {
-                assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                assert!(matches!(inner, Error::Limit(..)), "{inner:?}");
                 assert_eq!(inner.label(), "RuntimeError");
                 assert_eq!(inner.message(), expected);
             }

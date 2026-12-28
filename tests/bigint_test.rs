@@ -333,23 +333,23 @@ end
 say bigint.to_text(x)
 "#;
     match eval_err(squaring) {
-        Error::Limit(message, _) => assert_eq!(message, "The bigint is too large"),
+        Error::Limit(_, message, _) => assert_eq!(message, "The bigint is too large"),
         other => panic!("walking engine must refuse oversized growth with a Limit, got {other:?}"),
     }
     match bytecode_err(squaring) {
-        Error::Limit(message, _) => assert_eq!(message, "The bigint is too large"),
+        Error::Limit(_, message, _) => assert_eq!(message, "The bigint is too large"),
         other => panic!("bytecode engine must refuse oversized growth with a Limit, got {other:?}"),
     }
     let largest = "9".repeat(9_000);
     let over = "9".repeat(9_001);
     let add_over = format!("bigint.from_text(\"{largest}\") + 1");
     match eval_err(&add_over) {
-        Error::Limit(message, _) => assert_eq!(message, "The bigint is too large"),
+        Error::Limit(_, message, _) => assert_eq!(message, "The bigint is too large"),
         other => panic!("addition past the limb cap must fail with a Limit, got {other:?}"),
     }
     let parse_over = format!("bigint.from_text(\"{over}\")");
     match eval_err(&parse_over) {
-        Error::Limit(message, _) => assert_eq!(message, "The bigint is too large"),
+        Error::Limit(_, message, _) => assert_eq!(message, "The bigint is too large"),
         other => panic!("parsing past the limb cap must fail with a Limit, got {other:?}"),
     }
     assert_both_agree(

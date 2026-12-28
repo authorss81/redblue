@@ -29,7 +29,7 @@ use crate::bytecode::ir::{
     IrFunction, IrOp, IrTerminator, LowerError, ValueId,
 };
 use crate::bytecode::opcode::Opcode;
-use crate::error::{Error, Result as RedblueResult, Span};
+use crate::error::{Error, LimitKind, Result as RedblueResult, Span};
 use crate::parser::{BinaryOp, UnaryOp};
 use crate::runtime;
 use crate::value::{Value, ValueKind};
@@ -2861,6 +2861,7 @@ impl RuntimeState {
         }
         if self.boxes.len() >= MAX_NATIVE_BOXES {
             self.set_error(Error::Limit(
+                LimitKind::Native,
                 format!("Native boxed-value limit of {MAX_NATIVE_BOXES} reached"),
                 span,
             ));
@@ -2915,6 +2916,7 @@ impl RuntimeState {
             let index = self.float_count;
             if index < 0 || index as usize >= MAX_NATIVE_FLOATS {
                 self.set_error(Error::Limit(
+                    LimitKind::Native,
                     format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
                     span,
                 ));
@@ -2922,6 +2924,7 @@ impl RuntimeState {
             }
             if !self.ensure_float_capacity(index as usize + 1) {
                 self.set_error(Error::Limit(
+                    LimitKind::Native,
                     format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
                     span,
                 ));
@@ -2932,6 +2935,7 @@ impl RuntimeState {
         };
         if index < 0 || index as usize >= self.float_values.len() {
             self.set_error(Error::Limit(
+                LimitKind::Native,
                 format!("Native float-slot limit of {MAX_NATIVE_FLOATS} reached"),
                 span,
             ));
@@ -3151,6 +3155,7 @@ fn say_runtime(state: &mut RuntimeState, value: i64, span: Span) -> i64 {
             if state.output_full || state.output_bytes.saturating_add(needed) > limit {
                 state.output_full = true;
                 state.set_error(Error::Limit(
+                    LimitKind::OutputLimit,
                     format!(
                         "Output past the limit of {limit} bytes: this program said more than the \
                          interpreter will hold"
@@ -3210,6 +3215,7 @@ fn unknown_var_runtime(state: &mut RuntimeState, slot: u32, span: Span) -> i64 {
 fn charge_step_runtime(state: &mut RuntimeState, span: Span) -> i64 {
     if state.steps >= state.max_steps {
         state.set_error(Error::Limit(
+            LimitKind::StepBudget,
             format!(
                 "Step budget of {} reached before the program finished",
                 state.max_steps
@@ -3235,6 +3241,7 @@ fn loop_turn_runtime(state: &mut RuntimeState, index: u32, span: Span) -> i64 {
     };
     if iterations >= max_iterations {
         state.set_error(Error::Limit(
+            LimitKind::IterationLimit,
             format!("Maximum of {max_iterations} iterations reached in a '{kind}' loop"),
             span,
         ));

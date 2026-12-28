@@ -52,7 +52,7 @@ fn run_capped(source: &str, max_iterations: usize) -> Result<redblue::Value, Err
 #[track_caller]
 fn limit_message(error: &Error) -> String {
     match error {
-        Error::Limit(message, _) => {
+        Error::Limit(_, message, _) => {
             assert!(
                 error.is_resource_limit(),
                 "Error::Limit must answer `is_resource_limit()`, got {:?}",

@@ -1358,6 +1358,58 @@ mod tests {
                 "capability row `{name}` is also listed as ambient"
             );
         }
+
+        // Reverse coverage: every builtin that reaches the filesystem must be
+        // in `EFFECTFUL_BUILTINS`, or the parallel purity barrier would let a
+        // worker read or write a file speculatively. The `NEEDS` rows with a
+        // path authority are the sandbox's own list of filesystem calls; the
+        // few ambient ones without a row are named explicitly below. Future
+        // `files_*` / `zip_*` / `tar_*` builtins are caught by prefix.
+        for &(name, need) in NEEDS {
+            if matches!(
+                need,
+                Need::Read(_)
+                    | Need::Write(_)
+                    | Need::WriteDestination(_)
+                    | Need::ReadBoth(_, _)
+                    | Need::WriteBoth(_, _)
+                    | Need::ReadWrite(_, _)
+            ) {
+                assert!(
+                    EFFECTFUL_BUILTINS.contains(&name),
+                    "filesystem-touching builtin `{name}` is missing from EFFECTFUL_BUILTINS"
+                );
+            }
+        }
+        for &name in BUILTIN_NAMES.iter().chain(MODULE_ONLY_BUILTINS.iter()) {
+            if name.starts_with("files_") || name.starts_with("zip_") || name.starts_with("tar_") {
+                assert!(
+                    EFFECTFUL_BUILTINS.contains(&name),
+                    "filesystem-touching builtin `{name}` is missing from EFFECTFUL_BUILTINS"
+                );
+            }
+        }
+        for name in [
+            "path_list",
+            "path_realpath",
+            "path_readlink",
+            "path_same_file",
+            "path_lstat",
+            "bytes_write",
+            "logging_set_destination",
+            "ffi_open",
+        ] {
+            assert!(
+                EFFECTFUL_BUILTINS.contains(&name),
+                "filesystem-touching builtin `{name}` is missing from EFFECTFUL_BUILTINS"
+            );
+        }
+        assert!(
+            !EFFECTFUL_BUILTINS
+                .iter()
+                .any(|name| name.starts_with("bytes_read")),
+            "bytes_read_* read a byte list, not the filesystem, and are not effectful"
+        );
     }
 
     #[test]
