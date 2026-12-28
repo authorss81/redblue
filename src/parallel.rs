@@ -5,13 +5,19 @@
 //! returns, so no child outlives the block that started it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::error::{Error, Span};
 use crate::value::{FunctionValue, Value, ValueKind};
 
 /// The runtime module that spells structured parallel execution.
 pub(crate) const MODULE: &str = "parallel";
+
+/// Receiver name the compiler uses for the native `parallel for each` statement.
+///
+/// A program identifier cannot contain `$`, so a `set parallel to ...` binding
+/// or declared module cannot shadow the contextual loop's own primitive call.
+pub(crate) const NATIVE_SYNTAX_RECEIVER: &str = "$parallel";
 
 /// The most child tasks one `parallel.run` scope may start at once. A bound
 /// rather than a guess: every child is a live worker thread until joined.
@@ -65,6 +71,462 @@ pub(crate) fn charge_shared_step(shared: &SharedStepBudget, max_steps: usize) ->
     }
 }
 
+/// A program-wide cap on the *actual* work performed by speculatively executed
+/// parallel collection chunks, including nested collection loops.
+///
+/// Per-chunk private counters keep item outcomes deterministic, but a nested
+/// collection inside a worker would otherwise create a fresh budget at every
+/// nesting level. Every worker step in a collection (and its nested
+/// descendants) also charges this shared counter, so the total CPU spent before
+/// the program reports its step-budget failure stays a bounded multiple of the
+/// program's remaining step budget rather than growing with chunk count and
+/// nesting depth.
+pub(crate) struct CollectionWorkBudget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl CollectionWorkBudget {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    /// Whether the aggregate speculative work cap has been reached.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.used.load(Ordering::Acquire) >= self.limit
+    }
+
+    /// Charges one executed worker step, returning `false` once the aggregate
+    /// speculative work cap is exhausted.
+    pub(crate) fn charge(&self) -> bool {
+        if self.limit == 0 {
+            return false;
+        }
+        loop {
+            let used = self.used.load(Ordering::Acquire);
+            if used >= self.limit {
+                return false;
+            }
+            if self
+                .used
+                .compare_exchange_weak(used, used + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl CollectionWorkBudget {
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
+/// The deterministic speculative step allowance for chunk `chunk_index` of
+/// `chunk_count`.
+///
+/// The allowances partition `remaining_steps`, so the sum of all chunks'
+/// speculative allowances is never more than the program's remaining step
+/// budget. The split depends only on the chunk count and remaining budget,
+/// never on scheduling. An item that needs more than its chunk's share is
+/// replayed deterministically in item order at the ordered merge with the
+/// remaining program budget, so a single heavy item can still use the full
+/// budget without every chunk executing a full budget at once.
+pub(crate) fn planned_chunk_step_allowance(
+    remaining_steps: usize,
+    chunk_index: usize,
+    chunk_count: usize,
+) -> usize {
+    if chunk_count == 0 || chunk_index >= chunk_count {
+        return 0;
+    }
+    let base = remaining_steps / chunk_count;
+    let extra = remaining_steps % chunk_count;
+    base + usize::from(chunk_index < extra)
+}
+
+/// The step counter a chunk item starts from, given the start of the chunk's
+/// allocated step window and the steps already spent by earlier items of the
+/// same chunk.
+///
+/// Each chunk gets a deterministic share of the remaining program budget via
+/// [`planned_chunk_step_allowance`], so a chunk's window starts at
+/// `max_steps - allowance` and its items advance through that window. The sum
+/// of all chunk allowances is at most the remaining budget, so speculative
+/// in-flight work cannot exceed the program budget.
+pub(crate) fn next_chunk_step_start(
+    chunk_start: usize,
+    chunk_consumed: usize,
+    max_steps: usize,
+) -> usize {
+    chunk_start.saturating_add(chunk_consumed).min(max_steps)
+}
+
+/// Advances a shared step budget by `amount` without moving it backwards or
+/// past `max_steps`.
+///
+/// Collection workers charge private counters so their item outcomes are
+/// deterministic; this folds the ordered merge's accepted steps back into an
+/// enclosing scope's shared budget.
+pub(crate) fn advance_shared_steps(shared: &SharedStepBudget, amount: usize, max_steps: usize) {
+    if amount == 0 {
+        return;
+    }
+    let mut current = shared.load(Ordering::Acquire);
+    loop {
+        let next = current.saturating_add(amount).min(max_steps);
+        if next == current {
+            return;
+        }
+        match shared.compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+/// Adds the bytes one finished item buffered to its chunk's running output
+/// total, clamped to `limit`.
+pub(crate) fn accumulate_output_bytes(buffered: usize, lines: &[String], limit: usize) -> usize {
+    buffered.saturating_add(output_bytes_of(lines)).min(limit)
+}
+
+/// Total bytes of a list of output lines, counting the newline byte per line.
+pub(crate) fn output_bytes_of(lines: &[String]) -> usize {
+    lines.iter().fold(0usize, |total, line| {
+        total.saturating_add(line.len().saturating_add(1))
+    })
+}
+
+/// The step-budget refusal message shared by both engines.
+pub(crate) fn step_budget_message(max_steps: usize) -> String {
+    format!("Step budget of {max_steps} reached before the program finished")
+}
+
+/// Whether `error` is the program's step-budget refusal.
+pub(crate) fn is_step_budget_error(error: &Error, max_steps: usize) -> bool {
+    matches!(error, Error::Limit(message, _) if *message == step_budget_message(max_steps))
+}
+
+/// Charges `amount` bytes to one VM's output budget, returning `false`
+/// and marking the budget full once `limit` would be exceeded.
+pub(crate) fn charge_output_budget(
+    output_bytes: &mut usize,
+    output_full: &mut bool,
+    amount: usize,
+    limit: usize,
+) -> bool {
+    if *output_full || (*output_bytes).saturating_add(amount) > limit {
+        *output_full = true;
+        return false;
+    }
+    *output_bytes = (*output_bytes).saturating_add(amount);
+    true
+}
+
+/// Whether `error` is the program-wide output-limit refusal.
+pub(crate) fn is_output_limit_error(error: &Error, limit: usize) -> bool {
+    matches!(error, Error::Limit(message, _) if *message == crate::fiber::output_limit_message(limit))
+}
+
+/// A real program-wide cap on the bytes buffered by parallel collection
+/// workers while a collection call is in flight.
+///
+/// Admission is ordered by chunk index: chunk `i` may charge output only after
+/// every earlier chunk has finished and been committed at the ordered merge.
+/// The bytes retained by finished chunks stay counted until the collection
+/// finishes, so the aggregate retained output of all chunks plus the parent's
+/// already-committed output can never exceed the program output limit,
+/// regardless of how many chunks run concurrently.
+///
+/// A nested collection inside an outer chunk creates a child gate that orders
+/// its own chunks and forwards every accepted charge to the enclosing chunk's
+/// gate, so nested loops share the same program-wide byte budget instead of
+/// each getting a fresh one.
+pub(crate) struct ChunkOutputGate {
+    state: Mutex<ChunkOutputState>,
+    ready: Condvar,
+}
+
+struct ChunkOutputState {
+    limit: usize,
+    used: usize,
+    base_full: bool,
+    next_chunk: usize,
+    done: Vec<bool>,
+    aborted: bool,
+    parent: Option<(Arc<ChunkOutputGate>, usize)>,
+}
+
+/// The slot an ordered merge or final reduce fold uses after every chunk has
+/// finished. A root gate admits merge bytes directly; a child gate forwards
+/// them to the enclosing chunk's still-active parent slot.
+pub(crate) const MERGE_SLOT: usize = usize::MAX;
+
+/// Where a VM's `say` output is charged: a gate and the chunk slot it owns.
+#[derive(Clone)]
+pub(crate) struct OutputGateHandle {
+    pub(crate) gate: Arc<ChunkOutputGate>,
+    pub(crate) slot: usize,
+}
+
+impl ChunkOutputGate {
+    /// A root gate that enforces the program-wide `limit` against bytes the
+    /// parent already committed (`base_bytes`, `base_full`).
+    pub(crate) fn root(
+        base_bytes: usize,
+        base_full: bool,
+        chunk_count: usize,
+        limit: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ChunkOutputState {
+                limit,
+                used: base_bytes.min(limit),
+                base_full,
+                next_chunk: 0,
+                done: vec![false; chunk_count],
+                aborted: false,
+                parent: None,
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    /// A nested gate whose accepted bytes are forwarded to `parent` at
+    /// `parent_slot`, while ordering this collection's own chunks.
+    pub(crate) fn child(
+        parent: Arc<ChunkOutputGate>,
+        parent_slot: usize,
+        chunk_count: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ChunkOutputState {
+                limit: usize::MAX,
+                used: 0,
+                base_full: false,
+                next_chunk: 0,
+                done: vec![false; chunk_count],
+                aborted: false,
+                parent: Some((parent, parent_slot)),
+            }),
+            ready: Condvar::new(),
+        })
+    }
+
+    /// Charges `amount` output bytes for `chunk_index`, waiting until every
+    /// earlier chunk has finished. Returns false without changing the count
+    /// when the program output limit would be exceeded.
+    pub(crate) fn charge(&self, chunk_index: usize, amount: usize) -> bool {
+        if chunk_index == MERGE_SLOT {
+            return self.merge_charge(amount);
+        }
+        let parent_target;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.aborted || chunk_index >= state.done.len() {
+                return false;
+            }
+            while chunk_index > state.next_chunk {
+                state = self
+                    .ready
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.aborted {
+                    return false;
+                }
+            }
+            if state.aborted || chunk_index != state.next_chunk || state.done[chunk_index] {
+                return false;
+            }
+            if state.base_full {
+                return false;
+            }
+            match &state.parent {
+                Some((parent, slot)) => {
+                    parent_target = Some((Arc::clone(parent), *slot));
+                }
+                None => {
+                    let Some(next) = state.used.checked_add(amount) else {
+                        return false;
+                    };
+                    if next > state.limit {
+                        return false;
+                    }
+                    state.used = next;
+                    return true;
+                }
+            }
+        }
+        if let Some((parent, slot)) = parent_target {
+            return parent.charge(slot, amount);
+        }
+        false
+    }
+
+    /// Charges bytes emitted by the ordered merge after all chunks finished.
+    ///
+    /// A root gate checks the aggregate cap directly; a child gate forwards
+    /// the charge to the enclosing chunk slot, which is still active until its
+    /// callback returns.
+    pub(crate) fn merge_charge(&self, amount: usize) -> bool {
+        let parent_target = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.aborted {
+                return false;
+            }
+            match &state.parent {
+                Some((parent, slot)) => Some((Arc::clone(parent), *slot)),
+                None => {
+                    if state.base_full {
+                        return false;
+                    }
+                    let Some(next) = state.used.checked_add(amount) else {
+                        return false;
+                    };
+                    if next > state.limit {
+                        return false;
+                    }
+                    state.used = next;
+                    return true;
+                }
+            }
+        };
+        if let Some((parent, slot)) = parent_target {
+            return parent.charge(slot, amount);
+        }
+        false
+    }
+
+    /// Refunds bytes charged for an in-flight chunk whose speculative output
+    /// is discarded and deterministically replayed.
+    ///
+    /// `MERGE_SLOT` refunds bytes charged through [`Self::merge_charge`], such
+    /// as a nested collection running inside a reduce fold worker: a root gate
+    /// subtracts from its aggregate count and a child gate forwards the refund
+    /// to its enclosing parent slot, which may itself be a merge slot.
+    pub(crate) fn release(&self, chunk_index: usize, amount: usize) {
+        if amount == 0 {
+            return;
+        }
+        if chunk_index == MERGE_SLOT {
+            let parent_target;
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.aborted {
+                    return;
+                }
+                match &state.parent {
+                    Some((parent, slot)) => {
+                        parent_target = Some((Arc::clone(parent), *slot));
+                    }
+                    None => {
+                        state.used = state.used.saturating_sub(amount);
+                        return;
+                    }
+                }
+            }
+            if let Some((parent, slot)) = parent_target {
+                parent.release(slot, amount);
+            }
+            return;
+        }
+        let parent_target;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.aborted
+                || chunk_index >= state.done.len()
+                || state.done[chunk_index]
+                || chunk_index != state.next_chunk
+            {
+                return;
+            }
+            match &state.parent {
+                Some((parent, slot)) => {
+                    parent_target = Some((Arc::clone(parent), *slot));
+                }
+                None => {
+                    state.used = state.used.saturating_sub(amount);
+                    return;
+                }
+            }
+        }
+        if let Some((parent, slot)) = parent_target {
+            parent.release(slot, amount);
+        }
+    }
+
+    /// Marks `chunk_index` finished, releasing the next chunk's output turn.
+    pub(crate) fn finish(&self, chunk_index: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if chunk_index >= state.done.len() || state.done[chunk_index] {
+            return;
+        }
+        state.done[chunk_index] = true;
+        while state.next_chunk < state.done.len() && state.done[state.next_chunk] {
+            state.next_chunk += 1;
+        }
+        drop(state);
+        self.ready.notify_all();
+    }
+
+    /// Cancels the gate so workers blocked waiting for an earlier chunk turn
+    /// wake and fail cleanly instead of hanging when the merge returns early.
+    pub(crate) fn abort(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.aborted = true;
+        drop(state);
+        self.ready.notify_all();
+    }
+
+    /// Bytes currently accounted against the aggregate output cap (root gate).
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .used
+    }
+
+    /// Whether the parent's output budget was already full when this gate was
+    /// created.
+    #[cfg(test)]
+    pub(crate) fn base_is_full(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .base_full
+    }
+}
+
 /// Reads the child functions of a `parallel.run` call.
 pub(crate) fn parse_tasks(args: &[Value]) -> Result<Vec<FunctionValue>, ParallelFailure> {
     let values: Vec<&Value> = if args.len() == 1 {
@@ -108,6 +570,363 @@ pub(crate) fn parse_tasks(args: &[Value]) -> Result<Vec<FunctionValue>, Parallel
         }
     }
     Ok(functions)
+}
+
+/// The most OS worker threads one `parallel for each` / `parallel.map` /
+/// `parallel.reduce` call starts through the work-stealing scheduler.
+pub(crate) const MAX_WORK_STEAL_WORKERS: usize = 16;
+
+/// One collection pipeline call (`parallel.map`, `parallel.for_each` or
+/// `parallel.reduce`), after its arguments have been validated.
+pub(crate) struct CollectionCall {
+    pub items: Vec<Value>,
+    pub function: FunctionValue,
+    pub start: Option<Value>,
+}
+
+/// Validates the list and callback arguments of a collection pipeline call.
+pub(crate) fn parse_collection_call(
+    method: &str,
+    args: &[Value],
+) -> Result<CollectionCall, ParallelFailure> {
+    let expected_params = if method == "reduce" { 2 } else { 1 };
+    let allowed = if method == "reduce" { 2..=3 } else { 2..=2 };
+    if !allowed.contains(&args.len()) {
+        return Err(runtime(format!(
+            "parallel.{method} expects {} argument(s), got {}",
+            if method == "reduce" { "2 or 3" } else { "2" },
+            args.len()
+        )));
+    }
+    let items = match args[0].kind() {
+        ValueKind::List(list) => list.iter().cloned().collect(),
+        other => {
+            return Err(runtime(format!(
+                "parallel.{method} expects a list as its first argument, got {}",
+                other.type_name()
+            )))
+        }
+    };
+    let function = match args[1].kind() {
+        ValueKind::Function(function) => (**function).clone(),
+        other => {
+            return Err(runtime(format!(
+                "parallel.{method} expects a function as its second argument, got {}",
+                other.type_name()
+            )))
+        }
+    };
+    if function.params.len() != expected_params {
+        return Err(runtime(format!(
+            "parallel.{method} expects a function with {expected_params} parameter(s), got '{}' which expects {}",
+            function.name,
+            function.params.len()
+        )));
+    }
+    let start = if method == "reduce" {
+        args.get(2).cloned()
+    } else {
+        None
+    };
+    Ok(CollectionCall {
+        items,
+        function,
+        start,
+    })
+}
+
+/// The most chunks one collection call partitions its items into. The split is
+/// a pure function of the item count so the ordered merge of per-item outcomes
+/// cannot vary with the machine's core count or which worker steals which
+/// chunk.
+pub(crate) const MAX_WORK_STEAL_CHUNKS: usize = 64;
+
+/// The bounded OS worker count a collection call starts for `len` items.
+pub(crate) fn planned_workers(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let available = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    available
+        .clamp(1, MAX_WORK_STEAL_WORKERS)
+        .min(len)
+        .min(MAX_WORK_STEAL_CHUNKS)
+}
+
+/// Splits `len` items into work-stealing chunks. The partition depends only on
+/// the item count, never on core count or scheduling, so the ordered merge of
+/// per-item outcomes is deterministic.
+pub(crate) fn planned_chunks(len: usize) -> Vec<std::ops::Range<usize>> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let target_chunks = len.min(MAX_WORK_STEAL_CHUNKS);
+    let base = len / target_chunks;
+    let extra = len % target_chunks;
+    let mut chunks = Vec::with_capacity(target_chunks);
+    let mut start = 0usize;
+    for index in 0..target_chunks {
+        let size = base + usize::from(index < extra);
+        chunks.push(start..start + size);
+        start += size;
+    }
+    chunks
+}
+
+/// Plans one collection call's chunks and reserves its real OS worker threads
+/// against the program-wide live-worker cap. A single chunk runs on the
+/// calling thread without spawning, so it reserves no worker thread. The
+/// returned reservation releases its slots on drop.
+pub(crate) fn plan_collection(
+    len: usize,
+    program: &Arc<crate::channel::ChannelProgram>,
+) -> Result<
+    (
+        Vec<std::ops::Range<usize>>,
+        usize,
+        crate::channel::CollectionWorkerReservation,
+    ),
+    String,
+> {
+    let chunks = planned_chunks(len);
+    let workers = planned_workers(len);
+    let requested_threads = if chunks.len() <= 1 {
+        0
+    } else {
+        workers
+            .clamp(1, chunks.len())
+            .min(crate::scheduler::MAX_WORKERS)
+    };
+    let reservation = program.reserve_collection_workers(requested_threads)?;
+    let granted = reservation.workers();
+    Ok((chunks, granted, reservation))
+}
+
+/// One item's ordered output lines, outcome, and cancellation state from a
+/// parallel collection.
+pub(crate) struct ItemOutcome {
+    pub output: Vec<String>,
+    pub result: Result<Value, Error>,
+    /// Whether the failure in `result` was induced by cancelling this scope
+    /// rather than being the scope's original failure.
+    pub cancelled: bool,
+    /// Steps this item charged on its private counter. The ordered merge adds
+    /// them in item order so exhaustion never depends on scheduling.
+    pub steps: usize,
+}
+
+/// The result of one collection chunk before the ordered merge.
+pub(crate) struct ChunkOutcome {
+    pub outcomes: Vec<ItemOutcome>,
+    /// Whether the chunk exhausted its speculative step allowance and must be
+    /// deterministically replayed in item order at the merge.
+    pub incomplete: bool,
+    /// Output bytes this chunk charged to the output gate, for refunding if an
+    /// incomplete chunk is replayed.
+    pub output_bytes: usize,
+}
+
+/// Why an ordered work-stealing run stopped with an error.
+#[derive(Debug)]
+pub(crate) enum OrderedRunError {
+    /// A worker task panicked or the scheduler pool failed.
+    Worker(String),
+    /// The ordered merge callback returned an error.
+    Callback(Error),
+}
+
+/// Runs chunk tasks on the phase-169 Chase-Lev work-stealing scheduler and
+/// delivers their results to `on_result` in deterministic submission order.
+///
+/// Delivery is streamed: the caller receives chunk `i` and finishes its output
+/// gate slot before chunk `i+1` may charge output, so later chunks cannot
+/// buffer output past the program limit and no worker can deadlock waiting for
+/// an earlier chunk whose result has not been consumed. The first task runs on
+/// its own thread while the rest run on the scheduler pool, guaranteeing chunk
+/// zero always makes progress.
+pub(crate) fn run_work_stealing_ordered<R, F>(
+    mut tasks: Vec<Box<dyn FnOnce() -> R + Send + 'static>>,
+    workers: usize,
+    gate: &Arc<ChunkOutputGate>,
+    mut on_result: F,
+) -> Result<(), OrderedRunError>
+where
+    R: Send + 'static,
+    F: FnMut(usize, R) -> Result<(), Error>,
+{
+    let count = tasks.len();
+    if count == 0 {
+        return Ok(());
+    }
+    if count == 1 {
+        let task = tasks.remove(0);
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
+            Ok(value) => value,
+            Err(_) => {
+                gate.abort();
+                return Err(OrderedRunError::Worker(
+                    "parallel loop worker failed: task panicked".to_string(),
+                ));
+            }
+        };
+        return match on_result(0, result) {
+            Ok(()) => {
+                gate.finish(0);
+                Ok(())
+            }
+            Err(error) => {
+                gate.abort();
+                Err(OrderedRunError::Callback(error))
+            }
+        };
+    }
+
+    let first = tasks.remove(0);
+    // Queue the remaining chunks in ascending index order and let every
+    // scheduler task pop the next chunk from the shared front of this queue
+    // only when that task begins running. A worker blocked charging chunk `i`
+    // in the ordered output gate can therefore only be waiting for chunk
+    // `i - 1`, which has already been popped by another worker (or has already
+    // finished); the dependency chain always reaches chunk 0 on its dedicated
+    // thread, so the ordered gate can never deadlock. This also makes
+    // single-worker execution process chunks 1, 2, ... in ascending order
+    // instead of newest-first, regardless of how the scheduler refills its
+    // local deque or how many workers it was granted.
+    let rest_len = tasks.len();
+    let pending: std::collections::VecDeque<(usize, Box<dyn FnOnce() -> R + Send + 'static>)> =
+        tasks
+            .into_iter()
+            .enumerate()
+            .map(|(offset, task)| (offset + 1, task))
+            .collect();
+    let queue = Arc::new(Mutex::new(pending));
+    let (sender, receiver) = std::sync::mpsc::channel::<(usize, Result<R, String>)>();
+    let first_sender = sender.clone();
+    let rest_sender = sender.clone();
+    drop(sender);
+
+    let mut callback_error: Option<OrderedRunError> = None;
+    let mut scheduler_error: Option<String> = None;
+
+    std::thread::scope(|scope| {
+        let first_handle = scope.spawn(move || {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(first)) {
+                Ok(value) => Ok(value),
+                Err(_) => Err("parallel loop worker failed: task panicked".to_string()),
+            };
+            let _ = first_sender.send((0, result));
+        });
+
+        let worker_count = workers
+            .clamp(1, rest_len)
+            .min(crate::scheduler::MAX_WORKERS);
+        let scheduler_handle = scope.spawn(move || -> Result<(), String> {
+            let scheduler = crate::scheduler::Scheduler::new(
+                crate::scheduler::SchedulerConfig::new(worker_count, 256),
+            )
+            .map_err(|error| format!("parallel loop could not start its worker pool: {error}"))?;
+            let wrapped: Vec<Box<dyn FnOnce() + Send>> = (0..rest_len)
+                .map(|_| {
+                    let sender = rest_sender.clone();
+                    let queue = Arc::clone(&queue);
+                    Box::new(move || {
+                        let next = queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .pop_front();
+                        let Some((index, task)) = next else {
+                            let _ = sender.send((
+                                usize::MAX,
+                                Err("parallel loop task queue was unexpectedly empty".to_string()),
+                            ));
+                            return;
+                        };
+                        let result =
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
+                                Ok(value) => Ok(value),
+                                Err(_) => {
+                                    Err("parallel loop worker failed: task panicked".to_string())
+                                }
+                            };
+                        let _ = sender.send((index, result));
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            drop(rest_sender);
+            let results = scheduler.run_batch(wrapped);
+            let shutdown = scheduler.shutdown();
+            for result in results {
+                if let Err(error) = result {
+                    return Err(format!("parallel loop worker failed: {error}"));
+                }
+            }
+            shutdown
+                .map_err(|error| format!("parallel loop worker pool failed to shut down: {error}"))
+        });
+
+        let mut slots: Vec<Option<Result<R, String>>> = (0..count).map(|_| None).collect();
+        let mut next = 0usize;
+        let mut failed = false;
+        while next < count && !failed {
+            match receiver.recv() {
+                Ok((index, result)) => {
+                    if index < count {
+                        slots[index] = Some(result);
+                    }
+                }
+                Err(_) => {
+                    gate.abort();
+                    callback_error = Some(OrderedRunError::Worker(
+                        "parallel loop worker failed: task panicked".to_string(),
+                    ));
+                    break;
+                }
+            }
+            while next < count && !failed {
+                let Some(result) = slots[next].take() else {
+                    break;
+                };
+                match result {
+                    Ok(value) => match on_result(next, value) {
+                        Ok(()) => {
+                            gate.finish(next);
+                            next += 1;
+                        }
+                        Err(error) => {
+                            gate.abort();
+                            callback_error = Some(OrderedRunError::Callback(error));
+                            failed = true;
+                        }
+                    },
+                    Err(message) => {
+                        gate.abort();
+                        callback_error = Some(OrderedRunError::Worker(message));
+                        failed = true;
+                    }
+                }
+            }
+        }
+
+        let _ = first_handle.join();
+        match scheduler_handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => scheduler_error = Some(error),
+            Err(_) => {
+                scheduler_error =
+                    Some("parallel loop worker failed: scheduler thread panicked".to_string())
+            }
+        }
+    });
+
+    if let Some(error) = callback_error {
+        return Err(error);
+    }
+    if let Some(message) = scheduler_error {
+        return Err(OrderedRunError::Worker(message));
+    }
+    Ok(())
 }
 
 /// Spawns one parallel child with a named, bounded worker stack.
@@ -197,6 +1016,35 @@ mod tests {
     }
 
     #[test]
+    fn edge_collection_work_budget_caps_aggregate_speculation_across_threads() {
+        let budget = CollectionWorkBudget::new(200);
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let budget = Arc::clone(&budget);
+            handles.push(std::thread::spawn(move || {
+                let mut charged = 0;
+                while budget.charge() {
+                    charged += 1;
+                }
+                charged
+            }));
+        }
+        let total: usize = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("charging thread finishes"))
+            .sum();
+        assert_eq!(
+            total, 200,
+            "concurrent speculative workers must share one aggregate work cap"
+        );
+        assert_eq!(budget.used(), 200);
+        assert_eq!(budget.limit(), 200);
+        assert!(!budget.charge());
+        let zero = CollectionWorkBudget::new(0);
+        assert!(!zero.charge());
+    }
+
+    #[test]
     fn edge_parallel_rejects_more_than_the_child_limit() {
         let args = [Value::list(values(
             MAX_PARALLEL_CHILDREN + 1,
@@ -231,5 +1079,383 @@ mod tests {
             parse_tasks(&list_with_non_function),
             Err(ParallelFailure::Runtime(_))
         ));
+    }
+
+    #[test]
+    fn edge_output_budget_accepts_exact_limit_and_stays_full() {
+        let mut used = 0usize;
+        let mut full = false;
+        assert!(charge_output_budget(&mut used, &mut full, 6, 10));
+        assert!(charge_output_budget(&mut used, &mut full, 4, 10));
+        assert_eq!(used, 10);
+        assert!(
+            !charge_output_budget(&mut used, &mut full, 1, 10),
+            "a full budget refuses a one-byte charge"
+        );
+        assert!(full, "a refused charge must mark the budget full");
+        assert_eq!(used, 10);
+        assert!(
+            !charge_output_budget(&mut used, &mut full, 0, 10),
+            "a full budget stays refused even for a zero-byte charge"
+        );
+        let mut zero_used = 0usize;
+        let mut zero_full = false;
+        assert!(charge_output_budget(&mut zero_used, &mut zero_full, 0, 10));
+        assert_eq!(zero_used, 0);
+        assert!(!zero_full);
+    }
+
+    #[test]
+    fn edge_output_budget_error_is_clean() {
+        let mut used = 8usize;
+        let mut full = false;
+        assert!(
+            !charge_output_budget(&mut used, &mut full, 5, 10),
+            "a charge past the private limit must fail cleanly"
+        );
+        assert!(full);
+        assert_eq!(
+            used, 8,
+            "a refused charge must leave the byte count unchanged"
+        );
+        let mut fitting_used = 8usize;
+        let mut fitting_full = false;
+        assert!(
+            charge_output_budget(&mut fitting_used, &mut fitting_full, 2, 10),
+            "a charge that fits the remaining budget succeeds"
+        );
+        assert!(!fitting_full);
+        assert_eq!(fitting_used, 10);
+    }
+
+    #[test]
+    fn edge_chunk_output_gate_caps_aggregate_bytes_in_chunk_order() {
+        let gate = ChunkOutputGate::root(0, false, 3, 10);
+        assert!(gate.charge(0, 6));
+        assert_eq!(gate.used(), 6);
+        // A later chunk cannot charge until the earlier chunk has finished.
+        let later = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || later.charge(1, 4));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            gate.used(),
+            6,
+            "a later chunk must wait for the earlier chunk's turn"
+        );
+        gate.finish(0);
+        assert!(
+            handle.join().expect("waiting chunk finishes"),
+            "chunk 1 fits the remaining aggregate budget"
+        );
+        assert_eq!(gate.used(), 10);
+        gate.finish(1);
+        assert!(
+            !gate.charge(2, 1),
+            "a charge past the program cap must be refused"
+        );
+        assert_eq!(gate.used(), 10);
+        assert!(!gate.charge(0, 1), "a finished chunk must not charge again");
+        assert!(!gate.charge(9, 1), "an out-of-range slot is refused");
+    }
+
+    #[test]
+    fn edge_chunk_output_gate_release_refunds_only_the_active_chunk() {
+        let gate = ChunkOutputGate::root(2, false, 2, 10);
+        assert!(gate.charge(0, 6));
+        assert_eq!(gate.used(), 8);
+        gate.release(0, 4);
+        assert_eq!(gate.used(), 4, "refund must subtract speculative bytes");
+        gate.release(1, 5);
+        assert_eq!(
+            gate.used(),
+            4,
+            "a later chunk cannot release bytes while not active"
+        );
+        assert!(gate.charge(0, 6));
+        assert_eq!(gate.used(), 10);
+        assert!(!gate.charge(0, 1));
+        gate.finish(0);
+        gate.release(0, 10);
+        assert_eq!(
+            gate.used(),
+            10,
+            "a finished chunk cannot be refunded after its turn"
+        );
+        let full = ChunkOutputGate::root(10, true, 1, 10);
+        assert!(!full.charge(0, 0));
+        assert!(full.base_is_full());
+    }
+
+    #[test]
+    fn edge_chunk_output_gate_child_forwards_to_the_enclosing_budget() {
+        let parent = ChunkOutputGate::root(1, false, 2, 10);
+        assert!(parent.charge(0, 4));
+        let child = ChunkOutputGate::child(Arc::clone(&parent), 0, 2);
+        assert!(child.charge(0, 3));
+        assert_eq!(
+            parent.used(),
+            8,
+            "nested chunk output must charge the enclosing program total"
+        );
+        let blocked = Arc::clone(&child);
+        let handle = std::thread::spawn(move || blocked.charge(1, 2));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(parent.used(), 8);
+        child.finish(0);
+        assert!(
+            handle.join().expect("nested chunk finishes"),
+            "nested chunk 1 fits the remaining aggregate budget"
+        );
+        assert_eq!(parent.used(), 10);
+        child.finish(1);
+        let child2 = ChunkOutputGate::child(Arc::clone(&parent), 0, 1);
+        assert!(
+            !child2.charge(0, 1),
+            "nested output cannot exceed the enclosing program cap"
+        );
+    }
+
+    #[test]
+    fn edge_chunk_output_gate_release_refunds_merge_slot() {
+        let root = ChunkOutputGate::root(2, false, 1, 10);
+        assert!(root.merge_charge(4));
+        assert_eq!(root.used(), 6);
+        root.release(MERGE_SLOT, 4);
+        assert_eq!(
+            root.used(),
+            2,
+            "a root gate must refund bytes charged through the merge slot"
+        );
+
+        assert!(root.merge_charge(3));
+        assert_eq!(root.used(), 5);
+        let child = ChunkOutputGate::child(Arc::clone(&root), MERGE_SLOT, 1);
+        assert!(child.charge(0, 2));
+        assert_eq!(root.used(), 7);
+        child.release(0, 2);
+        assert_eq!(
+            root.used(),
+            5,
+            "a child gate must forward a merge-slot refund to its parent"
+        );
+    }
+
+    #[test]
+    fn edge_work_stealing_ordered_single_worker_runs_chunks_in_order() {
+        let gate = ChunkOutputGate::root(0, false, 4, 100);
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..4)
+            .map(|index| {
+                let gate = Arc::clone(&gate);
+                Box::new(move || {
+                    assert!(
+                        gate.charge(index, 1),
+                        "chunk {index} should be able to charge its output"
+                    );
+                    index
+                }) as Box<dyn FnOnce() -> usize + Send>
+            })
+            .collect();
+        let mut delivered = Vec::new();
+        run_work_stealing_ordered(tasks, 1, &gate, |index, result| {
+            delivered.push((index, result));
+            Ok(())
+        })
+        .expect("single-worker ordered execution must finish without deadlocking");
+        assert_eq!(
+            delivered,
+            vec![(0, 0), (1, 1), (2, 2), (3, 3)],
+            "single-worker chunks must run and deliver in ascending index order"
+        );
+    }
+
+    #[test]
+    fn edge_chunk_output_gate_abort_wakes_waiters() {
+        let gate = ChunkOutputGate::root(0, false, 2, 10);
+        let waiting = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || waiting.charge(1, 1));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        gate.abort();
+        assert!(
+            !handle.join().expect("aborted waiter finishes"),
+            "an aborted gate must refuse a blocked later chunk"
+        );
+    }
+
+    #[test]
+    fn edge_chunk_step_start_carries_consumed_budget_forward() {
+        assert_eq!(next_chunk_step_start(10, 0, 25), 10);
+        assert_eq!(next_chunk_step_start(10, 8, 25), 18);
+        assert_eq!(
+            next_chunk_step_start(10, 99, 25),
+            25,
+            "a spent chunk budget must cap at the program limit, not wrap or reset"
+        );
+        let mut consumed = 0usize;
+        for _ in 0..10 {
+            let item_start = next_chunk_step_start(10, consumed, 25);
+            let used = (25 - item_start).min(6);
+            consumed += used;
+        }
+        assert_eq!(
+            consumed, 15,
+            "items in one chunk must spend at most the remaining program budget"
+        );
+    }
+
+    #[test]
+    fn edge_chunk_step_allowances_partition_the_remaining_budget() {
+        for (remaining, chunks) in [(0usize, 1usize), (1, 64), (25, 8), (100, 64)] {
+            let allowances: Vec<usize> = (0..chunks)
+                .map(|index| planned_chunk_step_allowance(remaining, index, chunks))
+                .collect();
+            let total: usize = allowances.iter().sum();
+            assert_eq!(
+                total, remaining,
+                "chunk allowances must partition the remaining program budget"
+            );
+            assert!(
+                allowances.iter().all(|allowance| *allowance <= remaining),
+                "no chunk may receive more than the remaining program budget"
+            );
+            assert!(
+                allowances.windows(2).all(|pair| pair[0] >= pair[1]),
+                "chunk allowances must be deterministic and non-increasing"
+            );
+        }
+        assert_eq!(planned_chunk_step_allowance(25, 0, 0), 0);
+        assert_eq!(planned_chunk_step_allowance(25, 8, 8), 0);
+    }
+
+    #[test]
+    fn edge_chunk_step_allowance_handles_tiny_remaining_budget() {
+        let remaining = 3usize;
+        let chunks = 64usize;
+        let allowances: Vec<usize> = (0..chunks)
+            .map(|index| planned_chunk_step_allowance(remaining, index, chunks))
+            .collect();
+        assert_eq!(
+            &allowances[..4],
+            &[1, 1, 1, 0],
+            "a remaining budget smaller than the chunk count gives one step to the first chunks and zero to the rest"
+        );
+        assert_eq!(allowances.iter().sum::<usize>(), remaining);
+        for index in 0..8 {
+            assert_eq!(
+                planned_chunk_step_allowance(25, index, 8),
+                if index < 1 { 4 } else { 3 },
+                "non-divisible budgets distribute the remainder deterministically to leading chunks"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_collection_call_rejects_a_non_function_callback() {
+        let args = [Value::list(vec![Value::Number(1.0)]), Value::Number(2.0)];
+        assert!(
+            parse_collection_call("map", &args).is_err(),
+            "a non-function callback must be refused with an error"
+        );
+        let missing = [Value::list(vec![Value::Number(1.0)])];
+        assert!(
+            parse_collection_call("map", &missing).is_err(),
+            "a missing callback argument must be refused with an error"
+        );
+        let wrong_reduce_arity = [
+            Value::list(vec![Value::Number(1.0)]),
+            Value::Number(2.0),
+            Value::Number(3.0),
+            Value::Number(4.0),
+        ];
+        assert!(
+            parse_collection_call("reduce", &wrong_reduce_arity).is_err(),
+            "too many reduce arguments must be refused with an error"
+        );
+    }
+
+    #[test]
+    fn edge_chunk_step_allowance_window_inherits_consumption_across_items() {
+        let remaining = 100usize;
+        let chunks = 4usize;
+        let allowance = planned_chunk_step_allowance(remaining, 0, chunks);
+        assert_eq!(
+            allowance, 25,
+            "each chunk receives an equal partition share when the budget divides evenly"
+        );
+        let max_steps = 100usize;
+        let chunk_start = max_steps.saturating_sub(allowance);
+        assert_eq!(chunk_start, 75);
+        let first = next_chunk_step_start(chunk_start, 0, max_steps);
+        let second = next_chunk_step_start(chunk_start, 9, max_steps);
+        let third = next_chunk_step_start(chunk_start, 18, max_steps);
+        assert_eq!(
+            (first, second, third),
+            (75, 84, 93),
+            "later items start after the steps earlier items in the same chunk consumed"
+        );
+        let third_used = max_steps - third;
+        let consumed = 18 + third_used;
+        assert_eq!(
+            consumed, allowance,
+            "items in one chunk spend at most the chunk's partition allowance"
+        );
+        assert_eq!(
+            next_chunk_step_start(chunk_start, consumed, max_steps),
+            100,
+            "the next item starts at the program limit and is not run speculatively"
+        );
+    }
+
+    #[test]
+    fn edge_chunk_output_bytes_counts_newline_and_clamps() {
+        let first = vec!["abc".to_string(), "de".to_string()];
+        assert_eq!(
+            output_bytes_of(&first),
+            7,
+            "each line counts its length plus one newline byte"
+        );
+        assert_eq!(output_bytes_of(&[]), 0, "empty output has zero bytes");
+        assert_eq!(
+            accumulate_output_bytes(4, &first, 12),
+            11,
+            "buffered bytes accumulate across lines including newlines"
+        );
+        assert_eq!(
+            accumulate_output_bytes(4, &first, 10),
+            10,
+            "accumulated bytes clamp at the limit"
+        );
+        assert_eq!(accumulate_output_bytes(0, &[], 12), 0);
+    }
+
+    #[test]
+    fn edge_output_bytes_of_counts_unicode_and_empty_lines() {
+        assert_eq!(output_bytes_of(&[]), 0);
+        assert_eq!(
+            output_bytes_of(&[String::new()]),
+            1,
+            "an empty line still costs its newline byte"
+        );
+        let unicode = vec!["世界".to_string(), "🎉".to_string()];
+        assert_eq!(
+            output_bytes_of(&unicode),
+            6 + 1 + 4 + 1,
+            "UTF-8 byte lengths plus newlines must be counted exactly"
+        );
+    }
+
+    #[test]
+    fn output_byte_accounting_clamps_every_boundary() {
+        let lines = vec!["é".to_string(), "🎉".to_string()];
+        assert_eq!(accumulate_output_bytes(0, &lines, 100), 8);
+        assert_eq!(
+            accumulate_output_bytes(7, &lines, 10),
+            10,
+            "a partial charge clamps at the program limit"
+        );
+        assert_eq!(
+            accumulate_output_bytes(4, &lines, 0),
+            0,
+            "a zero limit clamps every charge to zero"
+        );
     }
 }
