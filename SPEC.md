@@ -574,7 +574,19 @@ granularity and match sequential left folding; longer lists are folded per
 chunk (each chunk left-folds its items in item order, and the chunk partials are
 left-folded in chunk order). All three use a bounded number of worker threads
 and reject non-list inputs, wrong callback arities, and lists longer than the
-VM's iteration limit. When the remaining step budget is already exhausted or any live fiber exists, the collection instead runs sequentially in item order on the calling VM rather than scheduling work-stealing workers, because live fibers share mutable task state that cannot be speculatively replayed.
+VM's iteration limit. A single-chunk collection spawns no worker thread and
+reserves no worker slot. A multi-chunk collection reserves one dedicated
+first-chunk thread plus a scheduler pool of up to 16 workers (capped at 64
+chunks); when only one live-worker slot remains free it instead runs all chunk
+tasks sequentially in submission order on the calling thread with zero
+reservation and zero spawned threads, and when no live-worker slot remains free
+it refuses with a `ParallelWorkers` limit error (`Error::Limit(LimitKind::ParallelWorkers, ...)`),
+so a nested collection can fail with that limit when the program-wide budget of
+256 live parallel workers is held by an enclosing collection. When the remaining
+step budget is already exhausted or any live fiber exists, the collection
+instead runs sequentially in item order on the calling VM with zero worker
+slots reserved rather than scheduling work-stealing workers, because live
+fibers share mutable task state that cannot be speculatively replayed.
 
 Collection workers account for steps and output deterministically. The remaining program step budget
 is partitioned across deterministic chunks (allowances sum to the remaining budget and depend only

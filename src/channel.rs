@@ -997,11 +997,7 @@ impl ChannelProgram {
         let remaining =
             crate::parallel::MAX_LIVE_PARALLEL_WORKERS.saturating_sub(state.live_workers);
         if remaining == 0 {
-            return Err(format!(
-                "parallel: at most {} parallel workers may be live at once in one program, got {}",
-                crate::parallel::MAX_LIVE_PARALLEL_WORKERS,
-                state.live_workers.saturating_add(1)
-            ));
+            return Err(collection_worker_cap_error(state.live_workers, requested));
         }
         let workers = requested.min(remaining);
         state.live_workers = state.live_workers.saturating_add(workers);
@@ -1010,6 +1006,53 @@ impl ChannelProgram {
             workers,
         })
     }
+
+    /// Atomically reserves live parallel worker slots for a multi-chunk
+    /// collection plan against the program-wide cap. When only one slot remains
+    /// free the plan cannot fund both a dedicated chunk-0 thread and a scheduler
+    /// pool worker, so it returns a zero-slot reservation without ever taking
+    /// that last slot; a concurrent planner therefore never observes a
+    /// transiently exhausted budget and spuriously refuses. Refuses only when
+    /// no slot is free at all.
+    pub(crate) fn reserve_planned_collection_workers(
+        self: &Arc<Self>,
+        requested: usize,
+    ) -> Result<CollectionWorkerReservation, String> {
+        if requested == 0 {
+            return Ok(CollectionWorkerReservation {
+                program: Arc::clone(self),
+                workers: 0,
+            });
+        }
+        let mut state = self.lock_state();
+        let remaining =
+            crate::parallel::MAX_LIVE_PARALLEL_WORKERS.saturating_sub(state.live_workers);
+        if remaining == 0 {
+            return Err(collection_worker_cap_error(state.live_workers, requested));
+        }
+        if remaining == 1 {
+            return Ok(CollectionWorkerReservation {
+                program: Arc::clone(self),
+                workers: 0,
+            });
+        }
+        let workers = requested.min(remaining);
+        state.live_workers = state.live_workers.saturating_add(workers);
+        Ok(CollectionWorkerReservation {
+            program: Arc::clone(self),
+            workers,
+        })
+    }
+}
+
+/// Actionable refusal for a collection worker plan that found no free slot in
+/// the program-wide live-worker budget.
+fn collection_worker_cap_error(live_workers: usize, requested: usize) -> String {
+    let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+    let remaining = cap.saturating_sub(live_workers);
+    format!(
+        "parallel: at most {cap} parallel workers may be live at once in one program: requested {requested} worker(s), {remaining} of {cap} slots free ({live_workers} live)"
+    )
 }
 
 /// Releases a collection pipeline's reserved live-worker slots when dropped,
@@ -1513,6 +1556,49 @@ mod tests {
             "dropping the reservations must release every reserved worker"
         );
         assert!(program.reserve_collection_workers(4).is_ok());
+    }
+
+    #[test]
+    fn edge_planned_collection_reservation_leaves_last_slot_untouched() {
+        let program = ChannelProgram::new_owner();
+        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+        let held = program
+            .reserve_collection_workers(cap - 1)
+            .expect("holding all but one slot must succeed");
+        let fallback = program
+            .reserve_planned_collection_workers(10)
+            .expect("a plan with one free slot must fall back to zero slots");
+        assert_eq!(
+            fallback.workers(),
+            0,
+            "a single free slot cannot fund a dedicated thread and a pool worker"
+        );
+        assert_eq!(
+            program.debug_counts().2,
+            cap - 1,
+            "the zero-slot fallback must not take the last free slot"
+        );
+        let last = program
+            .reserve_collection_workers(1)
+            .expect("the last free slot must remain available to a concurrent planner");
+        assert_eq!(last.workers(), 1);
+        assert_eq!(program.debug_counts().2, cap);
+        let error = match program.reserve_planned_collection_workers(10) {
+            Ok(_) => panic!("a fully exhausted budget must refuse the plan"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("requested 10 worker(s)"),
+            "the refusal must report the requested count, got: {error}"
+        );
+        assert!(
+            error.contains(&format!("0 of {cap} slots free ({cap} live)")),
+            "the refusal must report the remaining capacity and live count, got: {error}"
+        );
+        drop(last);
+        drop(fallback);
+        drop(held);
+        assert_eq!(program.debug_counts().2, 0);
     }
 
     #[test]

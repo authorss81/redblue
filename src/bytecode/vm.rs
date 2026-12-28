@@ -5897,11 +5897,6 @@ impl BytecodeVm {
                 Value::Nothing()
             });
         }
-        let (chunks, workers, reservation) =
-            crate::parallel::plan_collection(len, &self.channel_program)
-                .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?;
-        let chunk_ranges = chunks.clone();
-        let chunk_count = chunk_ranges.len();
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
         let start_steps = self
             .shared_steps
@@ -5915,6 +5910,26 @@ impl BytecodeVm {
         let remaining_step_budget = max_steps.saturating_sub(start_steps);
         let work_budget = self.ensure_collection_work(remaining_step_budget);
         let chunk_partition_budget = self.collection_partition_budget(remaining_step_budget);
+        // A live fiber is shared mutable state across the whole program. Two
+        // speculative chunks resuming the same fiber would race on the task
+        // table and advance it outside item order, so run the collection
+        // deterministically in item order instead of speculating against it.
+        // Decide this before planning workers so a sequential run reserves
+        // zero worker slots.
+        let fiber_active = self
+            .fiber_program
+            .upgrade()
+            .is_some_and(|program| program.has_live_fibers());
+        let sequential = work_budget.is_exhausted() || fiber_active;
+        let (chunks, workers, reservation) = if sequential {
+            crate::parallel::plan_collection_sequential(len, &self.channel_program)
+                .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?
+        } else {
+            crate::parallel::plan_collection(len, &self.channel_program)
+                .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?
+        };
+        let chunk_ranges = chunks.clone();
+        let chunk_count = chunk_ranges.len();
         let gate = match &self.output_gate {
             Some(parent) => crate::parallel::ChunkOutputGate::child(
                 Arc::clone(&parent.gate),
@@ -5947,16 +5962,8 @@ impl BytecodeVm {
             work_budget: Arc::clone(&work_budget),
             scope_cancel: Arc::clone(&scope_cancel),
         };
-        // A live fiber is shared mutable state across the whole program. Two
-        // speculative chunks resuming the same fiber would race on the task
-        // table and advance it outside item order, so run the collection
-        // deterministically in item order instead of speculating against it.
         let mut fiber_journals = crate::fiber::FiberSpawnTracker::new();
-        let fiber_active = self
-            .fiber_program
-            .upgrade()
-            .is_some_and(|program| program.has_live_fibers());
-        if work_budget.is_exhausted() || fiber_active {
+        if sequential {
             let mut values = Vec::with_capacity(len);
             'sequential: for (chunk_index, range) in chunk_ranges.iter().enumerate() {
                 for item_index in range.clone() {
@@ -6220,11 +6227,6 @@ impl BytecodeVm {
                 )),
             };
         }
-        let (chunks, workers, reservation) =
-            crate::parallel::plan_collection(items.len(), &self.channel_program)
-                .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?;
-        let chunk_ranges = chunks.clone();
-        let chunk_count = chunk_ranges.len();
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
         let start_steps = self
             .shared_steps
@@ -6238,6 +6240,20 @@ impl BytecodeVm {
         let remaining_step_budget = max_steps.saturating_sub(start_steps);
         let work_budget = self.ensure_collection_work(remaining_step_budget);
         let chunk_partition_budget = self.collection_partition_budget(remaining_step_budget);
+        let fiber_active = self
+            .fiber_program
+            .upgrade()
+            .is_some_and(|program| program.has_live_fibers());
+        let sequential = work_budget.is_exhausted() || fiber_active;
+        let (chunks, workers, reservation) = if sequential {
+            crate::parallel::plan_collection_sequential(items.len(), &self.channel_program)
+                .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?
+        } else {
+            crate::parallel::plan_collection(items.len(), &self.channel_program)
+                .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?
+        };
+        let chunk_ranges = chunks.clone();
+        let chunk_count = chunk_ranges.len();
         let gate = match &self.output_gate {
             Some(parent) => crate::parallel::ChunkOutputGate::child(
                 Arc::clone(&parent.gate),
@@ -6271,11 +6287,7 @@ impl BytecodeVm {
         };
         let mut partials = Vec::with_capacity(chunk_count);
         let mut fiber_journals = crate::fiber::FiberSpawnTracker::new();
-        let fiber_active = self
-            .fiber_program
-            .upgrade()
-            .is_some_and(|program| program.has_live_fibers());
-        if work_budget.is_exhausted() || fiber_active {
+        if sequential {
             'sequential: for (chunk_index, range) in chunk_ranges.iter().enumerate() {
                 let mut current = if range.start == 0 {
                     overall_start.clone()

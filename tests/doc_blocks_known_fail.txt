@@ -8,13 +8,13 @@
 # FORMAT
 #   <doc>:<line><TAB><first line of stderr>
 
-SPEC.md:703	Error: RuntimeError: 'break' is only valid inside a loop
-SPEC.md:882	Error: ParserError: Expected 'end' but got Eof
-SPEC.md:1271	Error: RuntimeError: Cannot add non-numbers
-SPEC.md:1367	Error: RuntimeError: Maximum call depth of 1000 reached while calling 'endless'
-SPEC.md:1420	Error: AnalyzerError: Unknown variable 'async'
-SPEC.md:1834	Error: IoError: Failed to read 'data.rb': No such file or directory (os error 2)
-SPEC.md:2177	Error: ParserError: Expected variable name, found reserved word 'back'
+SPEC.md:715	Error: RuntimeError: 'break' is only valid inside a loop
+SPEC.md:894	Error: ParserError: Expected 'end' but got Eof
+SPEC.md:1283	Error: RuntimeError: Cannot add non-numbers
+SPEC.md:1379	Error: RuntimeError: Maximum call depth of 1000 reached while calling 'endless'
+SPEC.md:1432	Error: AnalyzerError: Unknown variable 'async'
+SPEC.md:1846	Error: IoError: Failed to read 'data.rb': No such file or directory (os error 2)
+SPEC.md:2189	Error: ParserError: Expected variable name, found reserved word 'back'
 PHILOSOPHY.md:132	Error: ParserError: Expected variable name, found reserved word 'is'
 HANDOUT.md:133	Error: RuntimeError: Module 'math' has no function 'random'
 HANDOUT.md:163	Error: AnalyzerError: Unknown variable 'ask'; did you mean 'as'?

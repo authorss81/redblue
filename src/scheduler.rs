@@ -991,7 +991,11 @@ impl Scheduler {
             let builder = thread::Builder::new().name(format!("redblue-fiber-worker-{index}"));
             inner.live_workers.fetch_add(1, Ordering::SeqCst);
             match builder.spawn(move || worker_loop(worker_inner, index, deque)) {
-                Ok(handle) => handles.push(handle),
+                Ok(handle) => {
+                    #[cfg(test)]
+                    TEST_SPAWNED_WORKERS.with(|slot| slot.set(slot.get() + 1));
+                    handles.push(handle);
+                }
                 Err(error) => {
                     inner.live_workers.fetch_sub(1, Ordering::SeqCst);
                     inner.request_cancel();
@@ -1016,6 +1020,19 @@ impl Scheduler {
     /// The number of worker threads in this scheduler.
     pub fn worker_count(&self) -> usize {
         self.inner.stealers.len()
+    }
+
+    /// Whether every worker thread has exited and its join handle has been
+    /// taken by a completed shutdown. Test-only evidence that teardown really
+    /// joined the pool rather than merely requesting cancellation.
+    #[cfg(test)]
+    pub(crate) fn test_worker_teardown_complete(&self) -> bool {
+        let handles_empty = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty();
+        handles_empty && self.inner.live_workers.load(Ordering::Acquire) == 0
     }
 
     /// A cloneable cancellation handle for this scheduler.
@@ -1795,6 +1812,27 @@ thread_local! {
     /// blocking-I/O pool, so a nested blocking call runs inline instead of
     /// queueing behind (or waiting on a permit held by) its own worker.
     static IN_DEDICATED_IO_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of scheduler worker threads spawned on this thread.
+    static TEST_SPAWNED_WORKERS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Resets the test-only count of scheduler worker threads spawned on this
+/// thread. Tests use it to prove a collection's worker reservation matches the
+/// real OS threads it starts.
+#[cfg(test)]
+pub(crate) fn reset_test_spawned_workers() {
+    TEST_SPAWNED_WORKERS.with(|slot| slot.set(0));
+}
+
+/// Number of scheduler worker threads spawned on this thread since the last
+/// [`reset_test_spawned_workers`] call.
+#[cfg(test)]
+pub(crate) fn test_spawned_workers() -> usize {
+    TEST_SPAWNED_WORKERS.with(Cell::get)
 }
 
 struct DedicatedIoWorkerGuard {

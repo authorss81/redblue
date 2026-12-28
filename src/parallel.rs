@@ -554,6 +554,15 @@ impl ChunkOutputGate {
         self.ready.notify_all();
     }
 
+    /// Whether the gate has been cancelled.
+    #[cfg(test)]
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .aborted
+    }
+
     /// Bytes currently accounted against the aggregate output cap (root gate).
     #[cfg(test)]
     pub(crate) fn used(&self) -> usize {
@@ -724,8 +733,13 @@ pub(crate) fn planned_chunks(len: usize) -> Vec<std::ops::Range<usize>> {
 
 /// Plans one collection call's chunks and reserves its real OS worker threads
 /// against the program-wide live-worker cap. A single chunk runs on the
-/// calling thread without spawning, so it reserves no worker thread. The
-/// returned reservation releases its slots on drop.
+/// calling thread without spawning, so it reserves no worker thread. For a
+/// multi-chunk collection the reservation covers both the dedicated chunk-0
+/// thread and the scheduler pool workers, so the returned `workers` value is
+/// the scheduler pool size after subtracting that dedicated thread. When only
+/// one slot is available the collection falls back to running in submission
+/// order on the calling thread with no spawned workers and no reservation.
+/// The returned reservation releases its slots on drop.
 pub(crate) fn plan_collection(
     len: usize,
     program: &Arc<crate::channel::ChannelProgram>,
@@ -738,17 +752,49 @@ pub(crate) fn plan_collection(
     String,
 > {
     let chunks = planned_chunks(len);
-    let workers = planned_workers(len);
-    let requested_threads = if chunks.len() <= 1 {
-        0
-    } else {
-        workers
-            .clamp(1, chunks.len())
-            .min(crate::scheduler::MAX_WORKERS)
-    };
-    let reservation = program.reserve_collection_workers(requested_threads)?;
+    if chunks.len() <= 1 {
+        let reservation = program.reserve_collection_workers(0)?;
+        return Ok((chunks, 0, reservation));
+    }
+    let rest_len = chunks.len().saturating_sub(1);
+    let desired_pool = planned_workers(len)
+        .clamp(1, rest_len)
+        .min(crate::scheduler::MAX_WORKERS);
+    let requested_threads = desired_pool.saturating_add(1);
+    let reservation = program.reserve_planned_collection_workers(requested_threads)?;
     let granted = reservation.workers();
-    Ok((chunks, granted, reservation))
+    if granted < 2 {
+        debug_assert_eq!(
+            granted, 0,
+            "a capped collection plan must fall back to a zero-slot reservation"
+        );
+        return Ok((chunks, 0, reservation));
+    }
+    let pool_workers = (granted.saturating_sub(1))
+        .min(rest_len)
+        .min(crate::scheduler::MAX_WORKERS);
+    Ok((chunks, pool_workers, reservation))
+}
+
+/// Plans a collection that will run deterministically in item order on the
+/// calling VM without spawning any worker thread (for example an exhausted
+/// step budget or a live fiber). The chunk layout still comes from
+/// [`planned_chunks`] so replay and output-gate slots are deterministic, but
+/// no live-worker slot is reserved and no worker can be scheduled.
+pub(crate) fn plan_collection_sequential(
+    len: usize,
+    program: &Arc<crate::channel::ChannelProgram>,
+) -> Result<
+    (
+        Vec<std::ops::Range<usize>>,
+        usize,
+        crate::channel::CollectionWorkerReservation,
+    ),
+    String,
+> {
+    let chunks = planned_chunks(len);
+    let reservation = program.reserve_collection_workers(0)?;
+    Ok((chunks, 0, reservation))
 }
 
 /// One item's ordered output lines, outcome, and cancellation state from a
@@ -803,8 +849,10 @@ pub(crate) enum OrderedMergeControl {
 /// gate slot before chunk `i+1` may charge output, so later chunks cannot
 /// buffer output past the program limit and no worker can deadlock waiting for
 /// an earlier chunk whose result has not been consumed. The first task runs on
-/// its own thread while the rest run on the scheduler pool, guaranteeing chunk
-/// zero always makes progress.
+/// its own dedicated thread while the rest run on a scheduler pool of
+/// `workers` threads supervised by the calling thread, so a multi-chunk run
+/// spawns exactly `workers + 1` OS threads. `workers == 0` runs the chunks in
+/// submission order on the calling thread without spawning.
 pub(crate) fn run_work_stealing_ordered<R, F>(
     mut tasks: Vec<Box<dyn FnOnce() -> R + Send + 'static>>,
     workers: usize,
@@ -845,6 +893,31 @@ where
             }
         };
     }
+    if workers == 0 {
+        for (index, task) in tasks.into_iter().enumerate() {
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
+                Ok(value) => value,
+                Err(_) => {
+                    gate.abort();
+                    return Err(OrderedRunError::Worker(
+                        "parallel loop worker failed: task panicked".to_string(),
+                    ));
+                }
+            };
+            match on_result(index, result) {
+                Ok(OrderedMergeControl::Continue) => gate.finish(index),
+                Ok(OrderedMergeControl::Stop) => {
+                    gate.abort();
+                    return Ok(());
+                }
+                Err(error) => {
+                    gate.abort();
+                    return Err(OrderedRunError::Callback(error));
+                }
+            }
+        }
+        return Ok(());
+    }
 
     let first = tasks.remove(0);
     // Queue the remaining chunks in ascending index order and let every
@@ -865,137 +938,206 @@ where
             .map(|(offset, task)| (offset + 1, task))
             .collect();
     let queue = Arc::new(Mutex::new(pending));
-    let (sender, receiver) = std::sync::mpsc::channel::<(usize, Result<R, String>)>();
-    let first_sender = sender.clone();
-    let rest_sender = sender.clone();
-    drop(sender);
 
     let mut callback_error: Option<OrderedRunError> = None;
     let mut scheduler_error: Option<String> = None;
     let mut unreceived_worker_error: Option<String> = None;
     let mut stopped_by_callback = false;
+    let mut receiver_disconnected = false;
     let stop = Arc::new(AtomicBool::new(false));
 
+    let worker_count = workers
+        .clamp(1, rest_len)
+        .min(crate::scheduler::MAX_WORKERS);
+
     std::thread::scope(|scope| {
-        let first_handle = scope.spawn(move || {
-            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(first)) {
-                Ok(value) => Ok(value),
-                Err(_) => Err("parallel loop worker failed: task panicked".to_string()),
-            };
-            let _ = first_sender.send((0, result));
-        });
-
-        let worker_count = workers
-            .clamp(1, rest_len)
-            .min(crate::scheduler::MAX_WORKERS);
-        let worker_stop = Arc::clone(&stop);
-        let scheduler_handle = scope.spawn(move || -> Result<(), String> {
-            let scheduler = crate::scheduler::Scheduler::new(
-                crate::scheduler::SchedulerConfig::new(worker_count, 256),
-            )
-            .map_err(|error| format!("parallel loop could not start its worker pool: {error}"))?;
-            let wrapped: Vec<Box<dyn FnOnce() + Send>> = (0..rest_len)
-                .map(|_| {
-                    let sender = rest_sender.clone();
-                    let queue = Arc::clone(&queue);
-                    let stop = Arc::clone(&worker_stop);
-                    Box::new(move || {
-                        if stop.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let next = queue
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .pop_front();
-                        let Some((index, task)) = next else {
-                            let _ = sender.send((
-                                usize::MAX,
-                                Err("parallel loop task queue was unexpectedly empty".to_string()),
-                            ));
-                            return;
-                        };
-                        let result =
-                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
-                                Ok(value) => Ok(value),
-                                Err(_) => {
-                                    Err("parallel loop worker failed: task panicked".to_string())
-                                }
-                            };
-                        let _ = sender.send((index, result));
-                    }) as Box<dyn FnOnce() + Send>
+        let (sender, receiver) = std::sync::mpsc::channel::<(usize, Result<R, String>)>();
+        let first_sender = sender.clone();
+        #[cfg(test)]
+        let injected_chunk_spawn_failure = take_ordered_chunk_spawn_failure();
+        #[cfg(not(test))]
+        let injected_chunk_spawn_failure = false;
+        let spawn_result = if injected_chunk_spawn_failure {
+            Err(std::io::Error::other(
+                "injected parallel chunk-0 spawn failure",
+            ))
+        } else {
+            std::thread::Builder::new()
+                .name("rb-parallel-chunk-0".to_string())
+                .spawn_scoped(scope, move || {
+                    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(first))
+                    {
+                        Ok(value) => Ok(value),
+                        Err(_) => Err("parallel loop worker failed: task panicked".to_string()),
+                    };
+                    let _ = first_sender.send((0, result));
                 })
-                .collect();
-            drop(rest_sender);
-            let results = scheduler.run_batch(wrapped);
-            let shutdown = scheduler.shutdown();
-            for result in results {
-                if let Err(error) = result {
-                    return Err(format!("parallel loop worker failed: {error}"));
-                }
+        };
+        let first_handle = match spawn_result {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                stop.store(true, Ordering::Release);
+                gate.abort();
+                scheduler_error = Some(format!(
+                    "parallel loop could not start the first chunk worker: {error}"
+                ));
+                None
             }
-            shutdown
-                .map_err(|error| format!("parallel loop worker pool failed to shut down: {error}"))
-        });
+        };
+        #[cfg(test)]
+        if first_handle.is_some() {
+            note_ordered_dedicated_thread_spawn();
+        }
 
-        let mut slots: Vec<Option<Result<R, String>>> = (0..count).map(|_| None).collect();
-        let mut next = 0usize;
-        let mut failed = false;
-        while next < count && !failed {
-            match receiver.recv() {
-                Ok((index, result)) => {
-                    if index < count {
-                        slots[index] = Some(result);
-                    }
-                }
-                Err(_) => {
+        // Start the scheduler pool only after the dedicated chunk-0 thread has
+        // spawned, so a thread-creation failure aborts before paying for any
+        // pool threads.
+        let scheduler = if first_handle.is_some() {
+            match crate::scheduler::Scheduler::new(crate::scheduler::SchedulerConfig::new(
+                worker_count,
+                256,
+            )) {
+                Ok(scheduler) => Some(scheduler),
+                Err(error) => {
                     stop.store(true, Ordering::Release);
                     gate.abort();
-                    callback_error = Some(OrderedRunError::Worker(
-                        "parallel loop worker failed: task panicked".to_string(),
+                    scheduler_error = Some(format!(
+                        "parallel loop could not start its worker pool: {error}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut submit_error: Option<String> = None;
+        if let Some(scheduler) = scheduler.as_ref() {
+            for _ in 0..rest_len {
+                let sender = sender.clone();
+                let queue = Arc::clone(&queue);
+                let worker_stop = Arc::clone(&stop);
+                let job: crate::scheduler::Job = Box::new(move || {
+                    if worker_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let next = queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .pop_front();
+                    let Some((index, task)) = next else {
+                        let _ = sender.send((
+                            usize::MAX,
+                            Err("parallel loop task queue was unexpectedly empty".to_string()),
+                        ));
+                        return;
+                    };
+                    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task))
+                    {
+                        Ok(value) => Ok(value),
+                        Err(_) => Err("parallel loop worker failed: task panicked".to_string()),
+                    };
+                    let _ = sender.send((index, result));
+                });
+                if let Err(error) = scheduler.submit(job) {
+                    submit_error = Some(format!(
+                        "parallel loop could not submit a chunk to the worker pool: {error}"
                     ));
                     break;
                 }
             }
+        }
+        drop(sender);
+        let mut slots: Vec<Option<Result<R, String>>> = (0..count).map(|_| None).collect();
+        if let Some(error) = submit_error {
+            stop.store(true, Ordering::Release);
+            gate.abort();
+            scheduler_error = Some(error);
+        } else if scheduler_error.is_none() {
+            let mut next = 0usize;
+            let mut failed = false;
             while next < count && !failed {
-                let Some(result) = slots[next].take() else {
-                    break;
-                };
-                match result {
-                    Ok(value) => match on_result(next, value) {
-                        Ok(OrderedMergeControl::Continue) => {
-                            gate.finish(next);
-                            next += 1;
-                        }
-                        Ok(OrderedMergeControl::Stop) => {
+                match receiver.recv() {
+                    Ok((index, result)) => {
+                        if index < count {
+                            slots[index] = Some(result);
+                        } else {
+                            // A worker-side protocol failure (for example the
+                            // empty task queue sentinel at `usize::MAX`) must
+                            // not vanish just because it carries no valid slot.
                             stop.store(true, Ordering::Release);
                             gate.abort();
-                            stopped_by_callback = true;
-                            failed = true;
+                            let message = match result {
+                                Err(message) => message,
+                                Ok(_) => format!(
+                                    "parallel loop reported a result for unexpected chunk index {index}"
+                                ),
+                            };
+                            callback_error = Some(OrderedRunError::Worker(message));
+                            break;
                         }
-                        Err(error) => {
-                            stop.store(true, Ordering::Release);
-                            gate.abort();
-                            callback_error = Some(OrderedRunError::Callback(error));
-                            failed = true;
-                        }
-                    },
-                    Err(message) => {
+                    }
+                    Err(_) => {
                         stop.store(true, Ordering::Release);
                         gate.abort();
-                        callback_error = Some(OrderedRunError::Worker(message));
-                        failed = true;
+                        receiver_disconnected = true;
+                        callback_error = Some(OrderedRunError::Worker(
+                            "parallel loop worker pool stopped before completing every chunk"
+                                .to_string(),
+                        ));
+                        break;
+                    }
+                }
+                while next < count && !failed {
+                    let Some(result) = slots[next].take() else {
+                        break;
+                    };
+                    match result {
+                        Ok(value) => match on_result(next, value) {
+                            Ok(OrderedMergeControl::Continue) => {
+                                gate.finish(next);
+                                next += 1;
+                            }
+                            Ok(OrderedMergeControl::Stop) => {
+                                stop.store(true, Ordering::Release);
+                                gate.abort();
+                                stopped_by_callback = true;
+                                failed = true;
+                            }
+                            Err(error) => {
+                                stop.store(true, Ordering::Release);
+                                gate.abort();
+                                callback_error = Some(OrderedRunError::Callback(error));
+                                failed = true;
+                            }
+                        },
+                        Err(message) => {
+                            stop.store(true, Ordering::Release);
+                            gate.abort();
+                            callback_error = Some(OrderedRunError::Worker(message));
+                            failed = true;
+                        }
                     }
                 }
             }
         }
 
-        let _ = first_handle.join();
-        match scheduler_handle.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => scheduler_error = Some(error),
-            Err(_) => {
-                scheduler_error =
-                    Some("parallel loop worker failed: scheduler thread panicked".to_string())
+        if let Some(handle) = first_handle {
+            let _ = handle.join();
+        }
+        if let Some(scheduler) = scheduler.as_ref() {
+            let shutdown_result = scheduler.shutdown();
+            #[cfg(test)]
+            note_ordered_scheduler_teardown(
+                shutdown_result.is_ok(),
+                scheduler.test_worker_teardown_complete(),
+            );
+            if let Err(error) = shutdown_result {
+                if scheduler_error.is_none() {
+                    scheduler_error = Some(format!(
+                        "parallel loop worker pool failed to shut down: {error}"
+                    ));
+                }
             }
         }
         if stopped_by_callback && callback_error.is_none() && scheduler_error.is_none() {
@@ -1020,6 +1162,11 @@ where
     });
 
     if let Some(error) = callback_error {
+        if receiver_disconnected {
+            if let Some(message) = scheduler_error {
+                return Err(OrderedRunError::Worker(message));
+            }
+        }
         return Err(error);
     }
     if let Some(message) = scheduler_error {
@@ -1058,6 +1205,49 @@ pub(crate) enum ChildFault {
 #[cfg(test)]
 thread_local! {
     static CHILD_FAULT: std::cell::Cell<ChildFault> = const { std::cell::Cell::new(ChildFault::None) };
+    static ORDERED_DEDICATED_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INJECT_ORDERED_CHUNK_SPAWN_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ORDERED_SCHEDULER_TEARDOWN: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn reset_ordered_dedicated_threads() {
+    ORDERED_DEDICATED_THREADS.with(|slot| slot.set(0));
+}
+
+#[cfg(test)]
+fn note_ordered_dedicated_thread_spawn() {
+    ORDERED_DEDICATED_THREADS.with(|slot| slot.set(slot.get() + 1));
+}
+
+#[cfg(test)]
+fn ordered_dedicated_threads() -> usize {
+    ORDERED_DEDICATED_THREADS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn inject_ordered_chunk_spawn_failure() {
+    INJECT_ORDERED_CHUNK_SPAWN_FAILURE.with(|slot| slot.set(true));
+}
+
+#[cfg(test)]
+fn take_ordered_chunk_spawn_failure() -> bool {
+    INJECT_ORDERED_CHUNK_SPAWN_FAILURE.with(|slot| slot.replace(false))
+}
+
+#[cfg(test)]
+fn reset_ordered_scheduler_teardown() {
+    ORDERED_SCHEDULER_TEARDOWN.with(|slot| slot.set(None));
+}
+
+#[cfg(test)]
+fn note_ordered_scheduler_teardown(shutdown_ok: bool, teardown_complete: bool) {
+    ORDERED_SCHEDULER_TEARDOWN.with(|slot| slot.set(Some((shutdown_ok, teardown_complete))));
+}
+
+#[cfg(test)]
+fn ordered_scheduler_teardown() -> Option<(bool, bool)> {
+    ORDERED_SCHEDULER_TEARDOWN.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -1417,6 +1607,411 @@ mod tests {
             delivered,
             vec![(0, 0), (1, 1), (2, 2), (3, 3)],
             "single-worker chunks must run and deliver in ascending index order"
+        );
+    }
+
+    #[test]
+    fn edge_collection_reservation_matches_actual_spawned_os_threads() {
+        let program = crate::channel::ChannelProgram::new_owner();
+        let (chunks, workers, reservation) =
+            plan_collection(12, &program).expect("a collection reservation must succeed");
+        assert!(
+            chunks.len() > 1,
+            "this test requires a multi-chunk collection"
+        );
+        assert_eq!(
+            workers + 1,
+            reservation.workers(),
+            "the reservation must cover the dedicated chunk-0 thread plus the scheduler pool"
+        );
+
+        let gate = ChunkOutputGate::root(0, false, chunks.len(), 100);
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..chunks.len())
+            .map(|index| {
+                let gate = Arc::clone(&gate);
+                Box::new(move || {
+                    assert!(gate.charge(index, 1));
+                    index
+                }) as Box<dyn FnOnce() -> usize + Send>
+            })
+            .collect();
+        crate::scheduler::reset_test_spawned_workers();
+        reset_ordered_dedicated_threads();
+        let mut delivered = Vec::new();
+        run_work_stealing_ordered(tasks, workers, &gate, |index, result| {
+            delivered.push((index, result));
+            Ok(OrderedMergeControl::Continue)
+        })
+        .expect("the ordered run must finish cleanly");
+        let spawned = ordered_dedicated_threads() + crate::scheduler::test_spawned_workers();
+        assert_eq!(
+            spawned,
+            reservation.workers(),
+            "the reservation must equal the actual OS worker threads spawned"
+        );
+        assert_eq!(
+            delivered,
+            (0..chunks.len())
+                .map(|index| (index, index))
+                .collect::<Vec<_>>()
+        );
+        drop(reservation);
+        assert_eq!(program.debug_counts().2, 0);
+
+        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+        let held = program
+            .reserve_collection_workers(cap - 1)
+            .expect("holding all but one slot must succeed");
+        let (chunks, workers, reservation) =
+            plan_collection(12, &program).expect("a single free slot falls back cleanly");
+        assert_eq!(workers, 0, "one free slot cannot fund a thread and pool");
+        assert_eq!(reservation.workers(), 0);
+        assert_eq!(
+            program.debug_counts().2,
+            cap - 1,
+            "a zero-slot fallback plan must leave the last free slot untouched"
+        );
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..chunks.len())
+            .map(|index| Box::new(move || index) as Box<dyn FnOnce() -> usize + Send>)
+            .collect();
+        let gate = ChunkOutputGate::root(0, false, chunks.len(), 100);
+        crate::scheduler::reset_test_spawned_workers();
+        reset_ordered_dedicated_threads();
+        run_work_stealing_ordered(tasks, workers, &gate, |_, _| {
+            Ok(OrderedMergeControl::Continue)
+        })
+        .expect("the sequential fallback must finish cleanly");
+        assert_eq!(
+            ordered_dedicated_threads() + crate::scheduler::test_spawned_workers(),
+            0,
+            "a zero reservation must spawn zero worker threads"
+        );
+        drop(reservation);
+        drop(held);
+        assert_eq!(program.debug_counts().2, 0);
+    }
+
+    #[test]
+    fn edge_collection_plan_failure_refuses_exhausted_worker_budget() {
+        let program = crate::channel::ChannelProgram::new_owner();
+        let cap = MAX_LIVE_PARALLEL_WORKERS;
+        let held = program
+            .reserve_collection_workers(cap)
+            .expect("filling the live-worker budget must succeed");
+        let result = plan_collection(12, &program);
+        assert!(
+            result.is_err(),
+            "a multi-chunk collection must refuse when no live-worker slot is free"
+        );
+        let error = result
+            .err()
+            .expect("the refused collection carries an error message");
+        assert!(
+            error.contains("parallel workers may be live"),
+            "the refusal must explain the live-worker bound, got: {error}"
+        );
+        assert!(
+            error.contains("requested ") && error.contains("worker(s)"),
+            "the refusal must report the requested worker count, got: {error}"
+        );
+        assert!(
+            error.contains(&format!("0 of {cap} slots free ({cap} live)")),
+            "the refusal must report the remaining capacity and live count, got: {error}"
+        );
+        assert_eq!(
+            program.debug_counts().2,
+            cap,
+            "a refused collection must not consume extra live-worker slots"
+        );
+        let single = plan_collection(1, &program);
+        assert!(
+            single.is_ok(),
+            "a single-chunk collection spawns nothing and needs no worker slot"
+        );
+        let (chunks, workers, reservation) = single.expect("single chunk plan succeeds");
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(workers, 0);
+        assert_eq!(reservation.workers(), 0);
+        drop(held);
+        assert_eq!(program.debug_counts().2, 0);
+    }
+
+    #[test]
+    fn edge_concurrent_planned_collection_fallbacks_never_exhaust_the_budget() {
+        let program = crate::channel::ChannelProgram::new_owner();
+        let cap = MAX_LIVE_PARALLEL_WORKERS;
+        let held = program
+            .reserve_collection_workers(cap - 1)
+            .expect("holding all but one slot must succeed");
+        let threads = 4usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let program = Arc::clone(&program);
+                let barrier = Arc::clone(&barrier);
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..500 {
+                        let (chunks, workers, reservation) = plan_collection(12, &program)
+                            .expect("a concurrent planner must always see the one free slot");
+                        assert_eq!(chunks.len(), 12);
+                        assert_eq!(workers, 0);
+                        assert_eq!(reservation.workers(), 0);
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("planning thread finishes");
+            }
+        });
+        assert_eq!(
+            program.debug_counts().2,
+            cap - 1,
+            "concurrent fallback planners must leave the last free slot untouched"
+        );
+        drop(held);
+        assert_eq!(program.debug_counts().2, 0);
+    }
+
+    #[test]
+    fn edge_plan_collection_sequential_reserves_no_worker_slots() {
+        let program = crate::channel::ChannelProgram::new_owner();
+        let cap = MAX_LIVE_PARALLEL_WORKERS;
+        let held = program
+            .reserve_collection_workers(cap)
+            .expect("filling the live-worker budget must succeed");
+        let (chunks, workers, reservation) = plan_collection_sequential(12, &program)
+            .expect("a sequential collection must not need any live-worker slot");
+        assert_eq!(
+            chunks.len(),
+            12,
+            "the sequential chunk layout stays planned"
+        );
+        assert_eq!(workers, 0, "a sequential collection spawns no pool workers");
+        assert_eq!(
+            reservation.workers(),
+            0,
+            "a sequential collection reserves zero worker slots"
+        );
+        assert_eq!(
+            program.debug_counts().2,
+            cap,
+            "a sequential collection must not consume live-worker budget"
+        );
+        drop(reservation);
+        drop(held);
+        assert_eq!(program.debug_counts().2, 0);
+    }
+
+    #[test]
+    fn edge_ordered_merge_zero_workers_spawns_nothing_and_respects_stop() {
+        let gate = ChunkOutputGate::root(0, false, 4, 100);
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..4usize)
+            .map(|index| {
+                let executed = Arc::clone(&executed);
+                Box::new(move || {
+                    executed
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(index);
+                    index
+                }) as Box<dyn FnOnce() -> usize + Send>
+            })
+            .collect();
+        let mut delivered = Vec::new();
+        crate::scheduler::reset_test_spawned_workers();
+        reset_ordered_dedicated_threads();
+        run_work_stealing_ordered(tasks, 0, &gate, |index, result| {
+            delivered.push((index, result));
+            if index == 1 {
+                Ok(OrderedMergeControl::Stop)
+            } else {
+                Ok(OrderedMergeControl::Continue)
+            }
+        })
+        .expect("the sequential zero-worker run must finish cleanly");
+        assert_eq!(
+            ordered_dedicated_threads() + crate::scheduler::test_spawned_workers(),
+            0,
+            "zero pool workers must spawn no dedicated or pool threads"
+        );
+        assert_eq!(delivered, vec![(0, 0), (1, 1)]);
+        assert_eq!(
+            *executed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![0, 1],
+            "a sequential stop must not execute later chunks"
+        );
+    }
+
+    #[test]
+    fn edge_ordered_merge_zero_workers_reports_task_panic() {
+        let gate = ChunkOutputGate::root(0, false, 4, 100);
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..4usize)
+            .map(|index| {
+                let executed = Arc::clone(&executed);
+                Box::new(move || {
+                    executed
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(index);
+                    if index == 1 {
+                        panic!("injected zero-worker task panic");
+                    }
+                    index
+                }) as Box<dyn FnOnce() -> usize + Send>
+            })
+            .collect();
+        let mut delivered = Vec::new();
+        let error = run_work_stealing_ordered(tasks, 0, &gate, |index, result| {
+            delivered.push((index, result));
+            Ok(OrderedMergeControl::Continue)
+        })
+        .expect_err("a task panic in the sequential zero-worker run must be reported");
+        let message = match error {
+            OrderedRunError::Worker(message) => message,
+            other => panic!("expected a worker failure, got {other:?}"),
+        };
+        assert!(
+            message.contains("task panicked"),
+            "unexpected zero-worker failure message: {message}"
+        );
+        assert_eq!(
+            delivered,
+            vec![(0, 0)],
+            "a panic must stop delivery before the failing chunk"
+        );
+        assert_eq!(
+            *executed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![0, 1],
+            "a sequential panic must not execute later chunks"
+        );
+        assert!(
+            gate.is_aborted(),
+            "a sequential task panic must abort the output gate"
+        );
+    }
+
+    #[test]
+    fn edge_ordered_merge_chunk0_spawn_failure_aborts_gate_without_starting_pool() {
+        let gate = ChunkOutputGate::root(0, false, 4, 100);
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..4usize)
+            .map(|index| {
+                let executed = Arc::clone(&executed);
+                Box::new(move || {
+                    executed
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(index);
+                    index
+                }) as Box<dyn FnOnce() -> usize + Send>
+            })
+            .collect();
+        crate::scheduler::reset_test_spawned_workers();
+        reset_ordered_dedicated_threads();
+        reset_ordered_scheduler_teardown();
+        inject_ordered_chunk_spawn_failure();
+        let error = run_work_stealing_ordered(tasks, 2, &gate, |index, result| {
+            panic!("no chunk may be delivered when chunk 0 fails to spawn: {index} {result}");
+        })
+        .expect_err("an injected chunk-0 spawn failure must be reported");
+        let message = match error {
+            OrderedRunError::Worker(message) => message,
+            other => panic!("expected a worker failure, got {other:?}"),
+        };
+        assert!(
+            message.contains("could not start the first chunk worker"),
+            "the spawn failure must identify the first chunk worker, got: {message}"
+        );
+        assert!(
+            message.contains("injected parallel chunk-0 spawn failure"),
+            "the spawn failure must preserve its underlying cause, got: {message}"
+        );
+        assert!(
+            gate.is_aborted(),
+            "a chunk-0 spawn failure must abort the output gate"
+        );
+        assert!(
+            executed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "no chunk task, including chunk 0, may run after the spawn failure"
+        );
+        assert_eq!(
+            ordered_dedicated_threads(),
+            0,
+            "the dedicated chunk-0 thread must not have spawned"
+        );
+        assert_eq!(
+            crate::scheduler::test_spawned_workers(),
+            0,
+            "a chunk-0 spawn failure must abort before any scheduler pool thread is spawned"
+        );
+        assert!(
+            ordered_scheduler_teardown().is_none(),
+            "no scheduler pool may be created or torn down when chunk 0 fails to spawn"
+        );
+    }
+
+    #[test]
+    fn edge_ordered_merge_zero_workers_propagates_callback_error() {
+        let gate = ChunkOutputGate::root(0, false, 4, 100);
+        let executed = Arc::new(Mutex::new(Vec::new()));
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..4usize)
+            .map(|index| {
+                let executed = Arc::clone(&executed);
+                Box::new(move || {
+                    executed
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(index);
+                    index
+                }) as Box<dyn FnOnce() -> usize + Send>
+            })
+            .collect();
+        let mut delivered = Vec::new();
+        let error = run_work_stealing_ordered(tasks, 0, &gate, |index, result| {
+            delivered.push((index, result));
+            if index == 1 {
+                return Err(Error::Runtime(
+                    "injected zero-worker callback failure".to_string(),
+                    Span::unknown(),
+                ));
+            }
+            Ok(OrderedMergeControl::Continue)
+        })
+        .expect_err("a callback error in the sequential zero-worker run must be reported");
+        let message = match error {
+            OrderedRunError::Callback(Error::Runtime(message, _)) => message,
+            other => panic!("expected a callback failure, got {other:?}"),
+        };
+        assert!(
+            message.contains("injected zero-worker callback failure"),
+            "unexpected zero-worker callback failure message: {message}"
+        );
+        assert_eq!(
+            delivered,
+            vec![(0, 0), (1, 1)],
+            "the callback error must end delivery at the failing chunk"
+        );
+        assert_eq!(
+            *executed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![0, 1],
+            "a sequential callback error must not execute later chunks"
+        );
+        assert!(
+            gate.is_aborted(),
+            "a sequential callback error must abort the output gate"
         );
     }
 
