@@ -70,8 +70,9 @@ word the parser cannot read is not a feature: it cannot be an identifier either,
 and the rejection names an internal token kind rather than the word the writer
 typed. Nine words — `are`, `ask`, `async`, `done`, `new`, `parallel`, `that`,
 `wait`, `when` — were listed and read by nothing; they are identifiers now, so
-they are not listed here. `when` is also a contextual word in the implemented
-`when_statement` (§4.3), and still binds as an ordinary name elsewhere. The
+they are not listed here. `when` and `parallel` are also contextual words in the
+implemented `when_statement` and `parallel_for_statement` (§4.3), and still bind
+as ordinary names elsewhere. The
 productions that once read the remaining words are kept as the shape a future
 implementation has to match, each under a **Not implemented** note: §4.8's
 `async_function` / `async_call` / `parallel_block` and §7's `object_literal`.
@@ -358,6 +359,18 @@ repeat_until     = 'repeat'
                     'until' expression
 ```
 
+The contextual `parallel for each` loop is implemented alongside these loop
+forms and documented in `SPEC.md`; its word `parallel` remains an ordinary
+identifier outside that statement (it opens the loop only when `for` follows on
+the same line). It accepts only the list form, not a numeric range.
+
+The analyzer also rejects effectful calls inside a `parallel for each` body and
+inside callbacks passed to `parallel.map`, `parallel.reduce` and
+`parallel.for_each`: direct effectful stdlib module calls (including import
+aliases), transitively effectful named helpers and callable bindings, and
+effectful object methods. A local binder or parameter shadows an effectful name
+in the enclosing scope; reading or aliasing a callable is not a call, only invoking it is. See `SPEC.md`.
+
 ### 4.4 Jump Statements
 
 ```
@@ -529,8 +542,9 @@ Two things in that `finally` are not the failure being reported:
 
 Not implemented. `async`, `wait`, `parallel` and `done` are ordinary
 identifiers now — the lexer once reserved them, but no rule in the parser reads
-them. The productions are kept here as the shape a future implementation has to match;
-nothing below parses today.
+them for these forms. (`parallel for each` is implemented as a loop statement in
+§4.3.) The productions are kept here as the shape a future implementation has
+to match; nothing below parses today.
 
 ```
 async_function   = 'async' function_decl

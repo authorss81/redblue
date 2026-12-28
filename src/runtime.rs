@@ -31,7 +31,7 @@ use chrono::{Datelike, Months, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, T
 use indexmap::IndexMap;
 use sha2::{Digest, Sha256, Sha512};
 
-use crate::error::{Error, Result, Span};
+use crate::error::{Error, LimitKind, Result, Span};
 use crate::lexer::Lexer;
 use crate::parser::{BinaryOp, Expr, Program, Statement, UnaryOp};
 use crate::value::{CapturedScope, Fields, Shared, Value, ValueKind, ValueKindOption};
@@ -664,7 +664,7 @@ fn bigint_limited(
         .map(|value| Value::BigInt(Box::new(value)))
         .map_err(|message| {
             if message == crate::bigint::TOO_LARGE {
-                Error::Limit(message, span)
+                Error::Limit(LimitKind::BigInt, message, span)
             } else {
                 Error::Runtime(message, span)
             }
@@ -4464,7 +4464,7 @@ fn bigint_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value
                 .map(|value| Value::BigInt(Box::new(value)))
                 .map_err(|message| {
                     if message == crate::bigint::TOO_LARGE {
-                        Error::Limit(message, span)
+                        Error::Limit(LimitKind::BigInt, message, span)
                     } else {
                         Error::Runtime(message, span)
                     }
@@ -5212,6 +5212,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     Some(count) if count <= MAX_PRODUCT_ITEMS => count,
                     _ => {
                         return Err(Error::Limit(
+                            LimitKind::Product,
                             format!(
                                 "product materialises at most {MAX_PRODUCT_ITEMS} pairs; \
                                  {} items times {} items is past that limit",

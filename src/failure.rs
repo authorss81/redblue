@@ -118,7 +118,7 @@ impl FailureKind {
 fn kind_of(error: &Error) -> FailureKind {
     match error {
         Error::Io(_) => FailureKind::Io,
-        Error::Limit(_, _) => FailureKind::Limit,
+        Error::Limit(..) => FailureKind::Limit,
         Error::Lexer(_, _) | Error::Parser(_, _) | Error::Analyzer(_, _) | Error::Runtime(_, _) => {
             FailureKind::Runtime
         }

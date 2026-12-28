@@ -197,6 +197,13 @@ pub enum Statement {
         body: Vec<Stmt>,
     },
 
+    // parallel for each x in list ... end
+    ParallelForEach {
+        variable: String,
+        iterable: Expr,
+        body: Vec<Stmt>,
+    },
+
     // for each i from 1 to 10 ... end
     ForRange {
         variable: String,
@@ -819,6 +826,7 @@ enum BlockStarter {
     If,
     Unless,
     For,
+    ParallelFor,
     Repeat,
     While,
     To,
@@ -1006,6 +1014,9 @@ impl Parser {
         if self.terse_function_ahead() {
             return Some(BlockStarter::Fn);
         }
+        if self.parallel_for_statement_ahead() {
+            return Some(BlockStarter::ParallelFor);
+        }
         match self.current().map(|token| &token.kind) {
             Some(TokenKind::If) => Some(BlockStarter::If),
             Some(TokenKind::Unless) => Some(BlockStarter::Unless),
@@ -1158,7 +1169,8 @@ impl Parser {
         let stmt = match starter {
             BlockStarter::If => self.parse_if()?,
             BlockStarter::Unless => self.parse_unless()?,
-            BlockStarter::For => self.parse_for()?,
+            BlockStarter::For => self.parse_for(false)?,
+            BlockStarter::ParallelFor => self.parse_parallel_for()?,
             BlockStarter::Repeat => self.parse_repeat()?,
             BlockStarter::While => self.parse_while()?,
             BlockStarter::To => self.parse_function()?,
@@ -2550,7 +2562,31 @@ impl Parser {
             && matches!(self.current_at(2), Some(TokenKind::Dot))
     }
 
-    fn parse_for(&mut self) -> Result<Option<Statement>> {
+    /// Whether the cursor is the contextual `parallel for each` statement.
+    fn parallel_for_statement_ahead(&self) -> bool {
+        matches!(
+            (self.current(), self.current_at(1)),
+            (
+                Some(Token {
+                    kind: TokenKind::Identifier(word),
+                    line: first_line,
+                    ..
+                }),
+                Some(TokenKind::For)
+            ) if word == "parallel"
+                && self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|next| next.line == *first_line)
+        )
+    }
+
+    fn parse_parallel_for(&mut self) -> Result<Option<Statement>> {
+        self.advance(); // consume 'parallel'
+        self.parse_for(true)
+    }
+
+    fn parse_for(&mut self, parallel: bool) -> Result<Option<Statement>> {
         self.advance(); // consume 'for'
 
         match self.current() {
@@ -2580,6 +2616,13 @@ impl Parser {
                 // `from A to B [by C]` and `in <iterable>` share the loop
                 // variable and the body; only what sits between them differs.
                 if self.current().map(|t| &t.kind) == Some(&TokenKind::From) {
+                    if parallel {
+                        return Err(Error::Parser(
+                            "parallel for each only supports `in <list>`, not a numeric range"
+                                .to_string(),
+                            self.span(),
+                        ));
+                    }
                     self.advance();
 
                     let start = self.parse_expression()?;
@@ -2607,11 +2650,19 @@ impl Parser {
                     let iterable = self.parse_expression()?;
                     let body = self.parse_loop_body()?;
 
-                    Ok(Some(Statement::ForEach {
-                        variable,
-                        iterable,
-                        body,
-                    }))
+                    if parallel {
+                        Ok(Some(Statement::ParallelForEach {
+                            variable,
+                            iterable,
+                            body,
+                        }))
+                    } else {
+                        Ok(Some(Statement::ForEach {
+                            variable,
+                            iterable,
+                            body,
+                        }))
+                    }
                 }
             }
             _ => Err(Error::Parser(
@@ -5632,6 +5683,10 @@ pub fn open_block_depth(tokens: &[Token]) -> i32 {
             TokenKind::Catch | TokenKind::Finally => {
                 at_statement_start = true;
             }
+            _ if at_statement_start && parallel_for_ahead_in(tokens, index) => {
+                depth += 1;
+                at_statement_start = false;
+            }
             // `lru_cache` is an identifier, so without this the `to` it decorates
             // is not at a statement start and the block it opens is missed. The
             // decorator itself is the opener here; the `to` that follows it is
@@ -5676,6 +5731,26 @@ pub fn open_block_depth(tokens: &[Token]) -> i32 {
     }
 
     depth
+}
+
+/// Whether the tokens from `start` spell the contextual `parallel for each`
+/// block opener, matching [`Parser::parallel_for_statement_ahead`].
+fn parallel_for_ahead_in(tokens: &[Token], start: usize) -> bool {
+    match (tokens.get(start), tokens.get(start + 1)) {
+        (
+            Some(Token {
+                kind: TokenKind::Identifier(word),
+                line: first_line,
+                ..
+            }),
+            Some(Token {
+                kind: TokenKind::For,
+                line: second_line,
+                ..
+            }),
+        ) => word == "parallel" && first_line == second_line,
+        _ => false,
+    }
 }
 
 /// Whether the tokens from `start` open a `using <resource> as <name>` block.
