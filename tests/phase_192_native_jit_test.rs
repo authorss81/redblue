@@ -692,7 +692,7 @@ fn edge_back_edge_step_budget_stops_runaway_loop() {
         Ok(_) => panic!("the bytecode VM must stop the runaway loop at the step budget"),
         Err(error) => error,
     };
-    assert!(matches!(bytecode_error, Error::Limit(_, _)));
+    assert!(matches!(bytecode_error, Error::Limit(..)));
     assert_eq!(
         bytecode_error.message(),
         "Step budget of 64 reached before the program finished"
@@ -709,7 +709,7 @@ fn edge_back_edge_step_budget_stops_runaway_loop() {
             .expect_err("a runaway loop must stop at the step budget");
         match &error {
             JitError::Runtime(inner) => {
-                assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                assert!(matches!(inner, Error::Limit(..)), "{inner:?}");
                 assert_eq!(inner.label(), bytecode_error.label());
                 assert_eq!(inner.message(), bytecode_error.message());
                 assert_eq!(inner.span(), bytecode_error.span());
@@ -791,7 +791,7 @@ fn edge_loop_iteration_cap_matches_bytecode_vm() {
             Ok(_) => panic!("the bytecode VM must cap the loop for {source:?}"),
             Err(error) => error,
         };
-        assert!(matches!(bytecode_error, Error::Limit(_, _)));
+        assert!(matches!(bytecode_error, Error::Limit(..)));
         assert_eq!(bytecode_error.message(), expected_message);
         for backend in compile_backends() {
             let program = compile_chunk_with_backend(&chunk, backend)
@@ -804,7 +804,7 @@ fn edge_loop_iteration_cap_matches_bytecode_vm() {
                 .expect_err("a loop past its iteration cap must stop");
             match &error {
                 JitError::Runtime(inner) => {
-                    assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                    assert!(matches!(inner, Error::Limit(..)), "{inner:?}");
                     assert_eq!(inner.label(), bytecode_error.label());
                     assert_eq!(inner.message(), bytecode_error.message());
                     assert_eq!(inner.span(), bytecode_error.span());
@@ -856,7 +856,7 @@ fn edge_loop_iteration_cap_matches_bytecode_vm() {
         Ok(_) => panic!("the bytecode VM must reject the sixth turn"),
         Err(error) => error,
     };
-    assert!(matches!(bytecode_error, Error::Limit(_, _)));
+    assert!(matches!(bytecode_error, Error::Limit(..)));
     assert_eq!(
         bytecode_error.message(),
         "Maximum of 5 iterations reached in a 'while' loop"
@@ -870,7 +870,7 @@ fn edge_loop_iteration_cap_matches_bytecode_vm() {
             .expect_err("one turn past the cap must fail");
         match &error {
             JitError::Runtime(inner) => {
-                assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                assert!(matches!(inner, Error::Limit(..)), "{inner:?}");
                 assert_eq!(inner.label(), bytecode_error.label());
                 assert_eq!(inner.message(), bytecode_error.message());
                 assert_eq!(inner.span(), bytecode_error.span());
@@ -968,7 +968,7 @@ fn edge_boxed_value_limit_is_enforced() {
             .expect_err("unbounded boxed values must hit the native cap");
         match &error {
             JitError::Runtime(inner) => {
-                assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                assert!(matches!(inner, Error::Limit(..)), "{inner:?}");
                 assert_eq!(inner.label(), "RuntimeError");
                 assert_eq!(inner.message(), expected);
             }
@@ -1017,7 +1017,7 @@ fn edge_ir_only_straight_line_charges_step_budget() {
             .expect_err("a loopless IR function must charge its instructions to max_steps");
         match &error {
             JitError::Runtime(inner) => {
-                assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                assert!(matches!(inner, Error::Limit(..)), "{inner:?}");
                 assert_eq!(inner.label(), "RuntimeError");
                 assert_eq!(
                     inner.message(),
@@ -1320,7 +1320,7 @@ fn edge_loop_without_back_edge_after_statement_still_charges_turns_and_cap() {
                 .expect_err("the outer loop's third turn must exceed the two-turn cap");
             match &error {
                 JitError::Runtime(inner) => {
-                    assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                    assert!(matches!(inner, Error::Limit(..)), "{inner:?}");
                     assert_eq!(
                         inner.message(),
                         "Maximum of 2 iterations reached in a 'while' loop"
@@ -1491,7 +1491,7 @@ fn edge_sourceless_repeat_header_branching_to_two_body_blocks_charges_each_entry
             .expect_err("the fifth header entry must exceed the four-turn cap");
         match &error {
             JitError::Runtime(inner) => {
-                assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                assert!(matches!(inner, Error::Limit(..)), "{inner:?}");
                 assert_eq!(
                     inner.message(),
                     "Maximum of 4 iterations reached in a 'repeat' loop"
@@ -1612,7 +1612,7 @@ fn edge_loop_without_back_edge_still_charges_turns_and_cap() {
     let (bytecode_error, _) = bytecode_run_with_limits(source, 1_000_000, exact_steps - 1);
     let bytecode_error = bytecode_error.expect_err("one step short must hit the step budget");
     assert!(
-        matches!(bytecode_error, Error::Limit(_, _)),
+        matches!(bytecode_error, Error::Limit(..)),
         "{bytecode_error:?}"
     );
     assert_eq!(
@@ -1636,7 +1636,7 @@ fn edge_loop_without_back_edge_still_charges_turns_and_cap() {
             .expect_err("one step short must fail on the JIT too");
         match &error {
             JitError::Runtime(inner) => {
-                assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                assert!(matches!(inner, Error::Limit(..)), "{inner:?}");
                 assert_eq!(inner.message(), bytecode_error.message());
                 assert_eq!(inner.span(), bytecode_error.span());
                 assert_eq!(inner.to_string(), bytecode_error.to_string());
@@ -1815,7 +1815,7 @@ fn edge_repeat_header_with_multiple_conditional_back_edges_compiles() {
             .expect_err("the fifth turn must exceed the four-turn cap");
         match &error {
             JitError::Runtime(inner) => {
-                assert!(matches!(inner, Error::Limit(_, _)), "{inner:?}");
+                assert!(matches!(inner, Error::Limit(..)), "{inner:?}");
                 assert_eq!(
                     inner.message(),
                     "Maximum of 4 iterations reached in a 'repeat' loop"

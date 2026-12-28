@@ -382,7 +382,7 @@ fn edge_specialized_fast_path_still_charges_the_step_budget() {
         .run(&chunk)
         .expect_err("the step budget must stop the loop even on the fast path");
     assert!(
-        matches!(error, Error::Limit(_, _)),
+        matches!(error, Error::Limit(..)),
         "the failure kind must stay Limit: {error:?}"
     );
     assert!(

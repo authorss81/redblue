@@ -77,7 +77,7 @@ fn message(error: &Error) -> String {
     match error {
         Error::Parser(message, _)
         | Error::Runtime(message, _)
-        | Error::Limit(message, _)
+        | Error::Limit(_, message, _)
         | Error::Analyzer(message, _) => message.clone(),
         other => panic!("expected a diagnostic, got {other:?}"),
     }
@@ -108,7 +108,7 @@ fn assert_fails(source: &str, expected: &str) {
 fn assert_hits_a_limit(source: &str, expected: &str) {
     let error = eval_err(source);
     match &error {
-        Error::Limit(message, _) => assert!(
+        Error::Limit(_, message, _) => assert!(
             message.contains(expected),
             "the limit should name `{expected}`, it said: {message}\nprogram:\n{source}"
         ),
@@ -906,7 +906,7 @@ fn edge_a_recursive_literal_is_named_by_its_call_site_on_both_engines() {
     // body instead of emitting a closure would recurse on the host stack.
     for error in [eval_err(source), compiled_err(source)] {
         assert!(
-            matches!(error, Error::Limit(_, _)) && error.is_resource_limit(),
+            matches!(error, Error::Limit(..)) && error.is_resource_limit(),
             "a runaway recursive literal should stop at a host limit, got {error:?}"
         );
     }
