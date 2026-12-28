@@ -83,7 +83,7 @@ fn runtime_message(source: &str) -> String {
 #[track_caller]
 fn limit_message(source: &str) -> String {
     match eval_err(source) {
-        Error::Limit(message, span) => {
+        Error::Limit(_, message, span) => {
             assert!(
                 error_is_resource_limit(source),
                 "`{}` stopped at a guard without answering is_resource_limit()",
@@ -425,7 +425,7 @@ fn edge_a_range_longer_than_the_iteration_limit_stops_like_a_repeat_does() {
         .expect_err("a repeat past the cap should fail");
 
     let message = |error: &Error| match error {
-        Error::Limit(message, _) => {
+        Error::Limit(_, message, _) => {
             assert!(
                 error.is_resource_limit(),
                 "a loop past its cap must answer is_resource_limit(), got {:?}",

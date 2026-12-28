@@ -60,7 +60,7 @@ use std::process;
 use crate::lexer::Lexer;
 use testing::reporter::Reporter;
 
-pub use error::{Error, Span};
+pub use error::{Error, LimitKind, Span};
 pub use failure::{value_of as failure_value, FailureKind};
 pub use lsp::{
     completions, completions_json, diagnostics, diagnostics_in, diagnostics_json,

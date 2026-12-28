@@ -117,6 +117,39 @@ impl fmt::Display for Span {
     }
 }
 
+/// Which host resource limit stopped a program.
+///
+/// The kind is a machine-readable discriminant carried alongside the
+/// human-readable message so callers can classify a limit without matching its
+/// wording. In particular the parallel collection pipeline uses this to tell a
+/// step-budget failure apart from an output-limit failure (and both from every
+/// other host guard) even if messages are reworded or limits differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitKind {
+    /// The program-wide statement budget (`max_steps`) was exhausted.
+    StepBudget,
+    /// The program-wide buffered output byte cap was exceeded.
+    OutputLimit,
+    /// The maximum call depth was reached.
+    CallDepth,
+    /// A loop, collection, or iteration cap was reached.
+    IterationLimit,
+    /// A huge-integer magnitude cap was reached.
+    BigInt,
+    /// A channel capacity or aggregate buffer cap was reached.
+    Channel,
+    /// A live-fiber or fiber-id cap was reached.
+    Fiber,
+    /// A parallel worker-scope or worker-count cap was reached.
+    ParallelWorkers,
+    /// A container materialization cap (such as `product` pairs) was reached.
+    Product,
+    /// A native JIT resource cap was reached.
+    Native,
+    /// A host stack could not be reserved for the interpreter.
+    Stack,
+}
+
 #[derive(Debug, Clone)]
 pub enum Error {
     Lexer(String, Span),
@@ -124,7 +157,7 @@ pub enum Error {
     Analyzer(String, Span),
     Runtime(String, Span),
     /// One of the host's own resource limits — the step budget, the call-depth
-    /// limit, or a loop's iteration cap.
+    /// limit, the output cap, or a loop's iteration cap.
     ///
     /// A variant rather than a `Runtime` whose message happens to read like one,
     /// because the question `might fail` asks of a failure — *is this the host
@@ -136,7 +169,7 @@ pub enum Error {
     /// a resource error and escape the guard written for it. It renders as a
     /// `RuntimeError` and reads exactly as one — a limit is a runtime failure — but
     /// nothing has to agree on how it is spelled for it to be told apart.
-    Limit(String, Span),
+    Limit(LimitKind, String, Span),
     Io(String),
 }
 
@@ -149,7 +182,7 @@ impl Error {
             | Error::Parser(_, span)
             | Error::Analyzer(_, span)
             | Error::Runtime(_, span)
-            | Error::Limit(_, span) => span,
+            | Error::Limit(_, _, span) => span,
             Error::Io(_) => return None,
         };
 
@@ -173,7 +206,7 @@ impl Error {
             // A limit is a runtime failure and is labelled as one, so a rendered
             // message and an asserted `label()` do not change when this stops
             // being spelled as a message prefix.
-            Error::Runtime(_, _) | Error::Limit(_, _) => "RuntimeError",
+            Error::Runtime(_, _) | Error::Limit(..) => "RuntimeError",
             Error::Io(_) => "IoError",
         }
     }
@@ -203,7 +236,7 @@ impl Error {
             | Error::Parser(msg, _)
             | Error::Analyzer(msg, _)
             | Error::Runtime(msg, _)
-            | Error::Limit(msg, _)
+            | Error::Limit(_, msg, _)
             | Error::Io(msg) => msg,
         }
     }
