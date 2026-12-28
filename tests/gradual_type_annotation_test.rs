@@ -913,6 +913,24 @@ fn edge_a_variable_receiver_is_the_gradual_unknown_for_method_parameters() {
     );
 }
 
+/// A same-scope rebinding of an object's name replaces that spelling's
+/// binding, so a receiver on it is the new value rather than the object and
+/// the object's method annotations are not applied to it.
+#[test]
+fn edge_a_same_scope_rebinding_of_an_object_is_the_value() {
+    let source = "object Box\n    \
+        to can add(x : number)\n        \
+            give back x\n        \
+        end\n    end\n\
+    set Box to { add: to (x) give back x end }\n\
+    say Box.add(\"text\")\n";
+    assert!(
+        front_end_error(source).is_none(),
+        "a same-scope rebinding of the object name is not the object receiver: {:?}",
+        front_end_error(source)
+    );
+}
+
 /// A parameter, loop binder or `catch` binder spelled like an object shadows
 /// the declaration: the receiver is that binding's value, not the object, so a
 /// method's parameter annotation must not be applied to it.

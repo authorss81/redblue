@@ -173,6 +173,14 @@ const REACHABLE: &[(&str, &str)] = &[
         "module Helpers\n    to helper()\n        say \"a\"\n    end\n    export helper\nend\n",
     ),
     ("as", "import files as f\n"),
+    (
+        "public",
+        "module Helpers\n    public to helper()\n        say \"a\"\n    end\n    export all\nend\n",
+    ),
+    (
+        "private",
+        "module Helpers\n    private to helper()\n        say \"a\"\n    end\n    export all\nend\n",
+    ),
     ("test", "test \"a case\"\n    say \"a\"\nend\n"),
     (
         "expect",
@@ -1500,6 +1508,8 @@ mod grammar_conformance {
             "to f(a : number) : number\n    give back a\nend\n",
             "to f(a)\n    needs a > 0\n    give back a\nend\n",
             "to f(a)\n    give back a\n    guarantees result > 0\nend\n",
+            "public to f()\n    say \"a\"\nend\n",
+            "private to f()\n    say \"a\"\nend\n",
         ],
         refused: &[
             "to f(a)\n    needs\n    give back a\nend\n",

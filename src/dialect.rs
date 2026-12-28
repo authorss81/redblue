@@ -177,6 +177,8 @@ const DIALECT_WORDS: &[(&str, [&str; 5])] = &[
         "export",
         ["exportar", "exporter", "导出", "エクスポート", "भेजो"],
     ),
+    ("public", ["publico", "public", "公开", "公開", "सार्वजनिक"]),
+    ("private", ["privado", "prive", "私有", "非公開", "निजी"]),
     ("as", ["como", "comme", "作为", "として", "रूपमे"]),
     ("test", ["prueba", "essai", "测试", "テスト", "परख"]),
     ("expect", ["esperar", "attendre", "期望", "期待", "आशा"]),
@@ -338,6 +340,8 @@ fn opens_statement(kind: &TokenKind) -> bool {
             | TokenKind::Try
             | TokenKind::Import
             | TokenKind::Export
+            | TokenKind::Public
+            | TokenKind::Private
             | TokenKind::Module
             | TokenKind::Object
             | TokenKind::Test

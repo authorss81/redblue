@@ -280,6 +280,7 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
                 params: p1,
                 body: b1,
                 cache: c1,
+                visibility: v1,
                 needs: n1s,
                 guarantees: g1s,
             },
@@ -288,6 +289,7 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
                 params: p2,
                 body: b2,
                 cache: c2,
+                visibility: v2,
                 needs: n2s,
                 guarantees: g2s,
             },
@@ -295,6 +297,7 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
             n1 == n2
                 && p1 == p2
                 && c1 == c2
+                && v1 == v2
                 && same_stmts(b1, b2)
                 && same_exprs(n1s, n2s)
                 && same_exprs(g1s, g2s)
