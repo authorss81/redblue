@@ -75,7 +75,7 @@ fn runtime_message(error: &Error) -> String {
 #[track_caller]
 fn limit_message(error: &Error) -> String {
     match error {
-        Error::Limit(message, _) => {
+        Error::Limit(_, message, _) => {
             assert!(
                 error.is_resource_limit(),
                 "a loop past its cap must answer is_resource_limit(), got {other:?}",

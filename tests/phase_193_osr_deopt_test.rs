@@ -509,7 +509,7 @@ fn edge_osr_loop_cap_matches_baseline_at_boundary() {
             assert_eq!(output, vec!["5".to_string()]);
         } else {
             let error = result.expect_err("one turn past the cap must fail");
-            assert!(matches!(error, Error::Limit(_, _)));
+            assert!(matches!(error, Error::Limit(..)));
             assert_eq!(
                 error.message(),
                 format!("Maximum of 5 iterations reached in a '{kind}' loop")

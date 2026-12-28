@@ -695,7 +695,7 @@ fn edge_a_repeat_count_is_a_number_of_turns_and_is_never_read_two_ways() {
         "a saturated count must be stopped by the cap, not run to the end of a million turns",
     );
     match error {
-        Error::Limit(message, span) => {
+        Error::Limit(_, message, span) => {
             assert_eq!(
                 message, "Maximum of 5 iterations reached in a 'repeat' loop",
                 "a saturated count must be stopped by the cap, naming it"
