@@ -110,6 +110,159 @@ pub(crate) fn parse_tasks(args: &[Value]) -> Result<Vec<FunctionValue>, Parallel
     Ok(functions)
 }
 
+/// The most OS worker threads one `parallel for each` / `parallel.map` /
+/// `parallel.reduce` call starts through the work-stealing scheduler.
+pub(crate) const MAX_WORK_STEAL_WORKERS: usize = 16;
+
+/// One collection pipeline call (`parallel.map`, `parallel.for_each` or
+/// `parallel.reduce`), after its arguments have been validated.
+pub(crate) struct CollectionCall {
+    pub items: Vec<Value>,
+    pub function: FunctionValue,
+    pub start: Option<Value>,
+}
+
+/// Validates the list and callback arguments of a collection pipeline call.
+pub(crate) fn parse_collection_call(
+    method: &str,
+    args: &[Value],
+) -> Result<CollectionCall, ParallelFailure> {
+    let expected_params = if method == "reduce" { 2 } else { 1 };
+    let allowed = if method == "reduce" { 2..=3 } else { 2..=2 };
+    if !allowed.contains(&args.len()) {
+        return Err(runtime(format!(
+            "parallel.{method} expects {} argument(s), got {}",
+            if method == "reduce" { "2 or 3" } else { "2" },
+            args.len()
+        )));
+    }
+    let items = match args[0].kind() {
+        ValueKind::List(list) => list.iter().cloned().collect(),
+        other => {
+            return Err(runtime(format!(
+                "parallel.{method} expects a list as its first argument, got {}",
+                other.type_name()
+            )))
+        }
+    };
+    let function = match args[1].kind() {
+        ValueKind::Function(function) => (**function).clone(),
+        other => {
+            return Err(runtime(format!(
+                "parallel.{method} expects a function as its second argument, got {}",
+                other.type_name()
+            )))
+        }
+    };
+    if function.params.len() != expected_params {
+        return Err(runtime(format!(
+            "parallel.{method} expects a function with {expected_params} parameter(s), got '{}' which expects {}",
+            function.name,
+            function.params.len()
+        )));
+    }
+    let start = if method == "reduce" {
+        args.get(2).cloned()
+    } else {
+        None
+    };
+    Ok(CollectionCall {
+        items,
+        function,
+        start,
+    })
+}
+
+/// The most chunks one collection call partitions its items into. The split is
+/// a pure function of the item count so the ordered merge of per-item outcomes
+/// cannot vary with the machine's core count or which worker steals which
+/// chunk.
+pub(crate) const MAX_WORK_STEAL_CHUNKS: usize = 64;
+
+/// The bounded OS worker count a collection call starts for `len` items.
+pub(crate) fn planned_workers(len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let available = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    available
+        .clamp(1, MAX_WORK_STEAL_WORKERS)
+        .min(len)
+        .min(MAX_WORK_STEAL_CHUNKS)
+}
+
+/// Splits `len` items into work-stealing chunks. The partition depends only on
+/// the item count, never on core count or scheduling, so the ordered merge of
+/// per-item outcomes is deterministic.
+pub(crate) fn planned_chunks(len: usize) -> Vec<std::ops::Range<usize>> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let target_chunks = len.min(MAX_WORK_STEAL_CHUNKS);
+    let base = len / target_chunks;
+    let extra = len % target_chunks;
+    let mut chunks = Vec::with_capacity(target_chunks);
+    let mut start = 0usize;
+    for index in 0..target_chunks {
+        let size = base + usize::from(index < extra);
+        chunks.push(start..start + size);
+        start += size;
+    }
+    chunks
+}
+
+/// Runs chunk tasks on the phase-169 Chase-Lev work-stealing scheduler and
+/// returns their results in submission order.
+pub(crate) fn run_work_stealing<R>(
+    tasks: Vec<Box<dyn FnOnce() -> R + Send + 'static>>,
+    workers: usize,
+) -> Result<Vec<R>, String>
+where
+    R: Send + 'static,
+{
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    if tasks.len() == 1 {
+        if let Some(task) = tasks.into_iter().next() {
+            return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
+                Ok(value) => Ok(vec![value]),
+                Err(_) => Err("parallel loop worker failed: task panicked".to_string()),
+            };
+        }
+        return Ok(Vec::new());
+    }
+    let worker_count = workers
+        .clamp(1, tasks.len())
+        .min(crate::scheduler::MAX_WORKERS);
+    let scheduler =
+        crate::scheduler::Scheduler::new(crate::scheduler::SchedulerConfig::new(worker_count, 256))
+            .map_err(|error| format!("parallel loop could not start its worker pool: {error}"))?;
+    let results = scheduler.run_batch(tasks);
+    let shutdown = scheduler.shutdown();
+    let mut values = Vec::with_capacity(results.len());
+    for result in results {
+        match result {
+            Ok(value) => values.push(value),
+            Err(error) => return Err(format!("parallel loop worker failed: {error}")),
+        }
+    }
+    if let Err(error) = shutdown {
+        return Err(format!(
+            "parallel loop worker pool failed to shut down: {error}"
+        ));
+    }
+    Ok(values)
+}
+
+/// One item's ordered output lines and outcome from a parallel collection.
+pub(crate) struct ItemOutcome {
+    pub output: Vec<String>,
+    pub result: Result<Value, Error>,
+}
+
 /// Spawns one parallel child with a named, bounded worker stack.
 pub(crate) fn spawn_worker<F, T>(
     name: String,

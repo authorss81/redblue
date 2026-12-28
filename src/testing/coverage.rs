@@ -307,6 +307,7 @@ fn visit_statement(stmt: &Stmt, lines: &mut BTreeSet<usize>, branches: &mut Vec<
             visit_statements(body, lines, branches);
         }
         Statement::ForEach { body, .. }
+        | Statement::ParallelForEach { body, .. }
         | Statement::ForRange { body, .. }
         | Statement::Repeat { body, .. }
         | Statement::RepeatUntil { body, .. }

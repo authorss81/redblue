@@ -171,6 +171,10 @@ pub struct Analyzer {
     /// return, so the walk stops at `None` instead of checking it against the
     /// enclosing declaration's type.
     return_stack: Vec<Option<(String, TypeExpr, Span)>>,
+    /// Outer-scope counts at each enclosing `parallel for each` body. Any
+    /// assignment that resolves to a scope below the barrier is mutable
+    /// shared-state escape and is refused by the analyzer.
+    parallel_barriers: Vec<usize>,
 }
 
 /// A statement's position, which is what an annotation is keyed by.
@@ -237,6 +241,7 @@ impl Analyzer {
             object_scopes: HashMap::new(),
             current_object: None,
             return_stack: Vec::new(),
+            parallel_barriers: Vec::new(),
         }
     }
 
@@ -605,7 +610,27 @@ impl Analyzer {
                 return;
             }
         }
-        self.declare_in_program_scope(name);
+        if self.parallel_barriers.is_empty() {
+            self.declare_in_program_scope(name);
+        } else {
+            // Inside a parallel loop body a fresh name is iteration-local, not
+            // program-global shared state.
+            self.declare(name);
+        }
+    }
+
+    /// Whether assigning `name` here would escape a `parallel for each` body
+    /// and mutate a binding declared outside it.
+    fn parallel_escapes(&self, name: &str) -> bool {
+        let Some(&barrier) = self.parallel_barriers.last() else {
+            return false;
+        };
+        for (index, scope) in self.scopes.iter().enumerate().rev() {
+            if scope.contains(name) {
+                return index < barrier;
+            }
+        }
+        false
     }
 
     /// Declares a name a `constant` binds.
@@ -808,6 +833,16 @@ impl Analyzer {
             Statement::Set { name, value } => {
                 self.analyze_expr(value, &span);
                 self.refuse_last_value_target(name, span);
+                if self.parallel_escapes(name) {
+                    self.add_error(
+                        &format!(
+                            "parallel for each cannot mutate outer variable '{}'; keep the loop pure or use parallel.reduce for an ordered reduction",
+                            name
+                        ),
+                        span,
+                    );
+                    return;
+                }
                 self.declare_assigned(name);
                 let key = Self::stmt_key(span);
                 if let Some((ty, annotation_span)) = self.binding_annotations.get(&key).cloned() {
@@ -829,6 +864,16 @@ impl Analyzer {
                 // instead would turn a contradiction into silent acceptance.
                 for (name, value) in names.iter().zip(values) {
                     self.refuse_last_value_target(name, span);
+                    if self.parallel_escapes(name) {
+                        self.add_error(
+                            &format!(
+                                "parallel for each cannot mutate outer variable '{}'; keep the loop pure or use parallel.reduce for an ordered reduction",
+                                name
+                            ),
+                            span,
+                        );
+                        return;
+                    }
                     self.declare_assigned(name);
                     if let Some(ty) = self.variable_type(name) {
                         self.check_value(name, &ty, span, value);
@@ -859,6 +904,18 @@ impl Analyzer {
                 value,
             } => {
                 self.analyze_expr(value, &span);
+                if !self.parallel_barriers.is_empty()
+                    && (object == "this" || self.parallel_escapes(object))
+                {
+                    self.add_error(
+                        &format!(
+                            "parallel for each cannot mutate shared object '{}'; keep the loop pure",
+                            object
+                        ),
+                        span,
+                    );
+                    return;
+                }
                 // A method mutates its own fields as `set this.x to …`, so
                 // `this` names the object whose body the walk is inside rather
                 // than an object called `this`. Resolving it here is what puts
@@ -958,6 +1015,23 @@ impl Analyzer {
                 self.declare(variable);
                 self.analyze_conditional_body(body);
                 self.pop_scope();
+            }
+            Statement::ParallelForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                self.analyze_expr(iterable, &span);
+                self.refuse_last_value_target(variable, span);
+                let barrier = self.scopes.len();
+                self.parallel_barriers.push(barrier);
+                self.push_scope();
+                self.declare(variable);
+                self.return_stack.push(None);
+                self.analyze_conditional_body(body);
+                self.return_stack.pop();
+                self.pop_scope();
+                self.parallel_barriers.pop();
             }
             Statement::ForRange {
                 variable,
@@ -1566,6 +1640,7 @@ pub(crate) fn program_has_import(statements: &[Stmt]) -> bool {
         } => program_has_import(then_branch) || program_has_import(else_branch),
         Statement::Unless { body, .. }
         | Statement::ForEach { body, .. }
+        | Statement::ParallelForEach { body, .. }
         | Statement::ForRange { body, .. }
         | Statement::Repeat { body, .. }
         | Statement::RepeatUntil { body, .. }
@@ -1648,6 +1723,7 @@ fn collect_later_names(
                 collect_later_names(body, root, pins, out);
             }
             Statement::ForEach { body, .. }
+            | Statement::ParallelForEach { body, .. }
             | Statement::ForRange { body, .. }
             | Statement::Repeat { body, .. }
             | Statement::RepeatUntil { body, .. }
