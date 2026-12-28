@@ -978,6 +978,61 @@ impl ChannelProgram {
     pub(crate) fn debug_buffered_bytes(&self) -> usize {
         self.budget.used()
     }
+
+    /// Reserves up to `requested` live parallel worker slots for a collection
+    /// pipeline, intersecting the request with the program-wide live-worker
+    /// budget. Refuses with a message once the budget is exhausted so nested
+    /// collections cannot multiply worker threads without bound.
+    pub(crate) fn reserve_collection_workers(
+        self: &Arc<Self>,
+        requested: usize,
+    ) -> Result<CollectionWorkerReservation, String> {
+        if requested == 0 {
+            return Ok(CollectionWorkerReservation {
+                program: Arc::clone(self),
+                workers: 0,
+            });
+        }
+        let mut state = self.lock_state();
+        let remaining =
+            crate::parallel::MAX_LIVE_PARALLEL_WORKERS.saturating_sub(state.live_workers);
+        if remaining == 0 {
+            return Err(format!(
+                "parallel: at most {} parallel workers may be live at once in one program, got {}",
+                crate::parallel::MAX_LIVE_PARALLEL_WORKERS,
+                state.live_workers.saturating_add(1)
+            ));
+        }
+        let workers = requested.min(remaining);
+        state.live_workers = state.live_workers.saturating_add(workers);
+        Ok(CollectionWorkerReservation {
+            program: Arc::clone(self),
+            workers,
+        })
+    }
+}
+
+/// Releases a collection pipeline's reserved live-worker slots when dropped,
+/// including when the scheduler refuses to start or a task panics.
+pub(crate) struct CollectionWorkerReservation {
+    program: Arc<ChannelProgram>,
+    workers: usize,
+}
+
+impl CollectionWorkerReservation {
+    pub(crate) fn workers(&self) -> usize {
+        self.workers
+    }
+}
+
+impl Drop for CollectionWorkerReservation {
+    fn drop(&mut self) {
+        if self.workers == 0 {
+            return;
+        }
+        let mut state = self.program.lock_state();
+        state.live_workers = state.live_workers.saturating_sub(self.workers);
+    }
 }
 
 struct ParallelScopeInner {
@@ -1432,6 +1487,32 @@ mod tests {
         );
         assert_eq!(error.label(), "RuntimeError");
         assert_eq!(ordinary.label(), "RuntimeError");
+    }
+
+    #[test]
+    fn edge_collection_worker_reservation_intersects_the_live_worker_budget() {
+        let program = ChannelProgram::new_owner();
+        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+        let first = program
+            .reserve_collection_workers(cap - 2)
+            .expect("a reservation below the cap must be accepted");
+        assert_eq!(first.workers(), cap - 2);
+        let second = program
+            .reserve_collection_workers(10)
+            .expect("the remaining budget must be granted up to the cap");
+        assert_eq!(second.workers(), 2);
+        assert!(
+            program.reserve_collection_workers(1).is_err(),
+            "a reservation past the program-wide cap must be refused"
+        );
+        drop(first);
+        drop(second);
+        assert_eq!(
+            program.debug_counts(),
+            (0, 0, 0),
+            "dropping the reservations must release every reserved worker"
+        );
+        assert!(program.reserve_collection_workers(4).is_ok());
     }
 
     #[test]
