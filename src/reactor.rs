@@ -56,8 +56,9 @@ pub type RawDescriptor = i32;
 /// A one-shot handle minted by the reactor.
 ///
 /// Tokens are opaque and never reused. Tokens occupy the lower half of the
-/// `u64` space; the upper half is reserved for internal wake descriptors, so a
-/// forged or stale token can never alias another registration or wake event.
+/// pointer-width tag space; its top bit is reserved for internal wake
+/// descriptors, so a forged or stale token can never alias another registration
+/// or wake event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Token(u64);
 
@@ -235,9 +236,36 @@ enum Outcome {
     Closed,
 }
 
-/// The high bit of the descriptor tag space is reserved for internal wake
-/// descriptors so wake events can never collide with user-visible tokens.
-const INTERNAL_TAG_BASE: u64 = 1 << 63;
+/// The high bit representable in a pointer-width tag is reserved for internal
+/// wake descriptors so wake events can never collide with user-visible tokens.
+///
+/// The base follows `usize::BITS` because kqueue stores the tag in `udata` and
+/// IOCP stores it in a pointer-sized completion key. A hard-coded bit 63 would
+/// be truncated on 32-bit targets and decode as an ordinary user token.
+const INTERNAL_TAG_BASE: u64 = 1 << (usize::BITS - 1);
+
+/// Builds an internal wake tag that fits in a pointer-sized kernel/user field.
+#[cfg(any(unix, windows))]
+fn internal_wake_tag(id: u64) -> u64 {
+    INTERNAL_TAG_BASE | (id & (INTERNAL_TAG_BASE - 1))
+}
+
+/// Converts an internal tag for storage in a pointer-sized backend field,
+/// checking in debug builds that no bit is lost in the round-trip.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly"
+))]
+fn tag_to_pointer(tag: u64) -> *mut libc::c_void {
+    let pointer = tag as usize as *mut libc::c_void;
+    debug_assert_eq!(
+        pointer as usize as u64, tag,
+        "the reactor tag must fit in a pointer-width backend field"
+    );
+    pointer
+}
 
 struct State {
     next_token: u64,
@@ -838,7 +866,8 @@ mod backend {
     use std::time::Duration;
 
     use super::{
-        BackendEvent, Interest, RawDescriptor, ReactorError, Readiness, Token, INTERNAL_TAG_BASE,
+        internal_wake_tag, BackendEvent, Interest, RawDescriptor, ReactorError, Readiness, Token,
+        INTERNAL_TAG_BASE,
     };
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -1045,7 +1074,7 @@ mod backend {
             flags,
             fflags: 0,
             data: 0,
-            udata: tag as usize as *mut libc::c_void,
+            udata: super::tag_to_pointer(tag),
         }
     }
 
@@ -1160,7 +1189,7 @@ mod backend {
             }
             let (read_fd, write_fd) = create_wake_pipe()?;
             let id = self.next_waiter.fetch_add(1, Ordering::Relaxed);
-            let tag = INTERNAL_TAG_BASE | (id & (INTERNAL_TAG_BASE - 1));
+            let tag = internal_wake_tag(id);
             let registration = WaitRegistration {
                 backend: self,
                 tag,
@@ -1652,7 +1681,7 @@ mod backend {
     use std::time::{Duration, Instant};
 
     use super::{
-        BackendEvent, Interest, RawDescriptor, ReactorError, Readiness, Token, INTERNAL_TAG_BASE,
+        internal_wake_tag, BackendEvent, Interest, RawDescriptor, ReactorError, Readiness, Token,
     };
 
     type Handle = *mut c_void;
@@ -1814,7 +1843,7 @@ mod backend {
             }
             let port = new_completion_port()?;
             let id = self.next_waiter.fetch_add(1, Ordering::Relaxed);
-            let tag = INTERNAL_TAG_BASE | (id & (INTERNAL_TAG_BASE - 1));
+            let tag = internal_wake_tag(id);
             let registration = WaitRegistration {
                 backend: self,
                 tag,
@@ -2200,6 +2229,49 @@ mod tests {
             ],
             "outcomes recorded before and after the closed handle must not be lost"
         );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn edge_internal_wake_tag_fits_pointer_width_and_round_trips() {
+        assert_eq!(
+            INTERNAL_TAG_BASE,
+            1u64 << (usize::BITS - 1),
+            "the reserved wake-tag bit must be the top bit of a pointer-sized field"
+        );
+        assert_eq!(
+            INTERNAL_TAG_BASE.count_ones(),
+            1,
+            "exactly one tag bit is reserved for internal wake descriptors"
+        );
+        for id in [0u64, 1, 7, u64::MAX] {
+            let tag = internal_wake_tag(id);
+            assert_ne!(
+                tag & INTERNAL_TAG_BASE,
+                0,
+                "an internal wake tag must keep the reserved bit set"
+            );
+            assert_eq!(
+                tag as usize as u64, tag,
+                "an internal wake tag must survive storage in a pointer-width backend field"
+            );
+            assert_eq!(
+                (tag as usize as u64) & INTERNAL_TAG_BASE,
+                INTERNAL_TAG_BASE,
+                "a wake tag read back from a pointer field must still decode as internal"
+            );
+            assert!(
+                tag as usize as u64 & INTERNAL_TAG_BASE != 0,
+                "wake read-back classification must not depend on 64-bit pointers"
+            );
+        }
+        for raw_token in [1u64, 2, 1024] {
+            assert_eq!(
+                raw_token & INTERNAL_TAG_BASE,
+                0,
+                "ordinary stream tokens must stay below the internal wake-tag bit"
+            );
+        }
     }
 
     #[test]

@@ -5668,10 +5668,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            read_file_through_reactor(path)
-                .map(Value::Text)
-                .map(Some)
-                .map_err(|e| Error::Io(format!("Failed to read '{}': {}", path, e)))
+            read_file_through_reactor(path).map(Value::Text).map(Some)
         }
         "files_write" => {
             let (path, content) = match (
@@ -6918,19 +6915,62 @@ where
     crate::scheduler::run_dedicated_io(task, timeout)
 }
 
+/// Maps a blocking-I/O worker failure for `files.read` to the user-visible
+/// error that names both the call and the path instead of exposing a bare
+/// `TaskError` from the dedicated worker pool.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_file_worker_error(path: &str, error: crate::scheduler::TaskError) -> Error {
+    use crate::scheduler::TaskError;
+
+    match error {
+        TaskError::PoolBusy => Error::Io(format!(
+            "Failed to read '{}': files.read could not start: all blocking I/O worker slots are busy",
+            path
+        )),
+        TaskError::Timeout => Error::Io(format!(
+            "Failed to read '{}': files.read timed out waiting for the blocking I/O worker: {error}",
+            path
+        )),
+        TaskError::Cancelled => Error::Io(format!(
+            "Failed to read '{}': files.read blocking I/O worker was cancelled",
+            path
+        )),
+        TaskError::Panicked(message) => Error::Io(format!(
+            "Failed to read '{}': files.read blocking I/O worker panicked: {message}",
+            path
+        )),
+    }
+}
+
+/// Runs `path` through the supplied blocking-I/O seam and maps both the inner
+/// filesystem result and any dedicated-worker `TaskError` to the user-visible
+/// `Error` shape returned by `files.read`.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_file_through_reactor_with<F>(path: &str, run: F) -> crate::error::Result<String>
+where
+    F: FnOnce() -> std::result::Result<std::io::Result<String>, crate::scheduler::TaskError>,
+{
+    match run() {
+        Ok(result) => {
+            result.map_err(|error| Error::Io(format!("Failed to read '{}': {}", path, error)))
+        }
+        Err(error) => Err(read_file_worker_error(path, error)),
+    }
+}
+
 /// Reads `path` as text through the reactor-backed blocking I/O path.
-fn read_file_through_reactor(path: &str) -> std::io::Result<String> {
+fn read_file_through_reactor(path: &str) -> crate::error::Result<String> {
     #[cfg(target_arch = "wasm32")]
     {
         crate::vfs::read_to_string(path)
+            .map_err(|error| Error::Io(format!("Failed to read '{}': {}", path, error)))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let owned = path.to_string();
-        match run_blocking_io(move || crate::vfs::read_to_string(&owned), None) {
-            Ok(result) => result,
-            Err(error) => Err(std::io::Error::other(error.to_string())),
-        }
+        read_file_through_reactor_with(path, move || {
+            run_blocking_io(move || crate::vfs::read_to_string(&owned), None)
+        })
     }
 }
 
@@ -7134,7 +7174,8 @@ fn network_refused(call: &str, span: Span) -> Error {
 }
 
 /// Maps a blocking-I/O worker failure to a runtime error that names where the
-/// call actually stopped instead of blaming the HTTP request for a queue wait.
+/// call actually stopped instead of blaming the HTTP request for a queue wait
+/// or for a worker panic/cancellation.
 #[cfg(not(target_arch = "wasm32"))]
 fn network_worker_error(call: &str, error: crate::scheduler::TaskError, span: Span) -> Error {
     use crate::scheduler::TaskError;
@@ -7148,21 +7189,15 @@ fn network_worker_error(call: &str, error: crate::scheduler::TaskError, span: Sp
             format!("network.{call} timed out waiting for the blocking I/O worker: {error}"),
             span,
         ),
-        other => Error::Runtime(format!("HTTP request failed: {}", other), span),
+        TaskError::Cancelled => Error::Runtime(
+            format!("network.{call} blocking I/O worker was cancelled"),
+            span,
+        ),
+        TaskError::Panicked(message) => Error::Runtime(
+            format!("network.{call} blocking I/O worker panicked: {message}"),
+            span,
+        ),
     }
-}
-
-/// Test seam exposing the runtime's blocking-I/O worker error mapping so
-/// integration tests can pin the exact user-visible `Error::Runtime` wording
-/// without having to keep a real worker pool saturated for a network timeout.
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub fn network_worker_error_for_test(
-    call: &str,
-    error: crate::scheduler::TaskError,
-    span: Span,
-) -> Error {
-    network_worker_error(call, error, span)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -8890,6 +8925,132 @@ mod expect_builtin_tests {
                 }
                 other => panic!("{} should be a Runtime error, got {:?}", what, other),
             }
+        }
+    }
+
+    /// Every blocking-I/O worker failure has its own actionable wording: a
+    /// busy pool, a wait timeout, cancellation, and a worker panic must name
+    /// the network call and the worker rather than blaming the HTTP request.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn edge_network_worker_error_maps_worker_failures_to_runtime_with_span() {
+        use crate::scheduler::TaskError;
+
+        let span = Span::new(4, 7);
+        let check = |call: &str, error: TaskError, expected: &str| {
+            let mapped = network_worker_error(call, error, span);
+            match mapped {
+                Error::Runtime(message, actual_span) => {
+                    assert_eq!(message, expected, "unexpected runtime error wording");
+                    assert_eq!(actual_span, span, "the source span must be preserved");
+                    assert!(
+                        !message.contains("HTTP request failed"),
+                        "a blocking-I/O worker failure must not blame the HTTP request: `{message}`"
+                    );
+                }
+                other => panic!("expected Error::Runtime, got {other:?}"),
+            }
+        };
+
+        check(
+            "get",
+            TaskError::PoolBusy,
+            "network.get could not start: all blocking I/O worker slots are busy",
+        );
+        check(
+            "post",
+            TaskError::PoolBusy,
+            "network.post could not start: all blocking I/O worker slots are busy",
+        );
+        check(
+            "get",
+            TaskError::Timeout,
+            "network.get timed out waiting for the blocking I/O worker: task timed out waiting for completion",
+        );
+        check(
+            "post",
+            TaskError::Timeout,
+            "network.post timed out waiting for the blocking I/O worker: task timed out waiting for completion",
+        );
+        check(
+            "get",
+            TaskError::Cancelled,
+            "network.get blocking I/O worker was cancelled",
+        );
+        check(
+            "post",
+            TaskError::Cancelled,
+            "network.post blocking I/O worker was cancelled",
+        );
+        check(
+            "get",
+            TaskError::Panicked("boom".to_string()),
+            "network.get blocking I/O worker panicked: boom",
+        );
+        check(
+            "post",
+            TaskError::Panicked("boom".to_string()),
+            "network.post blocking I/O worker panicked: boom",
+        );
+    }
+
+    /// A `files.read` worker failure is surfaced with the call name, the path,
+    /// and the worker-pool cause instead of a bare timeout string.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn edge_files_read_worker_error_names_files_read_path_and_pool() {
+        use crate::scheduler::TaskError;
+
+        let path = "/tmp/redblue/example.rbl";
+        let check = |error: TaskError, expected: &str| {
+            let mapped = read_file_through_reactor_with(path, move || Err(error));
+            match mapped {
+                Err(Error::Io(message)) => {
+                    assert_eq!(message, expected, "unexpected files.read error wording");
+                    assert!(
+                        message.contains("files.read") && message.contains(path),
+                        "the error must name both the call and the path: `{message}`"
+                    );
+                }
+                other => panic!("expected Error::Io, got {other:?}"),
+            }
+        };
+
+        check(
+            TaskError::PoolBusy,
+            "Failed to read '/tmp/redblue/example.rbl': files.read could not start: all blocking I/O worker slots are busy",
+        );
+        check(
+            TaskError::Timeout,
+            "Failed to read '/tmp/redblue/example.rbl': files.read timed out waiting for the blocking I/O worker: task timed out waiting for completion",
+        );
+        check(
+            TaskError::Cancelled,
+            "Failed to read '/tmp/redblue/example.rbl': files.read blocking I/O worker was cancelled",
+        );
+        check(
+            TaskError::Panicked("boom".to_string()),
+            "Failed to read '/tmp/redblue/example.rbl': files.read blocking I/O worker panicked: boom",
+        );
+    }
+
+    /// The existing filesystem-error arm of `files.read` still keeps its
+    /// original `Failed to read '<path>': <io error>` wording.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn edge_files_read_io_error_keeps_path_prefix() {
+        let mapped = read_file_through_reactor_with("missing.rbl", || {
+            Ok(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No such file or directory",
+            )))
+        });
+        match mapped {
+            Err(Error::Io(message)) => assert_eq!(
+                message,
+                "Failed to read 'missing.rbl': No such file or directory"
+            ),
+            other => panic!("expected Error::Io, got {other:?}"),
         }
     }
 }
