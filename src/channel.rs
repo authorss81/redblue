@@ -7,9 +7,10 @@
 //! a channel. The channel state itself is locked so every message and close is
 //! atomic with respect to concurrent senders, receivers and parallel children.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::error::{Error, Span};
 use crate::value::{Fields, Value, ValueKind};
@@ -39,6 +40,53 @@ pub(crate) const MAX_UNBOUNDED_CHANNEL_ITEMS: usize = 16 * 1024;
 /// small number of very large values.
 pub(crate) const MAX_CHANNEL_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
+/// The byte budget every channel in one program shares together. The per-channel
+/// cap alone would let 256 channels retain two gigabytes; charging the aggregate
+/// keeps the whole program's buffered channel payloads bounded by one
+/// runner-safe value.
+pub(crate) const MAX_PROGRAM_CHANNEL_BYTES: usize = 8 * 1024 * 1024;
+
+/// The process-wide registry of live minted channel markers, keyed by the
+/// marker value's unique allocation identity. Display and inspection use this
+/// registry to authenticate a handle without access to the owning
+/// [`ChannelProgram`], so a user-built record that merely spells a marker name
+/// keeps its own fields.
+fn minted_markers() -> &'static Mutex<HashSet<usize>> {
+    static MARKERS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    MARKERS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn register_marker(identity: usize) {
+    minted_markers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(identity);
+}
+
+fn unregister_marker(identity: usize) {
+    minted_markers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&identity);
+}
+
+/// Whether `value` is a marker object this process actually minted for a
+/// channel handle. A forged object with a matching marker-shaped name has a
+/// different allocation identity and is not authenticated.
+pub(crate) fn is_channel_marker_value(value: &Value) -> bool {
+    let ValueKind::Object(marker) = value.kind() else {
+        return false;
+    };
+    if !marker.fields.is_empty() || !is_handle_marker_name(&marker.name) {
+        return false;
+    }
+    let identity = crate::value::value_identity(value);
+    minted_markers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&identity)
+}
+
 const CANCELLATION_MARKER: &str = "cancelled because another task failed";
 
 static NEXT_MARKER: AtomicUsize = AtomicUsize::new(1);
@@ -49,11 +97,13 @@ fn next_marker_name() -> String {
 }
 
 /// Whether a record's fields are the authenticated shape of a channel handle:
-/// exactly one hidden field whose value is an opaque channel marker object.
+/// exactly one hidden field whose value is a marker object minted by this
+/// process.
 ///
-/// The check is on the marker object itself, not on the field name alone, so an
-/// ordinary user record that happens to have a `__channel_handle` field is not
-/// hidden or rewritten when displayed.
+/// The check authenticates the marker's allocation identity against the minted
+/// marker registry, not just its name or the field name, so an ordinary user
+/// record that happens to spell a marker-shaped name is not hidden or
+/// rewritten when displayed.
 pub(crate) fn is_channel_handle_fields(fields: &Fields) -> bool {
     if fields.len() != 1 {
         return false;
@@ -61,11 +111,7 @@ pub(crate) fn is_channel_handle_fields(fields: &Fields) -> bool {
     let Some(value) = fields.get(HANDLE_FIELD) else {
         return false;
     };
-    matches!(
-        value.kind(),
-        ValueKind::Object(marker)
-            if marker.fields.len() == 0 && is_handle_marker_name(&marker.name)
-    )
+    is_channel_marker_value(value)
 }
 
 /// Whether `name` is an internal channel-handle marker object name.
@@ -85,12 +131,23 @@ pub(crate) enum ChannelFailure {
     Cancelled(String),
 }
 
+thread_local! {
+    /// Cancellation failures converted to public `Runtime` errors on this
+    /// worker thread. A `parallel.run` child consumes this at the worker
+    /// boundary so it can still prefer a sibling's original failure without
+    /// adding a variant to the public [`Error`] enum.
+    static PENDING_CANCELLATIONS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
 impl ChannelFailure {
     pub(crate) fn into_error(self, span: Span) -> Error {
         match self {
             ChannelFailure::Runtime(message) => Error::Runtime(message, span),
             ChannelFailure::Limit(message) => Error::Limit(message, span),
-            ChannelFailure::Cancelled(message) => Error::Cancelled(message, span),
+            ChannelFailure::Cancelled(message) => {
+                PENDING_CANCELLATIONS.with(|pending| pending.borrow_mut().push(message.clone()));
+                Error::Runtime(message, span)
+            }
         }
     }
 }
@@ -113,11 +170,30 @@ fn no_other_runnable(op: &str) -> ChannelFailure {
     ))
 }
 
-/// Whether `error` is a channel wait that was interrupted because another task
-/// in its parallel scope failed. A structured scope reports the original failure
-/// rather than the induced cancellation error.
-pub(crate) fn is_cancellation_error(error: &Error) -> bool {
-    matches!(error, Error::Cancelled(_, _))
+/// Records that `error` is a cancellation-induced runtime failure on this
+/// thread. A nested scope calls this before returning a cancellation error so
+/// the enclosing worker boundary can still classify it after the inner
+/// thread-local state has been consumed.
+pub(crate) fn record_cancellation(error: &Error) {
+    if let Error::Runtime(message, _) = error {
+        PENDING_CANCELLATIONS.with(|pending| pending.borrow_mut().push(message.clone()));
+    }
+}
+
+/// Consumes the cancellation state recorded on this worker thread by
+/// [`ChannelFailure::into_error`]. A structured scope reports the original
+/// failure rather than the induced cancellation error; the public error surface
+/// remains an ordinary `Runtime` error.
+pub(crate) fn take_cancellation(outcome: &Result<Value, Error>) -> bool {
+    PENDING_CANCELLATIONS.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        let cancelled = match outcome {
+            Err(Error::Runtime(message, _)) => pending.iter().any(|entry| entry == message),
+            _ => false,
+        };
+        pending.clear();
+        cancelled
+    })
 }
 
 /// A cancellation flag for one parallel scope. A nested scope's token also
@@ -147,6 +223,21 @@ impl CancelToken {
                 .as_ref()
                 .is_some_and(|parent| parent.is_cancelled())
     }
+
+    /// Whether this token is `scope` itself or a nested descendant of it.
+    /// Used to wake waiters parked anywhere inside an exiting scope, including
+    /// in nested `parallel.run` scopes, without waking unrelated siblings or
+    /// outer ancestors.
+    pub(crate) fn is_within(&self, scope: &Arc<CancelToken>) -> bool {
+        let mut current = Some(self);
+        while let Some(token) = current {
+            if std::ptr::eq(token, scope.as_ref()) {
+                return true;
+            }
+            current = token.parent.as_deref();
+        }
+        false
+    }
 }
 
 /// One parked channel waiter's wakeup slot.
@@ -158,13 +249,16 @@ impl CancelToken {
 struct WaiterSlot {
     ready: Mutex<bool>,
     condvar: Condvar,
+    /// The parallel scope token of the task parked on this slot, if any.
+    scope: Option<Arc<CancelToken>>,
 }
 
 impl WaiterSlot {
-    fn new() -> Self {
+    fn new(scope: Option<Arc<CancelToken>>) -> Self {
         Self {
             ready: Mutex::new(false),
             condvar: Condvar::new(),
+            scope,
         }
     }
 
@@ -200,17 +294,21 @@ fn wake_waiter(slot: &WaiterSlot, program: Option<&ChannelProgram>) {
 
 struct WaitControl<'a> {
     program: Option<&'a ChannelProgram>,
-    cancel: Option<&'a CancelToken>,
+    cancel: Option<&'a Arc<CancelToken>>,
     holds_slot: bool,
 }
 
 impl<'a> WaitControl<'a> {
     fn cancellation(&self, op: &str) -> Option<ChannelFailure> {
-        if self.cancel.is_some_and(CancelToken::is_cancelled) {
+        if self.cancel.is_some_and(|token| token.is_cancelled()) {
             Some(cancelled(op))
         } else {
             None
         }
+    }
+
+    fn scope(&self) -> Option<Arc<CancelToken>> {
+        self.cancel.cloned()
     }
 
     fn can_hold_slot(&self) -> bool {
@@ -218,8 +316,7 @@ impl<'a> WaitControl<'a> {
     }
 
     fn try_block(&self) -> bool {
-        self.program
-            .is_some_and(ChannelProgram::try_block_runnable)
+        self.program.is_some_and(ChannelProgram::try_block_runnable)
     }
 }
 
@@ -228,9 +325,69 @@ struct BufferedItem {
     bytes: usize,
 }
 
+/// A program-wide aggregate byte counter shared by every channel it owns.
+struct ChannelBudget {
+    used: AtomicUsize,
+}
+
+impl ChannelBudget {
+    fn new() -> Self {
+        Self {
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    /// Charges `bytes` if the program's aggregate stays within
+    /// [`MAX_PROGRAM_CHANNEL_BYTES`].
+    fn try_charge(&self, bytes: usize) -> bool {
+        if bytes > MAX_PROGRAM_CHANNEL_BYTES {
+            return false;
+        }
+        let mut used = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = used.checked_add(bytes) else {
+                return false;
+            };
+            if next > MAX_PROGRAM_CHANNEL_BYTES {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(current) => used = current,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut used = self.used.load(Ordering::Acquire);
+        loop {
+            let next = used.saturating_sub(bytes);
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(current) => used = current,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
 /// One channel's synchronised buffer and closed flag.
 pub(crate) struct ChannelState {
     inner: Mutex<ChannelInner>,
+    budget: Option<Arc<ChannelBudget>>,
 }
 
 struct ChannelInner {
@@ -244,7 +401,12 @@ struct ChannelInner {
 
 impl ChannelState {
     /// A channel with an optional bounded capacity. `None` is unbounded.
+    #[cfg(test)]
     pub(crate) fn new(capacity: Option<usize>) -> Arc<Self> {
+        Self::new_with_budget(capacity, None)
+    }
+
+    fn new_with_budget(capacity: Option<usize>, budget: Option<Arc<ChannelBudget>>) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(ChannelInner {
                 buffer: VecDeque::new(),
@@ -254,7 +416,27 @@ impl ChannelState {
                 senders: VecDeque::new(),
                 receivers: VecDeque::new(),
             }),
+            budget,
         })
+    }
+
+    fn push_buffered(
+        &self,
+        inner: &mut ChannelInner,
+        value: Value,
+        bytes: usize,
+    ) -> Result<(), ChannelFailure> {
+        if let Some(budget) = &self.budget {
+            if !budget.try_charge(bytes) {
+                return Err(limit(format!(
+                    "channel.send: program channel buffer byte limit of \
+                     {MAX_PROGRAM_CHANNEL_BYTES} bytes reached"
+                )));
+            }
+        }
+        inner.buffer.push_back(BufferedItem { value, bytes });
+        inner.buffer_bytes = inner.buffer_bytes.saturating_add(bytes);
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ChannelInner> {
@@ -297,22 +479,14 @@ impl ChannelState {
             }
             match inner.capacity {
                 Some(capacity) if inner.buffer.len() < capacity => {
-                    inner.buffer.push_back(BufferedItem {
-                        value,
-                        bytes: payload_bytes,
-                    });
-                    inner.buffer_bytes = inner.buffer_bytes.saturating_add(payload_bytes);
+                    self.push_buffered(&mut inner, value, payload_bytes)?;
                     if let Some(waiter) = inner.receivers.pop_front() {
                         wake_waiter(&waiter, program);
                     }
                     return Ok(());
                 }
                 None if inner.buffer.len() < MAX_UNBOUNDED_CHANNEL_ITEMS => {
-                    inner.buffer.push_back(BufferedItem {
-                        value,
-                        bytes: payload_bytes,
-                    });
-                    inner.buffer_bytes = inner.buffer_bytes.saturating_add(payload_bytes);
+                    self.push_buffered(&mut inner, value, payload_bytes)?;
                     if let Some(waiter) = inner.receivers.pop_front() {
                         wake_waiter(&waiter, program);
                     }
@@ -326,15 +500,18 @@ impl ChannelState {
                 }
                 Some(_) => {}
             }
-            if let Some(control) = wait {
+            let scope = if let Some(control) = wait {
                 if let Some(failure) = control.cancellation("channel.send") {
                     return Err(failure);
                 }
                 if !control.can_hold_slot() || !control.try_block() {
                     return Err(no_other_runnable("channel.send"));
                 }
-            }
-            let waiter = Arc::new(WaiterSlot::new());
+                control.scope()
+            } else {
+                None
+            };
+            let waiter = Arc::new(WaiterSlot::new(scope));
             inner.senders.push_back(Arc::clone(&waiter));
             drop(inner);
             waiter.wait();
@@ -358,6 +535,9 @@ impl ChannelState {
         loop {
             if let Some(item) = inner.buffer.pop_front() {
                 inner.buffer_bytes = inner.buffer_bytes.saturating_sub(item.bytes);
+                if let Some(budget) = &self.budget {
+                    budget.release(item.bytes);
+                }
                 if let Some(waiter) = inner.senders.pop_front() {
                     wake_waiter(&waiter, program);
                 }
@@ -366,15 +546,18 @@ impl ChannelState {
             if inner.closed {
                 return Err(runtime("channel.receive: channel is closed"));
             }
-            if let Some(control) = wait {
+            let scope = if let Some(control) = wait {
                 if let Some(failure) = control.cancellation("channel.receive") {
                     return Err(failure);
                 }
                 if !control.can_hold_slot() || !control.try_block() {
                     return Err(no_other_runnable("channel.receive"));
                 }
-            }
-            let waiter = Arc::new(WaiterSlot::new());
+                control.scope()
+            } else {
+                None
+            };
+            let waiter = Arc::new(WaiterSlot::new(scope));
             inner.receivers.push_back(Arc::clone(&waiter));
             drop(inner);
             waiter.wait();
@@ -392,11 +575,8 @@ impl ChannelState {
     fn close_with(&self, program: Option<&ChannelProgram>) -> Result<(), ChannelFailure> {
         let mut inner = self.lock();
         inner.closed = true;
-        let waiters: Vec<Arc<WaiterSlot>> = inner
-            .senders
-            .drain(..)
-            .chain(inner.receivers.drain(..))
-            .collect();
+        let mut waiters: Vec<Arc<WaiterSlot>> = inner.senders.drain(..).collect();
+        waiters.extend(inner.receivers.drain(..));
         drop(inner);
         for waiter in waiters {
             wake_waiter(&waiter, program);
@@ -404,16 +584,33 @@ impl ChannelState {
         Ok(())
     }
 
-    /// Wakes every parked sender and receiver so it can re-check its scope's
-    /// cancellation flag or the program's runnable-task count.
-    fn wake_all(&self, program: &ChannelProgram) {
+    /// Wakes only the parked senders and receivers matching `predicate`, leaving
+    /// waiters in unrelated scopes parked. A matched waiter is removed from the
+    /// queue and its program slot is transferred back to runnable before it is
+    /// signalled.
+    fn wake_matching(&self, program: &ChannelProgram, predicate: impl Fn(&WaiterSlot) -> bool) {
         let waiters: Vec<Arc<WaiterSlot>> = {
             let mut inner = self.lock();
-            inner
-                .senders
-                .drain(..)
-                .chain(inner.receivers.drain(..))
-                .collect()
+            let mut waiters = Vec::new();
+            let mut senders = VecDeque::new();
+            for waiter in inner.senders.drain(..) {
+                if predicate(&waiter) {
+                    waiters.push(waiter);
+                } else {
+                    senders.push_back(waiter);
+                }
+            }
+            inner.senders = senders;
+            let mut receivers = VecDeque::new();
+            for waiter in inner.receivers.drain(..) {
+                if predicate(&waiter) {
+                    waiters.push(waiter);
+                } else {
+                    receivers.push_back(waiter);
+                }
+            }
+            inner.receivers = receivers;
+            waiters
         };
         for waiter in waiters {
             wake_waiter(&waiter, Some(program));
@@ -426,10 +623,35 @@ impl ChannelState {
     }
 }
 
+impl Drop for ChannelState {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            let remaining = self.lock().buffer_bytes;
+            budget.release(remaining);
+        }
+    }
+}
+
+/// The memory an allocation-backed [`Value`] node itself occupies: the shared
+/// pointer slot plus the `Arc` control block and inline [`ValueKind`].
+const VALUE_NODE_BYTES: usize = std::mem::size_of::<ValueKind>() + 2 * std::mem::size_of::<usize>();
+
+/// One stored [`Value`] handle slot inside a list, record, object or closure
+/// scope.
+const VALUE_SLOT_BYTES: usize = std::mem::size_of::<Value>();
+
+/// One entry of a field map: its key string header, value slot, and index/hash
+/// bookkeeping.
+const FIELD_ENTRY_OVERHEAD: usize =
+    std::mem::size_of::<String>() + VALUE_SLOT_BYTES + std::mem::size_of::<usize>();
+
 /// An approximation of the memory one buffered payload retains, used to keep a
-/// channel's total buffered bytes under [`MAX_CHANNEL_BUFFER_BYTES`].
+/// channel's total buffered bytes under [`MAX_CHANNEL_BUFFER_BYTES`] and a
+/// program's aggregate under [`MAX_PROGRAM_CHANNEL_BYTES`].
 ///
-/// The walk is iterative and records container identities so a shared or cyclic
+/// Every [`Value`] is an `Arc` allocation behind an eight-byte handle, so each
+/// visited node is charged its real node size rather than only a bare slot. The
+/// walk is iterative and records container identities so a shared or cyclic
 /// value cannot loop or overflow the host stack.
 fn value_bytes(value: &Value) -> usize {
     let mut total = 0usize;
@@ -442,24 +664,30 @@ fn value_bytes(value: &Value) -> usize {
                 continue;
             }
         }
+        total = total.saturating_add(VALUE_NODE_BYTES);
         match kind {
-            ValueKind::Nothing | ValueKind::Number(_) | ValueKind::Date(_) => {
-                total = total.saturating_add(16);
+            ValueKind::Nothing | ValueKind::Number(_) | ValueKind::YesNo(_) => {}
+            ValueKind::Date(_)
+            | ValueKind::Duration(_)
+            | ValueKind::Decimal(_)
+            | ValueKind::BigInt(_) => {
+                total = total.saturating_add(32);
             }
-            ValueKind::YesNo(_) => total = total.saturating_add(8),
-            ValueKind::Text(text) => total = total.saturating_add(16).saturating_add(text.len()),
+            ValueKind::Text(text) => {
+                total = total.saturating_add(text.len());
+            }
             ValueKind::List(items) => {
                 total = total
                     .saturating_add(24)
-                    .saturating_add(items.len().saturating_mul(16));
+                    .saturating_add(items.len().saturating_mul(VALUE_SLOT_BYTES));
                 for item in items.iter() {
                     pending.push(item.clone());
                 }
             }
             ValueKind::Record(fields) => {
                 total = total
-                    .saturating_add(24)
-                    .saturating_add(fields.len().saturating_mul(16));
+                    .saturating_add(std::mem::size_of::<Fields>())
+                    .saturating_add(fields.len().saturating_mul(FIELD_ENTRY_OVERHEAD));
                 for (key, value) in fields.iter() {
                     total = total.saturating_add(key.len());
                     pending.push(value.clone());
@@ -467,9 +695,10 @@ fn value_bytes(value: &Value) -> usize {
             }
             ValueKind::Object(object) => {
                 total = total
-                    .saturating_add(24)
+                    .saturating_add(std::mem::size_of::<crate::value::ObjectValue>())
                     .saturating_add(object.name.len())
-                    .saturating_add(object.fields.len().saturating_mul(16));
+                    .saturating_add(std::mem::size_of::<Fields>())
+                    .saturating_add(object.fields.len().saturating_mul(FIELD_ENTRY_OVERHEAD));
                 for (key, value) in object.fields.iter() {
                     total = total.saturating_add(key.len());
                     pending.push(value.clone());
@@ -477,17 +706,24 @@ fn value_bytes(value: &Value) -> usize {
             }
             ValueKind::Function(function) => {
                 total = total
-                    .saturating_add(64)
+                    .saturating_add(std::mem::size_of::<crate::value::FunctionValue>())
                     .saturating_add(function.name.len());
                 for param in &function.params {
+                    total = total.saturating_add(std::mem::size_of::<String>());
                     total = total.saturating_add(param.len());
+                }
+                for scope in function.captured.iter() {
+                    total = total
+                        .saturating_add(std::mem::size_of::<crate::value::CapturedScope>())
+                        .saturating_add(scope.len().saturating_mul(FIELD_ENTRY_OVERHEAD));
+                    for (name, captured) in scope.iter() {
+                        total = total.saturating_add(name.len());
+                        pending.push(captured.clone());
+                    }
                 }
             }
             ValueKind::Builtin(name) => {
-                total = total.saturating_add(16).saturating_add(name.len());
-            }
-            ValueKind::Duration(_) | ValueKind::Decimal(_) | ValueKind::BigInt(_) => {
-                total = total.saturating_add(32);
+                total = total.saturating_add(name.len());
             }
         }
         if total > MAX_CHANNEL_BUFFER_BYTES {
@@ -497,14 +733,29 @@ fn value_bytes(value: &Value) -> usize {
     total
 }
 
+/// One live channel in a program's side table. The minted marker value is
+/// retained here so its allocation identity stays unique for as long as the
+/// channel lives.
+struct ChannelEntry {
+    marker: Value,
+    state: Arc<ChannelState>,
+}
+
+impl Drop for ChannelEntry {
+    fn drop(&mut self) {
+        unregister_marker(crate::value::value_identity(&self.marker));
+    }
+}
+
 /// The channel handles one program owns.
 ///
-/// A handle's marker object is opaque; the side table maps it to the live
-/// channel state. Root VMs own this through an `Arc`, and forks share the same
-/// table so a handle passed to a parallel child or fiber reaches the same
-/// channel.
+/// A handle's marker object is opaque; the side table maps the minted marker's
+/// unique value identity to the live channel state, never a spellable name.
+/// Root VMs own this through an `Arc`, and forks share the same table so a
+/// handle passed to a parallel child or fiber reaches the same channel.
 pub(crate) struct ChannelProgram {
-    channels: Mutex<HashMap<String, Arc<ChannelState>>>,
+    channels: Mutex<HashMap<usize, ChannelEntry>>,
+    budget: Arc<ChannelBudget>,
     state: Mutex<ProgramState>,
 }
 
@@ -519,22 +770,11 @@ struct ProgramState {
     live_workers: usize,
 }
 
-/// Keeps one top-level VM run registered with its channel program for as long
-/// as it executes, so a concurrently forked VM sees its runnable slot.
-pub(crate) struct ActiveTaskGuard {
-    program: Arc<ChannelProgram>,
-}
-
-impl Drop for ActiveTaskGuard {
-    fn drop(&mut self) {
-        self.program.release_active_task();
-    }
-}
-
 impl ChannelProgram {
     pub(crate) fn new_owner() -> Arc<Self> {
         Arc::new(Self {
             channels: Mutex::new(HashMap::new()),
+            budget: Arc::new(ChannelBudget::new()),
             state: Mutex::new(ProgramState::default()),
         })
     }
@@ -543,25 +783,6 @@ impl ChannelProgram {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Registers one active top-level execution context as runnable.
-    pub(crate) fn register_task(self: &Arc<Self>) -> ActiveTaskGuard {
-        let mut state = self.lock_state();
-        state.runnable = state.runnable.saturating_add(1);
-        drop(state);
-        ActiveTaskGuard {
-            program: Arc::clone(self),
-        }
-    }
-
-    fn release_active_task(&self) {
-        let mut state = self.lock_state();
-        if state.runnable > 0 {
-            state.runnable -= 1;
-        }
-        drop(state);
-        self.wake_all_waiters();
     }
 
     /// Reserves one runnable slot per child and releases the parent's slot while
@@ -591,6 +812,27 @@ impl ChannelProgram {
         Ok(())
     }
 
+    /// Starts a nested-capable parallel scope whose last exiting child hands its
+    /// runnable slot to the joining parent, so the parent is accounted for
+    /// continuously while it finishes the join and runs post-join work.
+    pub(crate) fn begin_parallel_scope(
+        self: &Arc<Self>,
+        children: usize,
+        parent_held_slot: bool,
+        cancel: Arc<CancelToken>,
+    ) -> Result<Arc<ParallelScope>, String> {
+        self.enter_parallel_scope(children, parent_held_slot)?;
+        Ok(Arc::new(ParallelScope {
+            program: Arc::clone(self),
+            token: cancel,
+            retain_parent_slot: parent_held_slot,
+            inner: Mutex::new(ParallelScopeInner {
+                remaining_children: children,
+                parent_slot_restored: false,
+            }),
+        }))
+    }
+
     /// Releases one worker slot as it finishes or a spawn fails.
     pub(crate) fn release_worker(&self) {
         let mut state = self.lock_state();
@@ -602,7 +844,16 @@ impl ChannelProgram {
         }
     }
 
-    /// Restores a slot when a joining parent resumes.
+    /// Releases a live-worker reservation while leaving its runnable slot in
+    /// place for the parent that takes over the scope.
+    fn hand_worker_slot_to_parent(&self) {
+        let mut state = self.lock_state();
+        if state.live_workers > 0 {
+            state.live_workers -= 1;
+        }
+    }
+
+    /// Restores a slot when a joining parent resumes without a transferred slot.
     pub(crate) fn acquire_slot(&self) {
         let mut state = self.lock_state();
         state.runnable = state.runnable.saturating_add(1);
@@ -624,23 +875,50 @@ impl ChannelProgram {
         state.runnable = state.runnable.saturating_add(1);
     }
 
-    /// Wakes every channel waiter so it can notice cancellation or a runnable
-    /// count change without polling.
-    pub(crate) fn wake_all_waiters(&self) {
+    fn wake_waiters_matching(&self, predicate: impl Fn(&WaiterSlot) -> bool) {
         let states: Vec<Arc<ChannelState>> = {
             let channels = self
                 .channels
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            channels.values().cloned().collect()
+            channels
+                .values()
+                .map(|entry| Arc::clone(&entry.state))
+                .collect()
         };
         for state in states {
-            state.wake_all(self);
+            state.wake_matching(self, &predicate);
         }
+    }
+
+    /// Wakes channel waiters belonging to `scope` or a nested scope beneath it,
+    /// so they can re-check the runnable-task count after a sibling in the
+    /// enclosing scope exits. Waiters in unrelated sibling or outer scopes stay
+    /// parked.
+    pub(crate) fn wake_scope_waiters(&self, scope: &Arc<CancelToken>) {
+        self.wake_waiters_matching(|waiter| {
+            waiter
+                .scope
+                .as_ref()
+                .is_some_and(|token| token.is_within(scope))
+        });
+    }
+
+    /// Wakes channel waiters whose scope token (or an ancestor token) has been
+    /// cancelled so they return the cancellation failure promptly.
+    pub(crate) fn wake_cancelled_waiters(&self) {
+        self.wake_waiters_matching(|waiter| {
+            waiter
+                .scope
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+        });
     }
 
     fn insert(&self, state: Arc<ChannelState>) -> Result<Value, ChannelFailure> {
         let name = next_marker_name();
+        let marker = Value::object(name, Fields::new());
+        let identity = crate::value::value_identity(&marker);
         let mut channels = self
             .channels
             .lock()
@@ -650,14 +928,22 @@ impl ChannelProgram {
                 "channel.create: at most {MAX_CHANNELS} channels may exist in one program"
             )));
         }
-        channels.insert(name.clone(), state);
+        register_marker(identity);
+        channels.insert(
+            identity,
+            ChannelEntry {
+                marker: marker.clone(),
+                state,
+            },
+        );
         let mut fields = Fields::new();
-        fields.insert(HANDLE_FIELD.to_string(), Value::object(name, Fields::new()));
+        fields.insert(HANDLE_FIELD.to_string(), marker);
         Ok(Value::record(fields))
     }
 
     /// The live channel a handle value names in this program, or `None` for an
-    /// ordinary record, a forged marker or a handle from another program.
+    /// ordinary record, a forged marker or a handle from another program. The
+    /// marker is authenticated by its allocation identity, not by its name.
     pub(crate) fn handle_state(&self, value: &Value) -> Option<Arc<ChannelState>> {
         let ValueKind::Record(fields) = value.kind() else {
             return None;
@@ -665,14 +951,15 @@ impl ChannelProgram {
         if !is_channel_handle_fields(fields) {
             return None;
         }
-        let ValueKind::Object(marker) = fields.get(HANDLE_FIELD)?.kind() else {
-            return None;
-        };
+        let marker = fields.get(HANDLE_FIELD)?;
+        let identity = crate::value::value_identity(marker);
         let channels = self
             .channels
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        channels.get(&marker.name).cloned()
+        channels
+            .get(&identity)
+            .map(|entry| Arc::clone(&entry.state))
     }
 
     #[cfg(test)]
@@ -680,21 +967,92 @@ impl ChannelProgram {
         let state = self.lock_state();
         (state.runnable, state.waiting, state.live_workers)
     }
+
+    #[cfg(test)]
+    pub(crate) fn debug_buffered_bytes(&self) -> usize {
+        self.budget.used()
+    }
+}
+
+struct ParallelScopeInner {
+    remaining_children: usize,
+    parent_slot_restored: bool,
+}
+
+/// One live `parallel.run` scope. Every child guard holds an `Arc` to it so the
+/// last child to exit can transfer its runnable slot to the joining parent
+/// before any waiter is woken, eliminating the false-zero-runnable window in
+/// nested scopes.
+pub(crate) struct ParallelScope {
+    program: Arc<ChannelProgram>,
+    token: Arc<CancelToken>,
+    retain_parent_slot: bool,
+    inner: Mutex<ParallelScopeInner>,
+}
+
+impl ParallelScope {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, ParallelScopeInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Cancels this scope and wakes only waiters whose scope is cancelled.
+    pub(crate) fn cancel(&self) {
+        self.token.cancel();
+        self.program.wake_cancelled_waiters();
+    }
+
+    /// Releases one child when it exits normally or fails (including a spawn
+    /// failure). The last child in a scope retains the runnable slot for the
+    /// joining parent when the parent itself holds one; every child releases its
+    /// live-worker slot. Waiters in the exiting child's scope are woken only for
+    /// runnable-count rechecks, while a failure wakes only cancelled waiters.
+    pub(crate) fn finish_child(&self, failed: bool) {
+        if failed {
+            self.token.cancel();
+        }
+        let transfer = {
+            let mut inner = self.lock_inner();
+            inner.remaining_children = inner.remaining_children.saturating_sub(1);
+            if inner.remaining_children == 0
+                && self.retain_parent_slot
+                && !inner.parent_slot_restored
+            {
+                inner.parent_slot_restored = true;
+                true
+            } else {
+                false
+            }
+        };
+        if transfer {
+            self.program.hand_worker_slot_to_parent();
+        } else {
+            self.program.release_worker();
+        }
+        if failed {
+            self.program.wake_cancelled_waiters();
+        } else {
+            self.program.wake_scope_waiters(&self.token);
+        }
+    }
+
+    pub(crate) fn parent_slot_restored(&self) -> bool {
+        self.lock_inner().parent_slot_restored
+    }
 }
 
 /// Releases a parallel child's runnable slot when its thread ends, including on
 /// a panic, and cancels its scope when the child failed so blocked siblings wake.
 pub(crate) struct ParallelChildGuard {
-    program: Arc<ChannelProgram>,
-    cancel: Arc<CancelToken>,
+    scope: Arc<ParallelScope>,
     failed: bool,
 }
 
 impl ParallelChildGuard {
-    pub(crate) fn new(program: Arc<ChannelProgram>, cancel: Arc<CancelToken>) -> Self {
+    pub(crate) fn new(scope: Arc<ParallelScope>) -> Self {
         Self {
-            program,
-            cancel,
+            scope,
             failed: true,
         }
     }
@@ -706,11 +1064,7 @@ impl ParallelChildGuard {
 
 impl Drop for ParallelChildGuard {
     fn drop(&mut self) {
-        if self.failed {
-            self.cancel.cancel();
-        }
-        self.program.release_worker();
-        self.program.wake_all_waiters();
+        self.scope.finish_child(self.failed);
     }
 }
 
@@ -744,7 +1098,7 @@ pub(crate) fn create(program: &ChannelProgram, args: &[Value]) -> Result<Value, 
             }
         },
     };
-    let state = ChannelState::new(capacity);
+    let state = ChannelState::new_with_budget(capacity, Some(Arc::clone(&program.budget)));
     program.insert(state)
 }
 
@@ -754,7 +1108,7 @@ pub(crate) fn send(
     program: &ChannelProgram,
     args: &[Value],
     holds_slot: bool,
-    cancel: Option<&CancelToken>,
+    cancel: Option<&Arc<CancelToken>>,
 ) -> Result<Value, ChannelFailure> {
     if args.len() != 2 {
         return Err(runtime(format!(
@@ -781,7 +1135,7 @@ pub(crate) fn receive(
     program: &ChannelProgram,
     args: &[Value],
     holds_slot: bool,
-    cancel: Option<&CancelToken>,
+    cancel: Option<&Arc<CancelToken>>,
 ) -> Result<Value, ChannelFailure> {
     if args.len() != 1 {
         return Err(runtime(format!(
@@ -910,6 +1264,10 @@ mod tests {
         let handle = create(&first, &[number(2.0)]).expect("channel creates");
         assert!(first.handle_state(&handle).is_some());
         assert!(
+            first.handle_state(&handle.clone()).is_some(),
+            "a copied handle keeps the minted marker identity"
+        );
+        assert!(
             second.handle_state(&handle).is_none(),
             "a channel handle must not resolve in another program"
         );
@@ -918,13 +1276,30 @@ mod tests {
         numeric.insert(HANDLE_FIELD.to_string(), Value::Number(0.0));
         assert!(first.handle_state(&Value::record(numeric)).is_none());
 
-        let mut marker = Fields::new();
-        marker.insert(
+        let real_marker_name = match handle.kind() {
+            ValueKind::Record(fields) => match fields.get(HANDLE_FIELD).expect("marker").kind() {
+                ValueKind::Object(marker) => marker.name.clone(),
+                other => panic!("expected marker object, got {other:?}"),
+            },
+            other => panic!("expected handle record, got {other:?}"),
+        };
+        let mut forged = Fields::new();
+        forged.insert(
+            HANDLE_FIELD.to_string(),
+            Value::object(real_marker_name.clone(), Fields::new()),
+        );
+        assert!(
+            first.handle_state(&Value::record(forged)).is_none(),
+            "a forged marker with a live minted-looking name must be refused"
+        );
+
+        let mut unminted = Fields::new();
+        unminted.insert(
             HANDLE_FIELD.to_string(),
             Value::object(format!("{HANDLE_MARKER_PREFIX}{:016x}", 1), Fields::new()),
         );
         assert!(
-            first.handle_state(&Value::record(marker)).is_none(),
+            first.handle_state(&Value::record(unminted)).is_none(),
             "a marker this program never minted is not a channel handle"
         );
     }
@@ -1023,6 +1398,62 @@ mod tests {
     }
 
     #[test]
+    fn edge_cancelled_wait_is_distinct_from_an_ordinary_runtime_failure() {
+        let parent = CancelToken::child_of(None);
+        let child = CancelToken::child_of(Some(Arc::clone(&parent)));
+        assert!(
+            !child.is_cancelled(),
+            "a fresh child scope is not cancelled"
+        );
+        parent.cancel();
+        assert!(
+            child.is_cancelled(),
+            "cancelling a parent scope must cancel nested scopes"
+        );
+        let error = cancelled("channel.receive").into_error(Span::new(1, 1));
+        assert!(
+            matches!(error, Error::Runtime(_, _)),
+            "cancellation keeps the public Runtime error surface"
+        );
+        assert!(
+            take_cancellation(&Err(error.clone())),
+            "an interrupted wait must stay identifiable to the parallel scope"
+        );
+        let ordinary = Error::Runtime("boom".to_string(), Span::new(1, 1));
+        assert!(
+            !take_cancellation(&Err(ordinary.clone())),
+            "an ordinary runtime failure is not a cancellation"
+        );
+        assert_eq!(error.label(), "RuntimeError");
+        assert_eq!(ordinary.label(), "RuntimeError");
+    }
+
+    #[test]
+    fn edge_parallel_scope_enforces_live_worker_cap_and_releases_slots() {
+        let program = ChannelProgram::new_owner();
+        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+        assert_eq!(program.debug_counts(), (0, 0, 0));
+        assert!(
+            program.enter_parallel_scope(cap, false).is_ok(),
+            "exactly the live-worker cap must be accepted"
+        );
+        assert_eq!(program.debug_counts(), (cap, 0, cap));
+        assert!(
+            program.enter_parallel_scope(1, false).is_err(),
+            "one worker past the live-worker cap must be refused"
+        );
+        for _ in 0..cap {
+            program.release_worker();
+        }
+        assert_eq!(
+            program.debug_counts(),
+            (0, 0, 0),
+            "releasing every worker must restore all slots"
+        );
+        assert!(program.enter_parallel_scope(1, false).is_ok());
+    }
+
+    #[test]
     fn edge_channel_buffer_byte_budget_refuses_large_payloads_and_frees_on_receive() {
         let chunk = Value::Text("x".repeat(1024 * 1024));
         let payload_bytes = value_bytes(&chunk);
@@ -1047,5 +1478,164 @@ mod tests {
                 .send(chunk.clone())
                 .expect("a freed byte slot admits another payload");
         }
+    }
+
+    #[test]
+    fn edge_channel_byte_budget_refuses_oversized_single_payload_and_honors_exact_boundary() {
+        let oversized = Value::Text("x".repeat(MAX_CHANNEL_BUFFER_BYTES));
+        assert!(
+            value_bytes(&oversized) > MAX_CHANNEL_BUFFER_BYTES,
+            "the oversized payload must exceed the budget on its own"
+        );
+        for capacity in [None, Some(1)] {
+            let channel = ChannelState::new(capacity);
+            assert!(
+                matches!(
+                    channel.send(oversized.clone()),
+                    Err(ChannelFailure::Limit(_))
+                ),
+                "a single payload over the byte cap must fail with Limit"
+            );
+            channel
+                .send(Value::Text("small".to_string()))
+                .expect("a refused payload must not occupy the channel");
+            assert_eq!(
+                text(&channel.receive().expect("small payload arrives")),
+                "small"
+            );
+        }
+
+        let text_overhead = value_bytes(&Value::Text(String::new()));
+        let exact = Value::Text("x".repeat(MAX_CHANNEL_BUFFER_BYTES - text_overhead));
+        assert_eq!(value_bytes(&exact), MAX_CHANNEL_BUFFER_BYTES);
+        for capacity in [None, Some(4)] {
+            let channel = ChannelState::new(capacity);
+            channel
+                .send(exact.clone())
+                .expect("a payload exactly at the byte cap must be accepted");
+            assert!(
+                matches!(
+                    channel.send(Value::Number(1.0)),
+                    Err(ChannelFailure::Limit(_))
+                ),
+                "one more payload past the exact cap must fail with Limit"
+            );
+            let received = channel.receive().expect("the exact payload drains");
+            assert_eq!(
+                text(&received).len(),
+                MAX_CHANNEL_BUFFER_BYTES - text_overhead
+            );
+            channel
+                .send(Value::Number(1.0))
+                .expect("receiving frees buffered bytes");
+        }
+    }
+
+    #[test]
+    fn edge_channel_byte_budget_accounts_for_closure_captured_scopes() {
+        let mut scope = crate::value::CapturedScope::new();
+        scope.insert(
+            "captured_list".to_string(),
+            Value::list(vec![Value::Text("x".repeat(MAX_CHANNEL_BUFFER_BYTES))]),
+        );
+        let closure = Value::Function(Box::new(crate::value::FunctionValue::new(
+            "captures_large_value".to_string(),
+            Vec::new(),
+            crate::value::FunctionBody::Statements(std::sync::Arc::new(Vec::new())),
+            std::sync::Arc::new(vec![scope]),
+        )));
+        assert!(
+            value_bytes(&closure) > MAX_CHANNEL_BUFFER_BYTES,
+            "closure byte accounting must traverse captured scopes"
+        );
+        let channel = ChannelState::new(None);
+        assert!(
+            matches!(channel.send(closure), Err(ChannelFailure::Limit(_))),
+            "sending a closure over a large captured value must fail with Limit"
+        );
+    }
+
+    #[test]
+    fn edge_program_channel_byte_budget_is_aggregate_and_frees_on_receive() {
+        let program = ChannelProgram::new_owner();
+        let chunk = Value::Text("x".repeat(512 * 1024 - 64));
+        let bytes = value_bytes(&chunk);
+        let fits = MAX_PROGRAM_CHANNEL_BYTES / bytes;
+        assert!(fits >= 4, "test chunk must fit several times in the budget");
+        let first = create(&program, &[number(MAX_CHANNEL_CAPACITY as f64)]).expect("first");
+        let second = create(&program, &[number(MAX_CHANNEL_CAPACITY as f64)]).expect("second");
+        let half = fits / 2;
+        for _ in 0..half {
+            send(&program, &[first.clone(), chunk.clone()], true, None)
+                .expect("within the aggregate budget on the first channel");
+        }
+        for _ in 0..(fits - half) {
+            send(&program, &[second.clone(), chunk.clone()], true, None)
+                .expect("within the aggregate budget on the second channel");
+        }
+        assert_eq!(
+            program.debug_buffered_bytes(),
+            fits * bytes,
+            "the program must account every channel's buffered payload bytes"
+        );
+        assert!(
+            matches!(
+                send(&program, &[second.clone(), chunk.clone()], true, None),
+                Err(ChannelFailure::Limit(_))
+            ),
+            "a second channel must not bypass the program-wide byte budget"
+        );
+        assert!(
+            receive(&program, std::slice::from_ref(&first), true, None).is_ok(),
+            "receiving from either channel frees its payload bytes"
+        );
+        assert_eq!(program.debug_buffered_bytes(), (fits - 1) * bytes);
+        send(&program, &[second.clone(), chunk.clone()], true, None)
+            .expect("freed program bytes admit another payload on any channel");
+    }
+
+    #[test]
+    fn edge_channel_state_drop_releases_program_budget() {
+        let budget = Arc::new(ChannelBudget::new());
+        let state = ChannelState::new_with_budget(Some(4), Some(Arc::clone(&budget)));
+        let chunk = Value::Text("x".repeat(1024));
+        let bytes = value_bytes(&chunk);
+        state.send(chunk).expect("payload fits");
+        assert_eq!(budget.used(), bytes);
+        drop(state);
+        assert_eq!(
+            budget.used(),
+            0,
+            "dropping a channel must release its retained payload bytes"
+        );
+    }
+
+    #[test]
+    fn edge_user_crafted_marker_name_record_displays_its_fields() {
+        let mut fields = Fields::new();
+        fields.insert(
+            HANDLE_FIELD.to_string(),
+            Value::object(format!("{HANDLE_MARKER_PREFIX}{:016x}", 1), Fields::new()),
+        );
+        let forged = Value::record(fields);
+        assert_eq!(
+            forged.to_string(),
+            "{__channel_handle: <object>}",
+            "a user-built record spelling a marker name must keep its field on display"
+        );
+        let ValueKind::Record(fields) = forged.kind() else {
+            panic!("expected record");
+        };
+        assert!(
+            !is_channel_handle_fields(fields),
+            "a marker name alone must not authenticate a handle for display"
+        );
+        let program = ChannelProgram::new_owner();
+        let handle = create(&program, &[]).expect("channel creates");
+        assert_eq!(
+            handle.to_string(),
+            "{}",
+            "a genuinely minted handle still displays opaquely"
+        );
     }
 }

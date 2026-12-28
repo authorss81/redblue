@@ -1167,6 +1167,15 @@ fn queue_scope(
     true
 }
 
+/// The process-unique identity of one [`Value`] allocation.
+///
+/// Cloning a `Value` shares its underlying `CycleCell`, so every copy of a
+/// handle token keeps the same identity while a separately constructed value
+/// with the same shape never can.
+pub(crate) fn value_identity(value: &Value) -> usize {
+    Arc::as_ptr(&value.0) as *const () as usize
+}
+
 /// A process-unique address for a container value, or `None` for a scalar.
 ///
 /// Used to recognise a pair the equality walk has already assumed equal, and by
@@ -5129,9 +5138,12 @@ impl fmt::Display for ValueKind {
                 write!(f, "[{}]", items.join(", "))
             }
             ValueKind::Record(fields) => {
+                let channel_handle = crate::channel::is_channel_handle_fields(fields);
                 let fields: Vec<String> = fields
                     .iter()
-                    .filter(|(k, _)| !crate::channel::is_hidden_field(k))
+                    .filter(|(k, _)| {
+                        !(channel_handle && k.as_str() == crate::channel::HANDLE_FIELD)
+                    })
                     .map(|(k, v)| format!("{}: {}", k, v))
                     .collect();
                 write!(f, "{{{}}}", fields.join(", "))

@@ -696,6 +696,50 @@ parallel.run([blocked_sender, idle])
 }
 
 #[test]
+fn edge_nested_wait_wakes_when_outer_sibling_returns_without_sending() {
+    let source = r#"
+set c to channel.create()
+to nested_waiter()
+  give back parallel.run([to () give back channel.receive(c) end])
+end
+to idle()
+  time.sleep(0.05)
+  give back 1
+end
+parallel.run([nested_waiter, idle])
+"#;
+    let message = both_error(source);
+    assert!(
+        message.contains("no other task is runnable"),
+        "a waiter parked in a nested scope must wake when its outer sibling returns without progress, got: {message}"
+    );
+}
+
+#[test]
+fn edge_nested_scope_cancellation_preserves_outer_sibling_error_precedence() {
+    let source = r#"
+set c to channel.create()
+to nested_waiter()
+  give back parallel.run([to () give back channel.receive(c) end])
+end
+to failing()
+  time.sleep(0.05)
+  give back 1 / 0
+end
+parallel.run([nested_waiter, failing])
+"#;
+    let message = both_error(source);
+    assert!(
+        message.contains("Division by zero"),
+        "an outer sibling's real error must win over a nested scope's induced cancellation, got: {message}"
+    );
+    assert!(
+        !message.contains("cancelled because another task failed"),
+        "the nested cancellation error must not mask the outer sibling's failure, got: {message}"
+    );
+}
+
+#[test]
 fn edge_main_thread_channel_wait_refuses_when_no_other_task_is_runnable() {
     let message = both_error("channel.receive(channel.create())\n");
     assert!(
@@ -870,6 +914,47 @@ say to_text(c)
     assert!(
         first.iter().all(|line| !line.contains("__channel_handle")),
         "the channel handle's internal marker must not reach program output: {first:?}"
+    );
+}
+
+#[test]
+fn edge_nested_scope_send_wakes_outer_waiter_deterministically() {
+    let source = r#"
+set ch to channel.create()
+to waiter()
+  give back channel.receive(ch)
+end
+to nested_sender()
+  set inner to parallel.run([to () give back 1 end])
+  channel.send(ch, inner[0] + 41)
+  give back "sent"
+end
+set results to parallel.run([waiter, nested_sender])
+say to_text(results[0])
+say to_text(results[1])
+"#;
+    assert_eq!(
+        both_output(source),
+        vec!["42", "sent"],
+        "an outer waiter must wake when a nested-scope sibling sends, never fail with a false deadlock"
+    );
+
+    let failing = r#"
+set ch to channel.create()
+to waiter()
+  give back channel.receive(ch)
+end
+to nested_failure()
+  set inner to parallel.run([to () give back 1 / 0 end])
+  channel.send(ch, inner[0])
+  give back "unreachable"
+end
+parallel.run([waiter, nested_failure])
+"#;
+    let message = both_error(failing);
+    assert!(
+        message.contains("Division by zero"),
+        "a nested child's real failure must win over a false outer deadlock, got: {message}"
     );
 }
 

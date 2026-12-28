@@ -5522,13 +5522,13 @@ impl BytecodeVm {
                 &self.channel_program,
                 &args,
                 holds_slot,
-                self.cancel_token.as_deref(),
+                self.cancel_token.as_ref(),
             ),
             "receive" => crate::channel::receive(
                 &self.channel_program,
                 &args,
                 holds_slot,
-                self.cancel_token.as_deref(),
+                self.cancel_token.as_ref(),
             ),
             "close" => crate::channel::close(&self.channel_program, &args),
             _ => {
@@ -5579,7 +5579,9 @@ impl BytecodeVm {
         let (stack_size, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
         let child_count = functions.len();
         let parent_held_slot = self.holds_runnable_slot;
-        program.enter_parallel_scope(child_count, parent_held_slot);
+        let scope = program
+            .begin_parallel_scope(child_count, parent_held_slot, Arc::clone(&scope_cancel))
+            .map_err(|message| Error::Limit(message, span))?;
         if parent_held_slot {
             self.holds_runnable_slot = false;
         }
@@ -5593,35 +5595,48 @@ impl BytecodeVm {
             worker.shared_steps = Some(Arc::clone(&shared_steps));
             worker.cancel_token = Some(Arc::clone(&scope_cancel));
             worker.holds_runnable_slot = true;
-            let child_program = Arc::clone(&program);
-            let child_cancel = Arc::clone(&scope_cancel);
-            let spawned = std::thread::Builder::new()
-                .name(format!("redblue-parallel-{index}"))
-                .stack_size(stack_size)
-                .spawn(move || {
-                    let mut guard =
-                        crate::channel::ParallelChildGuard::new(child_program, child_cancel);
-                    let outcome = (|| -> Result<Value> {
-                        worker.call_function(&function.name, &function, &[], None)?;
-                        if worker.frames.is_empty() {
-                            return Ok(worker.stack.pop().unwrap_or(Value::Nothing()));
+            let child_scope = Arc::clone(&scope);
+            #[cfg(test)]
+            let child_fault = crate::parallel::take_child_fault();
+            #[cfg(test)]
+            let inject_spawn_failure =
+                matches!(child_fault, crate::parallel::ChildFault::FailSpawn);
+            #[cfg(not(test))]
+            let inject_spawn_failure = false;
+            let spawned = if inject_spawn_failure {
+                Err(std::io::Error::other(
+                    "injected parallel child spawn failure",
+                ))
+            } else {
+                crate::parallel::spawn_worker(
+                    format!("redblue-parallel-{index}"),
+                    stack_size,
+                    move || {
+                        let mut guard = crate::channel::ParallelChildGuard::new(child_scope);
+                        #[cfg(test)]
+                        crate::parallel::panic_after_guard_if_injected(child_fault);
+                        let outcome = (|| -> Result<Value> {
+                            worker.call_function(&function.name, &function, &[], None)?;
+                            if worker.frames.is_empty() {
+                                return Ok(worker.stack.pop().unwrap_or(Value::Nothing()));
+                            }
+                            worker.drive(0)?;
+                            Ok(std::mem::replace(&mut worker.outcome, Value::Nothing()))
+                        })();
+                        if outcome.is_ok() {
+                            guard.mark_succeeded();
                         }
-                        worker.drive(0)?;
-                        Ok(std::mem::replace(&mut worker.outcome, Value::Nothing()))
-                    })();
-                    if outcome.is_ok() {
-                        guard.mark_succeeded();
-                    }
-                    let output = worker.take_output();
-                    drop(guard);
-                    (outcome, output)
-                });
+                        let cancelled = crate::channel::take_cancellation(&outcome);
+                        let output = worker.take_output();
+                        drop(guard);
+                        (outcome, cancelled, output)
+                    },
+                )
+            };
             let entry = match spawned {
                 Ok(handle) => Ok(handle),
                 Err(error) => {
-                    program.release_worker();
-                    scope_cancel.cancel();
-                    program.wake_all_waiters();
+                    scope.finish_child(true);
                     Err(format!(
                         "parallel.run could not start child '{name}': {error}"
                     ))
@@ -5635,22 +5650,26 @@ impl BytecodeVm {
                 Ok(handle) => match handle.join() {
                     Ok(outcome) => joined.push(outcome),
                     Err(_) => {
-                        scope_cancel.cancel();
-                        program.wake_all_waiters();
+                        scope.cancel();
                         joined.push((
                             Err(Error::Runtime(
                                 format!("parallel child '{name}' panicked before finishing"),
                                 span,
                             )),
+                            false,
                             Vec::new(),
                         ));
                     }
                 },
-                Err(message) => joined.push((Err(Error::Runtime(message, span)), Vec::new())),
+                Err(message) => {
+                    joined.push((Err(Error::Runtime(message, span)), false, Vec::new()))
+                }
             }
         }
         if parent_held_slot {
-            program.acquire_slot();
+            if !scope.parent_slot_restored() {
+                program.acquire_slot();
+            }
             self.holds_runnable_slot = true;
         }
         self.steps = self.steps.max(shared_steps.load(Ordering::Acquire));
@@ -5659,7 +5678,7 @@ impl BytecodeVm {
         let mut first_error = None;
         let mut first_cancelled_error = None;
         let mut output_limit_hit = false;
-        for (outcome, output) in joined {
+        for (outcome, cancelled, output) in joined {
             if !output_limit_hit {
                 for line in output {
                     let needed = line.len().saturating_add(1);
@@ -5676,7 +5695,7 @@ impl BytecodeVm {
                 Ok(value) => values.push(value),
                 Err(error) => {
                     let error = crate::fiber::with_span(error, span);
-                    if crate::channel::is_cancellation_error(&error) {
+                    if cancelled {
                         if first_cancelled_error.is_none() {
                             first_cancelled_error = Some(error);
                         }
@@ -5697,6 +5716,7 @@ impl BytecodeVm {
             ));
         }
         if let Some(error) = first_cancelled_error {
+            crate::channel::record_cancellation(&error);
             return Err(error);
         }
         Ok(Value::list(values))
@@ -8404,6 +8424,105 @@ mod explicit_limits_tests {
                 .to_string()
                 .contains("fiber.resume requires a fiber handle"),
             "a foreign VM's handle must not resolve in this VM, got: {error}"
+        );
+    }
+
+    #[test]
+    fn edge_parallel_spawn_failure_is_clean_in_the_bytecode_engine() {
+        let chunk = crate::bytecode::compile_source(
+            "set first to to () give back 1 end\n\
+             set sibling to to ()\n\
+                 say \"sibling ran\"\n\
+                 give back 2\n\
+             end\n\
+             parallel.run([first, sibling])\n",
+        )
+        .expect("source should compile");
+        crate::parallel::inject_child_fault(crate::parallel::ChildFault::FailSpawn);
+        let mut vm = BytecodeVm::new();
+        vm.set_echo(false);
+        let error = vm
+            .run(&chunk)
+            .expect_err("an injected spawn failure must surface as a clean error");
+        let message = error.to_string();
+        assert!(
+            message.contains("could not start child"),
+            "a spawn failure must name the child that could not start, got: {message}"
+        );
+        assert!(
+            message.contains("injected parallel child spawn failure"),
+            "a spawn failure must preserve its underlying cause, got: {message}"
+        );
+        assert!(
+            vm.take_output().iter().any(|line| line == "sibling ran"),
+            "the scope must still join its surviving sibling before returning"
+        );
+        assert_eq!(
+            vm.channel_program.debug_counts().2,
+            0,
+            "a failed spawn must release its reserved live-worker slot"
+        );
+    }
+
+    #[test]
+    fn edge_parallel_child_panic_is_clean_in_the_bytecode_engine() {
+        let chunk = crate::bytecode::compile_source(
+            "set first to to () give back 1 end\n\
+             set sibling to to ()\n\
+                 say \"sibling ran\"\n\
+                 give back 2\n\
+             end\n\
+             parallel.run([first, sibling])\n",
+        )
+        .expect("source should compile");
+        crate::parallel::inject_child_fault(crate::parallel::ChildFault::PanicAfterGuard);
+        let mut vm = BytecodeVm::new();
+        vm.set_echo(false);
+        let error = vm
+            .run(&chunk)
+            .expect_err("an injected child panic must surface as a clean error");
+        let message = error.to_string();
+        assert!(
+            message.contains("panicked before finishing"),
+            "a child panic must become a Runtime error, got: {message}"
+        );
+        assert!(
+            vm.take_output().iter().any(|line| line == "sibling ran"),
+            "the scope must still join its surviving sibling before returning"
+        );
+        assert_eq!(
+            vm.channel_program.debug_counts().2,
+            0,
+            "a panicking child's guard must release its live-worker slot"
+        );
+    }
+
+    #[test]
+    fn edge_parallel_live_worker_cap_is_enforced_through_the_bytecode_engine() {
+        let chunk = crate::bytecode::compile_source("parallel.run([to () give back 1 end])\n")
+            .expect("source should compile");
+        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+        let mut vm = BytecodeVm::new();
+        vm.set_echo(false);
+        vm.channel_program
+            .enter_parallel_scope(cap, false)
+            .expect("the program can reserve exactly the live-worker cap");
+        let error = vm
+            .run(&chunk)
+            .expect_err("a new scope past the live-worker cap must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("parallel workers may be live"),
+            "the live-worker cap must be a clean Limit error, got: {message}"
+        );
+        assert!(
+            matches!(error, Error::Limit(_, _)),
+            "the live-worker cap must use the Limit failure kind"
+        );
+        assert_eq!(
+            vm.channel_program.debug_counts().2,
+            cap,
+            "a refused scope must not consume live-worker slots"
         );
     }
 }

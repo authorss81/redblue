@@ -986,7 +986,7 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
             }
             ValueKind::Object(object)
                 if crate::fiber::is_handle_marker_name(&object.name)
-                    || crate::channel::is_handle_marker_name(&object.name) =>
+                    || crate::channel::is_channel_marker_value(value) =>
             {
                 // A fiber or channel handle's marker object is internal
                 // machinery: its opaque allocation tag is not a session shape
