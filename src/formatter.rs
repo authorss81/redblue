@@ -55,6 +55,7 @@ fn expression_precedence(expr: &Expr) -> u8 {
         // `expect … to be …` parses as a whole expression, so nothing may bind
         // into it and anything it holds must be parenthesised around it.
         Expr::Expect { .. } => 0,
+        Expr::ChannelReceive { .. } => PRECEDENCE_UNARY,
         _ => PRECEDENCE_PRIMARY,
     }
 }
@@ -413,6 +414,12 @@ impl Formatter {
             Statement::Print(expr) => {
                 self.write("print ");
                 self.format_expression(expr);
+            }
+            Statement::Send { value, channel } => {
+                self.write("send ");
+                self.format_expression(value);
+                self.write(" to ");
+                self.format_expression(channel);
             }
             Statement::Set { name, value } => {
                 // A binding annotation (`set x : number to 1`) has no terse
@@ -1204,6 +1211,18 @@ impl Formatter {
             Expr::MightFail(inner) => {
                 self.write("might fail ");
                 self.format_expression(inner);
+            }
+            Expr::ChannelCreate { capacity } => {
+                self.write("new channel");
+                if let Some(capacity) = capacity {
+                    self.write("(");
+                    self.format_expression(capacity);
+                    self.write(")");
+                }
+            }
+            Expr::ChannelReceive { channel } => {
+                self.write("receive from ");
+                self.format_expression_at(channel, PRECEDENCE_PRIMARY);
             }
             Expr::Expect { actual, expected } => {
                 self.write("expect ");

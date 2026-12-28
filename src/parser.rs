@@ -89,6 +89,18 @@ pub enum Expr {
     // rather than a general "ignore any failure" prefix; `docs/GRAMMAR.md`
     // § 5.11 and SPEC.md § Error Handling.
     MightFail(Box<Expr>),
+
+    // new channel [ (capacity) ] — creates a channel handle. The optional
+    // capacity is the same bound `channel.create` takes.
+    ChannelCreate {
+        capacity: Option<Box<Expr>>,
+    },
+
+    // receive from <channel> — reads the next value, waiting when the channel
+    // is open and empty, and failing cleanly when it is closed and empty.
+    ChannelReceive {
+        channel: Box<Expr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -119,6 +131,13 @@ pub enum UnaryOp {
 pub enum Statement {
     // say "Hello"
     Say(Expr),
+
+    // send <value> to <channel> — writes one value to a channel, waiting for
+    // capacity when the channel is bounded and full.
+    Send {
+        value: Expr,
+        channel: Expr,
+    },
 
     // Expression statement (for side effects)
     Expr(Expr),
@@ -1199,6 +1218,12 @@ impl Parser {
             TokenKind::Identifier(word) if word == "ret" && self.terse_ret_ahead() => {
                 self.terse_alias_lines.push(token.line);
                 self.parse_terse_ret()?
+            }
+            // `send value to channel` is read positionally rather than by
+            // reserving `send`, so a program may still call a function or bind
+            // a variable named `send`. `send(...)` stays an ordinary call.
+            TokenKind::Identifier(word) if word == "send" && self.send_statement_ahead() => {
+                self.parse_send()?
             }
             TokenKind::Say => {
                 self.advance();
@@ -3938,6 +3963,122 @@ impl Parser {
         Ok(Some(Statement::Test { name, body }))
     }
 
+    /// Snapshot of the mutable parser state used around a speculative parse.
+    fn probe_snapshot(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
+        (
+            self.pos,
+            self.depth,
+            self.block_depth,
+            self.interp_depth.get(),
+            self.annotations.len(),
+            self.terse_alias_lines.len(),
+            self.contract_clause_lines.len(),
+        )
+    }
+
+    /// Restores the state captured by [`Parser::probe_snapshot`].
+    fn restore_probe(&mut self, snapshot: (usize, usize, usize, usize, usize, usize, usize)) {
+        let (pos, depth, block_depth, interp_depth, annotations, terse, contracts) = snapshot;
+        self.pos = pos;
+        self.depth = depth;
+        self.block_depth = block_depth;
+        self.interp_depth.set(interp_depth);
+        self.annotations.truncate(annotations);
+        self.terse_alias_lines.truncate(terse);
+        self.contract_clause_lines.truncate(contracts);
+    }
+
+    /// Whether the upcoming statement is the native `send <value> to <channel>`
+    /// form rather than an ordinary expression statement that happens to begin
+    /// with an identifier named `send` (`send + 1`, `send.foo()`, `send[0]`,
+    /// or a call `send(...)`).
+    fn send_statement_ahead(&mut self) -> bool {
+        if !self.is_word_ahead(0, "send") {
+            return false;
+        }
+        let next = self.tokens.get(self.pos + 1).map(|token| &token.kind);
+        if matches!(next, Some(TokenKind::Newline) | Some(TokenKind::Eof) | None) {
+            return false;
+        }
+        // `send to ...` is never an ordinary expression statement: route it to
+        // `parse_send` so the missing value gets the actionable diagnostic
+        // instead of being misread as an identifier followed by a `to` literal
+        // (or another statement).
+        if next == Some(&TokenKind::To) {
+            return true;
+        }
+        // Speculatively parse the value in place over a saved cursor rather
+        // than cloning the remaining token stream: cloning for every
+        // statement-level `send(...)` would make parsing quadratic in file
+        // size. It is the native statement only when the full expression is
+        // followed by a top-level `to`. Restricting the check to the token
+        // after a matching `)` misread postfix or operator tails, and
+        // assuming every other token started a native send misrouted `send + 1`,
+        // `send.foo()` and `send[0]`.
+        let saved = self.probe_snapshot();
+        self.advance(); // consume `send` for the value probe
+        let value_ok = self
+            .enter_nesting()
+            .and_then(|()| self.parse_expression())
+            .is_ok();
+        let value_end = self.pos;
+        let value_followed_by_to =
+            value_ok && self.current().map(|token| &token.kind) == Some(&TokenKind::To);
+        self.restore_probe(saved);
+        if !value_ok {
+            return false;
+        }
+        if value_followed_by_to {
+            return true;
+        }
+        // The value parsed but no `to` followed. It is a malformed native send
+        // only when it is not part of an ordinary expression beginning with
+        // `send`; if the ordinary expression reaches the same end of the
+        // statement (`send + 1`, `send[0]`, `send.foo()`, a call), leave it to
+        // the expression dispatcher.
+        let saved = self.probe_snapshot();
+        let ordinary_ok = self
+            .enter_nesting()
+            .and_then(|()| self.parse_expression())
+            .is_ok();
+        let ordinary_end = self.pos;
+        self.restore_probe(saved);
+        !ordinary_ok || ordinary_end != value_end
+    }
+
+    /// Parses `send <value> to <channel>`.
+    fn parse_send(&mut self) -> Result<Option<Statement>> {
+        self.advance(); // consume 'send'
+        if self.current().map(|token| &token.kind) == Some(&TokenKind::To) {
+            return Err(Error::Parser(
+                "Expected a value after `send`".to_string(),
+                self.span(),
+            ));
+        }
+        self.enter_nesting()?;
+        let outcome = (|| -> Result<(Expr, Expr)> {
+            let value = self.parse_expression()?;
+            if self.current().map(|token| &token.kind) != Some(&TokenKind::To) {
+                return Err(Error::Parser(
+                    "Expected `to` after the value in `send`".to_string(),
+                    self.span(),
+                ));
+            }
+            self.advance(); // consume 'to'
+            if !self.is_expression_start() {
+                return Err(Error::Parser(
+                    "Expected a channel after `to` in `send`".to_string(),
+                    self.span(),
+                ));
+            }
+            let channel = self.parse_expression()?;
+            Ok((value, channel))
+        })();
+        self.leave_nesting(1);
+        let (value, channel) = outcome?;
+        Ok(Some(Statement::Send { value, channel }))
+    }
+
     /// expect `<actual>` to be `<expected>`
     /// expect `<actual>` to `<expected>`
     fn parse_expect(&mut self) -> Result<Option<Statement>> {
@@ -4821,6 +4962,62 @@ impl Parser {
         Ok(expr)
     }
 
+    /// Whether the current position is `new channel`.
+    fn new_channel_ahead(&self) -> bool {
+        self.is_word_ahead(0, "new") && self.is_word_ahead(1, "channel")
+    }
+
+    /// Whether the current position is `receive from`.
+    fn receive_from_ahead(&self) -> bool {
+        self.is_word_ahead(0, "receive") && self.current_at(1) == Some(&TokenKind::From)
+    }
+
+    /// Parses `new channel` with an optional capacity in parentheses.
+    fn parse_new_channel(&mut self) -> Result<Expr> {
+        self.advance(); // consume 'new'
+        self.advance(); // consume 'channel'
+        let capacity = if self.current().map(|token| &token.kind) == Some(&TokenKind::LeftParen) {
+            self.advance();
+            self.enter_nesting()?;
+            let outcome = (|| -> Result<Option<Box<Expr>>> {
+                if self.current().map(|token| &token.kind) == Some(&TokenKind::RightParen) {
+                    return Err(Error::Parser(
+                        "Expected a capacity after `(` in `new channel`".to_string(),
+                        self.span(),
+                    ));
+                }
+                let expression = self.parse_expression()?;
+                Ok(Some(Box::new(expression)))
+            })();
+            self.leave_nesting(1);
+            let capacity = outcome?;
+            self.expect(&TokenKind::RightParen)?;
+            capacity
+        } else {
+            None
+        };
+        Ok(Expr::ChannelCreate { capacity })
+    }
+
+    /// Parses `receive from <channel>`.
+    fn parse_channel_receive(&mut self) -> Result<Expr> {
+        self.advance(); // consume 'receive'
+        self.advance(); // consume 'from'
+        if !self.is_expression_start() {
+            return Err(Error::Parser(
+                "Expected a channel after `receive from`".to_string(),
+                self.span(),
+            ));
+        }
+        self.enter_nesting()?;
+        let outcome = self.parse_unary();
+        self.leave_nesting(1);
+        let channel = outcome?;
+        Ok(Expr::ChannelReceive {
+            channel: Box::new(channel),
+        })
+    }
+
     fn parse_primary(&mut self) -> Result<Expr> {
         let token = self
             .current()
@@ -4850,6 +5047,18 @@ impl Parser {
             // rather than a valueless return followed by a separate assertion.
             TokenKind::Expect => self.parse_expect_expression(),
             TokenKind::Identifier(name) => {
+                // `new channel` is the native creation spelling. `new` stays an
+                // ordinary identifier elsewhere, and `channel` stays a module
+                // name, so an existing program using either word is untouched.
+                if name == "new" && self.new_channel_ahead() {
+                    return self.parse_new_channel();
+                }
+                // `receive from <channel>` is the native receive expression.
+                // `receive` stays an ordinary identifier unless followed by
+                // `from`, so a program may still bind or call a name `receive`.
+                if name == "receive" && self.receive_from_ahead() {
+                    return self.parse_channel_receive();
+                }
                 // `length of x` — SPEC.md § List Operations writes it as the
                 // length form, and it did not work: `of` is an ordinary
                 // identifier, so the line became a `set` that stopped at
@@ -5697,6 +5906,13 @@ pub fn describe_expr(expr: &Expr) -> String {
             describe_expr(expected)
         ),
         Expr::MightFail(inner) => format!("might fail {}", describe_expr(inner)),
+        Expr::ChannelCreate { capacity } => match capacity {
+            Some(capacity) => format!("new channel({})", describe_expr(capacity)),
+            None => "new channel".to_string(),
+        },
+        Expr::ChannelReceive { channel } => {
+            format!("receive from {}", describe_expr(channel))
+        }
     }
 }
 

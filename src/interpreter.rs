@@ -3311,6 +3311,23 @@ impl Vm {
                 }
                 Ok(Value::Nothing())
             }
+            Statement::Send { value, channel } => {
+                // The source reads `send <value> to <channel>`, so evaluate the
+                // value first and the channel second; operand side effects run
+                // in written order on both engines.
+                let payload = self.evaluate(value)?;
+                let handle = self.evaluate(channel)?;
+                self.check_channel_profile()?;
+                let holds_slot = self.holds_runnable_slot;
+                crate::channel::send(
+                    &self.channel_program,
+                    &[handle, payload],
+                    holds_slot,
+                    self.cancel_token.as_ref(),
+                )
+                .map_err(|failure| failure.into_error(self.span()))?;
+                Ok(Value::Nothing())
+            }
             Statement::Set { name, value } => {
                 if !self.try_fast_push_set(name, value)? {
                     let val = self.evaluate(value)?;
@@ -4172,6 +4189,27 @@ impl Vm {
                     }
                 }
             }
+            Expr::ChannelCreate { capacity } => {
+                let args = match capacity {
+                    Some(capacity) => vec![self.evaluate(capacity)?],
+                    None => Vec::new(),
+                };
+                self.check_channel_profile()?;
+                crate::channel::create(&self.channel_program, &args)
+                    .map_err(|failure| failure.into_error(self.span()))
+            }
+            Expr::ChannelReceive { channel } => {
+                let handle = self.evaluate(channel)?;
+                self.check_channel_profile()?;
+                let holds_slot = self.holds_runnable_slot;
+                crate::channel::receive(
+                    &self.channel_program,
+                    &[handle],
+                    holds_slot,
+                    self.cancel_token.as_ref(),
+                )
+                .map_err(|failure| failure.into_error(self.span()))
+            }
             Expr::Expect { actual, expected } => {
                 let a = self.evaluate(actual)?;
                 let e = self.evaluate(expected)?;
@@ -4786,6 +4824,15 @@ impl Vm {
                 self.span(),
             )),
         }
+    }
+
+    /// Refuses native channel syntax under a stdlib profile that withholds the
+    /// `channel` runtime module, matching the module-call path's message.
+    fn check_channel_profile(&self) -> Result<()> {
+        if let Some(message) = stdlib::profile_module_error(self.profile, crate::channel::MODULE) {
+            return Err(Error::Runtime(message, self.span()));
+        }
+        Ok(())
     }
 
     /// Dispatches `channel.create`, `channel.send`, `channel.receive` and

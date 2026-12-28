@@ -6288,6 +6288,24 @@ impl BytecodeVm {
                 )),
             };
         };
+        // Native channel syntax carries a receiver that cannot be spelled as
+        // an identifier, so it reaches the channel primitives directly even
+        // when the program declared a `channel` module of its own.
+        if spelled_object_name == crate::channel::NATIVE_SYNTAX_RECEIVER {
+            if let Some(message) =
+                crate::stdlib::profile_module_error(self.profile, crate::channel::MODULE)
+            {
+                return Err(Error::Runtime(message, self.span()));
+            }
+            // Native `send <value> to <channel>` compiles its operands in
+            // source order, so `args` is value-then-channel; the runtime
+            // primitive takes channel-then-value.
+            let mut args = args;
+            if method == "send" && args.len() == 2 {
+                args.swap(0, 1);
+            }
+            return self.call_channel_module(method, args, frame);
+        }
         // `this.method()` resolves on the receiver the enclosing method was
         // given, not on a module or object named `this`. The hidden binding a
         // method call puts beside `this` names that receiver's object type, so

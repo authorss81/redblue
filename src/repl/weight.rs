@@ -109,6 +109,10 @@ pub fn value_bytes(value: &Value) -> usize {
                     Statement::Say(expr) | Statement::Expr(expr) | Statement::Print(expr) => {
                         pending.push(Pending::Expression(expr));
                     }
+                    Statement::Send { value, channel } => {
+                        pending.push(Pending::Expression(channel));
+                        pending.push(Pending::Expression(value));
+                    }
                     Statement::Set { name, value } | Statement::Constant { name, value } => {
                         bytes += name.len();
                         pending.push(Pending::Expression(value));
@@ -314,6 +318,14 @@ pub fn value_bytes(value: &Value) -> usize {
                     Expr::FunctionLiteral { params, body } => {
                         bytes += params.iter().map(String::len).sum::<usize>();
                         pending.extend(body.iter().map(Pending::Statement));
+                    }
+                    Expr::ChannelCreate { capacity } => {
+                        if let Some(capacity) = capacity {
+                            pending.push(Pending::Expression(capacity));
+                        }
+                    }
+                    Expr::ChannelReceive { channel } => {
+                        pending.push(Pending::Expression(channel));
                     }
                     Expr::Expect { actual, expected } => {
                         pending.push(Pending::Expression(expected));

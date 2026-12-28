@@ -252,6 +252,10 @@ impl Linter {
             Statement::Say(expr) | Statement::Print(expr) => {
                 self.analyze_expr(expr);
             }
+            Statement::Send { value, channel } => {
+                self.analyze_expr(value);
+                self.analyze_expr(channel);
+            }
             Statement::If {
                 condition,
                 then_branch,
@@ -477,6 +481,12 @@ impl Linter {
                     self.analyze_expr(value);
                 }
             }
+            Expr::ChannelCreate { capacity } => {
+                if let Some(capacity) = capacity {
+                    self.analyze_expr(capacity);
+                }
+            }
+            Expr::ChannelReceive { channel } => self.analyze_expr(channel),
             Expr::Expect { actual, expected } => {
                 self.analyze_expr(actual);
                 self.analyze_expr(expected);

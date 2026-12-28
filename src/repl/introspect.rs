@@ -434,6 +434,7 @@ pub fn expression_of_for<'a>(
 fn statement_keyword(statement: &Statement) -> &'static str {
     match statement {
         Statement::Say(_) => "say",
+        Statement::Send { .. } => "send",
         Statement::Expr(_) => "an expression",
         Statement::Print(_) => "print",
         Statement::Set { .. } => "set",
@@ -616,6 +617,12 @@ fn push_expression<'a>(
             }
         }
         Expr::FunctionLiteral { body, .. } => pending.push(Pending::Body(body)),
+        Expr::ChannelCreate { capacity } => {
+            if let Some(capacity) = capacity {
+                pending.push(Pending::Expr(capacity));
+            }
+        }
+        Expr::ChannelReceive { channel } => pending.push(Pending::Expr(channel)),
         Expr::Expect { actual, expected } => {
             pending.push(Pending::Expr(expected));
             pending.push(Pending::Expr(actual));
@@ -643,6 +650,10 @@ fn push_body<'a>(body: &'a [Stmt], _calls: &mut Vec<Call>, pending: &mut Vec<Pen
         match &stmt.statement {
             Statement::Say(expr) | Statement::Print(expr) | Statement::Expr(expr) => {
                 pending.push(Pending::Expr(expr))
+            }
+            Statement::Send { value, channel } => {
+                pending.push(Pending::Expr(channel));
+                pending.push(Pending::Expr(value));
             }
             Statement::Set { value, .. }
             | Statement::Constant { value, .. }

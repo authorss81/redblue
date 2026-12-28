@@ -573,6 +573,18 @@ impl Compiler {
                 self.expr(expr, code, blocks, depth, line)?;
                 emit(code, Opcode::Print, 0, 0, line);
             }
+            Statement::Send { value, channel } => {
+                // `send <value> to <channel>` evaluates its value before its
+                // channel; the bytecode VM swaps the `$channel.send` operands
+                // back to the handle-then-value order of the runtime primitive.
+                self.expr(value, code, blocks, depth, line)?;
+                self.expr(channel, code, blocks, depth, line)?;
+                let name = self.text(&format!("{}.send", crate::channel::NATIVE_SYNTAX_RECEIVER));
+                emit(code, Opcode::CallMethod, name, 2, line);
+                if !reads_value {
+                    emit(code, Opcode::Pop, 0, 0, line);
+                }
+            }
             Statement::Expr(expr) => {
                 self.expr(expr, code, blocks, depth, line)?;
                 // A block whose value nobody reads is a statement, and a
@@ -1300,6 +1312,27 @@ impl Compiler {
                     self.expr(value, code, blocks, depth, line)?;
                 }
                 emit(code, Opcode::BuildRecord, fields.len() as u32, 0, line);
+            }
+            Expr::ChannelCreate { capacity } => {
+                let arity = if let Some(capacity) = capacity {
+                    self.expr(capacity, code, blocks, depth, line)?;
+                    1
+                } else {
+                    0
+                };
+                let name = self.text(&format!(
+                    "{}.create",
+                    crate::channel::NATIVE_SYNTAX_RECEIVER
+                ));
+                emit(code, Opcode::CallMethod, name, arity, line);
+            }
+            Expr::ChannelReceive { channel } => {
+                self.expr(channel, code, blocks, depth, line)?;
+                let name = self.text(&format!(
+                    "{}.receive",
+                    crate::channel::NATIVE_SYNTAX_RECEIVER
+                ));
+                emit(code, Opcode::CallMethod, name, 1, line);
             }
             Expr::Expect { actual, expected } => {
                 self.expr(actual, code, blocks, depth, line)?;
