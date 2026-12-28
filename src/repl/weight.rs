@@ -172,6 +172,11 @@ pub fn value_bytes(value: &Value) -> usize {
                         variable,
                         iterable,
                         body,
+                    }
+                    | Statement::ParallelForEach {
+                        variable,
+                        iterable,
+                        body,
                     } => {
                         bytes += variable.len();
                         pending.push(Pending::Expression(iterable));
