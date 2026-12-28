@@ -876,6 +876,16 @@ impl Analyzer {
             Statement::Send { value, channel } => {
                 self.analyze_expr(value, &span);
                 self.analyze_expr(channel, &span);
+                // Unlike `break`/`return`, a `send` is forbidden anywhere
+                // lexically inside a parallel body, including inside a nested
+                // callable declared there: the channel handle is shared state
+                // that must not escape a worker.
+                if !self.parallel_barriers.is_empty() {
+                    self.add_error(
+                        "parallel for each cannot send to a channel; keep the loop pure",
+                        span,
+                    );
+                }
             }
             Statement::Set { name, value } => {
                 self.analyze_expr(value, &span);

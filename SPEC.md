@@ -544,7 +544,9 @@ The word `parallel` is contextual: it starts this loop only when `for` follows
 on the same line, and remains an ordinary identifier everywhere else. The loop
 draws from a list just like `for each ... in`, rejects the numeric range form,
 and refuses in the analyzer any assignment to a variable or object field
-declared outside the loop body, so shared state cannot escape a worker.
+declared outside the loop body and any `send` statement in the body (including
+one inside a callable declared within the body), so shared state and channels
+cannot escape a worker.
 
 Every iteration runs on an isolated copy of the surrounding VM, and per-item
 output, mapped values and the first worker failure are merged in item order
@@ -555,10 +557,26 @@ written as module calls: `parallel.map(items, f)` returns a list in input order,
 the statement form's functional spelling. Chunk partials and per-item outcomes
 are always combined in deterministic item order regardless of which worker ran
 which chunk; for parallel chunk folding to be independent of grouping, the
-reducer should be associative (lists up to 64 items are reduced at per-item
-granularity). All three use a bounded number of worker threads and reject
-non-list inputs, wrong callback arities, and lists longer than the VM's
-iteration limit.
+reducer should be associative. Lists up to 64 items are reduced at per-item
+granularity and match sequential left folding; longer lists are folded per
+chunk (each chunk left-folds its items in item order, and the chunk partials are
+left-folded in chunk order). All three use a bounded number of worker threads
+and reject non-list inputs, wrong callback arities, and lists longer than the
+VM's iteration limit.
+
+Collection workers account for steps and output deterministically without
+dividing either program budget by the chunk count. Every chunk may draw on the
+full remaining program step budget, so a single heavy item never fails just
+because the list produced many chunks; workers charge private step counters and
+the ordered merge charges each item's steps in item order, enforcing the
+program-wide `max_steps` total as the sole admission point (an item that pushes
+the program past the budget fails with `Step budget of N reached before the
+program finished`). Likewise each chunk buffers privately only up to the
+program's `MAX_OUTPUT_BYTES` limit, and the ordered merge is the sole admission
+point for the program-wide output total, refusing any line past the cap with
+the program's `Output past the limit` error. A small parallel collection whose
+merged output is under the program cap therefore never fails because of how
+many chunks it was split into.
 
 ### For Loop (Range)
 

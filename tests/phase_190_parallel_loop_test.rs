@@ -247,6 +247,57 @@ end
 }
 
 #[test]
+fn edge_parallel_send_is_rejected_inside_parallel_body() {
+    let source = r#"
+set c to new channel
+parallel for each x in [1, 2, 3]
+    send x to c
+end
+"#;
+    let program = parse(source).expect("source should parse before analysis");
+    let error = redblue::analyzer::analyze(&program)
+        .expect_err("the analyzer must refuse channel send inside parallel for each")
+        .to_string();
+    assert!(
+        error.contains("parallel for each cannot send to a channel"),
+        "unexpected analyzer error: {error}"
+    );
+    let allowed = r#"
+set c to new channel
+parallel for each x in [1, 2, 3]
+    say to_text(x)
+end
+send 7 to c
+say receive from c
+"#;
+    assert_eq!(both_output(allowed), vec!["1", "2", "3", "7"]);
+}
+
+#[test]
+fn edge_parallel_send_in_nested_callable_is_rejected() {
+    let source = r#"
+set c to new channel
+parallel for each x in [1, 2, 3]
+    set leak to to ()
+        send 1 to c
+        give back 1
+    end
+    say to_text(leak())
+end
+"#;
+    let program = parse(source).expect("source should parse before analysis");
+    let error = redblue::analyzer::analyze(&program)
+        .expect_err(
+            "the analyzer must refuse channel send inside a callable nested in a parallel body",
+        )
+        .to_string();
+    assert!(
+        error.contains("parallel for each cannot send to a channel"),
+        "unexpected analyzer error: {error}"
+    );
+}
+
+#[test]
 fn edge_parallel_called_mutation_stays_isolated() {
     let source = r#"
 set total to 0
@@ -631,6 +682,11 @@ set noisy to to (x)
     if x is 1 then
         try
             say line
+            say line
+            say line
+            say line
+            say line
+            give back "unreached"
         catch error of Limit
             give back "caught"
         end
@@ -638,10 +694,6 @@ set noisy to to (x)
     say "item " + to_text(x)
     give back "ok"
 end
-say line
-say line
-say line
-say line
 set values to parallel.map([1, 2, 3], noisy)
 say to_text(length(values))
 say to_text(values[0])
@@ -674,12 +726,12 @@ say to_text(values[2])
             output[..4]
                 .iter()
                 .all(|line| line.len() == 1_000_000 && line.bytes().all(|byte| byte == b'x')),
-            "the parent's four committed lines must be retained before any worker output"
+            "the worker's four retained lines must be merged in item order"
         );
         assert_eq!(
             &output[4..],
             expected_tail.as_slice(),
-            "item 1 must catch its local limit while items 2 and 3 succeed in item order"
+            "item 1 must catch its private-buffer limit while items 2 and 3 succeed in item order"
         );
         let bytes: usize = output.iter().map(|line| line.len() + 1).sum();
         assert!(
@@ -822,14 +874,18 @@ say to_text(total)
 
 #[test]
 fn edge_parallel_output_aggregate_cap_bounds_every_chunk() {
+    // Five one-item chunks each buffer their 838,860-byte line (+ newline)
+    // privately under the 4 MiB program cap. The ordered merge is the sole
+    // admission point for the total: the first four lines fit (3,355,444
+    // bytes) and the fifth would exceed MAX_OUTPUT_BYTES by one byte, so the
+    // merge deterministically keeps the first four lines and refuses the fifth.
     let source = r#"
-set line to text.pad("x", 1000000, "x")
-set big to line + line
+set line to text.pad("x", 838860, "x")
 set noisy to to (x)
-    say big
+    say line
     give back x
 end
-set values to parallel.map([1, 2, 3], noisy)
+set values to parallel.map([1, 2, 3, 4, 5], noisy)
 "#;
     let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(source);
     let walked_error = walked.expect_err("walker must refuse aggregate output past the limit");
@@ -845,11 +901,11 @@ set values to parallel.map([1, 2, 3], noisy)
     );
     assert_eq!(
         walked_output.len(),
-        2,
-        "the ordered merge must admit exactly the first two 2 MB lines before the third trips the cap"
+        4,
+        "the ordered merge must admit the first four lines before the fifth exceeds the program cap"
     );
     for line in &walked_output {
-        assert_eq!(line.len(), 2_000_000);
+        assert_eq!(line.len(), 838_860);
         assert!(line.bytes().all(|byte| byte == b'x'));
     }
     let expected_error = error_message(&walked_error).to_string();
@@ -871,12 +927,12 @@ set values to parallel.map([1, 2, 3], noisy)
         );
         assert_eq!(
             walked_output.len(),
-            2,
+            4,
             "walker merged output must be deterministic on run {run}"
         );
         assert_eq!(
             vmmed_output.len(),
-            2,
+            4,
             "bytecode merged output must be deterministic on run {run}"
         );
         for output in [&walked_output, &vmmed_output] {
@@ -888,10 +944,76 @@ set values to parallel.map([1, 2, 3], noisy)
             assert!(
                 output
                     .iter()
-                    .all(|line| line.len() == 2_000_000 && line.bytes().all(|byte| byte == b'x')),
-                "merged output must contain only the first two 2 MB lines on run {run}"
+                    .all(|line| line.len() == 838_860 && line.bytes().all(|byte| byte == b'x')),
+                "merged output must contain only the first four chunk lines on run {run}"
             );
         }
+    }
+}
+
+#[test]
+fn edge_parallel_reduce_output_cap_is_enforced_at_ordered_merge() {
+    // parallel.reduce over five items plans five one-item chunks. With a start
+    // value only chunk 0 calls the reducer in a worker (producing its line);
+    // every later chunk's single item becomes its partial without invoking the
+    // reducer, so the remaining lines come from the parent's ordered partial
+    // fold. All five reducer lines are admitted through the ordered merge,
+    // which deterministically keeps the first four (3,355,444 bytes) and
+    // refuses the fifth past MAX_OUTPUT_BYTES on both engines.
+    let source = r#"
+set line to text.pad("x", 838860, "x")
+to noisy(total, x)
+    say line
+    give back total + x
+end
+set value to parallel.reduce([1, 2, 3, 4, 5], noisy, 0)
+say to_text(value)
+"#;
+    let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(source);
+    let walked_error = walked.expect_err("walker must refuse reduce output past the limit");
+    let vmmed_error = vmmed.expect_err("bytecode VM must refuse reduce output past the limit");
+    assert_eq!(error_message(&walked_error), error_message(&vmmed_error));
+    assert!(
+        walked_error.contains("Output past the limit"),
+        "unexpected error: {walked_error}"
+    );
+    assert_eq!(
+        walked_output, vmmed_output,
+        "both engines must agree on the ordered merged reduce output prefix"
+    );
+    assert_eq!(
+        walked_output.len(),
+        4,
+        "the first four reducer lines fit the program cap at the ordered merge before the fifth is refused"
+    );
+    for line in &walked_output {
+        assert_eq!(line.len(), 838_860);
+        assert!(line.bytes().all(|byte| byte == b'x'));
+    }
+    let expected_error = error_message(&walked_error).to_string();
+    for run in 0..3 {
+        let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(source);
+        let walked_error =
+            walked.expect_err("walker must refuse reduce output past the limit on every run");
+        let vmmed_error =
+            vmmed.expect_err("bytecode VM must refuse reduce output past the limit on every run");
+        assert_eq!(
+            error_message(&walked_error),
+            expected_error,
+            "reduce output refusal must be deterministic on run {run}"
+        );
+        assert_eq!(
+            error_message(&vmmed_error),
+            expected_error,
+            "bytecode reduce output refusal must be deterministic on run {run}"
+        );
+        assert_eq!(walked_output.len(), 4);
+        assert_eq!(vmmed_output.len(), 4);
+        let bytes: usize = walked_output.iter().map(|line| line.len() + 1).sum();
+        assert!(
+            bytes <= redblue::wasm::MAX_OUTPUT_BYTES,
+            "merged reduce output must stay under the program limit, got {bytes} bytes"
+        );
     }
 }
 
@@ -1048,7 +1170,139 @@ set values to parallel.map([{}], work)
         "a later item in a chunk must inherit the chunk's consumed step count, not reset it; ran {walker_count} items"
     );
     assert!(
-        walker_count <= 12,
-        "chunks must share a deterministic partition of the 12-step budget instead of each spending it; ran {walker_count} items"
+        walker_count <= 64 * 6,
+        "each of the 64 chunks may spend the full 12-step budget, and each item costs at least two steps, so no chunk may run all 10 items; ran {walker_count} items"
     );
+}
+
+#[test]
+fn edge_parallel_small_list_item_output_below_program_cap_succeeds() {
+    // A single item may print most of the program output cap even though the
+    // 3-item list is split into three one-item chunks. The merged output is
+    // 2,000,008 bytes, well under MAX_OUTPUT_BYTES, so parallel.map must
+    // succeed with the same ordered output on both engines; the old 1/N
+    // per-chunk output partition would have refused item 1's second line.
+    let source = r#"
+set line to text.pad("x", 1000000, "x")
+set noisy to to (x)
+    if x is 1 then
+        say line
+        say line
+    else
+        say to_text(x)
+    end
+    give back x
+end
+set values to parallel.map([1, 2, 3], noisy)
+say to_text(length(values))
+"#;
+    let output = both_output(source);
+    assert_eq!(
+        output.len(),
+        5,
+        "expected two big lines, two short lines, and the mapped length, got {} lines",
+        output.len()
+    );
+    assert!(output[..2]
+        .iter()
+        .all(|line| line.len() == 1_000_000 && line.bytes().all(|byte| byte == b'x')));
+    assert_eq!(&output[2..], &["2", "3", "3"]);
+    let bytes: usize = output.iter().map(|line| line.len() + 1).sum();
+    assert!(
+        bytes <= redblue::wasm::MAX_OUTPUT_BYTES,
+        "merged output must stay under the program cap, got {bytes} bytes"
+    );
+}
+
+#[test]
+fn edge_parallel_heavy_item_fits_program_step_budget() {
+    // The first item alone spends more than max_steps / chunk_count but the
+    // whole program fits inside max_steps, so the parallel loop must not refuse
+    // it with a 1/N per-chunk step partition.
+    let map_source = r#"
+set work to to (x)
+    if x is 1 then
+        set n to 0
+        repeat 2000 times
+            set n to n + 1
+        end
+    end
+    give back x
+end
+set values to parallel.map([1, 2, 3], work)
+say to_text(values[0])
+say to_text(values[1])
+say to_text(values[2])
+"#;
+    let map_result = both_with_limits(map_source, 100_000, 10_000);
+    assert_eq!(
+        map_result.0,
+        (
+            Ok(()),
+            vec!["1".to_string(), "2".to_string(), "3".to_string()]
+        )
+    );
+    assert_eq!(map_result.1, map_result.0);
+
+    let reduce_source = r#"
+set add to to (a, b)
+    if b is 1 then
+        set n to 0
+        repeat 2000 times
+            set n to n + 1
+        end
+    end
+    give back a + b
+end
+set value to parallel.reduce([1, 2, 3], add, 0)
+say to_text(value)
+"#;
+    let reduce_result = both_with_limits(reduce_source, 100_000, 10_000);
+    assert_eq!(reduce_result.0, (Ok(()), vec!["6".to_string()]));
+    assert_eq!(reduce_result.1, reduce_result.0);
+}
+
+#[test]
+fn edge_parallel_reduce_at_most_64_items_matches_left_fold() {
+    let items: Vec<String> = (1..=64).map(|number| number.to_string()).collect();
+    let source = format!(
+        r#"
+set subtract to to (a, b) give back a - b end
+say to_text(parallel.reduce([{}], subtract))
+say to_text(parallel.reduce([{}], subtract, 1000))
+"#,
+        items.join(", "),
+        items.join(", ")
+    );
+    assert_eq!(both_output(&source), vec!["-2078", "-1080"]);
+}
+
+#[test]
+fn edge_parallel_reduce_over_64_items_folds_chunks_deterministically() {
+    let items: Vec<String> = (1..=70).map(|number| number.to_string()).collect();
+    let source = format!(
+        r#"
+set subtract to to (a, b) give back a - b end
+say to_text(parallel.reduce([{}], subtract))
+say to_text(parallel.reduce([{}], subtract, 0))
+say to_text(parallel.reduce([{}], subtract, 1000))
+"#,
+        items.join(", "),
+        items.join(", "),
+        items.join(", ")
+    );
+    // planned_chunks(70) makes six two-item chunks followed by 58 one-item
+    // chunks. Each chunk folds left in item order and the partials fold left
+    // in chunk order, so non-associative subtraction pins the documented
+    // chunk-fold result (-2403, -2405, -1405) rather than sequential left
+    // folding (-2483, -2483, -1483).
+    let expected = vec!["-2403", "-2405", "-1405"];
+    assert_eq!(both_output(&source), expected);
+    for _ in 0..3 {
+        assert_eq!(
+            both_output(&source),
+            expected,
+            "chunk-folded reduce output must not depend on scheduling"
+        );
+    }
 }

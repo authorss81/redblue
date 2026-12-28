@@ -717,6 +717,18 @@ pub struct Vm {
     /// depend on how its earlier lines divided the limit, which is not a
     /// property anyone can rely on or write a test against.
     output_full: bool,
+    /// Ordered output admission for the parallel collection chunk this VM is
+    /// executing, when it is a collection worker.
+    output_gate: Option<crate::parallel::OutputGateHandle>,
+    /// Shared speculative step budget of the collection hierarchy this VM
+    /// belongs to, so nested collection loops reuse one aggregate work cap.
+    collection_work: Option<Arc<crate::parallel::CollectionWorkBudget>>,
+    /// The aggregate speculative work cap this VM's own statements charge when
+    /// it is a speculative collection chunk worker.
+    speculative_work: Option<Arc<crate::parallel::CollectionWorkBudget>>,
+    /// Whether this VM executes a worker of a `parallel` collection pipeline.
+    /// A collection worker cannot use channels even through an outer helper.
+    parallel_collection_worker: bool,
     /// Whether [`Vm::run`] prints the buffered `say` lines. On by default, as it
     /// is for the bytecode VM; a worker VM turns it off so its lines are only
     /// replayed by the joiner that merges them.
@@ -961,6 +973,26 @@ struct FiberSnapshot {
     /// was made. Carrying it both ways keeps every fiber inside the same
     /// `max_steps` budget as the program that spawned it.
     steps: usize,
+}
+
+/// Ordered merge accounting for a parallel collection call.
+struct CollectionMergeState {
+    span: Span,
+    max_steps: usize,
+    limit: usize,
+    start_steps: usize,
+    accepted_steps: usize,
+    remaining_steps: usize,
+    first_cancelled_error: Option<Error>,
+}
+
+/// Shared context for deterministic replay of an incomplete chunk.
+struct CollectionReplayContext {
+    max_steps: usize,
+    child_depth: usize,
+    gate: Arc<crate::parallel::ChunkOutputGate>,
+    work_budget: Arc<crate::parallel::CollectionWorkBudget>,
+    scope_cancel: Arc<crate::channel::CancelToken>,
 }
 
 /// A command sent from the joiner to a suspended fiber.
@@ -1313,6 +1345,10 @@ impl Vm {
             output: Vec::new(),
             output_bytes: 0,
             output_full: false,
+            output_gate: None,
+            collection_work: None,
+            speculative_work: None,
+            parallel_collection_worker: false,
             echo: true,
             break_statements: 0,
             skip_statements: 0,
@@ -1392,6 +1428,10 @@ impl Vm {
         forked.channel_program = std::sync::Arc::clone(&self.channel_program);
         forked.shared_steps = None;
         forked.cancel_token = None;
+        forked.output_gate = None;
+        forked.collection_work = None;
+        forked.speculative_work = None;
+        forked.parallel_collection_worker = false;
         // A fork runs on the calling thread, which still owns the program's
         // runnable slot. Parallel children override this to `true` for the
         // fresh slot reserved for them; fiber workers inherit the logical slot
@@ -1673,6 +1713,14 @@ impl Vm {
                 self.span(),
             ));
         }
+        if let Some(work) = self.speculative_work.as_ref() {
+            if !work.charge() {
+                return Err(Error::Limit(
+                    crate::parallel::step_budget_message(self.max_steps),
+                    self.span(),
+                ));
+            }
+        }
         self.steps += 1;
         Ok(())
     }
@@ -1830,6 +1878,17 @@ impl Vm {
     fn charge_output(&mut self, line: &str) -> Result<()> {
         let limit = crate::wasm::MAX_OUTPUT_BYTES;
         let needed = line.len().saturating_add(1);
+        if let Some(handle) = self.output_gate.as_ref() {
+            if self.output_full || !handle.gate.charge(handle.slot, needed) {
+                self.output_full = true;
+                return Err(Error::Limit(
+                    crate::fiber::output_limit_message(limit),
+                    self.span(),
+                ));
+            }
+            self.output_bytes = self.output_bytes.saturating_add(needed);
+            return Ok(());
+        }
         if !crate::parallel::charge_output_budget(
             &mut self.output_bytes,
             &mut self.output_full,
@@ -1842,6 +1901,37 @@ impl Vm {
             ));
         }
         Ok(())
+    }
+
+    /// Refuses channel operations from a parallel collection worker even when
+    /// they are reached through a helper declared outside the loop body.
+    fn check_collection_channel_barrier(&self) -> Result<()> {
+        if self.parallel_collection_worker {
+            return Err(Error::Runtime(
+                "parallel for each cannot send to a channel or use channel operations inside a worker; keep the loop pure"
+                    .to_string(),
+                self.span(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the program-wide speculative collection work budget, creating
+    /// it lazily with the remaining program step budget as its aggregate cap.
+    ///
+    /// Nested collections and forked workers inherit the same budget, so
+    /// speculative chunk work across concurrency and nesting shares one bound
+    /// instead of multiplying at every level.
+    fn ensure_collection_work(
+        &mut self,
+        remaining_steps: usize,
+    ) -> Arc<crate::parallel::CollectionWorkBudget> {
+        if let Some(budget) = &self.collection_work {
+            return Arc::clone(budget);
+        }
+        let budget = crate::parallel::CollectionWorkBudget::new(remaining_steps);
+        self.collection_work = Some(Arc::clone(&budget));
+        budget
     }
 
     /// How many `break` and `skip` statements this VM has evaluated, as
@@ -3321,6 +3411,7 @@ impl Vm {
                 let payload = self.evaluate(value)?;
                 let handle = self.evaluate(channel)?;
                 self.check_channel_profile()?;
+                self.check_collection_channel_barrier()?;
                 let holds_slot = self.holds_runnable_slot;
                 crate::channel::send(
                     &self.channel_program,
@@ -4209,12 +4300,14 @@ impl Vm {
                     None => Vec::new(),
                 };
                 self.check_channel_profile()?;
+                self.check_collection_channel_barrier()?;
                 crate::channel::create(&self.channel_program, &args)
                     .map_err(|failure| failure.into_error(self.span()))
             }
             Expr::ChannelReceive { channel } => {
                 let handle = self.evaluate(channel)?;
                 self.check_channel_profile()?;
+                self.check_collection_channel_barrier()?;
                 let holds_slot = self.holds_runnable_slot;
                 crate::channel::receive(
                     &self.channel_program,
@@ -4852,6 +4945,7 @@ impl Vm {
     /// Dispatches `channel.create`, `channel.send`, `channel.receive` and
     /// `channel.close` against this program's shared channel table.
     fn call_channel_module(&mut self, method: &str, args: Vec<Value>) -> Result<Value> {
+        self.check_collection_channel_barrier()?;
         let holds_slot = self.holds_runnable_slot;
         let outcome = match method {
             "create" => crate::channel::create(&self.channel_program, &args),
@@ -4896,6 +4990,110 @@ impl Vm {
     /// phase-169 work-stealing scheduler. Every item runs on a freshly forked,
     /// isolated VM and the ordered merge makes output, results and the first
     /// failing item deterministic regardless of which worker stole which chunk.
+    /// Charges one item outcome's steps and output in deterministic item order,
+    /// returning a step-budget or output-limit failure when that item cannot be
+    /// admitted. Runtime errors from the item itself are returned by the caller
+    /// after its output has been admitted.
+    fn admit_collection_result(
+        &mut self,
+        state: &mut CollectionMergeState,
+        output: Vec<String>,
+        result: &std::result::Result<Value, Error>,
+        used_steps: usize,
+    ) -> Result<()> {
+        let step_failed = used_steps > state.remaining_steps
+            || result
+                .as_ref()
+                .err()
+                .is_some_and(|error| crate::parallel::is_step_budget_error(error, state.max_steps));
+        if step_failed {
+            let unused = state.remaining_steps;
+            state.remaining_steps = 0;
+            self.steps = self.steps.max(state.max_steps);
+            if let Some(shared) = &self.shared_steps {
+                crate::parallel::advance_shared_steps(shared, unused, state.max_steps);
+            }
+        } else {
+            state.remaining_steps -= used_steps;
+            state.accepted_steps = state.accepted_steps.saturating_add(used_steps);
+            self.steps = self.steps.max(
+                state
+                    .start_steps
+                    .saturating_add(state.accepted_steps)
+                    .min(state.max_steps),
+            );
+            if let Some(shared) = &self.shared_steps {
+                crate::parallel::advance_shared_steps(shared, used_steps, state.max_steps);
+            }
+        }
+        for line in output {
+            let needed = line.len().saturating_add(1);
+            if self.output_full || self.output_bytes.saturating_add(needed) > state.limit {
+                self.output_full = true;
+                return Err(Error::Limit(
+                    crate::fiber::output_limit_message(state.limit),
+                    state.span,
+                ));
+            }
+            self.output_bytes += needed;
+            self.output.push(line);
+        }
+        if step_failed {
+            return Err(Error::Limit(
+                crate::parallel::step_budget_message(state.max_steps),
+                state.span,
+            ));
+        }
+        if let Err(error) = result {
+            if crate::parallel::is_output_limit_error(error, state.limit) {
+                self.output_full = true;
+                return Err(Error::Limit(
+                    crate::fiber::output_limit_message(state.limit),
+                    state.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs one item deterministically during ordered replay of an incomplete
+    /// chunk, charging output through the chunk's ordered gate slot.
+    fn replay_collection_item(
+        &self,
+        ctx: &CollectionReplayContext,
+        state: &CollectionMergeState,
+        slot: usize,
+        function: &FunctionValue,
+        args: &[Value],
+    ) -> (std::result::Result<Value, Error>, bool, usize, Vec<String>) {
+        let deterministic_steps = state
+            .start_steps
+            .saturating_add(state.accepted_steps)
+            .min(state.max_steps);
+        let mut worker = self.fork_for_parallel_worker();
+        worker.max_call_depth = ctx.child_depth;
+        worker.max_steps = ctx.max_steps;
+        worker.steps = deterministic_steps;
+        worker.shared_steps = None;
+        worker.cancel_token = Some(Arc::clone(&ctx.scope_cancel));
+        worker.output_gate = Some(crate::parallel::OutputGateHandle {
+            gate: Arc::clone(&ctx.gate),
+            slot,
+        });
+        worker.speculative_work = None;
+        worker.collection_work = Some(Arc::clone(&ctx.work_budget));
+        worker.parallel_collection_worker = true;
+        let outcome = worker.call_user_function(&function.name, function, args);
+        let used_steps = worker.steps.saturating_sub(deterministic_steps);
+        let cancelled = crate::channel::take_cancellation(&outcome);
+        let output = worker.take_output();
+        (outcome, cancelled, used_steps, output)
+    }
+
+    /// Runs `parallel.for_each`, `parallel.map` and `parallel.reduce` over the
+    /// phase-169 work-stealing scheduler. Every item runs on a freshly forked,
+    /// isolated VM and the ordered merge makes output, results and the first
+    /// failing item deterministic regardless of which worker stole which chunk.
     fn run_parallel_collection(&mut self, method: &str, args: Vec<Value>) -> Result<Value> {
         let span = self.span();
         let call = crate::parallel::parse_collection_call(method, &args)
@@ -4923,6 +5121,8 @@ impl Vm {
         let (chunks, workers, reservation) =
             crate::parallel::plan_collection(len, &self.channel_program)
                 .map_err(|message| Error::Limit(message, span))?;
+        let chunk_ranges = chunks.clone();
+        let chunk_count = chunk_ranges.len();
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
         let start_steps = self
             .shared_steps
@@ -4932,29 +5132,105 @@ impl Vm {
             .max(self.steps);
         let max_steps = self.max_steps;
         let (_, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let remaining_step_budget = max_steps.saturating_sub(start_steps);
+        let work_budget = self.ensure_collection_work(remaining_step_budget);
+        let gate = match &self.output_gate {
+            Some(parent) => crate::parallel::ChunkOutputGate::child(
+                Arc::clone(&parent.gate),
+                parent.slot,
+                chunk_count,
+            ),
+            None => crate::parallel::ChunkOutputGate::root(
+                self.output_bytes,
+                self.output_full,
+                chunk_count,
+                limit,
+            ),
+        };
         let function = call.function;
         let items = call.items;
-        let limit = crate::wasm::MAX_OUTPUT_BYTES;
-        let chunk_count = chunks.len();
-        let remaining_step_budget = max_steps.saturating_sub(start_steps);
-        let mut tasks: Vec<Box<dyn FnOnce() -> Vec<crate::parallel::ItemOutcome> + Send>> =
-            Vec::with_capacity(chunks.len());
-        for (chunk_index, range) in chunks.into_iter().enumerate() {
+        let mut state = CollectionMergeState {
+            span,
+            max_steps,
+            limit,
+            start_steps,
+            accepted_steps: 0,
+            remaining_steps: remaining_step_budget,
+            first_cancelled_error: None,
+        };
+        let replay = CollectionReplayContext {
+            max_steps,
+            child_depth,
+            gate: Arc::clone(&gate),
+            work_budget: Arc::clone(&work_budget),
+            scope_cancel: Arc::clone(&scope_cancel),
+        };
+        if work_budget.is_exhausted() {
+            let mut values = Vec::with_capacity(len);
+            'sequential: for (chunk_index, range) in chunk_ranges.iter().enumerate() {
+                for item_index in range.clone() {
+                    let item = items[item_index].clone();
+                    let (outcome, cancelled, used_steps, output) = self.replay_collection_item(
+                        &replay,
+                        &state,
+                        chunk_index,
+                        &function,
+                        &[item],
+                    );
+                    self.admit_collection_result(&mut state, output, &outcome, used_steps)?;
+                    match outcome {
+                        Ok(value) => values.push(value),
+                        Err(error) if cancelled => {
+                            if state.first_cancelled_error.is_none() {
+                                state.first_cancelled_error = Some(error);
+                            }
+                            break 'sequential;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                gate.finish(chunk_index);
+            }
+            drop(reservation);
+            if let Some(error) = state.first_cancelled_error {
+                crate::channel::record_cancellation(&error);
+                return Err(error);
+            }
+            return Ok(if method == "map" {
+                Value::list(values)
+            } else {
+                Value::Nothing()
+            });
+        }
+        let mut tasks: Vec<Box<dyn FnOnce() -> crate::parallel::ChunkOutcome + Send>> =
+            Vec::with_capacity(chunk_count);
+        for (chunk_index, range) in chunk_ranges.iter().enumerate() {
             let chunk_allowance = crate::parallel::planned_chunk_step_allowance(
                 remaining_step_budget,
                 chunk_index,
                 chunk_count,
             );
             let chunk_step_start = max_steps.saturating_sub(chunk_allowance);
-            let base = self.fork_for_parallel_worker();
-            let base_output_bytes = base.output_bytes;
-            let base_output_full = base.output_full;
+            let mut base = self.fork_for_parallel_worker();
+            base.max_call_depth = child_depth;
+            base.max_steps = max_steps;
+            base.shared_steps = None;
+            base.output_gate = Some(crate::parallel::OutputGateHandle {
+                gate: Arc::clone(&gate),
+                slot: chunk_index,
+            });
+            base.collection_work = Some(Arc::clone(&work_budget));
+            base.speculative_work = None;
+            base.parallel_collection_worker = true;
             let function = function.clone();
-            let chunk_items: Vec<Value> = items[range].to_vec();
+            let chunk_items: Vec<Value> = items[range.clone()].to_vec();
             let scope_cancel = Arc::clone(&scope_cancel);
+            let work_budget = Arc::clone(&work_budget);
+            let gate = Arc::clone(&gate);
             tasks.push(Box::new(move || {
                 let mut outcomes = Vec::with_capacity(chunk_items.len());
-                let mut buffered_bytes = base_output_bytes;
+                let mut chunk_output_bytes = 0usize;
                 let mut chunk_consumed = 0usize;
                 for item in chunk_items {
                     let item_start = crate::parallel::next_chunk_step_start(
@@ -4962,21 +5238,46 @@ impl Vm {
                         chunk_consumed,
                         max_steps,
                     );
+                    if item_start >= max_steps {
+                        return crate::parallel::ChunkOutcome {
+                            outcomes: Vec::new(),
+                            incomplete: true,
+                            output_bytes: chunk_output_bytes,
+                        };
+                    }
                     let mut worker = base.fork_for_parallel_worker();
                     worker.max_call_depth = child_depth;
                     worker.steps = item_start;
                     worker.max_steps = max_steps;
                     worker.shared_steps = None;
                     worker.cancel_token = Some(Arc::clone(&scope_cancel));
-                    worker.output_bytes = buffered_bytes;
-                    worker.output_full = base_output_full;
+                    worker.output_gate = Some(crate::parallel::OutputGateHandle {
+                        gate: Arc::clone(&gate),
+                        slot: chunk_index,
+                    });
+                    worker.speculative_work = Some(Arc::clone(&work_budget));
+                    worker.collection_work = Some(Arc::clone(&work_budget));
+                    worker.parallel_collection_worker = true;
                     let outcome = worker.call_user_function(&function.name, &function, &[item]);
                     let used_steps = worker.steps.saturating_sub(item_start);
                     chunk_consumed = chunk_consumed.saturating_add(used_steps);
-                    let output = worker.take_output();
-                    buffered_bytes =
-                        crate::parallel::accumulate_output_bytes(buffered_bytes, &output, limit);
                     let cancelled = crate::channel::take_cancellation(&outcome);
+                    let output = worker.take_output();
+                    chunk_output_bytes = chunk_output_bytes
+                        .saturating_add(crate::parallel::output_bytes_of(&output));
+                    if outcome
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| {
+                            crate::parallel::is_step_budget_error(error, max_steps)
+                        })
+                    {
+                        return crate::parallel::ChunkOutcome {
+                            outcomes: Vec::new(),
+                            incomplete: true,
+                            output_bytes: chunk_output_bytes,
+                        };
+                    }
                     let failed = outcome.is_err();
                     outcomes.push(crate::parallel::ItemOutcome {
                         output,
@@ -4988,72 +5289,81 @@ impl Vm {
                         break;
                     }
                 }
-                outcomes
+                crate::parallel::ChunkOutcome {
+                    outcomes,
+                    incomplete: false,
+                    output_bytes: chunk_output_bytes,
+                }
             }));
         }
-        let chunk_outcomes = crate::parallel::run_work_stealing(tasks, workers)
-            .map_err(|message| Error::Runtime(message, span))?;
-        drop(reservation);
         let mut values = Vec::with_capacity(len);
-        let mut remaining_steps = max_steps.saturating_sub(start_steps);
-        let mut consumed_steps = 0usize;
-        let mut first_cancelled_error = None;
-        for outcome in chunk_outcomes.into_iter().flatten() {
-            let crate::parallel::ItemOutcome {
-                output,
-                result,
-                cancelled,
-                steps,
-            } = outcome;
-            if steps > remaining_steps {
-                self.steps = self.steps.max(max_steps);
-                if let Some(shared) = &self.shared_steps {
-                    crate::parallel::advance_shared_steps(shared, remaining_steps, max_steps);
-                }
-                return Err(Error::Limit(
-                    crate::parallel::step_budget_message(max_steps),
-                    span,
-                ));
-            }
-            remaining_steps -= steps;
-            consumed_steps = consumed_steps.saturating_add(steps);
-            self.steps = self
-                .steps
-                .max(start_steps.saturating_add(consumed_steps).min(max_steps));
-            if let Some(shared) = &self.shared_steps {
-                crate::parallel::advance_shared_steps(shared, steps, max_steps);
-            }
-            for line in output {
-                let needed = line.len().saturating_add(1);
-                if self.output_full || self.output_bytes.saturating_add(needed) > limit {
-                    self.output_full = true;
-                    return Err(Error::Limit(
-                        crate::fiber::output_limit_message(limit),
-                        span,
-                    ));
-                }
-                self.output_bytes += needed;
-                self.output.push(line);
-            }
-            match result {
-                Ok(value) => values.push(value),
-                Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
-                    self.output_full = true;
-                    return Err(Error::Limit(
-                        crate::fiber::output_limit_message(limit),
-                        span,
-                    ));
-                }
-                Err(error) if cancelled => {
-                    if first_cancelled_error.is_none() {
-                        first_cancelled_error = Some(error);
+        let run_result = crate::parallel::run_work_stealing_ordered(
+            tasks,
+            workers,
+            &gate,
+            |chunk_index, chunk| {
+                let crate::parallel::ChunkOutcome {
+                    outcomes,
+                    incomplete,
+                    output_bytes,
+                } = chunk;
+                if incomplete {
+                    gate.release(chunk_index, output_bytes);
+                    for item_index in chunk_ranges[chunk_index].clone() {
+                        let item = items[item_index].clone();
+                        let (outcome, cancelled, used_steps, output) = self
+                            .replay_collection_item(
+                                &replay,
+                                &state,
+                                chunk_index,
+                                &function,
+                                &[item],
+                            );
+                        self.admit_collection_result(&mut state, output, &outcome, used_steps)?;
+                        match outcome {
+                            Ok(value) => values.push(value),
+                            Err(error) if cancelled => {
+                                if state.first_cancelled_error.is_none() {
+                                    state.first_cancelled_error = Some(error);
+                                }
+                                break;
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
-                    values.push(Value::Nothing());
+                } else {
+                    for outcome in outcomes {
+                        let crate::parallel::ItemOutcome {
+                            output,
+                            result,
+                            cancelled,
+                            steps,
+                        } = outcome;
+                        self.admit_collection_result(&mut state, output, &result, steps)?;
+                        match result {
+                            Ok(value) => values.push(value),
+                            Err(error) if cancelled => {
+                                if state.first_cancelled_error.is_none() {
+                                    state.first_cancelled_error = Some(error);
+                                }
+                                values.push(Value::Nothing());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                 }
-                Err(error) => return Err(error),
+                Ok(())
+            },
+        );
+        drop(reservation);
+        match run_result {
+            Ok(()) => {}
+            Err(crate::parallel::OrderedRunError::Callback(error)) => return Err(error),
+            Err(crate::parallel::OrderedRunError::Worker(message)) => {
+                return Err(Error::Runtime(message, span))
             }
         }
-        if let Some(error) = first_cancelled_error {
+        if let Some(error) = state.first_cancelled_error {
             crate::channel::record_cancellation(&error);
             return Err(error);
         }
@@ -5084,13 +5394,15 @@ impl Vm {
                 )),
             };
         }
-        struct ReduceChunk {
-            outcomes: Vec<crate::parallel::ItemOutcome>,
+        struct ReduceChunkOutcome {
+            chunk: crate::parallel::ChunkOutcome,
             partial: Option<Value>,
         }
         let (chunks, workers, reservation) =
             crate::parallel::plan_collection(items.len(), &self.channel_program)
                 .map_err(|message| Error::Limit(message, span))?;
+        let chunk_ranges = chunks.clone();
+        let chunk_count = chunk_ranges.len();
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
         let start_steps = self
             .shared_steps
@@ -5101,21 +5413,114 @@ impl Vm {
         let max_steps = self.max_steps;
         let (_, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
         let limit = crate::wasm::MAX_OUTPUT_BYTES;
-        let chunk_count = chunks.len();
         let remaining_step_budget = max_steps.saturating_sub(start_steps);
+        let work_budget = self.ensure_collection_work(remaining_step_budget);
+        let gate = match &self.output_gate {
+            Some(parent) => crate::parallel::ChunkOutputGate::child(
+                Arc::clone(&parent.gate),
+                parent.slot,
+                chunk_count,
+            ),
+            None => crate::parallel::ChunkOutputGate::root(
+                self.output_bytes,
+                self.output_full,
+                chunk_count,
+                limit,
+            ),
+        };
         let overall_start = start.clone();
-        let mut tasks: Vec<Box<dyn FnOnce() -> ReduceChunk + Send>> =
-            Vec::with_capacity(chunks.len());
-        for (chunk_index, range) in chunks.into_iter().enumerate() {
+        let mut state = CollectionMergeState {
+            span,
+            max_steps,
+            limit,
+            start_steps,
+            accepted_steps: 0,
+            remaining_steps: remaining_step_budget,
+            first_cancelled_error: None,
+        };
+        let replay = CollectionReplayContext {
+            max_steps,
+            child_depth,
+            gate: Arc::clone(&gate),
+            work_budget: Arc::clone(&work_budget),
+            scope_cancel: Arc::clone(&scope_cancel),
+        };
+        let mut partials = Vec::with_capacity(chunk_count);
+        if work_budget.is_exhausted() {
+            'sequential: for (chunk_index, range) in chunk_ranges.iter().enumerate() {
+                let mut current = if range.start == 0 {
+                    overall_start.clone()
+                } else {
+                    None
+                };
+                for item_index in range.clone() {
+                    let item = items[item_index].clone();
+                    if let Some(acc) = current.take() {
+                        let (outcome, cancelled, used_steps, output) = self
+                            .replay_collection_item(
+                                &replay,
+                                &state,
+                                chunk_index,
+                                &function,
+                                &[acc, item],
+                            );
+                        self.admit_collection_result(&mut state, output, &outcome, used_steps)?;
+                        match outcome {
+                            Ok(next) => current = Some(next),
+                            Err(error) if cancelled => {
+                                if state.first_cancelled_error.is_none() {
+                                    state.first_cancelled_error = Some(error);
+                                }
+                                break 'sequential;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        current = Some(item);
+                    }
+                }
+                if let Some(partial) = current {
+                    partials.push(partial);
+                }
+                gate.finish(chunk_index);
+            }
+            drop(reservation);
+            if let Some(error) = state.first_cancelled_error {
+                crate::channel::record_cancellation(&error);
+                return Err(error);
+            }
+            return self.fold_reduce_partials(
+                partials,
+                &function,
+                max_steps,
+                child_depth,
+                &scope_cancel,
+                span,
+                limit,
+                &gate,
+                &work_budget,
+            );
+        }
+        let mut tasks: Vec<Box<dyn FnOnce() -> ReduceChunkOutcome + Send>> =
+            Vec::with_capacity(chunk_count);
+        for (chunk_index, range) in chunk_ranges.iter().enumerate() {
             let chunk_allowance = crate::parallel::planned_chunk_step_allowance(
                 remaining_step_budget,
                 chunk_index,
                 chunk_count,
             );
             let chunk_step_start = max_steps.saturating_sub(chunk_allowance);
-            let base = self.fork_for_parallel_worker();
-            let base_output_bytes = base.output_bytes;
-            let base_output_full = base.output_full;
+            let mut base = self.fork_for_parallel_worker();
+            base.max_call_depth = child_depth;
+            base.max_steps = max_steps;
+            base.shared_steps = None;
+            base.output_gate = Some(crate::parallel::OutputGateHandle {
+                gate: Arc::clone(&gate),
+                slot: chunk_index,
+            });
+            base.collection_work = Some(Arc::clone(&work_budget));
+            base.speculative_work = None;
+            base.parallel_collection_worker = true;
             let function = function.clone();
             let chunk_items: Vec<Value> = items[range.clone()].to_vec();
             let chunk_start = if range.start == 0 {
@@ -5124,11 +5529,13 @@ impl Vm {
                 None
             };
             let scope_cancel = Arc::clone(&scope_cancel);
+            let work_budget = Arc::clone(&work_budget);
+            let gate = Arc::clone(&gate);
             tasks.push(Box::new(move || {
                 let mut outcomes = Vec::with_capacity(chunk_items.len());
                 let mut acc = chunk_start;
                 let mut failed = false;
-                let mut buffered_bytes = base_output_bytes;
+                let mut chunk_output_bytes = 0usize;
                 let mut chunk_consumed = 0usize;
                 for item in chunk_items {
                     if let Some(current) = acc.take() {
@@ -5137,25 +5544,56 @@ impl Vm {
                             chunk_consumed,
                             max_steps,
                         );
+                        if item_start >= max_steps {
+                            return ReduceChunkOutcome {
+                                chunk: crate::parallel::ChunkOutcome {
+                                    outcomes: Vec::new(),
+                                    incomplete: true,
+                                    output_bytes: chunk_output_bytes,
+                                },
+                                partial: None,
+                            };
+                        }
                         let mut worker = base.fork_for_parallel_worker();
                         worker.max_call_depth = child_depth;
                         worker.steps = item_start;
                         worker.max_steps = max_steps;
                         worker.shared_steps = None;
                         worker.cancel_token = Some(Arc::clone(&scope_cancel));
-                        worker.output_bytes = buffered_bytes;
-                        worker.output_full = base_output_full;
-                        let outcome =
-                            worker.call_user_function(&function.name, &function, &[current, item]);
+                        worker.output_gate = Some(crate::parallel::OutputGateHandle {
+                            gate: Arc::clone(&gate),
+                            slot: chunk_index,
+                        });
+                        worker.speculative_work = Some(Arc::clone(&work_budget));
+                        worker.collection_work = Some(Arc::clone(&work_budget));
+                        worker.parallel_collection_worker = true;
+                        let outcome = worker.call_user_function(
+                            &function.name,
+                            &function,
+                            &[current, item],
+                        );
                         let used_steps = worker.steps.saturating_sub(item_start);
                         chunk_consumed = chunk_consumed.saturating_add(used_steps);
-                        let output = worker.take_output();
-                        buffered_bytes = crate::parallel::accumulate_output_bytes(
-                            buffered_bytes,
-                            &output,
-                            limit,
-                        );
                         let cancelled = crate::channel::take_cancellation(&outcome);
+                        let output = worker.take_output();
+                        chunk_output_bytes = chunk_output_bytes
+                            .saturating_add(crate::parallel::output_bytes_of(&output));
+                        if outcome
+                            .as_ref()
+                            .err()
+                            .is_some_and(|error| {
+                                crate::parallel::is_step_budget_error(error, max_steps)
+                            })
+                        {
+                            return ReduceChunkOutcome {
+                                chunk: crate::parallel::ChunkOutcome {
+                                    outcomes: Vec::new(),
+                                    incomplete: true,
+                                    output_bytes: chunk_output_bytes,
+                                },
+                                partial: None,
+                            };
+                        }
                         match outcome {
                             Ok(next) => {
                                 outcomes.push(crate::parallel::ItemOutcome {
@@ -5187,82 +5625,134 @@ impl Vm {
                         });
                     }
                 }
-                ReduceChunk {
-                    outcomes,
+                ReduceChunkOutcome {
+                    chunk: crate::parallel::ChunkOutcome {
+                        outcomes,
+                        incomplete: false,
+                        output_bytes: chunk_output_bytes,
+                    },
                     partial: if failed { None } else { acc },
                 }
             }));
         }
-        let chunk_results = crate::parallel::run_work_stealing(tasks, workers)
-            .map_err(|message| Error::Runtime(message, span))?;
-        drop(reservation);
-        let mut remaining_steps = max_steps.saturating_sub(start_steps);
-        let mut consumed_steps = 0usize;
-        let mut partials = Vec::with_capacity(chunk_results.len());
-        let mut first_cancelled_error = None;
-        for chunk in chunk_results {
-            for outcome in chunk.outcomes {
-                let crate::parallel::ItemOutcome {
-                    output,
-                    result,
-                    cancelled,
-                    steps,
-                } = outcome;
-                if steps > remaining_steps {
-                    self.steps = self.steps.max(max_steps);
-                    if let Some(shared) = &self.shared_steps {
-                        crate::parallel::advance_shared_steps(shared, remaining_steps, max_steps);
-                    }
-                    return Err(Error::Limit(
-                        crate::parallel::step_budget_message(max_steps),
-                        span,
-                    ));
-                }
-                remaining_steps -= steps;
-                consumed_steps = consumed_steps.saturating_add(steps);
-                self.steps = self
-                    .steps
-                    .max(start_steps.saturating_add(consumed_steps).min(max_steps));
-                if let Some(shared) = &self.shared_steps {
-                    crate::parallel::advance_shared_steps(shared, steps, max_steps);
-                }
-                for line in output {
-                    let needed = line.len().saturating_add(1);
-                    if self.output_full || self.output_bytes.saturating_add(needed) > limit {
-                        self.output_full = true;
-                        return Err(Error::Limit(
-                            crate::fiber::output_limit_message(limit),
-                            span,
-                        ));
-                    }
-                    self.output_bytes += needed;
-                    self.output.push(line);
-                }
-                match result {
-                    Ok(_) => {}
-                    Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
-                        self.output_full = true;
-                        return Err(Error::Limit(
-                            crate::fiber::output_limit_message(limit),
-                            span,
-                        ));
-                    }
-                    Err(error) if cancelled => {
-                        if first_cancelled_error.is_none() {
-                            first_cancelled_error = Some(error);
+        let run_result = crate::parallel::run_work_stealing_ordered(
+            tasks,
+            workers,
+            &gate,
+            |chunk_index, chunk_result| {
+                let ReduceChunkOutcome { chunk, partial } = chunk_result;
+                let crate::parallel::ChunkOutcome {
+                    outcomes,
+                    incomplete,
+                    output_bytes,
+                } = chunk;
+                if incomplete {
+                    gate.release(chunk_index, output_bytes);
+                    let mut current = if chunk_ranges[chunk_index].start == 0 {
+                        overall_start.clone()
+                    } else {
+                        None
+                    };
+                    for item_index in chunk_ranges[chunk_index].clone() {
+                        let item = items[item_index].clone();
+                        if let Some(acc) = current.take() {
+                            let (outcome, cancelled, used_steps, output) = self
+                                .replay_collection_item(
+                                    &replay,
+                                    &state,
+                                    chunk_index,
+                                    &function,
+                                    &[acc, item],
+                                );
+                            self.admit_collection_result(
+                                &mut state,
+                                output,
+                                &outcome,
+                                used_steps,
+                            )?;
+                            match outcome {
+                                Ok(next) => current = Some(next),
+                                Err(error) if cancelled => {
+                                    if state.first_cancelled_error.is_none() {
+                                        state.first_cancelled_error = Some(error);
+                                    }
+                                    current = None;
+                                    break;
+                                }
+                                Err(error) => return Err(error),
+                            }
+                        } else {
+                            current = Some(item);
                         }
                     }
-                    Err(error) => return Err(error),
+                    if let Some(partial) = current {
+                        partials.push(partial);
+                    }
+                } else {
+                    for outcome in outcomes {
+                        let crate::parallel::ItemOutcome {
+                            output,
+                            result,
+                            cancelled,
+                            steps,
+                        } = outcome;
+                        self.admit_collection_result(&mut state, output, &result, steps)?;
+                        match result {
+                            Ok(_) => {}
+                            Err(error) if cancelled => {
+                                if state.first_cancelled_error.is_none() {
+                                    state.first_cancelled_error = Some(error);
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if let Some(partial) = partial {
+                        partials.push(partial);
+                    }
                 }
-            }
-            if let Some(partial) = chunk.partial {
-                partials.push(partial);
+                Ok(())
+            },
+        );
+        drop(reservation);
+        match run_result {
+            Ok(()) => {}
+            Err(crate::parallel::OrderedRunError::Callback(error)) => return Err(error),
+            Err(crate::parallel::OrderedRunError::Worker(message)) => {
+                return Err(Error::Runtime(message, span))
             }
         }
-        if let Some(error) = first_cancelled_error {
+        if let Some(error) = state.first_cancelled_error {
             crate::channel::record_cancellation(&error);
             return Err(error);
         }
+        self.fold_reduce_partials(
+            partials,
+            &function,
+            max_steps,
+            child_depth,
+            &scope_cancel,
+            span,
+            limit,
+            &gate,
+            &work_budget,
+        )
+    }
+
+    /// Folds the deterministic left-to-right chunk partials of a reduce call in
+    /// the parent VM, charging the ordered output and step budgets.
+    fn fold_reduce_partials(
+        &mut self,
+        partials: Vec<Value>,
+        function: &FunctionValue,
+        max_steps: usize,
+        child_depth: usize,
+        scope_cancel: &Arc<crate::channel::CancelToken>,
+        span: Span,
+        limit: usize,
+        gate: &Arc<crate::parallel::ChunkOutputGate>,
+        work_budget: &Arc<crate::parallel::CollectionWorkBudget>,
+    ) -> Result<Value> {
         let mut partials = partials.into_iter();
         let mut acc = partials.next().unwrap_or(Value::Nothing());
         for partial in partials {
@@ -5271,9 +5761,16 @@ impl Vm {
             worker.steps = self.steps;
             worker.max_steps = max_steps;
             worker.shared_steps = None;
-            worker.cancel_token = Some(Arc::clone(&scope_cancel));
+            worker.cancel_token = Some(Arc::clone(scope_cancel));
+            worker.output_gate = Some(crate::parallel::OutputGateHandle {
+                gate: Arc::clone(gate),
+                slot: crate::parallel::MERGE_SLOT,
+            });
+            worker.speculative_work = None;
+            worker.collection_work = Some(Arc::clone(work_budget));
+            worker.parallel_collection_worker = true;
             let before_steps = worker.steps;
-            let outcome = worker.call_user_function(&function.name, &function, &[acc, partial]);
+            let outcome = worker.call_user_function(&function.name, function, &[acc, partial]);
             let used_steps = worker.steps.saturating_sub(before_steps);
             let output = worker.take_output();
             self.steps = self.steps.max(worker.steps.min(max_steps));
@@ -5323,6 +5820,14 @@ impl Vm {
             return Ok(Value::list(Vec::new()));
         }
         let span = self.span();
+        let start_steps = self
+            .shared_steps
+            .as_ref()
+            .map(|shared| shared.load(Ordering::Acquire))
+            .unwrap_or(self.steps)
+            .max(self.steps);
+        let _collection_work =
+            self.ensure_collection_work(self.max_steps.saturating_sub(start_steps));
         let program = Arc::clone(&self.channel_program);
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
         let shared_steps = match &self.shared_steps {
@@ -5502,6 +6007,10 @@ impl Vm {
         vm.constants = self.constants.clone();
         vm.shared_steps = self.shared_steps.clone();
         vm.cancel_token = self.cancel_token.clone();
+        vm.output_gate = self.output_gate.clone();
+        vm.collection_work = self.collection_work.clone();
+        vm.speculative_work = self.speculative_work.clone();
+        vm.parallel_collection_worker = self.parallel_collection_worker;
         vm.holds_runnable_slot = self.holds_runnable_slot;
         vm.active_yield = None;
         vm.nested_fiber_driver_depth = 0;
@@ -5516,11 +6025,10 @@ impl Vm {
         let mut vm = self.fork_for_fiber();
         vm.locals = self.locals.clone();
         vm.frame_scope_base = self.frame_scope_base;
-        // A worker gets a deterministic private output budget seeded with the
-        // bytes the parent has already committed. Each chunk carries its own
-        // cumulative budget, so no scheduling-dependent shared reservation
-        // decides admission; the ordered merge remains the sole authority on
-        // which lines survive.
+        // Without a collection output gate the worker gets the parent's
+        // private output budget as its starting point; collection workers
+        // override it with an ordered gate handle whose admission is
+        // schedule-independent and charged before a line is retained.
         vm.output_bytes = self.output_bytes;
         vm.output_full = self.output_full;
         vm
