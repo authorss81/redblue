@@ -531,7 +531,7 @@ say to_text(parallel)
 }
 
 #[test]
-fn edge_parallel_bounded_step_budget_is_deterministic() {
+fn edge_parallel_bounded_step_budget_is_shared_in_flight() {
     let source = r#"
 set noisy to to (x)
     say "item " + to_text(x)
@@ -543,33 +543,55 @@ set noisy to to (x)
 end
 set result to parallel.map([1, 2, 3, 4, 5, 6, 7, 8], noisy)
 "#;
-    let mut previous: Option<EnginePair> = None;
+    let mut baseline: Option<EnginePair> = None;
     for run in 0..20 {
         let pair = both_with_limits(source, 1_000, 25);
-        assert_eq!(
-            pair.0, pair.1,
-            "both engines must produce the same bounded-budget step outcome on run {run}"
-        );
-        let (walked, output) = &pair.0;
-        let error = walked
+        let (walked, walked_output) = &pair.0;
+        let (vmmed, vmmed_output) = &pair.1;
+        let walked_error = walked
             .as_ref()
             .expect_err("the bounded map must exhaust the step budget");
-        assert!(
-            error.contains("Step budget of 25"),
-            "unexpected step-budget error on run {run}: {error}"
+        let vmmed_error = vmmed
+            .as_ref()
+            .expect_err("bytecode bounded map must exhaust the step budget");
+        assert_eq!(
+            error_message(walked_error),
+            error_message(vmmed_error),
+            "both engines must agree on the step-budget refusal on run {run}"
         );
-        if let Some(previous) = previous.as_ref() {
-            assert_eq!(
-                &pair, previous,
-                "bounded-budget parallel.map output and error must be identical on every run"
+        assert_eq!(
+            walked_output, vmmed_output,
+            "both engines must expose the same ordered prefix on run {run}"
+        );
+        assert!(
+            walked_error.contains("Step budget of 25"),
+            "unexpected step-budget error on run {run}: {walked_error}"
+        );
+        for output in [walked_output, vmmed_output] {
+            assert!(
+                output.len() <= 2,
+                "workers must share one in-flight step budget, so at most the first two items may start printing, got: {output:?}"
             );
-        } else {
-            assert_eq!(
-                output,
-                &vec!["item 1".to_string()],
-                "the ordered merge must keep exactly the completed items before the budget stops"
-            );
-            previous = Some(pair);
+            for (index, line) in output.iter().enumerate() {
+                assert_eq!(
+                    line,
+                    &format!("item {}", index + 1),
+                    "the ordered merge may only expose a contiguous item prefix on run {run}, got: {output:?}"
+                );
+            }
+        }
+        match &baseline {
+            Some(first) => {
+                assert_eq!(
+                    &pair.0, &first.0,
+                    "tree-walking bounded step exhaustion must be identical on run {run}"
+                );
+                assert_eq!(
+                    &pair.1, &first.1,
+                    "bytecode bounded step exhaustion must be identical on run {run}"
+                );
+            }
+            None => baseline = Some(pair),
         }
     }
 }
@@ -606,15 +628,20 @@ set values to parallel.map([1, 2, 3, 4, 5, 6, 7, 8], noisy)
     let caught_source = r#"
 set line to text.pad("x", 1000000, "x")
 set noisy to to (x)
-    try
-        say line
-        say line
-        say line
-    catch error of Limit
-        give back "caught"
+    if x is 1 then
+        try
+            say line
+        catch error of Limit
+            give back "caught"
+        end
     end
+    say "item " + to_text(x)
     give back "ok"
 end
+say line
+say line
+say line
+say line
 set values to parallel.map([1, 2, 3], noisy)
 say to_text(length(values))
 say to_text(values[0])
@@ -624,30 +651,40 @@ say to_text(values[2])
     let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(caught_source);
     walked.expect("walkers must charge output while map items are in flight");
     vmmed.expect("bytecode workers must charge output while map items are in flight");
+    assert_eq!(
+        walked_output, vmmed_output,
+        "the two engines must merge caught-limit results identically"
+    );
+    let expected_tail = vec![
+        "item 2".to_string(),
+        "item 3".to_string(),
+        "3".to_string(),
+        "caught".to_string(),
+        "ok".to_string(),
+        "ok".to_string(),
+    ];
     for output in [&walked_output, &vmmed_output] {
         assert_eq!(
             output.len(),
-            8,
-            "expected four retained million-byte lines and four small result lines, got: {output:?}"
+            10,
+            "expected four retained million-byte lines, two item lines and four result lines, got: {} lines",
+            output.len()
         );
         assert!(
-            output[..4].iter().all(|line| line.len() == 1_000_000),
-            "the shared budget must admit exactly four million-byte lines before refusals"
+            output[..4]
+                .iter()
+                .all(|line| line.len() == 1_000_000 && line.bytes().all(|byte| byte == b'x')),
+            "the parent's four committed lines must be retained before any worker output"
+        );
+        assert_eq!(
+            &output[4..],
+            expected_tail.as_slice(),
+            "item 1 must catch its local limit while items 2 and 3 succeed in item order"
         );
         let bytes: usize = output.iter().map(|line| line.len() + 1).sum();
         assert!(
             bytes <= redblue::wasm::MAX_OUTPUT_BYTES,
             "caught in-flight output must fit the program limit, got {bytes} bytes"
-        );
-        assert_eq!(
-            output[4], "3",
-            "the map must still return all three results"
-        );
-        assert!(
-            output[5..]
-                .iter()
-                .all(|line| line == "ok" || line == "caught"),
-            "each mapped result must record whether its worker fit or caught the limit: {output:?}"
         );
     }
 }
@@ -697,4 +734,166 @@ parallel for each x in [1, 2]
 end
 "#;
     assert_eq!(both_output(nested_literal_return), vec!["2", "4"]);
+}
+
+#[test]
+fn edge_parallel_forward_declared_outer_binding_is_rejected() {
+    let source = r#"
+parallel for each x in [1, 2]
+    set total to x
+end
+set total to 0
+say to_text(total)
+"#;
+    let program = parse(source).expect("source should parse before analysis");
+    let error = redblue::analyzer::analyze(&program)
+        .expect_err("a forward-declared global assigned inside a parallel body must be refused")
+        .to_string();
+    assert!(
+        error.contains("parallel for each cannot mutate outer variable 'total'"),
+        "unexpected analyzer error: {error}"
+    );
+
+    let constant_source = r#"
+parallel for each x in [1, 2]
+    set LIMIT to x
+end
+constant LIMIT to 5
+"#;
+    let program = parse(constant_source).expect("source should parse before analysis");
+    let error = redblue::analyzer::analyze(&program)
+        .expect_err("a constant declared after the loop is still an outer binding")
+        .to_string();
+    assert!(
+        error.contains("parallel for each cannot mutate outer variable 'LIMIT'"),
+        "unexpected analyzer error: {error}"
+    );
+
+    let local_source = r#"
+parallel for each x in [1, 2]
+    set local to x
+    say to_text(local)
+end
+"#;
+    let program = parse(local_source).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program)
+        .expect("a name bound only inside the parallel body must remain iteration-local");
+}
+
+#[test]
+fn edge_parallel_nested_callable_may_assign_outer_binding() {
+    let source = r#"
+set total to 0
+parallel for each x in [1, 2]
+    set bump to to (value)
+        set total to total + value
+        give back total
+    end
+    say to_text(bump(x))
+end
+say to_text(total)
+"#;
+    let program = parse(source).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program)
+        .expect("a callable nested inside a parallel body may assign an outer binding");
+    assert_eq!(both_output(source), vec!["1", "2", "0"]);
+}
+
+#[test]
+fn edge_parallel_output_aggregate_cap_bounds_every_chunk() {
+    let source = r#"
+set line to text.pad("x", 3000000, "x")
+set noisy to to (x)
+    say line
+    give back x
+end
+set values to parallel.map([1, 2, 3], noisy)
+"#;
+    let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(source);
+    let walked_error = walked.expect_err("walker must refuse aggregate output past the limit");
+    let vmmed_error = vmmed.expect_err("bytecode VM must refuse aggregate output past the limit");
+    assert_eq!(error_message(&walked_error), error_message(&vmmed_error));
+    assert!(
+        walked_error.contains("Output past the limit"),
+        "unexpected error: {walked_error}"
+    );
+    for output in [&walked_output, &vmmed_output] {
+        let bytes: usize = output.iter().map(|line| line.len() + 1).sum();
+        assert!(
+            bytes <= redblue::wasm::MAX_OUTPUT_BYTES,
+            "aggregate worker output must never exceed the program limit, got {bytes} bytes"
+        );
+    }
+}
+
+#[test]
+fn edge_parallel_chunk_step_budget_bounds_work_per_chunk() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SERIAL: AtomicUsize = AtomicUsize::new(0);
+    let tag = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "rb-phase190-step-{}-{tag}",
+        std::process::id()
+    ));
+    let items: Vec<String> = (1..=640).map(|number| number.to_string()).collect();
+    let source_for = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir).expect("temp dir for bounded work");
+        let dir_text = dir.to_string_lossy().replace('\\', "/");
+        format!(
+            r#"
+set work to to (x)
+    files.write("{dir_text}/item_" + to_text(x) + ".txt", "1")
+    give back x
+end
+set values to parallel.map([{}], work)
+"#,
+            items.join(", ")
+        )
+    };
+    let count_files = |dir: &std::path::Path| {
+        std::fs::read_dir(dir)
+            .expect("temp dir should be readable")
+            .count()
+    };
+
+    let walker_dir = base.join("walker");
+    let walker_source = source_for(&walker_dir);
+    let walker_program = parse(&walker_source).expect("source should parse");
+    let mut walker = redblue::Vm::with_limits(10_000, 12);
+    let walker_error = walker
+        .run_quietly(&walker_program)
+        .expect_err("walker must exhaust the tight step budget")
+        .to_string();
+    let walker_count = count_files(&walker_dir);
+
+    let vm_dir = base.join("vm");
+    let vm_source = source_for(&vm_dir);
+    let vm_program = parse(&vm_source).expect("source should parse");
+    let chunk = redblue::bytecode::compile_program(&vm_program).expect("source should compile");
+    let mut vm = BytecodeVm::with_limits(10_000, 12);
+    vm.set_echo(false);
+    let vm_error = vm
+        .run(&chunk)
+        .expect_err("bytecode VM must exhaust the tight step budget")
+        .to_string();
+    let vm_count = count_files(&vm_dir);
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert!(
+        walker_error.contains("Step budget of 12"),
+        "unexpected walker error: {walker_error}"
+    );
+    assert!(
+        vm_error.contains("Step budget of 12"),
+        "unexpected bytecode error: {vm_error}"
+    );
+    assert_eq!(
+        walker_count, vm_count,
+        "both engines must execute the same bounded number of chunk items"
+    );
+    assert!(
+        walker_count < 640,
+        "a later item in a chunk must inherit the chunk's consumed step count, not reset it; ran {walker_count} items"
+    );
 }

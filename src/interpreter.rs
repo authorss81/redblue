@@ -918,6 +918,9 @@ pub struct Vm {
     /// The shared step counter when this VM is a parallel child or runs inside
     /// one. `None` on a root VM, which charges its own `steps` directly.
     shared_steps: Option<crate::parallel::SharedStepBudget>,
+    /// The aggregate hard cap on bytes buffered by parallel collection workers
+    /// in this scope. `None` outside a collection call.
+    shared_output: Option<Arc<crate::parallel::SharedOutputBudget>>,
     /// The cancellation flag of the parallel scope this VM belongs to, if any.
     cancel_token: Option<Arc<crate::channel::CancelToken>>,
     /// Whether this execution context owns one of the channel subsystem's
@@ -1348,6 +1351,7 @@ impl Vm {
             fiber_program: crate::fiber::FiberProgramRef::new_owner(),
             channel_program: crate::channel::ChannelProgram::new_owner(),
             shared_steps: None,
+            shared_output: None,
             cancel_token: None,
             holds_runnable_slot: true,
             active_yield: None,
@@ -1391,6 +1395,7 @@ impl Vm {
         forked.echo = self.echo;
         forked.channel_program = std::sync::Arc::clone(&self.channel_program);
         forked.shared_steps = None;
+        forked.shared_output = None;
         forked.cancel_token = None;
         // A fork runs on the calling thread, which still owns the program's
         // runnable slot. Parallel children override this to `true` for the
@@ -1655,21 +1660,21 @@ impl Vm {
                     self.steps = self.steps.max(total);
                     Ok(())
                 }
-                None => Err(Error::Limit(
-                    format!(
-                        "Step budget of {} reached before the program finished",
-                        self.max_steps
-                    ),
-                    self.span(),
-                )),
+                None => {
+                    if let Some(token) = self.cancel_token.as_ref() {
+                        token.cancel();
+                    }
+                    self.channel_program.wake_cancelled_waiters();
+                    Err(Error::Limit(
+                        crate::parallel::step_budget_message(self.max_steps),
+                        self.span(),
+                    ))
+                }
             };
         }
         if self.steps >= self.max_steps {
             return Err(Error::Limit(
-                format!(
-                    "Step budget of {} reached before the program finished",
-                    self.max_steps
-                ),
+                crate::parallel::step_budget_message(self.max_steps),
                 self.span(),
             ));
         }
@@ -1830,14 +1835,26 @@ impl Vm {
     fn charge_output(&mut self, line: &str) -> Result<()> {
         let limit = crate::wasm::MAX_OUTPUT_BYTES;
         let needed = line.len().saturating_add(1);
-        if self.output_full || self.output_bytes.saturating_add(needed) > limit {
-            self.output_full = true;
+        if !crate::parallel::charge_output_budget(
+            &mut self.output_bytes,
+            &mut self.output_full,
+            needed,
+            limit,
+        ) {
             return Err(Error::Limit(
                 crate::fiber::output_limit_message(limit),
                 self.span(),
             ));
         }
-        self.output_bytes += needed;
+        if let Some(shared) = self.shared_output.as_ref() {
+            if !shared.reserve(needed) {
+                self.output_full = true;
+                return Err(Error::Limit(
+                    crate::fiber::output_limit_message(limit),
+                    self.span(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -4921,35 +4938,65 @@ impl Vm {
             crate::parallel::plan_collection(len, &self.channel_program)
                 .map_err(|message| Error::Limit(message, span))?;
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
-        let shared_steps = self.shared_steps.clone();
+        let start_steps = self
+            .shared_steps
+            .as_ref()
+            .map(|shared| shared.load(Ordering::Acquire))
+            .unwrap_or(self.steps)
+            .max(self.steps);
         let max_steps = self.max_steps;
         let (_, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
         let function = call.function;
         let items = call.items;
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let shared_output = match self.shared_output.as_ref() {
+            Some(shared) => Arc::clone(shared),
+            None => Arc::new(crate::parallel::SharedOutputBudget::new(
+                self.output_bytes,
+                limit,
+            )),
+        };
         let mut tasks: Vec<Box<dyn FnOnce() -> Vec<crate::parallel::ItemOutcome> + Send>> =
             Vec::with_capacity(chunks.len());
         for range in chunks {
             let mut base = self.fork_for_parallel_worker();
+            base.shared_output = Some(Arc::clone(&shared_output));
+            let base_output_bytes = base.output_bytes;
+            let base_output_full = base.output_full;
             let function = function.clone();
             let chunk_items: Vec<Value> = items[range].to_vec();
             let scope_cancel = Arc::clone(&scope_cancel);
             tasks.push(Box::new(move || {
                 let mut outcomes = Vec::with_capacity(chunk_items.len());
+                let mut buffered_bytes = base_output_bytes;
+                let mut chunk_consumed = 0usize;
                 for item in chunk_items {
+                    let item_start = crate::parallel::next_chunk_step_start(
+                        start_steps,
+                        chunk_consumed,
+                        max_steps,
+                    );
                     let mut worker = base.fork_for_parallel_worker();
                     worker.max_call_depth = child_depth;
-                    worker.steps = 0;
+                    worker.steps = item_start;
                     worker.max_steps = max_steps;
                     worker.shared_steps = None;
                     worker.cancel_token = Some(Arc::clone(&scope_cancel));
+                    worker.output_bytes = buffered_bytes;
+                    worker.output_full = base_output_full;
                     let outcome = worker.call_user_function(&function.name, &function, &[item]);
+                    let used_steps = worker.steps.saturating_sub(item_start);
+                    chunk_consumed = chunk_consumed.saturating_add(used_steps);
                     let output = worker.take_output();
-                    let steps = worker.steps;
+                    buffered_bytes =
+                        crate::parallel::accumulate_output_bytes(buffered_bytes, &output, limit);
+                    let cancelled = crate::channel::take_cancellation(&outcome);
                     let failed = outcome.is_err();
                     outcomes.push(crate::parallel::ItemOutcome {
                         output,
                         result: outcome,
-                        steps,
+                        cancelled,
+                        steps: used_steps,
                     });
                     if failed {
                         break;
@@ -4962,16 +5009,35 @@ impl Vm {
             .map_err(|message| Error::Runtime(message, span))?;
         drop(reservation);
         let mut values = Vec::with_capacity(len);
-        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let mut remaining_steps = max_steps.saturating_sub(start_steps);
+        let mut consumed_steps = 0usize;
+        let mut first_cancelled_error = None;
         for outcome in chunk_outcomes.into_iter().flatten() {
-            crate::parallel::charge_deterministic_steps(
-                shared_steps.as_ref(),
-                &mut self.steps,
-                outcome.steps,
-                max_steps,
-            )
-            .map_err(|message| Error::Limit(message, span))?;
-            for line in outcome.output {
+            let crate::parallel::ItemOutcome {
+                output,
+                result,
+                cancelled,
+                steps,
+            } = outcome;
+            if steps > remaining_steps {
+                self.steps = self.steps.max(max_steps);
+                if let Some(shared) = &self.shared_steps {
+                    crate::parallel::advance_shared_steps(shared, remaining_steps, max_steps);
+                }
+                return Err(Error::Limit(
+                    crate::parallel::step_budget_message(max_steps),
+                    span,
+                ));
+            }
+            remaining_steps -= steps;
+            consumed_steps = consumed_steps.saturating_add(steps);
+            self.steps = self
+                .steps
+                .max(start_steps.saturating_add(consumed_steps).min(max_steps));
+            if let Some(shared) = &self.shared_steps {
+                crate::parallel::advance_shared_steps(shared, steps, max_steps);
+            }
+            for line in output {
                 let needed = line.len().saturating_add(1);
                 if self.output_full || self.output_bytes.saturating_add(needed) > limit {
                     self.output_full = true;
@@ -4983,8 +5049,8 @@ impl Vm {
                 self.output_bytes += needed;
                 self.output.push(line);
             }
-            let value = match outcome.result {
-                Ok(value) => value,
+            match result {
+                Ok(value) => values.push(value),
                 Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
                     self.output_full = true;
                     return Err(Error::Limit(
@@ -4992,12 +5058,18 @@ impl Vm {
                         span,
                     ));
                 }
+                Err(error) if cancelled => {
+                    if first_cancelled_error.is_none() {
+                        first_cancelled_error = Some(error);
+                    }
+                    values.push(Value::Nothing());
+                }
                 Err(error) => return Err(error),
-            };
-            values.push(value);
+            }
         }
-        if let Some(shared) = shared_steps.as_ref() {
-            self.steps = self.steps.max(shared.load(Ordering::Acquire));
+        if let Some(error) = first_cancelled_error {
+            crate::channel::record_cancellation(&error);
+            return Err(error);
         }
         Ok(if method == "map" {
             Value::list(values)
@@ -5034,14 +5106,30 @@ impl Vm {
             crate::parallel::plan_collection(items.len(), &self.channel_program)
                 .map_err(|message| Error::Limit(message, span))?;
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
-        let shared_steps = self.shared_steps.clone();
+        let start_steps = self
+            .shared_steps
+            .as_ref()
+            .map(|shared| shared.load(Ordering::Acquire))
+            .unwrap_or(self.steps)
+            .max(self.steps);
         let max_steps = self.max_steps;
         let (_, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let shared_output = match self.shared_output.as_ref() {
+            Some(shared) => Arc::clone(shared),
+            None => Arc::new(crate::parallel::SharedOutputBudget::new(
+                self.output_bytes,
+                limit,
+            )),
+        };
         let overall_start = start.clone();
         let mut tasks: Vec<Box<dyn FnOnce() -> ReduceChunk + Send>> =
             Vec::with_capacity(chunks.len());
         for range in chunks {
             let mut base = self.fork_for_parallel_worker();
+            base.shared_output = Some(Arc::clone(&shared_output));
+            let base_output_bytes = base.output_bytes;
+            let base_output_full = base.output_full;
             let function = function.clone();
             let chunk_items: Vec<Value> = items[range.clone()].to_vec();
             let chunk_start = if range.start == 0 {
@@ -5054,24 +5142,41 @@ impl Vm {
                 let mut outcomes = Vec::with_capacity(chunk_items.len());
                 let mut acc = chunk_start;
                 let mut failed = false;
+                let mut buffered_bytes = base_output_bytes;
+                let mut chunk_consumed = 0usize;
                 for item in chunk_items {
                     if let Some(current) = acc.take() {
+                        let item_start = crate::parallel::next_chunk_step_start(
+                            start_steps,
+                            chunk_consumed,
+                            max_steps,
+                        );
                         let mut worker = base.fork_for_parallel_worker();
                         worker.max_call_depth = child_depth;
-                        worker.steps = 0;
+                        worker.steps = item_start;
                         worker.max_steps = max_steps;
                         worker.shared_steps = None;
                         worker.cancel_token = Some(Arc::clone(&scope_cancel));
+                        worker.output_bytes = buffered_bytes;
+                        worker.output_full = base_output_full;
                         let outcome =
                             worker.call_user_function(&function.name, &function, &[current, item]);
+                        let used_steps = worker.steps.saturating_sub(item_start);
+                        chunk_consumed = chunk_consumed.saturating_add(used_steps);
                         let output = worker.take_output();
-                        let steps = worker.steps;
+                        buffered_bytes = crate::parallel::accumulate_output_bytes(
+                            buffered_bytes,
+                            &output,
+                            limit,
+                        );
+                        let cancelled = crate::channel::take_cancellation(&outcome);
                         match outcome {
                             Ok(next) => {
                                 outcomes.push(crate::parallel::ItemOutcome {
                                     output,
                                     result: Ok(Value::Nothing()),
-                                    steps,
+                                    cancelled: false,
+                                    steps: used_steps,
                                 });
                                 acc = Some(next);
                             }
@@ -5079,7 +5184,8 @@ impl Vm {
                                 outcomes.push(crate::parallel::ItemOutcome {
                                     output,
                                     result: Err(error),
-                                    steps,
+                                    cancelled,
+                                    steps: used_steps,
                                 });
                                 failed = true;
                                 break;
@@ -5090,6 +5196,7 @@ impl Vm {
                         outcomes.push(crate::parallel::ItemOutcome {
                             output: Vec::new(),
                             result: Ok(Value::Nothing()),
+                            cancelled: false,
                             steps: 0,
                         });
                     }
@@ -5103,18 +5210,37 @@ impl Vm {
         let chunk_results = crate::parallel::run_work_stealing(tasks, workers)
             .map_err(|message| Error::Runtime(message, span))?;
         drop(reservation);
-        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let mut remaining_steps = max_steps.saturating_sub(start_steps);
+        let mut consumed_steps = 0usize;
         let mut partials = Vec::with_capacity(chunk_results.len());
+        let mut first_cancelled_error = None;
         for chunk in chunk_results {
             for outcome in chunk.outcomes {
-                crate::parallel::charge_deterministic_steps(
-                    shared_steps.as_ref(),
-                    &mut self.steps,
-                    outcome.steps,
-                    max_steps,
-                )
-                .map_err(|message| Error::Limit(message, span))?;
-                for line in outcome.output {
+                let crate::parallel::ItemOutcome {
+                    output,
+                    result,
+                    cancelled,
+                    steps,
+                } = outcome;
+                if steps > remaining_steps {
+                    self.steps = self.steps.max(max_steps);
+                    if let Some(shared) = &self.shared_steps {
+                        crate::parallel::advance_shared_steps(shared, remaining_steps, max_steps);
+                    }
+                    return Err(Error::Limit(
+                        crate::parallel::step_budget_message(max_steps),
+                        span,
+                    ));
+                }
+                remaining_steps -= steps;
+                consumed_steps = consumed_steps.saturating_add(steps);
+                self.steps = self
+                    .steps
+                    .max(start_steps.saturating_add(consumed_steps).min(max_steps));
+                if let Some(shared) = &self.shared_steps {
+                    crate::parallel::advance_shared_steps(shared, steps, max_steps);
+                }
+                for line in output {
                     let needed = line.len().saturating_add(1);
                     if self.output_full || self.output_bytes.saturating_add(needed) > limit {
                         self.output_full = true;
@@ -5126,7 +5252,7 @@ impl Vm {
                     self.output_bytes += needed;
                     self.output.push(line);
                 }
-                match outcome.result {
+                match result {
                     Ok(_) => {}
                     Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
                         self.output_full = true;
@@ -5135,6 +5261,11 @@ impl Vm {
                             span,
                         ));
                     }
+                    Err(error) if cancelled => {
+                        if first_cancelled_error.is_none() {
+                            first_cancelled_error = Some(error);
+                        }
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -5142,25 +5273,29 @@ impl Vm {
                 partials.push(partial);
             }
         }
+        if let Some(error) = first_cancelled_error {
+            crate::channel::record_cancellation(&error);
+            return Err(error);
+        }
         let mut partials = partials.into_iter();
         let mut acc = partials.next().unwrap_or(Value::Nothing());
         for partial in partials {
             let mut worker = self.fork_for_parallel_worker();
             worker.max_call_depth = child_depth;
-            worker.steps = 0;
+            worker.steps = self.steps;
             worker.max_steps = max_steps;
             worker.shared_steps = None;
+            worker.shared_output = Some(Arc::clone(&shared_output));
             worker.cancel_token = Some(Arc::clone(&scope_cancel));
+            let before_steps = worker.steps;
             let outcome = worker.call_user_function(&function.name, &function, &[acc, partial]);
+            let used_steps = worker.steps.saturating_sub(before_steps);
             let output = worker.take_output();
-            let combine_steps = worker.steps;
-            crate::parallel::charge_deterministic_steps(
-                shared_steps.as_ref(),
-                &mut self.steps,
-                combine_steps,
-                max_steps,
-            )
-            .map_err(|message| Error::Limit(message, span))?;
+            self.steps = self.steps.max(worker.steps.min(max_steps));
+            if let Some(shared) = &self.shared_steps {
+                crate::parallel::advance_shared_steps(shared, used_steps, max_steps);
+            }
+            let cancelled = crate::channel::take_cancellation(&outcome);
             for line in output {
                 let needed = line.len().saturating_add(1);
                 if self.output_full || self.output_bytes.saturating_add(needed) > limit {
@@ -5182,11 +5317,12 @@ impl Vm {
                         span,
                     ));
                 }
+                Err(error) if cancelled => {
+                    crate::channel::record_cancellation(&error);
+                    return Err(error);
+                }
                 Err(error) => return Err(error),
             };
-        }
-        if let Some(shared) = shared_steps.as_ref() {
-            self.steps = self.steps.max(shared.load(Ordering::Acquire));
         }
         Ok(acc)
     }
@@ -5380,6 +5516,7 @@ impl Vm {
         vm.globals = self.globals.clone();
         vm.constants = self.constants.clone();
         vm.shared_steps = self.shared_steps.clone();
+        vm.shared_output = self.shared_output.clone();
         vm.cancel_token = self.cancel_token.clone();
         vm.holds_runnable_slot = self.holds_runnable_slot;
         vm.active_yield = None;
@@ -5396,9 +5533,9 @@ impl Vm {
         vm.locals = self.locals.clone();
         vm.frame_scope_base = self.frame_scope_base;
         // A worker gets a deterministic private output budget seeded with the
-        // bytes the parent has already committed. It never consumes a shared
-        // atomic: the ordered merge is the sole owner of program output
-        // admission, so which lines survive does not depend on thread timing.
+        // bytes the parent has already committed. The shared cap only guards
+        // aggregate memory across chunks; the ordered merge remains the
+        // deterministic authority on which lines survive.
         vm.output_bytes = self.output_bytes;
         vm.output_full = self.output_full;
         vm
@@ -5440,10 +5577,7 @@ impl Vm {
     fn merge_fiber_snapshot(&mut self, snapshot: FiberSnapshot) -> Result<()> {
         if snapshot.steps > self.max_steps {
             return Err(Error::Limit(
-                format!(
-                    "Step budget of {} reached before the program finished",
-                    self.max_steps
-                ),
+                crate::parallel::step_budget_message(self.max_steps),
                 self.span(),
             ));
         }
@@ -6457,6 +6591,46 @@ classify({})
             vm.channel_program.debug_counts().2,
             0,
             "a panicking child's guard must release its live-worker slot"
+        );
+    }
+
+    #[test]
+    fn edge_parallel_map_workers_charge_the_enclosing_step_budget_in_flight() {
+        let source = "set c to channel.create()\n\
+            set work to to (x)\n\
+                channel.send(c, x)\n\
+                give back x\n\
+            end\n";
+        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+        let program = crate::parser::parse(tokens).expect("source parses");
+        let mut vm = Vm::new();
+        vm.set_echo(false);
+        vm.run(&program).expect("definitions run");
+        let work = vm.get_var("work").expect("work is defined");
+        let used = vm.steps;
+        vm.max_steps = used;
+        vm.shared_steps = Some(Arc::new(std::sync::atomic::AtomicUsize::new(used)));
+        let error = vm
+            .run_parallel_collection(
+                "map",
+                vec![
+                    Value::list(vec![Value::Number(1.0), Value::Number(2.0)]),
+                    work,
+                ],
+            )
+            .expect_err("workers must observe the enclosing shared step budget");
+        assert!(
+            error.to_string().contains("Step budget"),
+            "unexpected budget error: {error}"
+        );
+        assert!(
+            matches!(error, Error::Limit(_, _)),
+            "step budget exhaustion must be a Limit error"
+        );
+        assert_eq!(
+            vm.channel_program.debug_buffered_bytes(),
+            0,
+            "no worker may execute its body after the enclosing budget is exhausted"
         );
     }
 
