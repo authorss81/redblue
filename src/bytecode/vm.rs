@@ -5943,8 +5943,11 @@ impl BytecodeVm {
                     let used_steps = worker.steps.saturating_sub(item_start);
                     chunk_consumed = chunk_consumed.saturating_add(used_steps);
                     let cancelled = crate::channel::take_cancellation(&outcome);
-                    chunk_output_bytes = chunk_output_bytes
-                        .saturating_add(crate::parallel::output_bytes_of(&output));
+                    chunk_output_bytes = crate::parallel::accumulate_output_bytes(
+                        chunk_output_bytes,
+                        &output,
+                        limit,
+                    );
                     if outcome.as_ref().err().is_some_and(|error| {
                         crate::parallel::is_step_budget_error(error, max_steps)
                     }) {
@@ -6241,8 +6244,11 @@ impl BytecodeVm {
                         let used_steps = worker.steps.saturating_sub(item_start);
                         chunk_consumed = chunk_consumed.saturating_add(used_steps);
                         let cancelled = crate::channel::take_cancellation(&outcome);
-                        chunk_output_bytes = chunk_output_bytes
-                            .saturating_add(crate::parallel::output_bytes_of(&output));
+                        chunk_output_bytes = crate::parallel::accumulate_output_bytes(
+                            chunk_output_bytes,
+                            &output,
+                            limit,
+                        );
                         if outcome.as_ref().err().is_some_and(|error| {
                             crate::parallel::is_step_budget_error(error, max_steps)
                         }) {
@@ -9483,6 +9489,35 @@ mod explicit_limits_tests {
             vm.channel_program.debug_buffered_bytes(),
             0,
             "no bytecode worker may execute its body after the enclosing budget is exhausted"
+        );
+    }
+
+    #[test]
+    fn edge_parallel_single_granted_worker_prints_multi_chunk_output_in_order_in_bytecode() {
+        let source = r#"
+parallel for each x in [1, 2, 3]
+    say to_text(x)
+end
+"#;
+        let chunk = crate::bytecode::compile_source(source).expect("source should compile");
+        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+        let mut vm = BytecodeVm::new();
+        vm.set_echo(false);
+        let reservation = vm
+            .channel_program
+            .reserve_collection_workers(cap - 1)
+            .expect("reserving all but one live worker slot succeeds");
+        let outcome = vm.run(&chunk);
+        let output = vm.take_output();
+        drop(reservation);
+        assert!(
+            outcome.is_ok(),
+            "single-worker multi-chunk bytecode output must not deadlock or fail: {outcome:?}"
+        );
+        assert_eq!(
+            output,
+            vec!["1", "2", "3"],
+            "the one granted worker must run bytecode chunks in ascending index order"
         );
     }
 

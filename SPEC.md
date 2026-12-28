@@ -564,19 +564,19 @@ left-folded in chunk order). All three use a bounded number of worker threads
 and reject non-list inputs, wrong callback arities, and lists longer than the
 VM's iteration limit.
 
-Collection workers account for steps and output deterministically without
-dividing either program budget by the chunk count. Every chunk may draw on the
-full remaining program step budget, so a single heavy item never fails just
-because the list produced many chunks; workers charge private step counters and
-the ordered merge charges each item's steps in item order, enforcing the
-program-wide `max_steps` total as the sole admission point (an item that pushes
-the program past the budget fails with `Step budget of N reached before the
-program finished`). Likewise each chunk buffers privately only up to the
-program's `MAX_OUTPUT_BYTES` limit, and the ordered merge is the sole admission
-point for the program-wide output total, refusing any line past the cap with
-the program's `Output past the limit` error. A small parallel collection whose
-merged output is under the program cap therefore never fails because of how
-many chunks it was split into.
+Collection workers account for steps and output deterministically. The remaining program step budget
+is partitioned across deterministic chunks (allowances sum to the remaining budget and depend only
+on chunk count, never scheduling); each chunk's items advance through its allowance window carrying
+consumed steps forward. A chunk that exhausts its window is discarded and replayed in item order at
+the ordered merge, which charges each item's steps against the program-wide `max_steps` total as the
+sole admission point (an item past the budget fails with `Step budget of N reached before the
+program finished`). A heavy item can therefore still use the remaining program budget even when the
+list produced many chunks, without every chunk speculatively running the full budget at once. For
+output, every chunk charges through an ordered gate (a root gate seeded with committed bytes, or a
+child gate forwarding to the enclosing chunk) so only the next chunk may charge until earlier
+chunks finish; the gate enforces the program's `MAX_OUTPUT_BYTES` aggregate limit, refunds
+speculative charges from replayed chunks, and the ordered merge appends lines and rechecks the program
+total, refusing any line past the cap with `Output past the limit`. A small collection whose merged output is under the cap never fails merely because of how many chunks it was split into.
 
 ### For Loop (Range)
 

@@ -197,13 +197,8 @@ pub(crate) fn advance_shared_steps(shared: &SharedStepBudget, amount: usize, max
 
 /// Adds the bytes one finished item buffered to its chunk's running output
 /// total, clamped to `limit`.
-#[cfg(test)]
 pub(crate) fn accumulate_output_bytes(buffered: usize, lines: &[String], limit: usize) -> usize {
-    lines.iter().fold(buffered, |total, line| {
-        total
-            .saturating_add(line.len().saturating_add(1))
-            .min(limit)
-    })
+    buffered.saturating_add(output_bytes_of(lines)).min(limit)
 }
 
 /// Total bytes of a list of output lines, counting the newline byte per line.
@@ -421,8 +416,38 @@ impl ChunkOutputGate {
 
     /// Refunds bytes charged for an in-flight chunk whose speculative output
     /// is discarded and deterministically replayed.
+    ///
+    /// `MERGE_SLOT` refunds bytes charged through [`Self::merge_charge`], such
+    /// as a nested collection running inside a reduce fold worker: a root gate
+    /// subtracts from its aggregate count and a child gate forwards the refund
+    /// to its enclosing parent slot, which may itself be a merge slot.
     pub(crate) fn release(&self, chunk_index: usize, amount: usize) {
         if amount == 0 {
+            return;
+        }
+        if chunk_index == MERGE_SLOT {
+            let parent_target;
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.aborted {
+                    return;
+                }
+                match &state.parent {
+                    Some((parent, slot)) => {
+                        parent_target = Some((Arc::clone(parent), *slot));
+                    }
+                    None => {
+                        state.used = state.used.saturating_sub(amount);
+                        return;
+                    }
+                }
+            }
+            if let Some((parent, slot)) = parent_target {
+                parent.release(slot, amount);
+            }
             return;
         }
         let parent_target;
@@ -758,7 +783,24 @@ where
     }
 
     let first = tasks.remove(0);
-    let rest = tasks;
+    // Queue the remaining chunks in ascending index order and let every
+    // scheduler task pop the next chunk from the shared front of this queue
+    // only when that task begins running. A worker blocked charging chunk `i`
+    // in the ordered output gate can therefore only be waiting for chunk
+    // `i - 1`, which has already been popped by another worker (or has already
+    // finished); the dependency chain always reaches chunk 0 on its dedicated
+    // thread, so the ordered gate can never deadlock. This also makes
+    // single-worker execution process chunks 1, 2, ... in ascending order
+    // instead of newest-first, regardless of how the scheduler refills its
+    // local deque or how many workers it was granted.
+    let rest_len = tasks.len();
+    let pending: std::collections::VecDeque<(usize, Box<dyn FnOnce() -> R + Send + 'static>)> =
+        tasks
+            .into_iter()
+            .enumerate()
+            .map(|(offset, task)| (offset + 1, task))
+            .collect();
+    let queue = Arc::new(Mutex::new(pending));
     let (sender, receiver) = std::sync::mpsc::channel::<(usize, Result<R, String>)>();
     let first_sender = sender.clone();
     let rest_sender = sender.clone();
@@ -777,20 +819,29 @@ where
         });
 
         let worker_count = workers
-            .clamp(1, rest.len())
+            .clamp(1, rest_len)
             .min(crate::scheduler::MAX_WORKERS);
         let scheduler_handle = scope.spawn(move || -> Result<(), String> {
             let scheduler = crate::scheduler::Scheduler::new(
                 crate::scheduler::SchedulerConfig::new(worker_count, 256),
             )
             .map_err(|error| format!("parallel loop could not start its worker pool: {error}"))?;
-            let wrapped: Vec<Box<dyn FnOnce() + Send>> = rest
-                .into_iter()
-                .enumerate()
-                .map(|(offset, task)| {
+            let wrapped: Vec<Box<dyn FnOnce() + Send>> = (0..rest_len)
+                .map(|_| {
                     let sender = rest_sender.clone();
-                    let index = offset + 1;
+                    let queue = Arc::clone(&queue);
                     Box::new(move || {
+                        let next = queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .pop_front();
+                        let Some((index, task)) = next else {
+                            let _ = sender.send((
+                                usize::MAX,
+                                Err("parallel loop task queue was unexpectedly empty".to_string()),
+                            ));
+                            return;
+                        };
                         let result =
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
                                 Ok(value) => Ok(value),
@@ -1164,6 +1215,59 @@ mod tests {
     }
 
     #[test]
+    fn edge_chunk_output_gate_release_refunds_merge_slot() {
+        let root = ChunkOutputGate::root(2, false, 1, 10);
+        assert!(root.merge_charge(4));
+        assert_eq!(root.used(), 6);
+        root.release(MERGE_SLOT, 4);
+        assert_eq!(
+            root.used(),
+            2,
+            "a root gate must refund bytes charged through the merge slot"
+        );
+
+        assert!(root.merge_charge(3));
+        assert_eq!(root.used(), 5);
+        let child = ChunkOutputGate::child(Arc::clone(&root), MERGE_SLOT, 1);
+        assert!(child.charge(0, 2));
+        assert_eq!(root.used(), 7);
+        child.release(0, 2);
+        assert_eq!(
+            root.used(),
+            5,
+            "a child gate must forward a merge-slot refund to its parent"
+        );
+    }
+
+    #[test]
+    fn edge_work_stealing_ordered_single_worker_runs_chunks_in_order() {
+        let gate = ChunkOutputGate::root(0, false, 4, 100);
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..4)
+            .map(|index| {
+                let gate = Arc::clone(&gate);
+                Box::new(move || {
+                    assert!(
+                        gate.charge(index, 1),
+                        "chunk {index} should be able to charge its output"
+                    );
+                    index
+                }) as Box<dyn FnOnce() -> usize + Send>
+            })
+            .collect();
+        let mut delivered = Vec::new();
+        run_work_stealing_ordered(tasks, 1, &gate, |index, result| {
+            delivered.push((index, result));
+            Ok(())
+        })
+        .expect("single-worker ordered execution must finish without deadlocking");
+        assert_eq!(
+            delivered,
+            vec![(0, 0), (1, 1), (2, 2), (3, 3)],
+            "single-worker chunks must run and deliver in ascending index order"
+        );
+    }
+
+    #[test]
     fn edge_chunk_output_gate_abort_wakes_waiters() {
         let gate = ChunkOutputGate::root(0, false, 2, 10);
         let waiting = Arc::clone(&gate);
@@ -1219,6 +1323,85 @@ mod tests {
         }
         assert_eq!(planned_chunk_step_allowance(25, 0, 0), 0);
         assert_eq!(planned_chunk_step_allowance(25, 8, 8), 0);
+    }
+
+    #[test]
+    fn edge_chunk_step_allowance_handles_tiny_remaining_budget() {
+        let remaining = 3usize;
+        let chunks = 64usize;
+        let allowances: Vec<usize> = (0..chunks)
+            .map(|index| planned_chunk_step_allowance(remaining, index, chunks))
+            .collect();
+        assert_eq!(
+            &allowances[..4],
+            &[1, 1, 1, 0],
+            "a remaining budget smaller than the chunk count gives one step to the first chunks and zero to the rest"
+        );
+        assert_eq!(allowances.iter().sum::<usize>(), remaining);
+        for index in 0..8 {
+            assert_eq!(
+                planned_chunk_step_allowance(25, index, 8),
+                if index < 1 { 4 } else { 3 },
+                "non-divisible budgets distribute the remainder deterministically to leading chunks"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_collection_call_rejects_a_non_function_callback() {
+        let args = [Value::list(vec![Value::Number(1.0)]), Value::Number(2.0)];
+        assert!(
+            parse_collection_call("map", &args).is_err(),
+            "a non-function callback must be refused with an error"
+        );
+        let missing = [Value::list(vec![Value::Number(1.0)])];
+        assert!(
+            parse_collection_call("map", &missing).is_err(),
+            "a missing callback argument must be refused with an error"
+        );
+        let wrong_reduce_arity = [
+            Value::list(vec![Value::Number(1.0)]),
+            Value::Number(2.0),
+            Value::Number(3.0),
+            Value::Number(4.0),
+        ];
+        assert!(
+            parse_collection_call("reduce", &wrong_reduce_arity).is_err(),
+            "too many reduce arguments must be refused with an error"
+        );
+    }
+
+    #[test]
+    fn edge_chunk_step_allowance_window_inherits_consumption_across_items() {
+        let remaining = 100usize;
+        let chunks = 4usize;
+        let allowance = planned_chunk_step_allowance(remaining, 0, chunks);
+        assert_eq!(
+            allowance, 25,
+            "each chunk receives an equal partition share when the budget divides evenly"
+        );
+        let max_steps = 100usize;
+        let chunk_start = max_steps.saturating_sub(allowance);
+        assert_eq!(chunk_start, 75);
+        let first = next_chunk_step_start(chunk_start, 0, max_steps);
+        let second = next_chunk_step_start(chunk_start, 9, max_steps);
+        let third = next_chunk_step_start(chunk_start, 18, max_steps);
+        assert_eq!(
+            (first, second, third),
+            (75, 84, 93),
+            "later items start after the steps earlier items in the same chunk consumed"
+        );
+        let third_used = max_steps - third;
+        let consumed = 18 + third_used;
+        assert_eq!(
+            consumed, allowance,
+            "items in one chunk spend at most the chunk's partition allowance"
+        );
+        assert_eq!(
+            next_chunk_step_start(chunk_start, consumed, max_steps),
+            100,
+            "the next item starts at the program limit and is not run speculatively"
+        );
     }
 
     #[test]

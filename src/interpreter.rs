@@ -5263,8 +5263,11 @@ impl Vm {
                     chunk_consumed = chunk_consumed.saturating_add(used_steps);
                     let cancelled = crate::channel::take_cancellation(&outcome);
                     let output = worker.take_output();
-                    chunk_output_bytes = chunk_output_bytes
-                        .saturating_add(crate::parallel::output_bytes_of(&output));
+                    chunk_output_bytes = crate::parallel::accumulate_output_bytes(
+                        chunk_output_bytes,
+                        &output,
+                        limit,
+                    );
                     if outcome.as_ref().err().is_some_and(|error| {
                         crate::parallel::is_step_budget_error(error, max_steps)
                     }) {
@@ -5557,8 +5560,11 @@ impl Vm {
                         chunk_consumed = chunk_consumed.saturating_add(used_steps);
                         let cancelled = crate::channel::take_cancellation(&outcome);
                         let output = worker.take_output();
-                        chunk_output_bytes = chunk_output_bytes
-                            .saturating_add(crate::parallel::output_bytes_of(&output));
+                        chunk_output_bytes = crate::parallel::accumulate_output_bytes(
+                            chunk_output_bytes,
+                            &output,
+                            limit,
+                        );
                         if outcome.as_ref().err().is_some_and(|error| {
                             crate::parallel::is_step_budget_error(error, max_steps)
                         }) {
@@ -7082,6 +7088,35 @@ classify({})
             vm.channel_program.debug_buffered_bytes(),
             0,
             "no worker may execute its body after the enclosing budget is exhausted"
+        );
+    }
+
+    #[test]
+    fn edge_parallel_single_granted_worker_prints_multi_chunk_output_in_order() {
+        let source = r#"
+parallel for each x in [1, 2, 3]
+    say to_text(x)
+end
+"#;
+        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+        let program = crate::parser::parse(tokens).expect("source parses");
+        let cap = crate::parallel::MAX_LIVE_PARALLEL_WORKERS;
+        let mut vm = Vm::new();
+        let reservation = vm
+            .channel_program
+            .reserve_collection_workers(cap - 1)
+            .expect("reserving all but one live worker slot succeeds");
+        let outcome = vm.run_quietly(&program);
+        let output = vm.take_output();
+        drop(reservation);
+        assert!(
+            outcome.is_ok(),
+            "single-worker multi-chunk output must not deadlock or fail: {outcome:?}"
+        );
+        assert_eq!(
+            output,
+            vec!["1", "2", "3"],
+            "the one granted worker must run chunks in ascending index order"
         );
     }
 

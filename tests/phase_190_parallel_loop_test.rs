@@ -1170,8 +1170,8 @@ set values to parallel.map([{}], work)
         "a later item in a chunk must inherit the chunk's consumed step count, not reset it; ran {walker_count} items"
     );
     assert!(
-        walker_count <= 64 * 6,
-        "each of the 64 chunks may spend the full 12-step budget, and each item costs at least two steps, so no chunk may run all 10 items; ran {walker_count} items"
+        walker_count <= 18,
+        "with at most 12 remaining steps and 64 chunks, at most 12 chunks receive a 1-step partition share (and the rest receive 0), each can write at most one speculative file, and ordered replay completes at most 6 two-step items; ran {walker_count} items"
     );
 }
 
@@ -1180,8 +1180,8 @@ fn edge_parallel_small_list_item_output_below_program_cap_succeeds() {
     // A single item may print most of the program output cap even though the
     // 3-item list is split into three one-item chunks. The merged output is
     // 2,000,008 bytes, well under MAX_OUTPUT_BYTES, so parallel.map must
-    // succeed with the same ordered output on both engines; the old 1/N
-    // per-chunk output partition would have refused item 1's second line.
+    // succeed with the same ordered output on both engines; per-chunk output
+    // charges share the ordered program-wide gate rather than a 1/N partition.
     let source = r#"
 set line to text.pad("x", 1000000, "x")
 set noisy to to (x)
@@ -1216,9 +1216,10 @@ say to_text(length(values))
 
 #[test]
 fn edge_parallel_heavy_item_fits_program_step_budget() {
-    // The first item alone spends more than max_steps / chunk_count but the
-    // whole program fits inside max_steps, so the parallel loop must not refuse
-    // it with a 1/N per-chunk step partition.
+    // The first item alone spends more than its chunk's partition allowance
+    // (max_steps / chunk_count), so the chunk is incomplete and the item is
+    // replayed at the ordered merge against the full remaining program budget;
+    // the whole program fits inside max_steps, so the loop must succeed.
     let map_source = r#"
 set work to to (x)
     if x is 1 then
@@ -1332,4 +1333,158 @@ say to_text(total)
     );
     assert!(walked_output.is_empty());
     assert!(vmmed_output.is_empty());
+}
+
+#[test]
+fn edge_parallel_effectful_calls_rejected_by_analyzer() {
+    let direct_loop = r#"
+parallel for each x in [1, 2, 3]
+    files.write("/tmp/unused-phase190", to_text(x))
+end
+"#;
+    let inline_map = r#"
+set values to parallel.map([1, 2, 3], to (x)
+    files.write("/tmp/unused-phase190", to_text(x))
+    give back x
+end)
+"#;
+    let aliased_import = r#"
+import files as f
+set values to parallel.map([1, 2], to (x)
+    f.write("/tmp/unused-phase190", to_text(x))
+    give back x
+end)
+"#;
+    let named_helper = r#"
+to write_item(x)
+    files.write("/tmp/unused-phase190", to_text(x))
+    give back x
+end
+to work(x)
+    give back write_item(x)
+end
+set values to parallel.map([1, 2], work)
+"#;
+    let reduce_callback = r#"
+set combine to to (a, b)
+    files.write("/tmp/unused-phase190", to_text(b))
+    give back a + b
+end
+set total to parallel.reduce([1, 2, 3], combine, 0)
+"#;
+    let cases = [
+        ("parallel for each body", direct_loop),
+        ("inline parallel.map callback", inline_map),
+        ("aliased import in callback", aliased_import),
+        ("named helper chain", named_helper),
+        ("parallel.reduce callback", reduce_callback),
+    ];
+    for (label, source) in cases {
+        let program = parse(source).expect("case should parse before analysis");
+        eprintln!("CASE {label}: {:?}", program.statements);
+        let result = redblue::analyzer::analyze(&program).map_err(|e| e.to_string());
+        eprintln!("RESULT {label}: {result:?}");
+        let error = result.expect_err("the analyzer must refuse effectful stdlib calls in parallel work");
+        assert!(
+            error.contains("effectful function"),
+            "{label} must be rejected for calling an effectful function, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn edge_parallel_named_heavy_side_effecting_callback_rejected_before_any_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SERIAL: AtomicUsize = AtomicUsize::new(0);
+    let tag = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "rb-phase190-effect-{}-{tag}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let path_text = path.to_string_lossy().replace('\\', "/");
+    let source = format!(
+        r#"
+set work to to (x)
+    files.write("{path_text}", to_text(x))
+    set n to 0
+    repeat 2000 times
+        set n to n + 1
+    end
+    give back x
+end
+set values to parallel.map([1, 2, 3], work)
+"#
+    );
+
+    let program = parse(&source).expect("source should parse");
+    let analyzed = redblue::analyzer::analyze(&program)
+        .expect_err("a named heavy side-effecting callback must fail analysis")
+        .to_string();
+    assert!(
+        analyzed.contains("effectful function 'work'"),
+        "the analyzer must name the effectful callback, got: {analyzed}"
+    );
+    let source_error = redblue::run_source_in(&source, std::path::Path::new("."))
+        .expect_err("the tree-walking pipeline must refuse the effectful callback")
+        .to_string();
+    assert!(
+        source_error.contains("effectful function 'work'"),
+        "unexpected tree-walking pipeline error: {source_error}"
+    );
+    let compiled_error = redblue::compile_source(&source)
+        .expect_err("the bytecode pipeline must refuse the effectful callback")
+        .to_string();
+    assert!(
+        compiled_error.contains("effectful function 'work'"),
+        "unexpected bytecode pipeline error: {compiled_error}"
+    );
+    assert!(
+        !path.exists(),
+        "analysis must refuse the program before a speculative or replayed item can write"
+    );
+}
+
+#[test]
+fn edge_parallel_nested_map_inside_reduce_fold_refunds_incomplete_inner_chunk() {
+    let items: Vec<String> = (0..65).map(|number| number.to_string()).collect();
+    let source = format!(
+        r#"
+set big to text.pad("x", 2500000, "x")
+set inner_work to to (x)
+    if x is 1 then
+        say big
+        set n to 0
+        repeat 4000 times
+            set n to n + 1
+        end
+    end
+    give back x
+end
+set combine to to (a, b)
+    if b is 64 then
+        set inner to parallel.map([1, 2, 3], inner_work)
+        give back a + b + length(inner)
+    end
+    give back a + b
+end
+set total to parallel.reduce([{}], combine, 0)
+say to_text(total)
+"#,
+        items.join(", ")
+    );
+    let ((walked, walked_output), (vmmed, vmmed_output)) =
+        both_with_limits(&source, 100_000, 20_000);
+    assert_eq!(
+        walked,
+        Ok(()),
+        "tree-walking engine must refund an incomplete nested chunk inside a reduce fold"
+    );
+    assert_eq!(vmmed, walked, "bytecode engine must agree");
+    assert_eq!(walked_output, vmmed_output);
+    assert_eq!(walked_output.len(), 2, "expected the big line and total");
+    assert_eq!(walked_output[0].len(), 2_500_000);
+    assert!(walked_output[0].bytes().all(|byte| byte == b'x'));
+    assert_eq!(walked_output[1], "2083");
 }
