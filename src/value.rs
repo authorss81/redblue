@@ -5131,6 +5131,7 @@ impl fmt::Display for ValueKind {
             ValueKind::Record(fields) => {
                 let fields: Vec<String> = fields
                     .iter()
+                    .filter(|(k, _)| !crate::channel::is_hidden_field(k))
                     .map(|(k, v)| format!("{}: {}", k, v))
                     .collect();
                 write!(f, "{{{}}}", fields.join(", "))

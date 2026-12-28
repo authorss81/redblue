@@ -66,6 +66,31 @@ fn both_with_limits(
     (walked, vmmed)
 }
 
+type EngineRun = (Result<Vec<String>, String>, Vec<String>);
+
+fn both_with_limits_and_output(
+    source: &str,
+    max_iterations: usize,
+    max_steps: usize,
+) -> (EngineRun, EngineRun) {
+    let program = parse(source).expect("source should parse");
+
+    let mut walker = redblue::Vm::with_limits(max_iterations, max_steps);
+    let walker_outcome = walker
+        .run_quietly(&program)
+        .map_err(|error| error.to_string());
+    let walked_output = walker.take_output();
+    let walked = walker_outcome.map(|_| walked_output.clone());
+
+    let chunk = redblue::bytecode::compile_program(&program).expect("source should compile");
+    let mut vm = BytecodeVm::with_limits(max_iterations, max_steps);
+    vm.set_echo(false);
+    let vm_outcome = vm.run(&chunk).map_err(|error| error.to_string());
+    let vm_output = vm.take_output();
+    let vmmed = vm_outcome.map(|_| vm_output.clone());
+    ((walked, walked_output), (vmmed, vm_output))
+}
+
 fn both_error_quiet(source: &str) -> String {
     let program = parse(source).expect("source should parse");
 
@@ -496,6 +521,265 @@ say to_text(results[1])
 }
 
 #[test]
+fn edge_channel_receive_wakes_when_parallel_sender_sends() {
+    let source = r#"
+set c to channel.create()
+to consumer()
+  say "received " + channel.receive(c)
+  give back "consumer"
+end
+to producer()
+  channel.send(c, "hello")
+  give back "producer"
+end
+set results to parallel.run([consumer, producer])
+say to_text(results[0]) + "," + to_text(results[1])
+"#;
+    assert_eq!(
+        both_output(source),
+        vec!["received hello", "consumer,producer"],
+        "receiving from an empty open channel must wake when a parallel sibling sends"
+    );
+}
+
+#[test]
+fn edge_channel_close_wakes_blocked_parallel_receiver_with_closed_error() {
+    let source = r#"
+set c to channel.create()
+to waiter()
+  give back channel.receive(c)
+end
+to closer()
+  channel.close(c)
+end
+parallel.run([waiter, closer])
+"#;
+    assert!(
+        walker_output(source).is_err(),
+        "the tree-walking engine must report a closed-channel receive as an error"
+    );
+    assert!(
+        vm_output(source).is_err(),
+        "the bytecode engine must report a closed-channel receive as an error"
+    );
+    let message = both_error(source);
+    assert!(
+        message.to_lowercase().contains("closed"),
+        "closing a channel must wake a blocked parallel receiver with a closed error, got: {message}"
+    );
+}
+
+#[test]
+fn edge_channel_bounded_sender_wakes_on_close_with_closed_error() {
+    let source = r#"
+set c to channel.create(1)
+channel.send(c, "filled")
+to blocked_sender()
+  channel.send(c, "overflow")
+  give back "unexpected"
+end
+to closer()
+  channel.close(c)
+end
+parallel.run([blocked_sender, closer])
+"#;
+    let message = both_error(source);
+    assert!(
+        message.to_lowercase().contains("closed"),
+        "closing a full bounded channel must wake a blocked parallel sender with a closed error, got: {message}"
+    );
+}
+
+#[test]
+fn edge_parallel_sibling_error_wakes_blocked_channel_waiters() {
+    let receiver_first = r#"
+set c to channel.create()
+to receiver()
+  give back channel.receive(c)
+end
+to failing()
+  give back 1 / 0
+end
+parallel.run([receiver, failing])
+"#;
+    let message = both_error(receiver_first);
+    assert!(
+        message.contains("Division by zero"),
+        "a sibling error must wake and supersede a blocked receiver, got: {message}"
+    );
+
+    let blocked_sender = r#"
+set c to channel.create(1)
+channel.send(c, "filled")
+to sender()
+  channel.send(c, "overflow")
+  give back "unexpected"
+end
+to failing()
+  give back 1 / 0
+end
+parallel.run([sender, failing])
+"#;
+    let message = both_error(blocked_sender);
+    assert!(
+        message.contains("Division by zero"),
+        "a sibling error must wake and supersede a full-channel sender, got: {message}"
+    );
+}
+
+#[test]
+fn edge_inline_sibling_failure_wakes_blocked_channel_receiver() {
+    let source = r#"
+set c to channel.create()
+parallel.run([to() channel.receive(c) end, to() give back 1 / 0 end])
+"#;
+    let message = both_error(source);
+    assert!(
+        message.contains("Division by zero"),
+        "an inline failing sibling must wake a blocked receiver with the sibling error, got: {message}"
+    );
+}
+
+#[test]
+fn edge_unbounded_channel_buffer_cap_is_a_catchable_limit_in_both_engines() {
+    let source = r#"
+set c to channel.create()
+set sent to 0
+try
+  repeat 20000 times
+    channel.send(c, sent)
+    set sent to sent + 1
+  end
+  say "unexpected"
+catch error of Limit
+  say "limit " + error.kind
+end
+"#;
+    assert_eq!(both_output(source), vec!["limit Limit"]);
+}
+
+#[test]
+fn edge_channel_wait_wakes_when_sibling_returns_without_sending() {
+    let receiver = r#"
+set c to channel.create()
+to waiter()
+  give back channel.receive(c)
+end
+to idle()
+  give back 1
+end
+parallel.run([waiter, idle])
+"#;
+    let message = both_error(receiver);
+    assert!(
+        message.contains("no other task is runnable"),
+        "a receiver must not wait forever after its last sibling returned, got: {message}"
+    );
+
+    let sender = r#"
+set c to channel.create(1)
+channel.send(c, "filled")
+to blocked_sender()
+  channel.send(c, "overflow")
+  give back "unexpected"
+end
+to idle()
+  give back 1
+end
+parallel.run([blocked_sender, idle])
+"#;
+    let message = both_error(sender);
+    assert!(
+        message.contains("no other task is runnable"),
+        "a sender must not wait forever after its last sibling returned, got: {message}"
+    );
+}
+
+#[test]
+fn edge_main_thread_channel_wait_refuses_when_no_other_task_is_runnable() {
+    let message = both_error("channel.receive(channel.create())\n");
+    assert!(
+        message.contains("no other task is runnable"),
+        "a lone main thread must refuse to block on an empty channel, got: {message}"
+    );
+
+    let message = both_error(
+        "set c to channel.create(1)\nchannel.send(c, \"filled\")\nchannel.send(c, \"overflow\")\n",
+    );
+    assert!(
+        message.contains("no other task is runnable"),
+        "a lone main thread must refuse to block on a full bounded channel, got: {message}"
+    );
+}
+
+#[test]
+fn edge_parallel_child_looping_past_shared_budget_with_trivial_sibling() {
+    let source = r#"
+set spinner to to ()
+  say "spinner started"
+  set n to 0
+  repeat 100000 times
+    set n to n + 1
+  end
+  say "spinner done"
+  give back n
+end
+set trivial to to ()
+  give back 1
+end
+parallel.run([spinner, trivial])
+"#;
+    let ((walked, walked_output), (vmmed, vmmed_output)) =
+        both_with_limits_and_output(source, 100_000, 50);
+    let walked_error = walked.expect_err("the spinner must exhaust the shared step budget");
+    let vmmed_error = vmmed.expect_err("the bytecode spinner must exhaust the shared budget");
+    assert_eq!(
+        walked_error, vmmed_error,
+        "both engines must report the same shared budget refusal"
+    );
+    assert!(
+        walked_error.contains("Step budget of 50"),
+        "the refusal must name the shared budget, got: {walked_error}"
+    );
+    assert_eq!(
+        walked_output, vmmed_output,
+        "both engines must merge the same output on the shared-budget error path"
+    );
+    assert!(
+        walked_output.contains(&"spinner started".to_string()),
+        "the looping child must have started before exhausting the shared budget"
+    );
+    assert!(
+        !walked_output.contains(&"spinner done".to_string()),
+        "the shared budget must stop the looping child before it finishes"
+    );
+}
+
+#[test]
+fn edge_runtime_child_error_beats_sibling_output_limit() {
+    let source = r#"
+set line to text.pad("x", 1000000, "x")
+say line
+say line
+say line
+to failing()
+  give back 1 / 0
+end
+to noisy()
+  say line
+  say line
+  give back "noisy"
+end
+parallel.run([failing, noisy])
+"#;
+    let message = both_error_quiet(source);
+    assert!(
+        message.contains("Division by zero"),
+        "a failing child's Runtime error must not be masked by a sibling's output overflow, got: {message}"
+    );
+}
+
+#[test]
 fn edge_declared_channel_and_parallel_modules_take_precedence() {
     let source = r#"
 module channel
@@ -519,5 +803,93 @@ say parallel.run()
         both_output(source),
         vec!["shadowed channel", "shadowed parallel"],
         "a program-declared module must shadow the built-in primitive"
+    );
+}
+
+#[test]
+fn edge_fiber_parallel_child_blocked_on_empty_channel_fails_cleanly() {
+    let source = r#"
+set c to channel.create()
+set worker to to ()
+  give back parallel.run([to () give back channel.receive(c) end])
+end
+set f to fiber.spawn(worker)
+fiber.resume(f)
+"#;
+    let message = both_error(source);
+    assert!(
+        message.contains("no other task is runnable"),
+        "a fiber whose only parallel child blocks on an empty channel must fail cleanly, got: {message}"
+    );
+}
+
+#[test]
+fn edge_fiber_inside_parallel_child_receives_from_sibling() {
+    let source = r#"
+set c to channel.create()
+to receiver()
+  set f to fiber.spawn(to ()
+    give back channel.receive(c)
+  end)
+  give back fiber.resume(f)
+end
+to producer()
+  time.sleep(0.05)
+  channel.send(c, "from sibling")
+  give back "sent"
+end
+set results to parallel.run([receiver, producer])
+say to_text(results[0])
+say to_text(results[1])
+"#;
+    assert_eq!(
+        both_output(source),
+        vec!["from sibling", "sent"],
+        "a fiber inside a parallel child must be able to park until a sibling sends"
+    );
+}
+
+#[test]
+fn edge_channel_handle_display_is_opaque_and_deterministic() {
+    let source = r#"
+set c to channel.create()
+say c
+say to_text(c)
+"#;
+    let first = both_output(source);
+    let second = both_output(source);
+    assert_eq!(
+        first,
+        vec!["{}", "{}"],
+        "printing a channel handle must hide its internal marker field"
+    );
+    assert_eq!(
+        first, second,
+        "two programs run in the same process must print a channel handle identically"
+    );
+    assert!(
+        first.iter().all(|line| !line.contains("__channel_handle")),
+        "the channel handle's internal marker must not reach program output: {first:?}"
+    );
+}
+
+#[test]
+fn edge_forked_scratch_vm_parallel_child_blocked_fails_cleanly() {
+    let program = parse(
+        r#"
+set c to channel.create()
+parallel.run([to () give back channel.receive(c) end])
+"#,
+    )
+    .expect("source should parse");
+    let root = redblue::Vm::new();
+    let mut scratch = root.fork();
+    let error = scratch
+        .run_quietly(&program)
+        .expect_err("a scratch fork's blocked child must not hang")
+        .to_string();
+    assert!(
+        error.contains("no other task is runnable"),
+        "a forked scratch VM must release its inherited slot while its parallel child blocks, got: {error}"
     );
 }

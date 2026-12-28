@@ -4,6 +4,9 @@
 //! functions as separate arguments. Every child is joined before the scope
 //! returns, so no child outlives the block that started it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use crate::error::{Error, Span};
 use crate::value::{FunctionValue, Value, ValueKind};
 
@@ -32,6 +35,29 @@ impl ParallelFailure {
 
 fn runtime(message: impl Into<String>) -> ParallelFailure {
     ParallelFailure::Runtime(message.into())
+}
+
+/// A step counter shared by a parent and every parallel descendant. Charging
+/// uses a compare-and-swap so concurrent children cannot spend past the
+/// program's one step budget.
+pub(crate) type SharedStepBudget = Arc<AtomicUsize>;
+
+/// Charges one step against `shared`, returning the new total, or `None` once
+/// the program's `max_steps` budget is exhausted.
+pub(crate) fn charge_shared_step(shared: &SharedStepBudget, max_steps: usize) -> Option<usize> {
+    loop {
+        let used = shared.load(Ordering::Acquire);
+        if used >= max_steps {
+            return None;
+        }
+        let next = used + 1;
+        if shared
+            .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return Some(next);
+        }
+    }
 }
 
 /// Reads the child functions of a `parallel.run` call.

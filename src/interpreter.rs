@@ -22,6 +22,7 @@ use crate::value::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -914,6 +915,16 @@ pub struct Vm {
     /// `Arc`, so a handle created in a parallel child or fiber resolves in the
     /// parent and sibling tasks talk over the same channel.
     channel_program: std::sync::Arc<crate::channel::ChannelProgram>,
+    /// The shared step counter when this VM is a parallel child or runs inside
+    /// one. `None` on a root VM, which charges its own `steps` directly.
+    shared_steps: Option<crate::parallel::SharedStepBudget>,
+    /// The cancellation flag of the parallel scope this VM belongs to, if any.
+    cancel_token: Option<Arc<crate::channel::CancelToken>>,
+    /// Whether this execution context owns one of the channel subsystem's
+    /// runnable slots. Root and parallel-child VMs hold one, and a scratch or
+    /// fiber fork inherits the executing thread's slot: the resumer and its
+    /// fiber take turns on one logical slot, never both running at once.
+    holds_runnable_slot: bool,
     /// The yielding side of the fiber currently executing on this VM, if any.
     active_yield: Option<FiberYieldContext>,
     /// How many catch, finally or imported-module bodies are running on this
@@ -1336,6 +1347,9 @@ impl Vm {
             profiler: None,
             fiber_program: crate::fiber::FiberProgramRef::new_owner(),
             channel_program: crate::channel::ChannelProgram::new_owner(),
+            shared_steps: None,
+            cancel_token: None,
+            holds_runnable_slot: true,
             active_yield: None,
             nested_fiber_driver_depth: 0,
         }
@@ -1376,6 +1390,13 @@ impl Vm {
         forked.context = self.context.clone();
         forked.echo = self.echo;
         forked.channel_program = std::sync::Arc::clone(&self.channel_program);
+        forked.shared_steps = None;
+        forked.cancel_token = None;
+        // A fork runs on the calling thread, which still owns the program's
+        // runnable slot. Parallel children override this to `true` for the
+        // fresh slot reserved for them; fiber workers inherit the logical slot
+        // held by the resumer while they run.
+        forked.holds_runnable_slot = self.holds_runnable_slot;
         forked
     }
 
@@ -1627,6 +1648,22 @@ impl Vm {
     /// the unit is a statement on both engines and the two reach the budget at
     /// the same turn of the same loop.
     fn charge_step(&mut self) -> Result<()> {
+        if let Some(shared) = self.shared_steps.as_ref() {
+            let charged = crate::parallel::charge_shared_step(shared, self.max_steps);
+            return match charged {
+                Some(total) => {
+                    self.steps = self.steps.max(total);
+                    Ok(())
+                }
+                None => Err(Error::Limit(
+                    format!(
+                        "Step budget of {} reached before the program finished",
+                        self.max_steps
+                    ),
+                    self.span(),
+                )),
+            };
+        }
         if self.steps >= self.max_steps {
             return Err(Error::Limit(
                 format!(
@@ -4754,10 +4791,21 @@ impl Vm {
     /// Dispatches `channel.create`, `channel.send`, `channel.receive` and
     /// `channel.close` against this program's shared channel table.
     fn call_channel_module(&mut self, method: &str, args: Vec<Value>) -> Result<Value> {
+        let holds_slot = self.holds_runnable_slot;
         let outcome = match method {
             "create" => crate::channel::create(&self.channel_program, &args),
-            "send" => crate::channel::send(&self.channel_program, &args),
-            "receive" => crate::channel::receive(&self.channel_program, &args),
+            "send" => crate::channel::send(
+                &self.channel_program,
+                &args,
+                holds_slot,
+                self.cancel_token.as_deref(),
+            ),
+            "receive" => crate::channel::receive(
+                &self.channel_program,
+                &args,
+                holds_slot,
+                self.cancel_token.as_deref(),
+            ),
             "close" => crate::channel::close(&self.channel_program, &args),
             _ => {
                 return Err(Error::Runtime(
@@ -4791,29 +4839,55 @@ impl Vm {
             return Ok(Value::list(Vec::new()));
         }
         let span = self.span();
-        let remaining = self.max_steps.saturating_sub(self.steps);
+        let program = Arc::clone(&self.channel_program);
+        let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
+        let shared_steps = match &self.shared_steps {
+            Some(shared) => Arc::clone(shared),
+            None => Arc::new(std::sync::atomic::AtomicUsize::new(self.steps)),
+        };
         let (stack_size, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
-        let mut handles = Vec::with_capacity(functions.len());
+        let child_count = functions.len();
+        let parent_held_slot = self.holds_runnable_slot;
+        program.enter_parallel_scope(child_count, parent_held_slot);
+        if parent_held_slot {
+            self.holds_runnable_slot = false;
+        }
+        let mut handles = Vec::with_capacity(child_count);
         for (index, function) in functions.into_iter().enumerate() {
             let name = function.name.clone();
             let mut worker = self.fork_for_fiber();
-            worker.steps = 0;
-            worker.max_steps = remaining;
+            worker.steps = shared_steps.load(Ordering::Acquire);
+            worker.max_steps = self.max_steps;
             worker.max_call_depth = child_depth;
+            worker.shared_steps = Some(Arc::clone(&shared_steps));
+            worker.cancel_token = Some(Arc::clone(&scope_cancel));
+            worker.holds_runnable_slot = true;
+            let child_program = Arc::clone(&program);
+            let child_cancel = Arc::clone(&scope_cancel);
             let spawned = std::thread::Builder::new()
                 .name(format!("redblue-parallel-{index}"))
                 .stack_size(stack_size)
                 .spawn(move || {
+                    let mut guard =
+                        crate::channel::ParallelChildGuard::new(child_program, child_cancel);
                     let outcome = worker.call_user_function(&function.name, &function, &[]);
+                    if outcome.is_ok() {
+                        guard.mark_succeeded();
+                    }
                     let output = worker.take_output();
-                    let steps = worker.steps;
-                    (outcome, output, steps)
+                    drop(guard);
+                    (outcome, output)
                 });
             let entry = match spawned {
                 Ok(handle) => Ok(handle),
-                Err(error) => Err(format!(
-                    "parallel.run could not start child '{name}': {error}"
-                )),
+                Err(error) => {
+                    program.release_worker();
+                    scope_cancel.cancel();
+                    program.wake_all_waiters();
+                    Err(format!(
+                        "parallel.run could not start child '{name}': {error}"
+                    ))
+                }
             };
             handles.push((name, entry));
         }
@@ -4822,60 +4896,69 @@ impl Vm {
             match handle {
                 Ok(handle) => match handle.join() {
                     Ok(outcome) => joined.push(outcome),
-                    Err(_) => joined.push((
-                        Err(Error::Runtime(
-                            format!("parallel child '{name}' panicked before finishing"),
-                            span,
-                        )),
-                        Vec::new(),
-                        0,
-                    )),
+                    Err(_) => {
+                        scope_cancel.cancel();
+                        program.wake_all_waiters();
+                        joined.push((
+                            Err(Error::Runtime(
+                                format!("parallel child '{name}' panicked before finishing"),
+                                span,
+                            )),
+                            Vec::new(),
+                        ));
+                    }
                 },
-                Err(message) => joined.push((Err(Error::Runtime(message, span)), Vec::new(), 0)),
+                Err(message) => joined.push((Err(Error::Runtime(message, span)), Vec::new())),
             }
         }
-        let mut total_steps = 0usize;
-        for (_, _, steps) in &joined {
-            total_steps = total_steps.saturating_add(*steps);
+        if parent_held_slot {
+            program.acquire_slot();
+            self.holds_runnable_slot = true;
         }
-        let projected = self.steps.saturating_add(total_steps);
-        if projected > self.max_steps {
-            return Err(Error::Limit(
-                format!(
-                    "Step budget of {} reached before the program finished",
-                    self.max_steps
-                ),
-                span,
-            ));
-        }
-        self.steps = projected;
+        self.steps = self.steps.max(shared_steps.load(Ordering::Acquire));
         let limit = crate::wasm::MAX_OUTPUT_BYTES;
         let mut values = Vec::with_capacity(joined.len());
         let mut first_error = None;
-        for (outcome, output, _steps) in joined {
-            for line in output {
-                let needed = line.len().saturating_add(1);
-                if self.output_full || self.output_bytes.saturating_add(needed) > limit {
-                    self.output_full = true;
-                    return Err(Error::Limit(
-                        crate::fiber::output_limit_message(limit),
-                        span,
-                    ));
+        let mut first_cancelled_error = None;
+        let mut output_limit_hit = false;
+        for (outcome, output) in joined {
+            if !output_limit_hit {
+                for line in output {
+                    let needed = line.len().saturating_add(1);
+                    if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                        self.output_full = true;
+                        output_limit_hit = true;
+                        break;
+                    }
+                    self.output_bytes += needed;
+                    self.output.push(line);
                 }
-                self.output_bytes += needed;
-                self.output.push(line);
             }
             match outcome {
                 Ok(value) => values.push(value),
                 Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(crate::fiber::with_span(error, span));
+                    let error = crate::fiber::with_span(error, span);
+                    if crate::channel::is_cancellation_error(&error) {
+                        if first_cancelled_error.is_none() {
+                            first_cancelled_error = Some(error);
+                        }
+                    } else if first_error.is_none() {
+                        first_error = Some(error);
                     }
                     values.push(Value::Nothing());
                 }
             }
         }
         if let Some(error) = first_error {
+            return Err(error);
+        }
+        if output_limit_hit {
+            return Err(Error::Limit(
+                crate::fiber::output_limit_message(limit),
+                span,
+            ));
+        }
+        if let Some(error) = first_cancelled_error {
             return Err(error);
         }
         Ok(Value::list(values))
@@ -4907,6 +4990,9 @@ impl Vm {
         vm.context = self.context.clone();
         vm.globals = self.globals.clone();
         vm.constants = self.constants.clone();
+        vm.shared_steps = self.shared_steps.clone();
+        vm.cancel_token = self.cancel_token.clone();
+        vm.holds_runnable_slot = self.holds_runnable_slot;
         vm.active_yield = None;
         vm.nested_fiber_driver_depth = 0;
         vm
