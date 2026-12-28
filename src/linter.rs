@@ -306,6 +306,11 @@ impl Linter {
                 variable,
                 iterable,
                 body,
+            }
+            | Statement::ParallelForEach {
+                variable,
+                iterable,
+                body,
             } => {
                 self.analyze_expr(iterable);
                 self.analyze_loop_body(variable, span, body);

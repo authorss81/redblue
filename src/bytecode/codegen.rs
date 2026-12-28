@@ -758,6 +758,27 @@ impl Compiler {
                 self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
                 emit(code, Opcode::Jump, top, 0, line);
             }
+            Statement::ParallelForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                let call = Expr::MethodCall {
+                    receiver: Box::new(Expr::Variable("parallel".to_string(), stmt.span)),
+                    method: "for_each".to_string(),
+                    args: vec![
+                        iterable.clone(),
+                        Expr::FunctionLiteral {
+                            params: vec![variable.clone()],
+                            body: body.clone(),
+                        },
+                    ],
+                };
+                self.expr(&call, code, blocks, depth, line)?;
+                if !reads_value {
+                    emit(code, Opcode::Pop, 0, 0, line);
+                }
+            }
             Statement::ForRange {
                 variable,
                 start,

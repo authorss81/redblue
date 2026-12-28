@@ -3522,6 +3522,26 @@ impl Vm {
                 }
                 Ok(Value::Nothing())
             }
+            Statement::ParallelForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                let span = self.span();
+                let call = Expr::MethodCall {
+                    receiver: Box::new(Expr::Variable("parallel".to_string(), span)),
+                    method: "for_each".to_string(),
+                    args: vec![
+                        iterable.clone(),
+                        Expr::FunctionLiteral {
+                            params: vec![variable.clone()],
+                            body: body.clone(),
+                        },
+                    ],
+                };
+                self.evaluate(&call)?;
+                Ok(Value::Nothing())
+            }
             Statement::ForRange {
                 variable,
                 start,
@@ -4868,11 +4888,228 @@ impl Vm {
     fn call_parallel_module(&mut self, method: &str, args: Vec<Value>) -> Result<Value> {
         match method {
             "run" => self.run_parallel(args),
+            "for_each" => self.run_parallel_collection(method, args),
+            "map" => self.run_parallel_collection(method, args),
+            "reduce" => self.run_parallel_collection(method, args),
             _ => Err(Error::Runtime(
                 format!("Module 'parallel' has no function '{method}'"),
                 self.span(),
             )),
         }
+    }
+
+    /// Runs `parallel.for_each`, `parallel.map` and `parallel.reduce` over the
+    /// phase-169 work-stealing scheduler. Every item runs on a freshly forked,
+    /// isolated VM and the ordered merge makes output, results and the first
+    /// failing item deterministic regardless of which worker stole which chunk.
+    fn run_parallel_collection(&mut self, method: &str, args: Vec<Value>) -> Result<Value> {
+        let span = self.span();
+        let call = crate::parallel::parse_collection_call(method, &args)
+            .map_err(|failure| failure.into_error(span))?;
+        if call.items.len() > self.max_iterations {
+            return Err(Error::Limit(
+                format!(
+                    "Maximum of {} iterations reached in a 'parallel for each' loop",
+                    self.max_iterations
+                ),
+                span,
+            ));
+        }
+        if method == "reduce" {
+            return self.run_parallel_reduce(call, span);
+        }
+        let len = call.items.len();
+        if len == 0 {
+            return Ok(if method == "map" {
+                Value::list(Vec::new())
+            } else {
+                Value::Nothing()
+            });
+        }
+        let chunks = crate::parallel::planned_chunks(len);
+        let workers = crate::parallel::planned_workers(len);
+        let (_, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
+        let function = call.function;
+        let items = call.items;
+        let mut tasks: Vec<Box<dyn FnOnce() -> Vec<crate::parallel::ItemOutcome> + Send>> =
+            Vec::with_capacity(chunks.len());
+        for range in chunks {
+            let base = self.fork_for_fiber();
+            let function = function.clone();
+            let chunk_items: Vec<Value> = items[range].to_vec();
+            tasks.push(Box::new(move || {
+                let mut outcomes = Vec::with_capacity(chunk_items.len());
+                for item in chunk_items {
+                    let mut worker = base.fork_for_fiber();
+                    worker.max_call_depth = child_depth;
+                    let outcome = worker.call_user_function(&function.name, &function, &[item]);
+                    let output = worker.take_output();
+                    let failed = outcome.is_err();
+                    outcomes.push(crate::parallel::ItemOutcome {
+                        output,
+                        result: outcome,
+                    });
+                    if failed {
+                        break;
+                    }
+                }
+                outcomes
+            }));
+        }
+        let chunk_outcomes = crate::parallel::run_work_stealing(tasks, workers)
+            .map_err(|message| Error::Runtime(message, span))?;
+        let mut values = Vec::with_capacity(len);
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        for outcome in chunk_outcomes.into_iter().flatten() {
+            for line in outcome.output {
+                let needed = line.len().saturating_add(1);
+                if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                    self.output_full = true;
+                    return Err(Error::Limit(
+                        crate::fiber::output_limit_message(limit),
+                        span,
+                    ));
+                }
+                self.output_bytes += needed;
+                self.output.push(line);
+            }
+            let value = outcome.result?;
+            values.push(value);
+        }
+        Ok(if method == "map" {
+            Value::list(values)
+        } else {
+            Value::Nothing()
+        })
+    }
+
+    fn run_parallel_reduce(
+        &mut self,
+        call: crate::parallel::CollectionCall,
+        span: Span,
+    ) -> Result<Value> {
+        let crate::parallel::CollectionCall {
+            items,
+            function,
+            start,
+        } = call;
+        if items.is_empty() {
+            return match start {
+                Some(start) => Ok(start),
+                None => Err(Error::Runtime(
+                    "parallel.reduce requires a non-empty list when no start value is given"
+                        .to_string(),
+                    span,
+                )),
+            };
+        }
+        struct ReduceChunk {
+            outcomes: Vec<crate::parallel::ItemOutcome>,
+            partial: Option<Value>,
+        }
+        let chunks = crate::parallel::planned_chunks(items.len());
+        let workers = crate::parallel::planned_workers(items.len());
+        let (_, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
+        let overall_start = start.clone();
+        let mut tasks: Vec<Box<dyn FnOnce() -> ReduceChunk + Send>> =
+            Vec::with_capacity(chunks.len());
+        for range in chunks {
+            let base = self.fork_for_fiber();
+            let function = function.clone();
+            let chunk_items: Vec<Value> = items[range.clone()].to_vec();
+            let chunk_start = if range.start == 0 {
+                overall_start.clone()
+            } else {
+                None
+            };
+            tasks.push(Box::new(move || {
+                let mut outcomes = Vec::with_capacity(chunk_items.len());
+                let mut acc = chunk_start;
+                let mut failed = false;
+                for item in chunk_items {
+                    if let Some(current) = acc.take() {
+                        let mut worker = base.fork_for_fiber();
+                        worker.max_call_depth = child_depth;
+                        let outcome =
+                            worker.call_user_function(&function.name, &function, &[current, item]);
+                        let output = worker.take_output();
+                        match outcome {
+                            Ok(next) => {
+                                outcomes.push(crate::parallel::ItemOutcome {
+                                    output,
+                                    result: Ok(Value::Nothing()),
+                                });
+                                acc = Some(next);
+                            }
+                            Err(error) => {
+                                outcomes.push(crate::parallel::ItemOutcome {
+                                    output,
+                                    result: Err(error),
+                                });
+                                failed = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        acc = Some(item);
+                        outcomes.push(crate::parallel::ItemOutcome {
+                            output: Vec::new(),
+                            result: Ok(Value::Nothing()),
+                        });
+                    }
+                }
+                ReduceChunk {
+                    outcomes,
+                    partial: if failed { None } else { acc },
+                }
+            }));
+        }
+        let chunk_results = crate::parallel::run_work_stealing(tasks, workers)
+            .map_err(|message| Error::Runtime(message, span))?;
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let mut partials = Vec::with_capacity(chunk_results.len());
+        for chunk in chunk_results {
+            for outcome in chunk.outcomes {
+                for line in outcome.output {
+                    let needed = line.len().saturating_add(1);
+                    if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                        self.output_full = true;
+                        return Err(Error::Limit(
+                            crate::fiber::output_limit_message(limit),
+                            span,
+                        ));
+                    }
+                    self.output_bytes += needed;
+                    self.output.push(line);
+                }
+                outcome.result?;
+            }
+            if let Some(partial) = chunk.partial {
+                partials.push(partial);
+            }
+        }
+        let mut partials = partials.into_iter();
+        let mut acc = partials.next().unwrap_or(Value::Nothing());
+        for partial in partials {
+            let mut worker = self.fork_for_fiber();
+            worker.max_call_depth = child_depth;
+            let outcome = worker.call_user_function(&function.name, &function, &[acc, partial]);
+            let output = worker.take_output();
+            for line in output {
+                let needed = line.len().saturating_add(1);
+                if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                    self.output_full = true;
+                    return Err(Error::Limit(
+                        crate::fiber::output_limit_message(limit),
+                        span,
+                    ));
+                }
+                self.output_bytes += needed;
+                self.output.push(line);
+            }
+            acc = outcome?;
+        }
+        Ok(acc)
     }
 
     /// Runs each zero-argument task on its own worker VM and waits for all of
