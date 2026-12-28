@@ -17,7 +17,8 @@
 | `src/repl/weight.rs` | +5 | Included `ParallelForEach` iterable/body in REPL memory-weight walking. |
 | `SPEC.md` | +38 −4 | Documented the parallel loop, pure-body rule, contextual `parallel` word, ordered map/reduce helpers, and updated the async/keyword notes so they no longer claim `parallel for each` is unimplemented. |
 | `docs/GRAMMAR.md` | +11 −4 | Documented the implemented contextual loop alongside loop statements without adding an unimplemented production; clarified the async legacy form remains not implemented. |
-| `tests/phase_190_parallel_loop_test.rs` | +368 | Added 13 integration tests covering ordering, deterministic map/reduce, empty/singleton inputs, worker errors, out-of-bounds, analyzer outer-mutation rejection, isolated called mutation, type/arity errors, iteration limits, malformed syntax, nesting, Unicode, identifier `parallel`, and formatter round-trip across both engines. |
+| `tests/doc_blocks_{runs,fragments,known_fail}.txt` | line-key updates | Re-keyed existing documentation blocks shifted by the SPEC.md/GRAMMAR.md additions and classified the new `parallel for each` example as KNOWN-FAIL with its exact analyzer error |
+| `tests/phase_190_parallel_loop_test.rs` | +412 | Added 16 integration tests covering ordering, deterministic map/reduce, empty/singleton inputs, worker errors, out-of-bounds, analyzer outer-mutation rejection, isolated called mutation, type/arity errors, iteration limits, malformed syntax, nesting, Unicode, identifier `parallel`, and formatter round-trip across both engines. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -34,6 +35,9 @@
 | `edge_parallel_iteration_limit_is_enforced` | resource_limit: `max_iterations = 2` stops a 5-item parallel loop before any item runs, on both engines |
 | `edge_parallel_malformed_syntax_is_rejected` | malformed_input / failure: parallel numeric ranges, missing `end`, and missing loop variable are parser errors |
 | `edge_parallel_nested_loops_and_parenthesized_identifiers` | nesting_recursion / contextual identifier: nested parallel loops and `parallel` used as a variable still work |
+| `edge_parallel_reduce_small_list_matches_left_fold` | boundary / reduction order: non-associative subtraction over a small list matches sequential left folding with and without a start |
+| `edge_parallel_loop_local_binding_does_not_leak` | failure / isolation: a variable bound inside a parallel body is iteration-local and referencing it after the loop is a clean unknown-variable error |
+| `edge_parallel_for_each_non_callable_callback_is_clean` | type_mismatch / failure: `parallel.for_each` with a number callback is a clean runtime error, not a panic |
 | `parallel_for_each_formats_canonically_and_round_trips` | formatter coverage: canonical `parallel for each` output is idempotent and parses back |
 
 ### Edge-case matrix
@@ -55,10 +59,12 @@
 ## Gates
 | Gate | Result |
 |---|---|
+| cargo test (fast suites total) | 1945 passed, 0 failed, 0 ignored |
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
 | cargo test --lib | 1082 passed, 0 failed, 0 ignored |
-| cargo test --test phase_190_parallel_loop_test | 13 passed, 0 failed, 0 ignored |
+| cargo test --test phase_190_parallel_loop_test | 16 passed, 0 failed, 0 ignored |
+| cargo test --test doc_blocks_test | 30 passed, 0 failed, 0 ignored |
 | cargo test --test keyword_reservation_test | 50 passed, 0 failed, 0 ignored |
 | cargo test --test parser_hardening_test | 29 passed, 0 failed, 0 ignored |
 | cargo test --test linter_test | 55 passed, 0 failed, 0 ignored |

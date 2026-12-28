@@ -366,3 +366,46 @@ fn parallel_for_each_formats_canonically_and_round_trips() {
     assert_eq!(formatted, formatted_again);
     parse(&formatted).expect("formatted parallel loop should parse");
 }
+
+#[test]
+fn edge_parallel_reduce_small_list_matches_left_fold() {
+    let source = r#"
+set subtract to to (a, b) give back a - b end
+say to_text(parallel.reduce([10, 3, 2], subtract))
+say to_text(parallel.reduce([10, 3, 2], subtract, 100))
+"#;
+    assert_eq!(both_output(source), vec!["5", "85"]);
+}
+
+#[test]
+fn edge_parallel_loop_local_binding_does_not_leak() {
+    let source = r#"
+parallel for each x in [1, 2, 3]
+    set y to x * 2
+    say to_text(y)
+end
+say to_text(y)
+"#;
+    let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(source);
+    let walked_error = walked.expect_err("iteration-local binding must not escape the loop");
+    let vmmed_error = vmmed.expect_err("iteration-local binding must not escape the loop");
+    assert_eq!(error_message(&walked_error), error_message(&vmmed_error));
+    assert!(
+        walked_error.contains("Unknown variable 'y'"),
+        "unexpected error: {walked_error}"
+    );
+    assert_eq!(walked_output, vec!["2", "4", "6"]);
+    assert_eq!(vmmed_output, vec!["2", "4", "6"]);
+}
+
+#[test]
+fn edge_parallel_for_each_non_callable_callback_is_clean() {
+    let source = r#"
+parallel.for_each([1, 2], 5)
+"#;
+    let error = both_error(source);
+    assert!(
+        error.contains("parallel.for_each expects a function as its second argument"),
+        "unexpected error: {error}"
+    );
+}
