@@ -1437,15 +1437,23 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
     }
 }
 
+/// Whether `module` is one of the runtime-resolved concurrency primitives
+/// rather than a builtin table module.
+fn is_runtime_module(module: &str) -> bool {
+    module == crate::fiber::MODULE
+        || module == crate::channel::MODULE
+        || module == crate::parallel::MODULE
+}
+
 /// Whether `profile` binds `module`.
 ///
-/// The public [`MODULES`] table plus the internal `fiber` primitive, which the
-/// runtime resolves itself instead of through a builtin table entry. `fiber`
-/// is a `Full`-profile capability: like any other optional module, `Core`
-/// accepts the name at analysis time and both runtime engines refuse the call
-/// with the profile message.
+/// The public [`MODULES`] table plus the internal `fiber`, `channel` and
+/// `parallel` primitives, which the runtime resolves itself instead of through
+/// a builtin table entry. They are `Full`-profile capabilities: like any other
+/// optional module, `Core` accepts the names at analysis time and both runtime
+/// engines refuse the call with the profile message.
 pub fn profile_binds_module(profile: StdlibProfile, module: &str) -> bool {
-    if module == crate::fiber::MODULE {
+    if is_runtime_module(module) {
         return matches!(profile, StdlibProfile::Full);
     }
     is_module(module) && profile.includes(module)
@@ -1460,8 +1468,7 @@ pub fn profile_module_error(profile: StdlibProfile, module: &str) -> Option<Stri
     // A receiver that is not a module is not this rule's to refuse; the caller
     // has its own message for it (`random.seed` is a builtin name, not a
     // namespace).
-    let is_runtime_module = module == crate::fiber::MODULE;
-    if (!is_module(module) && !is_runtime_module) || profile_binds_module(profile, module) {
+    if (!is_module(module) && !is_runtime_module(module)) || profile_binds_module(profile, module) {
         return None;
     }
     Some(format!(

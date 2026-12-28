@@ -908,6 +908,12 @@ pub struct Vm {
     /// handle table and task table. The worker holds no strong reference, so a
     /// task in the shared table cannot keep its own program alive.
     fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
+    /// The shared channel namespace this VM belongs to.
+    ///
+    /// A root VM owns the table of channel handles; a fork shares the same
+    /// `Arc`, so a handle created in a parallel child or fiber resolves in the
+    /// parent and sibling tasks talk over the same channel.
+    channel_program: std::sync::Arc<crate::channel::ChannelProgram>,
     /// The yielding side of the fiber currently executing on this VM, if any.
     active_yield: Option<FiberYieldContext>,
     /// How many catch, finally or imported-module bodies are running on this
@@ -1329,6 +1335,7 @@ impl Vm {
             coverage: None,
             profiler: None,
             fiber_program: crate::fiber::FiberProgramRef::new_owner(),
+            channel_program: crate::channel::ChannelProgram::new_owner(),
             active_yield: None,
             nested_fiber_driver_depth: 0,
         }
@@ -1368,6 +1375,7 @@ impl Vm {
         forked.locals = self.locals.clone();
         forked.context = self.context.clone();
         forked.echo = self.echo;
+        forked.channel_program = std::sync::Arc::clone(&self.channel_program);
         forked
     }
 
@@ -2002,7 +2010,9 @@ impl Vm {
     pub fn object_type_of_value(&self, value: &Value, hint: Option<&str>) -> Option<String> {
         match (value).kind() {
             ValueKind::Object(object) => {
-                if crate::fiber::is_handle_marker_name(&object.name) {
+                if crate::fiber::is_handle_marker_name(&object.name)
+                    || crate::channel::is_handle_marker_name(&object.name)
+                {
                     None
                 } else {
                     Some(object.name.clone())
@@ -4483,6 +4493,12 @@ impl Vm {
                 if module == crate::fiber::MODULE && !self.declares_module(&module) {
                     return self.call_fiber_module(method, args);
                 }
+                if module == crate::channel::MODULE && !self.declares_module(&module) {
+                    return self.call_channel_module(method, args);
+                }
+                if module == crate::parallel::MODULE && !self.declares_module(&module) {
+                    return self.call_parallel_module(method, args);
+                }
                 // The whole rule for a receiver that is not an object lives in
                 // `stdlib::dotted_call_reaches`, which the bytecode VM asks
                 // through the same function; see
@@ -4733,6 +4749,136 @@ impl Vm {
                 self.span(),
             )),
         }
+    }
+
+    /// Dispatches `channel.create`, `channel.send`, `channel.receive` and
+    /// `channel.close` against this program's shared channel table.
+    fn call_channel_module(&mut self, method: &str, args: Vec<Value>) -> Result<Value> {
+        let outcome = match method {
+            "create" => crate::channel::create(&self.channel_program, &args),
+            "send" => crate::channel::send(&self.channel_program, &args),
+            "receive" => crate::channel::receive(&self.channel_program, &args),
+            "close" => crate::channel::close(&self.channel_program, &args),
+            _ => {
+                return Err(Error::Runtime(
+                    format!("Module 'channel' has no function '{method}'"),
+                    self.span(),
+                ))
+            }
+        };
+        outcome.map_err(|failure| failure.into_error(self.span()))
+    }
+
+    /// Dispatches `parallel.run` and joins every child before returning.
+    fn call_parallel_module(&mut self, method: &str, args: Vec<Value>) -> Result<Value> {
+        match method {
+            "run" => self.run_parallel(args),
+            _ => Err(Error::Runtime(
+                format!("Module 'parallel' has no function '{method}'"),
+                self.span(),
+            )),
+        }
+    }
+
+    /// Runs each zero-argument task on its own worker VM and waits for all of
+    /// them. Outputs are merged in argument order so the two engines agree;
+    /// the earliest failing child's error is reported only after every child
+    /// has finished, which is what makes the scope structured.
+    fn run_parallel(&mut self, args: Vec<Value>) -> Result<Value> {
+        let functions = crate::parallel::parse_tasks(&args)
+            .map_err(|failure| failure.into_error(self.span()))?;
+        if functions.is_empty() {
+            return Ok(Value::list(Vec::new()));
+        }
+        let span = self.span();
+        let remaining = self.max_steps.saturating_sub(self.steps);
+        let (stack_size, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
+        let mut handles = Vec::with_capacity(functions.len());
+        for (index, function) in functions.into_iter().enumerate() {
+            let name = function.name.clone();
+            let mut worker = self.fork_for_fiber();
+            worker.steps = 0;
+            worker.max_steps = remaining;
+            worker.max_call_depth = child_depth;
+            let spawned = std::thread::Builder::new()
+                .name(format!("redblue-parallel-{index}"))
+                .stack_size(stack_size)
+                .spawn(move || {
+                    let outcome = worker.call_user_function(&function.name, &function, &[]);
+                    let output = worker.take_output();
+                    let steps = worker.steps;
+                    (outcome, output, steps)
+                });
+            let entry = match spawned {
+                Ok(handle) => Ok(handle),
+                Err(error) => Err(format!(
+                    "parallel.run could not start child '{name}': {error}"
+                )),
+            };
+            handles.push((name, entry));
+        }
+        let mut joined = Vec::with_capacity(handles.len());
+        for (name, handle) in handles {
+            match handle {
+                Ok(handle) => match handle.join() {
+                    Ok(outcome) => joined.push(outcome),
+                    Err(_) => joined.push((
+                        Err(Error::Runtime(
+                            format!("parallel child '{name}' panicked before finishing"),
+                            span,
+                        )),
+                        Vec::new(),
+                        0,
+                    )),
+                },
+                Err(message) => joined.push((Err(Error::Runtime(message, span)), Vec::new(), 0)),
+            }
+        }
+        let mut total_steps = 0usize;
+        for (_, _, steps) in &joined {
+            total_steps = total_steps.saturating_add(*steps);
+        }
+        let projected = self.steps.saturating_add(total_steps);
+        if projected > self.max_steps {
+            return Err(Error::Limit(
+                format!(
+                    "Step budget of {} reached before the program finished",
+                    self.max_steps
+                ),
+                span,
+            ));
+        }
+        self.steps = projected;
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let mut values = Vec::with_capacity(joined.len());
+        let mut first_error = None;
+        for (outcome, output, _steps) in joined {
+            for line in output {
+                let needed = line.len().saturating_add(1);
+                if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                    self.output_full = true;
+                    return Err(Error::Limit(
+                        crate::fiber::output_limit_message(limit),
+                        span,
+                    ));
+                }
+                self.output_bytes += needed;
+                self.output.push(line);
+            }
+            match outcome {
+                Ok(value) => values.push(value),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(crate::fiber::with_span(error, span));
+                    }
+                    values.push(Value::Nothing());
+                }
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(Value::list(values))
     }
 
     /// Builds a VM for a new fiber: same bindings and declarations, but its own

@@ -3643,6 +3643,12 @@ mod native {
         mapped_len: usize,
     }
 
+    // The mapping is owned outright by this value and has no thread affinity:
+    // a detached worker VM can carry an executable page to another thread and
+    // unmap it on drop there. The pointer is never aliased mutably while code
+    // is executing, so moving the owner between threads is sound.
+    unsafe impl Send for ExecutableMemory {}
+
     impl ExecutableMemory {
         fn new(code: &[u8]) -> std::result::Result<Self, JitError> {
             if code.is_empty() {
