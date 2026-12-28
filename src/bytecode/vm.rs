@@ -1078,6 +1078,10 @@ pub struct BytecodeVm {
     /// [`crate::interpreter::Vm::output_full`], which this mirrors so the two
     /// engines stop at the same point in the same program.
     output_full: bool,
+    /// When this VM is a parallel worker, the program-wide output-byte budget
+    /// shared with its parent and siblings. `None` means the VM charges its own
+    /// buffer directly.
+    shared_output: Option<crate::parallel::SharedOutputBudget>,
     /// Every `object` declaration, by type name. See [`ObjectType`].
     objects: HashMap<String, ObjectType>,
     /// The modules an `import` has already run, by the name the program wrote,
@@ -1440,6 +1444,7 @@ impl BytecodeVm {
             output: Vec::new(),
             output_bytes: 0,
             output_full: false,
+            shared_output: None,
             objects: HashMap::new(),
             modules: HashMap::new(),
             module_aliases: HashMap::new(),
@@ -1930,6 +1935,14 @@ impl BytecodeVm {
     fn charge_output(&mut self, line: &str) -> Result<()> {
         let limit = crate::wasm::MAX_OUTPUT_BYTES;
         let needed = line.len().saturating_add(1);
+        if let Some(shared) = self.shared_output.as_ref() {
+            if self.output_full || !crate::parallel::charge_shared_output(shared, needed, limit) {
+                self.output_full = true;
+                return Err(self.output_limit_error());
+            }
+            self.output_bytes = self.output_bytes.saturating_add(needed);
+            return Ok(());
+        }
         if self.output_full || self.output_bytes.saturating_add(needed) > limit {
             self.output_full = true;
             return Err(self.output_limit_error());
@@ -1961,7 +1974,23 @@ impl BytecodeVm {
         Ok(total)
     }
 
-    /// Commits lines already validated by [`BytecodeVm::validate_osr_output`].
+    /// Reserves a native OSR output batch against the program-wide shared
+    /// output budget when this VM is a parallel worker. Validation happens
+    /// before any VM state changes, so a refusal leaves the worker untouched.
+    fn reserve_osr_shared_output(&self, bytes: usize, output_full: bool) -> Result<()> {
+        let Some(shared) = self.shared_output.as_ref() else {
+            return Ok(());
+        };
+        if output_full
+            || !crate::parallel::charge_shared_output(shared, bytes, crate::wasm::MAX_OUTPUT_BYTES)
+        {
+            return Err(self.output_limit_error());
+        }
+        Ok(())
+    }
+
+    /// Commits lines already validated by [`BytecodeVm::validate_osr_output`]
+    /// and reserved by [`BytecodeVm::reserve_osr_shared_output`].
     fn commit_osr_output(&mut self, lines: Vec<String>, bytes: usize, output_full: bool) {
         self.output_bytes = self.output_bytes.saturating_add(bytes);
         self.output_full = output_full;
@@ -3975,11 +4004,18 @@ impl BytecodeVm {
                         Error::Runtime(format!("native OSR execution failed: {other}"), self.span())
                     }
                 };
+                let output_bytes = self.validate_osr_output(&error_output)?;
+                let shared_charged = self
+                    .reserve_osr_shared_output(output_bytes, native_output_full)
+                    .is_ok();
+                if !shared_charged {
+                    self.output_full = true;
+                } else {
+                    self.commit_osr_output(error_output, output_bytes, native_output_full);
+                }
                 if entered {
                     self.osr_entries += 1;
                 }
-                let output_bytes = self.validate_osr_output(&error_output)?;
-                self.commit_osr_output(error_output, output_bytes, native_output_full);
                 self.steps = steps_used;
                 // A caught runtime error resumes in the bytecode VM after
                 // whatever assignments and constant declarations the native
@@ -3993,11 +4029,20 @@ impl BytecodeVm {
         };
         match outcome {
             OsrOutcome::Deoptimized(snapshot) => {
-                // Validate output charging and restore loop counts before
-                // mutating any observable VM state, so a rejected restore
-                // leaves counters, steps, output and frame untouched.
+                // Validate and reserve output charging, then restore loop
+                // counts before mutating any observable VM state, so a
+                // rejected restore leaves counters, steps, output and frame
+                // untouched.
                 let output_bytes = self.validate_osr_output(&snapshot.output)?;
-                self.restore_osr_loop_iterations(frame, snapshot.loop_iterations)?;
+                self.reserve_osr_shared_output(output_bytes, native_output_full)?;
+                if let Err(error) =
+                    self.restore_osr_loop_iterations(frame, snapshot.loop_iterations)
+                {
+                    if let Some(shared) = self.shared_output.as_ref() {
+                        crate::parallel::release_shared_output(shared, output_bytes);
+                    }
+                    return Err(error);
+                }
                 self.osr_entries += 1;
                 self.osr_bailouts += 1;
                 self.osr_deopts.push((snapshot.offset, snapshot.reason));
@@ -4019,6 +4064,7 @@ impl BytecodeVm {
                 steps_used,
             } => {
                 let output_bytes = self.validate_osr_output(&output.output)?;
+                self.reserve_osr_shared_output(output_bytes, native_output_full)?;
                 self.osr_entries += 1;
                 self.osr_completions += 1;
                 self.steps = steps_used;
@@ -5553,11 +5599,341 @@ impl BytecodeVm {
                 self.advance(frame);
                 Ok(())
             }
+            "for_each" | "map" | "reduce" => {
+                let value = self.run_parallel_collection(method, args)?;
+                self.push(value);
+                self.advance(frame);
+                Ok(())
+            }
             _ => Err(Error::Runtime(
                 format!("Module 'parallel' has no function '{method}'"),
                 self.span(),
             )),
         }
+    }
+
+    /// Calls one function on a forked bytecode worker VM and returns its answer
+    /// plus the lines it printed.
+    fn call_bytecode_worker(
+        worker: &mut BytecodeVm,
+        function: &FunctionValue,
+        args: &[Value],
+    ) -> (Result<Value>, Vec<String>) {
+        let outcome = (|| -> Result<Value> {
+            worker.call_function(&function.name, function, args, None)?;
+            if worker.frames.is_empty() {
+                return Ok(worker.stack.pop().unwrap_or(Value::Nothing()));
+            }
+            worker.drive(0)?;
+            Ok(std::mem::replace(&mut worker.outcome, Value::Nothing()))
+        })();
+        let output = worker.take_output();
+        (outcome, output)
+    }
+
+    fn run_parallel_collection(&mut self, method: &str, args: Vec<Value>) -> Result<Value> {
+        let span = self.span();
+        let call = crate::parallel::parse_collection_call(method, &args)
+            .map_err(|failure| failure.into_error(span))?;
+        if call.items.len() > self.max_iterations {
+            return Err(Error::Limit(
+                format!(
+                    "Maximum of {} iterations reached in parallel.{method}",
+                    self.max_iterations
+                ),
+                span,
+            ));
+        }
+        if method == "reduce" {
+            return self.run_parallel_reduce_bytecode(call, span);
+        }
+        let len = call.items.len();
+        if len == 0 {
+            return Ok(if method == "map" {
+                Value::list(Vec::new())
+            } else {
+                Value::Nothing()
+            });
+        }
+        let (chunks, workers, reservation) =
+            crate::parallel::plan_collection(len, &self.channel_program)
+                .map_err(|message| Error::Limit(message, span))?;
+        let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
+        let shared_steps = self.shared_steps.clone();
+        let shared_output = self.parallel_shared_output();
+        let max_steps = self.max_steps;
+        let (_, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
+        let function = call.function;
+        let items = call.items;
+        let mut tasks: Vec<Box<dyn FnOnce() -> Vec<crate::parallel::ItemOutcome> + Send>> =
+            Vec::with_capacity(chunks.len());
+        for range in chunks {
+            let mut base = self.fork_for_parallel_worker();
+            base.shared_output = Some(Arc::clone(&shared_output));
+            let function = function.clone();
+            let chunk_items: Vec<Value> = items[range].to_vec();
+            let scope_cancel = Arc::clone(&scope_cancel);
+            tasks.push(Box::new(move || {
+                let mut outcomes = Vec::with_capacity(chunk_items.len());
+                for item in chunk_items {
+                    let mut worker = base.fork_for_parallel_worker();
+                    worker.max_call_depth = child_depth;
+                    worker.steps = 0;
+                    worker.max_steps = max_steps;
+                    worker.shared_steps = None;
+                    worker.cancel_token = Some(Arc::clone(&scope_cancel));
+                    let (outcome, output) =
+                        BytecodeVm::call_bytecode_worker(&mut worker, &function, &[item]);
+                    let steps = worker.steps;
+                    let failed = outcome.is_err();
+                    outcomes.push(crate::parallel::ItemOutcome {
+                        output,
+                        result: outcome,
+                        steps,
+                    });
+                    if failed {
+                        break;
+                    }
+                }
+                outcomes
+            }));
+        }
+        let chunk_outcomes = crate::parallel::run_work_stealing(tasks, workers)
+            .map_err(|message| Error::Runtime(message, span))?;
+        drop(reservation);
+        let mut values = Vec::with_capacity(len);
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        for outcome in chunk_outcomes.into_iter().flatten() {
+            crate::parallel::charge_deterministic_steps(
+                shared_steps.as_ref(),
+                &mut self.steps,
+                outcome.steps,
+                max_steps,
+            )
+            .map_err(|message| Error::Limit(message, span))?;
+            for line in outcome.output {
+                let needed = line.len().saturating_add(1);
+                if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                    self.output_full = true;
+                    return Err(Error::Limit(
+                        crate::fiber::output_limit_message(limit),
+                        span,
+                    ));
+                }
+                self.output_bytes += needed;
+                self.output.push(line);
+            }
+            let value = match outcome.result {
+                Ok(value) => value,
+                Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
+                    self.output_full = true;
+                    return Err(Error::Limit(
+                        crate::fiber::output_limit_message(limit),
+                        span,
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            values.push(value);
+        }
+        if let Some(shared) = shared_steps.as_ref() {
+            self.steps = self.steps.max(shared.load(Ordering::Acquire));
+        }
+        Ok(if method == "map" {
+            Value::list(values)
+        } else {
+            Value::Nothing()
+        })
+    }
+
+    fn run_parallel_reduce_bytecode(
+        &mut self,
+        call: crate::parallel::CollectionCall,
+        span: Span,
+    ) -> Result<Value> {
+        let crate::parallel::CollectionCall {
+            items,
+            function,
+            start,
+        } = call;
+        if items.is_empty() {
+            return match start {
+                Some(start) => Ok(start),
+                None => Err(Error::Runtime(
+                    "parallel.reduce requires a non-empty list when no start value is given"
+                        .to_string(),
+                    span,
+                )),
+            };
+        }
+        struct ReduceChunk {
+            outcomes: Vec<crate::parallel::ItemOutcome>,
+            partial: Option<Value>,
+        }
+        let (chunks, workers, reservation) =
+            crate::parallel::plan_collection(items.len(), &self.channel_program)
+                .map_err(|message| Error::Limit(message, span))?;
+        let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
+        let shared_steps = self.shared_steps.clone();
+        let shared_output = self.parallel_shared_output();
+        let max_steps = self.max_steps;
+        let (_, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
+        let overall_start = start.clone();
+        let mut tasks: Vec<Box<dyn FnOnce() -> ReduceChunk + Send>> =
+            Vec::with_capacity(chunks.len());
+        for range in chunks {
+            let mut base = self.fork_for_parallel_worker();
+            base.shared_output = Some(Arc::clone(&shared_output));
+            let function = function.clone();
+            let chunk_items: Vec<Value> = items[range.clone()].to_vec();
+            let chunk_start = if range.start == 0 {
+                overall_start.clone()
+            } else {
+                None
+            };
+            let scope_cancel = Arc::clone(&scope_cancel);
+            tasks.push(Box::new(move || {
+                let mut outcomes = Vec::with_capacity(chunk_items.len());
+                let mut acc = chunk_start;
+                let mut failed = false;
+                for item in chunk_items {
+                    if let Some(current) = acc.take() {
+                        let mut worker = base.fork_for_parallel_worker();
+                        worker.max_call_depth = child_depth;
+                        worker.steps = 0;
+                        worker.max_steps = max_steps;
+                        worker.shared_steps = None;
+                        worker.cancel_token = Some(Arc::clone(&scope_cancel));
+                        let (outcome, output) = BytecodeVm::call_bytecode_worker(
+                            &mut worker,
+                            &function,
+                            &[current, item],
+                        );
+                        let steps = worker.steps;
+                        match outcome {
+                            Ok(next) => {
+                                outcomes.push(crate::parallel::ItemOutcome {
+                                    output,
+                                    result: Ok(Value::Nothing()),
+                                    steps,
+                                });
+                                acc = Some(next);
+                            }
+                            Err(error) => {
+                                outcomes.push(crate::parallel::ItemOutcome {
+                                    output,
+                                    result: Err(error),
+                                    steps,
+                                });
+                                failed = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        acc = Some(item);
+                        outcomes.push(crate::parallel::ItemOutcome {
+                            output: Vec::new(),
+                            result: Ok(Value::Nothing()),
+                            steps: 0,
+                        });
+                    }
+                }
+                ReduceChunk {
+                    outcomes,
+                    partial: if failed { None } else { acc },
+                }
+            }));
+        }
+        let chunk_results = crate::parallel::run_work_stealing(tasks, workers)
+            .map_err(|message| Error::Runtime(message, span))?;
+        drop(reservation);
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let mut partials = Vec::with_capacity(chunk_results.len());
+        for chunk in chunk_results {
+            for outcome in chunk.outcomes {
+                crate::parallel::charge_deterministic_steps(
+                    shared_steps.as_ref(),
+                    &mut self.steps,
+                    outcome.steps,
+                    max_steps,
+                )
+                .map_err(|message| Error::Limit(message, span))?;
+                for line in outcome.output {
+                    let needed = line.len().saturating_add(1);
+                    if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                        self.output_full = true;
+                        return Err(Error::Limit(
+                            crate::fiber::output_limit_message(limit),
+                            span,
+                        ));
+                    }
+                    self.output_bytes += needed;
+                    self.output.push(line);
+                }
+                match outcome.result {
+                    Ok(_) => {}
+                    Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
+                        self.output_full = true;
+                        return Err(Error::Limit(
+                            crate::fiber::output_limit_message(limit),
+                            span,
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(partial) = chunk.partial {
+                partials.push(partial);
+            }
+        }
+        let mut partials = partials.into_iter();
+        let mut acc = partials.next().unwrap_or(Value::Nothing());
+        for partial in partials {
+            let mut worker = self.fork_for_parallel_worker();
+            worker.shared_output = Some(Arc::clone(&shared_output));
+            worker.max_call_depth = child_depth;
+            worker.steps = 0;
+            worker.max_steps = max_steps;
+            worker.shared_steps = None;
+            worker.cancel_token = Some(Arc::clone(&scope_cancel));
+            let (outcome, output) =
+                BytecodeVm::call_bytecode_worker(&mut worker, &function, &[acc, partial]);
+            let combine_steps = worker.steps;
+            crate::parallel::charge_deterministic_steps(
+                shared_steps.as_ref(),
+                &mut self.steps,
+                combine_steps,
+                max_steps,
+            )
+            .map_err(|message| Error::Limit(message, span))?;
+            for line in output {
+                let needed = line.len().saturating_add(1);
+                if self.output_full || self.output_bytes.saturating_add(needed) > limit {
+                    self.output_full = true;
+                    return Err(Error::Limit(
+                        crate::fiber::output_limit_message(limit),
+                        span,
+                    ));
+                }
+                self.output_bytes += needed;
+                self.output.push(line);
+            }
+            acc = match outcome {
+                Ok(value) => value,
+                Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
+                    self.output_full = true;
+                    return Err(Error::Limit(
+                        crate::fiber::output_limit_message(limit),
+                        span,
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+        }
+        if let Some(shared) = shared_steps.as_ref() {
+            self.steps = self.steps.max(shared.load(Ordering::Acquire));
+        }
+        Ok(acc)
     }
 
     /// Runs each zero-argument child on its own bytecode VM clone, joins all
@@ -5576,6 +5952,7 @@ impl BytecodeVm {
             Some(shared) => Arc::clone(shared),
             None => Arc::new(std::sync::atomic::AtomicUsize::new(self.steps)),
         };
+        let shared_output = self.parallel_shared_output();
         let (stack_size, child_depth) = crate::fiber::fiber_stack_and_depth(self.max_call_depth);
         let child_count = functions.len();
         let parent_held_slot = self.holds_runnable_slot;
@@ -5588,11 +5965,12 @@ impl BytecodeVm {
         let mut handles = Vec::with_capacity(child_count);
         for (index, function) in functions.into_iter().enumerate() {
             let name = function.name.clone();
-            let mut worker = self.fork_for_fiber();
+            let mut worker = self.fork_for_parallel_worker();
             worker.steps = shared_steps.load(Ordering::Acquire);
             worker.max_steps = self.max_steps;
             worker.max_call_depth = child_depth;
             worker.shared_steps = Some(Arc::clone(&shared_steps));
+            worker.shared_output = Some(Arc::clone(&shared_output));
             worker.cancel_token = Some(Arc::clone(&scope_cancel));
             worker.holds_runnable_slot = true;
             let child_scope = Arc::clone(&scope);
@@ -5693,6 +6071,11 @@ impl BytecodeVm {
             }
             match outcome {
                 Ok(value) => values.push(value),
+                Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
+                    self.output_full = true;
+                    output_limit_hit = true;
+                    values.push(Value::Nothing());
+                }
                 Err(error) => {
                     let error = crate::fiber::with_span(error, span);
                     if cancelled {
@@ -5710,6 +6093,7 @@ impl BytecodeVm {
             return Err(error);
         }
         if output_limit_hit {
+            self.output_full = true;
             return Err(Error::Limit(
                 crate::fiber::output_limit_message(limit),
                 span,
@@ -5746,6 +6130,35 @@ impl BytecodeVm {
         vm.echo = false;
         vm.drive_depth = 0;
         vm
+    }
+
+    /// Builds a VM for a parallel worker that keeps a copy of the enclosing
+    /// lexical scopes as well as the bindings a fiber fork starts from, so a
+    /// body can read a parameter or local of the function that started it while
+    /// writes stay confined to the worker's cloned scopes.
+    fn fork_for_parallel_worker(&self) -> BytecodeVm {
+        let mut vm = self.fork_for_fiber();
+        vm.locals = self.locals.clone();
+        vm.shared_output = self.shared_output.clone();
+        vm
+    }
+
+    /// The shared output budget for one parallel scope: the enclosing worker's
+    /// counter when nested, otherwise a fresh counter seeded with the parent's
+    /// already-buffered output bytes.
+    fn parallel_shared_output(&self) -> crate::parallel::SharedOutputBudget {
+        match &self.shared_output {
+            Some(shared) => std::sync::Arc::clone(shared),
+            None => {
+                let limit = crate::wasm::MAX_OUTPUT_BYTES;
+                let used = if self.output_full {
+                    limit
+                } else {
+                    self.output_bytes
+                };
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(used))
+            }
+        }
     }
 
     fn fiber_snapshot(&self) -> FiberSnapshot {
@@ -6288,6 +6701,12 @@ impl BytecodeVm {
                 )),
             };
         };
+        // Native parallel loop syntax carries a receiver that cannot be spelled
+        // as an identifier, so it reaches the parallel primitives directly even
+        // when the program bound or declared a module named `parallel`.
+        if spelled_object_name == crate::parallel::NATIVE_SYNTAX_RECEIVER {
+            return self.call_parallel_module(method, args, frame);
+        }
         // Native channel syntax carries a receiver that cannot be spelled as
         // an identifier, so it reaches the channel primitives directly even
         // when the program declared a `channel` module of its own.
