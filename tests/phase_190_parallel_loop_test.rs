@@ -2209,3 +2209,620 @@ caller()
     );
     assert_eq!(both_output(source), vec!["2", "4"]);
 }
+
+#[test]
+fn edge_parallel_fiber_resumed_inside_collection_preserves_ordered_output() {
+    let source = r#"
+to worker()
+  set f to fiber.spawn(to ()
+    say "fiber"
+    give back 7
+  end)
+  set results to parallel.map([1], to (x)
+    give back fiber.resume(f) + x
+  end)
+  say to_text(results[0])
+end
+parallel.run([worker])
+"#;
+    for _ in 0..5 {
+        assert_eq!(both_output(source), vec!["fiber", "8"]);
+    }
+}
+
+#[test]
+fn edge_parallel_fiber_step_budget_is_deterministic() {
+    // A fiber spawned and resumed inside a collection worker charges its steps
+    // to the worker's private deterministic counter. With one item the exact
+    // boundary is 49 steps: 49 completes and prints `21`, 48 refuses. This
+    // pins that boundary on both engines rather than only checking that a
+    // generous overrun of 20 fails.
+    let source = r#"
+to worker()
+  set out to parallel.map([1], to (x)
+    set f to fiber.spawn(to ()
+      set n to 0
+      repeat 20 times
+        set n to n + 1
+      end
+      give back n
+    end)
+    give back fiber.resume(f) + x
+  end)
+  say to_text(out[0])
+end
+parallel.run([worker])
+"#;
+    for _ in 0..5 {
+        let exact = both_with_limits(source, 1_000, 49);
+        assert_eq!(
+            exact.0,
+            (Ok(()), vec!["21".to_string()]),
+            "the tree-walking engine must complete the exact 49-step fiber budget"
+        );
+        assert_eq!(
+            exact.1,
+            (Ok(()), vec!["21".to_string()]),
+            "the bytecode VM must complete the exact 49-step fiber budget"
+        );
+
+        let tight = both_with_limits(source, 1_000, 48);
+        let walked_error = tight
+            .0
+             .0
+            .as_ref()
+            .expect_err("48 steps must be refused on the tree-walking engine");
+        let vmmed_error = tight
+            .1
+             .0
+            .as_ref()
+            .expect_err("48 steps must be refused on the bytecode VM");
+        assert!(
+            walked_error.contains("Step budget of 48"),
+            "the refusal must name the step budget, got: {walked_error}"
+        );
+        assert_eq!(
+            error_message(walked_error),
+            error_message(vmmed_error),
+            "both engines must report the same deterministic fiber step refusal"
+        );
+        assert_eq!(
+            tight.0, tight.1,
+            "both engines must expose the same deterministic outcome on the refusal"
+        );
+    }
+}
+
+#[test]
+fn edge_parallel_fiber_yield_in_collection_then_resume_outside_is_deterministic() {
+    // Each callback spawns a fiber that yields inside its collection worker,
+    // returns the handle, and the enclosing VM resumes those fibers after the
+    // collection and runs another collection. The worker's step counter is
+    // window-anchored near `max_steps`, so if that base leaked back into the
+    // suspended fiber the 35-step exact budget would fail on resume (and the
+    // engines would disagree on the 34-step refusal prefix).
+    let source = r#"
+set handles to parallel.map([1, 2, 3, 4], to (x)
+  set f to fiber.spawn(to (v)
+    fiber.yield(v * 10)
+    give back v * 100
+  end, x)
+  set first to fiber.resume(f)
+  say to_text(x) + ":" + to_text(first)
+  give back f
+end)
+say "outside " + to_text(fiber.resume(handles[0]))
+say "outside " + to_text(fiber.resume(handles[1]))
+say "outside " + to_text(fiber.resume(handles[2]))
+say "outside " + to_text(fiber.resume(handles[3]))
+set extra to parallel.map([1, 2, 3, 4], to (n)
+  give back n * 2
+end)
+say join(extra, ",")
+"#;
+    let expected = (
+        Ok(()),
+        vec![
+            "1:10".to_string(),
+            "2:20".to_string(),
+            "3:30".to_string(),
+            "4:40".to_string(),
+            "outside 100".to_string(),
+            "outside 200".to_string(),
+            "outside 300".to_string(),
+            "outside 400".to_string(),
+            "2,4,6,8".to_string(),
+        ],
+    );
+    let partial = expected.1[..8].to_vec();
+    for run in 0..5 {
+        let exact = both_with_limits(source, 1_000, 35);
+        assert_eq!(
+            exact.0, expected,
+            "run {run}: tree-walking engine must resume outside the collection on the exact 35-step budget"
+        );
+        assert_eq!(
+            exact.1, expected,
+            "run {run}: bytecode VM must resume outside the collection on the exact 35-step budget"
+        );
+
+        let tight = both_with_limits(source, 1_000, 34);
+        let walked_error = tight
+            .0
+             .0
+            .as_ref()
+            .expect_err("run {run}: 34 steps must be refused on the tree-walking engine");
+        let vmmed_error = tight
+            .1
+             .0
+            .as_ref()
+            .expect_err("run {run}: 34 steps must be refused on the bytecode VM");
+        assert!(
+            walked_error.contains("Step budget of 34"),
+            "run {run}: unexpected tree-walking step refusal: {walked_error}"
+        );
+        assert_eq!(
+            error_message(walked_error),
+            error_message(vmmed_error),
+            "run {run}: both engines must agree on the step refusal"
+        );
+        assert_eq!(
+            tight.0 .1, partial,
+            "run {run}: the tree-walking engine must admit exactly the post-resume prefix"
+        );
+        assert_eq!(
+            tight.1 .1, partial,
+            "run {run}: the bytecode VM must admit exactly the post-resume prefix"
+        );
+    }
+}
+
+#[test]
+fn edge_parallel_external_fiber_chunk_replay_is_deterministic() {
+    // An externally spawned fiber is pre-yielded and then resumed by every
+    // item of an eight-chunk map. Under speculative chunk execution or chunk
+    // replay these resumptions advance the same shared fiber out of item order
+    // and race on the fiber task table; a live external fiber therefore forces
+    // the collection's deterministic item-order path. The exact 58-step budget
+    // completes with item-ordered yields and 57 steps refuses after the same
+    // deterministic prefix on both engines.
+    let source = r#"
+set f to fiber.spawn(to (n)
+  repeat 9 times
+    set n to n + 1
+    fiber.yield(n)
+  end
+  give back n + 100
+end, 0)
+say "pre " + to_text(fiber.resume(f))
+set out to parallel.map([1, 2, 3, 4, 5, 6, 7, 8], to (x)
+  set v to fiber.resume(f)
+  say to_text(x) + ":" + to_text(v)
+  give back v
+end)
+say "post " + to_text(fiber.resume(f))
+say join(out, ",")
+"#;
+    let expected = (
+        Ok(()),
+        vec![
+            "pre 1".to_string(),
+            "1:2".to_string(),
+            "2:3".to_string(),
+            "3:4".to_string(),
+            "4:5".to_string(),
+            "5:6".to_string(),
+            "6:7".to_string(),
+            "7:8".to_string(),
+            "8:9".to_string(),
+            "post 109".to_string(),
+            "2,3,4,5,6,7,8,9".to_string(),
+        ],
+    );
+    let partial = expected.1[..10].to_vec();
+    for run in 0..5 {
+        let exact = both_with_limits(source, 1_000, 58);
+        assert_eq!(
+            exact.0, expected,
+            "run {run}: tree-walking engine must complete the external fiber collection on 58 steps"
+        );
+        assert_eq!(
+            exact.1, expected,
+            "run {run}: bytecode VM must complete the external fiber collection on 58 steps"
+        );
+
+        let tight = both_with_limits(source, 1_000, 57);
+        let walked_error = tight
+            .0
+             .0
+            .as_ref()
+            .expect_err("run {run}: 57 steps must be refused on the tree-walking engine");
+        let vmmed_error = tight
+            .1
+             .0
+            .as_ref()
+            .expect_err("run {run}: 57 steps must be refused on the bytecode VM");
+        assert!(
+            walked_error.contains("Step budget of 57"),
+            "run {run}: unexpected tree-walking step refusal: {walked_error}"
+        );
+        assert_eq!(
+            error_message(walked_error),
+            error_message(vmmed_error),
+            "run {run}: both engines must agree on the step refusal"
+        );
+        assert_eq!(
+            tight.0 .1, partial,
+            "run {run}: the tree-walking engine must admit exactly the deterministic prefix"
+        );
+        assert_eq!(
+            tight.1 .1, partial,
+            "run {run}: the bytecode VM must admit exactly the deterministic prefix"
+        );
+    }
+}
+
+#[test]
+fn edge_parallel_fiber_resume_cancelled_merge_is_deterministic() {
+    let source = r#"
+set started to channel.create()
+set waiting to channel.create()
+set waiter to to ()
+  channel.send(started, 1)
+  give back channel.receive(waiting)
+end
+to collection_child()
+  set f to fiber.spawn(waiter)
+  set out to parallel.map([1, 2, 3, 4], to (x)
+    say "item " + to_text(x)
+    give back fiber.resume(f)
+  end)
+  say "after map"
+  give back "done"
+end
+to failing()
+  channel.receive(started)
+  give back 1 / 0
+end
+try
+  parallel.run([collection_child, failing])
+catch error
+  say "caught"
+end
+"#;
+    for _ in 0..10 {
+        assert_eq!(both_output(source), vec!["item 1", "caught"]);
+    }
+}
+
+#[test]
+fn edge_parallel_fiber_yield_handoff_charges_collection_budget_once() {
+    // Every fiber is spawned and pre-resumed inside the `parallel.run` child
+    // (whose `shared_steps` is `Some`), so it is parked in `yield_fiber` when
+    // the collection worker (whose private deterministic counter has
+    // `shared_steps = None`) resumes it. The snapshot handoff must switch the
+    // fiber off the enclosing shared budget before it yields or finishes, or
+    // the ordered merge charges the same work a second time and the exact
+    // 82-step budget refuses a program that fits in 82 steps.
+    let source = r#"
+to worker()
+  set f1 to fiber.spawn(to ()
+    set n to 0
+    repeat 3 times
+      set n to n + 1
+      fiber.yield(n)
+    end
+    give back n + 100
+  end)
+  set f2 to fiber.spawn(to ()
+    set n to 0
+    repeat 3 times
+      set n to n + 1
+      fiber.yield(n)
+    end
+    give back n + 100
+  end)
+  set f3 to fiber.spawn(to ()
+    set n to 0
+    repeat 3 times
+      set n to n + 1
+      fiber.yield(n)
+    end
+    give back n + 100
+  end)
+  set f4 to fiber.spawn(to ()
+    set n to 0
+    repeat 3 times
+      set n to n + 1
+      fiber.yield(n)
+    end
+    give back n + 100
+  end)
+  set p1 to fiber.resume(f1)
+  set p2 to fiber.resume(f2)
+  set p3 to fiber.resume(f3)
+  set p4 to fiber.resume(f4)
+  set fibers to [f1, f2, f3, f4]
+  set out to parallel.map([1, 2, 3, 4], to (x)
+    set f to fibers[x - 1]
+    set a to fiber.resume(f)
+    set b to fiber.resume(f)
+    set c to fiber.resume(f)
+    give back to_text(x) + ":" + to_text(a) + "," + to_text(b) + "," + to_text(c)
+  end)
+  say "pre " + to_text(p1) + to_text(p2) + to_text(p3) + to_text(p4)
+  say join(out, ";")
+end
+parallel.run([worker])
+"#;
+    let expected = (
+        Ok(()),
+        vec![
+            "pre 1111".to_string(),
+            "1:2,3,103;2:2,3,103;3:2,3,103;4:2,3,103".to_string(),
+        ],
+    );
+    for _ in 0..3 {
+        let exact = both_with_limits(source, 1_000, 82);
+        assert_eq!(
+            exact.0, expected,
+            "the 82-step budget must cover each fiber step exactly once on the tree-walking engine"
+        );
+        assert_eq!(
+            exact.1, expected,
+            "the 82-step budget must cover each fiber step exactly once on the bytecode VM"
+        );
+    }
+    let generous = both_with_limits(source, 1_000, 120);
+    assert_eq!(generous.0, expected);
+    assert_eq!(generous.1, expected);
+
+    let tight = both_with_limits(source, 1_000, 81);
+    let walked_error = tight
+        .0
+         .0
+        .as_ref()
+        .expect_err("81 steps must be refused on the tree-walking engine");
+    let vmmed_error = tight
+        .1
+         .0
+        .as_ref()
+        .expect_err("81 steps must be refused on the bytecode VM");
+    assert!(
+        walked_error.contains("Step budget of 81"),
+        "unexpected tree-walking step refusal: {walked_error}"
+    );
+    assert_eq!(
+        error_message(walked_error),
+        error_message(vmmed_error),
+        "both engines must agree on the step-budget refusal"
+    );
+    assert_eq!(
+        tight.0 .1,
+        vec!["pre 1111".to_string()],
+        "the admitted prefix before the step refusal must stay deterministic"
+    );
+    assert_eq!(
+        tight.1 .1, tight.0 .1,
+        "both engines must expose the same admitted prefix on the step refusal"
+    );
+}
+
+#[test]
+fn edge_parallel_fiber_yield_in_map_replay_is_deterministic() {
+    // Item 1 yields 20 times while the other seven yield 3 times. With eight
+    // chunks and a 288-step budget, item 1's speculative chunk window is at
+    // most 36 steps, so its chunk is discarded as incomplete and replayed in
+    // item order at the ordered merge. Every fiber yields through
+    // `yield_fiber` inside a collection worker, pinning ordered output and step
+    // accounting across the chunk-replay boundary on both engines.
+    let source = r#"
+set out to parallel.map([1, 2, 3, 4, 5, 6, 7, 8], to (x)
+  say "start " + to_text(x)
+  set turns to 3
+  if x is 1 then
+    set turns to 20
+  end
+  set f to fiber.spawn(to ()
+    set n to 0
+    repeat turns times
+      set n to n + 1
+      fiber.yield(n)
+    end
+    give back n + 100
+  end)
+  repeat turns times
+    say to_text(x) + ":" + to_text(fiber.resume(f))
+  end
+  say to_text(x) + ":done:" + to_text(fiber.resume(f))
+  give back x * 10
+end)
+say join(out, ",")
+"#;
+    let mut expected = vec!["start 1".to_string()];
+    for n in 1..=20 {
+        expected.push(format!("1:{n}"));
+    }
+    expected.push("1:done:120".to_string());
+    for x in 2..=8 {
+        expected.push(format!("start {x}"));
+        expected.push(format!("{x}:1"));
+        expected.push(format!("{x}:2"));
+        expected.push(format!("{x}:3"));
+        expected.push(format!("{x}:done:103"));
+    }
+    expected.push("10,20,30,40,50,60,70,80".to_string());
+    let partial = expected[..expected.len() - 1].to_vec();
+
+    for run in 0..3 {
+        let exact = both_with_limits(source, 1_000, 288);
+        let walked = &exact.0;
+        let vmmed = &exact.1;
+        assert!(
+            walked.0.is_ok(),
+            "run {run}: tree-walking engine must complete the 288-step replay, got: {:?}",
+            walked.0
+        );
+        assert!(
+            vmmed.0.is_ok(),
+            "run {run}: bytecode VM must complete the 288-step replay, got: {:?}",
+            vmmed.0
+        );
+        assert_eq!(
+            walked, vmmed,
+            "run {run}: both engines must agree on the ordered replay outcome"
+        );
+        assert_eq!(
+            walked.1, expected,
+            "run {run}: the replayed chunks must stay in deterministic item order"
+        );
+
+        let tight = both_with_limits(source, 1_000, 287);
+        let walked_error = tight
+            .0
+             .0
+            .as_ref()
+            .expect_err("run must refuse 287 steps on the tree-walking engine");
+        let vmmed_error = tight
+            .1
+             .0
+            .as_ref()
+            .expect_err("run must refuse 287 steps on the bytecode VM");
+        assert!(
+            walked_error.contains("Step budget of 287"),
+            "run {run}: unexpected tree-walking step refusal: {walked_error}"
+        );
+        assert_eq!(
+            error_message(walked_error),
+            error_message(vmmed_error),
+            "run {run}: both engines must agree on the step refusal"
+        );
+        assert_eq!(
+            tight.0 .1, partial,
+            "run {run}: the ordered merge must admit exactly the pre-final-say prefix"
+        );
+        assert_eq!(
+            tight.1 .1, tight.0 .1,
+            "run {run}: both engines must expose the same ordered prefix"
+        );
+    }
+}
+
+#[test]
+fn edge_parallel_failed_sequential_replay_rolls_back_spawned_fibers() {
+    // A live fiber forces the deterministic sequential collection path. Every
+    // failed item spawns a fiber before dividing by zero; each failed replay
+    // must roll its spawn back so repeated failures never exhaust the live
+    // fiber cap.
+    let source = r#"
+set hold to fiber.spawn(to ()
+  give back 1
+end)
+set attempts to 0
+repeat 20 times
+  try
+    set ignored to parallel.map([1], to (x)
+      set f to fiber.spawn(to ()
+        give back x
+      end)
+      give back 1 / 0
+    end)
+  catch error
+    set attempts to attempts + 1
+  end
+end
+set extra to fiber.spawn(to ()
+  give back 2
+end)
+say to_text(attempts)
+say "ok"
+"#;
+    assert_eq!(both_output(source), vec!["20", "ok"]);
+}
+
+#[test]
+fn edge_parallel_failed_chunk_replay_rolls_back_spawned_fibers() {
+    // Sixty-four chunks give each speculative chunk a small slice of the
+    // 2,000-step budget. The callback spends more than its slice before
+    // spawning a fiber and failing, so every attempt is discarded as
+    // incomplete and replayed in item order. The replayed failure must roll
+    // back its fiber, or the 18 attempts exhaust the 16-fiber cap before the
+    // final spawn.
+    let items = (1..=64)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!(
+        r#"
+set items to [{items}]
+set attempts to 0
+repeat 18 times
+  try
+    set ignored to parallel.map(items, to (x)
+      set n to 0
+      repeat 20 times
+        set n to n + 1
+      end
+      set f to fiber.spawn(to ()
+        give back n
+      end)
+      give back 1 / 0
+    end)
+  catch error
+    set attempts to attempts + 1
+  end
+end
+set extra to fiber.spawn(to ()
+  give back 2
+end)
+say to_text(attempts)
+say "ok"
+"#
+    );
+    let outcome = both_with_limits(&source, 1_000, 2_000);
+    let expected = (Ok(()), vec!["18".to_string(), "ok".to_string()]);
+    assert_eq!(outcome.0, expected);
+    assert_eq!(outcome.1, expected);
+}
+
+#[test]
+fn edge_parallel_failed_reduce_fold_rolls_back_spawned_fibers() {
+    // A reduce over more than 64 items folds chunk partials in the parent VM.
+    // Each successful fold step spawns a fiber and later fold steps fail; the
+    // failed collection must roll every channel of fold journals back so
+    // repeated attempts do not leak live fibers.
+    let items = (1..=70)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = format!(
+        r#"
+set items to [{items}]
+set attempts to 0
+repeat 18 times
+  try
+    set ignored to parallel.reduce(items, to (a, b)
+      set f to fiber.spawn(to ()
+        give back b
+      end)
+      if b is greater than 65 then
+        give back 1 / 0
+      end
+      give back a + b
+    end)
+  catch error
+    set attempts to attempts + 1
+  end
+end
+set extra to fiber.spawn(to ()
+  give back 2
+end)
+say to_text(attempts)
+say "ok"
+"#
+    );
+    let outcome = both_with_limits(&source, 1_000, 20_000);
+    let expected = (Ok(()), vec!["18".to_string(), "ok".to_string()]);
+    assert_eq!(outcome.0, expected);
+    assert_eq!(outcome.1, expected);
+}

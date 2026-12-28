@@ -1316,6 +1316,11 @@ pub struct BytecodeVm {
     /// the same one, so nested spawns share the live-fiber budget, handle table
     /// and task table without a task in that table keeping the program alive.
     fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
+    /// Fibers spawned in this speculative collection chunk, rolled back if the
+    /// chunk is discarded instead of merged. `None` outside a speculative
+    /// chunk; a fiber VM inherits its spawner's journal so nested spawns are
+    /// rolled back with the chunk that created them.
+    fiber_spawn_log: Option<Arc<crate::fiber::FiberSpawnLog<FiberTask>>>,
     /// The shared channel namespace this VM belongs to. A forked VM shares the
     /// same table so handles created in any task resolve across the program.
     channel_program: std::sync::Arc<crate::channel::ChannelProgram>,
@@ -1368,6 +1373,11 @@ struct FiberSnapshot {
     /// was made, so every fiber stays inside the program's shared `max_steps`
     /// budget instead of receiving a fresh one.
     steps: usize,
+    /// The shared step budget of the joiner at this handoff. A collection
+    /// worker runs with a private deterministic step counter (`None`), so a
+    /// fiber it resumes must stop charging an outer shared budget until the
+    /// ordered merge accounts for its steps.
+    shared_steps: Option<crate::parallel::SharedStepBudget>,
 }
 
 impl Default for BytecodeVm {
@@ -1412,10 +1422,18 @@ struct BytecodeCollectionReplayContext {
     scope_cancel: Arc<crate::channel::CancelToken>,
 }
 
-/// One reduce chunk's ordered outcomes and folded partial.
+/// One speculative bytecode map/for-each chunk and the journal of fibers it
+/// spawned.
+struct BytecodeCollectionChunkOutcome {
+    chunk: crate::parallel::ChunkOutcome,
+    journal: Option<Arc<crate::fiber::FiberSpawnLog<FiberTask>>>,
+}
+
+/// One reduce chunk's ordered outcomes, folded partial and fiber journal.
 struct BytecodeReduceChunkOutcome {
     chunk: crate::parallel::ChunkOutcome,
     partial: Option<Value>,
+    journal: Option<Arc<crate::fiber::FiberSpawnLog<FiberTask>>>,
 }
 
 impl BytecodeVm {
@@ -1560,6 +1578,7 @@ impl BytecodeVm {
             osr_deopts: Vec::new(),
             osr_rejections: 0,
             fiber_program,
+            fiber_spawn_log: None,
             channel_program: crate::channel::ChannelProgram::new_owner(),
             shared_steps: None,
             cancel_token: None,
@@ -5768,6 +5787,11 @@ impl BytecodeVm {
 
     /// Replays one bytecode item deterministically at the ordered merge,
     /// charging its output through the chunk's ordered gate slot.
+    ///
+    /// The replay runs in its own fiber spawn journal so fibers spawned by a
+    /// failed or cancelled item are rolled back instead of leaking into the
+    /// shared task table and live-fiber cap. A successful item's journal is
+    /// retained until the collection commits or rolls back as a whole.
     fn replay_collection_item_bytecode(
         &self,
         ctx: &BytecodeCollectionReplayContext,
@@ -5775,6 +5799,7 @@ impl BytecodeVm {
         slot: usize,
         function: &FunctionValue,
         args: &[Value],
+        journals: &mut crate::fiber::FiberSpawnTracker<FiberTask>,
     ) -> (std::result::Result<Value, Error>, bool, usize, Vec<String>) {
         let deterministic_steps = state
             .start_steps
@@ -5793,9 +5818,19 @@ impl BytecodeVm {
         worker.speculative_work = None;
         worker.collection_work = Some(Arc::clone(&ctx.work_budget));
         worker.parallel_collection_worker = true;
+        let spawn_log = journals.begin(self.fiber_program.upgrade(), self.fiber_spawn_log.clone());
+        worker.fiber_spawn_log = spawn_log.clone();
+        let spawn_guard = spawn_log.map(crate::fiber::FiberSpawnGuard::new);
         let (outcome, output) = BytecodeVm::call_bytecode_worker(&mut worker, function, args);
         let used_steps = worker.steps.saturating_sub(deterministic_steps);
         let cancelled = crate::channel::take_cancellation(&outcome);
+        if outcome.is_ok() {
+            if let Some(guard) = spawn_guard {
+                journals.retain(guard);
+            }
+        } else if let Some(guard) = spawn_guard {
+            guard.rollback();
+        }
         (outcome, cancelled, used_steps, output)
     }
 
@@ -5873,7 +5908,16 @@ impl BytecodeVm {
             work_budget: Arc::clone(&work_budget),
             scope_cancel: Arc::clone(&scope_cancel),
         };
-        if work_budget.is_exhausted() {
+        // A live fiber is shared mutable state across the whole program. Two
+        // speculative chunks resuming the same fiber would race on the task
+        // table and advance it outside item order, so run the collection
+        // deterministically in item order instead of speculating against it.
+        let mut fiber_journals = crate::fiber::FiberSpawnTracker::new();
+        let fiber_active = self
+            .fiber_program
+            .upgrade()
+            .is_some_and(|program| program.has_live_fibers());
+        if work_budget.is_exhausted() || fiber_active {
             let mut values = Vec::with_capacity(len);
             'sequential: for (chunk_index, range) in chunk_ranges.iter().enumerate() {
                 for item_index in range.clone() {
@@ -5885,6 +5929,7 @@ impl BytecodeVm {
                             chunk_index,
                             &function,
                             &[item],
+                            &mut fiber_journals,
                         );
                     self.admit_collection_result_bytecode(
                         &mut state, output, &outcome, used_steps,
@@ -5905,13 +5950,14 @@ impl BytecodeVm {
                 crate::channel::record_cancellation(&error);
                 return Err(error);
             }
+            fiber_journals.commit_all();
             return Ok(if method == "map" {
                 Value::list(values)
             } else {
                 Value::Nothing()
             });
         }
-        let mut tasks: Vec<Box<dyn FnOnce() -> crate::parallel::ChunkOutcome + Send>> =
+        let mut tasks: Vec<Box<dyn FnOnce() -> BytecodeCollectionChunkOutcome + Send>> =
             Vec::with_capacity(chunk_count);
         for (chunk_index, range) in chunk_ranges.iter().enumerate() {
             let chunk_allowance = crate::parallel::planned_chunk_step_allowance(
@@ -5931,6 +5977,10 @@ impl BytecodeVm {
             base.collection_work = Some(Arc::clone(&work_budget));
             base.speculative_work = None;
             base.parallel_collection_worker = true;
+            let spawn_log =
+                fiber_journals.begin(self.fiber_program.upgrade(), self.fiber_spawn_log.clone());
+            base.fiber_spawn_log = spawn_log.clone();
+            let spawn_guard = spawn_log.clone().map(crate::fiber::FiberSpawnGuard::new);
             let function = function.clone();
             let chunk_items: Vec<Value> = items[range.clone()].to_vec();
             let scope_cancel = Arc::clone(&scope_cancel);
@@ -5947,10 +5997,13 @@ impl BytecodeVm {
                         max_steps,
                     );
                     if item_start >= max_steps {
-                        return crate::parallel::ChunkOutcome {
-                            outcomes: Vec::new(),
-                            incomplete: true,
-                            output_bytes: chunk_output_bytes,
+                        return BytecodeCollectionChunkOutcome {
+                            chunk: crate::parallel::ChunkOutcome {
+                                outcomes: Vec::new(),
+                                incomplete: true,
+                                output_bytes: chunk_output_bytes,
+                            },
+                            journal: None,
                         };
                     }
                     let mut worker = base.fork_for_parallel_worker();
@@ -5981,10 +6034,13 @@ impl BytecodeVm {
                         .err()
                         .is_some_and(crate::parallel::is_step_budget_error)
                     {
-                        return crate::parallel::ChunkOutcome {
-                            outcomes: Vec::new(),
-                            incomplete: true,
-                            output_bytes: chunk_output_bytes,
+                        return BytecodeCollectionChunkOutcome {
+                            chunk: crate::parallel::ChunkOutcome {
+                                outcomes: Vec::new(),
+                                incomplete: true,
+                                output_bytes: chunk_output_bytes,
+                            },
+                            journal: None,
                         };
                     }
                     let failed = outcome.is_err();
@@ -5998,10 +6054,13 @@ impl BytecodeVm {
                         break;
                     }
                 }
-                crate::parallel::ChunkOutcome {
-                    outcomes,
-                    incomplete: false,
-                    output_bytes: chunk_output_bytes,
+                BytecodeCollectionChunkOutcome {
+                    chunk: crate::parallel::ChunkOutcome {
+                        outcomes,
+                        incomplete: false,
+                        output_bytes: chunk_output_bytes,
+                    },
+                    journal: spawn_guard.map(crate::fiber::FiberSpawnGuard::disarm),
                 }
             }));
         }
@@ -6011,6 +6070,8 @@ impl BytecodeVm {
             workers,
             &gate,
             |chunk_index, chunk| {
+                let BytecodeCollectionChunkOutcome { chunk, journal } = chunk;
+                let mut journal_guard = journal.map(crate::fiber::FiberSpawnGuard::new);
                 let crate::parallel::ChunkOutcome {
                     outcomes,
                     incomplete,
@@ -6020,6 +6081,9 @@ impl BytecodeVm {
                     return Ok(crate::parallel::OrderedMergeControl::Stop);
                 }
                 if incomplete {
+                    if let Some(guard) = journal_guard.take() {
+                        guard.rollback();
+                    }
                     gate.release(chunk_index, output_bytes);
                     for item_index in chunk_ranges[chunk_index].clone() {
                         let item = items[item_index].clone();
@@ -6030,6 +6094,7 @@ impl BytecodeVm {
                                 chunk_index,
                                 &function,
                                 &[item],
+                                &mut fiber_journals,
                             );
                         self.admit_collection_result_bytecode(
                             &mut state, output, &outcome, used_steps,
@@ -6059,6 +6124,9 @@ impl BytecodeVm {
                             Err(error) => return Err(error),
                         }
                     }
+                    if let Some(guard) = journal_guard.take() {
+                        fiber_journals.retain(guard);
+                    }
                 }
                 Ok(crate::parallel::OrderedMergeControl::Continue)
             },
@@ -6066,15 +6134,21 @@ impl BytecodeVm {
         drop(reservation);
         match run_result {
             Ok(()) => {}
-            Err(crate::parallel::OrderedRunError::Callback(error)) => return Err(error),
+            Err(crate::parallel::OrderedRunError::Callback(error)) => {
+                fiber_journals.rollback_retained();
+                return Err(error);
+            }
             Err(crate::parallel::OrderedRunError::Worker(message)) => {
-                return Err(Error::Runtime(message, span))
+                fiber_journals.rollback_retained();
+                return Err(Error::Runtime(message, span));
             }
         }
         if let Some(error) = state.first_cancelled_error {
+            fiber_journals.rollback_retained();
             crate::channel::record_cancellation(&error);
             return Err(error);
         }
+        fiber_journals.commit_all();
         Ok(if method == "map" {
             Value::list(values)
         } else {
@@ -6151,7 +6225,12 @@ impl BytecodeVm {
             scope_cancel: Arc::clone(&scope_cancel),
         };
         let mut partials = Vec::with_capacity(chunk_count);
-        if work_budget.is_exhausted() {
+        let mut fiber_journals = crate::fiber::FiberSpawnTracker::new();
+        let fiber_active = self
+            .fiber_program
+            .upgrade()
+            .is_some_and(|program| program.has_live_fibers());
+        if work_budget.is_exhausted() || fiber_active {
             'sequential: for (chunk_index, range) in chunk_ranges.iter().enumerate() {
                 let mut current = if range.start == 0 {
                     overall_start.clone()
@@ -6168,6 +6247,7 @@ impl BytecodeVm {
                                 chunk_index,
                                 &function,
                                 &[acc, item],
+                                &mut fiber_journals,
                             );
                         self.admit_collection_result_bytecode(
                             &mut state, output, &outcome, used_steps,
@@ -6194,7 +6274,24 @@ impl BytecodeVm {
                 crate::channel::record_cancellation(&error);
                 return Err(error);
             }
-            return self.fold_reduce_partials_bytecode(partials, &function, &replay, span, limit);
+            let folded = self.fold_reduce_partials_bytecode(
+                partials,
+                &function,
+                &replay,
+                span,
+                limit,
+                &mut fiber_journals,
+            );
+            return match folded {
+                Ok(value) => {
+                    fiber_journals.commit_all();
+                    Ok(value)
+                }
+                Err(error) => {
+                    fiber_journals.rollback_retained();
+                    Err(error)
+                }
+            };
         }
         let mut tasks: Vec<Box<dyn FnOnce() -> BytecodeReduceChunkOutcome + Send>> =
             Vec::with_capacity(chunk_count);
@@ -6216,6 +6313,10 @@ impl BytecodeVm {
             base.collection_work = Some(Arc::clone(&work_budget));
             base.speculative_work = None;
             base.parallel_collection_worker = true;
+            let spawn_log =
+                fiber_journals.begin(self.fiber_program.upgrade(), self.fiber_spawn_log.clone());
+            base.fiber_spawn_log = spawn_log.clone();
+            let spawn_guard = spawn_log.clone().map(crate::fiber::FiberSpawnGuard::new);
             let function = function.clone();
             let chunk_items: Vec<Value> = items[range.clone()].to_vec();
             let chunk_start = if range.start == 0 {
@@ -6247,6 +6348,7 @@ impl BytecodeVm {
                                     output_bytes: chunk_output_bytes,
                                 },
                                 partial: None,
+                                journal: None,
                             };
                         }
                         let mut worker = base.fork_for_parallel_worker();
@@ -6287,6 +6389,7 @@ impl BytecodeVm {
                                     output_bytes: chunk_output_bytes,
                                 },
                                 partial: None,
+                                journal: None,
                             };
                         }
                         match outcome {
@@ -6327,6 +6430,7 @@ impl BytecodeVm {
                         output_bytes: chunk_output_bytes,
                     },
                     partial: if failed { None } else { acc },
+                    journal: spawn_guard.map(crate::fiber::FiberSpawnGuard::disarm),
                 }
             }));
         }
@@ -6335,7 +6439,12 @@ impl BytecodeVm {
             workers,
             &gate,
             |chunk_index, chunk_result| {
-                let BytecodeReduceChunkOutcome { chunk, partial } = chunk_result;
+                let BytecodeReduceChunkOutcome {
+                    chunk,
+                    partial,
+                    journal,
+                } = chunk_result;
+                let mut journal_guard = journal.map(crate::fiber::FiberSpawnGuard::new);
                 let crate::parallel::ChunkOutcome {
                     outcomes,
                     incomplete,
@@ -6345,6 +6454,9 @@ impl BytecodeVm {
                     return Ok(crate::parallel::OrderedMergeControl::Stop);
                 }
                 if incomplete {
+                    if let Some(guard) = journal_guard.take() {
+                        guard.rollback();
+                    }
                     gate.release(chunk_index, output_bytes);
                     let mut current = if chunk_ranges[chunk_index].start == 0 {
                         overall_start.clone()
@@ -6361,6 +6473,7 @@ impl BytecodeVm {
                                     chunk_index,
                                     &function,
                                     &[acc, item],
+                                    &mut fiber_journals,
                                 );
                             self.admit_collection_result_bytecode(
                                 &mut state, output, &outcome, used_steps,
@@ -6399,6 +6512,9 @@ impl BytecodeVm {
                     if let Some(partial) = partial {
                         partials.push(partial);
                     }
+                    if let Some(guard) = journal_guard.take() {
+                        fiber_journals.retain(guard);
+                    }
                 }
                 Ok(crate::parallel::OrderedMergeControl::Continue)
             },
@@ -6406,16 +6522,38 @@ impl BytecodeVm {
         drop(reservation);
         match run_result {
             Ok(()) => {}
-            Err(crate::parallel::OrderedRunError::Callback(error)) => return Err(error),
+            Err(crate::parallel::OrderedRunError::Callback(error)) => {
+                fiber_journals.rollback_retained();
+                return Err(error);
+            }
             Err(crate::parallel::OrderedRunError::Worker(message)) => {
-                return Err(Error::Runtime(message, span))
+                fiber_journals.rollback_retained();
+                return Err(Error::Runtime(message, span));
             }
         }
         if let Some(error) = state.first_cancelled_error {
+            fiber_journals.rollback_retained();
             crate::channel::record_cancellation(&error);
             return Err(error);
         }
-        self.fold_reduce_partials_bytecode(partials, &function, &replay, span, limit)
+        let folded = self.fold_reduce_partials_bytecode(
+            partials,
+            &function,
+            &replay,
+            span,
+            limit,
+            &mut fiber_journals,
+        );
+        match folded {
+            Ok(value) => {
+                fiber_journals.commit_all();
+                Ok(value)
+            }
+            Err(error) => {
+                fiber_journals.rollback_retained();
+                Err(error)
+            }
+        }
     }
 
     /// Folds the deterministic left-to-right chunk partials of a bytecode
@@ -6428,6 +6566,7 @@ impl BytecodeVm {
         replay: &BytecodeCollectionReplayContext,
         span: Span,
         limit: usize,
+        journals: &mut crate::fiber::FiberSpawnTracker<FiberTask>,
     ) -> Result<Value> {
         let mut partials = partials.into_iter();
         let mut acc = partials.next().unwrap_or(Value::Nothing());
@@ -6445,6 +6584,10 @@ impl BytecodeVm {
             worker.speculative_work = None;
             worker.collection_work = Some(Arc::clone(&replay.work_budget));
             worker.parallel_collection_worker = true;
+            let spawn_log =
+                journals.begin(self.fiber_program.upgrade(), self.fiber_spawn_log.clone());
+            worker.fiber_spawn_log = spawn_log.clone();
+            let spawn_guard = spawn_log.map(crate::fiber::FiberSpawnGuard::new);
             let before_steps = worker.steps;
             let (outcome, output) =
                 BytecodeVm::call_bytecode_worker(&mut worker, function, &[acc, partial]);
@@ -6468,7 +6611,12 @@ impl BytecodeVm {
                 self.output.push(line);
             }
             acc = match outcome {
-                Ok(value) => value,
+                Ok(value) => {
+                    if let Some(guard) = spawn_guard {
+                        journals.retain(guard);
+                    }
+                    value
+                }
                 Err(error) if crate::parallel::is_output_limit_error(&error) => {
                     self.output_full = true;
                     return Err(Error::Limit(
@@ -6666,6 +6814,7 @@ impl BytecodeVm {
 
     fn fork_for_fiber(&self) -> BytecodeVm {
         let mut vm = BytecodeVm::in_dir_with_program(&self.root, self.fiber_program.inherit());
+        vm.fiber_spawn_log = self.fiber_spawn_log.clone();
         vm.channel_program = std::sync::Arc::clone(&self.channel_program);
         vm.profile = self.profile;
         vm.pins = self.pins.rebased(&self.root);
@@ -6721,6 +6870,7 @@ impl BytecodeVm {
             objects: self.objects.clone(),
             output: Vec::new(),
             steps: self.steps,
+            shared_steps: self.shared_steps.clone(),
         }
     }
 
@@ -6736,6 +6886,7 @@ impl BytecodeVm {
             objects: self.objects.clone(),
             output,
             steps: self.steps,
+            shared_steps: self.shared_steps.clone(),
         }
     }
 
@@ -6747,9 +6898,15 @@ impl BytecodeVm {
         self.declared_modules = snapshot.declared_modules;
         self.published_members = snapshot.published_members;
         self.objects = snapshot.objects;
-        // The snapshot carries the shared total spent so far. A handoff must
-        // never move the counter backwards, so keep the larger of the two.
-        self.steps = self.steps.max(snapshot.steps);
+        self.shared_steps = snapshot.shared_steps;
+        // Re-enter the joiner's step frame. A fiber that ran inside a
+        // collection worker inherited that chunk's window-anchored base (near
+        // `max_steps`); carrying that base back out would shrink the enclosing
+        // program's real budget even though the ordered merge already charged
+        // the fiber's work once. The joiner's snapshot is the authority for
+        // the counter on every resume; a step line spent by the fiber is
+        // reported back in its yield/finish snapshot and merged there.
+        self.steps = snapshot.steps;
     }
 
     /// Merges the worker's yielded output and spent steps into the joiner,
@@ -6766,6 +6923,7 @@ impl BytecodeVm {
             objects,
             output,
             steps,
+            shared_steps: _shared_steps,
         } = snapshot;
         if steps > self.max_steps {
             return Err(Error::Limit(
@@ -6843,6 +7001,9 @@ impl BytecodeVm {
             },
             charge,
         );
+        if let Some(log) = &self.fiber_spawn_log {
+            log.record(id);
+        }
         Ok(program.make_handle(id))
     }
 

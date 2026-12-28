@@ -574,7 +574,7 @@ granularity and match sequential left folding; longer lists are folded per
 chunk (each chunk left-folds its items in item order, and the chunk partials are
 left-folded in chunk order). All three use a bounded number of worker threads
 and reject non-list inputs, wrong callback arities, and lists longer than the
-VM's iteration limit.
+VM's iteration limit. When the remaining step budget is already exhausted or any live fiber exists, the collection instead runs sequentially in item order on the calling VM rather than scheduling work-stealing workers, because live fibers share mutable task state that cannot be speculatively replayed.
 
 Collection workers account for steps and output deterministically. The remaining program step budget
 is partitioned across deterministic chunks (allowances sum to the remaining budget and depend only

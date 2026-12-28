@@ -922,6 +922,11 @@ pub struct Vm {
     /// handle table and task table. The worker holds no strong reference, so a
     /// task in the shared table cannot keep its own program alive.
     fiber_program: crate::fiber::FiberProgramRef<FiberTask>,
+    /// Fibers spawned in this speculative collection chunk, rolled back if the
+    /// chunk is discarded instead of merged. `None` outside a speculative
+    /// chunk; a fiber worker inherits its spawner's journal so nested spawns
+    /// are rolled back with the chunk that created them.
+    fiber_spawn_log: Option<Arc<crate::fiber::FiberSpawnLog<FiberTask>>>,
     /// The shared channel namespace this VM belongs to.
     ///
     /// A root VM owns the table of channel handles; a fork shares the same
@@ -974,6 +979,11 @@ struct FiberSnapshot {
     /// was made. Carrying it both ways keeps every fiber inside the same
     /// `max_steps` budget as the program that spawned it.
     steps: usize,
+    /// The shared step budget of the joiner at this handoff. A collection
+    /// worker runs with a private deterministic step counter (`None`), so a
+    /// fiber it resumes must stop charging an outer shared budget until the
+    /// ordered merge accounts for its steps.
+    shared_steps: Option<crate::parallel::SharedStepBudget>,
 }
 
 /// Ordered merge accounting for a parallel collection call.
@@ -1010,6 +1020,19 @@ struct CollectionReplayContext {
     gate: Arc<crate::parallel::ChunkOutputGate>,
     work_budget: Arc<crate::parallel::CollectionWorkBudget>,
     scope_cancel: Arc<crate::channel::CancelToken>,
+}
+
+/// One speculative map/for-each chunk and the journal of fibers it spawned.
+struct CollectionChunkOutcome {
+    chunk: crate::parallel::ChunkOutcome,
+    journal: Option<Arc<crate::fiber::FiberSpawnLog<FiberTask>>>,
+}
+
+/// One reduce chunk's ordered outcomes, folded partial and fiber journal.
+struct ReduceChunkOutcome {
+    chunk: crate::parallel::ChunkOutcome,
+    partial: Option<Value>,
+    journal: Option<Arc<crate::fiber::FiberSpawnLog<FiberTask>>>,
 }
 
 /// A command sent from the joiner to a suspended fiber.
@@ -1403,6 +1426,7 @@ impl Vm {
             coverage: None,
             profiler: None,
             fiber_program: crate::fiber::FiberProgramRef::new_owner(),
+            fiber_spawn_log: None,
             channel_program: crate::channel::ChannelProgram::new_owner(),
             shared_steps: None,
             cancel_token: None,
@@ -1447,6 +1471,7 @@ impl Vm {
         forked.context = self.context.clone();
         forked.echo = self.echo;
         forked.channel_program = std::sync::Arc::clone(&self.channel_program);
+        forked.fiber_spawn_log = None;
         forked.shared_steps = None;
         forked.cancel_token = None;
         forked.output_gate = None;
@@ -5088,6 +5113,11 @@ impl Vm {
 
     /// Runs one item deterministically during ordered replay of an incomplete
     /// chunk, charging output through the chunk's ordered gate slot.
+    ///
+    /// The replay runs in its own fiber spawn journal so fibers spawned by a
+    /// failed or cancelled item are rolled back instead of leaking into the
+    /// shared task table and live-fiber cap. A successful item's journal is
+    /// retained until the collection commits or rolls back as a whole.
     fn replay_collection_item(
         &self,
         ctx: &CollectionReplayContext,
@@ -5095,6 +5125,7 @@ impl Vm {
         slot: usize,
         function: &FunctionValue,
         args: &[Value],
+        journals: &mut crate::fiber::FiberSpawnTracker<FiberTask>,
     ) -> (std::result::Result<Value, Error>, bool, usize, Vec<String>) {
         let deterministic_steps = state
             .start_steps
@@ -5113,10 +5144,20 @@ impl Vm {
         worker.speculative_work = None;
         worker.collection_work = Some(Arc::clone(&ctx.work_budget));
         worker.parallel_collection_worker = true;
+        let spawn_log = journals.begin(self.fiber_program.upgrade(), self.fiber_spawn_log.clone());
+        worker.fiber_spawn_log = spawn_log.clone();
+        let spawn_guard = spawn_log.map(crate::fiber::FiberSpawnGuard::new);
         let outcome = worker.call_user_function(&function.name, function, args);
         let used_steps = worker.steps.saturating_sub(deterministic_steps);
         let cancelled = crate::channel::take_cancellation(&outcome);
         let output = worker.take_output();
+        if outcome.is_ok() {
+            if let Some(guard) = spawn_guard {
+                journals.retain(guard);
+            }
+        } else if let Some(guard) = spawn_guard {
+            guard.rollback();
+        }
         (outcome, cancelled, used_steps, output)
     }
 
@@ -5198,7 +5239,17 @@ impl Vm {
             work_budget: Arc::clone(&work_budget),
             scope_cancel: Arc::clone(&scope_cancel),
         };
-        if work_budget.is_exhausted() {
+        // A live fiber is shared mutable state across the whole program. The
+        // tree-walking fiber is an OS thread that cannot be rewound after a
+        // speculative chunk is discarded, and two chunks resuming the same
+        // fiber would race on the task table, so run the collection in item
+        // order instead of speculating against it.
+        let mut fiber_journals = crate::fiber::FiberSpawnTracker::new();
+        let fiber_active = self
+            .fiber_program
+            .upgrade()
+            .is_some_and(|program| program.has_live_fibers());
+        if work_budget.is_exhausted() || fiber_active {
             let mut values = Vec::with_capacity(len);
             'sequential: for (chunk_index, range) in chunk_ranges.iter().enumerate() {
                 for item_index in range.clone() {
@@ -5209,6 +5260,7 @@ impl Vm {
                         chunk_index,
                         &function,
                         &[item],
+                        &mut fiber_journals,
                     );
                     self.admit_collection_result(&mut state, output, &outcome, used_steps)?;
                     match outcome {
@@ -5227,13 +5279,14 @@ impl Vm {
                 crate::channel::record_cancellation(&error);
                 return Err(error);
             }
+            fiber_journals.commit_all();
             return Ok(if method == "map" {
                 Value::list(values)
             } else {
                 Value::Nothing()
             });
         }
-        let mut tasks: Vec<Box<dyn FnOnce() -> crate::parallel::ChunkOutcome + Send>> =
+        let mut tasks: Vec<Box<dyn FnOnce() -> CollectionChunkOutcome + Send>> =
             Vec::with_capacity(chunk_count);
         for (chunk_index, range) in chunk_ranges.iter().enumerate() {
             let chunk_allowance = crate::parallel::planned_chunk_step_allowance(
@@ -5253,6 +5306,10 @@ impl Vm {
             base.collection_work = Some(Arc::clone(&work_budget));
             base.speculative_work = None;
             base.parallel_collection_worker = true;
+            let spawn_log =
+                fiber_journals.begin(self.fiber_program.upgrade(), self.fiber_spawn_log.clone());
+            base.fiber_spawn_log = spawn_log.clone();
+            let spawn_guard = spawn_log.clone().map(crate::fiber::FiberSpawnGuard::new);
             let function = function.clone();
             let chunk_items: Vec<Value> = items[range.clone()].to_vec();
             let scope_cancel = Arc::clone(&scope_cancel);
@@ -5269,10 +5326,13 @@ impl Vm {
                         max_steps,
                     );
                     if item_start >= max_steps {
-                        return crate::parallel::ChunkOutcome {
-                            outcomes: Vec::new(),
-                            incomplete: true,
-                            output_bytes: chunk_output_bytes,
+                        return CollectionChunkOutcome {
+                            chunk: crate::parallel::ChunkOutcome {
+                                outcomes: Vec::new(),
+                                incomplete: true,
+                                output_bytes: chunk_output_bytes,
+                            },
+                            journal: None,
                         };
                     }
                     let mut worker = base.fork_for_parallel_worker();
@@ -5303,10 +5363,13 @@ impl Vm {
                         .err()
                         .is_some_and(crate::parallel::is_step_budget_error)
                     {
-                        return crate::parallel::ChunkOutcome {
-                            outcomes: Vec::new(),
-                            incomplete: true,
-                            output_bytes: chunk_output_bytes,
+                        return CollectionChunkOutcome {
+                            chunk: crate::parallel::ChunkOutcome {
+                                outcomes: Vec::new(),
+                                incomplete: true,
+                                output_bytes: chunk_output_bytes,
+                            },
+                            journal: None,
                         };
                     }
                     let failed = outcome.is_err();
@@ -5320,10 +5383,13 @@ impl Vm {
                         break;
                     }
                 }
-                crate::parallel::ChunkOutcome {
-                    outcomes,
-                    incomplete: false,
-                    output_bytes: chunk_output_bytes,
+                CollectionChunkOutcome {
+                    chunk: crate::parallel::ChunkOutcome {
+                        outcomes,
+                        incomplete: false,
+                        output_bytes: chunk_output_bytes,
+                    },
+                    journal: spawn_guard.map(crate::fiber::FiberSpawnGuard::disarm),
                 }
             }));
         }
@@ -5333,6 +5399,8 @@ impl Vm {
             workers,
             &gate,
             |chunk_index, chunk| {
+                let CollectionChunkOutcome { chunk, journal } = chunk;
+                let mut journal_guard = journal.map(crate::fiber::FiberSpawnGuard::new);
                 let crate::parallel::ChunkOutcome {
                     outcomes,
                     incomplete,
@@ -5342,6 +5410,9 @@ impl Vm {
                     return Ok(crate::parallel::OrderedMergeControl::Stop);
                 }
                 if incomplete {
+                    if let Some(guard) = journal_guard.take() {
+                        guard.rollback();
+                    }
                     gate.release(chunk_index, output_bytes);
                     for item_index in chunk_ranges[chunk_index].clone() {
                         let item = items[item_index].clone();
@@ -5351,6 +5422,7 @@ impl Vm {
                             chunk_index,
                             &function,
                             &[item],
+                            &mut fiber_journals,
                         );
                         self.admit_collection_result(&mut state, output, &outcome, used_steps)?;
                         match outcome {
@@ -5378,6 +5450,9 @@ impl Vm {
                             Err(error) => return Err(error),
                         }
                     }
+                    if let Some(guard) = journal_guard.take() {
+                        fiber_journals.retain(guard);
+                    }
                 }
                 Ok(crate::parallel::OrderedMergeControl::Continue)
             },
@@ -5385,15 +5460,21 @@ impl Vm {
         drop(reservation);
         match run_result {
             Ok(()) => {}
-            Err(crate::parallel::OrderedRunError::Callback(error)) => return Err(error),
+            Err(crate::parallel::OrderedRunError::Callback(error)) => {
+                fiber_journals.rollback_retained();
+                return Err(error);
+            }
             Err(crate::parallel::OrderedRunError::Worker(message)) => {
-                return Err(Error::Runtime(message, span))
+                fiber_journals.rollback_retained();
+                return Err(Error::Runtime(message, span));
             }
         }
         if let Some(error) = state.first_cancelled_error {
+            fiber_journals.rollback_retained();
             crate::channel::record_cancellation(&error);
             return Err(error);
         }
+        fiber_journals.commit_all();
         Ok(if method == "map" {
             Value::list(values)
         } else {
@@ -5420,10 +5501,6 @@ impl Vm {
                     span,
                 )),
             };
-        }
-        struct ReduceChunkOutcome {
-            chunk: crate::parallel::ChunkOutcome,
-            partial: Option<Value>,
         }
         let (chunks, workers, reservation) =
             crate::parallel::plan_collection(items.len(), &self.channel_program)
@@ -5474,7 +5551,12 @@ impl Vm {
             scope_cancel: Arc::clone(&scope_cancel),
         };
         let mut partials = Vec::with_capacity(chunk_count);
-        if work_budget.is_exhausted() {
+        let mut fiber_journals = crate::fiber::FiberSpawnTracker::new();
+        let fiber_active = self
+            .fiber_program
+            .upgrade()
+            .is_some_and(|program| program.has_live_fibers());
+        if work_budget.is_exhausted() || fiber_active {
             'sequential: for (chunk_index, range) in chunk_ranges.iter().enumerate() {
                 let mut current = if range.start == 0 {
                     overall_start.clone()
@@ -5490,6 +5572,7 @@ impl Vm {
                             chunk_index,
                             &function,
                             &[acc, item],
+                            &mut fiber_journals,
                         );
                         self.admit_collection_result(&mut state, output, &outcome, used_steps)?;
                         match outcome {
@@ -5514,7 +5597,24 @@ impl Vm {
                 crate::channel::record_cancellation(&error);
                 return Err(error);
             }
-            return self.fold_reduce_partials(partials, &function, &replay, span, limit);
+            let folded = self.fold_reduce_partials(
+                partials,
+                &function,
+                &replay,
+                span,
+                limit,
+                &mut fiber_journals,
+            );
+            return match folded {
+                Ok(value) => {
+                    fiber_journals.commit_all();
+                    Ok(value)
+                }
+                Err(error) => {
+                    fiber_journals.rollback_retained();
+                    Err(error)
+                }
+            };
         }
         let mut tasks: Vec<Box<dyn FnOnce() -> ReduceChunkOutcome + Send>> =
             Vec::with_capacity(chunk_count);
@@ -5536,6 +5636,10 @@ impl Vm {
             base.collection_work = Some(Arc::clone(&work_budget));
             base.speculative_work = None;
             base.parallel_collection_worker = true;
+            let spawn_log =
+                fiber_journals.begin(self.fiber_program.upgrade(), self.fiber_spawn_log.clone());
+            base.fiber_spawn_log = spawn_log.clone();
+            let spawn_guard = spawn_log.clone().map(crate::fiber::FiberSpawnGuard::new);
             let function = function.clone();
             let chunk_items: Vec<Value> = items[range.clone()].to_vec();
             let chunk_start = if range.start == 0 {
@@ -5567,6 +5671,7 @@ impl Vm {
                                     output_bytes: chunk_output_bytes,
                                 },
                                 partial: None,
+                                journal: None,
                             };
                         }
                         let mut worker = base.fork_for_parallel_worker();
@@ -5605,6 +5710,7 @@ impl Vm {
                                     output_bytes: chunk_output_bytes,
                                 },
                                 partial: None,
+                                journal: None,
                             };
                         }
                         match outcome {
@@ -5645,6 +5751,7 @@ impl Vm {
                         output_bytes: chunk_output_bytes,
                     },
                     partial: if failed { None } else { acc },
+                    journal: spawn_guard.map(crate::fiber::FiberSpawnGuard::disarm),
                 }
             }));
         }
@@ -5653,7 +5760,12 @@ impl Vm {
             workers,
             &gate,
             |chunk_index, chunk_result| {
-                let ReduceChunkOutcome { chunk, partial } = chunk_result;
+                let ReduceChunkOutcome {
+                    chunk,
+                    partial,
+                    journal,
+                } = chunk_result;
+                let mut journal_guard = journal.map(crate::fiber::FiberSpawnGuard::new);
                 let crate::parallel::ChunkOutcome {
                     outcomes,
                     incomplete,
@@ -5663,6 +5775,9 @@ impl Vm {
                     return Ok(crate::parallel::OrderedMergeControl::Stop);
                 }
                 if incomplete {
+                    if let Some(guard) = journal_guard.take() {
+                        guard.rollback();
+                    }
                     gate.release(chunk_index, output_bytes);
                     let mut current = if chunk_ranges[chunk_index].start == 0 {
                         overall_start.clone()
@@ -5679,6 +5794,7 @@ impl Vm {
                                     chunk_index,
                                     &function,
                                     &[acc, item],
+                                    &mut fiber_journals,
                                 );
                             self.admit_collection_result(&mut state, output, &outcome, used_steps)?;
                             match outcome {
@@ -5715,6 +5831,9 @@ impl Vm {
                     if let Some(partial) = partial {
                         partials.push(partial);
                     }
+                    if let Some(guard) = journal_guard.take() {
+                        fiber_journals.retain(guard);
+                    }
                 }
                 Ok(crate::parallel::OrderedMergeControl::Continue)
             },
@@ -5722,16 +5841,38 @@ impl Vm {
         drop(reservation);
         match run_result {
             Ok(()) => {}
-            Err(crate::parallel::OrderedRunError::Callback(error)) => return Err(error),
+            Err(crate::parallel::OrderedRunError::Callback(error)) => {
+                fiber_journals.rollback_retained();
+                return Err(error);
+            }
             Err(crate::parallel::OrderedRunError::Worker(message)) => {
-                return Err(Error::Runtime(message, span))
+                fiber_journals.rollback_retained();
+                return Err(Error::Runtime(message, span));
             }
         }
         if let Some(error) = state.first_cancelled_error {
+            fiber_journals.rollback_retained();
             crate::channel::record_cancellation(&error);
             return Err(error);
         }
-        self.fold_reduce_partials(partials, &function, &replay, span, limit)
+        let folded = self.fold_reduce_partials(
+            partials,
+            &function,
+            &replay,
+            span,
+            limit,
+            &mut fiber_journals,
+        );
+        match folded {
+            Ok(value) => {
+                fiber_journals.commit_all();
+                Ok(value)
+            }
+            Err(error) => {
+                fiber_journals.rollback_retained();
+                Err(error)
+            }
+        }
     }
 
     /// Folds the deterministic left-to-right chunk partials of a reduce call in
@@ -5743,6 +5884,7 @@ impl Vm {
         replay: &CollectionReplayContext,
         span: Span,
         limit: usize,
+        journals: &mut crate::fiber::FiberSpawnTracker<FiberTask>,
     ) -> Result<Value> {
         let mut partials = partials.into_iter();
         let mut acc = partials.next().unwrap_or(Value::Nothing());
@@ -5760,6 +5902,10 @@ impl Vm {
             worker.speculative_work = None;
             worker.collection_work = Some(Arc::clone(&replay.work_budget));
             worker.parallel_collection_worker = true;
+            let spawn_log =
+                journals.begin(self.fiber_program.upgrade(), self.fiber_spawn_log.clone());
+            worker.fiber_spawn_log = spawn_log.clone();
+            let spawn_guard = spawn_log.map(crate::fiber::FiberSpawnGuard::new);
             let before_steps = worker.steps;
             let outcome = worker.call_user_function(&function.name, function, &[acc, partial]);
             let used_steps = worker.steps.saturating_sub(before_steps);
@@ -5783,7 +5929,12 @@ impl Vm {
                 self.output.push(line);
             }
             acc = match outcome {
-                Ok(value) => value,
+                Ok(value) => {
+                    if let Some(guard) = spawn_guard {
+                        journals.retain(guard);
+                    }
+                    value
+                }
                 Err(error) if crate::parallel::is_output_limit_error(&error) => {
                     self.output_full = true;
                     return Err(Error::Limit(
@@ -5979,6 +6130,7 @@ impl Vm {
     fn fork_for_fiber(&self) -> Vm {
         let mut vm = self.fork();
         vm.fiber_program = self.fiber_program.inherit();
+        vm.fiber_spawn_log = self.fiber_spawn_log.clone();
         vm.echo = false;
         vm.locals = vec![CapturedScope::new()];
         vm.output.clear();
@@ -6035,6 +6187,7 @@ impl Vm {
             context: self.context.clone(),
             output: Vec::new(),
             steps: self.steps,
+            shared_steps: self.shared_steps.clone(),
         }
     }
 
@@ -6046,6 +6199,7 @@ impl Vm {
             context: self.context.clone(),
             output,
             steps: self.steps,
+            shared_steps: self.shared_steps.clone(),
         }
     }
 
@@ -6053,25 +6207,44 @@ impl Vm {
         self.globals = snapshot.globals;
         self.constants = snapshot.constants;
         self.context = snapshot.context;
-        // The snapshot carries the shared total spent so far. A handoff must
-        // never move the counter backwards, so keep the larger of the two.
-        self.steps = self.steps.max(snapshot.steps);
+        self.shared_steps = snapshot.shared_steps;
+        // Re-enter the joiner's step frame. A fiber that ran inside a
+        // collection worker inherited that chunk's window-anchored base (near
+        // `max_steps`); carrying that base back out would shrink the enclosing
+        // program's real budget even though the ordered merge already charged
+        // the fiber's work once. The joiner's snapshot is the authority for
+        // the counter on every resume; a step line spent by the fiber is
+        // reported back in its yield/finish snapshot and merged there.
+        self.steps = snapshot.steps;
     }
 
     /// Merges the worker's yielded output and spent steps into the joiner,
     /// charging the joiner's running totals rather than starting a fresh budget
     /// per yield or per fiber.
     fn merge_fiber_snapshot(&mut self, snapshot: FiberSnapshot) -> Result<()> {
-        if snapshot.steps > self.max_steps {
+        let FiberSnapshot {
+            globals,
+            constants,
+            context,
+            output,
+            steps,
+            shared_steps: _shared_steps,
+        } = snapshot;
+        if steps > self.max_steps {
             return Err(Error::Limit(
                 LimitKind::StepBudget,
                 crate::parallel::step_budget_message(self.max_steps),
                 self.span(),
             ));
         }
-        self.apply_fiber_snapshot(snapshot.clone());
+        // The joiner keeps its own shared budget: the snapshot only carries the
+        // worker's state, and the ordered merge charges its steps once.
+        self.steps = self.steps.max(steps);
+        self.globals = globals;
+        self.constants = constants;
+        self.context = context;
         let limit = crate::wasm::MAX_OUTPUT_BYTES;
-        for line in snapshot.output {
+        for line in output {
             let needed = line.len().saturating_add(1);
             if self.output_full || self.output_bytes.saturating_add(needed) > limit {
                 self.output_full = true;
@@ -6155,6 +6328,9 @@ impl Vm {
             },
             charge,
         );
+        if let Some(log) = &self.fiber_spawn_log {
+            log.record(id);
+        }
         Ok(program.make_handle(id))
     }
 

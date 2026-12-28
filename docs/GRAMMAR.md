@@ -369,7 +369,7 @@ inside callbacks passed to `parallel.map`, `parallel.reduce` and
 `parallel.for_each`: direct effectful stdlib module calls (including import
 aliases), transitively effectful named helpers and callable bindings, and
 effectful object methods. A local binder or parameter shadows an effectful name
-in the enclosing scope; reading or aliasing a callable is not a call, only invoking it is. See `SPEC.md`.
+in the enclosing scope; reading or aliasing a callable is not a call, only invoking it is. Collections run sequentially in item order on the calling VM when the remaining step budget is exhausted or any live fiber exists; see `SPEC.md`.
 
 ### 4.4 Jump Statements
 

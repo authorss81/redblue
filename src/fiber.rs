@@ -5,7 +5,7 @@
 //! rather than being written twice and drifting.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::error::{Error, Span};
@@ -307,6 +307,260 @@ impl<T> FiberProgram<T> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         finished.contains(id)
     }
+
+    /// Whether the program currently holds any live fiber.
+    ///
+    /// A live charge is held by a slot from `spawn` until the fiber finishes,
+    /// including while the slot is temporarily taken to resume the fiber, so
+    /// this count also covers a fiber being resumed on a sibling thread. A
+    /// collection call that sees a live fiber must run its items in
+    /// deterministic order instead of speculatively: the tree-walking fiber is
+    /// an OS thread whose continuation cannot be rewound after a discarded
+    /// chunk, and two speculative chunks resuming the same fiber would race on
+    /// the task table and advance it out of order.
+    pub(crate) fn has_live_fibers(&self) -> bool {
+        self.live.load(Ordering::Acquire) > 0
+    }
+
+    /// Removes a set of fiber ids created by a discarded speculative chunk,
+    /// dropping their tasks (and therefore their live-fiber charges), finished
+    /// tombstones and marker mappings.
+    ///
+    /// Used to roll back fibers spawned during a chunk that will be replayed
+    /// deterministically at the ordered merge.
+    pub(crate) fn discard_ids(&self, ids: &[usize]) {
+        for &id in ids {
+            let slot = {
+                let mut tasks = self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                tasks.remove(&id)
+            };
+            drop(slot);
+            {
+                let mut finished = self
+                    .finished
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                finished.forget(id);
+            }
+            let mut markers = self
+                .markers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(name) = markers.name_by_id.remove(&id) {
+                markers.by_name.remove(&name);
+            }
+        }
+    }
+}
+
+/// A rollback journal for fibers spawned by one speculative collection chunk.
+///
+/// A chunk runs on an isolated worker VM, but `fiber.spawn` inserts its task
+/// into the program-wide [`FiberProgram`] task table outside that VM. When the
+/// chunk is discarded (incomplete due to its step window, cancelled, or
+/// panicking) its spawned fibers are removed by the journal so a deterministic
+/// replay sees the same task table and the live-fiber cap is not leaked.
+///
+/// VMs hold only a `Weak` reference so a suspended fiber task stored in the
+/// program cannot keep its journal alive, and the journal holds a `Weak`
+/// program reference so it cannot keep the program alive either.
+pub(crate) struct FiberSpawnLog<T> {
+    program: Weak<FiberProgram<T>>,
+    parent: Option<Arc<FiberSpawnLog<T>>>,
+    ids: Mutex<Vec<usize>>,
+    committed: AtomicBool,
+}
+
+impl<T> FiberSpawnLog<T> {
+    pub(crate) fn with_parent(
+        program: Arc<FiberProgram<T>>,
+        parent: Option<Arc<FiberSpawnLog<T>>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            program: Arc::downgrade(&program),
+            parent,
+            ids: Mutex::new(Vec::new()),
+            committed: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn record(&self, id: usize) {
+        if self.committed.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut ids = self
+                .ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !self.committed.load(Ordering::Acquire) {
+                ids.push(id);
+            }
+        }
+        if let Some(parent) = &self.parent {
+            parent.record(id);
+        }
+    }
+
+    pub(crate) fn commit(&self) {
+        self.committed.store(true, Ordering::Release);
+        let mut ids = self
+            .ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ids.clear();
+    }
+
+    pub(crate) fn rollback(&self) {
+        let ids = {
+            let mut ids = self
+                .ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *ids)
+        };
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(program) = self.program.upgrade() {
+            program.discard_ids(&ids);
+        }
+    }
+}
+
+impl<T> Drop for FiberSpawnLog<T> {
+    fn drop(&mut self) {
+        if !self.committed.load(Ordering::Acquire) {
+            self.rollback();
+        }
+    }
+}
+
+/// A collection-wide rollback guard for every chunk journal created by one
+/// speculative collection call.
+///
+/// Chunk outcomes that were never merged (for example because an earlier
+/// ordered merge callback failed) can still own a journal whose `Drop` is
+/// delayed by a suspended fiber's worker VM holding an `Arc` to it. Retaining
+/// one handle per chunk here guarantees every uncommitted journal is rolled
+/// back when the collection exits, on success, error or unwind. Committed
+/// journals have already cleared their id list, so rolling them back again is
+/// a no-op.
+pub(crate) struct FiberSpawnSetGuard<T> {
+    logs: Vec<Arc<FiberSpawnLog<T>>>,
+}
+
+impl<T> FiberSpawnSetGuard<T> {
+    pub(crate) fn new() -> Self {
+        Self { logs: Vec::new() }
+    }
+
+    pub(crate) fn track(&mut self, log: Arc<FiberSpawnLog<T>>) {
+        self.logs.push(log);
+    }
+}
+
+impl<T> Drop for FiberSpawnSetGuard<T> {
+    fn drop(&mut self) {
+        for log in &self.logs {
+            log.rollback();
+        }
+    }
+}
+/// A scope guard that rolls back a speculative chunk's spawned fibers unless
+/// it is disarmed on the success path.
+///
+/// The guard is explicit rather than relying only on `Drop` of the journal,
+/// because a suspended fiber task holds a weak program reference and its
+/// worker VM may still hold an `Arc` to the journal. Calling `rollback`
+/// directly removes the task table entries as soon as a chunk is discarded,
+/// before a replay re-runs the items under the live-fiber cap.
+pub(crate) struct FiberSpawnGuard<T> {
+    log: Option<Arc<FiberSpawnLog<T>>>,
+}
+
+impl<T> FiberSpawnGuard<T> {
+    pub(crate) fn new(log: Arc<FiberSpawnLog<T>>) -> Self {
+        Self { log: Some(log) }
+    }
+
+    /// Rolls the journal back now and disarms the guard.
+    pub(crate) fn rollback(mut self) {
+        if let Some(log) = self.log.take() {
+            log.rollback();
+        }
+    }
+
+    /// Keeps the spawned fibers and hands the journal to its new owner.
+    pub(crate) fn disarm(mut self) -> Arc<FiberSpawnLog<T>> {
+        self.log
+            .take()
+            .expect("a live fiber spawn guard owns its journal")
+    }
+}
+
+impl<T> Drop for FiberSpawnGuard<T> {
+    fn drop(&mut self) {
+        if let Some(log) = self.log.take() {
+            log.rollback();
+        }
+    }
+}
+
+/// Tracks the fiber spawn journals created by one parallel collection call.
+///
+/// Speculative chunks, deterministic replay items and reduce partial folds all
+/// run outside the caller's normal fiber journal, because they may execute
+/// more than once or be discarded. Each call records its spawns in a fresh
+/// child journal tracked here. Successful calls hand their journal to
+/// `retained`, which is committed only when the whole collection succeeds;
+/// every other journal is rolled back when the tracker drops or when the
+/// collection reports an error or cancellation stop.
+pub(crate) struct FiberSpawnTracker<T> {
+    all: FiberSpawnSetGuard<T>,
+    retained: Vec<Arc<FiberSpawnLog<T>>>,
+}
+
+impl<T> FiberSpawnTracker<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            all: FiberSpawnSetGuard::new(),
+            retained: Vec::new(),
+        }
+    }
+
+    /// Starts a child journal for one speculative chunk, replay item or fold
+    /// step, and tracks it for collection-wide rollback on failure.
+    pub(crate) fn begin(
+        &mut self,
+        program: Option<Arc<FiberProgram<T>>>,
+        parent: Option<Arc<FiberSpawnLog<T>>>,
+    ) -> Option<Arc<FiberSpawnLog<T>>> {
+        let log = program.map(|program| FiberSpawnLog::with_parent(program, parent))?;
+        self.all.track(Arc::clone(&log));
+        Some(log)
+    }
+
+    /// Keeps a successful call's journal until the collection commits or rolls
+    /// back as a whole.
+    pub(crate) fn retain(&mut self, guard: FiberSpawnGuard<T>) {
+        self.retained.push(guard.disarm());
+    }
+
+    pub(crate) fn commit_all(&self) {
+        for log in &self.retained {
+            log.commit();
+        }
+    }
+
+    pub(crate) fn rollback_retained(&self) {
+        for log in &self.retained {
+            log.rollback();
+        }
+    }
 }
 
 /// Whether a VM owns a fiber program or belongs to one owned by an ancestor.
@@ -367,6 +621,11 @@ impl FinishedFibers {
     /// Whether `id` was remembered as finished.
     pub(crate) fn contains(&self, id: usize) -> bool {
         self.ids.contains(&id)
+    }
+
+    /// Forgets `id` when a discarded speculative chunk is rolled back.
+    pub(crate) fn forget(&mut self, id: usize) {
+        self.ids.retain(|existing| *existing != id);
     }
 }
 
