@@ -528,6 +528,56 @@ for each item in items
 end
 ```
 
+### Parallel For Loop (Iteration)
+
+`parallel for each` is the explicit opt-in spelling for a pure collection loop
+whose iterations are scheduled over the work-stealing worker pool:
+
+```redblue
+set items to ["a", "b"]
+parallel for each item in items
+    say uppercase(item)
+end
+```
+
+The word `parallel` is contextual: it starts this loop only when `for` follows
+on the same line, and remains an ordinary identifier everywhere else. The loop
+draws from a list just like `for each ... in`, rejects the numeric range form,
+and refuses in the analyzer any assignment to a variable or object field
+declared outside the loop body and any `send` statement in the body (including
+one inside a callable declared within the body), so shared state and channels
+cannot escape a worker.
+
+Every iteration runs on an isolated copy of the surrounding VM, and per-item
+output, mapped values and the first worker failure are merged in item order
+regardless of which worker ran which chunk. Map and reduce pipelines can also be
+written as module calls: `parallel.map(items, f)` returns a list in input order,
+`parallel.reduce(items, f[, start])` is an ordered reduction over `f(acc, item)`
+(an empty list without a start is refused), and `parallel.for_each(items, f)` is
+the statement form's functional spelling. Chunk partials and per-item outcomes
+are always combined in deterministic item order regardless of which worker ran
+which chunk; for parallel chunk folding to be independent of grouping, the
+reducer should be associative. Lists up to 64 items are reduced at per-item
+granularity and match sequential left folding; longer lists are folded per
+chunk (each chunk left-folds its items in item order, and the chunk partials are
+left-folded in chunk order). All three use a bounded number of worker threads
+and reject non-list inputs, wrong callback arities, and lists longer than the
+VM's iteration limit.
+
+Collection workers account for steps and output deterministically without
+dividing either program budget by the chunk count. Every chunk may draw on the
+full remaining program step budget, so a single heavy item never fails just
+because the list produced many chunks; workers charge private step counters and
+the ordered merge charges each item's steps in item order, enforcing the
+program-wide `max_steps` total as the sole admission point (an item that pushes
+the program past the budget fails with `Step budget of N reached before the
+program finished`). Likewise each chunk buffers privately only up to the
+program's `MAX_OUTPUT_BYTES` limit, and the ordered merge is the sole admission
+point for the program-wide output total, refusing any line past the cap with
+the program's `Output past the limit` error. A small parallel collection whose
+merged output is under the program cap therefore never fails because of how
+many chunks it was split into.
+
 ### For Loop (Range)
 
 ```redblue
@@ -1350,8 +1400,10 @@ set result to might fail divide(1, 0)   // -> nothing
 Not implemented. The words `async`, `wait`, `parallel` and `done` are ordinary
 identifiers: they were reserved by the lexer with no rule in the parser to read
 them, so a program written in the form below died with a parser error rather than
-running. They are names again, and the form is not part of the language until an
-interpreter arm exists for it.
+running. They are names again, and this form is not part of the language until
+an interpreter arm exists for it. (`parallel` is also the contextual opener of
+the implemented `parallel for each` loop described above; the legacy
+`parallel ... wait ... until done` block below remains unimplemented.)
 
 ```redblue
 // Not Redblue. Nothing below parses.
@@ -2823,8 +2875,9 @@ See [GRAMMAR.md](GRAMMAR.md) for the complete EBNF grammar specification.
 A word that is not on this list is an ordinary identifier, including `are`,
 `ask`, `async`, `done`, `new`, `parallel`, `that`, `wait` and `when`. They were
 reserved by the lexer with no rule anywhere in the parser to read them, which
-made them unusable as names as well as unimplemented; they are identifiers again
-and the four forms that used to be promised for them are not part of the
+made them unusable as names as well as unimplemented; they are identifiers again.
+`when` and `parallel` are also contextual statement words, and the four legacy
+forms that used to be promised for the remaining words are not part of the
 language. `until` is reserved and belongs to the `while`/`repeat` forms above.
 `takes`, `called`, `either`, `neither`, `every`, `error`, `number`,
 `text`, `list` and `record` have never been reserved and are ordinary

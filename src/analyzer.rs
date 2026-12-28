@@ -171,6 +171,18 @@ pub struct Analyzer {
     /// return, so the walk stops at `None` instead of checking it against the
     /// enclosing declaration's type.
     return_stack: Vec<Option<(String, TypeExpr, Span)>>,
+    /// Outer-scope counts at each enclosing `parallel for each` body. Any
+    /// assignment that resolves to a scope below the barrier is mutable
+    /// shared-state escape and is refused by the analyzer.
+    parallel_barriers: Vec<usize>,
+    /// Whether each enclosing loop body in the current callable is a
+    /// `parallel for each`, innermost last. `break` and `skip` are refused in
+    /// a parallel body, while an inner ordinary loop still owns its own.
+    parallel_loops: Vec<bool>,
+    /// The `parallel_barriers` depth at each enclosing callable body, so a
+    /// `return`/`give back` inside a function literal nested in a parallel loop
+    /// still belongs to that literal rather than the parallel callback.
+    callable_parallel_barriers: Vec<usize>,
 }
 
 /// A statement's position, which is what an annotation is keyed by.
@@ -237,6 +249,9 @@ impl Analyzer {
             object_scopes: HashMap::new(),
             current_object: None,
             return_stack: Vec::new(),
+            parallel_barriers: Vec::new(),
+            parallel_loops: Vec::new(),
+            callable_parallel_barriers: Vec::new(),
         }
     }
 
@@ -269,7 +284,14 @@ impl Analyzer {
         // import the program has, and a failure found here is a failure of the
         // program rather than of one statement in it.
         let root = self.root.clone();
-        collect_later_names(&program.statements, &root, &mut self.pins, &mut self.later);
+        collect_later_names(
+            &program.statements,
+            &root,
+            &mut self.pins,
+            &mut self.later,
+            false,
+            true,
+        );
         self.load_annotations(program);
 
         for statement in &program.statements {
@@ -605,7 +627,32 @@ impl Analyzer {
                 return;
             }
         }
-        self.declare_in_program_scope(name);
+        if self.parallel_barriers.is_empty() {
+            self.declare_in_program_scope(name);
+        } else {
+            // Inside a parallel loop body a fresh name is iteration-local, not
+            // program-global shared state.
+            self.declare(name);
+        }
+    }
+
+    /// Whether assigning `name` here would escape a `parallel for each` body
+    /// and mutate a binding declared outside it.
+    ///
+    /// A name not yet bound in any visible scope is still an outer binding when
+    /// the program declares it later outside a parallel body: the assignment
+    /// sits inside the loop body while the declaration names a shared
+    /// program-level variable, which SPEC.md refuses.
+    fn parallel_escapes(&self, name: &str) -> bool {
+        let Some(&barrier) = self.parallel_barriers.last() else {
+            return false;
+        };
+        for (index, scope) in self.scopes.iter().enumerate().rev() {
+            if scope.contains(name) {
+                return index < barrier;
+            }
+        }
+        self.later.declared_outside_parallel(name)
     }
 
     /// Declares a name a `constant` binds.
@@ -613,9 +660,21 @@ impl Analyzer {
     /// The VM binds a constant to a global whatever scope the declaration is
     /// written in, so the analyzer does the same: `constant LIMIT to 5` inside
     /// a function body is a name of the whole program, and the second call of
-    /// that body is the duplicate declaration.
+    /// that body is the duplicate declaration. Inside a parallel loop the
+    /// worker runs on a forked VM whose globals never reach the parent, so a
+    /// constant declared there is iteration-local instead of program-global.
     fn declare_constant(&mut self, name: &str) {
-        self.declare_in_program_scope(name);
+        if self.parallel_barriers.is_empty() {
+            self.declare_in_program_scope(name);
+        } else {
+            self.declare(name);
+        }
+    }
+
+    /// Whether the walk is directly inside a `parallel for each` body rather
+    /// than inside a function or method body nested within one.
+    fn in_parallel_body(&self) -> bool {
+        self.parallel_barriers.len() > self.callable_parallel_barriers.last().copied().unwrap_or(0)
     }
 
     fn declare_in_program_scope(&mut self, name: &str) {
@@ -761,6 +820,19 @@ impl Analyzer {
         self.deferred_depth -= 1;
     }
 
+    /// Analyzes a function, method or function-literal body, which is its own
+    /// loop and return context: a `break`/`skip` inside it does not belong to
+    /// an enclosing parallel loop, and a `return` is its own rather than one
+    /// that would leave a parallel callback.
+    fn analyze_callable_body(&mut self, body: &[Stmt]) {
+        let outer_loops = std::mem::take(&mut self.parallel_loops);
+        self.callable_parallel_barriers
+            .push(self.parallel_barriers.len());
+        self.analyze_deferred_body(body);
+        self.callable_parallel_barriers.pop();
+        self.parallel_loops = outer_loops;
+    }
+
     /// Declares `result` and analyzes a callable's `guarantees` clauses.
     ///
     /// Called after the body, because the VM evaluates the clauses in the frame
@@ -804,10 +876,30 @@ impl Analyzer {
             Statement::Send { value, channel } => {
                 self.analyze_expr(value, &span);
                 self.analyze_expr(channel, &span);
+                // Unlike `break`/`return`, a `send` is forbidden anywhere
+                // lexically inside a parallel body, including inside a nested
+                // callable declared there: the channel handle is shared state
+                // that must not escape a worker.
+                if !self.parallel_barriers.is_empty() {
+                    self.add_error(
+                        "parallel for each cannot send to a channel; keep the loop pure",
+                        span,
+                    );
+                }
             }
             Statement::Set { name, value } => {
                 self.analyze_expr(value, &span);
                 self.refuse_last_value_target(name, span);
+                if self.in_parallel_body() && self.parallel_escapes(name) {
+                    self.add_error(
+                        &format!(
+                            "parallel for each cannot mutate outer variable '{}'; keep the loop pure or use parallel.reduce for an ordered reduction",
+                            name
+                        ),
+                        span,
+                    );
+                    return;
+                }
                 self.declare_assigned(name);
                 let key = Self::stmt_key(span);
                 if let Some((ty, annotation_span)) = self.binding_annotations.get(&key).cloned() {
@@ -829,6 +921,16 @@ impl Analyzer {
                 // instead would turn a contradiction into silent acceptance.
                 for (name, value) in names.iter().zip(values) {
                     self.refuse_last_value_target(name, span);
+                    if self.in_parallel_body() && self.parallel_escapes(name) {
+                        self.add_error(
+                            &format!(
+                                "parallel for each cannot mutate outer variable '{}'; keep the loop pure or use parallel.reduce for an ordered reduction",
+                                name
+                            ),
+                            span,
+                        );
+                        return;
+                    }
                     self.declare_assigned(name);
                     if let Some(ty) = self.variable_type(name) {
                         self.check_value(name, &ty, span, value);
@@ -844,6 +946,16 @@ impl Analyzer {
             Statement::Constant { name, value } => {
                 self.analyze_expr(value, &span);
                 self.refuse_last_value_target(name, span);
+                if self.in_parallel_body() && self.parallel_escapes(name) {
+                    self.add_error(
+                        &format!(
+                            "parallel for each cannot mutate outer variable '{}'; keep the loop pure or use parallel.reduce for an ordered reduction",
+                            name
+                        ),
+                        span,
+                    );
+                    return;
+                }
                 self.declare_constant(name);
                 let key = Self::stmt_key(span);
                 if let Some((ty, annotation_span)) = self.constant_annotations.get(&key).cloned() {
@@ -859,6 +971,19 @@ impl Analyzer {
                 value,
             } => {
                 self.analyze_expr(value, &span);
+                let shared_this = object == "this"
+                    && self.current_object.is_some()
+                    && self.parallel_escapes("this");
+                if self.in_parallel_body() && (shared_this || self.parallel_escapes(object)) {
+                    self.add_error(
+                        &format!(
+                            "parallel for each cannot mutate shared object '{}'; keep the loop pure",
+                            object
+                        ),
+                        span,
+                    );
+                    return;
+                }
                 // A method mutates its own fields as `set this.x to …`, so
                 // `this` names the object whose body the walk is inside rather
                 // than an object called `this`. Resolving it here is what puts
@@ -956,8 +1081,29 @@ impl Analyzer {
                 self.refuse_last_value_target(variable, span);
                 self.push_scope();
                 self.declare(variable);
+                self.parallel_loops.push(false);
                 self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
                 self.pop_scope();
+            }
+            Statement::ParallelForEach {
+                variable,
+                iterable,
+                body,
+            } => {
+                self.analyze_expr(iterable, &span);
+                self.refuse_last_value_target(variable, span);
+                let barrier = self.scopes.len();
+                self.parallel_barriers.push(barrier);
+                self.push_scope();
+                self.declare(variable);
+                self.return_stack.push(None);
+                self.parallel_loops.push(true);
+                self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
+                self.return_stack.pop();
+                self.pop_scope();
+                self.parallel_barriers.pop();
             }
             Statement::ForRange {
                 variable,
@@ -974,19 +1120,25 @@ impl Analyzer {
                 self.refuse_last_value_target(variable, span);
                 self.push_scope();
                 self.declare(variable);
+                self.parallel_loops.push(false);
                 self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
                 self.pop_scope();
             }
             Statement::Repeat { count, body } => {
                 self.analyze_expr(count, &span);
                 self.push_scope();
+                self.parallel_loops.push(false);
                 self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
                 self.pop_scope();
             }
             Statement::While { condition, body } => {
                 self.analyze_expr(condition, &span);
                 self.push_scope();
+                self.parallel_loops.push(false);
                 self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
                 self.pop_scope();
             }
             Statement::RepeatUntil {
@@ -1000,15 +1152,41 @@ impl Analyzer {
                 // `repeat / set t to 1 / until t is 1` as an unknown variable,
                 // refusing a program the language runs on both engines.
                 self.push_scope();
+                self.parallel_loops.push(false);
                 self.analyze_conditional_body(body);
+                self.parallel_loops.pop();
                 self.pop_scope();
                 if self.stopped() {
                     return;
                 }
                 self.analyze_expr(condition, &span);
             }
-            Statement::Break | Statement::Skip => {}
+            Statement::Break | Statement::Skip => {
+                if self.parallel_loops.last().copied() == Some(true) {
+                    let keyword = if matches!(&stmt.statement, Statement::Break) {
+                        "break"
+                    } else {
+                        "skip"
+                    };
+                    self.add_error(
+                        &format!("'{keyword}' is not allowed inside a 'parallel for each' body"),
+                        span,
+                    );
+                }
+            }
             Statement::Return(expr) | Statement::GiveBack(expr) => {
+                let parallel_body = self.in_parallel_body();
+                if parallel_body {
+                    let keyword = if matches!(&stmt.statement, Statement::Return(_)) {
+                        "return"
+                    } else {
+                        "give back"
+                    };
+                    self.add_error(
+                        &format!("'{keyword}' is not allowed inside a 'parallel for each' body"),
+                        span,
+                    );
+                }
                 if let Some(e) = expr {
                     self.analyze_expr(e, &span);
                 }
@@ -1077,7 +1255,7 @@ impl Analyzer {
                     .clone()
                     .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
                 self.return_stack.push(return_entry);
-                self.analyze_deferred_body(body);
+                self.analyze_callable_body(body);
                 // The postconditions are analyzed *after* the body, because the
                 // VM evaluates them in the frame the body just ran in: a clause
                 // may name a binding the body introduced, and the value the
@@ -1129,7 +1307,7 @@ impl Analyzer {
                     .clone()
                     .map(|(ty, annotation_span)| (name.clone(), ty, annotation_span));
                 self.return_stack.push(return_entry);
-                self.analyze_deferred_body(body);
+                self.analyze_callable_body(body);
                 // The postconditions see the body's bindings and `result`, for
                 // the same reason a function's do.
                 self.declare_guarantees(guarantees, &span);
@@ -1480,7 +1658,7 @@ impl Analyzer {
                 // barrier: a `give back` inside it is the literal's own and is
                 // not checked against an enclosing annotated declaration.
                 self.return_stack.push(None);
-                self.analyze_deferred_body(body);
+                self.analyze_callable_body(body);
                 self.return_stack.pop();
                 self.pop_scope();
             }
@@ -1543,11 +1721,20 @@ struct LaterNames {
     constants: HashSet<String>,
     /// Every name an `import` brings in, read out of the module files.
     imported: HashSet<String>,
+    /// Every name bound by a `set`, `set ... to ...`, `constant` or `import`
+    /// outside any `parallel for each` body. A parallel-body assignment to one
+    /// of these is refused even when the declaration is written later in the
+    /// program and is not in a visible scope yet.
+    declared_outside_parallel: HashSet<String>,
 }
 
 impl LaterNames {
     fn bound(&self, name: &str) -> bool {
         self.constants.contains(name) || self.imported.contains(name)
+    }
+
+    fn declared_outside_parallel(&self, name: &str) -> bool {
+        self.declared_outside_parallel.contains(name)
     }
 }
 
@@ -1566,6 +1753,7 @@ pub(crate) fn program_has_import(statements: &[Stmt]) -> bool {
         } => program_has_import(then_branch) || program_has_import(else_branch),
         Statement::Unless { body, .. }
         | Statement::ForEach { body, .. }
+        | Statement::ParallelForEach { body, .. }
         | Statement::ForRange { body, .. }
         | Statement::Repeat { body, .. }
         | Statement::RepeatUntil { body, .. }
@@ -1614,11 +1802,26 @@ fn collect_later_names(
     root: &std::path::Path,
     pins: &mut crate::manifest::Pins,
     out: &mut LaterNames,
+    inside_parallel: bool,
+    record_outer: bool,
 ) {
     for stmt in statements {
         match &stmt.statement {
             Statement::Constant { name, .. } => {
                 out.constants.insert(name.clone());
+                if record_outer && !inside_parallel {
+                    out.declared_outside_parallel.insert(name.clone());
+                }
+            }
+            Statement::Set { name, .. } => {
+                if record_outer && !inside_parallel {
+                    out.declared_outside_parallel.insert(name.clone());
+                }
+            }
+            Statement::SetMultiple { names, .. } => {
+                if record_outer && !inside_parallel {
+                    out.declared_outside_parallel.extend(names.iter().cloned());
+                }
             }
             Statement::Import(items) => {
                 for item in items {
@@ -1628,12 +1831,20 @@ fn collect_later_names(
                     // before the walk reaches them, and the walk is what reports
                     // the conflict.
                     let pinned = pins.module(&item.name).unwrap_or(None);
-                    out.imported.extend(crate::interpreter::module_bound_names(
+                    let names = crate::interpreter::module_bound_names(
                         root,
                         pinned.as_deref(),
                         &item.name,
                         stmt.span,
-                    ));
+                    );
+                    if record_outer && !inside_parallel {
+                        out.declared_outside_parallel.insert(item.name.clone());
+                        if let Some(alias) = &item.alias {
+                            out.declared_outside_parallel.insert(alias.clone());
+                        }
+                        out.declared_outside_parallel.extend(names.iter().cloned());
+                    }
+                    out.imported.extend(names);
                 }
             }
             Statement::If {
@@ -1641,47 +1852,57 @@ fn collect_later_names(
                 else_branch,
                 ..
             } => {
-                collect_later_names(then_branch, root, pins, out);
-                collect_later_names(else_branch, root, pins, out);
+                collect_later_names(then_branch, root, pins, out, inside_parallel, record_outer);
+                collect_later_names(else_branch, root, pins, out, inside_parallel, record_outer);
             }
             Statement::Unless { body, .. } => {
-                collect_later_names(body, root, pins, out);
+                collect_later_names(body, root, pins, out, inside_parallel, record_outer);
             }
             Statement::ForEach { body, .. }
             | Statement::ForRange { body, .. }
             | Statement::Repeat { body, .. }
             | Statement::RepeatUntil { body, .. }
-            | Statement::While { body, .. } => collect_later_names(body, root, pins, out),
+            | Statement::While { body, .. } => {
+                collect_later_names(body, root, pins, out, inside_parallel, record_outer)
+            }
+            Statement::ParallelForEach { body, .. } => {
+                collect_later_names(body, root, pins, out, true, record_outer)
+            }
+            // A callable or module body owns its own local bindings, so those
+            // `set`/`constant`/`import` names are not program-scope outer
+            // bindings that a parallel loop elsewhere could collide with. The
+            // walk still collects `constants`/`imported` names from inside the
+            // body for deferred reads, but never marks them as outer bindings.
             Statement::Function { body, .. }
             | Statement::Method { body, .. }
             | Statement::Object { body, .. }
             | Statement::Module { body, .. }
             | Statement::Test { body, .. }
-            | Statement::Using { body, .. } => collect_later_names(body, root, pins, out),
+            | Statement::Using { body, .. } => {
+                collect_later_names(body, root, pins, out, inside_parallel, false)
+            }
             Statement::Try {
                 body,
                 catch_body,
                 finally_body,
                 ..
             } => {
-                collect_later_names(body, root, pins, out);
-                collect_later_names(catch_body, root, pins, out);
-                collect_later_names(finally_body, root, pins, out);
+                collect_later_names(body, root, pins, out, inside_parallel, record_outer);
+                collect_later_names(catch_body, root, pins, out, inside_parallel, record_outer);
+                collect_later_names(finally_body, root, pins, out, inside_parallel, record_outer);
             }
             Statement::When {
                 arms, otherwise, ..
             } => {
                 for arm in arms {
-                    collect_later_names(&arm.body, root, pins, out);
+                    collect_later_names(&arm.body, root, pins, out, inside_parallel, record_outer);
                 }
                 if let Some(body) = otherwise {
-                    collect_later_names(body, root, pins, out);
+                    collect_later_names(body, root, pins, out, inside_parallel, record_outer);
                 }
             }
             Statement::Say(_)
             | Statement::Print(_)
-            | Statement::Set { .. }
-            | Statement::SetMultiple { .. }
             | Statement::SetProperty { .. }
             | Statement::Send { .. }
             | Statement::Return(_)
