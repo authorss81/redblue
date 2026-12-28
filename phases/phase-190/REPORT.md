@@ -21,6 +21,7 @@
 | `tests/doc_blocks_{runs,fragments,known_fail}.txt` | line-key updates | Re-keyed existing documentation blocks shifted by the SPEC.md/GRAMMAR.md additions and the runnable `set items` binding; the `parallel for each` example is classified as RUNS |
 | `tests/stdlib_signature_docs_test.rs` | +3 −3 | Re-keyed the `SPEC.md` `finally` block line number to 1259 after the SPEC additions shifted it; the test still executes the same documented block. |
 | `tests/phase_190_parallel_loop_test.rs` | +1306 | Added 38 integration tests covering ordering, deterministic map/reduce including ≤64-item left-fold and >64-item chunk-fold boundaries, empty/singleton inputs, worker errors, out-of-bounds, analyzer outer-mutation/send (including nested callables)/forward-declaration and control-flow rejection, loop-local/function-local name collision allowance, isolated called mutation, nested callable outer-assignment allowance, type/arity errors, iteration limits and method naming, shared in-flight step budgets, full-budget heavy items that fit the program total, small-list output under the program cap, ordered-merge aggregate output caps including newline byte accounting and repeated-run determinism, deterministic in-flight output limits with exact per-item statuses, chunk-bounded work, chunk-boundary ordering, enclosing-local reads, shadowing-resistant loop syntax, malformed syntax, nesting, Unicode, identifier `parallel`, and formatter round-trip across both engines. |
+| resume fixes (`src/parallel.rs`, `src/interpreter.rs`, `src/bytecode/vm.rs`, `tests/phase_190_parallel_loop_test.rs`) | +~58 −~48 | Fixed the resume gate failures: the reduce partial fold helpers now take the existing `CollectionReplayContext` / `BytecodeCollectionReplayContext` instead of ten separate arguments (clippy `too_many_arguments`), the newline-byte accounting unit test expectations were corrected to count one newline byte per line (3+1+2+1 = 7), bool assertion style was fixed for clippy, and three regression tests were added for UTF-8 output byte accounting, clamping boundaries, and empty-reduce failure reporting. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -75,6 +76,9 @@
 | `edge_shared_step_budget_charges_exactly_to_the_limit_across_threads` | numeric_boundary / concurrency / unit: four threads racing step charges spend exactly the shared limit and no more |
 | `edge_parallel_map_workers_charge_the_enclosing_step_budget_in_flight` (tree-walking and bytecode) | resource_limit / unit: with the enclosing shared budget already exhausted, collection workers fail before executing their body and send nothing on a shared channel |
 | `edge_spec_finally_cleanup_prints_before_the_uncaught_failure` (existing, re-keyed) | prose/doc pin: `SPEC.md` finally block still prints cleanup before the failure |
+| `edge_output_bytes_of_counts_unicode_and_empty_lines` | unicode / empty boundary / unit: output byte accounting counts UTF-8 byte lengths plus one newline per line, including empty lines |
+| `output_byte_accounting_clamps_every_boundary` | numeric_boundary / boundary / unit: cumulative output byte accounting clamps at the program limit and at a zero limit |
+| `edge_parallel_reduce_empty_without_start_reports_failure` | empty / failure: both engines reject an empty `parallel.reduce` with no start value via `is_err()` and return the same clean message with no output |
 
 ### Edge-case matrix
 
@@ -97,9 +101,9 @@
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass |
-| cargo test --lib | 1094 passed, 0 failed, 0 ignored |
+| cargo test --lib | 1097 passed, 0 failed, 0 ignored |
 | cargo test --doc | 2 passed, 0 failed, 0 ignored |
-| cargo test --test phase_190_parallel_loop_test | 38 passed, 0 failed, 0 ignored |
+| cargo test --test phase_190_parallel_loop_test | 39 passed, 0 failed, 0 ignored |
 | cargo test --test doc_blocks_test | 30 passed, 0 failed, 0 ignored |
 | cargo test --test stdlib_signature_docs_test | 15 passed, 0 failed, 0 ignored |
 | cargo test --test keyword_reservation_test | 50 passed, 0 failed, 0 ignored |

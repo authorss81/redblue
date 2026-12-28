@@ -1306,3 +1306,30 @@ say to_text(parallel.reduce([{}], subtract, 1000))
         );
     }
 }
+
+#[test]
+fn edge_parallel_reduce_empty_without_start_reports_failure() {
+    let source = r#"
+set add to to (a, b) give back a + b end
+set total to parallel.reduce([], add)
+say to_text(total)
+"#;
+    let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(source);
+    assert!(
+        walked.is_err(),
+        "walker must reject an empty reduce without a start value"
+    );
+    assert!(
+        vmmed.is_err(),
+        "bytecode VM must reject an empty reduce without a start value"
+    );
+    let walked_error = walked.expect_err("walker failure must carry a message");
+    let vmmed_error = vmmed.expect_err("bytecode VM failure must carry a message");
+    assert_eq!(walked_error, vmmed_error);
+    assert!(
+        walked_error.contains("non-empty list"),
+        "unexpected error: {walked_error}"
+    );
+    assert!(walked_output.is_empty());
+    assert!(vmmed_output.is_empty());
+}

@@ -5265,13 +5265,9 @@ impl Vm {
                     let output = worker.take_output();
                     chunk_output_bytes = chunk_output_bytes
                         .saturating_add(crate::parallel::output_bytes_of(&output));
-                    if outcome
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| {
-                            crate::parallel::is_step_budget_error(error, max_steps)
-                        })
-                    {
+                    if outcome.as_ref().err().is_some_and(|error| {
+                        crate::parallel::is_step_budget_error(error, max_steps)
+                    }) {
                         return crate::parallel::ChunkOutcome {
                             outcomes: Vec::new(),
                             incomplete: true,
@@ -5311,14 +5307,13 @@ impl Vm {
                     gate.release(chunk_index, output_bytes);
                     for item_index in chunk_ranges[chunk_index].clone() {
                         let item = items[item_index].clone();
-                        let (outcome, cancelled, used_steps, output) = self
-                            .replay_collection_item(
-                                &replay,
-                                &state,
-                                chunk_index,
-                                &function,
-                                &[item],
-                            );
+                        let (outcome, cancelled, used_steps, output) = self.replay_collection_item(
+                            &replay,
+                            &state,
+                            chunk_index,
+                            &function,
+                            &[item],
+                        );
                         self.admit_collection_result(&mut state, output, &outcome, used_steps)?;
                         match outcome {
                             Ok(value) => values.push(value),
@@ -5456,14 +5451,13 @@ impl Vm {
                 for item_index in range.clone() {
                     let item = items[item_index].clone();
                     if let Some(acc) = current.take() {
-                        let (outcome, cancelled, used_steps, output) = self
-                            .replay_collection_item(
-                                &replay,
-                                &state,
-                                chunk_index,
-                                &function,
-                                &[acc, item],
-                            );
+                        let (outcome, cancelled, used_steps, output) = self.replay_collection_item(
+                            &replay,
+                            &state,
+                            chunk_index,
+                            &function,
+                            &[acc, item],
+                        );
                         self.admit_collection_result(&mut state, output, &outcome, used_steps)?;
                         match outcome {
                             Ok(next) => current = Some(next),
@@ -5489,17 +5483,7 @@ impl Vm {
                 crate::channel::record_cancellation(&error);
                 return Err(error);
             }
-            return self.fold_reduce_partials(
-                partials,
-                &function,
-                max_steps,
-                child_depth,
-                &scope_cancel,
-                span,
-                limit,
-                &gate,
-                &work_budget,
-            );
+            return self.fold_reduce_partials(partials, &function, &replay, span, limit);
         }
         let mut tasks: Vec<Box<dyn FnOnce() -> ReduceChunkOutcome + Send>> =
             Vec::with_capacity(chunk_count);
@@ -5567,24 +5551,17 @@ impl Vm {
                         worker.speculative_work = Some(Arc::clone(&work_budget));
                         worker.collection_work = Some(Arc::clone(&work_budget));
                         worker.parallel_collection_worker = true;
-                        let outcome = worker.call_user_function(
-                            &function.name,
-                            &function,
-                            &[current, item],
-                        );
+                        let outcome =
+                            worker.call_user_function(&function.name, &function, &[current, item]);
                         let used_steps = worker.steps.saturating_sub(item_start);
                         chunk_consumed = chunk_consumed.saturating_add(used_steps);
                         let cancelled = crate::channel::take_cancellation(&outcome);
                         let output = worker.take_output();
                         chunk_output_bytes = chunk_output_bytes
                             .saturating_add(crate::parallel::output_bytes_of(&output));
-                        if outcome
-                            .as_ref()
-                            .err()
-                            .is_some_and(|error| {
-                                crate::parallel::is_step_budget_error(error, max_steps)
-                            })
-                        {
+                        if outcome.as_ref().err().is_some_and(|error| {
+                            crate::parallel::is_step_budget_error(error, max_steps)
+                        }) {
                             return ReduceChunkOutcome {
                                 chunk: crate::parallel::ChunkOutcome {
                                     outcomes: Vec::new(),
@@ -5664,12 +5641,7 @@ impl Vm {
                                     &function,
                                     &[acc, item],
                                 );
-                            self.admit_collection_result(
-                                &mut state,
-                                output,
-                                &outcome,
-                                used_steps,
-                            )?;
+                            self.admit_collection_result(&mut state, output, &outcome, used_steps)?;
                             match outcome {
                                 Ok(next) => current = Some(next),
                                 Err(error) if cancelled => {
@@ -5726,17 +5698,7 @@ impl Vm {
             crate::channel::record_cancellation(&error);
             return Err(error);
         }
-        self.fold_reduce_partials(
-            partials,
-            &function,
-            max_steps,
-            child_depth,
-            &scope_cancel,
-            span,
-            limit,
-            &gate,
-            &work_budget,
-        )
+        self.fold_reduce_partials(partials, &function, &replay, span, limit)
     }
 
     /// Folds the deterministic left-to-right chunk partials of a reduce call in
@@ -5745,37 +5707,33 @@ impl Vm {
         &mut self,
         partials: Vec<Value>,
         function: &FunctionValue,
-        max_steps: usize,
-        child_depth: usize,
-        scope_cancel: &Arc<crate::channel::CancelToken>,
+        replay: &CollectionReplayContext,
         span: Span,
         limit: usize,
-        gate: &Arc<crate::parallel::ChunkOutputGate>,
-        work_budget: &Arc<crate::parallel::CollectionWorkBudget>,
     ) -> Result<Value> {
         let mut partials = partials.into_iter();
         let mut acc = partials.next().unwrap_or(Value::Nothing());
         for partial in partials {
             let mut worker = self.fork_for_parallel_worker();
-            worker.max_call_depth = child_depth;
+            worker.max_call_depth = replay.child_depth;
             worker.steps = self.steps;
-            worker.max_steps = max_steps;
+            worker.max_steps = replay.max_steps;
             worker.shared_steps = None;
-            worker.cancel_token = Some(Arc::clone(scope_cancel));
+            worker.cancel_token = Some(Arc::clone(&replay.scope_cancel));
             worker.output_gate = Some(crate::parallel::OutputGateHandle {
-                gate: Arc::clone(gate),
+                gate: Arc::clone(&replay.gate),
                 slot: crate::parallel::MERGE_SLOT,
             });
             worker.speculative_work = None;
-            worker.collection_work = Some(Arc::clone(work_budget));
+            worker.collection_work = Some(Arc::clone(&replay.work_budget));
             worker.parallel_collection_worker = true;
             let before_steps = worker.steps;
             let outcome = worker.call_user_function(&function.name, function, &[acc, partial]);
             let used_steps = worker.steps.saturating_sub(before_steps);
             let output = worker.take_output();
-            self.steps = self.steps.max(worker.steps.min(max_steps));
+            self.steps = self.steps.max(worker.steps.min(replay.max_steps));
             if let Some(shared) = &self.shared_steps {
-                crate::parallel::advance_shared_steps(shared, used_steps, max_steps);
+                crate::parallel::advance_shared_steps(shared, used_steps, replay.max_steps);
             }
             let cancelled = crate::channel::take_cancellation(&outcome);
             for line in output {

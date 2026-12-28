@@ -119,7 +119,6 @@ impl CollectionWorkBudget {
             }
         }
     }
-
 }
 
 #[cfg(test)]
@@ -760,8 +759,7 @@ where
 
     let first = tasks.remove(0);
     let rest = tasks;
-    let (sender, receiver) =
-        std::sync::mpsc::channel::<(usize, Result<R, String>)>();
+    let (sender, receiver) = std::sync::mpsc::channel::<(usize, Result<R, String>)>();
     let first_sender = sender.clone();
     let rest_sender = sender.clone();
     drop(sender);
@@ -778,7 +776,9 @@ where
             let _ = first_sender.send((0, result));
         });
 
-        let worker_count = workers.clamp(1, rest.len()).min(crate::scheduler::MAX_WORKERS);
+        let worker_count = workers
+            .clamp(1, rest.len())
+            .min(crate::scheduler::MAX_WORKERS);
         let scheduler_handle = scope.spawn(move || -> Result<(), String> {
             let scheduler = crate::scheduler::Scheduler::new(
                 crate::scheduler::SchedulerConfig::new(worker_count, 256),
@@ -810,9 +810,8 @@ where
                     return Err(format!("parallel loop worker failed: {error}"));
                 }
             }
-            shutdown.map_err(|error| {
-                format!("parallel loop worker pool failed to shut down: {error}")
-            })
+            shutdown
+                .map_err(|error| format!("parallel loop worker pool failed to shut down: {error}"))
         });
 
         let mut slots: Vec<Option<Result<R, String>>> = (0..count).map(|_| None).collect();
@@ -863,9 +862,8 @@ where
             Ok(Ok(())) => {}
             Ok(Err(error)) => scheduler_error = Some(error),
             Err(_) => {
-                scheduler_error = Some(
-                    "parallel loop worker failed: scheduler thread panicked".to_string(),
-                )
+                scheduler_error =
+                    Some("parallel loop worker failed: scheduler thread panicked".to_string())
             }
         }
     });
@@ -1104,12 +1102,8 @@ mod tests {
             "a charge past the program cap must be refused"
         );
         assert_eq!(gate.used(), 10);
-        assert_eq!(
-            gate.charge(0, 1),
-            false,
-            "a finished chunk must not charge again"
-        );
-        assert_eq!(gate.charge(9, 1), false, "an out-of-range slot is refused");
+        assert!(!gate.charge(0, 1), "a finished chunk must not charge again");
+        assert!(!gate.charge(9, 1), "an out-of-range slot is refused");
     }
 
     #[test]
@@ -1230,8 +1224,54 @@ mod tests {
     #[test]
     fn edge_chunk_output_bytes_counts_newline_and_clamps() {
         let first = vec!["abc".to_string(), "de".to_string()];
-        assert_eq!(output_bytes_of(&first), 9);
-        assert_eq!(accumulate_output_bytes(4, &first, 12), 12);
+        assert_eq!(
+            output_bytes_of(&first),
+            7,
+            "each line counts its length plus one newline byte"
+        );
+        assert_eq!(output_bytes_of(&[]), 0, "empty output has zero bytes");
+        assert_eq!(
+            accumulate_output_bytes(4, &first, 12),
+            11,
+            "buffered bytes accumulate across lines including newlines"
+        );
+        assert_eq!(
+            accumulate_output_bytes(4, &first, 10),
+            10,
+            "accumulated bytes clamp at the limit"
+        );
         assert_eq!(accumulate_output_bytes(0, &[], 12), 0);
+    }
+
+    #[test]
+    fn edge_output_bytes_of_counts_unicode_and_empty_lines() {
+        assert_eq!(output_bytes_of(&[]), 0);
+        assert_eq!(
+            output_bytes_of(&[String::new()]),
+            1,
+            "an empty line still costs its newline byte"
+        );
+        let unicode = vec!["世界".to_string(), "🎉".to_string()];
+        assert_eq!(
+            output_bytes_of(&unicode),
+            6 + 1 + 4 + 1,
+            "UTF-8 byte lengths plus newlines must be counted exactly"
+        );
+    }
+
+    #[test]
+    fn output_byte_accounting_clamps_every_boundary() {
+        let lines = vec!["é".to_string(), "🎉".to_string()];
+        assert_eq!(accumulate_output_bytes(0, &lines, 100), 8);
+        assert_eq!(
+            accumulate_output_bytes(7, &lines, 10),
+            10,
+            "a partial charge clamps at the program limit"
+        );
+        assert_eq!(
+            accumulate_output_bytes(4, &lines, 0),
+            0,
+            "a zero limit clamps every charge to zero"
+        );
     }
 }

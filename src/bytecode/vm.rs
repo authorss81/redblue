@@ -5765,8 +5765,7 @@ impl BytecodeVm {
         worker.speculative_work = None;
         worker.collection_work = Some(Arc::clone(&ctx.work_budget));
         worker.parallel_collection_worker = true;
-        let (outcome, output) =
-            BytecodeVm::call_bytecode_worker(&mut worker, function, args);
+        let (outcome, output) = BytecodeVm::call_bytecode_worker(&mut worker, function, args);
         let used_steps = worker.steps.saturating_sub(deterministic_steps);
         let cancelled = crate::channel::take_cancellation(&outcome);
         (outcome, cancelled, used_steps, output)
@@ -5858,10 +5857,7 @@ impl BytecodeVm {
                             &[item],
                         );
                     self.admit_collection_result_bytecode(
-                        &mut state,
-                        output,
-                        &outcome,
-                        used_steps,
+                        &mut state, output, &outcome, used_steps,
                     )?;
                     match outcome {
                         Ok(value) => values.push(value),
@@ -5887,9 +5883,8 @@ impl BytecodeVm {
                 Value::Nothing()
             });
         }
-        let mut tasks: Vec<
-            Box<dyn FnOnce() -> crate::parallel::ChunkOutcome + Send>,
-        > = Vec::with_capacity(chunk_count);
+        let mut tasks: Vec<Box<dyn FnOnce() -> crate::parallel::ChunkOutcome + Send>> =
+            Vec::with_capacity(chunk_count);
         for (chunk_index, range) in chunk_ranges.iter().enumerate() {
             let chunk_allowance = crate::parallel::planned_chunk_step_allowance(
                 remaining_step_budget,
@@ -6001,10 +5996,7 @@ impl BytecodeVm {
                                 &[item],
                             );
                         self.admit_collection_result_bytecode(
-                            &mut state,
-                            output,
-                            &outcome,
-                            used_steps,
+                            &mut state, output, &outcome, used_steps,
                         )?;
                         match outcome {
                             Ok(value) => values.push(value),
@@ -6025,12 +6017,7 @@ impl BytecodeVm {
                             cancelled,
                             steps,
                         } = outcome;
-                        self.admit_collection_result_bytecode(
-                            &mut state,
-                            output,
-                            &result,
-                            steps,
-                        )?;
+                        self.admit_collection_result_bytecode(&mut state, output, &result, steps)?;
                         match result {
                             Ok(value) => values.push(value),
                             Err(error) if cancelled => {
@@ -6152,10 +6139,7 @@ impl BytecodeVm {
                                 &[acc, item],
                             );
                         self.admit_collection_result_bytecode(
-                            &mut state,
-                            output,
-                            &outcome,
-                            used_steps,
+                            &mut state, output, &outcome, used_steps,
                         )?;
                         match outcome {
                             Ok(next) => current = Some(next),
@@ -6181,17 +6165,7 @@ impl BytecodeVm {
                 crate::channel::record_cancellation(&error);
                 return Err(error);
             }
-            return self.fold_reduce_partials_bytecode(
-                partials,
-                &function,
-                max_steps,
-                child_depth,
-                &scope_cancel,
-                span,
-                limit,
-                &gate,
-                &work_budget,
-            );
+            return self.fold_reduce_partials_bytecode(partials, &function, &replay, span, limit);
         }
         let mut tasks: Vec<Box<dyn FnOnce() -> BytecodeReduceChunkOutcome + Send>> =
             Vec::with_capacity(chunk_count);
@@ -6352,10 +6326,7 @@ impl BytecodeVm {
                                     &[acc, item],
                                 );
                             self.admit_collection_result_bytecode(
-                                &mut state,
-                                output,
-                                &outcome,
-                                used_steps,
+                                &mut state, output, &outcome, used_steps,
                             )?;
                             match outcome {
                                 Ok(next) => current = Some(next),
@@ -6382,12 +6353,7 @@ impl BytecodeVm {
                             cancelled,
                             steps,
                         } = outcome;
-                        self.admit_collection_result_bytecode(
-                            &mut state,
-                            output,
-                            &result,
-                            steps,
-                        )?;
+                        self.admit_collection_result_bytecode(&mut state, output, &result, steps)?;
                         match result {
                             Ok(_) => {}
                             Err(error) if cancelled => {
@@ -6417,17 +6383,7 @@ impl BytecodeVm {
             crate::channel::record_cancellation(&error);
             return Err(error);
         }
-        self.fold_reduce_partials_bytecode(
-            partials,
-            &function,
-            max_steps,
-            child_depth,
-            &scope_cancel,
-            span,
-            limit,
-            &gate,
-            &work_budget,
-        )
+        self.fold_reduce_partials_bytecode(partials, &function, &replay, span, limit)
     }
 
     /// Folds the deterministic left-to-right chunk partials of a bytecode
@@ -6437,37 +6393,33 @@ impl BytecodeVm {
         &mut self,
         partials: Vec<Value>,
         function: &FunctionValue,
-        max_steps: usize,
-        child_depth: usize,
-        scope_cancel: &Arc<crate::channel::CancelToken>,
+        replay: &BytecodeCollectionReplayContext,
         span: Span,
         limit: usize,
-        gate: &Arc<crate::parallel::ChunkOutputGate>,
-        work_budget: &Arc<crate::parallel::CollectionWorkBudget>,
     ) -> Result<Value> {
         let mut partials = partials.into_iter();
         let mut acc = partials.next().unwrap_or(Value::Nothing());
         for partial in partials {
             let mut worker = self.fork_for_parallel_worker();
-            worker.max_call_depth = child_depth;
+            worker.max_call_depth = replay.child_depth;
             worker.steps = self.steps;
-            worker.max_steps = max_steps;
+            worker.max_steps = replay.max_steps;
             worker.shared_steps = None;
-            worker.cancel_token = Some(Arc::clone(scope_cancel));
+            worker.cancel_token = Some(Arc::clone(&replay.scope_cancel));
             worker.output_gate = Some(crate::parallel::OutputGateHandle {
-                gate: Arc::clone(gate),
+                gate: Arc::clone(&replay.gate),
                 slot: crate::parallel::MERGE_SLOT,
             });
             worker.speculative_work = None;
-            worker.collection_work = Some(Arc::clone(work_budget));
+            worker.collection_work = Some(Arc::clone(&replay.work_budget));
             worker.parallel_collection_worker = true;
             let before_steps = worker.steps;
             let (outcome, output) =
                 BytecodeVm::call_bytecode_worker(&mut worker, function, &[acc, partial]);
             let used_steps = worker.steps.saturating_sub(before_steps);
-            self.steps = self.steps.max(worker.steps.min(max_steps));
+            self.steps = self.steps.max(worker.steps.min(replay.max_steps));
             if let Some(shared) = &self.shared_steps {
-                crate::parallel::advance_shared_steps(shared, used_steps, max_steps);
+                crate::parallel::advance_shared_steps(shared, used_steps, replay.max_steps);
             }
             let cancelled = crate::channel::take_cancellation(&outcome);
             for line in output {
