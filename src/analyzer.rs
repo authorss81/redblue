@@ -801,6 +801,10 @@ impl Analyzer {
             Statement::Say(expr) | Statement::Print(expr) => {
                 self.analyze_expr(expr, &span);
             }
+            Statement::Send { value, channel } => {
+                self.analyze_expr(value, &span);
+                self.analyze_expr(channel, &span);
+            }
             Statement::Set { name, value } => {
                 self.analyze_expr(value, &span);
                 self.refuse_last_value_target(name, span);
@@ -1481,6 +1485,14 @@ impl Analyzer {
                 self.pop_scope();
             }
             Expr::MightFail(inner) => self.analyze_expr(inner, span),
+            Expr::ChannelCreate { capacity } => {
+                if let Some(capacity) = capacity {
+                    self.analyze_expr(capacity, span);
+                }
+            }
+            Expr::ChannelReceive { channel } => {
+                self.analyze_expr(channel, span);
+            }
             Expr::Expect { actual, expected } => {
                 self.analyze_expr(actual, span);
                 self.analyze_expr(expected, span);
@@ -1586,6 +1598,7 @@ pub(crate) fn program_has_import(statements: &[Stmt]) -> bool {
         | Statement::Set { .. }
         | Statement::SetMultiple { .. }
         | Statement::SetProperty { .. }
+        | Statement::Send { .. }
         | Statement::Return(_)
         | Statement::GiveBack(_)
         | Statement::Break
@@ -1670,6 +1683,7 @@ fn collect_later_names(
             | Statement::Set { .. }
             | Statement::SetMultiple { .. }
             | Statement::SetProperty { .. }
+            | Statement::Send { .. }
             | Statement::Return(_)
             | Statement::GiveBack(_)
             | Statement::Break

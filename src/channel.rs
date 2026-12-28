@@ -18,6 +18,12 @@ use crate::value::{Fields, Value, ValueKind};
 /// The module name that spells the channel primitives.
 pub(crate) const MODULE: &str = "channel";
 
+/// Receiver name the compiler uses for the native `new channel`, `send` and
+/// `receive from` syntax. It cannot be written as an identifier, so a
+/// program-declared `channel` module cannot shadow the language primitives
+/// through the ordinary dotted-call path.
+pub(crate) const NATIVE_SYNTAX_RECEIVER: &str = "$channel";
+
 /// The hidden field a channel handle carries.
 pub(crate) const HANDLE_FIELD: &str = "__channel_handle";
 
