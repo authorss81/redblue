@@ -1161,7 +1161,7 @@ fn module_file_in(root: &Path, pinned: Option<&str>, name: &str) -> Option<Strin
 /// gives — a module is a file in the same filesystem a `files.write` writes to,
 /// and a `std::fs` read here would compile, pass every native test and fail on
 /// `wasm32-unknown-unknown`.
-fn module_source(
+pub(crate) fn module_source(
     root: &Path,
     pinned: Option<&str>,
     name: &str,

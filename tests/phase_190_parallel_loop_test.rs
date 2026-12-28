@@ -1381,10 +1381,9 @@ set total to parallel.reduce([1, 2, 3], combine, 0)
     ];
     for (label, source) in cases {
         let program = parse(source).expect("case should parse before analysis");
-        eprintln!("CASE {label}: {:?}", program.statements);
-        let result = redblue::analyzer::analyze(&program).map_err(|e| e.to_string());
-        eprintln!("RESULT {label}: {result:?}");
-        let error = result.expect_err("the analyzer must refuse effectful stdlib calls in parallel work");
+        let error = redblue::analyzer::analyze(&program)
+            .map_err(|error| error.to_string())
+            .expect_err("the analyzer must refuse effectful stdlib calls in parallel work");
         assert!(
             error.contains("effectful function"),
             "{label} must be rejected for calling an effectful function, got: {error}"
@@ -1451,7 +1450,7 @@ fn edge_parallel_nested_map_inside_reduce_fold_refunds_incomplete_inner_chunk() 
     let items: Vec<String> = (0..65).map(|number| number.to_string()).collect();
     let source = format!(
         r#"
-set big to text.pad("x", 2500000, "x")
+set big to text.pad("x", 1000000, "x") + text.pad("x", 1000000, "x") + text.pad("x", 500000, "x")
 set inner_work to to (x)
     if x is 1 then
         say big
@@ -1487,4 +1486,480 @@ say to_text(total)
     assert_eq!(walked_output[0].len(), 2_500_000);
     assert!(walked_output[0].bytes().all(|byte| byte == b'x'));
     assert_eq!(walked_output[1], "2083");
+}
+
+#[test]
+fn edge_parallel_effectful_callback_binding_is_rejected_by_analyzer() {
+    let source = r#"
+set callback to to (x)
+    files.write("/tmp/unused-phase190-resume", to_text(x))
+    give back x
+end
+set values to parallel.map([1, 2], callback)
+"#;
+    let program = parse(source).expect("source should parse before analysis");
+    let error = redblue::analyzer::analyze(&program)
+        .expect_err("a callback binding that writes a file must fail analysis");
+    let message = error.to_string();
+    assert!(
+        message.contains("effectful function 'callback'"),
+        "the analyzer must name the effectful callback binding, got: {message}"
+    );
+}
+
+#[test]
+fn edge_parallel_for_each_effectful_helper_is_refused_while_pure_helper_is_allowed() {
+    let effectful = r#"
+to write_item(x)
+    files.write("/tmp/unused-phase190-resume", to_text(x))
+    give back x
+end
+parallel for each x in [1, 2]
+    say to_text(write_item(x))
+end
+"#;
+    let program = parse(effectful).expect("effectful source should parse before analysis");
+    let error = redblue::analyzer::analyze(&program)
+        .expect_err("a helper that writes a file must fail analysis inside a parallel loop");
+    assert!(
+        error
+            .to_string()
+            .contains("effectful function 'write_item'"),
+        "the analyzer must name the effectful helper, got: {error}"
+    );
+
+    let pure = r#"
+to double(x)
+    give back x + x
+end
+parallel for each x in [1, 2]
+    say to_text(double(x))
+end
+"#;
+    let pure_program = parse(pure).expect("pure source should parse before analysis");
+    redblue::analyzer::analyze(&pure_program)
+        .expect("a pure helper must stay allowed inside a parallel loop");
+}
+
+#[test]
+fn edge_parallel_for_each_method_effectful_helper_is_rejected_by_analyzer() {
+    let source = r#"
+to record_item(x)
+    files.append("/tmp/unused-phase190-resume", to_text(x))
+    give back x
+end
+parallel.for_each([1, 2], record_item)
+"#;
+    let program = parse(source).expect("source should parse before analysis");
+    let error = redblue::analyzer::analyze(&program)
+        .expect_err("parallel.for_each must refuse an effectful named callback");
+    let message = error.to_string();
+    assert!(
+        message.contains("effectful function 'record_item'"),
+        "the analyzer must name the effectful callback, got: {message}"
+    );
+}
+
+#[test]
+fn edge_parallel_effectful_object_method_is_rejected_before_any_write() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SERIAL: AtomicUsize = AtomicUsize::new(0);
+    let tag = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "rb-phase190-method-effect-{}-{tag}.txt",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let path_text = path.to_string_lossy().replace('\\', "/");
+
+    let direct_body = format!(
+        r#"
+object helper
+    to can write_cache(x)
+        files.write("{path_text}", to_text(x))
+        give back x
+    end
+    to can pure_double(x)
+        give back x + x
+    end
+end
+parallel for each x in [1, 2]
+    say to_text(helper.pure_double(x))
+    say to_text(helper.write_cache(x))
+end
+"#
+    );
+    let callback_chain = format!(
+        r#"
+object helper
+    to can write_cache(x)
+        files.write("{path_text}", to_text(x))
+        give back x
+    end
+    to can write_via_this(x)
+        give back this.write_cache(x)
+    end
+end
+set values to parallel.map([1, 2], to (x)
+    give back helper.write_via_this(x)
+end)
+"#
+    );
+
+    for (label, source) in [
+        ("parallel for each body", &direct_body),
+        ("parallel.map callback through this", &callback_chain),
+    ] {
+        let program = parse(source).expect("source should parse before analysis");
+        let analyzed = redblue::analyzer::analyze(&program)
+            .expect_err("an effectful object method in parallel work must fail analysis")
+            .to_string();
+        assert!(
+            analyzed.contains("effectful function 'helper."),
+            "{label}: analyzer must name the effectful object method, got: {analyzed}"
+        );
+        let source_error = redblue::run_source_in(source, std::path::Path::new("."))
+            .expect_err("the tree-walking pipeline must refuse the effectful object method")
+            .to_string();
+        assert!(
+            source_error.contains("effectful function 'helper."),
+            "{label}: unexpected tree-walking pipeline error: {source_error}"
+        );
+        let compiled_error = redblue::compile_source(source)
+            .expect_err("the bytecode pipeline must refuse the effectful object method")
+            .to_string();
+        assert!(
+            compiled_error.contains("effectful function 'helper."),
+            "{label}: unexpected bytecode pipeline error: {compiled_error}"
+        );
+    }
+    assert!(
+        !path.exists(),
+        "analysis must refuse the effectful object method before any speculative or replayed write"
+    );
+
+    let pure_method = r#"
+object helper
+    to can double(x)
+        give back x + x
+    end
+end
+parallel for each x in [1, 2]
+    say to_text(helper.double(x))
+end
+"#;
+    let pure_program = parse(pure_method).expect("pure method source should parse");
+    redblue::analyzer::analyze(&pure_program)
+        .expect("a pure object method must stay allowed inside a parallel loop");
+    assert_eq!(both_output(pure_method), vec!["2", "4"]);
+}
+
+#[test]
+fn edge_parallel_local_binder_shadows_effectful_helper_and_callback_name() {
+    let shadow_helper = r#"
+to write_item(x)
+    files.write("/tmp/unused-phase190-shadow", to_text(x))
+    give back x
+end
+parallel for each write_item in [1, 2]
+    say to_text(write_item)
+end
+"#;
+    let program = parse(shadow_helper).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program)
+        .expect("a loop binder shadowing an effectful helper name must be allowed");
+    assert_eq!(both_output(shadow_helper), vec!["1", "2"]);
+
+    let shadow_parameter = r#"
+to write_item(x)
+    files.write("/tmp/unused-phase190-shadow", to_text(x))
+    give back x
+end
+set values to parallel.map([3, 4], to (write_item)
+    give back write_item + 1
+end)
+say to_text(values[0])
+say to_text(values[1])
+"#;
+    let program = parse(shadow_parameter).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program)
+        .expect("a callback parameter shadowing an effectful helper name must be allowed");
+    assert_eq!(both_output(shadow_parameter), vec!["4", "5"]);
+
+    let shadow_data_binding = r#"
+parallel for each item in [1, 2]
+    set result to item
+    say to_text(result)
+end
+to writer()
+    set result to files.write("/tmp/unused-phase190-shadow", "x")
+    give back result
+end
+"#;
+    let program = parse(shadow_data_binding).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program)
+        .expect("a data binding initialized by an effectful call is not an effectful callable");
+    assert_eq!(both_output(shadow_data_binding), vec!["1", "2"]);
+
+    let shadow_pure_callback_binding = r#"
+to writer_with_same_name()
+    set callback to to (x)
+        files.write("/tmp/unused-phase190-shadow", to_text(x))
+        give back x
+    end
+    give back callback
+end
+to runner()
+    set callback to to (x)
+        give back x + 1
+    end
+    set values to parallel.map([3, 4], callback)
+    say to_text(values[0])
+    say to_text(values[1])
+end
+runner()
+"#;
+    let program = parse(shadow_pure_callback_binding).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program).expect(
+        "a pure local callback binding must not inherit the effect of another scope's binding with the same name",
+    );
+    assert_eq!(both_output(shadow_pure_callback_binding), vec!["4", "5"]);
+}
+
+#[test]
+fn edge_parallel_session_preserves_effectful_callback_across_lines() {
+    let mut analyzer = redblue::analyzer::Analyzer::new();
+    let first = parse(
+        r#"
+set w to to (x)
+    files.write("/tmp/unused-phase190-session", to_text(x))
+    give back x
+end
+"#,
+    )
+    .expect("first line should parse");
+    analyzer
+        .analyze(&first)
+        .expect("the line that binds the effectful callback is well formed");
+
+    let second = parse("set values to parallel.map([1, 2], w)\n").expect("second line parses");
+    let error = analyzer
+        .analyze(&second)
+        .expect_err("a callback bound on an earlier session line must stay effectful")
+        .to_string();
+    assert!(
+        error.contains("effectful function 'w'"),
+        "the session analyzer must name the effectful callback, got: {error}"
+    );
+}
+
+#[test]
+fn edge_parallel_pure_recursive_helper_with_effectful_name_collision_is_allowed() {
+    let source = r#"
+module Pure
+    to helper(n)
+        if n is greater than 0 then
+            give back helper(n - 1)
+        end
+        give back 0
+    end
+    to work()
+        parallel for each x in [1, 2]
+            say to_text(helper(x))
+        end
+        give back 0
+    end
+    export all
+end
+module Noisy
+    to helper()
+        files.write("/tmp/unused-phase190-recursive", "x")
+        give back 0
+    end
+    export all
+end
+"#;
+    let program = parse(source).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program).expect(
+        "a pure recursive helper must not inherit the effect of a same-named function in another module",
+    );
+}
+
+#[test]
+fn edge_parallel_data_alias_with_effectful_function_name_collision_is_allowed() {
+    let source = r#"
+module Noise
+    to f()
+        files.write("/tmp/unused-phase190-data-alias", "x")
+        give back 0
+    end
+    export all
+end
+set f to 42
+set g to f
+parallel for each x in [1, 2]
+    say to_text(g + x)
+end
+"#;
+    let program = parse(source).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program).expect(
+        "a data alias of a plain variable must not inherit the effect of a same-named function elsewhere",
+    );
+    assert_eq!(both_output(source), vec!["43", "44"]);
+}
+
+fn module_test_root(label: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SERIAL: AtomicUsize = AtomicUsize::new(0);
+    let tag = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!(
+        "rb-phase190-module-{}-{}-{tag}",
+        std::process::id(),
+        label
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("modules")).expect("module directory should be creatable");
+    root
+}
+
+#[test]
+fn edge_parallel_imported_module_function_and_object_chain_are_refused() {
+    let root = module_test_root("functions");
+    std::fs::write(
+        root.join("modules").join("Effectful.rb"),
+        r#"
+module Effectful
+    object helper
+        to can write_cache(x)
+            files.write("/tmp/unused-phase190-imported-obj", to_text(x))
+            give back x
+        end
+    end
+    to write_item(x)
+        files.write("/tmp/unused-phase190-imported", to_text(x))
+        give back x
+    end
+    to nested_write(x)
+        give back write_item(x)
+    end
+    to pure_double(x)
+        give back x * x
+    end
+    to object_write(x)
+        give back helper.write_cache(x)
+    end
+    export all
+end
+"#,
+    )
+    .expect("module file should be writable");
+
+    let effectful_cases = [
+        (
+            "direct member call",
+            r#"
+import Effectful
+parallel for each x in [1, 2]
+    say to_text(Effectful.write_item(x))
+end
+"#,
+            "Effectful.write_item",
+        ),
+        (
+            "aliased direct member call",
+            r#"
+import Effectful as E
+set values to parallel.map([1, 2], to (x)
+    give back E.write_item(x)
+end)
+"#,
+            "Effectful.write_item",
+        ),
+        (
+            "transitive module helper call",
+            r#"
+import Effectful
+parallel.for_each([1, 2], to (x)
+    say to_text(Effectful.nested_write(x))
+end)
+"#,
+            "Effectful.nested_write",
+        ),
+        (
+            "imported module helper calling an object method",
+            r#"
+import Effectful
+parallel for each x in [1, 2]
+    say to_text(Effectful.object_write(x))
+end
+"#,
+            "Effectful.object_write",
+        ),
+    ];
+    for (label, source, expected) in effectful_cases {
+        let program = parse(source).expect("source should parse before analysis");
+        let error = redblue::analyzer::analyze_in(&program, &root)
+            .expect_err("an effectful imported module member must be refused in parallel work")
+            .to_string();
+        assert!(
+            error.contains(&format!("effectful function '{expected}'")),
+            "{label}: expected '{expected}' refusal, got: {error}"
+        );
+    }
+
+    let pure_source = r#"
+import Effectful
+parallel for each x in [1, 2]
+    say to_text(Effectful.pure_double(x))
+end
+"#;
+    let pure_program = parse(pure_source).expect("pure source should parse");
+    redblue::analyzer::analyze_in(&pure_program, &root)
+        .expect("a pure imported module member must stay allowed in parallel work");
+}
+
+#[test]
+fn edge_parallel_imported_module_flat_callable_binding_is_refused() {
+    let root = module_test_root("flat");
+    std::fs::write(
+        root.join("modules").join("Flat.rb"),
+        r#"
+set callback to to (x)
+    files.write("/tmp/unused-phase190-imported-flat", to_text(x))
+    give back x
+end
+set pure_callback to to (x)
+    give back x + 1
+end
+set data to 7
+"#,
+    )
+    .expect("module file should be writable");
+
+    let effectful = r#"
+import Flat
+parallel for each x in [1, 2]
+    say to_text(callback(x))
+end
+"#;
+    let program = parse(effectful).expect("effectful source should parse");
+    let error = redblue::analyzer::analyze_in(&program, &root)
+        .expect_err("an effectful imported flat callback must be refused in parallel work")
+        .to_string();
+    assert!(
+        error.contains("effectful function 'callback'"),
+        "the analyzer must name the imported flat callback, got: {error}"
+    );
+
+    let pure = r#"
+import Flat
+parallel for each x in [1, 2]
+    say to_text(pure_callback(x))
+    say to_text(data + x)
+end
+"#;
+    let pure_program = parse(pure).expect("pure source should parse");
+    redblue::analyzer::analyze_in(&pure_program, &root)
+        .expect("pure imported flat callables and data bindings must stay allowed");
 }

@@ -364,6 +364,13 @@ forms and documented in `SPEC.md`; its word `parallel` remains an ordinary
 identifier outside that statement (it opens the loop only when `for` follows on
 the same line). It accepts only the list form, not a numeric range.
 
+The analyzer also rejects effectful calls inside a `parallel for each` body and
+inside callbacks passed to `parallel.map`, `parallel.reduce` and
+`parallel.for_each`: direct effectful stdlib module calls (including import
+aliases), transitively effectful named helpers and callable bindings, and
+effectful object methods. A local binder or parameter shadows an effectful name
+in the enclosing scope rather than being treated as a call to it. See `SPEC.md`.
+
 ### 4.4 Jump Statements
 
 ```

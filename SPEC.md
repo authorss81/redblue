@@ -548,6 +548,18 @@ declared outside the loop body and any `send` statement in the body (including
 one inside a callable declared within the body), so shared state and channels
 cannot escape a worker.
 
+The analyzer also enforces a purity barrier over parallel work: the body of a
+`parallel for each` loop and the callback argument of `parallel.map`,
+`parallel.reduce` and `parallel.for_each` may not call an effectful
+standard-library function (directly, through an `import ... as` alias, or
+through a transitively effectful named function or callable binding) or an
+effectful object method (`Type.method(...)` or `this.method(...)`), because a
+collection worker may be speculatively executed and replayed at the ordered
+merge. Name resolution follows ordinary scopes, so a loop binder, parameter or
+plain local variable that shadows an effectful helper name is not refused; only
+a reference to an effectful callable is. A callable binding whose value is a
+function literal inherits the purity of that literal's body.
+
 Every iteration runs on an isolated copy of the surrounding VM, and per-item
 output, mapped values and the first worker failure are merged in item order
 regardless of which worker ran which chunk. Map and reduce pipelines can also be

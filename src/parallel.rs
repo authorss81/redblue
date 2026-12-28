@@ -729,6 +729,7 @@ pub(crate) struct ChunkOutcome {
 }
 
 /// Why an ordered work-stealing run stopped with an error.
+#[derive(Debug)]
 pub(crate) enum OrderedRunError {
     /// A worker task panicked or the scheduler pool failed.
     Worker(String),

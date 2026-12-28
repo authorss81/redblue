@@ -187,12 +187,16 @@ pub struct Analyzer {
     /// parallel purity check so `import files as f` followed by `f.write(...)`
     /// is recognised as the effectful `files.write` builtin.
     import_aliases: Vec<HashMap<String, String>>,
-    /// Function and binding names whose bodies transitively call an effectful
-    /// standard-library function. Parallel collection callbacks are replayed
-    /// on an incomplete chunk, so a callback reaching any of these names is
+    /// Function, callable binding and object-method effects computed for the
+    /// program. Parallel collection callbacks are replayed on an incomplete
+    /// chunk, so a callback reaching any of these effectful callables is
     /// refused by the analyzer before either engine can execute the side effect
     /// twice.
-    parallel_effect_names: HashSet<String>,
+    parallel_effects: ParallelEffects,
+    /// Names currently bound to effectful callables in each scope, in step with
+    /// `scopes`. Resolving through the scopes lets a loop binder, parameter or
+    /// plain variable shadow an effectful helper of the same name.
+    effectful_callable_scopes: Vec<HashSet<String>>,
 }
 
 /// A statement's position, which is what an annotation is keyed by.
@@ -263,7 +267,8 @@ impl Analyzer {
             parallel_loops: Vec::new(),
             callable_parallel_barriers: Vec::new(),
             import_aliases: vec![HashMap::new()],
-            parallel_effect_names: HashSet::new(),
+            parallel_effects: ParallelEffects::default(),
+            effectful_callable_scopes: vec![HashSet::new()],
         }
     }
 
@@ -335,6 +340,7 @@ impl Analyzer {
         self.typed_scopes.push(HashMap::new());
         self.function_signatures.push(HashMap::new());
         self.import_aliases.push(HashMap::new());
+        self.effectful_callable_scopes.push(HashSet::new());
     }
 
     fn pop_scope(&mut self) {
@@ -342,6 +348,7 @@ impl Analyzer {
         self.typed_scopes.pop();
         self.function_signatures.pop();
         self.import_aliases.pop();
+        self.effectful_callable_scopes.pop();
     }
 
     /// The position an annotation is keyed by: where its statement starts.
@@ -374,7 +381,17 @@ impl Analyzer {
         // program that is no longer here.
         self.typed_scopes = vec![HashMap::new()];
         self.import_aliases = vec![HashMap::new()];
-        self.parallel_effect_names = collect_parallel_effect_names(program);
+        let root = self.root.clone();
+        self.parallel_effects = collect_parallel_effects(program, &root, &mut self.pins);
+        // A session keeps its program scope across analyses, and an effectful
+        // callback bound on an earlier line is still that callback on this
+        // line. Keep the recorded marks for persistent scopes instead of
+        // rebuilding every scope empty; a redeclaration on this line clears or
+        // overwrites the mark through `declare` / `mark_effectful_callable`.
+        self.effectful_callable_scopes.truncate(self.scopes.len());
+        while self.effectful_callable_scopes.len() < self.scopes.len() {
+            self.effectful_callable_scopes.push(HashSet::new());
+        }
         for annotation in &program.annotations {
             let ty = annotation.ty.clone();
             let span = annotation.span;
@@ -591,6 +608,9 @@ impl Analyzer {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_string());
         }
+        if let Some(scope) = self.effectful_callable_scopes.last_mut() {
+            scope.remove(name);
+        }
         // A declaration shadows an annotation of the same name in an enclosing
         // scope — a loop or `catch` binder, a parameter, a function or object
         // name. The tombstone is the gradual unknown, so a read of the binder
@@ -717,17 +737,69 @@ impl Analyzer {
         {
             return Some(module.clone());
         }
-        if !self.lookup(name) && !self.declared_modules.contains(name) && stdlib::is_module(name) {
+        if !self.lookup(name)
+            && !self.declared_modules.contains(name)
+            && stdlib::profile_binds_module(stdlib::StdlibProfile::Full, name)
+        {
             return Some(name.to_string());
         }
         None
     }
 
-    /// Refuses an effectful stdlib call written lexically inside a parallel
-    /// collection body, where speculative execution and ordered replay would
-    /// otherwise perform the external side effect more than once.
+    /// Whether `name` at this point in the walk resolves to a callable whose
+    /// body transitively performs an effectful standard-library call. The
+    /// innermost scope holding the name wins, so a loop binder, parameter or
+    /// plain data variable shadows an effectful function of the same spelling.
+    fn refers_to_effectful_callable(&self, name: &str) -> bool {
+        for (index, scope) in self.scopes.iter().enumerate().rev() {
+            if scope.contains(name) {
+                return self.effectful_callable_scopes[index].contains(name);
+            }
+        }
+        // A declaration written later in the program is not in a visible scope
+        // yet, but the pre-pass has already classified its callable name.
+        self.parallel_effects.functions.contains(name)
+    }
+
+    /// Marks (or unmarks) the innermost binding of `name` as an effectful
+    /// callable, kept in step with the scope a `set` or declaration binds.
+    fn mark_effectful_callable(&mut self, name: &str, effectful: bool) {
+        for index in (0..self.scopes.len()).rev() {
+            if self.scopes[index].contains(name) {
+                if effectful {
+                    self.effectful_callable_scopes[index].insert(name.to_string());
+                } else {
+                    self.effectful_callable_scopes[index].remove(name);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Whether the declaration at `span` binding `name` creates an effectful
+    /// callable, as classified by the transitive effect pre-pass.
+    fn declaration_is_effectful(&self, span: Span, name: &str) -> bool {
+        self.parallel_effects
+            .effectful_decl_spans
+            .contains(&(Self::stmt_key(span), name.to_string()))
+    }
+
+    /// Refuses an effectful stdlib or helper call written lexically inside a
+    /// parallel collection body, where speculative execution and ordered
+    /// replay would otherwise perform the external side effect more than once.
     fn refuse_parallel_effect(&mut self, qualified: &str, span: Span) {
-        if self.parallel_barriers.is_empty() || !stdlib::is_effectful(qualified) {
+        if self.parallel_barriers.is_empty()
+            || !self.parallel_effects.qualified_is_effectful(qualified)
+        {
+            return;
+        }
+        self.refuse_known_parallel_effect(qualified, span);
+    }
+
+    /// Refuses a call whose target the walk has already resolved to an
+    /// effectful callable, such as an object method or a scoped callback.
+    fn refuse_known_parallel_effect(&mut self, qualified: &str, span: Span) {
+        if self.parallel_barriers.is_empty() {
             return;
         }
         self.add_error(
@@ -961,7 +1033,9 @@ impl Analyzer {
                     );
                     return;
                 }
+                let effectful_callable = self.declaration_is_effectful(span, name);
                 self.declare_assigned(name);
+                self.mark_effectful_callable(name, effectful_callable);
                 let key = Self::stmt_key(span);
                 if let Some((ty, annotation_span)) = self.binding_annotations.get(&key).cloned() {
                     self.check_value(name, &ty, annotation_span, value);
@@ -992,7 +1066,9 @@ impl Analyzer {
                         );
                         return;
                     }
+                    let effectful_callable = self.declaration_is_effectful(span, name);
                     self.declare_assigned(name);
+                    self.mark_effectful_callable(name, effectful_callable);
                     if let Some(ty) = self.variable_type(name) {
                         self.check_value(name, &ty, span, value);
                     } else {
@@ -1017,7 +1093,9 @@ impl Analyzer {
                     );
                     return;
                 }
+                let effectful_callable = self.declaration_is_effectful(span, name);
                 self.declare_constant(name);
+                self.mark_effectful_callable(name, effectful_callable);
                 let key = Self::stmt_key(span);
                 if let Some((ty, annotation_span)) = self.constant_annotations.get(&key).cloned() {
                     self.check_value(name, &ty, annotation_span, value);
@@ -1285,7 +1363,9 @@ impl Analyzer {
                 ..
             } => {
                 self.refuse_last_value_target(name, span);
+                let effectful_callable = self.declaration_is_effectful(span, name);
                 self.declare(name);
+                self.mark_effectful_callable(name, effectful_callable);
                 self.functions.insert(name.clone(), params.clone());
                 let signature = self.declared_signature(span, params);
                 if let Some(scope) = self.function_signatures.last_mut() {
@@ -1500,6 +1580,23 @@ impl Analyzer {
                         ) {
                             self.declare(&name);
                         }
+                        let imported_effectful: Vec<String> = self
+                            .parallel_effects
+                            .modules
+                            .get(&item.name)
+                            .map(|effects| {
+                                effects
+                                    .flat_callables
+                                    .iter()
+                                    .filter_map(|(name, effectful)| {
+                                        effectful.then_some(name.clone())
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for name in imported_effectful {
+                            self.mark_effectful_callable(&name, true);
+                        }
                     }
                     // Both the name the import gives the module and the alias
                     // it may give it under are names of the program: an
@@ -1507,7 +1604,9 @@ impl Analyzer {
                     // `json.parse` working), so both are declared.
                     self.refuse_last_value_target(&item.name, span);
                     self.declare(&item.name);
-                    if stdlib::is_module(&item.name) && !self.declared_modules.contains(&item.name)
+                    if !self.declared_modules.contains(&item.name)
+                        && (stdlib::is_module(&item.name)
+                            || self.parallel_effects.modules.contains_key(&item.name))
                     {
                         let module = item.name.clone();
                         self.record_import_alias(&module, &module);
@@ -1642,10 +1741,8 @@ impl Analyzer {
                 if !self.name_is_bound(name) {
                     self.add_unknown_variable(name, Self::name_position(name_span, span));
                 }
-                if !self.parallel_barriers.is_empty()
-                    && self.parallel_effect_names.contains(name)
-                {
-                    self.refuse_parallel_effect(name, *span);
+                if !self.parallel_barriers.is_empty() && self.refers_to_effectful_callable(name) {
+                    self.refuse_known_parallel_effect(name, *span);
                 }
             }
             Expr::Binary { op, left, right } => {
@@ -1660,10 +1757,8 @@ impl Analyzer {
                 for arg in args {
                     self.analyze_expr(arg, span);
                 }
-                if !self.parallel_barriers.is_empty()
-                    && self.parallel_effect_names.contains(name)
-                {
-                    self.refuse_parallel_effect(name, *span);
+                if !self.parallel_barriers.is_empty() && self.refers_to_effectful_callable(name) {
+                    self.refuse_known_parallel_effect(name, *span);
                 } else if !self.lookup(name)
                     && self.function_signature(name).is_none()
                     && !self.functions.contains_key(name)
@@ -1694,15 +1789,9 @@ impl Analyzer {
                     // a module is refused at runtime with the profile message.
                     Expr::Variable(name, name_span) => {
                         if !self.name_is_bound(name)
-                            && !stdlib::profile_binds_module(
-                                stdlib::StdlibProfile::Full,
-                                name,
-                            )
+                            && !stdlib::profile_binds_module(stdlib::StdlibProfile::Full, name)
                         {
-                            self.add_unknown_variable(
-                                name,
-                                Self::name_position(name_span, span),
-                            );
+                            self.add_unknown_variable(name, Self::name_position(name_span, span));
                         }
                         self.stdlib_module_of(name)
                     }
@@ -1735,6 +1824,11 @@ impl Analyzer {
                     }
                 }
                 if let Some(object) = self.receiver_object(receiver) {
+                    if !self.parallel_barriers.is_empty()
+                        && self.parallel_effects.method_is_effectful(&object, method)
+                    {
+                        self.refuse_known_parallel_effect(&format!("{object}.{method}"), *span);
+                    }
                     if let Some(signature) = self.resolve_method_signature(&object, method) {
                         self.check_arguments(method, &signature, args);
                     }
@@ -2031,19 +2125,24 @@ fn collect_later_names(
 }
 
 /// The direct and transitive effects of one callable or binding definition.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ParallelEffectInfo {
     /// Whether the body itself calls an effectful standard-library function.
     direct: bool,
     /// Names the body references or calls; a reference to an effectful
     /// definition makes this definition effectful too.
     refs: HashSet<String>,
+    /// Object methods the body calls, keyed by receiver object name and method
+    /// name (`this` is resolved to the enclosing object when scanned). A method
+    /// referencing an effectful method is effectful too.
+    method_refs: HashSet<(String, String)>,
 }
 
 impl ParallelEffectInfo {
     fn merge(&mut self, other: Self) {
         self.direct |= other.direct;
         self.refs.extend(other.refs);
+        self.method_refs.extend(other.method_refs);
     }
 }
 
@@ -2107,7 +2206,11 @@ fn collect_effect_scope(
                 collect_effect_scope(body, declared_modules, imports);
             }
             Statement::ForRange {
-                start, end, step, body, ..
+                start,
+                end,
+                step,
+                body,
+                ..
             } => {
                 collect_effect_scope_expr(start, declared_modules, imports);
                 collect_effect_scope_expr(end, declared_modules, imports);
@@ -2124,7 +2227,9 @@ fn collect_effect_scope(
                 collect_effect_scope_expr(condition, declared_modules, imports);
                 collect_effect_scope(body, declared_modules, imports);
             }
-            Statement::RepeatUntil { body, condition, .. } => {
+            Statement::RepeatUntil {
+                body, condition, ..
+            } => {
                 collect_effect_scope(body, declared_modules, imports);
                 collect_effect_scope_expr(condition, declared_modules, imports);
             }
@@ -2195,8 +2300,8 @@ fn collect_effect_scope_expr(
     imports: &mut Vec<(String, Option<String>)>,
 ) {
     match expr {
-        Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing
-        | Expr::Variable(_, _) => {}
+        Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing | Expr::Variable(_, _) => {
+        }
         Expr::Binary { left, right, .. } => {
             collect_effect_scope_expr(left, declared_modules, imports);
             collect_effect_scope_expr(right, declared_modules, imports);
@@ -2270,6 +2375,14 @@ fn effect_module_of(
 struct EffectScan<'a> {
     aliases: &'a HashMap<String, String>,
     declared_modules: &'a HashSet<String>,
+    /// Module names that came from imported files rather than the standard
+    /// library. A dotted call through one resolves to a member of that module
+    /// (or to a method of an object it may instantiate), never to a stdlib
+    /// builtin by the same spelling.
+    file_modules: &'a HashSet<String>,
+    /// The object whose method body is being scanned, so `this.helper()`
+    /// resolves to that object's method.
+    current_object: Option<String>,
     info: ParallelEffectInfo,
 }
 
@@ -2318,7 +2431,11 @@ impl EffectScan<'_> {
                 self.scan_statements(body);
             }
             Statement::ForRange {
-                start, end, step, body, ..
+                start,
+                end,
+                step,
+                body,
+                ..
             } => {
                 self.scan_expr(start);
                 self.scan_expr(end);
@@ -2335,7 +2452,9 @@ impl EffectScan<'_> {
                 self.scan_expr(condition);
                 self.scan_statements(body);
             }
-            Statement::RepeatUntil { body, condition, .. } => {
+            Statement::RepeatUntil {
+                body, condition, ..
+            } => {
                 self.scan_statements(body);
                 self.scan_expr(condition);
             }
@@ -2385,8 +2504,9 @@ impl EffectScan<'_> {
                     self.scan_expr(expr);
                 }
             }
-            Statement::Module { body, .. }
-            | Statement::Test { body, .. } => self.scan_statements(body),
+            Statement::Module { body, .. } | Statement::Test { body, .. } => {
+                self.scan_statements(body)
+            }
             Statement::Break
             | Statement::Skip
             | Statement::Return(None)
@@ -2427,11 +2547,32 @@ impl EffectScan<'_> {
                     self.scan_expr(arg);
                 }
                 if let Expr::Variable(name, _) = &**receiver {
-                    if let Some(module) =
+                    if let Some(module) = self.aliases.get(name) {
+                        if self.file_modules.contains(module) {
+                            // An imported file module's member call is resolved
+                            // by module name and member name, like an object
+                            // method, so its effect summary propagates through
+                            // callers in this program.
+                            self.info
+                                .method_refs
+                                .insert((module.clone(), method.clone()));
+                        } else if stdlib::is_effectful(&format!("{module}.{method}")) {
+                            self.info.direct = true;
+                        }
+                    } else if let Some(module) =
                         effect_module_of(name, self.aliases, self.declared_modules)
                     {
                         if stdlib::is_effectful(&format!("{module}.{method}")) {
                             self.info.direct = true;
+                        }
+                    } else {
+                        let object = if name == "this" {
+                            self.current_object.clone()
+                        } else {
+                            Some(name.clone())
+                        };
+                        if let Some(object) = object {
+                            self.info.method_refs.insert((object, method.clone()));
                         }
                     }
                 }
@@ -2466,32 +2607,879 @@ impl EffectScan<'_> {
     }
 }
 
-fn scan_effect_body(
-    body: &[Stmt],
-    aliases: &HashMap<String, String>,
-    declared_modules: &HashSet<String>,
-) -> ParallelEffectInfo {
-    let mut scan = EffectScan {
-        aliases,
-        declared_modules,
-        info: ParallelEffectInfo::default(),
-    };
-    scan.scan_statements(body);
-    scan.info
+struct EffectDefCollector<'a> {
+    aliases: &'a HashMap<String, String>,
+    declared_modules: &'a HashSet<String>,
+    file_modules: &'a HashSet<String>,
+    function_defs: HashMap<String, ParallelEffectInfo>,
+    method_defs: HashMap<(String, String), ParallelEffectInfo>,
+    object_parents: HashMap<String, Option<String>>,
+    /// Declaration position, bound name and own effect summary of every
+    /// function or callable binding whose value the pre-pass classifies.
+    callable_declarations: Vec<(StmtKey, String, ParallelEffectInfo)>,
+    /// Lexical scopes of known bindings for deciding whether a `Variable` RHS
+    /// is a callable alias. `Some(info)` is a callable binding (function or
+    /// callable alias); `None` is a data binding; absence is unknown/not
+    /// callable. Tracking the distinction is what keeps `set g to f` where `f`
+    /// is plain data from becoming an effectful callable merely because some
+    /// function named `f` exists elsewhere.
+    binding_scopes: Vec<HashMap<String, Option<ParallelEffectInfo>>>,
 }
 
-fn scan_effect_expr(
-    expr: &Expr,
+impl EffectDefCollector<'_> {
+    fn scan_body(&self, body: &[Stmt], current_object: Option<&str>) -> ParallelEffectInfo {
+        let mut scan = EffectScan {
+            aliases: self.aliases,
+            declared_modules: self.declared_modules,
+            file_modules: self.file_modules,
+            current_object: current_object.map(str::to_string),
+            info: ParallelEffectInfo::default(),
+        };
+        scan.scan_statements(body);
+        scan.info
+    }
+
+    fn scan_expr(&self, expr: &Expr, current_object: Option<&str>) -> ParallelEffectInfo {
+        let mut scan = EffectScan {
+            aliases: self.aliases,
+            declared_modules: self.declared_modules,
+            file_modules: self.file_modules,
+            current_object: current_object.map(str::to_string),
+            info: ParallelEffectInfo::default(),
+        };
+        scan.scan_expr(expr);
+        scan.info
+    }
+
+    fn push_binding_scope(&mut self) {
+        self.binding_scopes.push(HashMap::new());
+    }
+
+    fn pop_binding_scope(&mut self) {
+        self.binding_scopes.pop();
+    }
+
+    fn declare_binding(&mut self, name: &str, value: Option<ParallelEffectInfo>) {
+        if let Some(scope) = self.binding_scopes.last_mut() {
+            scope.insert(name.to_string(), value);
+        }
+    }
+
+    fn assign_binding(&mut self, name: &str, value: Option<ParallelEffectInfo>) {
+        for scope in self.binding_scopes.iter_mut().rev() {
+            if scope.contains_key(name) {
+                scope.insert(name.to_string(), value);
+                return;
+            }
+        }
+        if let Some(scope) = self.binding_scopes.first_mut() {
+            scope.insert(name.to_string(), value);
+        }
+    }
+
+    fn lookup_callable(&self, name: &str) -> Option<ParallelEffectInfo> {
+        for scope in self.binding_scopes.iter().rev() {
+            if let Some(binding) = scope.get(name) {
+                return binding.clone();
+            }
+        }
+        None
+    }
+
+    /// The effect summary of a binding's value when that value is actually
+    /// callable: a function literal, or a variable that currently resolves to
+    /// a function or callable binding. A variable holding data is not a
+    /// callable alias even if a function of the same name exists elsewhere.
+    fn callable_value_info(
+        &self,
+        expr: &Expr,
+        current_object: Option<&str>,
+    ) -> Option<ParallelEffectInfo> {
+        match expr {
+            Expr::FunctionLiteral { .. } => Some(self.scan_expr(expr, current_object)),
+            Expr::Variable(name, _) if self.lookup_callable(name).is_some() => {
+                Some(self.scan_expr(expr, current_object))
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_statements(&mut self, statements: &[Stmt], current_object: Option<&str>) {
+        for stmt in statements {
+            let key = (stmt.span.line, stmt.span.column);
+            match &stmt.statement {
+                Statement::Function {
+                    name,
+                    params,
+                    body,
+                    needs,
+                    guarantees,
+                    ..
+                } => {
+                    let mut info = self.scan_body(body, current_object);
+                    for condition in needs.iter().chain(guarantees.iter()) {
+                        info.merge(self.scan_expr(condition, current_object));
+                    }
+                    merge_effect_def(&mut self.function_defs, name, info.clone());
+                    self.callable_declarations
+                        .push((key, name.clone(), info.clone()));
+                    self.declare_binding(name, Some(info));
+                    self.push_binding_scope();
+                    for param in params {
+                        self.declare_binding(param, None);
+                    }
+                    self.collect_statements(body, current_object);
+                    for condition in needs.iter().chain(guarantees.iter()) {
+                        self.collect_expr(condition, current_object);
+                    }
+                    self.pop_binding_scope();
+                }
+                Statement::Method {
+                    name,
+                    params,
+                    body,
+                    needs,
+                    guarantees,
+                    ..
+                } => {
+                    let mut info = self.scan_body(body, current_object);
+                    for condition in needs.iter().chain(guarantees.iter()) {
+                        info.merge(self.scan_expr(condition, current_object));
+                    }
+                    if let Some(object) = current_object {
+                        self.method_defs
+                            .entry((object.to_string(), name.clone()))
+                            .or_default()
+                            .merge(info);
+                    } else {
+                        merge_effect_def(&mut self.function_defs, name, info.clone());
+                        self.callable_declarations
+                            .push((key, name.clone(), info.clone()));
+                        self.declare_binding(name, Some(info));
+                    }
+                    self.push_binding_scope();
+                    self.declare_binding("this", None);
+                    for param in params {
+                        self.declare_binding(param, None);
+                    }
+                    self.collect_statements(body, current_object);
+                    self.pop_binding_scope();
+                }
+                Statement::Set { name, value } => {
+                    self.collect_expr(value, current_object);
+                    let info = self.callable_value_info(value, current_object);
+                    if let Some(info) = info {
+                        merge_effect_def(&mut self.function_defs, name, info.clone());
+                        self.callable_declarations
+                            .push((key, name.clone(), info.clone()));
+                        self.assign_binding(name, Some(info));
+                    } else {
+                        self.assign_binding(name, None);
+                    }
+                }
+                Statement::Constant { name, value } => {
+                    self.collect_expr(value, current_object);
+                    let info = self.callable_value_info(value, current_object);
+                    if let Some(info) = info {
+                        merge_effect_def(&mut self.function_defs, name, info.clone());
+                        self.callable_declarations
+                            .push((key, name.clone(), info.clone()));
+                        self.assign_binding(name, Some(info));
+                    } else {
+                        self.assign_binding(name, None);
+                    }
+                }
+                Statement::SetMultiple { names, values } => {
+                    let mut bindings = Vec::with_capacity(names.len());
+                    for (index, name) in names.iter().enumerate() {
+                        let mut combined = ParallelEffectInfo::default();
+                        let mut callable = false;
+                        if let Some(value) = values.get(index) {
+                            if let Some(info) = self.callable_value_info(value, current_object) {
+                                callable = true;
+                                combined = info;
+                            }
+                        } else {
+                            for value in values {
+                                if let Some(info) = self.callable_value_info(value, current_object)
+                                {
+                                    callable = true;
+                                    combined.merge(info);
+                                }
+                            }
+                        }
+                        if callable {
+                            merge_effect_def(&mut self.function_defs, name, combined.clone());
+                            self.callable_declarations
+                                .push((key, name.clone(), combined.clone()));
+                            bindings.push((name.clone(), Some(combined)));
+                        } else {
+                            bindings.push((name.clone(), None));
+                        }
+                    }
+                    for (name, value) in bindings {
+                        self.assign_binding(&name, value);
+                    }
+                    for value in values {
+                        self.collect_expr(value, current_object);
+                    }
+                }
+                Statement::Say(expr)
+                | Statement::Print(expr)
+                | Statement::Expr(expr)
+                | Statement::Return(Some(expr))
+                | Statement::GiveBack(Some(expr))
+                | Statement::SetProperty { value: expr, .. } => {
+                    self.collect_expr(expr, current_object);
+                }
+                Statement::Send { value, channel } => {
+                    self.collect_expr(value, current_object);
+                    self.collect_expr(channel, current_object);
+                }
+                Statement::If {
+                    condition,
+                    then_branch,
+                    else_branch,
+                } => {
+                    self.collect_expr(condition, current_object);
+                    self.collect_statements(then_branch, current_object);
+                    self.collect_statements(else_branch, current_object);
+                }
+                Statement::Unless { condition, body } => {
+                    self.collect_expr(condition, current_object);
+                    self.collect_statements(body, current_object);
+                }
+                Statement::ForEach {
+                    variable,
+                    iterable,
+                    body,
+                }
+                | Statement::ParallelForEach {
+                    variable,
+                    iterable,
+                    body,
+                } => {
+                    self.collect_expr(iterable, current_object);
+                    self.push_binding_scope();
+                    self.declare_binding(variable, None);
+                    self.collect_statements(body, current_object);
+                    self.pop_binding_scope();
+                }
+                Statement::ForRange {
+                    variable,
+                    start,
+                    end,
+                    step,
+                    body,
+                } => {
+                    self.collect_expr(start, current_object);
+                    self.collect_expr(end, current_object);
+                    if let Some(step) = step {
+                        self.collect_expr(step, current_object);
+                    }
+                    self.push_binding_scope();
+                    self.declare_binding(variable, None);
+                    self.collect_statements(body, current_object);
+                    self.pop_binding_scope();
+                }
+                Statement::Repeat { count, body } => {
+                    self.collect_expr(count, current_object);
+                    self.collect_statements(body, current_object);
+                }
+                Statement::While { condition, body } => {
+                    self.collect_expr(condition, current_object);
+                    self.collect_statements(body, current_object);
+                }
+                Statement::RepeatUntil {
+                    body, condition, ..
+                } => {
+                    self.collect_statements(body, current_object);
+                    self.collect_expr(condition, current_object);
+                }
+                Statement::Try {
+                    body,
+                    catch_body,
+                    finally_body,
+                    ..
+                } => {
+                    self.collect_statements(body, current_object);
+                    self.collect_statements(catch_body, current_object);
+                    self.collect_statements(finally_body, current_object);
+                }
+                Statement::When {
+                    value,
+                    arms,
+                    otherwise,
+                } => {
+                    self.collect_expr(value, current_object);
+                    for arm in arms {
+                        if let Some(guard) = &arm.guard {
+                            self.collect_expr(guard, current_object);
+                        }
+                        self.collect_statements(&arm.body, current_object);
+                    }
+                    if let Some(body) = otherwise {
+                        self.collect_statements(body, current_object);
+                    }
+                }
+                Statement::Object {
+                    name,
+                    extends,
+                    body,
+                } => {
+                    self.object_parents.insert(name.clone(), extends.clone());
+                    self.declare_binding(name, None);
+                    self.push_binding_scope();
+                    self.declare_binding("this", None);
+                    self.collect_statements(body, Some(name.as_str()));
+                    self.pop_binding_scope();
+                }
+                Statement::Using { name, body, .. } => {
+                    self.push_binding_scope();
+                    self.declare_binding(name, None);
+                    self.collect_statements(body, current_object);
+                    self.pop_binding_scope();
+                }
+                Statement::Module { name, body } => {
+                    self.declare_binding(name, None);
+                    self.push_binding_scope();
+                    self.collect_statements(body, None);
+                    self.pop_binding_scope();
+                }
+                Statement::Test { body, .. } => {
+                    self.push_binding_scope();
+                    self.collect_statements(body, None);
+                    self.pop_binding_scope();
+                }
+                Statement::Has { default, .. } => {
+                    if let Some(expr) = default {
+                        self.collect_expr(expr, current_object);
+                    }
+                }
+                Statement::Break
+                | Statement::Skip
+                | Statement::Return(None)
+                | Statement::GiveBack(None)
+                | Statement::Import(_)
+                | Statement::Export { .. } => {}
+            }
+        }
+    }
+
+    fn collect_expr(&mut self, expr: &Expr, current_object: Option<&str>) {
+        match expr {
+            Expr::Number(_)
+            | Expr::Text(_)
+            | Expr::YesNo(_)
+            | Expr::Nothing
+            | Expr::Variable(_, _) => {}
+            Expr::Binary { left, right, .. } => {
+                self.collect_expr(left, current_object);
+                self.collect_expr(right, current_object);
+            }
+            Expr::Unary { expr, .. } | Expr::Property { object: expr, .. } => {
+                self.collect_expr(expr, current_object);
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    self.collect_expr(arg, current_object);
+                }
+            }
+            Expr::MethodCall { receiver, args, .. } => {
+                self.collect_expr(receiver, current_object);
+                for arg in args {
+                    self.collect_expr(arg, current_object);
+                }
+            }
+            Expr::Index { object, index } => {
+                self.collect_expr(object, current_object);
+                self.collect_expr(index, current_object);
+            }
+            Expr::InterpolatedText(parts) | Expr::List(parts) => {
+                for part in parts {
+                    self.collect_expr(part, current_object);
+                }
+            }
+            Expr::Record(fields) => {
+                for (_, value) in fields {
+                    self.collect_expr(value, current_object);
+                }
+            }
+            Expr::FunctionLiteral { params, body } => {
+                self.push_binding_scope();
+                for param in params {
+                    self.declare_binding(param, None);
+                }
+                self.collect_statements(body, current_object);
+                self.pop_binding_scope();
+            }
+            Expr::Expect { actual, expected } => {
+                self.collect_expr(actual, current_object);
+                self.collect_expr(expected, current_object);
+            }
+            Expr::MightFail(inner) => {
+                self.collect_expr(inner, current_object);
+            }
+            Expr::ChannelCreate { capacity } => {
+                if let Some(capacity) = capacity {
+                    self.collect_expr(capacity, current_object);
+                }
+            }
+            Expr::ChannelReceive { channel } => {
+                self.collect_expr(channel, current_object);
+            }
+        }
+    }
+}
+
+/// The effectful callables one imported module file contributes: the members
+/// reachable as `Module.member(...)` and the flat bindings the import executes
+/// into the importing program (`set`, `constant`, `set multiple`).
+#[derive(Default, Clone)]
+struct ModuleEffects {
+    effectful_members: HashSet<String>,
+    flat_callables: HashMap<String, bool>,
+}
+
+/// The effects a file's statements define, before the top-level module wrapper
+/// is read out.
+struct CollectedEffects {
+    effectful_functions: HashSet<String>,
+    methods: HashMap<(String, String), bool>,
+    object_parents: HashMap<String, Option<String>>,
+    effectful_decl_spans: HashSet<(StmtKey, String)>,
+    callable_keys: HashSet<(StmtKey, String)>,
+}
+
+/// The result of resolving every `import` in one program or module body.
+struct ImportResolution {
+    aliases: HashMap<String, String>,
+    file_modules: HashSet<String>,
+    seed_members: Vec<(String, String)>,
+    seed_flat_callables: HashMap<String, bool>,
+    modules: HashMap<String, ModuleEffects>,
+}
+
+/// Collects the declarations and effect summary of one module file.
+///
+/// A module file is executed separately by the runtime, so its top-level
+/// functions and flat declarations are not in the importing `Program` AST.
+/// Resolving its body here lets the purity barrier see `Module.member(...)`
+/// calls and imported callable bindings exactly as the runtime resolves them.
+fn resolve_module_effects(
+    name: &str,
+    root: &std::path::Path,
+    pins: &mut crate::manifest::Pins,
+    span: Span,
+    cache: &mut HashMap<String, ModuleEffects>,
+    visiting: &mut HashSet<String>,
+) -> Option<ModuleEffects> {
+    if let Some(cached) = cache.get(name) {
+        return Some(cached.clone());
+    }
+    if !visiting.insert(name.to_string()) {
+        return None;
+    }
+    let pinned = match pins.module(name) {
+        Ok(pinned) => pinned,
+        Err(_) => {
+            visiting.remove(name);
+            return None;
+        }
+    };
+    let source = match crate::interpreter::module_source(root, pinned.as_deref(), name, span) {
+        Ok(Some(source)) => source,
+        _ => {
+            visiting.remove(name);
+            return None;
+        }
+    };
+    let ast = match crate::lexer::Lexer::tokenize(&source)
+        .ok()
+        .and_then(|tokens| crate::parser::Parser::new(tokens).parse().ok())
+    {
+        Some(ast) => ast,
+        None => {
+            visiting.remove(name);
+            return None;
+        }
+    };
+    let body = crate::parser::module_body(&ast);
+    let mut module_declared = HashSet::new();
+    let mut module_imports = Vec::new();
+    collect_effect_scope(body, &mut module_declared, &mut module_imports);
+    let imports = resolve_import_bindings(
+        &module_imports,
+        &module_declared,
+        root,
+        pins,
+        span,
+        cache,
+        visiting,
+    );
+    let collected = collect_effects_for_statements(
+        body,
+        &imports.aliases,
+        &module_declared,
+        &imports.file_modules,
+        &imports.seed_members,
+        &imports.seed_flat_callables,
+    );
+    let mut effects = ModuleEffects::default();
+    for stmt in body {
+        let key = (stmt.span.line, stmt.span.column);
+        match &stmt.statement {
+            Statement::Function { name, .. } => {
+                if collected
+                    .effectful_decl_spans
+                    .contains(&(key, name.clone()))
+                {
+                    effects.effectful_members.insert(name.clone());
+                }
+            }
+            Statement::Set { name, .. } | Statement::Constant { name, .. } => {
+                let decl = (key, name.clone());
+                if collected.callable_keys.contains(&decl) {
+                    let effectful = collected.effectful_decl_spans.contains(&decl);
+                    if effectful {
+                        effects.effectful_members.insert(name.clone());
+                    }
+                    effects.flat_callables.insert(name.clone(), effectful);
+                }
+            }
+            Statement::SetMultiple { names, .. } => {
+                for name in names {
+                    let decl = (key, name.clone());
+                    if collected.callable_keys.contains(&decl) {
+                        let effectful = collected.effectful_decl_spans.contains(&decl);
+                        if effectful {
+                            effects.effectful_members.insert(name.clone());
+                        }
+                        effects.flat_callables.insert(name.clone(), effectful);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    visiting.remove(name);
+    cache.insert(name.to_string(), effects.clone());
+    Some(effects)
+}
+
+/// Resolves the module aliases and imported-file effects for one body's
+/// `import` statements.
+fn resolve_import_bindings(
+    imports: &[(String, Option<String>)],
+    declared_modules: &HashSet<String>,
+    root: &std::path::Path,
+    pins: &mut crate::manifest::Pins,
+    span: Span,
+    cache: &mut HashMap<String, ModuleEffects>,
+    visiting: &mut HashSet<String>,
+) -> ImportResolution {
+    let mut resolution = ImportResolution {
+        aliases: HashMap::new(),
+        file_modules: HashSet::new(),
+        seed_members: Vec::new(),
+        seed_flat_callables: HashMap::new(),
+        modules: HashMap::new(),
+    };
+    for (name, alias) in imports {
+        if declared_modules.contains(name) {
+            continue;
+        }
+        if let Some(effects) = resolve_module_effects(name, root, pins, span, cache, visiting) {
+            resolution.file_modules.insert(name.clone());
+            resolution.aliases.insert(name.clone(), name.clone());
+            if let Some(alias) = alias {
+                resolution.aliases.insert(alias.clone(), name.clone());
+            }
+            for member in &effects.effectful_members {
+                resolution.seed_members.push((name.clone(), member.clone()));
+            }
+            for (binding, effectful) in &effects.flat_callables {
+                let slot = resolution
+                    .seed_flat_callables
+                    .entry(binding.clone())
+                    .or_insert(false);
+                *slot |= *effectful;
+            }
+            resolution.modules.insert(name.clone(), effects);
+        } else if stdlib::is_module(name) {
+            resolution.aliases.insert(name.clone(), name.clone());
+            if let Some(alias) = alias {
+                resolution.aliases.insert(alias.clone(), name.clone());
+            }
+        }
+    }
+    resolution
+}
+
+/// Runs the effect fixed point over one body of statements with its resolved
+/// imports seeded as external callables and module members.
+fn collect_effects_for_statements(
+    statements: &[Stmt],
     aliases: &HashMap<String, String>,
     declared_modules: &HashSet<String>,
-) -> ParallelEffectInfo {
-    let mut scan = EffectScan {
+    file_modules: &HashSet<String>,
+    seed_members: &[(String, String)],
+    seed_flat_callables: &HashMap<String, bool>,
+) -> CollectedEffects {
+    let mut collector = EffectDefCollector {
         aliases,
         declared_modules,
-        info: ParallelEffectInfo::default(),
+        file_modules,
+        function_defs: HashMap::new(),
+        method_defs: HashMap::new(),
+        object_parents: HashMap::new(),
+        callable_declarations: Vec::new(),
+        binding_scopes: vec![HashMap::new()],
     };
-    scan.scan_expr(expr);
-    scan.info
+    for (module, member) in seed_members {
+        collector
+            .method_defs
+            .entry((module.clone(), member.clone()))
+            .or_default()
+            .direct = true;
+    }
+    for (name, effectful) in seed_flat_callables {
+        collector.binding_scopes[0].insert(name.clone(), Some(ParallelEffectInfo::default()));
+        if *effectful {
+            collector
+                .function_defs
+                .entry(name.clone())
+                .or_default()
+                .direct = true;
+        }
+    }
+    collector.collect_statements(statements, None);
+
+    let function_defs = collector.function_defs;
+    let method_defs = collector.method_defs;
+    let object_parents = collector.object_parents;
+    let callable_keys = collector
+        .callable_declarations
+        .iter()
+        .map(|(key, name, _)| (*key, name.clone()))
+        .collect();
+
+    let mut effectful_functions: HashSet<String> = function_defs
+        .iter()
+        .filter_map(|(name, info)| info.direct.then_some(name.clone()))
+        .collect();
+    let mut effectful_methods: HashSet<(String, String)> = method_defs
+        .iter()
+        .filter_map(|(key, info)| info.direct.then_some(key.clone()))
+        .collect();
+    loop {
+        let mut changed = false;
+        for (name, info) in &function_defs {
+            if effectful_functions.contains(name) {
+                continue;
+            }
+            let calls_effectful = info
+                .refs
+                .iter()
+                .any(|reference| effectful_functions.contains(reference));
+            let calls_effectful_method = info.method_refs.iter().any(|(object, method)| {
+                resolved_method_effect(
+                    &method_defs,
+                    &effectful_methods,
+                    &object_parents,
+                    object,
+                    method,
+                )
+            });
+            if calls_effectful || calls_effectful_method {
+                effectful_functions.insert(name.clone());
+                changed = true;
+            }
+        }
+        for (key, info) in &method_defs {
+            if effectful_methods.contains(key) {
+                continue;
+            }
+            let calls_effectful = info
+                .refs
+                .iter()
+                .any(|reference| effectful_functions.contains(reference));
+            let calls_effectful_method = info.method_refs.iter().any(|(object, method)| {
+                resolved_method_effect(
+                    &method_defs,
+                    &effectful_methods,
+                    &object_parents,
+                    object,
+                    method,
+                )
+            });
+            if calls_effectful || calls_effectful_method {
+                effectful_methods.insert(key.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut methods = HashMap::new();
+    for (object, method) in method_defs.keys() {
+        let key = (object.clone(), method.clone());
+        let effectful = effectful_methods.contains(&key);
+        methods.insert(key, effectful);
+    }
+    let effectful_decl_spans = collector
+        .callable_declarations
+        .iter()
+        .filter(|(_, name, info)| {
+            info.direct
+                || info
+                    .refs
+                    .iter()
+                    .any(|reference| reference != name && effectful_functions.contains(reference))
+                || info.method_refs.iter().any(|(object, method)| {
+                    resolved_method_effect(
+                        &method_defs,
+                        &effectful_methods,
+                        &object_parents,
+                        object,
+                        method,
+                    )
+                })
+        })
+        .map(|(key, name, _)| (*key, name.clone()))
+        .collect();
+
+    CollectedEffects {
+        effectful_functions,
+        methods,
+        object_parents,
+        effectful_decl_spans,
+        callable_keys,
+    }
+}
+
+/// Classifies callable names, callable bindings and object methods that
+/// transitively reach an effectful standard-library call.
+///
+/// The walk is a fixed point over direct effectful calls, references to
+/// already-known effectful callables, and object method calls resolved through
+/// the `extends` chain. Plain data bindings (`set result to files.write(...)`)
+/// are not callables and never enter the effectful set merely because their
+/// initializer ran an effectful operation.
+fn collect_parallel_effects(
+    program: &Program,
+    root: &std::path::Path,
+    pins: &mut crate::manifest::Pins,
+) -> ParallelEffects {
+    let mut declared_modules = HashSet::new();
+    let mut imports = Vec::new();
+    collect_effect_scope(&program.statements, &mut declared_modules, &mut imports);
+    let mut cache = HashMap::new();
+    let mut visiting = HashSet::new();
+    let resolution = resolve_import_bindings(
+        &imports,
+        &declared_modules,
+        root,
+        pins,
+        Span::unknown(),
+        &mut cache,
+        &mut visiting,
+    );
+    let collected = collect_effects_for_statements(
+        &program.statements,
+        &resolution.aliases,
+        &declared_modules,
+        &resolution.file_modules,
+        &resolution.seed_members,
+        &resolution.seed_flat_callables,
+    );
+    let modules = resolution.modules;
+    ParallelEffects {
+        functions: collected.effectful_functions,
+        methods: collected.methods,
+        parents: collected.object_parents,
+        effectful_decl_spans: collected.effectful_decl_spans,
+        modules,
+    }
+}
+
+/// The effect classifications for one analyzed program.
+#[derive(Default)]
+struct ParallelEffects {
+    /// Named functions and callable bindings whose bodies reach an effectful
+    /// standard-library call.
+    functions: HashSet<String>,
+    /// Every declared object method mapped to whether it is effectful.
+    methods: HashMap<(String, String), bool>,
+    /// Declared object parent chain, used to resolve inherited methods.
+    parents: HashMap<String, Option<String>>,
+    /// Declaration position and bound name for effectful callable definitions.
+    effectful_decl_spans: HashSet<(StmtKey, String)>,
+    /// Effects of imported module files, keyed by canonical module name.
+    modules: HashMap<String, ModuleEffects>,
+}
+
+impl ParallelEffects {
+    /// Whether `object`'s method `method` is effectful, resolving an inherited
+    /// method through the `extends` chain unless the object overrides it.
+    fn method_is_effectful(&self, object: &str, method: &str) -> bool {
+        let mut seen = HashSet::new();
+        let mut current = Some(object.to_string());
+        while let Some(name) = current {
+            if !seen.insert(name.clone()) {
+                break;
+            }
+            if let Some(effectful) = self.methods.get(&(name.clone(), method.to_string())) {
+                return *effectful;
+            }
+            current = self.parents.get(&name).and_then(|parent| parent.clone());
+        }
+        false
+    }
+
+    /// Whether a dotted call `module.member(...)` names an effectful member of
+    /// an imported module file (or alias-resolved module).
+    fn module_member_is_effectful(&self, module: &str, member: &str) -> bool {
+        self.modules
+            .get(module)
+            .is_some_and(|effects| effects.effectful_members.contains(member))
+    }
+
+    /// Whether a qualified callable name refuses parallel work: an effectful
+    /// stdlib function, a named helper, or an imported module member.
+    fn qualified_is_effectful(&self, qualified: &str) -> bool {
+        if stdlib::is_effectful(qualified) || self.functions.contains(qualified) {
+            return true;
+        }
+        let Some((module, member)) = qualified.split_once('.') else {
+            return false;
+        };
+        self.module_member_is_effectful(module, member)
+    }
+}
+
+fn resolved_method_effect(
+    method_defs: &HashMap<(String, String), ParallelEffectInfo>,
+    effectful_methods: &HashSet<(String, String)>,
+    parents: &HashMap<String, Option<String>>,
+    object: &str,
+    method: &str,
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut current = Some(object.to_string());
+    while let Some(name) = current {
+        if !seen.insert(name.clone()) {
+            break;
+        }
+        let key = (name.clone(), method.to_string());
+        if method_defs.contains_key(&key) {
+            return effectful_methods.contains(&key);
+        }
+        current = parents.get(&name).and_then(|parent| parent.clone());
+    }
+    false
 }
 
 fn merge_effect_def(
@@ -2500,287 +3488,6 @@ fn merge_effect_def(
     info: ParallelEffectInfo,
 ) {
     defs.entry(name.to_string()).or_default().merge(info);
-}
-
-fn collect_effect_defs(
-    statements: &[Stmt],
-    aliases: &HashMap<String, String>,
-    declared_modules: &HashSet<String>,
-    defs: &mut HashMap<String, ParallelEffectInfo>,
-) {
-    for stmt in statements {
-        match &stmt.statement {
-            Statement::Function {
-                name,
-                body,
-                needs,
-                guarantees,
-                ..
-            } => {
-                let mut info = scan_effect_body(body, aliases, declared_modules);
-                for condition in needs.iter().chain(guarantees.iter()) {
-                    info.merge(scan_effect_expr(condition, aliases, declared_modules));
-                }
-                merge_effect_def(defs, name, info);
-                collect_effect_defs(body, aliases, declared_modules, defs);
-                for condition in needs.iter().chain(guarantees.iter()) {
-                    collect_effect_expr_defs(condition, aliases, declared_modules, defs);
-                }
-            }
-            Statement::Method {
-                name,
-                body,
-                needs,
-                guarantees,
-                ..
-            } => {
-                let mut info = scan_effect_body(body, aliases, declared_modules);
-                for condition in needs.iter().chain(guarantees.iter()) {
-                    info.merge(scan_effect_expr(condition, aliases, declared_modules));
-                }
-                merge_effect_def(defs, name, info);
-                collect_effect_defs(body, aliases, declared_modules, defs);
-            }
-            Statement::Set { name, value } => {
-                merge_effect_def(
-                    defs,
-                    name,
-                    scan_effect_expr(value, aliases, declared_modules),
-                );
-                collect_effect_expr_defs(value, aliases, declared_modules, defs);
-            }
-            Statement::Constant { name, value } => {
-                merge_effect_def(
-                    defs,
-                    name,
-                    scan_effect_expr(value, aliases, declared_modules),
-                );
-                collect_effect_expr_defs(value, aliases, declared_modules, defs);
-            }
-            Statement::SetMultiple { names, values } => {
-                for (index, name) in names.iter().enumerate() {
-                    if let Some(value) = values.get(index) {
-                        let info = scan_effect_expr(value, aliases, declared_modules);
-                        merge_effect_def(defs, name, info);
-                    } else {
-                        for value in values {
-                            let info = scan_effect_expr(value, aliases, declared_modules);
-                            merge_effect_def(defs, name, info);
-                        }
-                    }
-                }
-                for value in values {
-                    collect_effect_expr_defs(value, aliases, declared_modules, defs);
-                }
-            }
-            Statement::Say(expr)
-            | Statement::Print(expr)
-            | Statement::Expr(expr)
-            | Statement::Return(Some(expr))
-            | Statement::GiveBack(Some(expr))
-            | Statement::SetProperty { value: expr, .. } => {
-                collect_effect_expr_defs(expr, aliases, declared_modules, defs);
-            }
-            Statement::Send { value, channel } => {
-                collect_effect_expr_defs(value, aliases, declared_modules, defs);
-                collect_effect_expr_defs(channel, aliases, declared_modules, defs);
-            }
-            Statement::If {
-                condition,
-                then_branch,
-                else_branch,
-            } => {
-                collect_effect_expr_defs(condition, aliases, declared_modules, defs);
-                collect_effect_defs(then_branch, aliases, declared_modules, defs);
-                collect_effect_defs(else_branch, aliases, declared_modules, defs);
-            }
-            Statement::Unless { condition, body } => {
-                collect_effect_expr_defs(condition, aliases, declared_modules, defs);
-                collect_effect_defs(body, aliases, declared_modules, defs);
-            }
-            Statement::ForEach { iterable, body, .. }
-            | Statement::ParallelForEach { iterable, body, .. } => {
-                collect_effect_expr_defs(iterable, aliases, declared_modules, defs);
-                collect_effect_defs(body, aliases, declared_modules, defs);
-            }
-            Statement::ForRange {
-                start, end, step, body, ..
-            } => {
-                collect_effect_expr_defs(start, aliases, declared_modules, defs);
-                collect_effect_expr_defs(end, aliases, declared_modules, defs);
-                if let Some(step) = step {
-                    collect_effect_expr_defs(step, aliases, declared_modules, defs);
-                }
-                collect_effect_defs(body, aliases, declared_modules, defs);
-            }
-            Statement::Repeat { count, body } => {
-                collect_effect_expr_defs(count, aliases, declared_modules, defs);
-                collect_effect_defs(body, aliases, declared_modules, defs);
-            }
-            Statement::While { condition, body } => {
-                collect_effect_expr_defs(condition, aliases, declared_modules, defs);
-                collect_effect_defs(body, aliases, declared_modules, defs);
-            }
-            Statement::RepeatUntil { body, condition, .. } => {
-                collect_effect_defs(body, aliases, declared_modules, defs);
-                collect_effect_expr_defs(condition, aliases, declared_modules, defs);
-            }
-            Statement::Try {
-                body,
-                catch_body,
-                finally_body,
-                ..
-            } => {
-                collect_effect_defs(body, aliases, declared_modules, defs);
-                collect_effect_defs(catch_body, aliases, declared_modules, defs);
-                collect_effect_defs(finally_body, aliases, declared_modules, defs);
-            }
-            Statement::When {
-                value,
-                arms,
-                otherwise,
-            } => {
-                collect_effect_expr_defs(value, aliases, declared_modules, defs);
-                for arm in arms {
-                    if let Some(guard) = &arm.guard {
-                        collect_effect_expr_defs(guard, aliases, declared_modules, defs);
-                    }
-                    collect_effect_defs(&arm.body, aliases, declared_modules, defs);
-                }
-                if let Some(body) = otherwise {
-                    collect_effect_defs(body, aliases, declared_modules, defs);
-                }
-            }
-            Statement::Object { body, .. }
-            | Statement::Using { body, .. }
-            | Statement::Module { body, .. }
-            | Statement::Test { body, .. } => {
-                collect_effect_defs(body, aliases, declared_modules, defs);
-            }
-            Statement::Has { default, .. } => {
-                if let Some(expr) = default {
-                    collect_effect_expr_defs(expr, aliases, declared_modules, defs);
-                }
-            }
-            Statement::Break
-            | Statement::Skip
-            | Statement::Return(None)
-            | Statement::GiveBack(None)
-            | Statement::Import(_)
-            | Statement::Export { .. } => {}
-        }
-    }
-}
-
-fn collect_effect_expr_defs(
-    expr: &Expr,
-    aliases: &HashMap<String, String>,
-    declared_modules: &HashSet<String>,
-    defs: &mut HashMap<String, ParallelEffectInfo>,
-) {
-    match expr {
-        Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing
-        | Expr::Variable(_, _) => {}
-        Expr::Binary { left, right, .. } => {
-            collect_effect_expr_defs(left, aliases, declared_modules, defs);
-            collect_effect_expr_defs(right, aliases, declared_modules, defs);
-        }
-        Expr::Unary { expr, .. } | Expr::Property { object: expr, .. } => {
-            collect_effect_expr_defs(expr, aliases, declared_modules, defs);
-        }
-        Expr::Call { args, .. } => {
-            for arg in args {
-                collect_effect_expr_defs(arg, aliases, declared_modules, defs);
-            }
-        }
-        Expr::MethodCall { receiver, args, .. } => {
-            collect_effect_expr_defs(receiver, aliases, declared_modules, defs);
-            for arg in args {
-                collect_effect_expr_defs(arg, aliases, declared_modules, defs);
-            }
-        }
-        Expr::Index { object, index } => {
-            collect_effect_expr_defs(object, aliases, declared_modules, defs);
-            collect_effect_expr_defs(index, aliases, declared_modules, defs);
-        }
-        Expr::InterpolatedText(parts) | Expr::List(parts) => {
-            for part in parts {
-                collect_effect_expr_defs(part, aliases, declared_modules, defs);
-            }
-        }
-        Expr::Record(fields) => {
-            for (_, value) in fields {
-                collect_effect_expr_defs(value, aliases, declared_modules, defs);
-            }
-        }
-        Expr::FunctionLiteral { body, .. } => {
-            collect_effect_defs(body, aliases, declared_modules, defs);
-        }
-        Expr::Expect { actual, expected } => {
-            collect_effect_expr_defs(actual, aliases, declared_modules, defs);
-            collect_effect_expr_defs(expected, aliases, declared_modules, defs);
-        }
-        Expr::MightFail(inner) => {
-            collect_effect_expr_defs(inner, aliases, declared_modules, defs);
-        }
-        Expr::ChannelCreate { capacity } => {
-            if let Some(capacity) = capacity {
-                collect_effect_expr_defs(capacity, aliases, declared_modules, defs);
-            }
-        }
-        Expr::ChannelReceive { channel } => {
-            collect_effect_expr_defs(channel, aliases, declared_modules, defs);
-        }
-    }
-}
-
-/// Finds every named function/binding whose body transitively calls an
-/// effectful standard-library function.
-///
-/// The walk is a fixed point over direct effectful calls and references to
-/// already-known effectful definitions, so a helper that wraps `files.write`
-/// or a named callback that calls that helper is classified the same as an
-/// inline `files.write(...)`.
-fn collect_parallel_effect_names(program: &Program) -> HashSet<String> {
-    let mut declared_modules = HashSet::new();
-    let mut imports = Vec::new();
-    collect_effect_scope(&program.statements, &mut declared_modules, &mut imports);
-    let mut aliases = HashMap::new();
-    for (name, alias) in imports {
-        if stdlib::is_module(&name) && !declared_modules.contains(&name) {
-            aliases.insert(name.clone(), name.clone());
-            if let Some(alias) = alias {
-                aliases.insert(alias, name);
-            }
-        }
-    }
-    let mut defs = HashMap::new();
-    collect_effect_defs(
-        &program.statements,
-        &aliases,
-        &declared_modules,
-        &mut defs,
-    );
-    let mut effectful: HashSet<String> = defs
-        .iter()
-        .filter_map(|(name, info)| info.direct.then_some(name.clone()))
-        .collect();
-    loop {
-        let mut changed = false;
-        for (name, info) in &defs {
-            if effectful.contains(name) {
-                continue;
-            }
-            if info.refs.iter().any(|reference| effectful.contains(reference)) {
-                effectful.insert(name.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    effectful
 }
 
 /// Analyzes `program` without a program-level language check.
