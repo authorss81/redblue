@@ -6,7 +6,7 @@
 //! [`crate::runtime`] and are read from here rather than written twice.
 
 use crate::debugger::{DebugEvent, DebugHook};
-use crate::error::{Error, Result, Span};
+use crate::error::{Error, LimitKind, Result, Span};
 use crate::failure::{value_of as failure_value, FailureKind};
 use crate::lexer::Lexer;
 use crate::parser as redblue_parser;
@@ -572,6 +572,7 @@ fn run_without_a_sized_thread(
         (
             Vm::new(),
             Err(Error::Limit(
+                LimitKind::Stack,
                 format!(
                     "Cannot start the interpreter thread: a stack for {limit} calls could not be \
                      reserved, and running on a smaller one would stop the process rather than \
@@ -984,6 +985,22 @@ struct CollectionMergeState {
     accepted_steps: usize,
     remaining_steps: usize,
     first_cancelled_error: Option<Error>,
+    /// Set once a cancelled item is admitted: the ordered merge stops
+    /// delivering further chunks and admits no later output, result or steps.
+    stop_merge: bool,
+}
+
+impl CollectionMergeState {
+    /// Records the first cancellation-induced item error and stops the ordered
+    /// merge after this callback returns, matching the sequential path's
+    /// `break` so both paths expose the same admitted prefix.
+    fn record_cancellation(&mut self, error: Error) -> crate::parallel::OrderedMergeControl {
+        if self.first_cancelled_error.is_none() {
+            self.first_cancelled_error = Some(error);
+        }
+        self.stop_merge = true;
+        crate::parallel::OrderedMergeControl::Stop
+    }
 }
 
 /// Shared context for deterministic replay of an incomplete chunk.
@@ -1012,6 +1029,10 @@ enum FiberEvent {
     Finished {
         result: Result<Value>,
         snapshot: FiberSnapshot,
+        /// Whether the fiber stopped because its enclosing parallel scope was
+        /// cancelled. Thread-local cancellation markers cannot cross the fiber
+        /// thread boundary, so the worker carries the classification across.
+        cancelled: bool,
     },
 }
 
@@ -1701,6 +1722,7 @@ impl Vm {
                     }
                     self.channel_program.wake_cancelled_waiters();
                     Err(Error::Limit(
+                        LimitKind::StepBudget,
                         crate::parallel::step_budget_message(self.max_steps),
                         self.span(),
                     ))
@@ -1709,6 +1731,7 @@ impl Vm {
         }
         if self.steps >= self.max_steps {
             return Err(Error::Limit(
+                LimitKind::StepBudget,
                 crate::parallel::step_budget_message(self.max_steps),
                 self.span(),
             ));
@@ -1716,6 +1739,7 @@ impl Vm {
         if let Some(work) = self.speculative_work.as_ref() {
             if !work.charge() {
                 return Err(Error::Limit(
+                    LimitKind::StepBudget,
                     crate::parallel::step_budget_message(self.max_steps),
                     self.span(),
                 ));
@@ -1737,6 +1761,7 @@ impl Vm {
     fn charge_iteration(&mut self, loop_iterations: &mut usize, kind: &str) -> Result<()> {
         if *loop_iterations >= self.max_iterations {
             return Err(Error::Limit(
+                LimitKind::IterationLimit,
                 format!(
                     "Maximum of {} iterations reached in a '{}' loop",
                     self.max_iterations, kind
@@ -1882,6 +1907,7 @@ impl Vm {
             if self.output_full || !handle.gate.charge(handle.slot, needed) {
                 self.output_full = true;
                 return Err(Error::Limit(
+                    LimitKind::OutputLimit,
                     crate::fiber::output_limit_message(limit),
                     self.span(),
                 ));
@@ -1896,6 +1922,7 @@ impl Vm {
             limit,
         ) {
             return Err(Error::Limit(
+                LimitKind::OutputLimit,
                 crate::fiber::output_limit_message(limit),
                 self.span(),
             ));
@@ -5005,7 +5032,7 @@ impl Vm {
             || result
                 .as_ref()
                 .err()
-                .is_some_and(|error| crate::parallel::is_step_budget_error(error, state.max_steps));
+                .is_some_and(crate::parallel::is_step_budget_error);
         if step_failed {
             let unused = state.remaining_steps;
             state.remaining_steps = 0;
@@ -5031,6 +5058,7 @@ impl Vm {
             if self.output_full || self.output_bytes.saturating_add(needed) > state.limit {
                 self.output_full = true;
                 return Err(Error::Limit(
+                    LimitKind::OutputLimit,
                     crate::fiber::output_limit_message(state.limit),
                     state.span,
                 ));
@@ -5040,14 +5068,16 @@ impl Vm {
         }
         if step_failed {
             return Err(Error::Limit(
+                LimitKind::StepBudget,
                 crate::parallel::step_budget_message(state.max_steps),
                 state.span,
             ));
         }
         if let Err(error) = result {
-            if crate::parallel::is_output_limit_error(error, state.limit) {
+            if crate::parallel::is_output_limit_error(error) {
                 self.output_full = true;
                 return Err(Error::Limit(
+                    LimitKind::OutputLimit,
                     crate::fiber::output_limit_message(state.limit),
                     state.span,
                 ));
@@ -5100,6 +5130,7 @@ impl Vm {
             .map_err(|failure| failure.into_error(span))?;
         if call.items.len() > self.max_iterations {
             return Err(Error::Limit(
+                LimitKind::IterationLimit,
                 format!(
                     "Maximum of {} iterations reached in parallel.{method}",
                     self.max_iterations
@@ -5120,7 +5151,7 @@ impl Vm {
         }
         let (chunks, workers, reservation) =
             crate::parallel::plan_collection(len, &self.channel_program)
-                .map_err(|message| Error::Limit(message, span))?;
+                .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?;
         let chunk_ranges = chunks.clone();
         let chunk_count = chunk_ranges.len();
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
@@ -5158,6 +5189,7 @@ impl Vm {
             accepted_steps: 0,
             remaining_steps: remaining_step_budget,
             first_cancelled_error: None,
+            stop_merge: false,
         };
         let replay = CollectionReplayContext {
             max_steps,
@@ -5182,9 +5214,7 @@ impl Vm {
                     match outcome {
                         Ok(value) => values.push(value),
                         Err(error) if cancelled => {
-                            if state.first_cancelled_error.is_none() {
-                                state.first_cancelled_error = Some(error);
-                            }
+                            state.record_cancellation(error);
                             break 'sequential;
                         }
                         Err(error) => return Err(error),
@@ -5268,9 +5298,11 @@ impl Vm {
                         &output,
                         limit,
                     );
-                    if outcome.as_ref().err().is_some_and(|error| {
-                        crate::parallel::is_step_budget_error(error, max_steps)
-                    }) {
+                    if outcome
+                        .as_ref()
+                        .err()
+                        .is_some_and(crate::parallel::is_step_budget_error)
+                    {
                         return crate::parallel::ChunkOutcome {
                             outcomes: Vec::new(),
                             incomplete: true,
@@ -5306,6 +5338,9 @@ impl Vm {
                     incomplete,
                     output_bytes,
                 } = chunk;
+                if state.stop_merge {
+                    return Ok(crate::parallel::OrderedMergeControl::Stop);
+                }
                 if incomplete {
                     gate.release(chunk_index, output_bytes);
                     for item_index in chunk_ranges[chunk_index].clone() {
@@ -5321,10 +5356,7 @@ impl Vm {
                         match outcome {
                             Ok(value) => values.push(value),
                             Err(error) if cancelled => {
-                                if state.first_cancelled_error.is_none() {
-                                    state.first_cancelled_error = Some(error);
-                                }
-                                break;
+                                return Ok(state.record_cancellation(error));
                             }
                             Err(error) => return Err(error),
                         }
@@ -5341,16 +5373,13 @@ impl Vm {
                         match result {
                             Ok(value) => values.push(value),
                             Err(error) if cancelled => {
-                                if state.first_cancelled_error.is_none() {
-                                    state.first_cancelled_error = Some(error);
-                                }
-                                values.push(Value::Nothing());
+                                return Ok(state.record_cancellation(error));
                             }
                             Err(error) => return Err(error),
                         }
                     }
                 }
-                Ok(())
+                Ok(crate::parallel::OrderedMergeControl::Continue)
             },
         );
         drop(reservation);
@@ -5398,7 +5427,7 @@ impl Vm {
         }
         let (chunks, workers, reservation) =
             crate::parallel::plan_collection(items.len(), &self.channel_program)
-                .map_err(|message| Error::Limit(message, span))?;
+                .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?;
         let chunk_ranges = chunks.clone();
         let chunk_count = chunk_ranges.len();
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
@@ -5435,6 +5464,7 @@ impl Vm {
             accepted_steps: 0,
             remaining_steps: remaining_step_budget,
             first_cancelled_error: None,
+            stop_merge: false,
         };
         let replay = CollectionReplayContext {
             max_steps,
@@ -5465,9 +5495,7 @@ impl Vm {
                         match outcome {
                             Ok(next) => current = Some(next),
                             Err(error) if cancelled => {
-                                if state.first_cancelled_error.is_none() {
-                                    state.first_cancelled_error = Some(error);
-                                }
+                                state.record_cancellation(error);
                                 break 'sequential;
                             }
                             Err(error) => return Err(error),
@@ -5565,9 +5593,11 @@ impl Vm {
                             &output,
                             limit,
                         );
-                        if outcome.as_ref().err().is_some_and(|error| {
-                            crate::parallel::is_step_budget_error(error, max_steps)
-                        }) {
+                        if outcome
+                            .as_ref()
+                            .err()
+                            .is_some_and(crate::parallel::is_step_budget_error)
+                        {
                             return ReduceChunkOutcome {
                                 chunk: crate::parallel::ChunkOutcome {
                                     outcomes: Vec::new(),
@@ -5629,6 +5659,9 @@ impl Vm {
                     incomplete,
                     output_bytes,
                 } = chunk;
+                if state.stop_merge {
+                    return Ok(crate::parallel::OrderedMergeControl::Stop);
+                }
                 if incomplete {
                     gate.release(chunk_index, output_bytes);
                     let mut current = if chunk_ranges[chunk_index].start == 0 {
@@ -5651,11 +5684,7 @@ impl Vm {
                             match outcome {
                                 Ok(next) => current = Some(next),
                                 Err(error) if cancelled => {
-                                    if state.first_cancelled_error.is_none() {
-                                        state.first_cancelled_error = Some(error);
-                                    }
-                                    current = None;
-                                    break;
+                                    return Ok(state.record_cancellation(error));
                                 }
                                 Err(error) => return Err(error),
                             }
@@ -5678,9 +5707,7 @@ impl Vm {
                         match result {
                             Ok(_) => {}
                             Err(error) if cancelled => {
-                                if state.first_cancelled_error.is_none() {
-                                    state.first_cancelled_error = Some(error);
-                                }
+                                return Ok(state.record_cancellation(error));
                             }
                             Err(error) => return Err(error),
                         }
@@ -5689,7 +5716,7 @@ impl Vm {
                         partials.push(partial);
                     }
                 }
-                Ok(())
+                Ok(crate::parallel::OrderedMergeControl::Continue)
             },
         );
         drop(reservation);
@@ -5747,6 +5774,7 @@ impl Vm {
                 if self.output_full || self.output_bytes.saturating_add(needed) > limit {
                     self.output_full = true;
                     return Err(Error::Limit(
+                        LimitKind::OutputLimit,
                         crate::fiber::output_limit_message(limit),
                         span,
                     ));
@@ -5756,9 +5784,10 @@ impl Vm {
             }
             acc = match outcome {
                 Ok(value) => value,
-                Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
+                Err(error) if crate::parallel::is_output_limit_error(&error) => {
                     self.output_full = true;
                     return Err(Error::Limit(
+                        LimitKind::OutputLimit,
                         crate::fiber::output_limit_message(limit),
                         span,
                     ));
@@ -5803,7 +5832,7 @@ impl Vm {
         let parent_held_slot = self.holds_runnable_slot;
         let scope = program
             .begin_parallel_scope(child_count, parent_held_slot, Arc::clone(&scope_cancel))
-            .map_err(|message| Error::Limit(message, span))?;
+            .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?;
         if parent_held_slot {
             self.holds_runnable_slot = false;
         }
@@ -5908,7 +5937,7 @@ impl Vm {
             }
             match outcome {
                 Ok(value) => values.push(value),
-                Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
+                Err(error) if crate::parallel::is_output_limit_error(&error) => {
                     self.output_full = true;
                     output_limit_hit = true;
                     values.push(Value::Nothing());
@@ -5932,6 +5961,7 @@ impl Vm {
         if output_limit_hit {
             self.output_full = true;
             return Err(Error::Limit(
+                LimitKind::OutputLimit,
                 crate::fiber::output_limit_message(limit),
                 span,
             ));
@@ -6034,6 +6064,7 @@ impl Vm {
     fn merge_fiber_snapshot(&mut self, snapshot: FiberSnapshot) -> Result<()> {
         if snapshot.steps > self.max_steps {
             return Err(Error::Limit(
+                LimitKind::StepBudget,
                 crate::parallel::step_budget_message(self.max_steps),
                 self.span(),
             ));
@@ -6045,6 +6076,7 @@ impl Vm {
             if self.output_full || self.output_bytes.saturating_add(needed) > limit {
                 self.output_full = true;
                 return Err(Error::Limit(
+                    LimitKind::OutputLimit,
                     crate::fiber::output_limit_message(limit),
                     self.span(),
                 ));
@@ -6078,11 +6110,16 @@ impl Vm {
             ));
         };
         let Some(charge) = program.charge_live() else {
-            return Err(Error::Limit(crate::fiber::too_many_fibers(), self.span()));
+            return Err(Error::Limit(
+                LimitKind::Fiber,
+                crate::fiber::too_many_fibers(),
+                self.span(),
+            ));
         };
         let call_args = args[1..].to_vec();
         let Some(id) = program.next_id() else {
             return Err(Error::Limit(
+                LimitKind::Fiber,
                 crate::fiber::fiber_id_exhausted(),
                 self.span(),
             ));
@@ -6226,11 +6263,20 @@ impl Vm {
                     }
                 }
             }
-            Ok(FiberEvent::Finished { result, snapshot }) => {
+            Ok(FiberEvent::Finished {
+                result,
+                snapshot,
+                cancelled,
+            }) => {
                 let merged = self.merge_fiber_snapshot(snapshot);
                 program.remember_finished(id);
                 merged?;
-                result.map_err(|error| crate::fiber::with_span(error, self.span()))
+                result.map_err(|error| {
+                    if cancelled {
+                        crate::channel::record_cancellation(&error);
+                    }
+                    crate::fiber::with_span(error, self.span())
+                })
             }
             Err(_) => {
                 program.remember_finished(id);
@@ -6272,6 +6318,7 @@ impl Vm {
         }
         if self.call_depth >= self.max_call_depth {
             return Err(Error::Limit(
+                LimitKind::CallDepth,
                 format!(
                     "Maximum call depth of {} reached while calling '{}'",
                     self.max_call_depth, name
@@ -6472,8 +6519,13 @@ fn run_fiber_worker(
         receiver: command_receiver,
     });
     let result = vm.call_user_function(&function.name, &function, &args);
+    let cancelled = crate::channel::take_cancellation(&result);
     let snapshot = vm.fiber_event_snapshot();
-    let _ = event_sender.send(FiberEvent::Finished { result, snapshot });
+    let _ = event_sender.send(FiberEvent::Finished {
+        result,
+        snapshot,
+        cancelled,
+    });
 }
 
 impl Default for Vm {
@@ -7081,7 +7133,7 @@ classify({})
             "unexpected budget error: {error}"
         );
         assert!(
-            matches!(error, Error::Limit(_, _)),
+            matches!(error, Error::Limit(..)),
             "step budget exhaustion must be a Limit error"
         );
         assert_eq!(
@@ -7139,13 +7191,129 @@ end
             "the live-worker cap must be a clean Limit error, got: {message}"
         );
         assert!(
-            matches!(error, Error::Limit(_, _)),
+            matches!(error, Error::Limit(..)),
             "the live-worker cap must use the Limit failure kind"
         );
         assert_eq!(
             vm.channel_program.debug_counts().2,
             cap,
             "a refused scope must not consume live-worker slots"
+        );
+    }
+
+    #[test]
+    fn edge_parallel_cancelled_merge_steps_match_sequential_and_parallel_paths() {
+        let source = r#"set started to channel.create()
+set waiting to channel.create()
+set waiter to to ()
+  channel.send(started, 1)
+  give back channel.receive(waiting)
+end
+to collection_child()
+  set f to fiber.spawn(waiter)
+  set out to parallel.map([1, 2, 3, 4], to (x)
+    say "item " + to_text(x)
+    give back fiber.resume(f)
+  end)
+  say "after map"
+  give back "done"
+end
+to failing()
+  channel.receive(started)
+  give back 1 / 0
+end
+try
+  parallel.run([collection_child, failing])
+catch error
+  say "caught"
+end
+"#;
+        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+        let program = crate::parser::parse(tokens).expect("source parses");
+
+        let mut parallel = Vm::new();
+        let parallel_outcome = parallel.run_quietly(&program);
+        let parallel_output = parallel.take_output();
+
+        let mut sequential = Vm::new();
+        sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
+        let sequential_outcome = sequential.run_quietly(&program);
+        let sequential_output = sequential.take_output();
+
+        assert_eq!(
+            parallel_outcome.is_ok(),
+            sequential_outcome.is_ok(),
+            "both the parallel and forced-sequential collection paths must finish the same way"
+        );
+        assert_eq!(
+            parallel_output, sequential_output,
+            "both merge paths must admit the same output prefix before stopping"
+        );
+        assert_eq!(
+            sequential_output,
+            vec!["item 1".to_string(), "caught".to_string()]
+        );
+        assert_eq!(
+            parallel.steps, sequential.steps,
+            "both merge paths must charge the same steps through the cancelled item"
+        );
+    }
+
+    #[test]
+    fn edge_parallel_cancelled_reduce_stops_ordered_merge() {
+        let source = r#"set started to channel.create()
+set waiting to channel.create()
+set waiter to to ()
+  channel.send(started, 1)
+  give back channel.receive(waiting)
+end
+to collection_child()
+  set f to fiber.spawn(waiter)
+  set out to parallel.reduce([1, 2, 3, 4], to (acc, x)
+    say "item " + to_text(x)
+    give back fiber.resume(f) + acc
+  end, 0)
+  say "after reduce"
+  give back "done"
+end
+to failing()
+  channel.receive(started)
+  give back 1 / 0
+end
+try
+  parallel.run([collection_child, failing])
+catch error
+  say "caught"
+end
+"#;
+        let tokens = crate::lexer::Lexer::tokenize(source).expect("source lexes");
+        let program = crate::parser::parse(tokens).expect("source parses");
+
+        let mut parallel = Vm::new();
+        let parallel_outcome = parallel.run_quietly(&program);
+        let parallel_output = parallel.take_output();
+
+        let mut sequential = Vm::new();
+        sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
+        let sequential_outcome = sequential.run_quietly(&program);
+        let sequential_output = sequential.take_output();
+
+        assert_eq!(
+            parallel_outcome.is_ok(),
+            sequential_outcome.is_ok(),
+            "both reduce paths must finish the same way"
+        );
+        assert_eq!(
+            parallel_output, sequential_output,
+            "both reduce merge paths must admit the same output prefix before stopping"
+        );
+        assert_eq!(
+            sequential_output,
+            vec!["item 1".to_string(), "caught".to_string()]
+        );
+        assert_eq!(
+            parallel.steps, sequential.steps,
+            "both reduce merge paths must charge the same steps through the cancelled item"
         );
     }
 }

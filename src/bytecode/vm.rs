@@ -50,7 +50,7 @@ use crate::bytecode::sra::{self, SraAction, SraCandidate, SraPlan, DISCARD_FIELD
 use crate::bytecode::{
     END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, STATEMENT_MARKER,
 };
-use crate::error::{Error, Result, Span};
+use crate::error::{Error, LimitKind, Result, Span};
 use crate::failure::{value_of as failure_value, FailureKind};
 use crate::interpreter::{
     qualified_member, CallContext, DeclaredModule, ObjectType as WalkerObjectType,
@@ -1385,6 +1385,22 @@ struct BytecodeCollectionMergeState {
     accepted_steps: usize,
     remaining_steps: usize,
     first_cancelled_error: Option<Error>,
+    /// Set once a cancelled item is admitted: the ordered merge stops
+    /// delivering further chunks and admits no later output, result or steps.
+    stop_merge: bool,
+}
+
+impl BytecodeCollectionMergeState {
+    /// Records the first cancellation-induced item error and stops the ordered
+    /// merge after this callback returns, matching the sequential path's
+    /// `break` so both paths expose the same admitted prefix.
+    fn record_cancellation(&mut self, error: Error) -> crate::parallel::OrderedMergeControl {
+        if self.first_cancelled_error.is_none() {
+            self.first_cancelled_error = Some(error);
+        }
+        self.stop_merge = true;
+        crate::parallel::OrderedMergeControl::Stop
+    }
 }
 
 /// Shared context for deterministic replay of an incomplete bytecode chunk.
@@ -2019,7 +2035,11 @@ impl BytecodeVm {
 
     fn output_limit_error(&self) -> Error {
         let limit = crate::wasm::MAX_OUTPUT_BYTES;
-        Error::Limit(crate::fiber::output_limit_message(limit), self.span())
+        Error::Limit(
+            LimitKind::OutputLimit,
+            crate::fiber::output_limit_message(limit),
+            self.span(),
+        )
     }
 
     /// Checks that every line captured by native OSR output can be charged to
@@ -2254,6 +2274,7 @@ impl BytecodeVm {
                     }
                     self.channel_program.wake_cancelled_waiters();
                     Err(Error::Limit(
+                        LimitKind::StepBudget,
                         crate::parallel::step_budget_message(self.max_steps),
                         self.span(),
                     ))
@@ -2262,6 +2283,7 @@ impl BytecodeVm {
         }
         if self.steps >= self.max_steps {
             return Err(Error::Limit(
+                LimitKind::StepBudget,
                 crate::parallel::step_budget_message(self.max_steps),
                 self.span(),
             ));
@@ -2269,6 +2291,7 @@ impl BytecodeVm {
         if let Some(work) = self.speculative_work.as_ref() {
             if !work.charge() {
                 return Err(Error::Limit(
+                    LimitKind::StepBudget,
                     crate::parallel::step_budget_message(self.max_steps),
                     self.span(),
                 ));
@@ -2312,6 +2335,7 @@ impl BytecodeVm {
         };
         if entry.iterations >= self.max_iterations {
             return Err(Error::Limit(
+                LimitKind::IterationLimit,
                 format!(
                     "Maximum of {} iterations reached in a '{}' loop",
                     self.max_iterations, entry.kind
@@ -4053,6 +4077,7 @@ impl BytecodeVm {
                         called_as,
                         span,
                     }) => Error::Limit(
+                        LimitKind::CallDepth,
                         format!(
                             "Maximum call depth of {limit} reached while calling '{called_as}'"
                         ),
@@ -5687,7 +5712,7 @@ impl BytecodeVm {
             || result
                 .as_ref()
                 .err()
-                .is_some_and(|error| crate::parallel::is_step_budget_error(error, state.max_steps));
+                .is_some_and(crate::parallel::is_step_budget_error);
         if step_failed {
             let unused = state.remaining_steps;
             state.remaining_steps = 0;
@@ -5713,6 +5738,7 @@ impl BytecodeVm {
             if self.output_full || self.output_bytes.saturating_add(needed) > state.limit {
                 self.output_full = true;
                 return Err(Error::Limit(
+                    LimitKind::OutputLimit,
                     crate::fiber::output_limit_message(state.limit),
                     state.span,
                 ));
@@ -5722,14 +5748,16 @@ impl BytecodeVm {
         }
         if step_failed {
             return Err(Error::Limit(
+                LimitKind::StepBudget,
                 crate::parallel::step_budget_message(state.max_steps),
                 state.span,
             ));
         }
         if let Err(error) = result {
-            if crate::parallel::is_output_limit_error(error, state.limit) {
+            if crate::parallel::is_output_limit_error(error) {
                 self.output_full = true;
                 return Err(Error::Limit(
+                    LimitKind::OutputLimit,
                     crate::fiber::output_limit_message(state.limit),
                     state.span,
                 ));
@@ -5777,6 +5805,7 @@ impl BytecodeVm {
             .map_err(|failure| failure.into_error(span))?;
         if call.items.len() > self.max_iterations {
             return Err(Error::Limit(
+                LimitKind::IterationLimit,
                 format!(
                     "Maximum of {} iterations reached in parallel.{method}",
                     self.max_iterations
@@ -5797,7 +5826,7 @@ impl BytecodeVm {
         }
         let (chunks, workers, reservation) =
             crate::parallel::plan_collection(len, &self.channel_program)
-                .map_err(|message| Error::Limit(message, span))?;
+                .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?;
         let chunk_ranges = chunks.clone();
         let chunk_count = chunk_ranges.len();
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
@@ -5835,6 +5864,7 @@ impl BytecodeVm {
             accepted_steps: 0,
             remaining_steps: remaining_step_budget,
             first_cancelled_error: None,
+            stop_merge: false,
         };
         let replay = BytecodeCollectionReplayContext {
             max_steps,
@@ -5862,9 +5892,7 @@ impl BytecodeVm {
                     match outcome {
                         Ok(value) => values.push(value),
                         Err(error) if cancelled => {
-                            if state.first_cancelled_error.is_none() {
-                                state.first_cancelled_error = Some(error);
-                            }
+                            state.record_cancellation(error);
                             break 'sequential;
                         }
                         Err(error) => return Err(error),
@@ -5948,9 +5976,11 @@ impl BytecodeVm {
                         &output,
                         limit,
                     );
-                    if outcome.as_ref().err().is_some_and(|error| {
-                        crate::parallel::is_step_budget_error(error, max_steps)
-                    }) {
+                    if outcome
+                        .as_ref()
+                        .err()
+                        .is_some_and(crate::parallel::is_step_budget_error)
+                    {
                         return crate::parallel::ChunkOutcome {
                             outcomes: Vec::new(),
                             incomplete: true,
@@ -5986,6 +6016,9 @@ impl BytecodeVm {
                     incomplete,
                     output_bytes,
                 } = chunk;
+                if state.stop_merge {
+                    return Ok(crate::parallel::OrderedMergeControl::Stop);
+                }
                 if incomplete {
                     gate.release(chunk_index, output_bytes);
                     for item_index in chunk_ranges[chunk_index].clone() {
@@ -6004,10 +6037,7 @@ impl BytecodeVm {
                         match outcome {
                             Ok(value) => values.push(value),
                             Err(error) if cancelled => {
-                                if state.first_cancelled_error.is_none() {
-                                    state.first_cancelled_error = Some(error);
-                                }
-                                break;
+                                return Ok(state.record_cancellation(error));
                             }
                             Err(error) => return Err(error),
                         }
@@ -6024,16 +6054,13 @@ impl BytecodeVm {
                         match result {
                             Ok(value) => values.push(value),
                             Err(error) if cancelled => {
-                                if state.first_cancelled_error.is_none() {
-                                    state.first_cancelled_error = Some(error);
-                                }
-                                values.push(Value::Nothing());
+                                return Ok(state.record_cancellation(error));
                             }
                             Err(error) => return Err(error),
                         }
                     }
                 }
-                Ok(())
+                Ok(crate::parallel::OrderedMergeControl::Continue)
             },
         );
         drop(reservation);
@@ -6077,7 +6104,7 @@ impl BytecodeVm {
         }
         let (chunks, workers, reservation) =
             crate::parallel::plan_collection(items.len(), &self.channel_program)
-                .map_err(|message| Error::Limit(message, span))?;
+                .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?;
         let chunk_ranges = chunks.clone();
         let chunk_count = chunk_ranges.len();
         let scope_cancel = crate::channel::CancelToken::child_of(self.cancel_token.clone());
@@ -6114,6 +6141,7 @@ impl BytecodeVm {
             accepted_steps: 0,
             remaining_steps: remaining_step_budget,
             first_cancelled_error: None,
+            stop_merge: false,
         };
         let replay = BytecodeCollectionReplayContext {
             max_steps,
@@ -6147,9 +6175,7 @@ impl BytecodeVm {
                         match outcome {
                             Ok(next) => current = Some(next),
                             Err(error) if cancelled => {
-                                if state.first_cancelled_error.is_none() {
-                                    state.first_cancelled_error = Some(error);
-                                }
+                                state.record_cancellation(error);
                                 break 'sequential;
                             }
                             Err(error) => return Err(error),
@@ -6249,9 +6275,11 @@ impl BytecodeVm {
                             &output,
                             limit,
                         );
-                        if outcome.as_ref().err().is_some_and(|error| {
-                            crate::parallel::is_step_budget_error(error, max_steps)
-                        }) {
+                        if outcome
+                            .as_ref()
+                            .err()
+                            .is_some_and(crate::parallel::is_step_budget_error)
+                        {
                             return BytecodeReduceChunkOutcome {
                                 chunk: crate::parallel::ChunkOutcome {
                                     outcomes: Vec::new(),
@@ -6313,6 +6341,9 @@ impl BytecodeVm {
                     incomplete,
                     output_bytes,
                 } = chunk;
+                if state.stop_merge {
+                    return Ok(crate::parallel::OrderedMergeControl::Stop);
+                }
                 if incomplete {
                     gate.release(chunk_index, output_bytes);
                     let mut current = if chunk_ranges[chunk_index].start == 0 {
@@ -6337,10 +6368,7 @@ impl BytecodeVm {
                             match outcome {
                                 Ok(next) => current = Some(next),
                                 Err(error) if cancelled => {
-                                    if state.first_cancelled_error.is_none() {
-                                        state.first_cancelled_error = Some(error);
-                                    }
-                                    break;
+                                    return Ok(state.record_cancellation(error));
                                 }
                                 Err(error) => return Err(error),
                             }
@@ -6363,9 +6391,7 @@ impl BytecodeVm {
                         match result {
                             Ok(_) => {}
                             Err(error) if cancelled => {
-                                if state.first_cancelled_error.is_none() {
-                                    state.first_cancelled_error = Some(error);
-                                }
+                                return Ok(state.record_cancellation(error));
                             }
                             Err(error) => return Err(error),
                         }
@@ -6374,7 +6400,7 @@ impl BytecodeVm {
                         partials.push(partial);
                     }
                 }
-                Ok(())
+                Ok(crate::parallel::OrderedMergeControl::Continue)
             },
         );
         drop(reservation);
@@ -6433,6 +6459,7 @@ impl BytecodeVm {
                 if self.output_full || self.output_bytes.saturating_add(needed) > limit {
                     self.output_full = true;
                     return Err(Error::Limit(
+                        LimitKind::OutputLimit,
                         crate::fiber::output_limit_message(limit),
                         span,
                     ));
@@ -6442,9 +6469,10 @@ impl BytecodeVm {
             }
             acc = match outcome {
                 Ok(value) => value,
-                Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
+                Err(error) if crate::parallel::is_output_limit_error(&error) => {
                     self.output_full = true;
                     return Err(Error::Limit(
+                        LimitKind::OutputLimit,
                         crate::fiber::output_limit_message(limit),
                         span,
                     ));
@@ -6488,7 +6516,7 @@ impl BytecodeVm {
         let parent_held_slot = self.holds_runnable_slot;
         let scope = program
             .begin_parallel_scope(child_count, parent_held_slot, Arc::clone(&scope_cancel))
-            .map_err(|message| Error::Limit(message, span))?;
+            .map_err(|message| Error::Limit(LimitKind::ParallelWorkers, message, span))?;
         if parent_held_slot {
             self.holds_runnable_slot = false;
         }
@@ -6600,7 +6628,7 @@ impl BytecodeVm {
             }
             match outcome {
                 Ok(value) => values.push(value),
-                Err(error) if crate::parallel::is_output_limit_error(&error, limit) => {
+                Err(error) if crate::parallel::is_output_limit_error(&error) => {
                     self.output_full = true;
                     output_limit_hit = true;
                     values.push(Value::Nothing());
@@ -6624,6 +6652,7 @@ impl BytecodeVm {
         if output_limit_hit {
             self.output_full = true;
             return Err(Error::Limit(
+                LimitKind::OutputLimit,
                 crate::fiber::output_limit_message(limit),
                 span,
             ));
@@ -6740,6 +6769,7 @@ impl BytecodeVm {
         } = snapshot;
         if steps > self.max_steps {
             return Err(Error::Limit(
+                LimitKind::StepBudget,
                 crate::parallel::step_budget_message(self.max_steps),
                 self.span(),
             ));
@@ -6788,11 +6818,16 @@ impl BytecodeVm {
             ));
         };
         let Some(charge) = program.charge_live() else {
-            return Err(Error::Limit(crate::fiber::too_many_fibers(), self.span()));
+            return Err(Error::Limit(
+                LimitKind::Fiber,
+                crate::fiber::too_many_fibers(),
+                self.span(),
+            ));
         };
         let call_args = args[1..].to_vec();
         let Some(id) = program.next_id() else {
             return Err(Error::Limit(
+                LimitKind::Fiber,
                 crate::fiber::fiber_id_exhausted(),
                 self.span(),
             ));
@@ -7611,6 +7646,7 @@ impl BytecodeVm {
         };
         if self.call_depth >= self.max_call_depth {
             return Err(Error::Limit(
+                LimitKind::CallDepth,
                 format!(
                     "Maximum call depth of {} reached while calling '{}'",
                     self.max_call_depth, called_as
@@ -9482,7 +9518,7 @@ mod explicit_limits_tests {
             "unexpected budget error: {error}"
         );
         assert!(
-            matches!(error, Error::Limit(_, _)),
+            matches!(error, Error::Limit(..)),
             "step budget exhaustion must be a Limit error"
         );
         assert_eq!(
@@ -9540,13 +9576,131 @@ end
             "the live-worker cap must be a clean Limit error, got: {message}"
         );
         assert!(
-            matches!(error, Error::Limit(_, _)),
+            matches!(error, Error::Limit(..)),
             "the live-worker cap must use the Limit failure kind"
         );
         assert_eq!(
             vm.channel_program.debug_counts().2,
             cap,
             "a refused scope must not consume live-worker slots"
+        );
+    }
+
+    #[test]
+    fn edge_parallel_cancelled_merge_steps_match_sequential_and_parallel_paths_bytecode() {
+        let source = r#"set started to channel.create()
+set waiting to channel.create()
+set waiter to to ()
+  channel.send(started, 1)
+  give back channel.receive(waiting)
+end
+to collection_child()
+  set f to fiber.spawn(waiter)
+  set out to parallel.map([1, 2, 3, 4], to (x)
+    say "item " + to_text(x)
+    give back fiber.resume(f)
+  end)
+  say "after map"
+  give back "done"
+end
+to failing()
+  channel.receive(started)
+  give back 1 / 0
+end
+try
+  parallel.run([collection_child, failing])
+catch error
+  say "caught"
+end
+"#;
+        let chunk = crate::bytecode::compile_source(source).expect("source compiles");
+
+        let mut parallel = BytecodeVm::new();
+        parallel.set_echo(false);
+        let parallel_outcome = parallel.run(&chunk);
+        let parallel_output = parallel.take_output();
+
+        let mut sequential = BytecodeVm::new();
+        sequential.set_echo(false);
+        sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
+        let sequential_outcome = sequential.run(&chunk);
+        let sequential_output = sequential.take_output();
+
+        assert_eq!(
+            parallel_outcome.is_ok(),
+            sequential_outcome.is_ok(),
+            "both bytecode collection paths must finish the same way"
+        );
+        assert_eq!(
+            parallel_output, sequential_output,
+            "both bytecode merge paths must admit the same output prefix before stopping"
+        );
+        assert_eq!(
+            sequential_output,
+            vec!["item 1".to_string(), "caught".to_string()]
+        );
+        assert_eq!(
+            parallel.steps, sequential.steps,
+            "both bytecode merge paths must charge the same steps through the cancelled item"
+        );
+    }
+
+    #[test]
+    fn edge_parallel_cancelled_reduce_stops_ordered_merge_bytecode() {
+        let source = r#"set started to channel.create()
+set waiting to channel.create()
+set waiter to to ()
+  channel.send(started, 1)
+  give back channel.receive(waiting)
+end
+to collection_child()
+  set f to fiber.spawn(waiter)
+  set out to parallel.reduce([1, 2, 3, 4], to (acc, x)
+    say "item " + to_text(x)
+    give back fiber.resume(f) + acc
+  end, 0)
+  say "after reduce"
+  give back "done"
+end
+to failing()
+  channel.receive(started)
+  give back 1 / 0
+end
+try
+  parallel.run([collection_child, failing])
+catch error
+  say "caught"
+end
+"#;
+        let chunk = crate::bytecode::compile_source(source).expect("source compiles");
+
+        let mut parallel = BytecodeVm::new();
+        parallel.set_echo(false);
+        let parallel_outcome = parallel.run(&chunk);
+        let parallel_output = parallel.take_output();
+
+        let mut sequential = BytecodeVm::new();
+        sequential.set_echo(false);
+        sequential.collection_work = Some(crate::parallel::CollectionWorkBudget::new(0));
+        let sequential_outcome = sequential.run(&chunk);
+        let sequential_output = sequential.take_output();
+
+        assert_eq!(
+            parallel_outcome.is_ok(),
+            sequential_outcome.is_ok(),
+            "both bytecode reduce paths must finish the same way"
+        );
+        assert_eq!(
+            parallel_output, sequential_output,
+            "both bytecode reduce merge paths must admit the same output prefix before stopping"
+        );
+        assert_eq!(
+            sequential_output,
+            vec!["item 1".to_string(), "caught".to_string()]
+        );
+        assert_eq!(
+            parallel.steps, sequential.steps,
+            "both bytecode reduce merge paths must charge the same steps through the cancelled item"
         );
     }
 }

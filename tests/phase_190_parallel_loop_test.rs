@@ -1963,3 +1963,249 @@ end
     redblue::analyzer::analyze_in(&pure_program, &root)
         .expect("pure imported flat callables and data bindings must stay allowed");
 }
+
+#[test]
+fn edge_parallel_cancelled_item_stops_ordered_merge() {
+    // The collection's single shared fiber parks on `channel.receive`; a
+    // sibling in the enclosing `parallel.run` fails after the handshake,
+    // cancelling the scope token the fiber inherited. The first item therefore
+    // ends with a cancellation error, and the ordered merge must stop there:
+    // later chunks must not contribute output, results or admitted steps.
+    let source = r#"
+set started to channel.create()
+set waiting to channel.create()
+set waiter to to ()
+  channel.send(started, 1)
+  give back channel.receive(waiting)
+end
+to collection_child()
+  set f to fiber.spawn(waiter)
+  set out to parallel.map([1, 2, 3, 4], to (x)
+    say "item " + to_text(x)
+    give back fiber.resume(f)
+  end)
+  say "after map"
+  give back "done"
+end
+to failing()
+  channel.receive(started)
+  give back 1 / 0
+end
+try
+  parallel.run([collection_child, failing])
+catch error
+  say "caught"
+end
+"#;
+    let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(source);
+    walked.expect("the outer try catches the cancelled collection's failure");
+    vmmed.expect("the bytecode outer try catches the cancelled collection's failure");
+    assert_eq!(
+        walked_output, vmmed_output,
+        "both engines must stop the ordered merge at the cancelled item"
+    );
+    assert_eq!(
+        walked_output,
+        vec!["item 1".to_string(), "caught".to_string()],
+        "only the cancelled item's admitted prefix and the caught marker may print"
+    );
+}
+
+#[test]
+fn edge_parallel_cancellation_stops_ordered_merge() {
+    // 70 items span multiple chunks (the partition caps at 64 chunks), so the
+    // cancelled first item lives in chunk 0 while later chunks hold the rest.
+    // A sibling in the enclosing `parallel.run` cancels the scope while the
+    // multi-chunk map is in flight. The ordered merge must stop at the
+    // cancelled item, expose only its admitted output prefix, and return the
+    // cancellation error to the caller on both engines.
+    let items: Vec<String> = (1..=70).map(|number| number.to_string()).collect();
+    let source = format!(
+        r#"
+set started to channel.create()
+set waiting to channel.create()
+set waiter to to ()
+  channel.send(started, 1)
+  give back channel.receive(waiting)
+end
+to collection_child()
+  set f to fiber.spawn(waiter)
+  try
+    set out to parallel.map([{items}], to (x)
+      say "item " + to_text(x)
+      if x is 1 then
+        give back fiber.resume(f)
+      end
+      give back x
+    end)
+  catch error of Runtime problem
+    say "map error: " + problem.message
+    give back "stopped"
+  end
+  give back "finished"
+end
+to failing()
+  channel.receive(started)
+  give back 1 / 0
+end
+try
+  parallel.run([collection_child, failing])
+catch error of Runtime problem
+  say "outer error: " + problem.message
+end
+"#,
+        items = items.join(", ")
+    );
+    let ((walked, walked_output), (vmmed, vmmed_output)) = both_outcome(&source);
+    walked.expect("the outer try catches the cancelled collection's failure");
+    vmmed.expect("the bytecode outer try catches the cancelled collection's failure");
+    assert_eq!(
+        walked_output, vmmed_output,
+        "both engines must stop the multi-chunk ordered merge at the cancelled item"
+    );
+    assert_eq!(
+        walked_output,
+        vec![
+            "item 1".to_string(),
+            "map error: channel.receive: cancelled because another task failed".to_string(),
+            "outer error: Division by zero".to_string(),
+        ],
+        "only the cancelled item's admitted prefix, its cancellation error, and the outer failure may print"
+    );
+}
+
+#[test]
+fn edge_parallel_aliasing_effectful_callable_is_not_itself_refused() {
+    let alias_only = r#"
+to helper(x)
+    files.write("/tmp/unused-phase190-alias", to_text(x))
+    give back x
+end
+parallel for each x in [1, 2]
+    set f to helper
+    say to_text(x)
+end
+"#;
+    let program = parse(alias_only).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program)
+        .expect("aliasing an effectful callable without calling it must be allowed");
+    assert_eq!(both_output(alias_only), vec!["1", "2"]);
+
+    let alias_called = r#"
+to helper(x)
+    files.write("/tmp/unused-phase190-alias", to_text(x))
+    give back x
+end
+parallel for each x in [1, 2]
+    set f to helper
+    say to_text(f(x))
+end
+"#;
+    let program = parse(alias_called).expect("source should parse before analysis");
+    let error = redblue::analyzer::analyze(&program)
+        .expect_err("calling an alias of an effectful callable must be refused");
+    assert!(
+        error.to_string().contains("effectful function 'f'"),
+        "the analyzer must name the effectful alias when it is called, got: {error}"
+    );
+}
+
+#[test]
+fn edge_parallel_effectful_callable_passed_to_user_helper_is_refused() {
+    let direct = r#"
+to apply(f, x)
+    give back f(x)
+end
+to helper(x)
+    files.write("/tmp/unused-phase190-helper-escape", to_text(x))
+    give back x
+end
+parallel for each x in [1, 2]
+    say to_text(apply(helper, x))
+end
+"#;
+    let callback_nested = r#"
+to apply(f, x)
+    give back f(x)
+end
+to helper(x)
+    files.write("/tmp/unused-phase190-helper-escape", to_text(x))
+    give back x
+end
+set values to parallel.map([1, 2], to (x)
+    give back apply(helper, x)
+end)
+"#;
+    let method = r#"
+object runner
+    to can apply(f, x)
+        give back f(x)
+    end
+end
+to helper(x)
+    files.write("/tmp/unused-phase190-helper-escape", to_text(x))
+    give back x
+end
+parallel for each x in [1, 2]
+    say to_text(runner.apply(helper, x))
+end
+"#;
+    for (label, source) in [
+        ("direct helper call", direct),
+        ("nested map callback", callback_nested),
+        ("object method call", method),
+    ] {
+        let program = parse(source).expect("case should parse before analysis");
+        let error = redblue::analyzer::analyze(&program)
+            .map_err(|error| error.to_string())
+            .expect_err("an effectful callable passed to a user helper must be refused");
+        assert!(
+            error.contains("effectful function 'helper'"),
+            "{label}: the analyzer must name the escaped effectful callable, got: {error}"
+        );
+    }
+
+    let pure_alias = r#"
+to apply(f, x)
+    give back f(x)
+end
+to double(x)
+    give back x + x
+end
+parallel for each x in [1, 2]
+    set local to double
+    say to_text(apply(local, x))
+end
+"#;
+    let program = parse(pure_alias).expect("pure alias source should parse");
+    redblue::analyzer::analyze(&program)
+        .expect("a tracked pure local alias passed to a helper must stay allowed");
+    assert_eq!(both_output(pure_alias), vec!["2", "4"]);
+}
+
+#[test]
+fn edge_parallel_forward_pure_helper_not_tainted_by_effectful_module_namesake() {
+    let source = r#"
+module Noise
+    to double(x)
+        files.write("/tmp/unused-phase190-namesake", to_text(x))
+        give back x
+    end
+    export all
+end
+to caller()
+    parallel for each x in [1, 2]
+        say to_text(double(x))
+    end
+end
+set double to to (x)
+    give back x + x
+end
+caller()
+"#;
+    let program = parse(source).expect("source should parse before analysis");
+    redblue::analyzer::analyze(&program).expect(
+        "a forward pure helper must not inherit the effect of a same-named function in another module",
+    );
+    assert_eq!(both_output(source), vec!["2", "4"]);
+}

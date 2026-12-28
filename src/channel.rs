@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use crate::error::{Error, Span};
+use crate::error::{Error, LimitKind, Span};
 use crate::value::{Fields, Value, ValueKind};
 
 /// The module name that spells the channel primitives.
@@ -149,7 +149,7 @@ impl ChannelFailure {
     pub(crate) fn into_error(self, span: Span) -> Error {
         match self {
             ChannelFailure::Runtime(message) => Error::Runtime(message, span),
-            ChannelFailure::Limit(message) => Error::Limit(message, span),
+            ChannelFailure::Limit(message) => Error::Limit(LimitKind::Channel, message, span),
             ChannelFailure::Cancelled(message) => {
                 PENDING_CANCELLATIONS.with(|pending| pending.borrow_mut().push(message.clone()));
                 Error::Runtime(message, span)

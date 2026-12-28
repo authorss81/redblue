@@ -556,9 +556,9 @@ through a transitively effectful named function or callable binding) or an
 effectful object method (`Type.method(...)` or `this.method(...)`), because a
 collection worker may be speculatively executed and replayed at the ordered
 merge. Name resolution follows ordinary scopes, so a loop binder, parameter or
-plain local variable that shadows an effectful helper name is not refused; only
-a reference to an effectful callable is. A callable binding whose value is a
-function literal inherits the purity of that literal's body.
+plain local variable that shadows an effectful helper name is not refused.
+Reading or aliasing a callable is not a call; invoking it or passing it as a
+callback is refused. Forward helpers resolve locally; literal bindings inherit literal purity; aliasing into an unnamed value is the caller's responsibility.
 
 Every iteration runs on an isolated copy of the surrounding VM, and per-item
 output, mapped values and the first worker failure are merged in item order

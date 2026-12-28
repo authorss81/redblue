@@ -95,7 +95,7 @@ fn runtime_message(source: &str) -> String {
 #[track_caller]
 fn limit_message(source: &str) -> String {
     match eval_err(source) {
-        Error::Limit(message, _) => {
+        Error::Limit(_, message, _) => {
             assert!(
                 error_is_resource_limit(source),
                 "`{}` stopped at the call-depth guard without answering is_resource_limit()",

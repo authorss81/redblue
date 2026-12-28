@@ -197,6 +197,12 @@ pub struct Analyzer {
     /// `scopes`. Resolving through the scopes lets a loop binder, parameter or
     /// plain variable shadow an effectful helper of the same name.
     effectful_callable_scopes: Vec<HashSet<String>>,
+    /// Effectful callable declarations written later in each enclosing body,
+    /// innermost last. A forward reference to a helper declared below the
+    /// current statement resolves here instead of through a program-wide name
+    /// set, so an unrelated effectful function of the same spelling in another
+    /// module cannot turn a pure forward call into an effectful one.
+    forward_effectful_callables: Vec<HashSet<String>>,
 }
 
 /// A statement's position, which is what an annotation is keyed by.
@@ -269,6 +275,7 @@ impl Analyzer {
             import_aliases: vec![HashMap::new()],
             parallel_effects: ParallelEffects::default(),
             effectful_callable_scopes: vec![HashSet::new()],
+            forward_effectful_callables: Vec::new(),
         }
     }
 
@@ -311,12 +318,15 @@ impl Analyzer {
         );
         self.load_annotations(program);
 
+        let forward = self.forward_effectful_names(&program.statements);
+        self.forward_effectful_callables.push(forward);
         for statement in &program.statements {
             self.analyze_statement(statement);
             if self.manifest_failed || self.refusal.is_some() {
                 break;
             }
         }
+        self.forward_effectful_callables.pop();
 
         if let Some(refusal) = self.refusal.take() {
             return Err(refusal);
@@ -756,9 +766,48 @@ impl Analyzer {
                 return self.effectful_callable_scopes[index].contains(name);
             }
         }
-        // A declaration written later in the program is not in a visible scope
-        // yet, but the pre-pass has already classified its callable name.
-        self.parallel_effects.functions.contains(name)
+        // A declaration written later in the enclosing body is not in a
+        // visible scope yet. Only callable declarations classified effectful
+        // inside an enclosing body count, so an unrelated effectful function
+        // of the same spelling elsewhere, or a plain data binding, cannot turn
+        // an ordinary forward reference into an effectful one.
+        self.forward_effectful_callables
+            .iter()
+            .rev()
+            .any(|names| names.contains(name))
+    }
+
+    /// Effectful callables declared directly in `body`, using the pre-pass
+    /// declaration spans. Plain data bindings are never included.
+    fn forward_effectful_names(&self, body: &[Stmt]) -> HashSet<String> {
+        let mut names = HashSet::new();
+        for statement in body {
+            let key = Self::stmt_key(statement.span);
+            let mut add = |name: &str| {
+                if self
+                    .parallel_effects
+                    .effectful_decl_spans
+                    .contains(&(key, name.to_string()))
+                {
+                    names.insert(name.to_string());
+                }
+            };
+            match &statement.statement {
+                Statement::Function { name, .. }
+                | Statement::Method { name, .. }
+                | Statement::Set { name, .. }
+                | Statement::Constant { name, .. } => add(name),
+                Statement::SetMultiple {
+                    names: declared, ..
+                } => {
+                    for name in declared {
+                        add(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+        names
     }
 
     /// Marks (or unmarks) the innermost binding of `name` as an effectful
@@ -936,12 +985,15 @@ impl Analyzer {
     /// inside a function as readily as from the top level: the page of
     /// consequences this is meant to end, one scope deeper.
     fn analyze_body(&mut self, body: &[Stmt]) {
+        let forward = self.forward_effectful_names(body);
+        self.forward_effectful_callables.push(forward);
         for stmt in body {
             if self.stopped() {
-                return;
+                break;
             }
             self.analyze_statement(stmt);
         }
+        self.forward_effectful_callables.pop();
     }
 
     /// Analyzes the body of a function, method or object, where a read is
@@ -1741,9 +1793,8 @@ impl Analyzer {
                 if !self.name_is_bound(name) {
                     self.add_unknown_variable(name, Self::name_position(name_span, span));
                 }
-                if !self.parallel_barriers.is_empty() && self.refers_to_effectful_callable(name) {
-                    self.refuse_known_parallel_effect(name, *span);
-                }
+                // Reading or aliasing a callable is not a call: only an actual
+                // invocation (or passing it as a parallel callback) is refused.
             }
             Expr::Binary { op, left, right } => {
                 self.check_binary_op(op, left, right);
@@ -1756,14 +1807,15 @@ impl Analyzer {
             Expr::Call { name, args } => {
                 for arg in args {
                     self.analyze_expr(arg, span);
+                    self.refuse_effectful_callable_argument(arg, span);
                 }
-                if !self.parallel_barriers.is_empty() && self.refers_to_effectful_callable(name) {
+                let effectful = self.refers_to_effectful_callable(name)
+                    || (!self.lookup(name)
+                        && self.function_signature(name).is_none()
+                        && !self.functions.contains_key(name)
+                        && stdlib::is_effectful(name));
+                if !self.parallel_barriers.is_empty() && effectful {
                     self.refuse_known_parallel_effect(name, *span);
-                } else if !self.lookup(name)
-                    && self.function_signature(name).is_none()
-                    && !self.functions.contains_key(name)
-                {
-                    self.refuse_parallel_effect(name, *span);
                 }
                 // Function existence is checked at runtime for builtins
                 if let Some(signature) = self.function_signature(name) {
@@ -1818,9 +1870,11 @@ impl Analyzer {
                         let barrier = self.scopes.len();
                         self.parallel_barriers.push(barrier);
                         self.analyze_expr(arg, span);
+                        self.refuse_effectful_callable_argument(arg, span);
                         self.parallel_barriers.pop();
                     } else {
                         self.analyze_expr(arg, span);
+                        self.refuse_effectful_callable_argument(arg, span);
                     }
                 }
                 if let Some(object) = self.receiver_object(receiver) {
@@ -1882,6 +1936,18 @@ impl Analyzer {
             Expr::Expect { actual, expected } => {
                 self.analyze_expr(actual, span);
                 self.analyze_expr(expected, span);
+            }
+        }
+    }
+
+    /// Refuses an effectful callable passed as an argument inside a parallel
+    /// barrier, where an ordinary higher-order helper could otherwise invoke
+    /// it. A tracked pure local alias resolves through its own scope and is
+    /// still allowed.
+    fn refuse_effectful_callable_argument(&mut self, arg: &Expr, span: &Span) {
+        if let Expr::Variable(name, _) = arg {
+            if self.refers_to_effectful_callable(name) {
+                self.refuse_known_parallel_effect(name, *span);
             }
         }
     }
@@ -3044,7 +3110,6 @@ struct ModuleEffects {
 /// The effects a file's statements define, before the top-level module wrapper
 /// is read out.
 struct CollectedEffects {
-    effectful_functions: HashSet<String>,
     methods: HashMap<(String, String), bool>,
     object_parents: HashMap<String, Option<String>>,
     effectful_decl_spans: HashSet<(StmtKey, String)>,
@@ -3352,7 +3417,6 @@ fn collect_effects_for_statements(
         .collect();
 
     CollectedEffects {
-        effectful_functions,
         methods,
         object_parents,
         effectful_decl_spans,
@@ -3397,7 +3461,6 @@ fn collect_parallel_effects(
     );
     let modules = resolution.modules;
     ParallelEffects {
-        functions: collected.effectful_functions,
         methods: collected.methods,
         parents: collected.object_parents,
         effectful_decl_spans: collected.effectful_decl_spans,
@@ -3408,9 +3471,6 @@ fn collect_parallel_effects(
 /// The effect classifications for one analyzed program.
 #[derive(Default)]
 struct ParallelEffects {
-    /// Named functions and callable bindings whose bodies reach an effectful
-    /// standard-library call.
-    functions: HashSet<String>,
     /// Every declared object method mapped to whether it is effectful.
     methods: HashMap<(String, String), bool>,
     /// Declared object parent chain, used to resolve inherited methods.
@@ -3448,9 +3508,12 @@ impl ParallelEffects {
     }
 
     /// Whether a qualified callable name refuses parallel work: an effectful
-    /// stdlib function, a named helper, or an imported module member.
+    /// stdlib function or an imported module member. Program-defined helpers
+    /// are resolved through scopes by the caller instead of through this
+    /// program-wide table, so same-named functions in unrelated modules cannot
+    /// taint a pure helper.
     fn qualified_is_effectful(&self, qualified: &str) -> bool {
-        if stdlib::is_effectful(qualified) || self.functions.contains(qualified) {
+        if stdlib::is_effectful(qualified) {
             return true;
         }
         let Some((module, member)) = qualified.split_once('.') else {

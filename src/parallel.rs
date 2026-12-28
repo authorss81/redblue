@@ -4,10 +4,10 @@
 //! functions as separate arguments. Every child is joined before the scope
 //! returns, so no child outlives the block that started it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::error::{Error, Span};
+use crate::error::{Error, LimitKind, Span};
 use crate::value::{FunctionValue, Value, ValueKind};
 
 /// The runtime module that spells structured parallel execution.
@@ -39,7 +39,9 @@ impl ParallelFailure {
     pub(crate) fn into_error(self, span: Span) -> Error {
         match self {
             ParallelFailure::Runtime(message) => Error::Runtime(message, span),
-            ParallelFailure::Limit(message) => Error::Limit(message, span),
+            ParallelFailure::Limit(message) => {
+                Error::Limit(LimitKind::ParallelWorkers, message, span)
+            }
         }
     }
 }
@@ -214,8 +216,8 @@ pub(crate) fn step_budget_message(max_steps: usize) -> String {
 }
 
 /// Whether `error` is the program's step-budget refusal.
-pub(crate) fn is_step_budget_error(error: &Error, max_steps: usize) -> bool {
-    matches!(error, Error::Limit(message, _) if *message == step_budget_message(max_steps))
+pub(crate) fn is_step_budget_error(error: &Error) -> bool {
+    matches!(error, Error::Limit(LimitKind::StepBudget, _, _))
 }
 
 /// Charges `amount` bytes to one VM's output budget, returning `false`
@@ -235,8 +237,8 @@ pub(crate) fn charge_output_budget(
 }
 
 /// Whether `error` is the program-wide output-limit refusal.
-pub(crate) fn is_output_limit_error(error: &Error, limit: usize) -> bool {
-    matches!(error, Error::Limit(message, _) if *message == crate::fiber::output_limit_message(limit))
+pub(crate) fn is_output_limit_error(error: &Error) -> bool {
+    matches!(error, Error::Limit(LimitKind::OutputLimit, _, _))
 }
 
 /// A real program-wide cap on the bytes buffered by parallel collection
@@ -737,6 +739,18 @@ pub(crate) enum OrderedRunError {
     Callback(Error),
 }
 
+/// Whether the ordered merge should accept further chunks or stop delivering.
+///
+/// `Stop` is a deliberate early exit by the callback (for example after a
+/// cancelled item): unlike an error it is not a scope failure of its own, so
+/// the caller reports whatever state made the merge stop after every worker has
+/// joined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OrderedMergeControl {
+    Continue,
+    Stop,
+}
+
 /// Runs chunk tasks on the phase-169 Chase-Lev work-stealing scheduler and
 /// delivers their results to `on_result` in deterministic submission order.
 ///
@@ -754,7 +768,7 @@ pub(crate) fn run_work_stealing_ordered<R, F>(
 ) -> Result<(), OrderedRunError>
 where
     R: Send + 'static,
-    F: FnMut(usize, R) -> Result<(), Error>,
+    F: FnMut(usize, R) -> Result<OrderedMergeControl, Error>,
 {
     let count = tasks.len();
     if count == 0 {
@@ -772,8 +786,12 @@ where
             }
         };
         return match on_result(0, result) {
-            Ok(()) => {
+            Ok(OrderedMergeControl::Continue) => {
                 gate.finish(0);
+                Ok(())
+            }
+            Ok(OrderedMergeControl::Stop) => {
+                gate.abort();
                 Ok(())
             }
             Err(error) => {
@@ -809,6 +827,9 @@ where
 
     let mut callback_error: Option<OrderedRunError> = None;
     let mut scheduler_error: Option<String> = None;
+    let mut unreceived_worker_error: Option<String> = None;
+    let mut stopped_by_callback = false;
+    let stop = Arc::new(AtomicBool::new(false));
 
     std::thread::scope(|scope| {
         let first_handle = scope.spawn(move || {
@@ -822,6 +843,7 @@ where
         let worker_count = workers
             .clamp(1, rest_len)
             .min(crate::scheduler::MAX_WORKERS);
+        let worker_stop = Arc::clone(&stop);
         let scheduler_handle = scope.spawn(move || -> Result<(), String> {
             let scheduler = crate::scheduler::Scheduler::new(
                 crate::scheduler::SchedulerConfig::new(worker_count, 256),
@@ -831,7 +853,11 @@ where
                 .map(|_| {
                     let sender = rest_sender.clone();
                     let queue = Arc::clone(&queue);
+                    let stop = Arc::clone(&worker_stop);
                     Box::new(move || {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
                         let next = queue
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -877,6 +903,7 @@ where
                     }
                 }
                 Err(_) => {
+                    stop.store(true, Ordering::Release);
                     gate.abort();
                     callback_error = Some(OrderedRunError::Worker(
                         "parallel loop worker failed: task panicked".to_string(),
@@ -890,17 +917,25 @@ where
                 };
                 match result {
                     Ok(value) => match on_result(next, value) {
-                        Ok(()) => {
+                        Ok(OrderedMergeControl::Continue) => {
                             gate.finish(next);
                             next += 1;
                         }
+                        Ok(OrderedMergeControl::Stop) => {
+                            stop.store(true, Ordering::Release);
+                            gate.abort();
+                            stopped_by_callback = true;
+                            failed = true;
+                        }
                         Err(error) => {
+                            stop.store(true, Ordering::Release);
                             gate.abort();
                             callback_error = Some(OrderedRunError::Callback(error));
                             failed = true;
                         }
                     },
                     Err(message) => {
+                        stop.store(true, Ordering::Release);
                         gate.abort();
                         callback_error = Some(OrderedRunError::Worker(message));
                         failed = true;
@@ -918,12 +953,34 @@ where
                     Some("parallel loop worker failed: scheduler thread panicked".to_string())
             }
         }
+        if stopped_by_callback && callback_error.is_none() && scheduler_error.is_none() {
+            // A stop ends delivery, not failure reporting: preserve any worker
+            // error already received into a later slot or still queued in the
+            // channel so a broken or panicked worker is not masked by the stop.
+            for result in slots.iter_mut().filter_map(Option::take) {
+                if let Err(message) = result {
+                    unreceived_worker_error = Some(message);
+                    break;
+                }
+            }
+            if unreceived_worker_error.is_none() {
+                while let Ok((_, result)) = receiver.try_recv() {
+                    if let Err(message) = result {
+                        unreceived_worker_error = Some(message);
+                        break;
+                    }
+                }
+            }
+        }
     });
 
     if let Some(error) = callback_error {
         return Err(error);
     }
     if let Some(message) = scheduler_error {
+        return Err(OrderedRunError::Worker(message));
+    }
+    if let Some(message) = unreceived_worker_error {
         return Err(OrderedRunError::Worker(message));
     }
     Ok(())
@@ -1258,13 +1315,100 @@ mod tests {
         let mut delivered = Vec::new();
         run_work_stealing_ordered(tasks, 1, &gate, |index, result| {
             delivered.push((index, result));
-            Ok(())
+            Ok(OrderedMergeControl::Continue)
         })
         .expect("single-worker ordered execution must finish without deadlocking");
         assert_eq!(
             delivered,
             vec![(0, 0), (1, 1), (2, 2), (3, 3)],
             "single-worker chunks must run and deliver in ascending index order"
+        );
+    }
+
+    #[test]
+    fn edge_limit_discriminants_classify_without_matching_the_message() {
+        let span = Span::unknown();
+        let step = Error::Limit(
+            LimitKind::StepBudget,
+            "a completely reworded step refusal".to_string(),
+            span,
+        );
+        let output = Error::Limit(LimitKind::OutputLimit, step_budget_message(7), span);
+        assert!(
+            is_step_budget_error(&step),
+            "the step-budget kind must classify a step refusal regardless of wording"
+        );
+        assert!(
+            !is_step_budget_error(&output),
+            "an output-limit error whose message merely reads like a step message is not a step error"
+        );
+        assert!(
+            is_output_limit_error(&output),
+            "the output-limit kind must classify an output refusal regardless of wording"
+        );
+        assert!(
+            !is_output_limit_error(&step),
+            "a step error must not be classified as an output-limit error"
+        );
+        let other = Error::Limit(LimitKind::IterationLimit, step_budget_message(7), span);
+        assert!(
+            !is_step_budget_error(&other) && !is_output_limit_error(&other),
+            "an unrelated limit kind must not match either parallel classification"
+        );
+    }
+
+    #[test]
+    fn edge_ordered_merge_stop_delivers_no_later_chunks() {
+        let gate = ChunkOutputGate::root(0, false, 4, 100);
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send>> = (0..4usize)
+            .map(|index| Box::new(move || index) as Box<dyn FnOnce() -> usize + Send>)
+            .collect();
+        let mut delivered = Vec::new();
+        run_work_stealing_ordered(tasks, 2, &gate, |index, result| {
+            delivered.push((index, result));
+            if index == 1 {
+                Ok(OrderedMergeControl::Stop)
+            } else {
+                Ok(OrderedMergeControl::Continue)
+            }
+        })
+        .expect("a stopped ordered merge must finish without deadlocking");
+        assert_eq!(
+            delivered,
+            vec![(0, 0), (1, 1)],
+            "an ordered merge stop must deliver exactly the prefix through the stop"
+        );
+    }
+
+    #[test]
+    fn edge_ordered_merge_stop_preserves_worker_failure() {
+        let gate = ChunkOutputGate::root(0, false, 2, 100);
+        let panicked = Arc::new(AtomicBool::new(false));
+        let worker_panicked = Arc::clone(&panicked);
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send>> = vec![
+            Box::new(move || -> usize {
+                while !worker_panicked.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                0
+            }) as Box<dyn FnOnce() -> usize + Send>,
+            Box::new(move || -> usize {
+                panicked.store(true, Ordering::Release);
+                panic!("injected ordered merge worker panic");
+            }) as Box<dyn FnOnce() -> usize + Send>,
+        ];
+        let error = run_work_stealing_ordered(tasks, 1, &gate, |index, _result| {
+            assert_eq!(index, 0, "the stop must end delivery at the first chunk");
+            Ok(OrderedMergeControl::Stop)
+        })
+        .expect_err("a worker panic during a stopped ordered merge must not be discarded");
+        let message = match error {
+            OrderedRunError::Worker(message) => message,
+            other => panic!("expected a worker failure, got {other:?}"),
+        };
+        assert!(
+            message.contains("task panicked"),
+            "unexpected worker failure message: {message}"
         );
     }
 

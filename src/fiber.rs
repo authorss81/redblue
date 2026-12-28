@@ -426,7 +426,7 @@ pub(crate) fn with_span(error: Error, span: Span) -> Error {
         Error::Parser(message, _) => Error::Parser(message, span),
         Error::Analyzer(message, _) => Error::Analyzer(message, span),
         Error::Runtime(message, _) => Error::Runtime(message, span),
-        Error::Limit(message, _) => Error::Limit(message, span),
+        Error::Limit(kind, message, _) => Error::Limit(kind, message, span),
         Error::Io(message) => Error::Io(message),
     }
 }
