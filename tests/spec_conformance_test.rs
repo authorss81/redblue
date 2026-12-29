@@ -3449,6 +3449,9 @@ struct CliOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliCaseObservation {
     run: CliOutcome,
+    /// `rb run --interpreter`, the tree-walking differential reference. Unlike
+    /// the default bytecode engine, it can name the exact runtime column.
+    interpreter: CliOutcome,
     compile: Result<(), CliFailure>,
     vm: Option<CliOutcome>,
 }
@@ -3487,11 +3490,15 @@ impl Scratch {
         let source_arg = source.to_string_lossy().into_owned();
         let chunk_arg = chunk.to_string_lossy().into_owned();
 
-        // `rb run` walks the tree and names a failure's exact statement
-        // column; `rb compile` refuses the source it has in front of it, so
-        // both are column-exact. `rb vm` runs line-granular bytecode
-        // instructions and therefore reports a failure at column 1.
-        let run = normalize_cli(&self.invoke(&["run", &source_arg]), true);
+        // `rb run` defaults to the bytecode VM, so a runtime failure is
+        // line-granular and reports column 1 like `rb vm`; a frontend refusal
+        // still carries the exact source column. `rb run --interpreter` is the
+        // tree-walking differential reference and keeps exact runtime columns.
+        // `rb compile` refuses the source it has in front of it, so it is
+        // column-exact. `rb vm` runs line-granular bytecode instructions and
+        // reports column 1.
+        let run = normalize_run_cli(&self.invoke(&["run", &source_arg]));
+        let interpreter = normalize_cli(&self.invoke(&["run", "--interpreter", &source_arg]), true);
         let compiled = self.invoke(&["compile", &source_arg, "-o", &chunk_arg]);
         let compile = if compiled.status.success() {
             Ok(())
@@ -3503,7 +3510,12 @@ impl Scratch {
         } else {
             None
         };
-        CliCaseObservation { run, compile, vm }
+        CliCaseObservation {
+            run,
+            interpreter,
+            compile,
+            vm,
+        }
     }
 }
 
@@ -3536,6 +3548,21 @@ fn diagnostic_position(stderr: &str) -> Option<(usize, usize)> {
     let column = parts.next()?.trim().parse().ok()?;
     let line = parts.next()?.trim().parse().ok()?;
     Some((line, column))
+}
+
+/// Normalizes a default `rb run` diagnostic.
+///
+/// The bytecode VM reports runtime failures at column 1, as `rb vm` does,
+/// while a lexer, parser or analyzer refusal still names its exact column.
+fn normalize_run_cli(output: &std::process::Output) -> CliOutcome {
+    let mut outcome = normalize_cli(output, false);
+    if let Err(failure) = &mut outcome.result {
+        failure.column_exact = matches!(
+            failure.title.split_once(':').map(|(label, _)| label),
+            Some("LexerError" | "ParserError" | "AnalyzerError")
+        );
+    }
+    outcome
 }
 
 fn normalize_cli(output: &std::process::Output, column_exact: bool) -> CliOutcome {
@@ -3670,6 +3697,19 @@ fn check_cli_case(case: &Case, observed: &CliCaseObservation) -> Result<(), Stri
                     observed.run.stdout, expected_lines
                 )));
             }
+            if observed.interpreter.result.is_err() {
+                return Err(context(format!(
+                    "rb run --interpreter failed: {:?}",
+                    observed.interpreter.result
+                )));
+            }
+            if observed.interpreter.stdout != *expected_lines {
+                return Err(context(format!(
+                    "rb run --interpreter printed {:?}, expected {:?}",
+                    observed.interpreter.stdout, expected_lines
+                )));
+            }
+            compare_cli_engines(&observed.run, &observed.interpreter).map_err(context)?;
             if let Err(compile_failure) = &observed.compile {
                 return Err(context(format!(
                     "rb compile refused a valid program: {compile_failure:?}"
@@ -3708,6 +3748,29 @@ fn check_cli_case(case: &Case, observed: &CliCaseObservation) -> Result<(), Stri
                 .ok_or_else(|| context("rb run accepted a refused program".to_string()))?;
             check_cli_failure("rb run", run_failure, label, message, expected_position)
                 .map_err(context)?;
+            if observed.interpreter.stdout != *cli_output {
+                return Err(context(format!(
+                    "rb run --interpreter printed {:?} before failing, expected {:?}",
+                    observed.interpreter.stdout, cli_output
+                )));
+            }
+            let interpreter_failure =
+                observed.interpreter.result.as_ref().err().ok_or_else(|| {
+                    context("rb run --interpreter accepted a refused program".to_string())
+                })?;
+            check_cli_failure(
+                "rb run --interpreter",
+                interpreter_failure,
+                label,
+                message,
+                expected_position,
+            )
+            .map_err(context)?;
+            if !cli_failures_agree(run_failure, interpreter_failure) {
+                return Err(context(format!(
+                    "default/interpreter failure divergence: {run_failure:?} vs {interpreter_failure:?}"
+                )));
+            }
             let frontend = matches!(label, "LexerError" | "ParserError" | "AnalyzerError");
             if frontend {
                 let compile_failure = observed.compile.as_ref().err().ok_or_else(|| {
@@ -3729,6 +3792,11 @@ fn check_cli_case(case: &Case, observed: &CliCaseObservation) -> Result<(), Stri
                 if !cli_failures_agree(run_failure, compile_failure) {
                     return Err(context(format!(
                         "run/compile failure divergence: {run_failure:?} vs {compile_failure:?}"
+                    )));
+                }
+                if !cli_failures_agree(interpreter_failure, compile_failure) {
+                    return Err(context(format!(
+                        "interpreter/compile failure divergence: {interpreter_failure:?} vs {compile_failure:?}"
                     )));
                 }
             } else {
@@ -4260,6 +4328,69 @@ fn edge_mismatch_guard_detects_failure_message_label_and_position_divergence() {
 }
 
 #[test]
+fn edge_cli_differential_pins_interpreter_column_while_default_stays_line_granular() {
+    let case = err_case_at(
+        Category::Errors,
+        "cli_guard_column_differential",
+        "set x to 1\n",
+        "RuntimeError",
+        Some("Boom"),
+        (1, 5),
+        true,
+    );
+    let granular = CliFailure {
+        title: "RuntimeError: Boom".to_string(),
+        line: Some(1),
+        column: Some(1),
+        column_exact: false,
+    };
+    let exact = CliFailure {
+        column: Some(5),
+        column_exact: true,
+        ..granular.clone()
+    };
+    let observed = CliCaseObservation {
+        run: CliOutcome {
+            stdout: Vec::new(),
+            result: Err(granular.clone()),
+        },
+        interpreter: CliOutcome {
+            stdout: Vec::new(),
+            result: Err(exact.clone()),
+        },
+        compile: Ok(()),
+        vm: Some(CliOutcome {
+            stdout: Vec::new(),
+            result: Err(granular.clone()),
+        }),
+    };
+    assert!(
+        check_cli_case(&case, &observed).is_ok(),
+        "default rb run at column 1 and --interpreter at the exact expected column must agree"
+    );
+
+    let mut interpreter_drift = observed.clone();
+    interpreter_drift.interpreter.result = Err(CliFailure {
+        column: Some(4),
+        ..exact
+    });
+    assert!(
+        check_cli_case(&case, &interpreter_drift).is_err(),
+        "an interpreter runtime column that drifts from the expected column must be rejected"
+    );
+
+    let mut default_drift = observed.clone();
+    default_drift.run.result = Err(CliFailure {
+        column: Some(5),
+        ..granular
+    });
+    assert!(
+        check_cli_case(&case, &default_drift).is_err(),
+        "a line-granular default runtime failure must report column 1"
+    );
+}
+
+#[test]
 fn edge_mismatch_guard_detects_cli_stdout_title_and_position_divergence() {
     let failure_case = err_case_at(
         Category::Errors,
@@ -4282,10 +4413,22 @@ fn edge_mismatch_guard_detects_cli_stdout_title_and_position_divergence() {
     };
     let observed = CliCaseObservation {
         run: failing.clone(),
+        interpreter: failing.clone(),
         compile: Ok(()),
         vm: Some(failing.clone()),
     };
     assert!(check_cli_case(&failure_case, &observed).is_ok());
+
+    let mut interpreter_column_mismatch = observed.clone();
+    interpreter_column_mismatch.interpreter.result = Err(CliFailure {
+        column: Some(2),
+        column_exact: true,
+        ..failure.clone()
+    });
+    assert!(
+        check_cli_case(&failure_case, &interpreter_column_mismatch).is_err(),
+        "an interpreter runtime column differing from the curated expectation must be rejected"
+    );
 
     let mut line_mismatch = observed.clone();
     if let Some(vm_outcome) = &mut line_mismatch.vm {
@@ -4351,6 +4494,7 @@ fn edge_mismatch_guard_detects_cli_stdout_title_and_position_divergence() {
     };
     let output_observed = CliCaseObservation {
         run: ok.clone(),
+        interpreter: ok.clone(),
         compile: Ok(()),
         vm: Some(ok),
     };
@@ -4382,17 +4526,23 @@ fn print_then_fail_cli_observed(stdout: &[&str]) -> CliCaseObservation {
         title: "RuntimeError: Division by zero".to_string(),
         line: Some(2),
         column: Some(1),
+        column_exact: false,
+    };
+    let interpreter_failure = CliFailure {
         column_exact: true,
+        ..run_failure.clone()
     };
     let vm_failure = CliFailure {
-        title: "RuntimeError: Division by zero".to_string(),
-        line: Some(2),
-        column: Some(1),
         column_exact: false,
+        ..run_failure.clone()
     };
     let run = CliOutcome {
         stdout: lines(stdout),
         result: Err(run_failure),
+    };
+    let interpreter = CliOutcome {
+        stdout: lines(stdout),
+        result: Err(interpreter_failure),
     };
     let vm = CliOutcome {
         stdout: lines(stdout),
@@ -4400,6 +4550,7 @@ fn print_then_fail_cli_observed(stdout: &[&str]) -> CliCaseObservation {
     };
     CliCaseObservation {
         run,
+        interpreter,
         compile: Ok(()),
         vm: Some(vm),
     }

@@ -4409,7 +4409,10 @@ to compile_statement(stmt, depth, reads_value, body_kind)
         emit_name(46, stmt.n, 0, stmt.l)
     end
     if stmt.s is "setproperty" then
-        emit_name(3, stmt.o, 0, stmt.l)
+        // The receiver LOAD carries aux 1, the compiler signal that lets the
+        // VM treat an unbound target as the tree-walker's no-op without
+        // scanning the value expression's bytecode.
+        emit_name(3, stmt.o, 1, stmt.l)
         compile_expr(stmt.e, stmt.l)
         emit_name(8, cat(cat(stmt.o, [46]), stmt.p), 0, stmt.l)
     end

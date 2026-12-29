@@ -819,7 +819,7 @@ impl NativeProgram {
                 match &instruction.op {
                     IrOp::Nop
                     | IrOp::Const(_)
-                    | IrOp::Load(_)
+                    | IrOp::Load { .. }
                     | IrOp::DefFunction { .. }
                     | IrOp::DropBinding(_)
                     | IrOp::StoreLoopVariable(_) => {}
@@ -1581,7 +1581,7 @@ fn ir_op_operands(op: &IrOp) -> Vec<ValueId> {
     match op {
         IrOp::Nop
         | IrOp::Const(_)
-        | IrOp::Load(_)
+        | IrOp::Load { .. }
         | IrOp::DefFunction { .. }
         | IrOp::DropBinding(_)
         | IrOp::StoreLoopVariable(_) => Vec::new(),
@@ -1644,7 +1644,7 @@ fn name_referenced_outside(
                 continue;
             }
             let referenced = match &instruction.op {
-                IrOp::Load(constant)
+                IrOp::Load { name: constant, .. }
                 | IrOp::Store { name: constant, .. }
                 | IrOp::DeclareConst { name: constant, .. }
                 | IrOp::DropBinding(constant)
@@ -1774,7 +1774,7 @@ fn inline_callee_body(
                 let index = param_index(*name)?;
                 dropped_params.insert(index);
             }
-            IrOp::Load(name) => {
+            IrOp::Load { name, .. } => {
                 let index = param_index(*name)?;
                 if dropped_params.contains(&index) {
                     return None;
@@ -2336,7 +2336,7 @@ fn prepare(
                         )));
                     }
                 }
-                IrOp::Load(name) => {
+                IrOp::Load { name, .. } => {
                     check_name(*name, offset)?;
                     used_names.insert(*name);
                 }
@@ -3589,14 +3589,18 @@ fn execute_portable(
                         values[result as usize] = tag;
                     }
                 }
-                IrOp::Load(name) => {
+                IrOp::Load { name, receiver } => {
                     let slot = name_slot(program, *name, instruction.offset)?;
                     let value = state.var_values[slot];
                     if value == TAG_UNBOUND {
-                        unknown_var_runtime(state, slot as u32, span);
-                        return Ok(0);
-                    }
-                    if let Some(result) = instruction.result {
+                        if !*receiver {
+                            unknown_var_runtime(state, slot as u32, span);
+                            return Ok(0);
+                        }
+                        if let Some(result) = instruction.result {
+                            values[result as usize] = TAG_NOTHING;
+                        }
+                    } else if let Some(result) = instruction.result {
                         values[result as usize] = value;
                     }
                 }
@@ -4831,18 +4835,24 @@ mod native {
                 emitter.mov_rm(R14, (*index as i32) * 8, RAX);
                 store_result(emitter, instruction.result);
             }
-            IrOp::Load(name) => {
+            IrOp::Load { name, receiver } => {
                 let slot = name_slot_of(constants, prepared, *name, offset)?;
                 let ok = emitter.new_label();
                 emitter.mov_rm(R13, (slot as i32) * 8, RAX);
                 emitter.cmp_ri32(RAX, TAG_UNBOUND as i32);
-                emitter.jcc_label(0x85, ok); // jne
-                emitter.mov_arg_ri(0, slot as i64);
-                emitter.mov_arg_ri(1, offset as i64);
-                emitter.mov_arg_rr(2, R15);
-                emitter.call_abs(rt_unknown_var as *const () as usize);
-                emitter.jmp_label(*error_label);
-                emitter.bind(ok);
+                if *receiver {
+                    emitter.jcc_label(0x85, ok); // jne: binding exists
+                    emitter.mov_ri(RAX, TAG_NOTHING);
+                    emitter.bind(ok);
+                } else {
+                    emitter.jcc_label(0x85, ok); // jne
+                    emitter.mov_arg_ri(0, slot as i64);
+                    emitter.mov_arg_ri(1, offset as i64);
+                    emitter.mov_arg_rr(2, R15);
+                    emitter.call_abs(rt_unknown_var as *const () as usize);
+                    emitter.jmp_label(*error_label);
+                    emitter.bind(ok);
+                }
                 store_result(emitter, instruction.result);
             }
             IrOp::Store { name, value } => {
@@ -5216,7 +5226,10 @@ mod tests {
                     IrInstruction {
                         offset: 1,
                         result: Some(0),
-                        op: IrOp::Load(0),
+                        op: IrOp::Load {
+                            name: 0,
+                            receiver: false,
+                        },
                     },
                 ],
                 terminator: IrTerminator::Return(Some(0)),

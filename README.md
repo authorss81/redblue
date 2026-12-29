@@ -116,6 +116,13 @@ Then `rb`, `rb help` and so on work from any directory.
 # Run a file (canonical .rbl; .redblue and legacy .rb also supported)
 rb run hello.rbl
 
+# `rb run` uses the tiered bytecode VM by default. Its instructions carry a
+# source line and no column, so runtime errors are line-granular and report
+# column 1 (the same limit as `rb vm`); frontend lexer/parser/analyzer errors
+# stay column-exact. `--interpreter` selects the tree-walking fallback, the only
+# `rb run` path that preserves the failing statement's exact runtime column.
+rb run --interpreter hello.rbl
+
 # Run with a specific standard library profile (core or the default full)
 rb run --profile core hello.rbl
 rb run --profile=core hello.rbl
