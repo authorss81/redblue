@@ -1,4 +1,4 @@
-//! Phase 212 — OS-level window, RGBA surface and non-blocking input primitives.
+//! Phase 212 — deterministic headless window, RGBA surface and synthetic input.
 //!
 //! The `window` module is the runtime half of the rbl-gui contract: a window
 //! owns a deterministic RGBA8 software surface with the same row-major layout
@@ -417,6 +417,391 @@ window.open("w", 1, 1)"#,
     assert!(
         message.contains("close one"),
         "the refusal should suggest closing a window:\n{message}"
+    );
+}
+
+#[test]
+fn edge_total_surface_budget_refuses_open_and_close_frees_it() {
+    refused_allowed(
+        "surface_total_open",
+        r#"repeat 4 times
+    window.open("big", 2048, 2048)
+end
+window.open("overflow", 1, 1)"#,
+        &["window.open", "67108864-byte total surface limit"],
+    );
+
+    says(
+        "surface_total_close_frees",
+        &["--allow-window"],
+        r#"set first to window.open("a", 2048, 2048)
+window.open("b", 2048, 2048)
+window.open("c", 2048, 2048)
+window.open("d", 2048, 2048)
+window.close(first)
+set replacement to window.open("e", 2048, 2048)
+say window.size(replacement)"#,
+        "{width: 2048, height: 2048}\n",
+    );
+}
+
+#[test]
+fn edge_total_surface_budget_refuses_a_resize_that_overflows_and_keeps_the_surface() {
+    refused_allowed(
+        "surface_total_resize",
+        r#"set a to window.open("a", 2048, 2048)
+set b to window.open("b", 2048, 2048)
+set c to window.open("c", 2048, 2048)
+set d to window.open("d", 2048, 1024)
+set e to window.open("e", 2048, 1024)
+window.push_event(d, {kind: "resize", width: 2048, height: 2048})"#,
+        &[
+            "window.push_event",
+            "75497472 surface bytes",
+            "67108864-byte total surface limit",
+        ],
+    );
+
+    says(
+        "surface_total_resize_keeps_surface",
+        &["--allow-window"],
+        r#"set a to window.open("a", 2048, 2048)
+set b to window.open("b", 2048, 2048)
+set c to window.open("c", 2048, 2048)
+set d to window.open("d", 2048, 1024)
+set e to window.open("e", 2048, 1024)
+set answer to "unexpected"
+try
+    window.push_event(d, {kind: "resize", width: 2048, height: 2048})
+catch error problem
+    set answer to "refused"
+end
+say answer
+say window.size(d)
+say window.poll_event(d)"#,
+        "refused\n{width: 2048, height: 1024}\nnothing\n",
+    );
+}
+
+#[test]
+fn edge_window_handle_display_is_deterministic_across_runs() {
+    let source = r#"set w to window.open("Demo", 1, 1)
+say w
+say w.token"#;
+    let expected = "{kind: window, id: 0, token: <object>}\n<object>\n";
+    says(
+        "deterministic_handle_first",
+        &["--allow-window"],
+        source,
+        expected,
+    );
+    says(
+        "deterministic_handle_second",
+        &["--allow-window"],
+        source,
+        expected,
+    );
+}
+
+#[test]
+fn edge_window_handles_carry_opaque_distinct_serial_tokens() {
+    let source = r#"set a to window.open("First", 1, 1)
+set b to window.open("Second", 1, 1)
+say [a, b]
+say a.token is b.token
+say a.token is "window_serial:00000000000000000000000000000000""#;
+    says(
+        "opaque_handle_sequence",
+        &["--allow-window"],
+        source,
+        "[{kind: window, id: 0, token: <object>}, \
+         {kind: window, id: 1, token: <object>}]\n\
+         no\n\
+         no\n",
+    );
+}
+
+#[test]
+fn edge_mismatched_window_token_is_refused_by_the_library_api() {
+    let previous = redblue::capability::take();
+    let mut sandbox = redblue::capability::Sandbox::new();
+    sandbox
+        .grant("--allow-window")
+        .expect("--allow-window is a capability flag");
+    redblue::capability::install(sandbox);
+
+    let result = redblue::run_source_value(
+        r#"set w to window.open("Forged", 1, 1)
+set fake to {kind: "window", id: 0, token: "not-the-issued-serial"}
+window.size(fake)"#,
+    );
+
+    redblue::capability::restore(previous);
+
+    let error = result.expect_err("a forged window serial must be refused");
+    assert!(
+        error.to_string().contains("serial does not match"),
+        "the refusal should name the mismatched serial:\n{error}"
+    );
+}
+
+#[test]
+fn edge_derived_window_serial_is_refused_by_the_library_api() {
+    let previous = redblue::capability::take();
+    let mut sandbox = redblue::capability::Sandbox::new();
+    sandbox
+        .grant("--allow-window")
+        .expect("--allow-window is a capability flag");
+    redblue::capability::install(sandbox);
+
+    let result = redblue::run_source_value(
+        r#"set w to window.open("Forged", 1, 1)
+set fake to {kind: "window", id: 0, token: "0000000000000000"}
+window.size(fake)"#,
+    );
+
+    redblue::capability::restore(previous);
+
+    let error = result.expect_err("a serial derived from the open counter must be refused");
+    assert!(
+        error.to_string().contains("serial does not match"),
+        "the refusal should reject the guessed serial:\n{error}"
+    );
+}
+
+#[test]
+fn edge_forged_opaque_window_tokens_reject_each_malformed_shape() {
+    let previous = redblue::capability::take();
+    let mut sandbox = redblue::capability::Sandbox::new();
+    sandbox
+        .grant("--allow-window")
+        .expect("--allow-window is a capability flag");
+    redblue::capability::install(sandbox);
+    redblue::window::reset();
+
+    let opened = redblue::window::builtin(
+        redblue::Span::new(1, 1),
+        "window_open",
+        &[
+            redblue::Value::Text("Live".to_string()),
+            redblue::Value::Number(1.0),
+            redblue::Value::Number(1.0),
+        ],
+    )
+    .expect("window.open should be callable")
+    .expect("window_open is a window builtin");
+    let redblue::ValueKind::Record(handle_fields) = opened.kind() else {
+        panic!("window.open must answer a record handle");
+    };
+    let id = handle_fields
+        .get("id")
+        .cloned()
+        .expect("a handle record carries an id");
+    let token_name = match handle_fields
+        .get("token")
+        .expect("a handle record carries a token")
+        .kind()
+    {
+        redblue::ValueKind::Object(token) => token.name.clone(),
+        other => panic!("a handle token must be an opaque object, got {other:?}"),
+    };
+
+    let short_name = token_name[..token_name.len() - 1].to_string();
+    let mut non_hex = token_name.clone();
+    non_hex.pop();
+    non_hex.push('G');
+    let wrong_prefix = format!("window_serial{}", &token_name["window_serial:".len()..]);
+    let mut extra_fields = redblue::Fields::new();
+    extra_fields.insert("extra".to_string(), redblue::Value::Number(1.0));
+
+    let forged_tokens = [
+        (
+            "short",
+            redblue::Value::object(short_name, redblue::Fields::new()),
+        ),
+        (
+            "non_hex",
+            redblue::Value::object(non_hex, redblue::Fields::new()),
+        ),
+        (
+            "wrong_prefix",
+            redblue::Value::object(wrong_prefix, redblue::Fields::new()),
+        ),
+        (
+            "extra_field",
+            redblue::Value::object(token_name, extra_fields),
+        ),
+    ];
+
+    let mut results = Vec::new();
+    for (label, token) in forged_tokens {
+        let mut handle = redblue::Fields::new();
+        handle.insert(
+            "kind".to_string(),
+            redblue::Value::Text("window".to_string()),
+        );
+        handle.insert("id".to_string(), id.clone());
+        handle.insert("token".to_string(), token);
+        let result = redblue::window::builtin(
+            redblue::Span::new(1, 1),
+            "window_size",
+            &[redblue::Value::record(handle)],
+        );
+        results.push((label, result));
+    }
+
+    redblue::window::reset();
+    redblue::capability::restore(previous);
+
+    for (label, result) in results {
+        let error = match result {
+            Err(error) => error,
+            Ok(other) => panic!("the `{label}` forged token must be refused, got {other:?}"),
+        };
+        assert!(
+            error.to_string().contains("serial does not match"),
+            "the `{label}` forged token should be refused as a mismatched serial:\n{error}"
+        );
+    }
+}
+
+#[test]
+fn edge_a_separately_constructed_object_with_the_live_serial_name_is_refused() {
+    // Even if a hostile value could learn the internal serial name, the
+    // registry authenticates the token by its allocation identity: a fresh
+    // object spelling the exact same prefix, hex serial and empty fields is
+    // still refused.
+    let previous = redblue::capability::take();
+    let mut sandbox = redblue::capability::Sandbox::new();
+    sandbox
+        .grant("--allow-window")
+        .expect("--allow-window is a capability flag");
+    redblue::capability::install(sandbox);
+    redblue::window::reset();
+
+    let opened = redblue::window::builtin(
+        redblue::Span::new(1, 1),
+        "window_open",
+        &[
+            redblue::Value::Text("Live".to_string()),
+            redblue::Value::Number(1.0),
+            redblue::Value::Number(1.0),
+        ],
+    )
+    .expect("window.open should be callable")
+    .expect("window_open is a window builtin");
+    let redblue::ValueKind::Record(handle_fields) = opened.kind() else {
+        panic!("window.open must answer a record handle");
+    };
+    let id = handle_fields
+        .get("id")
+        .cloned()
+        .expect("a handle record carries an id");
+    let token_name = match handle_fields
+        .get("token")
+        .expect("a handle record carries a token")
+        .kind()
+    {
+        redblue::ValueKind::Object(token) => token.name.clone(),
+        other => panic!("a handle token must be an opaque object, got {other:?}"),
+    };
+
+    let mut forged = redblue::Fields::new();
+    forged.insert(
+        "kind".to_string(),
+        redblue::Value::Text("window".to_string()),
+    );
+    forged.insert("id".to_string(), id);
+    forged.insert(
+        "token".to_string(),
+        redblue::Value::object(token_name, redblue::Fields::new()),
+    );
+    let result = redblue::window::builtin(
+        redblue::Span::new(1, 1),
+        "window_size",
+        &[redblue::Value::record(forged)],
+    );
+
+    redblue::window::reset();
+    redblue::capability::restore(previous);
+
+    let error = result.expect_err("a separately allocated token object must be refused");
+    assert!(
+        error.to_string().contains("serial does not match"),
+        "the identity check must refuse a same-name forged token:\n{error}"
+    );
+}
+
+#[test]
+fn edge_channel_members_refuse_a_window_token_and_never_leak_its_name() {
+    for (tag, call, needle) in [
+        (
+            "channel_send",
+            "channel.send(w.token, 1)",
+            "channel.send requires a channel handle",
+        ),
+        (
+            "channel_receive",
+            "channel.receive(w.token)",
+            "channel.receive requires a channel handle",
+        ),
+        (
+            "channel_close",
+            "channel.close(w.token)",
+            "channel.close requires a channel handle",
+        ),
+        (
+            "window_size",
+            "window.size(w.token)",
+            "requires a window handle",
+        ),
+    ] {
+        let source =
+            format!("set w to window.open(\"Boundary\", 1, 1)\nset c to channel.create()\n{call}");
+        let message = refused_allowed(&format!("token_boundary_{tag}"), &source, &[needle]);
+        assert!(
+            !message.contains("window_serial:"),
+            "`{call}` must not reveal the token's internal name:\n{message}"
+        );
+    }
+
+    says(
+        "token_boundary_views",
+        &["--allow-window"],
+        r#"set w to window.open("Boundary", 1, 1)
+say type_of(w.token)
+say w.token
+say json.stringify(w.token)"#,
+        "object\n<object>\nnull\n",
+    );
+}
+
+#[test]
+fn edge_pixels_refuses_surfaces_over_the_list_boundary() {
+    says(
+        "pixels_at_limit",
+        &["--allow-window"],
+        r#"set w to window.open("Limit", 256, 256)
+say length(window.pixels(w))"#,
+        "262144\n",
+    );
+
+    let over = refused_allowed(
+        "pixels_over_limit",
+        r#"set w to window.open("Over", 257, 256)
+window.pixels(w)"#,
+        &["window.pixels", "262144-byte limit", "257x256"],
+    );
+    assert!(
+        over.contains("263168 bytes"),
+        "the refusal should name the size that was refused:\n{over}"
+    );
+
+    refused_allowed(
+        "pixels_max_surface",
+        r#"set w to window.open("Max", 2048, 2048)
+window.pixels(w)"#,
+        &["window.pixels", "262144-byte limit", "2048x2048"],
     );
 }
 

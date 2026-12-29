@@ -1,34 +1,45 @@
-//! The capability-gated `window` module: OS-level windows, pixel surfaces and a
-//! non-blocking input event stream.
+//! The capability-gated `window` module: deterministic headless pixel surfaces
+//! and a program-supplied non-blocking input event queue.
 //!
 //! This module is the runtime half of the windowing contract `rbl-gui` targets.
-//! A window owns a deterministic RGBA8 software framebuffer laid out exactly as
-//! the `rbos` framebuffer expects: four bytes per pixel (red, green, blue,
-//! alpha) in row-major order, top-left first. `window.backend` reports that
-//! headless surface and its `rbos-framebuffer` parity, so a UI component can
-//! drive pixels, present a frame and poll input without branching on whether it
-//! is running on Linux, Windows or the headless test host.
+//! It creates no OS-level window and reads no OS input devices; every call runs
+//! against an in-process registry. A window owns a deterministic RGBA8 software
+//! framebuffer laid out exactly as the `rbos` framebuffer expects: four bytes
+//! per pixel (red, green, blue, alpha) in row-major order, top-left first.
+//! `window.backend` reports that headless surface and its `rbos-framebuffer`
+//! parity, so a UI component can drive pixels, present a frame and poll its
+//! queued events without branching on whether it is running on Linux, Windows
+//! or the headless test host.
 //!
 //! **The whole module is opt-in.** Like `ffi`, a `window.*` call is refused
 //! unless the run started with `--allow-window`; the absence of a sandbox is a
-//! denial rather than a grant, because creating an OS window and reading pointer
-//! or keyboard events is authority no Redblue program had before this module.
+//! denial rather than a grant, because driving a display surface and input
+//! events is authority no Redblue program had before this module.
 //! Every function checks the capability before looking at its arguments, so a
 //! denied call with no arguments is still a `PermissionError:` naming the call
 //! and the flag.
 //!
 //! **Handles are records that only match the registry while they are live.**
-//! `window.open` answers a record carrying the kind, an id and a serial the
-//! registry issued for that window. Every other call validates all three
-//! against the live entries, so an edited record, a record that names no live
-//! window, and a handle used after `window.close` are refused by name. A
-//! running program holds at most `MAX_WINDOWS` windows at once.
+//! `window.open` answers a record carrying the kind, an id and an opaque
+//! per-open serial token whose internal random name is never printed (`say
+//! handle` renders it as `<object>`). The registry authenticates that token by
+//! its allocation identity — the exact opaque object instance `window.open`
+//! minted — rather than by comparing its internal name, so even a separately
+//! constructed object spelling the same name cannot forge a live window's
+//! handle. Every other call validates all three against the live entries, so an
+//! edited record, a record that names no live window, and a handle used after
+//! `window.close` are refused by name. A running program holds at most
+//! `MAX_WINDOWS` windows at once.
 //!
 //! **Bounds are part of the contract.** Dimensions are whole numbers from 1 to
-//! `MAX_DIMENSION`, and a surface may not exceed `MAX_SURFACE_BYTES`, so a
-//! malformed size is refused before any framebuffer is allocated. The event
-//! queue holds at most `MAX_EVENTS` events, and `window.poll_event` is
-//! non-blocking: it answers the oldest queued event or `nothing` immediately.
+//! `MAX_DIMENSION`, a surface may not exceed `MAX_SURFACE_BYTES`, and the live
+//! surfaces of one program together may not exceed `MAX_TOTAL_SURFACE_BYTES`,
+//! so a malformed size or an over-budget open/resize is refused before any
+//! framebuffer is allocated. Turning a
+//! surface into a list with `window.pixels` is capped at `MAX_PIXEL_LIST_BYTES`
+//! because each byte becomes a list value. The event queue holds at most
+//! `MAX_EVENTS` events, and `window.poll_event` is non-blocking: it answers the
+//! oldest queued event or `nothing` immediately.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -44,6 +55,14 @@ const MAX_DIMENSION: usize = 4096;
 /// 16 MiB is 2048 × 2048 RGBA pixels. The ceiling keeps a program from asking
 /// for a surface whose allocation is the only thing between it and a crash.
 const MAX_SURFACE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The largest total live surface bytes one program may hold at once.
+///
+/// A single surface is capped at `MAX_SURFACE_BYTES`, but `MAX_WINDOWS` such
+/// surfaces would still sum to 1 GiB; this aggregate budget keeps the whole
+/// program's pixel buffers to a bounded allocation that fails as a catchable
+/// `Runtime` error instead of an allocator abort.
+const MAX_TOTAL_SURFACE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The most live windows one program may hold at once.
 const MAX_WINDOWS: usize = 64;
@@ -66,6 +85,17 @@ const MAX_POINTER_COORDINATE: f64 = 1_000_000.0;
 /// The number of random bytes behind one window handle's serial.
 const TOKEN_BYTES: usize = 16;
 
+/// The internal prefix of the opaque object name carrying a window serial.
+const TOKEN_PREFIX: &str = "window_serial:";
+
+/// The largest surface `window.pixels` will turn into a list of byte values.
+///
+/// A surface byte becomes one boxed list value, so a 16 MiB surface would
+/// materialise millions of values; capping the enumeration keeps that
+/// amplification bounded while `window.open`, `window.fill`, `window.present`
+/// and `window.size` still work on the full 16 MiB surface.
+const MAX_PIXEL_LIST_BYTES: usize = 256 * 1024;
+
 /// The fields a window handle record carries.
 const KIND_FIELD: &str = "kind";
 const KIND_VALUE: &str = "window";
@@ -83,8 +113,9 @@ fn runtime(span: Span, message: impl Into<String>) -> Error {
 ///
 /// A serial rather than a value derived from the id: the id is a counter, so a
 /// record a program built by hand could otherwise spell a live window's handle.
-/// The serial is drawn from the host's random source, so the only way to name a
-/// window is to hold the record `window.open` answered.
+/// The serial is drawn from the host's random source and carried as the name of
+/// an opaque object, so the only way to name a window is to hold the record
+/// `window.open` answered.
 fn random_serial(span: Span) -> Result<String> {
     let mut bytes = [0u8; TOKEN_BYTES];
     crate::random::fill(&mut bytes).map_err(|error| {
@@ -93,13 +124,40 @@ fn random_serial(span: Span) -> Result<String> {
             format!("window.open: could not read random bytes for a window serial: {error}"),
         )
     })?;
-    Ok(hex::encode(bytes))
+    Ok(format!("{TOKEN_PREFIX}{}", hex::encode(bytes)))
+}
+
+/// Wraps one serial string in an opaque object value.
+fn serial_token(serial: &str) -> Value {
+    Value::object(serial.to_string(), Fields::new())
+}
+
+/// Whether `value` has the shape of a window serial token.
+///
+/// This checks only the shape; handle lookup also requires the token's
+/// allocation identity to match the exact object the registry minted.
+fn is_window_token_shape(value: &Value) -> bool {
+    let ValueKind::Object(token) = value.kind() else {
+        return false;
+    };
+    if !token.fields.is_empty() {
+        return false;
+    }
+    let Some(serial) = token.name.strip_prefix(TOKEN_PREFIX) else {
+        return false;
+    };
+    serial.len() == TOKEN_BYTES * 2
+        && serial
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// One live window and its software surface.
 struct WindowEntry {
     id: u64,
-    token: String,
+    /// The exact opaque token object `window.open` minted; the handle's token
+    /// must share this allocation identity, not merely spell its internal name.
+    token: Value,
     width: usize,
     height: usize,
     /// Row-major RGBA8 pixels, `width * height * 4` bytes.
@@ -112,6 +170,8 @@ struct WindowEntry {
 struct Registry {
     serial: u64,
     windows: Vec<WindowEntry>,
+    /// Sum of `pixels.len()` across every live window.
+    live_surface_bytes: usize,
 }
 
 impl Registry {
@@ -119,6 +179,7 @@ impl Registry {
         Registry {
             serial: 0,
             windows: Vec::new(),
+            live_surface_bytes: 0,
         }
     }
 }
@@ -141,7 +202,9 @@ thread_local! {
 /// before still names a window that is gone.
 pub fn reset() {
     REGISTRY.with(|cell| {
-        cell.borrow_mut().windows.clear();
+        let mut registry = cell.borrow_mut();
+        registry.windows.clear();
+        registry.live_surface_bytes = 0;
     });
 }
 
@@ -264,6 +327,22 @@ fn surface_bytes(call: &str, width: usize, height: usize, span: Span) -> Result<
     Ok(bytes)
 }
 
+/// Refuses a change that would push the program's live surface buffers past
+/// [`MAX_TOTAL_SURFACE_BYTES`].
+fn check_total_surface_bytes(call: &str, total: usize, span: Span) -> Result<()> {
+    if total > MAX_TOTAL_SURFACE_BYTES {
+        return Err(runtime(
+            span,
+            format!(
+                "{call}: the live windows would need {total} surface bytes, more than the \
+                 {MAX_TOTAL_SURFACE_BYTES}-byte total surface limit; close a window before \
+                 opening or resizing one"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn list_argument<'a>(
     call: &str,
     args: &'a [Value],
@@ -343,22 +422,28 @@ fn handle_index(registry: &Registry, call: &str, handle: &Value, span: Span) -> 
             ))
         }
     };
-    let token = match fields.get(TOKEN_FIELD).map(Value::kind) {
-        Some(ValueKind::Text(token)) => token.as_str(),
-        _ => {
-            return Err(runtime(
-                span,
-                format!("{call} requires a window handle carrying a text serial"),
-            ))
-        }
-    };
     let Some(index) = registry.windows.iter().position(|entry| entry.id == id) else {
         return Err(runtime(
             span,
             format!("{call}: the window handle is closed or was never issued"),
         ));
     };
-    if registry.windows[index].token != token {
+    let token_identity = match fields.get(TOKEN_FIELD) {
+        Some(value) if is_window_token_shape(value) => crate::value::value_identity(value),
+        Some(_) => {
+            return Err(runtime(
+                span,
+                format!("{call}: the window handle's serial does not match the window it names"),
+            ))
+        }
+        None => {
+            return Err(runtime(
+                span,
+                format!("{call} requires a window handle carrying an opaque serial"),
+            ))
+        }
+    };
+    if crate::value::value_identity(&registry.windows[index].token) != token_identity {
         return Err(runtime(
             span,
             format!("{call}: the window handle's serial does not match the window it names"),
@@ -367,16 +452,16 @@ fn handle_index(registry: &Registry, call: &str, handle: &Value, span: Span) -> 
     Ok(index)
 }
 
-fn handle_value(id: u64, token: &str) -> Value {
+fn handle_value(id: u64, token: Value) -> Value {
     let mut fields = Fields::new();
     fields.insert(KIND_FIELD.to_string(), Value::Text(KIND_VALUE.to_string()));
     fields.insert(ID_FIELD.to_string(), Value::Number(id as f64));
-    fields.insert(TOKEN_FIELD.to_string(), Value::Text(token.to_string()));
+    fields.insert(TOKEN_FIELD.to_string(), token);
     Value::record(fields)
 }
 
 /// `window.open(title, width, height)` — opens a headless window and its RGBA
-/// surface, answering an opaque window handle.
+/// surface, answering an opaque window handle record.
 fn open_with(registry: &mut Registry, args: &[Value], span: Span) -> Result<Value> {
     const CALL: &str = "window.open";
     let title = text_argument(CALL, args, 0, "a title", span)?;
@@ -401,7 +486,21 @@ fn open_with(registry: &mut Registry, args: &[Value], span: Span) -> Result<Valu
             ),
         ));
     }
-    let token = random_serial(span)?;
+    let new_total = registry
+        .live_surface_bytes
+        .checked_add(bytes)
+        .ok_or_else(|| {
+            runtime(
+                span,
+                format!(
+                    "{CALL}: the live windows would need more than the \
+                     {MAX_TOTAL_SURFACE_BYTES}-byte total surface limit"
+                ),
+            )
+        })?;
+    check_total_surface_bytes(CALL, new_total, span)?;
+    let serial = random_serial(span)?;
+    let token = serial_token(&serial);
     let id = registry.serial;
     registry.serial += 1;
     registry.windows.push(WindowEntry {
@@ -412,7 +511,8 @@ fn open_with(registry: &mut Registry, args: &[Value], span: Span) -> Result<Valu
         pixels: vec![0u8; bytes],
         events: VecDeque::new(),
     });
-    Ok(handle_value(id, &token))
+    registry.live_surface_bytes = new_total;
+    Ok(handle_value(id, token))
 }
 
 /// `window.close(handle)` — closes a window and releases its surface.
@@ -421,7 +521,9 @@ fn close_with(registry: &mut Registry, args: &[Value], span: Span) -> Result<Val
         .first()
         .ok_or_else(|| runtime(span, "window.close requires a window handle"))?;
     let index = handle_index(registry, "window.close", handle, span)?;
+    let freed = registry.windows[index].pixels.len();
     registry.windows.remove(index);
+    registry.live_surface_bytes = registry.live_surface_bytes.saturating_sub(freed);
     Ok(Value::Nothing())
 }
 
@@ -474,7 +576,20 @@ fn pixels_with(registry: &Registry, args: &[Value], span: Span) -> Result<Value>
         .first()
         .ok_or_else(|| runtime(span, "window.pixels requires a window handle"))?;
     let index = handle_index(registry, CALL, handle, span)?;
-    let entries = registry.windows[index]
+    let entry = &registry.windows[index];
+    if entry.pixels.len() > MAX_PIXEL_LIST_BYTES {
+        return Err(runtime(
+            span,
+            format!(
+                "{CALL}: a {}x{} surface holds {} bytes, more than the \
+                 {MAX_PIXEL_LIST_BYTES}-byte limit for turning pixels into a list",
+                entry.width,
+                entry.height,
+                entry.pixels.len()
+            ),
+        ));
+    }
+    let entries = entry
         .pixels
         .iter()
         .map(|byte| Value::Number(f64::from(*byte)))
@@ -757,6 +872,21 @@ fn push_event_with(registry: &mut Registry, args: &[Value], span: Span) -> Resul
     }
     if let Some((width, height)) = normalized.resize {
         let bytes = surface_bytes(CALL, width, height, span)?;
+        let old_bytes = registry.windows[index].pixels.len();
+        let new_total = registry
+            .live_surface_bytes
+            .checked_sub(old_bytes)
+            .and_then(|live| live.checked_add(bytes))
+            .ok_or_else(|| {
+                runtime(
+                    span,
+                    format!(
+                        "{CALL}: the live windows would need more than the \
+                         {MAX_TOTAL_SURFACE_BYTES}-byte total surface limit"
+                    ),
+                )
+            })?;
+        check_total_surface_bytes(CALL, new_total, span)?;
         let entry = &mut registry.windows[index];
         let mut pixels = vec![0u8; bytes];
         let keep_width = entry.width.min(width);
@@ -771,6 +901,7 @@ fn push_event_with(registry: &mut Registry, args: &[Value], span: Span) -> Resul
         entry.width = width;
         entry.height = height;
         entry.pixels = pixels;
+        registry.live_surface_bytes = new_total;
     }
     registry.windows[index].events.push_back(normalized.fields);
     Ok(Value::Nothing())

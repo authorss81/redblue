@@ -625,15 +625,22 @@ window.poll_event(handle)              // oldest queued event, or nothing; never
 window.push_event(handle, event)       // queue one validated input event
 window.backend()                       // {backend, surface, parity, gpu}
 ```
-The `window` module provides opt-in OS-level windows, an RGBA8 pixel surface with the
-same row-major layout the `rbos` framebuffer uses, and a non-blocking input event
-stream. Without `--allow-window` every call is a catchable `PermissionError` naming the
-call and the flag; `--allow-window` takes no path. `window.open` accepts a title up to
-256 bytes and whole-number dimensions from 1 to 4096 whose RGBA surface is at most
-16 MiB, answers an opaque handle record that cannot be forged or reused after
-`window.close`, and a program holds at most 64 live windows. `window.present` requires
-exactly `width * height * 4` byte values from 0 to 255; `window.fill` takes four RGBA
-bytes. `window.push_event` accepts `key_down`/`key_up` (`key`), `pointer_move`,
+The `window` module provides an opt-in deterministic headless RGBA8 pixel surface
+with the same row-major layout the `rbos` framebuffer uses, and a non-blocking,
+program-supplied synthetic input event queue. It creates no OS-level window and reads
+no OS input devices in this build. Without `--allow-window` every call is a catchable
+`PermissionError` naming the call and the flag; `--allow-window` takes no path.
+`window.open` accepts a title up to 256 bytes and whole-number dimensions from 1 to
+4096 whose RGBA surface is at most 16 MiB, answers an opaque handle record that cannot
+be forged or reused after `window.close`, and a program holds at most 64 live windows.
+The handle's per-open serial token is random and never printed (`say handle` shows
+`{kind: window, id: 0, token: <object>}`), and the registry authenticates that token
+by its allocation identity rather than by name, so even an object spelling the same
+internal name cannot forge a handle. `window.present` requires exactly
+`width * height * 4` byte values from 0 to 255; `window.fill` takes four RGBA bytes.
+`window.pixels` turns each surface byte into a list value, so it refuses a surface
+larger than 262144 bytes with a runtime error rather than materialising millions of
+values. `window.push_event` accepts `key_down`/`key_up` (`key`), `pointer_move`,
 `pointer_down`/`pointer_up` (`x`, `y` and `button` for button events), and `resize`
 (`width`, `height`, reallocating the surface while preserving the top-left overlap).
 A window queues at most 1024 events; `window.poll_event` drains them oldest-first and

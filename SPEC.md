@@ -2699,8 +2699,10 @@ output ceiling and a non-text event are catchable `RuntimeError`s naming the fun
 
 ### window
 
-The `window` module provides OS-level window, RGBA8 pixel-surface and non-blocking
-input primitives. It is opt-in like `ffi`: every `window.*` call is refused with a
+The `window` module provides a deterministic headless RGBA8 pixel surface and a
+non-blocking, program-supplied synthetic input event queue. It creates no OS-level
+window and reads no OS input devices in this build. It is opt-in like `ffi`: every
+`window.*` call is refused with a
 catchable `PermissionError` unless `rb run` was started with `--allow-window`, and
 `--allow-window` takes no path. The capability is checked before arguments, so a
 denied call with missing arguments still reports the missing grant.
@@ -2720,19 +2722,29 @@ catch error problem
 end
 ```
 
-`window.open(title, width, height)` answers an opaque window handle record owning a
-zero-filled RGBA8 surface. `title` is text of at most 256 bytes; `width` and `height`
+`window.open(title, width, height)` answers an opaque window handle record
+owning a zero-filled RGBA8 surface. `title` is text of at most 256 bytes; `width` and `height`
 are whole numbers from 1 to 4096, and a surface over 16 MiB is refused before
-allocation. A program may hold at most 64 live windows. Handles carry a kind, an id
-and a per-open serial: a forged record, a record of another kind, a window closed with
-`window.close`, and a handle reused after close are all catchable `Runtime` failures
-naming the call. `window.close` releases the window and its surface and answers
-`nothing`.
+allocation. A program may hold at most 64 live windows, and the live surfaces of
+one program together may not exceed 64 MiB; an `window.open` or `resize` event
+that would push the total past that budget is refused with a catchable `Runtime`
+error naming the limit. Handles carry a kind, an id
+and an opaque per-open serial token drawn from the random source and carried as an
+object whose internal name is never printed, so a handle's display is the stable
+`{kind: window, id: <id>, token: <object>}`. The registry authenticates the token by
+its allocation identity — the exact object instance `window.open` minted — rather
+than by comparing its internal name, so even a separately constructed object spelling
+that name cannot forge a handle; a forged record, a record of another kind, a window
+closed with `window.close`, and a handle reused after close are all catchable
+`Runtime` failures naming the call. `window.close` releases the window and its
+surface and answers `nothing`.
 
 The surface is row-major RGBA8 — four bytes per pixel, red, green, blue, alpha,
 with the top-left pixel first — matching the `rbos` framebuffer layout.
 `window.size(handle)` answers `{width, height}`. `window.pixels(handle)` copies the
-current surface into a list of whole numbers from 0 to 255, and
+current surface into a list of whole numbers from 0 to 255, refusing a surface larger
+than 262144 bytes with a catchable `RuntimeError` naming `window.pixels` and the limit
+rather than materialising one list value per byte, and
 `window.present(handle, pixels)` replaces the whole surface with a list of exactly
 `width * height * 4` such bytes. `window.fill(handle, rgba)` fills every pixel with a
 four-entry RGBA list; a wrong list length or a byte outside 0..255 is refused.
