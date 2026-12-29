@@ -71,7 +71,13 @@ pub fn run_tests_in(dir: impl AsRef<Path>) -> Result<TestResults> {
 /// inspect the listing first (to distinguish "no files" from "no tests") can
 /// pass the same list here instead of walking the directory a second time.
 pub fn run_test_files(files: &[PathBuf]) -> Result<TestResults> {
+    run_test_files_with_engine(files, crate::Engine::Bytecode)
+}
+
+/// Runs the discovered test files with the selected execution engine.
+pub fn run_test_files_with_engine(files: &[PathBuf], engine: crate::Engine) -> Result<TestResults> {
     let mut harness = TestHarness::new();
+    harness.set_engine(engine);
 
     for file in files {
         if let Err(e) = harness.run_file(file) {
