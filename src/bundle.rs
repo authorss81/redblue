@@ -852,8 +852,11 @@ impl Bundler<'_> {
             relative.push(pinned);
         }
         relative.push(format!("modules/{name}.rbl"));
+        relative.push(format!("src/{name}.rbl"));
         relative.push(format!("modules/{name}.redblue"));
+        relative.push(format!("src/{name}.redblue"));
         relative.push(format!("modules/{name}.rb"));
+        relative.push(format!("src/{name}.rb"));
         relative.push(format!("./modules/{name}"));
         relative.push(name.to_string());
 

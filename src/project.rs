@@ -43,6 +43,28 @@ pub const DEFAULT_VERSION: &str = "0.1.0";
 /// canonicalised (or lexically cleaned when it does not exist), so `..`
 /// components walk toward the parent rather than being treated as a child.
 pub fn find_project_root(start: &Path) -> Option<PathBuf> {
+    walk_up(start, has_manifest)
+}
+
+/// The root a test file belongs to: the nearest directory holding a
+/// `redblue.manifest` or a package marker (`rb.toml` / `package.json`).
+///
+/// Packages published by the registry carry `rb.toml` and/or `package.json`
+/// beside `src/` and `tests/` instead of `redblue.manifest`. Resolving an
+/// explicit `rb test tests/<name>_test.rbl` from such a package must stop at
+/// the package root rather than walking past it to an enclosing checkout's
+/// manifest, or the test's `import <name>` looks for modules under `tests/`.
+pub fn find_test_root(start: &Path) -> Option<PathBuf> {
+    walk_up(start, |dir| has_manifest(dir) || has_package_marker(dir))
+}
+
+/// Walks from `start` (or its containing directory for a file) upward until
+/// `is_root` accepts a directory.
+///
+/// `start` may be relative to the working directory; the path is canonicalised
+/// when it exists and lexically cleaned otherwise, so `..` walks toward the
+/// parent rather than being treated as a child name.
+fn walk_up(start: &Path, is_root: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let absolute = if start.is_absolute() {
         start.to_path_buf()
     } else {
@@ -55,7 +77,7 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
         start
     };
     loop {
-        if has_manifest(&current) {
+        if is_root(&current) {
             return Some(current);
         }
         if !current.pop() {
@@ -76,6 +98,16 @@ fn has_manifest(dir: &Path) -> bool {
         Ok(_) => true,
         Err(error) => error.kind() != ErrorKind::NotFound,
     }
+}
+
+/// Whether `dir` carries a registry package marker beside `src/` and `tests/`.
+fn has_package_marker(dir: &Path) -> bool {
+    ["rb.toml", "package.json"]
+        .iter()
+        .any(|marker| match fs::symlink_metadata(dir.join(marker)) {
+            Ok(_) => true,
+            Err(error) => error.kind() != ErrorKind::NotFound,
+        })
 }
 
 /// Removes `.` and resolves `..` in `path` without touching the filesystem.
