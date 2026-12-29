@@ -797,10 +797,9 @@ fn edge_a_loop_variable_is_not_visible_after_the_loop() {
     );
 }
 
-/// A name first assigned inside a loop body is not the loop's variable. Both
-/// engines write it where it already lives — the enclosing or global scope —
-/// so a closure over it reads the last write rather than a per-turn copy. The
-/// per-turn scope holds only the variable the loop statement binds.
+/// A name first assigned inside a loop body belongs to that turn, so a closure
+/// declared in the turn captures that turn's binding rather than the value
+/// written later outside the loop. Both engines agree on the per-turn result.
 #[test]
 fn edge_a_body_local_set_is_read_live_by_both_engines() {
     assert_both_yield(
@@ -815,7 +814,191 @@ fn edge_a_body_local_set_is_read_live_by_both_engines() {
         set body_only to 99
         give back f()
         ",
-        "99",
+        "1",
+    );
+}
+
+/// The reproduction from the finding: a body-local `set` in a `for each` loop
+/// gets its own binding for each turn, so every closure captures its own value.
+#[test]
+fn edge_body_local_for_each_closures_capture_each_turn() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [0, 1, 2]
+            set x to i * 10
+            set fs to push(fs, to () give back x end)
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[0, 10, 20]",
+    );
+}
+
+/// The same per-turn capture applies to `for ... from` turns.
+#[test]
+fn edge_body_local_for_range_closures_capture_each_turn() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i from 1 to 3
+            set x to i * 10
+            set fs to push(fs, to () give back x end)
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[10, 20, 30]",
+    );
+}
+
+/// A body-local name is gone when the loop leaves: reading it afterwards is an
+/// `Unknown variable` error on both engines.
+#[test]
+fn edge_body_local_set_is_not_visible_after_the_loop() {
+    let source = "
+        for each i in [1, 2]
+            set body_only to i
+        end
+        give back body_only
+    ";
+    let tree_walker = eval_err(source);
+    assert!(
+        tree_walker
+            .to_string()
+            .contains("Unknown variable 'body_only'"),
+        "tree-walker: {tree_walker}"
+    );
+    let bytecode = eval_bytecode(source).expect_err("the bytecode VM should not know 'body_only'");
+    assert!(
+        bytecode
+            .to_string()
+            .contains("Unknown variable 'body_only'"),
+        "bytecode: {bytecode}"
+    );
+}
+
+/// A name already bound before the loop is still that outer binding: assigning
+/// it inside the body updates it, and the final value is read after the loop.
+#[test]
+fn edge_body_local_set_updates_an_enclosing_binding() {
+    assert_both_yield(
+        "
+        set total to 0
+        for each i in [1, 2, 3]
+            set total to total + i
+        end
+        give back total
+        ",
+        "6",
+    );
+}
+
+/// An empty iterable runs no turn at all, so its body-local name is never born.
+#[test]
+fn edge_body_local_empty_iterable_runs_no_turn() {
+    assert_both_yield(
+        "
+        set seen to []
+        for each i in []
+            set body_only to i
+            set seen to push(seen, body_only)
+        end
+        give back seen
+        ",
+        "[]",
+    );
+}
+
+/// One turn still gets its own body-local binding that its closure captures.
+#[test]
+fn edge_body_local_singleton_turn_captures_its_closure() {
+    assert_both_yield(
+        "
+        set f to nothing
+        for each i in [42]
+            set x to i + 1
+            set f to to () give back x end
+        end
+        give back f()
+        ",
+        "43",
+    );
+}
+
+/// `skip` and `break` end their turns cleanly: each closure keeps the body-local
+/// value of the turn that declared it.
+#[test]
+fn edge_body_local_skip_and_break_turns_capture_their_own_value() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [1, 2, 3, 4]
+            set x to i * 10
+            set fs to push(fs, to () give back x end)
+            if i is 2 then skip end
+            if i is 3 then break end
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[10, 20, 30]",
+    );
+}
+
+/// A nested loop gives each inner turn its own binding while the outer turn's
+/// body-local binding stays visible to the closures the inner turns declare.
+#[test]
+fn edge_body_local_nested_loops_capture_their_own_turns() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [1, 2]
+            set x to i * 10
+            for each j in [1, 2]
+                set y to x + j
+                set fs to push(fs, to () give back y end)
+            end
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[11, 12, 21, 22]",
+    );
+}
+
+/// A closure over a turn-local body name reads and assigns its own captured copy,
+/// so a call never changes another call's or another turn's binding.
+#[test]
+fn edge_body_local_closure_reads_and_assigns_its_turn_copy() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [1, 2]
+            set counter to i * 10
+            set fs to push(fs, to (step)
+                set counter to counter + step
+                give back counter
+            end)
+        end
+        set first to fs[0]
+        set second to fs[1]
+        give back [first(1), first(1), second(5), second(5)]
+        ",
+        "[11, 11, 25, 25]",
     );
 }
 
