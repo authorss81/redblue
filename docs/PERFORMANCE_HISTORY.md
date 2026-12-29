@@ -1054,3 +1054,67 @@ When executing any optimization phase, the agent must adhere to the following pr
     --md-out target/tmp/phase215_bench.md --json-out target/tmp/phase215_bench.json
   ```
 
+### Phase 216: Full-Language Fast-Path Integration & Release Benchmark Parity Gate
+* **Integration Mechanism**:
+  * `src/build.rs` now records the escaped program source as a `source-text`
+    trailer field when building an executable artifact, and renders runtime
+    diagnostics through `Error::render` with the original `source` path and
+    source line. AOT-native executables, bytecode-fallback executables, and
+    `rb run` now agree on the full diagnostic (message, `--> path:line:col`,
+    source line and caret) instead of the AOT artifact printing only the bare
+    `--> line:col` position. Artifacts without the field keep the previous
+    formatting fallback. This applies to every Host artifact (including plain
+    `rb build --target host`): the full source is intentionally embedded with
+    no size cap, disclosing source in the artifact and scaling artifact size
+    with source length in exchange for diagnostic parity.
+  * `scripts/bench_vs_rust.py` now compares four workloads across the default
+    tiered bytecode/JIT engine (`rb run`), the tree-walker (`rb run
+    --interpreter`), typed AOT (`rb build --native`), `rustc -O`, and `cc -O2`
+    (a missing C compiler is warned about and skipped). Every timed run
+    requires the full stdout to equal `<expected>\n` exactly; build output must
+    name the expected `Codegen: aot-native` or `Codegen: bytecode-fallback`;
+    `--check` enforces a documented `>= 2.0×` (`SPEEDUP_GATE_MARGIN`) speedup
+    over `--interpreter` on gated loop/direct-call/recursive workloads, prints
+    explicit `GATE PASS` / `GATE SKIPPED` lines with measured ratios for exempt
+    workloads, and emits JSON/Markdown results for the registry.
+* **Hardware**: AMD EPYC 7763 64-Core Processor (4 vCPU visible),
+  Linux 7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`,
+  `cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0`, release build
+  (`cargo build --release --bin rb`), same machine back-to-back.
+* **Measured Timings (`scripts/bench_vs_rust.py --rb target/release/rb --runs 3 --check`, medians)**:
+
+  | Benchmark | `rb run` JIT (median) | `--interpreter` (median) | JIT speedup | AOT (median) | AOT speedup | `rustc -O` | `cc -O2` | AOT / rustc | AOT / C |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `tight_int_loop` | 0.0151 s | 0.5861 s | **38.77×** | 0.0227 s | **25.83×** | 0.0010 s | 0.0010 s | 22.9× | 21.8× |
+  | `call_loop_500k` | 0.0105 s | 0.5699 s | **54.47×** | 0.0174 s | **32.76×** | 0.0017 s | 0.0015 s | 10.0× | 11.5× |
+  | `fib_24` | 0.2414 s | 0.1419 s | 0.59× | 0.0133 s | **10.68×** | 0.0011 s | 0.0008 s | 11.8× | 16.3× |
+  | `list_sum_50k` | 2.7770 s | 0.0700 s | 0.03× | 2.7744 s | 0.03× | 0.0011 s | 0.0009 s | 2429.0× | 3185.5× |
+
+  Under the `>= 2.0×` gate margin, dynamic JIT passed on `tight_int_loop`
+  (38.77×) and `call_loop_500k` (54.47×); typed AOT passed on those two plus
+  recursive `fib_24` (10.68×). `fib_24` and `list_sum_50k` have no OSR loop and
+  `list_sum_50k` remains on the bytecode/list-builtin fallback (`Codegen:
+  bytecode-fallback`), so their slower default-engine/AOT timings are printed
+  as explicit `GATE SKIPPED` lines with their measured ratios (0.59×, 0.03×)
+  rather than silently exempted. Both builds reported the expected codegen
+  class (`aot-native` for the first three, `bytecode-fallback` for
+  `list_sum_50k`) and every timed engine run produced full stdout exactly equal
+  to the expected value plus newline (`499999500000\n`, `500000\n`, `46368\n`,
+  `1249975000\n`).
+* **Semantic Invariant**: `phase_216_fast_path_integration_test` (6 tests)
+  pins parity across default bytecode/JIT, `--interpreter`, and AOT artifacts
+  for packages/modules/async, closures + `when` patterns + numeric lists,
+  try/catch/finally + buffers, native loop/recursion, and full runtime-error
+  diagnostics including source path/line/caret; `build_target_test` (23),
+  `phase_210_aot_native_test` (12), `phase_213_default_engine_test` (27), and
+  the library unit suite (`cargo test --lib`, 1135 passed) are green.
+* **Reproduction**:
+  ```bash
+  cargo build --release --bin rb
+  TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
+    --rb "$PWD/target/release/rb" --runs 3 --check \
+    --md-out target/tmp/bench_release_216.md \
+    --json-out target/tmp/bench_release_216.json
+  cargo test --test phase_216_fast_path_integration_test
+  ```
+
