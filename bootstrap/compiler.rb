@@ -5114,7 +5114,15 @@ to compile_expr_with_fold(expr, line, column, folded)
         end
     end
     if expr.k is "prop" then
-        compile_expr(expr.o, line, column)
+        // A receiver that is a plain name carries aux 2 on its LOAD so the VM
+        // can resolve `Module.member` against the module alias while ordinary
+        // bound values keep their normal property read.
+        if expr.o.k is "var" then
+            emit_name(3, expr.o.n, 2, line, column)
+        end
+        if expr.o.k is not "var" then
+            compile_expr(expr.o, line, column)
+        end
         emit_name(7, expr.p, 0, line, column)
     end
     if expr.k is "index" then
