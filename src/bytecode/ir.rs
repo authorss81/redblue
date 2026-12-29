@@ -268,10 +268,7 @@ pub enum IrOp {
     /// Declares a read-only constant binding.
     DeclareConst { name: u32, value: ValueId },
     /// Starts an object declaration whose fields follow before `FinishObject`.
-    DefObject {
-        name: u32,
-        parent: Option<u32>,
-    },
+    DefObject { name: u32, parent: Option<u32> },
     /// Declares one field on the object currently being assembled.
     DefField { name: u32, value: ValueId },
     /// Completes the object declaration and produces its record value.
