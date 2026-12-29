@@ -241,6 +241,9 @@ pub enum IrOp {
     /// A direct function call retained only in the call-aware lowering pass
     /// before direct-call inlining.
     Call { name: u32, args: Vec<ValueId> },
+    /// Reads a helper routine's incoming parameter `index` from the native or
+    /// portable frame. Produced only by direct-call helper lowering.
+    Parameter(u32),
     /// Declares a function value for `DEF_FUNCTION`. `template` indexes the
     /// compile-time function declaration table.
     DefFunction {
@@ -1129,6 +1132,7 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
                                 | IrOp::Binary { .. }
                                 | IrOp::Unary { .. }
                                 | IrOp::Call { .. }
+                                | IrOp::Parameter(_)
                         )
                     })
                     .count()
@@ -1208,6 +1212,7 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
                     | IrOp::Binary { .. }
                     | IrOp::Unary { .. }
                     | IrOp::Call { .. }
+                    | IrOp::Parameter(_)
             );
             match (instruction.result, produces) {
                 (Some(result), true) => define(result, block_index, position + 1)?,
@@ -1394,7 +1399,8 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
                 | IrOp::Load { .. }
                 | IrOp::DefFunction { .. }
                 | IrOp::StoreLoopVariable(_)
-                | IrOp::DropBinding(_) => Vec::new(),
+                | IrOp::DropBinding(_)
+                | IrOp::Parameter(_) => Vec::new(),
                 IrOp::Copy(value) => vec![*value],
                 IrOp::Store { value, .. } => vec![*value],
                 IrOp::Binary { left, right, .. } => vec![*left, *right],

@@ -116,6 +116,7 @@ pub enum AotSymbol {
     LoopReset,
     Recycle,
     ReturnOffset,
+    CallDepth,
 }
 
 impl AotSymbol {
@@ -134,6 +135,7 @@ impl AotSymbol {
             AotSymbol::LoopReset => 9,
             AotSymbol::Recycle => 10,
             AotSymbol::ReturnOffset => 11,
+            AotSymbol::CallDepth => 12,
         }
     }
 
@@ -152,6 +154,7 @@ impl AotSymbol {
             9 => AotSymbol::LoopReset,
             10 => AotSymbol::Recycle,
             11 => AotSymbol::ReturnOffset,
+            12 => AotSymbol::CallDepth,
             _ => return None,
         })
     }
@@ -492,6 +495,22 @@ impl Drop for NativeCallGuard<'_> {
     }
 }
 
+/// A pure top-level function compiled for direct calls (including recursion).
+///
+/// Parameters are passed as ordinary tagged values into reserved local SSA
+/// slots; the body has no global writes, side effects or loops, so it can run
+/// either as an x86-64 stack-frame routine or through the portable evaluator.
+#[derive(Clone)]
+pub(crate) struct NativeHelper {
+    pub(crate) name: String,
+    pub(crate) arity: usize,
+    pub(crate) arg_slots: Vec<ValueId>,
+    pub(crate) function: IrFunction,
+    pub(crate) max_phis: usize,
+    source_spans: Vec<Span>,
+    statement_offsets: Vec<u32>,
+}
+
 /// A verified function compiled for native or portable execution.
 pub struct NativeProgram {
     pub(crate) function: IrFunction,
@@ -508,12 +527,16 @@ pub struct NativeProgram {
     pub(crate) loop_plan: LoopPlan,
     pub(crate) max_steps: usize,
     pub(crate) max_iterations: usize,
+    pub(crate) max_call_depth: usize,
     /// Synthetic inlined-instruction offsets mapped back to their call-site
     /// bytecode offset for OSR deoptimization snapshots.
     pub(crate) inline_offsets: BTreeMap<u32, u32>,
     /// SSA value ids that must stay rooted when a loop header recycles float
     /// slots, indexed by block id (`None` for blocks without a back edge).
     pub(crate) recycle_live: Vec<Option<Box<[ValueId]>>>,
+    /// Pure multi-block / recursive top-level functions compiled as native
+    /// helper routines or interpreted directly by the portable backend.
+    pub(crate) helpers: Vec<NativeHelper>,
     #[cfg(all(unix, target_arch = "x86_64"))]
     pub(crate) executable: Option<ExecutableMemory>,
     /// Relocations for the emitted machine code. Valid on every target as an
@@ -573,6 +596,27 @@ impl NativeProgram {
     /// Builder form of [`NativeProgram::set_max_iterations`].
     pub fn with_max_iterations(mut self, max_iterations: usize) -> Self {
         self.set_max_iterations(max_iterations);
+        self
+    }
+
+    /// The call-depth cap enforced for direct calls to native helper routines.
+    pub fn max_call_depth(&self) -> usize {
+        self.max_call_depth
+    }
+
+    /// Sets the native helper call-depth cap for subsequent runs. A zero value
+    /// selects the interpreter's default [`crate::interpreter::MAX_CALL_DEPTH`].
+    pub fn set_max_call_depth(&mut self, max_call_depth: usize) {
+        self.max_call_depth = if max_call_depth == 0 {
+            crate::interpreter::MAX_CALL_DEPTH
+        } else {
+            max_call_depth
+        };
+    }
+
+    /// Builder form of [`NativeProgram::set_max_call_depth`].
+    pub fn with_max_call_depth(mut self, max_call_depth: usize) -> Self {
+        self.set_max_call_depth(max_call_depth);
         self
     }
 
@@ -640,7 +684,7 @@ impl NativeProgram {
         for (slot, name) in self.var_names.iter().enumerate() {
             if constants.iter().any(|constant| constant == name) {
                 if let Some(flag) = state.constant_flags.get_mut(slot) {
-                    *flag = true;
+                    *flag = 1;
                 }
             }
         }
@@ -822,6 +866,7 @@ impl NativeProgram {
                     | IrOp::Load { .. }
                     | IrOp::DefFunction { .. }
                     | IrOp::DropBinding(_)
+                    | IrOp::Parameter(_)
                     | IrOp::StoreLoopVariable(_) => {}
                     IrOp::Copy(value) => require(*value, "copy operand")?,
                     IrOp::Store { value, .. }
@@ -1086,6 +1131,8 @@ pub fn compile_chunk_with_backend(
         .iter()
         .map(|instruction| Span::new(instruction.line as usize, instruction.column as usize))
         .collect();
+    let mut helpers = collect_native_helpers(&chunk.main, &chunk.constants)?;
+    let helper_names: BTreeSet<String> = helpers.iter().map(|helper| helper.name.clone()).collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
         &mut function,
@@ -1093,7 +1140,9 @@ pub fn compile_chunk_with_backend(
         &chunk.constants,
         &mut spans,
         &mut inline_offsets,
+        &helper_names,
     )?;
+    remap_native_helpers(&mut helpers, &mut spans);
     verify_function(&function)?;
     let loop_sites = crate::bytecode::format::loop_sites(&chunk.main);
     compile_internal(
@@ -1107,6 +1156,7 @@ pub fn compile_chunk_with_backend(
             stack_layout: Some(stack_layout),
             inline_offsets,
         },
+        helpers,
     )
 }
 
@@ -1135,6 +1185,8 @@ pub fn load_aot_chunk(
         .iter()
         .map(|instruction| Span::new(instruction.line as usize, instruction.column as usize))
         .collect();
+    let mut helpers = collect_native_helpers(&chunk.main, &chunk.constants)?;
+    let helper_names: BTreeSet<String> = helpers.iter().map(|helper| helper.name.clone()).collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
         &mut function,
@@ -1142,14 +1194,22 @@ pub fn load_aot_chunk(
         &chunk.constants,
         &mut spans,
         &mut inline_offsets,
+        &helper_names,
     )?;
+    remap_native_helpers(&mut helpers, &mut spans);
     verify_function(&function)?;
     let loop_sites = crate::bytecode::format::loop_sites(&chunk.main);
+    let helper_statement_offsets: BTreeSet<u32> = helpers
+        .iter()
+        .flat_map(|helper| helper.statement_offsets.iter().copied())
+        .collect();
     let prepared = prepare(
         &function,
         &chunk.constants,
         Some(&chunk.main.code),
         Some(&loop_sites),
+        &helper_names,
+        helper_statement_offsets,
     )?;
     let recycle_live = compute_recycle_live_sets(&function);
     #[cfg(all(unix, target_arch = "x86_64"))]
@@ -1177,8 +1237,10 @@ pub fn load_aot_chunk(
             loop_plan: prepared.loop_plan,
             max_steps: crate::interpreter::resolve_max_steps(),
             max_iterations: crate::interpreter::resolve_max_iterations(),
+            max_call_depth: crate::interpreter::resolve_max_call_depth(),
             inline_offsets,
             recycle_live,
+            helpers,
             executable: Some(executable),
             aot_relocations: relocations.to_vec(),
         })
@@ -1421,6 +1483,7 @@ fn inline_direct_calls(
     constants: &[Constant],
     spans: &mut Vec<Span>,
     inline_offsets: &mut BTreeMap<u32, u32>,
+    helper_names: &BTreeSet<String>,
 ) -> std::result::Result<(), JitError> {
     let declarations = declaration_sites(function, constants);
     let dominators = dominator_intervals(function);
@@ -1474,6 +1537,12 @@ fn inline_direct_calls(
                     callee_block.arity
                 )));
             }
+            if helper_names.contains(&callee_name) {
+                // Keep the Call op: the native/portable backends dispatch it to
+                // the compiled helper routine (including recursive calls).
+                replacement.push(instruction);
+                continue;
+            }
             let callee = lower_block(callee_block, constants).map_err(|_| {
                 JitError::UnsupportedOperation(format!(
                     "'{callee_name}' at offset {call_offset} is not a pure inlineable function"
@@ -1503,7 +1572,7 @@ fn inline_direct_calls(
         function.blocks[block_index].instructions = replacement;
     }
     function.value_count = next_value;
-    prune_function_declarations(function, constants)?;
+    prune_function_declarations(function, constants, helper_names)?;
     Ok(())
 }
 
@@ -1517,6 +1586,7 @@ fn inline_direct_calls(
 fn prune_function_declarations(
     function: &mut IrFunction,
     constants: &[Constant],
+    helper_names: &BTreeSet<String>,
 ) -> std::result::Result<(), JitError> {
     let mut removals: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (block_index, block) in function.blocks.iter().enumerate() {
@@ -1555,7 +1625,13 @@ fn prune_function_declarations(
                     instruction.offset
                 )));
             }
-            if name_referenced_outside(function, constants, name, (block_index, store_index)) {
+            if name_referenced_outside(
+                function,
+                constants,
+                name,
+                (block_index, store_index),
+                helper_names,
+            ) {
                 return Err(JitError::UnsupportedOperation(format!(
                     "function binding '{name}' at offset {} is observed as a value",
                     instruction.offset
@@ -1585,6 +1661,7 @@ fn ir_op_operands(op: &IrOp) -> Vec<ValueId> {
         | IrOp::Load { .. }
         | IrOp::DefFunction { .. }
         | IrOp::DropBinding(_)
+        | IrOp::Parameter(_)
         | IrOp::StoreLoopVariable(_) => Vec::new(),
         IrOp::Copy(value)
         | IrOp::Store { value, .. }
@@ -1632,6 +1709,7 @@ fn name_referenced_outside(
     constants: &[Constant],
     name: &str,
     skip: (usize, usize),
+    helper_names: &BTreeSet<String>,
 ) -> bool {
     let matches_name = |constant: u32| {
         matches!(
@@ -1649,8 +1727,10 @@ fn name_referenced_outside(
                 | IrOp::Store { name: constant, .. }
                 | IrOp::DeclareConst { name: constant, .. }
                 | IrOp::DropBinding(constant)
-                | IrOp::StoreLoopVariable(constant)
-                | IrOp::Call { name: constant, .. } => matches_name(*constant),
+                | IrOp::StoreLoopVariable(constant) => matches_name(*constant),
+                IrOp::Call { name: constant, .. } => {
+                    matches_name(*constant) && !helper_names.contains(name)
+                }
                 _ => false,
             };
             if referenced {
@@ -1675,6 +1755,245 @@ fn find_direct_callee<'a>(
         }
     }
     found
+}
+
+/// Finds the pure recursive/multi-block function set that must be compiled as
+/// native helper routines rather than inlined at each call site.
+fn collect_native_helpers(
+    main_block: &crate::bytecode::format::Block,
+    constants: &[Constant],
+) -> std::result::Result<Vec<NativeHelper>, JitError> {
+    let mut blocks: BTreeMap<String, &crate::bytecode::format::Block> = BTreeMap::new();
+    let mut duplicate = BTreeSet::new();
+    for block in &main_block.blocks {
+        if block.kind != crate::bytecode::BlockKind::Function {
+            continue;
+        }
+        if blocks.insert(block.name.clone(), block).is_some() {
+            duplicate.insert(block.name.clone());
+        }
+    }
+    for name in duplicate {
+        blocks.remove(&name);
+    }
+    if blocks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let call_targets = |block: &crate::bytecode::format::Block| -> BTreeSet<String> {
+        let mut targets = BTreeSet::new();
+        for instruction in &block.code {
+            if instruction.opcode == Opcode::Call {
+                if let Some(Constant::Text(name)) = constants.get(instruction.arg as usize) {
+                    targets.insert(name.clone());
+                }
+            }
+        }
+        targets
+    };
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, block) in &blocks {
+        let targets = call_targets(block)
+            .into_iter()
+            .filter(|target| blocks.contains_key(target))
+            .collect();
+        graph.insert(name.clone(), targets);
+    }
+    // A function is recursive when it can reach itself through direct calls.
+    let mut recursive = BTreeSet::new();
+    for start in graph.keys() {
+        let mut seen = BTreeSet::new();
+        let mut stack: Vec<String> = graph
+            .get(start)
+            .map(|edges| edges.iter().cloned().collect())
+            .unwrap_or_default();
+        while let Some(node) = stack.pop() {
+            if node == *start {
+                recursive.insert(start.clone());
+                break;
+            }
+            if !seen.insert(node.clone()) {
+                continue;
+            }
+            if let Some(edges) = graph.get(&node) {
+                stack.extend(edges.iter().cloned());
+            }
+        }
+    }
+    if recursive.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Include every function reachable from a recursive body so nested pure
+    // helpers can be called from native frames too.
+    let mut helper_names = recursive;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for name in helper_names.clone() {
+            if let Some(targets) = graph.get(&name) {
+                for target in targets {
+                    if blocks.contains_key(target) && helper_names.insert(target.clone()) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut helpers = Vec::with_capacity(helper_names.len());
+    for name in &helper_names {
+        let block = blocks
+            .get(name)
+            .copied()
+            .ok_or_else(|| JitError::InvalidIr(format!("helper function '{name}' disappeared")))?;
+        helpers.push(build_native_helper(block, constants, &helper_names)?);
+    }
+    Ok(helpers)
+}
+
+fn build_native_helper(
+    block: &crate::bytecode::format::Block,
+    constants: &[Constant],
+    helper_names: &BTreeSet<String>,
+) -> std::result::Result<NativeHelper, JitError> {
+    let name = block.name.clone();
+    let (mut function, _) =
+        lower_block_with_calls_with_stack_layout(block, constants).map_err(|error| {
+            JitError::UnsupportedOperation(format!(
+                "'{name}' is not a pure native helper function: {error}"
+            ))
+        })?;
+    let arity = block.params.len();
+    if block.arity as usize != arity {
+        return Err(JitError::UnsupportedOperation(format!(
+            "'{name}' declares arity {} but has {} parameter name(s)",
+            block.arity, arity
+        )));
+    }
+    let max_phis = function
+        .blocks
+        .iter()
+        .map(|ir_block| ir_block.phis.len())
+        .max()
+        .unwrap_or(0);
+    let base = function.value_count + max_phis as u32;
+    let arg_slots: Vec<ValueId> = (0..arity).map(|index| base + index as u32).collect();
+    let param_index = |name_const: u32| -> Option<usize> {
+        let Constant::Text(text) = constants.get(name_const as usize)? else {
+            return None;
+        };
+        block.params.iter().position(|param| param == text)
+    };
+    for ir_block in &mut function.blocks {
+        let has_back_edge = match &ir_block.terminator {
+            IrTerminator::Jump(target) => *target <= ir_block.id,
+            IrTerminator::Branch {
+                if_true, if_false, ..
+            } => *if_true <= ir_block.id || *if_false <= ir_block.id,
+            IrTerminator::Return(_) => false,
+        };
+        if has_back_edge {
+            return Err(JitError::UnsupportedOperation(format!(
+                "'{name}' contains a loop, which the recursive native helper subset does not support"
+            )));
+        }
+        for instruction in &mut ir_block.instructions {
+            match &instruction.op {
+                IrOp::Load {
+                    name: name_const,
+                    receiver,
+                } => {
+                    if *receiver {
+                        return Err(JitError::UnsupportedOperation(format!(
+                            "'{name}' reads a property receiver, not a pure parameter"
+                        )));
+                    }
+                    let parameter = param_index(*name_const).ok_or_else(|| {
+                        JitError::UnsupportedOperation(format!(
+                            "'{name}' reads non-parameter global state"
+                        ))
+                    })?;
+                    instruction.op = IrOp::Parameter(parameter as u32);
+                }
+                IrOp::DropBinding(name_const) => {
+                    if param_index(*name_const).is_none() {
+                        return Err(JitError::UnsupportedOperation(format!(
+                            "'{name}' drops a non-parameter binding"
+                        )));
+                    }
+                    instruction.op = IrOp::Nop;
+                }
+                IrOp::Nop
+                | IrOp::Const(_)
+                | IrOp::Copy(_)
+                | IrOp::Binary { .. }
+                | IrOp::Unary { .. }
+                | IrOp::Pop(_) => {}
+                IrOp::Call { name: target, .. } => {
+                    let target_name = match constants.get(*target as usize) {
+                        Some(Constant::Text(text)) => text.as_str(),
+                        _ => "",
+                    };
+                    if !helper_names.contains(target_name) {
+                        return Err(JitError::UnsupportedOperation(format!(
+                            "'{name}' calls non-helper function '{target_name}'"
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(JitError::UnsupportedOperation(format!(
+                        "'{name}' contains an operation outside the pure recursive native subset"
+                    )));
+                }
+            }
+        }
+    }
+    verify_function(&function).map_err(|error| match error {
+        LowerError::Verification(message) => JitError::InvalidIr(message),
+        other => JitError::from(other),
+    })?;
+    let source_spans: Vec<Span> = block
+        .code
+        .iter()
+        .map(|instruction| Span::new(instruction.line as usize, instruction.column as usize))
+        .collect();
+    let statement_offsets: Vec<u32> = block
+        .code
+        .iter()
+        .enumerate()
+        .filter(|(_, instruction)| {
+            instruction.opcode == Opcode::Nop
+                && instruction.arg == crate::bytecode::STATEMENT_MARKER
+        })
+        .map(|(offset, _)| offset as u32)
+        .collect();
+    Ok(NativeHelper {
+        name,
+        arity,
+        arg_slots,
+        function,
+        max_phis,
+        source_spans,
+        statement_offsets,
+    })
+}
+
+/// Appends helper source spans and remaps all helper offsets into the same
+/// synthetic offset space used by inlined instructions.
+fn remap_native_helpers(helpers: &mut [NativeHelper], spans: &mut Vec<Span>) {
+    for helper in helpers {
+        let base = spans.len() as u32;
+        spans.extend(helper.source_spans.iter().copied());
+        let mut remapped_statements = Vec::with_capacity(helper.statement_offsets.len());
+        for offset in &helper.statement_offsets {
+            remapped_statements.push(base + *offset);
+        }
+        helper.statement_offsets = remapped_statements;
+        for block in &mut helper.function.blocks {
+            block.offset += base;
+            for instruction in &mut block.instructions {
+                instruction.offset += base;
+            }
+        }
+    }
 }
 
 /// Metadata for the direct call being expanded by [`inline_callee_body`].
@@ -2010,6 +2329,8 @@ pub fn compile_block_with_backend(
         .iter()
         .map(|instruction| Span::new(instruction.line as usize, instruction.column as usize))
         .collect();
+    let mut helpers = collect_native_helpers(block, constants)?;
+    let helper_names: BTreeSet<String> = helpers.iter().map(|helper| helper.name.clone()).collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
         &mut function,
@@ -2017,7 +2338,9 @@ pub fn compile_block_with_backend(
         constants,
         &mut spans,
         &mut inline_offsets,
+        &helper_names,
     )?;
+    remap_native_helpers(&mut helpers, &mut spans);
     let loop_sites = crate::bytecode::format::loop_sites(block);
     compile_internal(
         &function,
@@ -2030,6 +2353,7 @@ pub fn compile_block_with_backend(
             stack_layout: Some(stack_layout),
             inline_offsets,
         },
+        helpers,
     )
 }
 
@@ -2073,7 +2397,13 @@ pub fn compile_function_with_backend(
             }
         }
     }
-    compile_internal(function, constants, backend, CompileSource::none())
+    compile_internal(
+        function,
+        constants,
+        backend,
+        CompileSource::none(),
+        Vec::new(),
+    )
 }
 
 /// Source-level metadata attached to a compiled function when it comes from a
@@ -2103,6 +2433,7 @@ fn compile_internal(
     constants: &[Constant],
     backend: BackendKind,
     meta: CompileSource<'_>,
+    helpers: Vec<NativeHelper>,
 ) -> std::result::Result<NativeProgram, JitError> {
     if backend == BackendKind::X86_64Native && !BackendKind::native_supported() {
         return Err(JitError::UnsupportedPlatform(
@@ -2116,7 +2447,19 @@ fn compile_internal(
         stack_layout,
         inline_offsets,
     } = meta;
-    let prepared = prepare(function, constants, source, source_sites)?;
+    let helper_names: BTreeSet<String> = helpers.iter().map(|helper| helper.name.clone()).collect();
+    let helper_statement_offsets: BTreeSet<u32> = helpers
+        .iter()
+        .flat_map(|helper| helper.statement_offsets.iter().copied())
+        .collect();
+    let prepared = prepare(
+        function,
+        constants,
+        source,
+        source_sites,
+        &helper_names,
+        helper_statement_offsets,
+    )?;
     let recycle_live = compute_recycle_live_sets(function);
     let max_steps = crate::interpreter::resolve_max_steps();
     let max_iterations = crate::interpreter::resolve_max_iterations();
@@ -2136,8 +2479,10 @@ fn compile_internal(
             loop_plan: prepared.loop_plan,
             max_steps,
             max_iterations,
+            max_call_depth: crate::interpreter::resolve_max_call_depth(),
             inline_offsets,
             recycle_live,
+            helpers,
             #[cfg(all(unix, target_arch = "x86_64"))]
             executable: None,
             aot_relocations: Vec::new(),
@@ -2146,7 +2491,7 @@ fn compile_internal(
             #[cfg(all(unix, target_arch = "x86_64"))]
             {
                 let (machine_code, executable, aot_relocations) =
-                    native::compile(function, constants, &prepared, &recycle_live)?;
+                    native::compile(function, constants, &prepared, &recycle_live, &helpers)?;
                 Ok(NativeProgram {
                     function: function.clone(),
                     constants: constants.to_vec(),
@@ -2162,8 +2507,10 @@ fn compile_internal(
                     loop_plan: prepared.loop_plan,
                     max_steps,
                     max_iterations,
+                    max_call_depth: crate::interpreter::resolve_max_call_depth(),
                     inline_offsets,
                     recycle_live,
+                    helpers,
                     executable: Some(executable),
                     aot_relocations,
                 })
@@ -2233,6 +2580,8 @@ fn prepare(
     constants: &[Constant],
     source: Option<&[Instruction]>,
     source_sites: Option<&[LoopSite]>,
+    helper_names: &BTreeSet<String>,
+    helper_statement_offsets: BTreeSet<u32>,
 ) -> std::result::Result<Prepared, JitError> {
     if function.blocks.is_empty() {
         return Err(JitError::InvalidIr(
@@ -2331,7 +2680,7 @@ fn prepare(
             }
             let offset = instruction.offset;
             match &instruction.op {
-                IrOp::Nop | IrOp::Pop(_) => {}
+                IrOp::Nop | IrOp::Pop(_) | IrOp::Parameter(_) => {}
                 IrOp::Copy(value) => check_value(*value, "copy operand")?,
                 IrOp::DefFunction { name, .. } => {
                     if let Some(result) = instruction.result {
@@ -2406,9 +2755,15 @@ fn prepare(
                     for value in args {
                         check_value(*value, "call argument")?;
                     }
-                    return Err(JitError::UnsupportedOperation(format!(
-                        "direct call at offset {offset} was not inlined into the native function"
-                    )));
+                    let callee = match constants.get(*name as usize) {
+                        Some(Constant::Text(text)) => text.as_str(),
+                        _ => "",
+                    };
+                    if !helper_names.contains(callee) {
+                        return Err(JitError::UnsupportedOperation(format!(
+                            "direct call at offset {offset} was not inlined into the native function"
+                        )));
+                    }
                 }
                 IrOp::Say(value) => check_value(*value, "say operand")?,
                 IrOp::Print(_) => {
@@ -2471,7 +2826,7 @@ fn prepare(
     }
 
     let charge_every_instruction = source.is_none();
-    let statement_offsets: BTreeSet<u32> = match source {
+    let mut statement_offsets: BTreeSet<u32> = match source {
         Some(code) => code
             .iter()
             .enumerate()
@@ -2483,6 +2838,7 @@ fn prepare(
             .collect(),
         None => BTreeSet::new(),
     };
+    statement_offsets.extend(helper_statement_offsets);
 
     let mut loop_plan = LoopPlan::default();
     if let Some(sites) = source_sites {
@@ -2847,6 +3203,8 @@ struct RuntimeState {
     float_free_data: *mut i64,
     /// Dynamic float-slot count at which a loop header should attempt recycle.
     float_recycle_at: i64,
+    /// Pointer to the fixed-size per-loop iteration counter table.
+    loop_data: *mut usize,
     error: Option<Error>,
     trap: Option<TrapKind>,
     output: Vec<String>,
@@ -2857,10 +3215,13 @@ struct RuntimeState {
     constants: Vec<i64>,
     var_names: Vec<String>,
     var_values: Vec<i64>,
-    constant_flags: Vec<bool>,
+    constant_flags: Vec<u8>,
+    constant_flags_ptr: *mut u8,
     steps: usize,
     max_steps: usize,
     max_iterations: usize,
+    call_depth: usize,
+    max_call_depth: usize,
     loop_iterations: Vec<usize>,
     loop_kinds: Vec<&'static str>,
     return_offset: Option<u32>,
@@ -2928,6 +3289,7 @@ impl RuntimeState {
             float_free_data,
             float_recycle_at: (float_const_slots as i64 + FLOAT_RECYCLE_BATCH)
                 .min(MAX_NATIVE_FLOATS as i64),
+            loop_data: std::ptr::null_mut(),
             error: None,
             trap: None,
             output: Vec::new(),
@@ -2938,10 +3300,13 @@ impl RuntimeState {
             constants: Vec::with_capacity(program.constants.len()),
             var_names: program.var_names.clone(),
             var_values: vec![TAG_UNBOUND; program.var_names.len()],
-            constant_flags: vec![false; program.var_names.len()],
+            constant_flags: vec![0; program.var_names.len()],
+            constant_flags_ptr: std::ptr::null_mut(),
             steps: 0,
             max_steps: program.max_steps,
             max_iterations: program.max_iterations,
+            call_depth: 0,
+            max_call_depth: program.max_call_depth,
             loop_iterations: vec![0; program.loop_plan.kinds.len()],
             loop_kinds: program
                 .loop_plan
@@ -2988,6 +3353,8 @@ impl RuntimeState {
         if let Some(error) = state.error.take() {
             return Err(JitError::Runtime(error));
         }
+        state.loop_data = state.loop_iterations.as_mut_ptr();
+        state.constant_flags_ptr = state.constant_flags.as_mut_ptr();
         Ok(state)
     }
 
@@ -2995,7 +3362,7 @@ impl RuntimeState {
         self.var_names
             .iter()
             .enumerate()
-            .filter(|(slot, _)| self.constant_flags.get(*slot).copied().unwrap_or(false))
+            .filter(|(slot, _)| self.constant_flags.get(*slot).copied().unwrap_or(0) != 0)
             .map(|(_, name)| name.clone())
             .collect()
     }
@@ -3368,6 +3735,7 @@ fn store_runtime(
     declare: bool,
     span: Span,
 ) -> i64 {
+    state.runtime_calls += 1;
     let slot = slot as usize;
     if slot >= state.var_values.len() || slot >= state.var_names.len() {
         state.runtime_error(span, format!("invalid variable slot {slot}"));
@@ -3375,12 +3743,12 @@ fn store_runtime(
     }
     let name = state.var_names[slot].clone();
     if declare {
-        if state.constant_flags[slot] {
+        if state.constant_flags[slot] != 0 {
             state.runtime_error(span, format!("Constant '{name}' is already declared"));
             return 0;
         }
-        state.constant_flags[slot] = true;
-    } else if state.constant_flags[slot] {
+        state.constant_flags[slot] = 1;
+    } else if state.constant_flags[slot] != 0 {
         state.runtime_error(span, format!("Cannot assign to constant '{name}'"));
         return 0;
     }
@@ -3563,24 +3931,54 @@ fn execute_portable(
     values: &mut [i64],
     entry_block: BlockId,
 ) -> std::result::Result<i64, JitError> {
-    let function = &program.function;
+    execute_portable_function(
+        program,
+        state,
+        &program.function,
+        &program.recycle_live,
+        values,
+        entry_block,
+        PortableFrame::Main,
+    )
+}
+
+enum PortableFrame<'a> {
+    Main,
+    Helper(&'a [ValueId]),
+}
+
+fn execute_portable_function(
+    program: &NativeProgram,
+    state: &mut RuntimeState,
+    function: &IrFunction,
+    recycle_live: &[Option<Box<[ValueId]>>],
+    values: &mut [i64],
+    entry_block: BlockId,
+    frame: PortableFrame<'_>,
+) -> std::result::Result<i64, JitError> {
+    let is_helper = matches!(frame, PortableFrame::Helper(_));
+    let arg_slots = match frame {
+        PortableFrame::Main => None,
+        PortableFrame::Helper(slots) => Some(slots),
+    };
     let mut current_block: BlockId = entry_block;
     loop {
         let block: &IrBlock = function.blocks.get(current_block as usize).ok_or_else(|| {
             JitError::InvalidIr(format!("execution jumped to missing block {current_block}"))
         })?;
-        if let Some(live) = program
-            .recycle_live
+        if let Some(live) = recycle_live
             .get(current_block as usize)
             .and_then(|entry| entry.as_deref())
         {
             state.maybe_recycle_float_slots(values, live);
         }
-        if let Some(&loop_index) = program.loop_plan.entry_turns.get(&current_block) {
-            let span = state.span_for_offset(block.offset);
-            loop_turn_runtime(state, loop_index as u32, span);
-            if state.error_flag != 0 {
-                return Ok(0);
+        if !is_helper {
+            if let Some(&loop_index) = program.loop_plan.entry_turns.get(&current_block) {
+                let span = state.span_for_offset(block.offset);
+                loop_turn_runtime(state, loop_index as u32, span);
+                if state.error_flag != 0 {
+                    return Ok(0);
+                }
             }
         }
         for instruction in &block.instructions {
@@ -3595,6 +3993,22 @@ fn execute_portable(
             }
             match &instruction.op {
                 IrOp::Nop | IrOp::Pop(_) => {}
+                IrOp::Parameter(index) => {
+                    let slots = arg_slots.ok_or_else(|| {
+                        JitError::InvalidIr(
+                            "a helper parameter reached the main portable frame".to_string(),
+                        )
+                    })?;
+                    let slot = *slots.get(*index as usize).ok_or_else(|| {
+                        JitError::InvalidIr(format!(
+                            "helper parameter index {index} is out of range for {} parameter(s)",
+                            slots.len()
+                        ))
+                    })?;
+                    if let Some(result) = instruction.result {
+                        values[result as usize] = values[slot as usize];
+                    }
+                }
                 IrOp::Const(index) => {
                     let tag = *state.constants.get(*index as usize).ok_or_else(|| {
                         JitError::InvalidIr(format!("constant {index} is out of range"))
@@ -3688,10 +4102,70 @@ fn execute_portable(
                         values[result_slot as usize] = result;
                     }
                 }
-                IrOp::Call { .. } => {
-                    return Err(JitError::UnsupportedOperation(
-                        "a direct CALL reached the portable evaluator without inlining".to_string(),
-                    ));
+                IrOp::Call { name, args } => {
+                    let callee_name = match program.constants.get(*name as usize) {
+                        Some(Constant::Text(text)) => text.clone(),
+                        _ => {
+                            return Err(JitError::InvalidIr(format!(
+                                "call at offset {} does not name a text constant",
+                                instruction.offset
+                            )))
+                        }
+                    };
+                    let helper = program
+                        .helpers
+                        .iter()
+                        .find(|helper| helper.name == callee_name)
+                        .ok_or_else(|| {
+                            JitError::UnsupportedOperation(format!(
+                                "call to '{callee_name}' has no portable helper"
+                            ))
+                        })?;
+                    if args.len() != helper.arity {
+                        return Err(JitError::InvalidIr(format!(
+                            "call to '{callee_name}' passes {} argument(s), expected {}",
+                            args.len(),
+                            helper.arity
+                        )));
+                    }
+                    if state.call_depth >= state.max_call_depth {
+                        let span = state.span_for_offset(instruction.offset);
+                        state.set_error(Error::Limit(
+                            LimitKind::CallDepth,
+                            format!(
+                                "Maximum call depth of {} reached while calling '{}'",
+                                state.max_call_depth, callee_name
+                            ),
+                            span,
+                        ));
+                        return Ok(0);
+                    }
+                    let mut helper_values =
+                        vec![
+                            0i64;
+                            helper.function.value_count as usize + helper.max_phis + helper.arity
+                        ];
+                    for (index, arg) in args.iter().enumerate() {
+                        helper_values[helper.arg_slots[index] as usize] = values[*arg as usize];
+                    }
+                    state.call_depth += 1;
+                    let result = execute_portable_function(
+                        program,
+                        state,
+                        &helper.function,
+                        &[],
+                        &mut helper_values,
+                        0,
+                        PortableFrame::Helper(&helper.arg_slots),
+                    );
+                    state.call_depth = state.call_depth.saturating_sub(1);
+                    let result = result?;
+                    if state.error_flag != 0 {
+                        return Ok(0);
+                    }
+                    if let Some(result_slot) = instruction.result {
+                        values[result_slot as usize] = result;
+                    }
                 }
                 IrOp::Say(value) => {
                     say_runtime(state, values[*value as usize], span);
@@ -3720,13 +4194,15 @@ fn execute_portable(
         }
         match &block.terminator {
             IrTerminator::Jump(target) => {
-                if let Some(resets) = program
-                    .loop_plan
-                    .resets
-                    .get(&(current_block, EdgeKind::Jump))
-                {
-                    for &loop_index in resets {
-                        loop_reset_runtime(state, loop_index as u32);
+                if !is_helper {
+                    if let Some(resets) = program
+                        .loop_plan
+                        .resets
+                        .get(&(current_block, EdgeKind::Jump))
+                    {
+                        for &loop_index in resets {
+                            loop_reset_runtime(state, loop_index as u32);
+                        }
                     }
                 }
                 portable_phi_copies(function, values, current_block, *target)?;
@@ -3743,7 +4219,7 @@ fn execute_portable(
                     return Ok(0);
                 }
                 let branch_true = truthy != 0;
-                if branch_true {
+                if !is_helper && branch_true {
                     if let Some(&loop_index) = program.loop_plan.true_turns.get(&current_block) {
                         loop_turn_runtime(state, loop_index as u32, span);
                         if state.error_flag != 0 {
@@ -3756,9 +4232,12 @@ fn execute_portable(
                 } else {
                     EdgeKind::False
                 };
-                if let Some(resets) = program.loop_plan.resets.get(&(current_block, edge_kind)) {
-                    for &loop_index in resets {
-                        loop_reset_runtime(state, loop_index as u32);
+                if !is_helper {
+                    if let Some(resets) = program.loop_plan.resets.get(&(current_block, edge_kind))
+                    {
+                        for &loop_index in resets {
+                            loop_reset_runtime(state, loop_index as u32);
+                        }
                     }
                 }
                 let target = if branch_true { *if_true } else { *if_false };
@@ -3766,7 +4245,9 @@ fn execute_portable(
                 current_block = target;
             }
             IrTerminator::Return(value) => {
-                state.return_offset = Some(block.offset);
+                if !is_helper {
+                    state.return_offset = Some(block.offset);
+                }
                 return Ok(value.map_or(TAG_NOTHING, |value| values[value as usize]));
             }
         }
@@ -3812,17 +4293,28 @@ mod native {
     const OFF_FLOAT_FREE_LEN: i32 = 72;
     const OFF_FLOAT_FREE_DATA: i32 = 80;
     const OFF_FLOAT_RECYCLE_AT: i32 = 88;
+    const OFF_LOOP_DATA: i32 = std::mem::offset_of!(RuntimeState, loop_data) as i32;
+    const OFF_STEPS: i32 = std::mem::offset_of!(RuntimeState, steps) as i32;
+    const OFF_MAX_STEPS: i32 = std::mem::offset_of!(RuntimeState, max_steps) as i32;
+    const OFF_MAX_ITERATIONS: i32 = std::mem::offset_of!(RuntimeState, max_iterations) as i32;
+    const OFF_CONSTANT_FLAGS_PTR: i32 =
+        std::mem::offset_of!(RuntimeState, constant_flags_ptr) as i32;
+    const OFF_CALL_DEPTH: i32 = std::mem::offset_of!(RuntimeState, call_depth) as i32;
+    const OFF_MAX_CALL_DEPTH: i32 = std::mem::offset_of!(RuntimeState, max_call_depth) as i32;
 
     const RAX: u8 = 0;
     const RCX: u8 = 1;
     const RDX: u8 = 2;
     const RBX: u8 = 3;
+    const RSP: u8 = 4;
+    const RBP: u8 = 5;
     const RSI: u8 = 6;
     const RDI: u8 = 7;
     const R8: u8 = 8;
     const R9: u8 = 9;
     const R10: u8 = 10;
     const R11: u8 = 11;
+    const R12: u8 = 12;
     const R13: u8 = 13;
     const R14: u8 = 14;
     const R15: u8 = 15;
@@ -4070,6 +4562,28 @@ mod native {
         loop_reset_runtime(state, loop_index)
     }
 
+    extern "C" fn rt_call_depth(name_constant: u32, offset: u32, ctx: *mut RuntimeState) -> i64 {
+        ffi_guard(ctx, offset, |state, span| {
+            let called_as = match state.constants.get(name_constant as usize).copied() {
+                Some(tag) => match state.decode_value(tag, span) {
+                    Ok(value) => match value.kind() {
+                        ValueKind::Text(text) => text.to_string(),
+                        _ => "function".to_string(),
+                    },
+                    _ => "function".to_string(),
+                },
+                None => "function".to_string(),
+            };
+            let limit = state.max_call_depth;
+            state.set_error(Error::Limit(
+                LimitKind::CallDepth,
+                format!("Maximum call depth of {limit} reached while calling '{called_as}'"),
+                span,
+            ));
+            0
+        })
+    }
+
     extern "C" fn rt_recycle(
         values: *mut i64,
         live: *const u32,
@@ -4198,6 +4712,9 @@ mod native {
             self.push(Self::rex_w(reg, base));
             self.push(0x8B);
             self.push(0x80 | ((reg & 7) << 3) | (base & 7));
+            if base & 7 == 4 {
+                self.push(0x24);
+            }
             self.push_i32(displacement);
         }
 
@@ -4205,6 +4722,20 @@ mod native {
             self.push(Self::rex_w(reg, base));
             self.push(0x89);
             self.push(0x80 | ((reg & 7) << 3) | (base & 7));
+            if base & 7 == 4 {
+                self.push(0x24);
+            }
+            self.push_i32(displacement);
+        }
+
+        fn movzx_r64_mem8(&mut self, reg: u8, base: u8, displacement: i32) {
+            self.push(Self::rex_w(reg, base));
+            self.push(0x0F);
+            self.push(0xB6);
+            self.push(0x80 | ((reg & 7) << 3) | (base & 7));
+            if base & 7 == 4 {
+                self.push(0x24);
+            }
             self.push_i32(displacement);
         }
 
@@ -4414,6 +4945,29 @@ mod native {
             self.patches.push(Patch { at, label });
         }
 
+        fn call_label(&mut self, label: usize) {
+            self.push(0xE8);
+            let at = self.bytes.len();
+            self.push_i32(0);
+            self.patches.push(Patch { at, label });
+        }
+
+        fn sub_rsp(&mut self, amount: i32) {
+            if amount == 0 {
+                return;
+            }
+            self.push_slice(&[0x48, 0x81, 0xEC]);
+            self.push_i32(amount);
+        }
+
+        fn add_rsp(&mut self, amount: i32) {
+            if amount == 0 {
+                return;
+            }
+            self.push_slice(&[0x48, 0x81, 0xC4]);
+            self.push_i32(amount);
+        }
+
         fn jcc_label(&mut self, condition: u8, label: usize) {
             self.push(0x0F);
             self.push(condition);
@@ -4446,6 +5000,7 @@ mod native {
                     AotSymbol::ReturnOffset,
                     rt_return_offset as *const () as usize,
                 ),
+                (AotSymbol::CallDepth, rt_call_depth as *const () as usize),
             ];
             candidates
                 .iter()
@@ -4550,18 +5105,101 @@ mod native {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct EmitContext<'a> {
+        constants: &'a [Constant],
+        prepared: &'a Prepared,
+        helpers: &'a [NativeHelper],
+        helper_labels: &'a BTreeMap<String, usize>,
+        arg_slots: Option<&'a [ValueId]>,
+        register_vars: &'a [(usize, u8)],
+    }
+
+    /// Chooses up to two frequently accessed variable slots to keep in
+    /// callee-saved registers for the whole native invocation. Slots touched by
+    /// declaration/drop operations stay in memory so their slower semantics do
+    /// not complicate the hot path.
+    fn allocate_register_vars(
+        function: &IrFunction,
+        constants: &[Constant],
+        prepared: &Prepared,
+    ) -> Vec<(usize, u8)> {
+        let mut weights: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut forbidden: BTreeSet<usize> = BTreeSet::new();
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                match &instruction.op {
+                    IrOp::Load { name, .. } => {
+                        if let Ok(slot) =
+                            name_slot_of(constants, prepared, *name, instruction.offset)
+                        {
+                            *weights.entry(slot).or_default() += 2;
+                        }
+                    }
+                    IrOp::Store { name, .. } => {
+                        if let Ok(slot) =
+                            name_slot_of(constants, prepared, *name, instruction.offset)
+                        {
+                            *weights.entry(slot).or_default() += 3;
+                        }
+                    }
+                    IrOp::DeclareConst { name, .. } => {
+                        if let Ok(slot) =
+                            name_slot_of(constants, prepared, *name, instruction.offset)
+                        {
+                            forbidden.insert(slot);
+                        }
+                    }
+                    IrOp::DropBinding(name) => {
+                        if let Ok(slot) =
+                            name_slot_of(constants, prepared, *name, instruction.offset)
+                        {
+                            forbidden.insert(slot);
+                        }
+                    }
+                    IrOp::StoreLoopVariable(name) => {
+                        if let Ok(slot) =
+                            name_slot_of(constants, prepared, *name, instruction.offset)
+                        {
+                            forbidden.insert(slot);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut ranked: Vec<(usize, usize)> = weights
+            .into_iter()
+            .filter(|(slot, _)| !forbidden.contains(slot))
+            .collect();
+        ranked.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+        ranked
+            .into_iter()
+            .take(2)
+            .map(|(slot, _)| slot)
+            .enumerate()
+            .map(|(index, slot)| (slot, if index == 0 { RBP } else { R12 }))
+            .collect()
+    }
+
     pub(crate) fn compile(
         function: &IrFunction,
         constants: &[Constant],
         prepared: &Prepared,
         recycle_live: &[Option<Box<[ValueId]>>],
+        helpers: &[NativeHelper],
     ) -> std::result::Result<(Vec<u8>, ExecutableMemory, Vec<AotRelocation>), JitError> {
         let mut emitter = Emitter::new();
+        let register_vars = allocate_register_vars(function, constants, prepared);
         let block_labels: Vec<usize> = (0..function.blocks.len())
             .map(|_| emitter.new_label())
             .collect();
         let error_label = emitter.new_label();
         let epilogue_label = emitter.new_label();
+        let helper_labels: BTreeMap<String, usize> = helpers
+            .iter()
+            .map(|helper| (helper.name.clone(), emitter.new_label()))
+            .collect();
 
         // Prologue: preserve callee-saved registers and bind the ABI pointers:
         // rbx=values, r13=vars, r14=constants, r15=RuntimeState.
@@ -4570,11 +5208,16 @@ mod native {
         emitter.push_slice(&[0x41, 0x55]); // push r13
         emitter.push_slice(&[0x41, 0x56]); // push r14
         emitter.push_slice(&[0x41, 0x57]); // push r15
+        emitter.push_slice(&[0x41, 0x54]); // push r12
+        emitter.sub_rsp(8); // keep the stack 16-byte aligned for runtime calls
         emitter.mov_rr(RBX, RDI);
         emitter.mov_rr(R13, RSI);
         emitter.mov_rr(R14, RDX);
         emitter.mov_rr(R15, RCX);
         emitter.mov_rr(RAX, R8);
+        for &(slot, register) in &register_vars {
+            emitter.mov_rm(R13, (slot as i32) * 8, register);
+        }
 
         // OSR entry: the fifth ABI argument selects the basic block to enter.
         // Normal execution passes 0 and falls through to block 0.
@@ -4610,14 +5253,18 @@ mod native {
                 emitter.bind(skip_recycle);
             }
             if let Some(&loop_index) = prepared.loop_plan.entry_turns.get(&block.id) {
-                emitter.mov_arg_ri(0, loop_index as i64);
-                emitter.mov_arg_ri(1, block.offset as i64);
-                emitter.mov_arg_rr(2, R15);
-                emitter.call_abs(rt_loop_turn as *const () as usize);
-                emit_error_check(&mut emitter, &error_label);
+                emit_loop_turn_guard(&mut emitter, loop_index as u32, block.offset, &error_label);
             }
             for instruction in &block.instructions {
-                emit_instruction(&mut emitter, constants, prepared, instruction, &error_label)?;
+                let context = EmitContext {
+                    constants,
+                    prepared,
+                    helpers,
+                    helper_labels: &helper_labels,
+                    arg_slots: None,
+                    register_vars: &register_vars,
+                };
+                emit_instruction(&mut emitter, &context, instruction, &error_label)?;
             }
             match &block.terminator {
                 IrTerminator::Jump(target) => {
@@ -4632,20 +5279,21 @@ mod native {
                     if_true,
                     if_false,
                 } => {
-                    emitter.mov_arg_rm(0, RBX, (*condition as i32) * 8);
-                    emitter.mov_arg_ri(1, block.offset as i64);
-                    emitter.mov_arg_rr(2, R15);
-                    emitter.call_abs(rt_truthy as *const () as usize);
-                    emit_error_check(&mut emitter, &error_label);
-                    emitter.test_eax_eax();
                     let false_edge = emitter.new_label();
-                    emitter.jcc_label(0x84, false_edge); // jz
+                    emit_truthy_test(
+                        &mut emitter,
+                        *condition,
+                        block.offset,
+                        &error_label,
+                        &false_edge,
+                    );
                     if let Some(&loop_index) = prepared.loop_plan.true_turns.get(&block.id) {
-                        emitter.mov_arg_ri(0, loop_index as i64);
-                        emitter.mov_arg_ri(1, block.offset as i64);
-                        emitter.mov_arg_rr(2, R15);
-                        emitter.call_abs(rt_loop_turn as *const () as usize);
-                        emit_error_check(&mut emitter, &error_label);
+                        emit_loop_turn_guard(
+                            &mut emitter,
+                            loop_index as u32,
+                            block.offset,
+                            &error_label,
+                        );
                     }
                     emit_loop_resets(
                         &mut emitter,
@@ -4679,12 +5327,112 @@ mod native {
         emitter.bind(error_label);
         emitter.xor_rr(RAX, RAX);
         emitter.bind(epilogue_label);
+        for &(slot, register) in &register_vars {
+            emitter.mov_mr(R13, (slot as i32) * 8, register);
+        }
+        emitter.add_rsp(8);
+        emitter.push_slice(&[0x41, 0x5C]); // pop r12
         emitter.push_slice(&[0x41, 0x5F]); // pop r15
         emitter.push_slice(&[0x41, 0x5E]); // pop r14
         emitter.push_slice(&[0x41, 0x5D]); // pop r13
         emitter.push(0x5B); // pop rbx
         emitter.push(0x5D); // pop rbp
         emitter.push(0xC3); // ret
+
+        for helper in helpers {
+            let helper_label = *helper_labels
+                .get(&helper.name)
+                .ok_or_else(|| JitError::InvalidIr("missing helper label".to_string()))?;
+            emitter.bind(helper_label);
+            let h_blocks: Vec<usize> = (0..helper.function.blocks.len())
+                .map(|_| emitter.new_label())
+                .collect();
+            let h_error = emitter.new_label();
+            let h_epilogue = emitter.new_label();
+
+            emitter.push(0x55); // push rbp
+            emitter.push(0x53); // push rbx
+            emitter.push_slice(&[0x41, 0x55]); // push r13
+            emitter.push_slice(&[0x41, 0x56]); // push r14
+            emitter.push_slice(&[0x41, 0x57]); // push r15
+            emitter.mov_rr(RBP, RSP);
+            let frame_values =
+                helper.function.value_count as usize + helper.max_phis + helper.arity;
+            let frame_bytes = ((frame_values * 8).div_ceil(16) * 16) as i32;
+            emitter.sub_rsp(frame_bytes);
+            emitter.mov_rr(RBX, RSP);
+            for (arg_index, slot) in helper.arg_slots.iter().enumerate() {
+                emitter.mov_rm(RBP, 48 + (arg_index as i32) * 8, RAX);
+                emitter.mov_mr(RBX, (*slot as i32) * 8, RAX);
+            }
+            emitter.jmp_label(h_blocks[0]);
+            for (index, block) in helper.function.blocks.iter().enumerate() {
+                emitter.bind(h_blocks[index]);
+                for instruction in &block.instructions {
+                    let context = EmitContext {
+                        constants,
+                        prepared,
+                        helpers,
+                        helper_labels: &helper_labels,
+                        arg_slots: Some(&helper.arg_slots),
+                        register_vars: &[],
+                    };
+                    emit_instruction(&mut emitter, &context, instruction, &h_error)?;
+                }
+                match &block.terminator {
+                    IrTerminator::Jump(target) => {
+                        emit_edge(&mut emitter, &helper.function, block.id, *target, &h_blocks)?;
+                    }
+                    IrTerminator::Branch {
+                        condition,
+                        if_true,
+                        if_false,
+                    } => {
+                        let false_edge = emitter.new_label();
+                        emit_truthy_test(
+                            &mut emitter,
+                            *condition,
+                            block.offset,
+                            &h_error,
+                            &false_edge,
+                        );
+                        emit_edge(
+                            &mut emitter,
+                            &helper.function,
+                            block.id,
+                            *if_true,
+                            &h_blocks,
+                        )?;
+                        emitter.bind(false_edge);
+                        emit_edge(
+                            &mut emitter,
+                            &helper.function,
+                            block.id,
+                            *if_false,
+                            &h_blocks,
+                        )?;
+                    }
+                    IrTerminator::Return(Some(value)) => {
+                        emitter.mov_rm(RBX, (*value as i32) * 8, RAX);
+                        emitter.jmp_label(h_epilogue);
+                    }
+                    IrTerminator::Return(None) => {
+                        emitter.xor_rr(RAX, RAX);
+                        emitter.jmp_label(h_epilogue);
+                    }
+                }
+            }
+            emitter.bind(h_error);
+            emitter.xor_rr(RAX, RAX);
+            emitter.bind(h_epilogue);
+            emitter.add_rsp(frame_bytes);
+            emitter.push_slice(&[0x41, 0x5F]); // pop r15
+            emitter.push_slice(&[0x41, 0x5E]); // pop r14
+            emitter.push_slice(&[0x41, 0x5D]); // pop r13
+            emitter.push(0x5B); // pop rbx
+            emitter.push(0x5D); // pop rbp
+            emitter.push(0xC3); // ret
+        }
 
         let (code, relocations) = emitter.finish()?;
         if code.len() > MAX_NATIVE_CODE_BYTES {
@@ -4711,6 +5459,7 @@ mod native {
             AotSymbol::LoopReset => rt_loop_reset as *const () as usize,
             AotSymbol::Recycle => rt_recycle as *const () as usize,
             AotSymbol::ReturnOffset => rt_return_offset as *const () as usize,
+            AotSymbol::CallDepth => rt_call_depth as *const () as usize,
         }
     }
 
@@ -4767,10 +5516,76 @@ mod native {
             return;
         };
         for &loop_index in indices {
-            emitter.mov_arg_ri(0, loop_index as i64);
-            emitter.mov_arg_rr(1, R15);
-            emitter.call_abs(rt_loop_reset as *const () as usize);
+            emitter.mov_rm(R15, OFF_LOOP_DATA, R10);
+            emitter.xor_rr(RDX, RDX);
+            emitter.mov_mr(R10, loop_index as i32 * 8, RDX);
         }
+    }
+
+    /// Charges one statement step inline and only enters the runtime trampoline
+    /// on the boundary where the exact Limit error must be produced.
+    fn emit_step_guard(emitter: &mut Emitter, offset: u32, error_label: &usize) {
+        let ok = emitter.new_label();
+        let slow = emitter.new_label();
+        let done = emitter.new_label();
+        emitter.mov_rm(R15, OFF_STEPS, RDX);
+        emitter.mov_rm(R15, OFF_MAX_STEPS, RSI);
+        emitter.cmp_rr(RDX, RSI);
+        emitter.jcc_label(0x82, ok); // jb: budget remains (unsigned)
+        emitter.jmp_label(slow);
+        emitter.bind(ok);
+        emitter.add_mem_imm8(R15, OFF_STEPS, 1);
+        emitter.jmp_label(done);
+        emitter.bind(slow);
+        emitter.mov_arg_ri(0, offset as i64);
+        emitter.mov_arg_rr(1, R15);
+        emitter.call_abs(rt_step as *const () as usize);
+        emit_error_check(emitter, error_label);
+        emitter.bind(done);
+    }
+
+    /// Enforces one loop turn (iteration cap + step charge) inline, taking the
+    /// runtime trampoline only when an exact Limit error is actually due.
+    fn emit_loop_turn_guard(
+        emitter: &mut Emitter,
+        loop_index: u32,
+        offset: u32,
+        error_label: &usize,
+    ) {
+        let ok = emitter.new_label();
+        let slow = emitter.new_label();
+        let step_ok = emitter.new_label();
+        let step_slow = emitter.new_label();
+        let done = emitter.new_label();
+        emitter.mov_rm(R15, OFF_LOOP_DATA, R10);
+        emitter.mov_rm(R10, loop_index as i32 * 8, RDX);
+        emitter.mov_rm(R15, OFF_MAX_ITERATIONS, RSI);
+        emitter.cmp_rr(RDX, RSI);
+        emitter.jcc_label(0x82, ok); // jb: below iteration cap (unsigned)
+        emitter.jmp_label(slow);
+        emitter.bind(slow);
+        emitter.mov_arg_ri(0, loop_index as i64);
+        emitter.mov_arg_ri(1, offset as i64);
+        emitter.mov_arg_rr(2, R15);
+        emitter.call_abs(rt_loop_turn as *const () as usize);
+        emit_error_check(emitter, error_label);
+        emitter.jmp_label(done);
+        emitter.bind(ok);
+        emitter.add_mem_imm8(R10, loop_index as i32 * 8, 1);
+        emitter.mov_rm(R15, OFF_STEPS, RDX);
+        emitter.mov_rm(R15, OFF_MAX_STEPS, RSI);
+        emitter.cmp_rr(RDX, RSI);
+        emitter.jcc_label(0x82, step_ok); // jb: step budget remains (unsigned)
+        emitter.jmp_label(step_slow);
+        emitter.bind(step_ok);
+        emitter.add_mem_imm8(R15, OFF_STEPS, 1);
+        emitter.jmp_label(done);
+        emitter.bind(step_slow);
+        emitter.mov_arg_ri(0, offset as i64);
+        emitter.mov_arg_rr(1, R15);
+        emitter.call_abs(rt_step as *const () as usize);
+        emit_error_check(emitter, error_label);
+        emitter.bind(done);
     }
 
     fn emit_edge(
@@ -4817,6 +5632,47 @@ mod native {
         Ok(())
     }
 
+    /// Tests a tagged SSA value for truthiness, jumping to `false_label` when
+    /// it is falsey and falling through when it is truthy. The common integer
+    /// and yes/no encodings are handled inline; boxed values (text/list/record)
+    /// retain the exact runtime semantics through `rt_truthy`.
+    fn emit_truthy_test(
+        emitter: &mut Emitter,
+        condition: ValueId,
+        offset: u32,
+        error_label: &usize,
+        false_label: &usize,
+    ) {
+        let not_int = emitter.new_label();
+        let not_bool = emitter.new_label();
+        let done = emitter.new_label();
+        emitter.mov_rm(RBX, (condition as i32) * 8, RAX);
+        emitter.cmp_ri32(RAX, TAG_NOTHING as i32);
+        emitter.jcc_label(0x84, *false_label); // je: nothing is falsey
+        emitter.test_ri32(RAX, 1);
+        emitter.jcc_label(0x84, not_int);
+        emitter.cmp_ri32(RAX, TAG_INT as i32);
+        emitter.jcc_label(0x84, *false_label); // je: integer zero
+        emitter.jmp_label(done);
+        emitter.bind(not_int);
+        emitter.mov_rr(RDX, RAX);
+        emitter.and_ri8(RDX, TAG_FLOAT_MASK as u8);
+        emitter.cmp_ri32(RDX, TAG_BOOL as i32);
+        emitter.jcc_label(0x85, not_bool); // jne: boxed or float
+        emitter.cmp_ri32(RAX, TAG_BOOL as i32);
+        emitter.jcc_label(0x84, *false_label); // je: false boolean
+        emitter.jmp_label(done);
+        emitter.bind(not_bool);
+        emitter.mov_arg_rr(0, RAX);
+        emitter.mov_arg_ri(1, offset as i64);
+        emitter.mov_arg_rr(2, R15);
+        emitter.call_abs(rt_truthy as *const () as usize);
+        emit_error_check(emitter, error_label);
+        emitter.test_eax_eax();
+        emitter.jcc_label(0x84, *false_label);
+        emitter.bind(done);
+    }
+
     fn emit_error_check(emitter: &mut Emitter, error_label: &usize) {
         emitter.mov_rm(R15, OFF_ERROR, RDX);
         emitter.test_rr(RDX, RDX);
@@ -4831,20 +5687,37 @@ mod native {
 
     fn emit_instruction(
         emitter: &mut Emitter,
-        constants: &[Constant],
-        prepared: &Prepared,
+        context: &EmitContext<'_>,
         instruction: &crate::bytecode::ir::IrInstruction,
         error_label: &usize,
     ) -> std::result::Result<(), JitError> {
+        let constants = context.constants;
+        let prepared = context.prepared;
+        let helpers = context.helpers;
+        let helper_labels = context.helper_labels;
+        let arg_slots = context.arg_slots;
+        let register_vars = context.register_vars;
         let offset = instruction.offset;
         if prepared.charge_every_instruction || prepared.statement_offsets.contains(&offset) {
-            emitter.mov_arg_ri(0, offset as i64);
-            emitter.mov_arg_rr(1, R15);
-            emitter.call_abs(rt_step as *const () as usize);
-            emit_error_check(emitter, error_label);
+            emit_step_guard(emitter, offset, error_label);
         }
         match &instruction.op {
             IrOp::Nop | IrOp::Pop(_) => {}
+            IrOp::Parameter(index) => {
+                let slots = arg_slots.ok_or_else(|| {
+                    JitError::InvalidIr(
+                        "a helper parameter reached main native emission".to_string(),
+                    )
+                })?;
+                let slot = *slots.get(*index as usize).ok_or_else(|| {
+                    JitError::InvalidIr(format!(
+                        "helper parameter index {index} is out of range for {} parameter(s)",
+                        slots.len()
+                    ))
+                })?;
+                emitter.mov_rm(RBX, (slot as i32) * 8, RAX);
+                store_result(emitter, instruction.result);
+            }
             IrOp::Const(index) => {
                 emitter.mov_rm(R14, (*index as i32) * 8, RAX);
                 store_result(emitter, instruction.result);
@@ -4852,7 +5725,11 @@ mod native {
             IrOp::Load { name, receiver } => {
                 let slot = name_slot_of(constants, prepared, *name, offset)?;
                 let ok = emitter.new_label();
-                emitter.mov_rm(R13, (slot as i32) * 8, RAX);
+                if let Some(&(_, register)) = register_vars.iter().find(|(s, _)| *s == slot) {
+                    emitter.mov_rr(RAX, register);
+                } else {
+                    emitter.mov_rm(R13, (slot as i32) * 8, RAX);
+                }
                 emitter.cmp_ri32(RAX, TAG_UNBOUND as i32);
                 if *receiver {
                     emitter.jcc_label(0x85, ok); // jne: binding exists
@@ -4871,6 +5748,24 @@ mod native {
             }
             IrOp::Store { name, value } => {
                 let slot = name_slot_of(constants, prepared, *name, offset)?;
+                let mapped = register_vars
+                    .iter()
+                    .find(|(s, _)| *s == slot)
+                    .map(|(_, register)| *register);
+                let slow = emitter.new_label();
+                let done = emitter.new_label();
+                emitter.mov_rm(R15, OFF_CONSTANT_FLAGS_PTR, R10);
+                emitter.movzx_r64_mem8(RDX, R10, slot as i32);
+                emitter.test_rr(RDX, RDX);
+                emitter.jcc_label(0x85, slow); // jnz: constant assignment error
+                emitter.mov_rm(RBX, (*value as i32) * 8, RAX);
+                if let Some(register) = mapped {
+                    emitter.mov_rr(register, RAX);
+                } else {
+                    emitter.mov_mr(R13, (slot as i32) * 8, RAX);
+                }
+                emitter.jmp_label(done);
+                emitter.bind(slow);
                 emitter.mov_arg_rm(0, RBX, (*value as i32) * 8);
                 emitter.mov_arg_ri(1, slot as i64);
                 emitter.mov_arg_ri(2, 0);
@@ -4878,6 +5773,10 @@ mod native {
                 emitter.mov_arg_rr(4, R15);
                 emitter.call_abs(rt_store as *const () as usize);
                 emit_error_check(emitter, error_label);
+                if let Some(register) = mapped {
+                    emitter.mov_rr(register, RAX);
+                }
+                emitter.bind(done);
             }
             IrOp::DeclareConst { name, value } => {
                 let slot = name_slot_of(constants, prepared, *name, offset)?;
@@ -5099,6 +5998,48 @@ mod native {
 
                     emitter.bind(done);
                     emit_error_check(emitter, error_label);
+                } else if matches!(op_id, 5..=10) {
+                    // Integer comparisons stay in registers and produce the
+                    // canonical inline boolean tag; mixed/boxed operands take
+                    // the exact runtime path for full coercion semantics.
+                    let not_both_ints = emitter.new_label();
+                    let true_value = emitter.new_label();
+                    let fast_done = emitter.new_label();
+                    let finished = emitter.new_label();
+                    emitter.mov_rm(RBX, (*left as i32) * 8, RAX);
+                    emitter.mov_rm(RBX, (*right as i32) * 8, RCX);
+                    emitter.mov_rr(RDX, RAX);
+                    emitter.and_rr(RDX, RCX);
+                    emitter.test_ri32(RDX, 1);
+                    emitter.jcc_label(0x84, not_both_ints);
+                    emitter.sar_ri(RAX, 1);
+                    emitter.sar_ri(RCX, 1);
+                    emitter.cmp_rr(RAX, RCX);
+                    let condition = match op_id {
+                        5 => 0x84, // je
+                        6 => 0x85, // jne
+                        7 => 0x8C, // jl
+                        8 => 0x8E, // jle
+                        9 => 0x8F, // jg
+                        _ => 0x8D, // jge
+                    };
+                    emitter.jcc_label(condition, true_value);
+                    emitter.mov_ri(RAX, encode_bool(false));
+                    emitter.jmp_label(fast_done);
+                    emitter.bind(true_value);
+                    emitter.mov_ri(RAX, encode_bool(true));
+                    emitter.bind(fast_done);
+                    emitter.add_mem_imm8(R15, OFF_INT_HITS, 1);
+                    emitter.jmp_label(finished);
+                    emitter.bind(not_both_ints);
+                    emitter.mov_arg_ri(0, op_id as i64);
+                    emitter.mov_arg_rm(1, RBX, (*left as i32) * 8);
+                    emitter.mov_arg_rm(2, RBX, (*right as i32) * 8);
+                    emitter.mov_arg_ri(3, offset as i64);
+                    emitter.mov_arg_rr(4, R15);
+                    emitter.call_abs(rt_binary as *const () as usize);
+                    emitter.bind(finished);
+                    emit_error_check(emitter, error_label);
                 } else {
                     emitter.mov_arg_ri(0, op_id as i64);
                     emitter.mov_arg_rm(1, RBX, (*left as i32) * 8);
@@ -5123,10 +6064,59 @@ mod native {
                 emit_error_check(emitter, error_label);
                 store_result(emitter, instruction.result);
             }
-            IrOp::Call { .. } => {
-                return Err(JitError::UnsupportedOperation(
-                    "a direct CALL reached native emission without inlining".to_string(),
-                ));
+            IrOp::Call { name, args } => {
+                let callee_name = match constants.get(*name as usize) {
+                    Some(Constant::Text(text)) => text.clone(),
+                    _ => {
+                        return Err(JitError::InvalidIr(format!(
+                            "call at offset {offset} does not name a text constant"
+                        )))
+                    }
+                };
+                let label = helper_labels.get(&callee_name).copied().ok_or_else(|| {
+                    JitError::UnsupportedOperation(format!(
+                        "call to '{callee_name}' at offset {offset} has no compiled native helper"
+                    ))
+                })?;
+                let helper = helpers
+                    .iter()
+                    .find(|helper| helper.name == callee_name)
+                    .ok_or_else(|| {
+                        JitError::UnsupportedOperation(format!(
+                            "call to '{callee_name}' at offset {offset} has no helper metadata"
+                        ))
+                    })?;
+                if args.len() != helper.arity {
+                    return Err(JitError::InvalidIr(format!(
+                        "call to '{callee_name}' at offset {offset} passes {} argument(s), expected {}",
+                        args.len(),
+                        helper.arity
+                    )));
+                }
+                let depth_ok = emitter.new_label();
+                emitter.mov_rm(R15, OFF_CALL_DEPTH, RDX);
+                emitter.mov_rm(R15, OFF_MAX_CALL_DEPTH, RSI);
+                emitter.cmp_rr(RDX, RSI);
+                emitter.jcc_label(0x82, depth_ok); // jb: below call-depth cap (unsigned)
+                emitter.mov_arg_ri(0, *name as i64);
+                emitter.mov_arg_ri(1, offset as i64);
+                emitter.mov_arg_rr(2, R15);
+                emitter.call_abs(rt_call_depth as *const () as usize);
+                emit_error_check(emitter, error_label);
+                emitter.bind(depth_ok);
+                emitter.add_mem_imm8(R15, OFF_CALL_DEPTH, 1);
+                let slots = (args.len() + 1) & !1;
+                let bytes = (slots * 8) as i32;
+                emitter.sub_rsp(bytes);
+                for (index, arg) in args.iter().enumerate() {
+                    emitter.mov_rm(RBX, (*arg as i32) * 8, RAX);
+                    emitter.mov_mr(RSP, (index * 8) as i32, RAX);
+                }
+                emitter.call_label(label);
+                emitter.add_rsp(bytes);
+                emitter.add_mem_imm8(R15, OFF_CALL_DEPTH, 0xFF); // depth -= 1
+                emit_error_check(emitter, error_label);
+                store_result(emitter, instruction.result);
             }
             IrOp::Say(value) => {
                 emitter.mov_arg_rm(0, RBX, (*value as i32) * 8);
@@ -5331,6 +6321,7 @@ mod tests {
                 stack_layout: Some(stack_layout),
                 inline_offsets: BTreeMap::new(),
             },
+            Vec::new(),
         )
         .expect("the control-flow graph must compile");
         let entry = OsrEntry {
