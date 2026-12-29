@@ -1921,8 +1921,10 @@ fn build_native_helper(
                     }
                     instruction.op = IrOp::Nop;
                 }
+                IrOp::Const(index) => {
+                    reject_non_finite_constant(constants, *index, instruction.offset)?;
+                }
                 IrOp::Nop
-                | IrOp::Const(_)
                 | IrOp::Copy(_)
                 | IrOp::Binary { .. }
                 | IrOp::Unary { .. }
@@ -2575,6 +2577,27 @@ struct Prepared {
     loop_plan: LoopPlan,
 }
 
+/// Refuses a constant push of `NaN` or an infinity in native code.
+///
+/// The bytecode VM rejects such a constant when `PUSH_CONST` executes, with a
+/// runtime diagnostic at that instruction. The native path materialises every
+/// constant eagerly, so it must decline the function at compile time and let
+/// the tiered VM report the failure at the exact source position.
+fn reject_non_finite_constant(
+    constants: &[Constant],
+    index: u32,
+    offset: u32,
+) -> std::result::Result<(), JitError> {
+    match constants.get(index as usize) {
+        Some(Constant::Number(number)) if !number.is_finite() => {
+            Err(JitError::UnsupportedOperation(format!(
+                "non-finite number constant {index} at offset {offset} is not supported by the native backend"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn prepare(
     function: &IrFunction,
     constants: &[Constant],
@@ -2698,6 +2721,7 @@ fn prepare(
                             "pattern constant {index} is not a runtime value"
                         )));
                     }
+                    reject_non_finite_constant(constants, *index, offset)?;
                 }
                 IrOp::Load { name, .. } => {
                     check_name(*name, offset)?;

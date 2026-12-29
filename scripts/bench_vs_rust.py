@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """
-Compare Redblue (`rb run` and `rb build --native` AOT executables) against
-`rustc -O` Rust on the same machine. Measures median wall-clock of N runs,
-verifies exact output parity, and prints a Markdown table for
-docs/PERFORMANCE_HISTORY.md and JSON results.
+Compare Redblue's default tiered bytecode/JIT engine (`rb run`), its
+tree-walking fallback (`rb run --interpreter`), and typed AOT executables
+(`rb build --native`) against `rustc -O` and `cc -O2` baselines on the same
+machine. Measures median wall-clock of N runs, verifies that each timed run's
+full stdout equals `<expected>\\n` on every engine, optionally enforces the
+JIT/AOT speedup gate (at least 2.0x faster than `--interpreter` on gated
+workloads, with exempt workloads printed as explicit `GATE SKIPPED` lines), and
+prints a Markdown table for docs/PERFORMANCE_HISTORY.md plus JSON results.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -19,10 +24,17 @@ import time
 from pathlib import Path
 
 
-BENCHMARKS: list[dict[str, str]] = [
+# A 1.0x cutoff accepts run-to-run noise as a speedup. Require a real margin.
+SPEEDUP_GATE_MARGIN = 2.0
+
+
+BENCHMARKS: list[dict[str, object]] = [
     {
         "name": "tight_int_loop",
         "expected": "499999500000",
+        "native": "aot",
+        "jit_fast": True,
+        "aot_fast": True,
         "rbl": """set total to 0
 set i to 0
 while i < 1000000
@@ -43,10 +55,24 @@ fn main() {
     println!("{}", total);
 }
 """,
+        "c": """#include <stdio.h>
+int main(void) {
+    volatile long long n = 1000000;
+    long long total = 0;
+    for (long long i = 0; i < n; i++) {
+        total += i;
+    }
+    printf("%lld\\n", total);
+    return 0;
+}
+""",
     },
     {
         "name": "call_loop_500k",
         "expected": "500000",
+        "native": "aot",
+        "jit_fast": True,
+        "aot_fast": True,
         "rbl": """to add_one(x)
     give back x + 1
 end
@@ -72,10 +98,25 @@ fn main() {
     println!("{}", total);
 }
 """,
+        "c": """#include <stdio.h>
+__attribute__((noinline)) static long long add_one(long long x) { return x + 1; }
+int main(void) {
+    volatile long long n = 500000;
+    long long total = 0;
+    for (long long i = 0; i < n; i++) {
+        total = add_one(total);
+    }
+    printf("%lld\\n", total);
+    return 0;
+}
+""",
     },
     {
         "name": "fib_24",
         "expected": "46368",
+        "native": "aot",
+        "jit_fast": False,
+        "aot_fast": True,
         "rbl": """to fib(n)
     if n <= 1 then
         give back n
@@ -93,10 +134,24 @@ fn main() {
     println!("{}", fib(black_box(24)));
 }
 """,
+        "c": """#include <stdio.h>
+static long long fib(long long n) {
+    if (n <= 1) return n;
+    return fib(n - 1) + fib(n - 2);
+}
+int main(void) {
+    volatile long long n = 24;
+    printf("%lld\\n", fib(n));
+    return 0;
+}
+""",
     },
     {
         "name": "list_sum_50k",
         "expected": "1249975000",
+        "native": "fallback",
+        "jit_fast": False,
+        "aot_fast": False,
         "rbl": """set items to []
 set i to 0
 while i < 50000
@@ -120,6 +175,19 @@ fn main() {
     println!("{}", total);
 }
 """,
+        "c": """#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+    volatile long long n = 50000;
+    long long *items = malloc((size_t)n * sizeof(long long));
+    long long total = 0;
+    for (long long i = 0; i < n; i++) items[i] = i;
+    for (long long i = 0; i < n; i++) total += items[i];
+    printf("%lld\\n", total);
+    free(items);
+    return 0;
+}
+""",
     },
 ]
 
@@ -132,9 +200,11 @@ def measure(cmd: list[str], expected: str, runs: int) -> tuple[float, list[float
         if proc.returncode != 0:
             raise RuntimeError(f"{cmd} exited {proc.returncode}: {proc.stderr.strip()}")
         dt = time.perf_counter() - t0
-        out = proc.stdout.strip().splitlines()[-1].strip() if proc.stdout.strip() else ""
-        if out != expected:
-            raise AssertionError(f"{cmd} produced {out!r}, expected {expected!r}")
+        wanted = expected + "\n"
+        if proc.stdout != wanted:
+            raise AssertionError(
+                f"{cmd} produced full stdout {proc.stdout!r}, expected {wanted!r}"
+            )
         times.append(dt)
     return statistics.median(times), times
 
@@ -143,25 +213,62 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rb", default="rb", help="Path to release rb binary")
     ap.add_argument("--runs", type=int, default=5, help="Number of timed runs per benchmark")
+    ap.add_argument("--cc", default="cc", help="C compiler for the C baseline")
+    ap.add_argument(
+        "--no-c",
+        action="store_true",
+        help="Skip the C baseline (a missing C compiler is also skipped with a warning)",
+    )
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help=(
+            "Enforce full-stdout parity and the dynamic JIT / typed AOT speedup gate "
+            f"(>= {SPEEDUP_GATE_MARGIN:.1f}x faster than --interpreter on gated "
+            "workloads; exempt workloads print explicit GATE SKIPPED lines)"
+        ),
+    )
     ap.add_argument("--md-out", default="", help="Optional Markdown report output path")
     ap.add_argument("--json-out", default="", help="Optional JSON report output path")
     args = ap.parse_args()
 
     rb_ver = subprocess.check_output([args.rb, "version"], text=True).strip()
     rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).strip()
+    cc_path = None if args.no_c else shutil.which(args.cc)
+    if not args.no_c and cc_path is None:
+        print(
+            f"warning: C compiler {args.cc!r} was not found on PATH; "
+            "recording the C baseline as skipped",
+            file=sys.stderr,
+        )
+    cc_ver = (
+        subprocess.check_output([cc_path, "--version"], text=True).strip().splitlines()[0]
+        if cc_path
+        else "skipped"
+    )
 
     results = []
+    gate_passes: list[str] = []
+    gate_skips: list[str] = []
+    gate_failures: list[str] = []
     with tempfile.TemporaryDirectory(prefix="rb_bench_") as tmp:
         tdir = Path(tmp)
         for bm in BENCHMARKS:
-            rbl_path = tdir / f"{bm['name']}.rbl"
-            rs_path = tdir / f"{bm['name']}.rs"
+            name = str(bm["name"])
+            expected = str(bm["expected"])
+            rbl_path = tdir / f"{name}.rbl"
+            rs_path = tdir / f"{name}.rs"
+            c_path = tdir / f"{name}.c"
             exe_ext = ".exe" if os.name == "nt" else ""
-            rs_bin = tdir / (bm["name"] + exe_ext)
-            aot_bin = tdir / (bm["name"] + "-aot" + exe_ext)
-            rbl_path.write_text(bm["rbl"], encoding="utf-8")
-            rs_path.write_text(bm["rs"], encoding="utf-8")
+            rs_bin = tdir / (name + exe_ext)
+            c_bin = tdir / (name + "-c" + exe_ext)
+            aot_bin = tdir / (name + "-aot" + exe_ext)
+            rbl_path.write_text(str(bm["rbl"]), encoding="utf-8")
+            rs_path.write_text(str(bm["rs"]), encoding="utf-8")
+            c_path.write_text(str(bm["c"]), encoding="utf-8")
             subprocess.run(["rustc", "-O", str(rs_path), "-o", str(rs_bin)], check=True)
+            if cc_path:
+                subprocess.run([cc_path, "-O2", str(c_path), "-o", str(c_bin)], check=True)
             build = subprocess.run(
                 [args.rb, "build", "--native", str(rbl_path), "-o", str(aot_bin)],
                 capture_output=True,
@@ -171,40 +278,104 @@ def main() -> int:
                 raise RuntimeError(
                     f"{args.rb} build --native exited {build.returncode}: {build.stderr.strip()}"
                 )
+            build_text = build.stdout + build.stderr
+            wanted_codegen = (
+                "Codegen: aot-native"
+                if bm["native"] == "aot"
+                else "Codegen: bytecode-fallback"
+            )
+            if wanted_codegen not in build_text:
+                gate_failures.append(
+                    f"{name}: build did not report {wanted_codegen!r}:\n{build_text.strip()}"
+                )
 
-            rb_med, rb_all = measure([args.rb, "run", str(rbl_path)], bm["expected"], args.runs)
-            aot_med, aot_all = measure([str(aot_bin)], bm["expected"], args.runs)
-            rs_med, rs_all = measure([str(rs_bin)], bm["expected"], args.runs)
+            rb_med, rb_all = measure([args.rb, "run", str(rbl_path)], expected, args.runs)
+            interp_med, interp_all = measure(
+                [args.rb, "run", "--interpreter", str(rbl_path)], expected, args.runs
+            )
+            aot_med, aot_all = measure([str(aot_bin)], expected, args.runs)
+            rs_med, rs_all = measure([str(rs_bin)], expected, args.runs)
+            if cc_path:
+                c_med, c_all = measure([str(c_bin)], expected, args.runs)
+            else:
+                c_med, c_all = 0.0, []
             ratio = rb_med / max(rs_med, 1e-6)
+            jit_vs_interp = interp_med / max(rb_med, 1e-6)
+            aot_vs_interp = interp_med / max(aot_med, 1e-6)
             aot_vs_rb = aot_med / max(rb_med, 1e-6)
             aot_vs_rust = aot_med / max(rs_med, 1e-6)
+            aot_vs_c = aot_med / max(c_med, 1e-6) if c_med > 0 else 0.0
+            if bm["jit_fast"]:
+                if jit_vs_interp < SPEEDUP_GATE_MARGIN:
+                    gate_failures.append(
+                        f"{name}: dynamic JIT speedup {jit_vs_interp:.3f}x is below the "
+                        f"{SPEEDUP_GATE_MARGIN:.1f}x gate margin "
+                        f"({rb_med:.4f}s vs {interp_med:.4f}s)"
+                    )
+                else:
+                    gate_passes.append(
+                        f"{name}: dynamic JIT {jit_vs_interp:.3f}x >= "
+                        f"{SPEEDUP_GATE_MARGIN:.1f}x"
+                    )
+            else:
+                gate_skips.append(
+                    f"{name}: dynamic JIT {jit_vs_interp:.3f}x vs --interpreter "
+                    "(exempt workload; ratio measured but not gated)"
+                )
+            if bm["aot_fast"]:
+                if aot_vs_interp < SPEEDUP_GATE_MARGIN:
+                    gate_failures.append(
+                        f"{name}: typed AOT speedup {aot_vs_interp:.3f}x is below the "
+                        f"{SPEEDUP_GATE_MARGIN:.1f}x gate margin "
+                        f"({aot_med:.4f}s vs {interp_med:.4f}s)"
+                    )
+                else:
+                    gate_passes.append(
+                        f"{name}: typed AOT {aot_vs_interp:.3f}x >= "
+                        f"{SPEEDUP_GATE_MARGIN:.1f}x"
+                    )
+            else:
+                gate_skips.append(
+                    f"{name}: typed AOT {aot_vs_interp:.3f}x vs --interpreter "
+                    "(exempt workload; ratio measured but not gated)"
+                )
             results.append(
                 {
-                    "name": bm["name"],
-                    "expected": bm["expected"],
+                    "name": name,
+                    "expected": expected,
                     "rb_median_s": round(rb_med, 4),
+                    "interp_median_s": round(interp_med, 4),
                     "aot_median_s": round(aot_med, 4),
                     "rust_median_s": round(rs_med, 4),
+                    "c_median_s": round(c_med, 4) if cc_path else None,
+                    "jit_vs_interp_x": round(jit_vs_interp, 3),
+                    "aot_vs_interp_x": round(aot_vs_interp, 3),
                     "ratio_x": round(ratio, 1),
                     "aot_vs_rb_x": round(aot_vs_rb, 3),
                     "aot_vs_rust_x": round(aot_vs_rust, 1),
+                    "aot_vs_c_x": round(aot_vs_c, 1) if cc_path else None,
                     "rb_runs_s": [round(x, 4) for x in rb_all],
+                    "interp_runs_s": [round(x, 4) for x in interp_all],
                     "aot_runs_s": [round(x, 4) for x in aot_all],
                     "rust_runs_s": [round(x, 4) for x in rs_all],
+                    "c_runs_s": [round(x, 4) for x in c_all],
                 }
             )
 
     md_lines = [
-        f"## Compiler vs Rust (`--release`) Benchmark — {rb_ver} vs {rustc_ver}",
+        f"## Redblue JIT/AOT vs Rust/C Baselines — {rb_ver} vs {rustc_ver} vs {cc_ver}",
         "",
-        "| Benchmark | `rb run` (median) | `rb build --native` AOT (median) | `rustc -O` (median) | AOT / `rb run` | AOT / `rustc -O` |",
-        "|---|---:|---:|---:|---:|---:|",
+        "| Benchmark | `rb run` JIT (median) | `--interpreter` (median) | JIT speedup | `rb build --native` AOT (median) | AOT speedup | `rustc -O` (median) | `cc -O2` (median) | AOT / rustc | AOT / C |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for r in results:
+        c_cell = f"{r['c_median_s']:.4f} s" if r["c_median_s"] is not None else "n/a"
+        c_ratio = f"**{r['aot_vs_c_x']:.1f}×**" if r["aot_vs_c_x"] is not None else "n/a"
         md_lines.append(
-            f"| `{r['name']}` | {r['rb_median_s']:.4f} s | {r['aot_median_s']:.4f} s | "
-            f"{r['rust_median_s']:.4f} s | **{r['aot_vs_rb_x']:.3f}×** | "
-            f"**{r['aot_vs_rust_x']:.1f}×** |"
+            f"| `{r['name']}` | {r['rb_median_s']:.4f} s | {r['interp_median_s']:.4f} s | "
+            f"**{r['jit_vs_interp_x']:.2f}×** | {r['aot_median_s']:.4f} s | "
+            f"**{r['aot_vs_interp_x']:.2f}×** | {r['rust_median_s']:.4f} s | {c_cell} | "
+            f"**{r['aot_vs_rust_x']:.1f}×** | {c_ratio} |"
         )
     md_text = "\n".join(md_lines) + "\n"
     print(md_text)
@@ -213,9 +384,32 @@ def main() -> int:
         Path(args.md_out).write_text(md_text, encoding="utf-8")
     if args.json_out:
         Path(args.json_out).write_text(
-            json.dumps({"rb": rb_ver, "rustc": rustc_ver, "results": results}, indent=2) + "\n",
+            json.dumps(
+                {
+                    "rb": rb_ver,
+                    "rustc": rustc_ver,
+                    "cc": cc_ver,
+                    "check": bool(args.check),
+                    "speedup_gate_margin": SPEEDUP_GATE_MARGIN,
+                    "gate_passes": gate_passes,
+                    "gate_skips": gate_skips,
+                    "gate_failures": gate_failures,
+                    "results": results,
+                },
+                indent=2,
+            )
+            + "\n",
             encoding="utf-8",
         )
+    if args.check:
+        for passed in gate_passes:
+            print(f"GATE PASS: {passed}")
+        for skipped in gate_skips:
+            print(f"GATE SKIPPED: {skipped}")
+        for failure in gate_failures:
+            print(f"GATE FAIL: {failure}")
+        if gate_failures:
+            return 1
     return 0
 
 
