@@ -41,7 +41,7 @@ fn fields_of(value: &Value) -> &Shared<Fields> {
 /// A function value that closes over one scope.
 fn closure_capturing(name: &str, captured: indexmap::IndexMap<String, Value>) -> Value {
     let body = Arc::new(Vec::<Stmt>::new());
-    let scopes = Arc::new(vec![captured]);
+    let scopes = Arc::new(vec![captured.into()]);
     Value::Function(Box::new(FunctionValue::new(
         name.to_string(),
         Vec::new(),

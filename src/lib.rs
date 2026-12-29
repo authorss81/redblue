@@ -968,19 +968,20 @@ pub fn run_test_with_options(
         None => {
             // Bare `rb test` is about the project the caller is standing in,
             // not about whichever `tests/` happens to be in the working
-            // directory. The walk finds the nearest manifest at or above the
-            // working directory, so `rb test` from `src/` still runs the
-            // project's own suite.
+            // directory. Test-root discovery finds the nearest manifest or
+            // package root at or above the working directory, so `rb test`
+            // from `src/` still runs the project's own suite and a package
+            // rooted by `rb.toml`/`package.json` runs without a manifest.
             let cwd = env::current_dir().map_err(|error| {
                 Error::Io(format!("Cannot read the working directory: {error}"))
             })?;
-            let root = project::find_project_root(&cwd).ok_or_else(|| {
+            let root = project::find_test_root(&cwd).ok_or_else(|| {
                 Error::Runtime(
                     "No Redblue project found here: run `rb new <name>` to create one".to_string(),
                     Span::unknown(),
                 )
             })?;
-            project::check_manifest(&root)?;
+            project::check_project_root(&root)?;
 
             let tests = project::tests_dir(&root);
             let test_files = testing::find_test_files(&tests)?;
@@ -2236,6 +2237,82 @@ mod update_dispatch_tests {
                     malformed.join(" ")
                 );
             }
+        }
+    }
+
+    /// A directory carrying only a package marker (`rb.toml`/`package.json`)
+    /// beside `src/`/`tests/` is not a Redblue project root for the updater
+    /// switch: without a `redblue.manifest` a bare `rb update` must stay on the
+    /// self-updater path instead of routing into `package::run(["update"])`.
+    #[test]
+    fn edge_update_dispatch_ignores_package_marker_only_directory() {
+        use std::fs;
+        use std::path::PathBuf;
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn marker_only_dir(name: &str, marker: &str) -> (PathBuf, Cleanup) {
+            let dir = std::env::temp_dir().join(format!(
+                "rb-redblue-update-dispatch-{}-{name}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("src")).expect("marker-only src dir");
+            fs::create_dir_all(dir.join("tests")).expect("marker-only tests dir");
+            fs::write(
+                dir.join("src/tool.rbl"),
+                "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+            )
+            .expect("marker-only module");
+            fs::write(
+                dir.join(marker),
+                if marker == "rb.toml" {
+                    "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n"
+                } else {
+                    "{\"name\":\"tool\",\"version\":\"0.1.0\"}\n"
+                },
+            )
+            .expect("marker-only descriptor");
+            let canonical = fs::canonicalize(&dir).expect("fixture should canonicalise");
+            assert_eq!(
+                project::find_test_root(&dir),
+                Some(canonical.clone()),
+                "the fixture should resolve as its own nearest test root"
+            );
+            assert!(
+                project::find_project_root(&dir).as_deref() != Some(canonical.as_path()),
+                "a marker-only directory must not be a redblue.manifest project root"
+            );
+            (dir.clone(), Cleanup(dir))
+        }
+
+        for marker in ["rb.toml", "package.json"] {
+            let (dir, _cleanup) = marker_only_dir(&marker.replace('.', "-"), marker);
+            let canonical = fs::canonicalize(&dir).expect("fixture should canonicalise");
+            let project_root = project::find_project_root(&dir);
+            assert_ne!(
+                project_root.as_deref(),
+                Some(canonical.as_path()),
+                "a {marker} marker-only directory must not resolve as its own project root"
+            );
+            if let Some(root) = &project_root {
+                assert!(
+                    dir.starts_with(root),
+                    "any manifest root above a {marker} fixture must be an ancestor, got {}",
+                    root.display()
+                );
+            }
+            let in_project = || project::find_project_root(&dir).is_some();
+            assert_eq!(
+                update_is_package_invocation(&[], in_project),
+                project_root.is_some(),
+                "a bare `rb update` in a {marker} marker-only directory must route by the enclosing manifest only"
+            );
         }
     }
 }

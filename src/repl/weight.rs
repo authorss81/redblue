@@ -96,7 +96,16 @@ pub fn value_bytes(value: &Value) -> usize {
                 let address = std::sync::Arc::as_ptr(&function.captured) as *const () as usize;
                 if seen.insert(address) {
                     for scope in function.captured.iter() {
-                        for (name, value) in scope {
+                        for (name, value) in scope.iter() {
+                            bytes += name.len();
+                            pending.push(Pending::Value(value.kind()));
+                        }
+                    }
+                }
+                if let Some(scope) = function.module_scope() {
+                    let address = std::sync::Arc::as_ptr(scope) as *const () as usize;
+                    if seen.insert(address) {
+                        for (name, value) in scope.iter() {
                             bytes += name.len();
                             pending.push(Pending::Value(value.kind()));
                         }
@@ -578,6 +587,88 @@ mod tests {
             body,
             std::sync::Arc::new(Vec::new()),
         )))
+    }
+
+    fn module_scope(
+        entries: impl IntoIterator<Item = (String, Value)>,
+    ) -> std::sync::Arc<crate::value::CapturedScope> {
+        std::sync::Arc::new(entries.into_iter().collect())
+    }
+
+    fn module_scoped_function(
+        name: &str,
+        scope: Option<std::sync::Arc<crate::value::CapturedScope>>,
+    ) -> Value {
+        let mut function = crate::value::FunctionValue::new(
+            name.to_string(),
+            Vec::new(),
+            FunctionBody::Statements(std::sync::Arc::new(Vec::new())),
+            std::sync::Arc::new(Vec::new()),
+        );
+        if let Some(scope) = scope {
+            function = function.with_module_scope(scope);
+        }
+        Value::Function(Box::new(function))
+    }
+
+    fn insert_raw_field(record: &Value, name: &str, value: Value) {
+        let fields = match record.kind() {
+            ValueKind::Record(fields) => fields,
+            other => panic!("expected record, got {other:?}"),
+        };
+        let pointer = crate::value::Shared::as_ptr(fields) as *mut crate::value::Fields;
+        // SAFETY: the test is the only thread touching the record and the map
+        // is not borrowed across the call.
+        unsafe {
+            (*pointer).insert(name.to_string(), value);
+        }
+    }
+
+    #[test]
+    fn edge_value_bytes_accounts_for_module_scope_once_and_traverses_values() {
+        let payload = 4096usize;
+        let scope = module_scope([("module_value".to_string(), Value::Text("x".repeat(payload)))]);
+        let with_scope = module_scoped_function("f", Some(std::sync::Arc::clone(&scope)));
+        let bare = module_scoped_function("f", None);
+        let single_cost = value_bytes(&with_scope) - value_bytes(&bare);
+        assert!(
+            single_cost >= payload,
+            "memory accounting must traverse module scope values: {single_cost} < {payload}"
+        );
+        let shared_pair = Value::list(vec![
+            module_scoped_function("f", Some(std::sync::Arc::clone(&scope))),
+            module_scoped_function("f", Some(std::sync::Arc::clone(&scope))),
+        ]);
+        let bare_pair = Value::list(vec![
+            module_scoped_function("f", None),
+            module_scoped_function("f", None),
+        ]);
+        assert_eq!(
+            value_bytes(&shared_pair) - value_bytes(&bare_pair),
+            single_cost,
+            "two functions sharing one module scope must count that scope once"
+        );
+    }
+
+    #[test]
+    fn edge_value_bytes_terminates_on_cyclic_module_scope_without_omitting_payload() {
+        let payload = 4096usize;
+        let record = Value::record(crate::value::Fields::new());
+        let scope = module_scope([
+            ("record".to_string(), record.clone()),
+            ("payload".to_string(), Value::Text("x".repeat(payload))),
+        ]);
+        let function = module_scoped_function("f", Some(std::sync::Arc::clone(&scope)));
+        insert_raw_field(&record, "loop", function.clone());
+        let bytes = value_bytes(&function);
+        assert!(
+            bytes >= payload,
+            "cyclic module scope must still count its payload: {bytes} < {payload}"
+        );
+        assert!(
+            bytes < payload * 2,
+            "cyclic module scope must be walked once, not repeated: {bytes}"
+        );
     }
 
     #[test]

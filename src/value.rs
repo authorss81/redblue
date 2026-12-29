@@ -175,7 +175,132 @@ impl IntoIterator for Fields {
 /// `IndexMap` for the same reason [`Fields`] uses it: a captured scope's field
 /// order must not vary between runs, so two closures that closed over equal
 /// bindings always compare equal.
-pub type CapturedScope = IndexMap<String, Value>;
+///
+/// The map lives behind an `Arc` so capturing or pushing a scope only clones a
+/// handle. A `set` to a local goes through [`std::ops::DerefMut`], which copies the map
+/// on write (`Arc::make_mut`) and so keeps the declaration-time snapshot a
+/// closure captured isolated from later writes.
+#[derive(Clone)]
+pub struct CapturedScope {
+    map: Arc<IndexMap<String, Value>>,
+}
+
+impl CapturedScope {
+    /// An empty scope.
+    pub fn new() -> Self {
+        Self {
+            map: Arc::new(IndexMap::new()),
+        }
+    }
+
+    /// A weak handle to this scope's shared bindings, for a cache that must not
+    /// keep the scope alive.
+    pub(crate) fn downgrade(&self) -> WeakCapturedScope {
+        WeakCapturedScope {
+            map: Arc::downgrade(&self.map),
+        }
+    }
+}
+
+/// A [`CapturedScope`] handle that does not keep its bindings alive.
+///
+/// Module runtime scope caches store one of these so a cached expanded view,
+/// whose functions hold the raw module scope strongly, cannot retain the raw
+/// scope after the last program-reachable function using it is gone.
+#[derive(Clone)]
+pub(crate) struct WeakCapturedScope {
+    map: std::sync::Weak<IndexMap<String, Value>>,
+}
+
+impl WeakCapturedScope {
+    /// Rebuilds a scope handle if the bindings it names are still live.
+    pub(crate) fn upgrade(&self) -> Option<CapturedScope> {
+        self.map.upgrade().map(|map| CapturedScope { map })
+    }
+
+    /// Whether the scope this handle names is still alive.
+    pub(crate) fn is_live(&self) -> bool {
+        self.map.strong_count() > 0
+    }
+}
+
+impl Default for CapturedScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for CapturedScope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.map, formatter)
+    }
+}
+
+impl PartialEq for CapturedScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl std::ops::Deref for CapturedScope {
+    type Target = IndexMap<String, Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for CapturedScope {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.map)
+    }
+}
+
+impl From<IndexMap<String, Value>> for CapturedScope {
+    fn from(map: IndexMap<String, Value>) -> Self {
+        Self { map: Arc::new(map) }
+    }
+}
+
+impl From<CapturedScope> for IndexMap<String, Value> {
+    fn from(scope: CapturedScope) -> Self {
+        Arc::try_unwrap(scope.map).unwrap_or_else(|map| (*map).clone())
+    }
+}
+
+impl FromIterator<(String, Value)> for CapturedScope {
+    fn from_iter<I: IntoIterator<Item = (String, Value)>>(iter: I) -> Self {
+        Self {
+            map: Arc::new(iter.into_iter().collect()),
+        }
+    }
+}
+
+impl Extend<(String, Value)> for CapturedScope {
+    fn extend<I: IntoIterator<Item = (String, Value)>>(&mut self, iter: I) {
+        Arc::make_mut(&mut self.map).extend(iter);
+    }
+}
+
+impl<'a> IntoIterator for &'a CapturedScope {
+    type Item = (&'a String, &'a Value);
+    type IntoIter = indexmap::map::Iter<'a, String, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl IntoIterator for CapturedScope {
+    type Item = (String, Value);
+    type IntoIter = indexmap::map::IntoIter<String, Value>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::try_unwrap(self.map)
+            .unwrap_or_else(|map| (*map).clone())
+            .into_iter()
+    }
+}
 
 /// The local scopes a function value closed over, outermost first.
 ///
@@ -279,6 +404,12 @@ pub struct FunctionValue {
     /// on the caller's stack. Shared across clones so the bytecode VM can mark
     /// a closure after defining it without changing the `.rbc` format.
     async_flag: Arc<AtomicBool>,
+    /// The module scope this function belongs to, when it was declared in a
+    /// module. The scope holds the module's hidden variables and every sibling
+    /// function, so a function value that leaves the module keeps reaching
+    /// later-declared and unlisted siblings. Stored as a shared immutable map
+    /// of raw siblings so following it cannot form a reference cycle.
+    module_scope: Option<Arc<CapturedScope>>,
 }
 
 /// The next identity [`FunctionValue::new`] hands out.
@@ -309,6 +440,7 @@ impl FunctionValue {
             declaration_span: Span::unknown(),
             package: crate::capability::current_package(),
             async_flag: Arc::new(AtomicBool::new(false)),
+            module_scope: None,
         }
     }
 
@@ -386,6 +518,24 @@ impl FunctionValue {
         }
     }
 
+    /// Attaches the module scope this function belongs to.
+    ///
+    /// Every function in the module shares the same immutable scope map, so a
+    /// sibling returned from a module function or passed as a callback still
+    /// carries the module's hidden variables and sibling functions after the
+    /// caller's frame is gone.
+    pub fn with_module_scope(mut self, scope: Arc<CapturedScope>) -> Self {
+        if self.module_scope.is_none() {
+            self.module_scope = Some(scope);
+        }
+        self
+    }
+
+    /// The module scope attached to this function, if it was declared in one.
+    pub fn module_scope(&self) -> Option<&Arc<CapturedScope>> {
+        self.module_scope.as_ref()
+    }
+
     pub fn attach_cache(&self, capacity: usize) {
         if self.cache.get().is_none() {
             self.cache
@@ -460,8 +610,170 @@ impl FunctionValue {
 /// function value, which is what comparing them answers.
 impl PartialEq for FunctionValue {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.params == other.params && self.captured == other.captured
+        self.name == other.name
+            && self.params == other.params
+            && self.captured == other.captured
+            && same_module_scope(&self.module_scope, &other.module_scope)
     }
+}
+
+/// Two functions belong to the same module scope only when they share the one
+/// scope handle. Comparing the maps structurally would walk every hidden value
+/// and sibling on every comparison, and an `IndexMap`'s equality ignores
+/// insertion order while its structural hash does not.
+fn same_module_scope(
+    left: &Option<Arc<CapturedScope>>,
+    right: &Option<Arc<CapturedScope>>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        _ => false,
+    }
+}
+
+/// How deeply [`attach_module_scope`] walks into nested containers before
+/// leaving the rest of a value unchanged.
+///
+/// A module cannot export a container deeper than this in any realistic
+/// program, while the cap keeps a hostile or accidental value graph from
+/// exhausting the Rust stack during export or scope expansion.
+const MAX_MODULE_SCOPE_DEPTH: usize = 128;
+
+/// Attaches `scope` to every function reachable from `value`, including
+/// functions held inside lists, records, and objects.
+///
+/// A function that already belongs to a nested module keeps its inner scope.
+/// Container cycles are broken with an active-path set, and each container is
+/// transformed at most once per `(shared handle, depth)`, so a DAG with many
+/// distinct paths to one subtree is walked in linear time rather than once per
+/// path while a shallow path still sees the full depth allowance when a deep
+/// path reaches the same container first. Nesting is bounded by
+/// [`MAX_MODULE_SCOPE_DEPTH`]: a container at that depth is left unchanged, so
+/// a leaf function more than `MAX_MODULE_SCOPE_DEPTH` container layers below
+/// the root receives no scope.
+pub(crate) fn attach_module_scope(value: Value, scope: &Arc<CapturedScope>) -> Value {
+    let mut active = std::collections::HashSet::new();
+    let mut visited = std::collections::HashMap::new();
+    attach_module_scope_in(value, scope, 0, &mut active, &mut visited)
+}
+
+fn attach_module_scope_in(
+    value: Value,
+    scope: &Arc<CapturedScope>,
+    depth: usize,
+    active: &mut std::collections::HashSet<usize>,
+    visited: &mut std::collections::HashMap<(usize, usize), Value>,
+) -> Value {
+    match value.kind() {
+        ValueKind::Function(function) => {
+            if function.module_scope.is_some() {
+                value
+            } else {
+                Value::Function(Box::new(
+                    (**function).clone().with_module_scope(Arc::clone(scope)),
+                ))
+            }
+        }
+        ValueKind::List(_) | ValueKind::Record(_) | ValueKind::Object(_) => {
+            if depth >= MAX_MODULE_SCOPE_DEPTH {
+                return value;
+            }
+            let address = Arc::as_ptr(&value.0) as *const () as usize;
+            let memo_key = (address, depth);
+            if let Some(done) = visited.get(&memo_key) {
+                return done.clone();
+            }
+            if !active.insert(address) {
+                return value;
+            }
+            let attached = match value.kind() {
+                ValueKind::List(items) => {
+                    let mut changed = false;
+                    let mut transformed = Vec::with_capacity(items.len());
+                    for item in items.iter() {
+                        let next =
+                            attach_module_scope_in(item.clone(), scope, depth + 1, active, visited);
+                        if !next.ptr_eq(item) {
+                            changed = true;
+                        }
+                        transformed.push(next);
+                    }
+                    if changed {
+                        Some(Value::list(transformed))
+                    } else {
+                        None
+                    }
+                }
+                ValueKind::Record(fields) => {
+                    let mut changed = false;
+                    let mut transformed = Fields::new();
+                    for (name, field) in fields.iter() {
+                        let next = attach_module_scope_in(
+                            field.clone(),
+                            scope,
+                            depth + 1,
+                            active,
+                            visited,
+                        );
+                        if !next.ptr_eq(field) {
+                            changed = true;
+                        }
+                        transformed.insert(name.clone(), next);
+                    }
+                    if changed {
+                        Some(Value::record(transformed))
+                    } else {
+                        None
+                    }
+                }
+                ValueKind::Object(object) => {
+                    let mut changed = false;
+                    let mut transformed = Fields::new();
+                    for (name, field) in object.fields.iter() {
+                        let next = attach_module_scope_in(
+                            field.clone(),
+                            scope,
+                            depth + 1,
+                            active,
+                            visited,
+                        );
+                        if !next.ptr_eq(field) {
+                            changed = true;
+                        }
+                        transformed.insert(name.clone(), next);
+                    }
+                    if changed {
+                        Some(Value::object(object.name.clone(), transformed))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            active.remove(&address);
+            let result = attached.unwrap_or(value);
+            visited.insert(memo_key, result.clone());
+            result
+        }
+        _ => value,
+    }
+}
+
+/// Builds the scope a module function runs with from its shared module map.
+///
+/// The stored map holds raw functions so it cannot reference itself in a cycle;
+/// each call makes a view whose functions carry the same module scope, so a
+/// sibling obtained from it keeps the module's hidden variables and siblings
+/// after being returned or passed as a callback. Containers inside the scope
+/// receive the same scope recursively, so a helper stored in a list or record
+/// reaches later siblings as one bound directly can. A function that already
+/// belongs to an inner module keeps that scope.
+pub(crate) fn module_runtime_scope(scope: &Arc<CapturedScope>) -> CapturedScope {
+    scope
+        .iter()
+        .map(|(name, value)| (name.clone(), attach_module_scope(value.clone(), scope)))
+        .collect()
 }
 
 /// Drops every `lru_cache` answer reachable from `value`.
@@ -483,6 +795,11 @@ fn reset_caches_in(value: &Value, seen: &mut std::collections::HashSet<usize>) {
             }
             function.reset_cache();
             for scope in function.captured.iter() {
+                for captured in scope.values() {
+                    reset_caches_in(captured, seen);
+                }
+            }
+            if let Some(scope) = &function.module_scope {
                 for captured in scope.values() {
                     reset_caches_in(captured, seen);
                 }
@@ -830,6 +1147,7 @@ fn dismantle(handle: Arc<CycleCell>) {
                     declaration_span: _,
                     package: _,
                     async_flag: _,
+                    module_scope,
                 } = *function;
                 match Arc::try_unwrap(captured) {
                     Ok(scopes) => {
@@ -840,6 +1158,16 @@ fn dismantle(handle: Arc<CycleCell>) {
                         }
                     }
                     Err(captured) => drop(captured),
+                }
+                if let Some(scope) = module_scope {
+                    match Arc::try_unwrap(scope) {
+                        Ok(scope) => {
+                            for (_, value) in scope {
+                                work.push(take_handle(value));
+                            }
+                        }
+                        Err(scope) => drop(scope),
+                    }
                 }
                 if let Some(cache) = Arc::try_unwrap(cache)
                     .ok()
@@ -1107,6 +1435,9 @@ fn step_eq(
                 || left.params != right.params
                 || left.captured.len() != right.captured.len()
             {
+                return false;
+            }
+            if !same_module_scope(&left.module_scope, &right.module_scope) {
                 return false;
             }
             if Arc::ptr_eq(&left.captured, &right.captured) {
@@ -3421,6 +3752,13 @@ fn note_dropped_node_edges(kind: &ValueKind) {
                     }
                 }
             }
+            if let Some(scope) = &function.module_scope {
+                if Arc::strong_count(scope) == 1 {
+                    for value in scope.values() {
+                        note_dropped_edge(value);
+                    }
+                }
+            }
             if function.cache.get().is_some() && Arc::strong_count(&function.cache) == 1 {
                 if let Some(cache) = function.cache.get() {
                     let cache = cache
@@ -3726,6 +4064,14 @@ fn visit_cycle_edges(
                     }
                 }
             }
+            if let Some(scope) = &function.module_scope {
+                let address = Arc::as_ptr(scope) as *const () as usize;
+                if counted.insert(address) {
+                    for value in scope.values() {
+                        visit(value);
+                    }
+                }
+            }
             if let Some(cache) = function.cache.get() {
                 let address = Arc::as_ptr(&function.cache) as *const () as usize;
                 if counted.insert(address) {
@@ -3798,6 +4144,13 @@ fn count_cycle_containers(
             strong
                 .entry(address)
                 .or_insert_with(|| Arc::strong_count(captured));
+            if let Some(scope) = &function.module_scope {
+                let address = Arc::as_ptr(scope) as *const () as usize;
+                *handles.entry(address).or_insert(0) += 1;
+                strong
+                    .entry(address)
+                    .or_insert_with(|| Arc::strong_count(scope));
+            }
             if function.cache.get().is_some() {
                 let address = Arc::as_ptr(&function.cache) as *const () as usize;
                 *handles.entry(address).or_insert(0) += 1;
@@ -3856,6 +4209,14 @@ fn visit_external_container_edges(
             let address = Arc::as_ptr(captured) as *const () as usize;
             if external.contains(&address) && walked.insert(address) {
                 for scope in captured.iter() {
+                    for value in scope.values() {
+                        visit(value);
+                    }
+                }
+            }
+            if let Some(scope) = &function.module_scope {
+                let address = Arc::as_ptr(scope) as *const () as usize;
+                if external.contains(&address) && walked.insert(address) {
                     for value in scope.values() {
                         visit(value);
                     }
@@ -3948,6 +4309,14 @@ fn clear_cycle_edges(kind: &mut ValueKind, index: &HashMap<usize, usize>, remain
                 }
             }
             function.captured = Arc::new(Vec::new());
+            if let Some(scope) = function.module_scope.take() {
+                if Arc::strong_count(&scope) == 1 {
+                    for value in scope.values() {
+                        count_removed_edge(value, index, remaining);
+                    }
+                }
+                drop(scope);
+            }
             if function.cache.get().is_some() {
                 if Arc::strong_count(&function.cache) == 1 {
                     let cache = function.cache.get().expect("cache is initialised");
@@ -5303,6 +5672,62 @@ impl ValueKind {
             ValueKind::Decimal(decimal) => !decimal.is_zero(),
             ValueKind::BigInt(bigint) => !bigint.is_zero(),
         }
+    }
+}
+
+#[cfg(test)]
+mod module_scope_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn leaf() -> Value {
+        Value::Function(Box::new(FunctionValue::new(
+            "leaf".to_string(),
+            Vec::new(),
+            FunctionBody::Statements(Arc::new(Vec::new())),
+            Arc::new(Vec::new()),
+        )))
+    }
+
+    fn wrapped(mut value: Value, layers: usize) -> Value {
+        for _ in 0..layers {
+            value = Value::list(vec![value]);
+        }
+        value
+    }
+
+    fn leaf_has_scope(value: &Value, layers: usize) -> bool {
+        let mut cursor = value;
+        for _ in 0..layers {
+            cursor = match cursor.kind() {
+                ValueKind::List(items) => items
+                    .iter()
+                    .next()
+                    .expect("the nested export should hold its child"),
+                other => panic!("expected a nested list, got {other:?}"),
+            };
+        }
+        match cursor.kind() {
+            ValueKind::Function(function) => function.module_scope().is_some(),
+            other => panic!("expected the leaf function, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn edge_module_scope_depth_boundary_pins_128_container_limit() {
+        let scope = Arc::new(CapturedScope::new());
+
+        let at_limit = attach_module_scope(wrapped(leaf(), 128), &scope);
+        assert!(
+            leaf_has_scope(&at_limit, 128),
+            "a function exactly 128 container layers deep must still receive the module scope"
+        );
+
+        let past_limit = attach_module_scope(wrapped(leaf(), 129), &scope);
+        assert!(
+            !leaf_has_scope(&past_limit, 129),
+            "the documented cap leaves a function beyond 128 container layers without module scope"
+        );
     }
 }
 

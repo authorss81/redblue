@@ -119,7 +119,7 @@ impl TestHarness {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let root =
-            crate::project::find_project_root(file_root).unwrap_or_else(|| file_root.to_path_buf());
+            crate::project::find_test_root(file_root).unwrap_or_else(|| file_root.to_path_buf());
         let previous_root = self.root.replace(root);
 
         self.coverage = Coverage::default();

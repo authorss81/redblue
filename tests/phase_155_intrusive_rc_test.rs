@@ -64,7 +64,7 @@ fn edge_shared_closure_capture_keeps_the_container_shared() {
         "capture".to_string(),
         Vec::new(),
         FunctionBody::Statements(Arc::new(Vec::new())),
-        Arc::new(vec![captured]),
+        Arc::new(vec![captured.into()]),
     )));
 
     assert!(
