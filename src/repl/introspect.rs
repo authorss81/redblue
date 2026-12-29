@@ -454,6 +454,7 @@ fn statement_keyword(statement: &Statement) -> &'static str {
         Statement::Return(_) => "return",
         Statement::GiveBack(_) => "give back",
         Statement::Function { .. } => "to",
+        Statement::AsyncFunction { .. } => "async to",
         Statement::Method { .. } => "to",
         Statement::Has { .. } => "has",
         Statement::Object { .. } => "object",
@@ -624,6 +625,8 @@ fn push_expression<'a>(
             }
         }
         Expr::ChannelReceive { channel } => pending.push(Pending::Expr(channel)),
+        Expr::Spawn { call } => pending.push(Pending::Expr(call)),
+        Expr::Await { task } => pending.push(Pending::Expr(task)),
         Expr::Expect { actual, expected } => {
             pending.push(Pending::Expr(expected));
             pending.push(Pending::Expr(actual));
@@ -731,6 +734,7 @@ fn push_body<'a>(body: &'a [Stmt], _calls: &mut Vec<Call>, pending: &mut Vec<Pen
                 pending.push(Pending::Expr(value));
             }
             Statement::Function { body, .. }
+            | Statement::AsyncFunction { body, .. }
             | Statement::Method { body, .. }
             | Statement::Test { body, .. }
             | Statement::Object { body, .. }

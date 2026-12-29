@@ -2469,7 +2469,10 @@ impl Vm {
             if failure.is_some() {
                 continue;
             }
-            if matches!(stmt.statement, Statement::Function { .. }) {
+            if matches!(
+                stmt.statement,
+                Statement::Function { .. } | Statement::AsyncFunction { .. }
+            ) {
                 if let Err(error) = self.execute_statement(stmt) {
                     failure = Some(error);
                 }
@@ -3983,6 +3986,40 @@ impl Vm {
 
                 Ok(Value::Nothing())
             }
+            Statement::AsyncFunction {
+                name,
+                params,
+                body,
+                cache,
+                needs,
+                guarantees,
+                ..
+            } => {
+                let function = match (
+                    cache,
+                    (self.make_function_with_contracts(
+                        name,
+                        params,
+                        body,
+                        needs,
+                        guarantees,
+                        self.span(),
+                    ))
+                    .into_kind(),
+                ) {
+                    (Some(capacity), ValueKind::Function(function)) => {
+                        Value::Function(Box::new((*function).with_cache(*capacity).with_async()))
+                    }
+                    (_, ValueKind::Function(function)) => {
+                        Value::Function(Box::new((*function).with_async()))
+                    }
+                    (_, function) => Value::from_kind(function),
+                };
+                self.declare(name);
+                self.set_var(name, function)?;
+
+                Ok(Value::Nothing())
+            }
             Statement::Method {
                 name,
                 params,
@@ -4506,6 +4543,11 @@ impl Vm {
                     self.cancel_token.as_ref(),
                 )
                 .map_err(|failure| failure.into_error(self.span()))
+            }
+            Expr::Spawn { call } => self.evaluate_spawn(call),
+            Expr::Await { task } => {
+                let task = self.evaluate(task)?;
+                self.await_task(task)
             }
             Expr::Expect { actual, expected } => {
                 let a = self.evaluate(actual)?;
@@ -6459,6 +6501,20 @@ impl Vm {
                 ))
             }
         };
+        self.spawn_function_task(function, args[1..].to_vec())
+    }
+
+    /// Spawns one task for `function` with `call_args`, answering its handle.
+    ///
+    /// Shared by `fiber.spawn`, the `spawn <call>` prefix and a direct call of
+    /// an `async to` function. The worker runs the function body directly so
+    /// an async function does not recursively spawn another task when its own
+    /// frame starts.
+    fn spawn_function_task(
+        &mut self,
+        function: FunctionValue,
+        call_args: Vec<Value>,
+    ) -> Result<Value> {
         let Some(program) = self.fiber_program.upgrade() else {
             return Err(Error::Runtime(
                 "fiber was resumed after its joiner ended".to_string(),
@@ -6472,7 +6528,6 @@ impl Vm {
                 self.span(),
             ));
         };
-        let call_args = args[1..].to_vec();
         let Some(id) = program.next_id() else {
             return Err(Error::Limit(
                 LimitKind::Fiber,
@@ -6515,6 +6570,103 @@ impl Vm {
             log.record(id);
         }
         Ok(program.make_handle(id))
+    }
+
+    /// Evaluates `spawn <call>`: evaluates the call's arguments, resolves the
+    /// called function, starts a task for it and answers its handle.
+    fn evaluate_spawn(&mut self, call: &Expr) -> Result<Value> {
+        match call {
+            Expr::Call { name, args } => {
+                let arg_values: Result<Vec<Value>> =
+                    args.iter().map(|arg| self.evaluate(arg)).collect();
+                let arg_values = arg_values?;
+                let bound = self.get_var(name);
+                let function = self
+                    .local_function(name)
+                    .or_else(|| self.global_function(name))
+                    .or_else(|| match bound.as_ref().map(|value| value.kind()) {
+                        Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+                        _ => None,
+                    });
+                let Some(function) = function else {
+                    let message = match &bound {
+                        Some(value) => crate::fiber::spawn_syntax_requires_function(Some(value)),
+                        None => format!("spawn requires a function, but '{name}' is not declared"),
+                    };
+                    return Err(Error::Runtime(message, self.span()));
+                };
+                self.spawn_function_task(function, arg_values)
+            }
+            Expr::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                let arg_values: Result<Vec<Value>> =
+                    args.iter().map(|arg| self.evaluate(arg)).collect();
+                let arg_values = arg_values?;
+                let Expr::Variable(receiver_name, _) = receiver.as_ref() else {
+                    return Err(Error::Runtime(
+                        "spawn requires a named function call".to_string(),
+                        self.span(),
+                    ));
+                };
+                let module = self
+                    .context
+                    .module_aliases
+                    .get(receiver_name)
+                    .cloned()
+                    .unwrap_or_else(|| receiver_name.clone());
+                let qualified = qualified_member(&module, method);
+                let bound = self.get_var(&qualified);
+                let function = self
+                    .local_function(&qualified)
+                    .or_else(|| self.global_function(&qualified))
+                    .or_else(|| match bound.as_ref().map(|value| value.kind()) {
+                        Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+                        _ => None,
+                    });
+                let Some(function) = function else {
+                    let message = match &bound {
+                        Some(value) => crate::fiber::spawn_syntax_requires_function(Some(value)),
+                        None => {
+                            format!("spawn requires a function, but '{qualified}' is not declared")
+                        }
+                    };
+                    return Err(Error::Runtime(message, self.span()));
+                };
+                self.spawn_function_task(function, arg_values)
+            }
+            _ => Err(Error::Runtime(
+                "spawn requires a function call".to_string(),
+                self.span(),
+            )),
+        }
+    }
+
+    /// Waits for a task handle to finish and answers its result.
+    fn await_task(&mut self, task: Value) -> Result<Value> {
+        let Some(program) = self.fiber_program.upgrade() else {
+            return Err(Error::Runtime(
+                "fiber was resumed after its joiner ended".to_string(),
+                self.span(),
+            ));
+        };
+        let Some(id) = program.handle_id(&task) else {
+            return Err(Error::Runtime(
+                crate::fiber::await_requires_handle(Some(&task)),
+                self.span(),
+            ));
+        };
+        if program.is_finished(id) {
+            return Err(Error::Runtime(crate::fiber::await_finished(), self.span()));
+        }
+        loop {
+            let value = self.resume_fiber(vec![task.clone()])?;
+            if program.is_finished(id) {
+                return Ok(value);
+            }
+        }
     }
 
     fn yield_fiber(&mut self, value: Value) -> Result<Value> {
@@ -6647,7 +6799,22 @@ impl Vm {
         }
     }
 
+    /// Calls a user function, starting a task when the function is declared
+    /// `async to`.
     fn call_user_function(
+        &mut self,
+        name: &str,
+        function: &FunctionValue,
+        args: &[Value],
+    ) -> Result<Value> {
+        if function.is_async() {
+            return self.spawn_function_task(function.clone(), args.to_vec());
+        }
+        self.call_user_function_direct(name, function, args)
+    }
+
+    /// Runs a user function's body on the current stack.
+    fn call_user_function_direct(
         &mut self,
         name: &str,
         function: &FunctionValue,
@@ -6877,7 +7044,7 @@ fn run_fiber_worker(
         sender: event_sender.clone(),
         receiver: command_receiver,
     });
-    let result = vm.call_user_function(&function.name, &function, &args);
+    let result = vm.call_user_function_direct(&function.name, &function, &args);
     let cancelled = crate::channel::take_cancellation(&result);
     let snapshot = vm.fiber_event_snapshot();
     let _ = event_sender.send(FiberEvent::Finished {

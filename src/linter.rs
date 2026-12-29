@@ -360,6 +360,14 @@ impl Linter {
                 needs,
                 guarantees,
                 ..
+            }
+            | Statement::AsyncFunction {
+                name,
+                params,
+                body,
+                needs,
+                guarantees,
+                ..
             } => {
                 self.defined_functions.insert(name.clone());
                 self.analyze_callable(params, body, needs, guarantees, span);
@@ -492,6 +500,8 @@ impl Linter {
                 }
             }
             Expr::ChannelReceive { channel } => self.analyze_expr(channel),
+            Expr::Spawn { call } => self.analyze_expr(call),
+            Expr::Await { task } => self.analyze_expr(task),
             Expr::Expect { actual, expected } => {
                 self.analyze_expr(actual);
                 self.analyze_expr(expected);

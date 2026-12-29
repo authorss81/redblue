@@ -679,8 +679,16 @@ fn spec_no_longer_promises_the_forms_this_phase_freed() {
         .expect("SPEC.md must keep an Asynchronous Programming section");
 
     assert!(
-        asynchronous.contains("Not implemented"),
-        "the Asynchronous Programming section must say the form is not implemented"
+        asynchronous.contains("async to")
+            && asynchronous.contains("spawn")
+            && asynchronous.contains("await"),
+        "the Asynchronous Programming section must document the implemented \
+         `async to`, `spawn` and `await` forms"
+    );
+    assert!(
+        asynchronous.contains("Not implemented:"),
+        "the Asynchronous Programming section must still say the legacy `wait` and \
+         `parallel ... until done` forms are not implemented"
     );
 
     for word in FREED {
@@ -801,6 +809,7 @@ fn a_freed_word_is_spelled_only_when_implemented_or_noted() {
     // live grammar while nothing in it parses today. Every other section that
     // spells one has to say out loud that nothing in it parses.
     let mut saw_when = false;
+    let mut saw_async = false;
     for word in FREED {
         for section in sections_containing(GRAMMAR, &format!("'{}'", word)) {
             if *word == "when" {
@@ -811,6 +820,18 @@ fn a_freed_word_is_spelled_only_when_implemented_or_noted() {
                         && !section.to_lowercase().contains("not implemented"),
                     "docs/GRAMMAR.md spells `'when'` as an implemented statement in `{}`, \
                      which must document `matches` without a Not implemented marker",
+                    heading_of(&section)
+                );
+                continue;
+            }
+            if *word == "async" {
+                saw_async = true;
+                assert!(
+                    section.contains("async_function")
+                        && section.contains("'async'")
+                        && section.to_lowercase().contains("contextual"),
+                    "docs/GRAMMAR.md spells `'async'` as a contextual declaration in `{}`, \
+                     which must document `async_function` as implemented",
                     heading_of(&section)
                 );
                 continue;
@@ -828,6 +849,10 @@ fn a_freed_word_is_spelled_only_when_implemented_or_noted() {
     assert!(
         saw_when,
         "docs/GRAMMAR.md must document the implemented `when` statement"
+    );
+    assert!(
+        saw_async,
+        "docs/GRAMMAR.md must document the implemented `async to` declaration"
     );
 }
 
@@ -1604,13 +1629,16 @@ mod grammar_conformance {
         ],
         refused: &[],
     },
-    // §4.8 Async Statements — Not implemented as a whole.
+    // §4.8 Async Statements — `async to` is implemented; the legacy forms are not.
     Spec {
         name: "async_function",
         rhs_contains: "",
-        kind: Kind::NotImplemented,
-        accepted: &[],
-        refused: &["async to f()\n    say \"a\"\nend\n"],
+        kind: Kind::Parses,
+        accepted: &[
+            "async to f()\n    say \"a\"\nend\n",
+            "async to add(a, b)\n    give back a + b\nend\n",
+        ],
+        refused: &[],
     },
     Spec {
         name: "async_call",
@@ -1667,7 +1695,12 @@ mod grammar_conformance {
         name: "prefix",
         rhs_contains: "",
         kind: Kind::Parses,
-        accepted: &["say not yes\n", "say -1\n"],
+        accepted: &[
+            "say not yes\n",
+            "say -1\n",
+            "to f()\n    give back 1\nend\nset t to spawn f()\n",
+            "set t to 1\nsay await t\n",
+        ],
         refused: &[],
     },
     // §5.4 Multiplicative Expressions
@@ -3043,9 +3076,9 @@ mod grammar_conformance {
         }
 
         assert_eq!(
-            checked, 18,
-            "checked {} Not Implemented sample(s); the conformance table carries 18, so the \
-         report's evidence line must say 18",
+            checked, 17,
+            "checked {} Not Implemented sample(s); the conformance table carries 17, so the \
+         report's evidence line must say 17",
             checked
         );
     }
