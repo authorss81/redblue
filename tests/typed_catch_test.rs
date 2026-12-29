@@ -88,13 +88,9 @@ fn bytecode_capped(source: &str, max_iterations: usize) -> Outcome {
 
 /// Runs `source` on both engines and answers whether they said the same thing.
 ///
-/// A failure is compared by kind and message rather than by position: a `.rbc`
-/// instruction carries a line and no column, so the bytecode VM places a
-/// runtime failure at the start of the line its instruction is on while the
-/// tree-walking VM places it at the column of the failing statement. That is
-/// the engines' own convention — `tests/common/vm.rs` records it per failure —
-/// and not something this change moves, so a program that prints a failure's
-/// `column` is a tree-walking-only test and says why.
+/// A failure is compared by kind, message and exact source position: a `.rbc`
+/// instruction carries the statement's line and column, so both engines place a
+/// runtime failure in the same place.
 fn both_engines(source: &str) -> (Outcome, Outcome) {
     let tree = tree_walk(source);
     let bytes = bytecode(source);
@@ -224,24 +220,22 @@ end
         printed[5], "yes",
         "a failure is equal to a record holding the same fields"
     );
-    // The column is asked a question both engines answer the same way rather
-    // than printed: a `.rbc` instruction carries a line and no column, so the
-    // bytecode VM reports the start of the line its instruction is on while the
-    // tree-walking VM reports the column of the failing statement. Both say
-    // "somewhere on line 3".
+    // The column is populated with the failing statement's exact column on both
+    // engines, and the record prints the same way on each.
     assert_eq!(printed[6], "yes", "the column is populated on both engines");
     assert_eq!(printed.len(), 7, "every line is accounted for: {printed:?}");
 
-    // How the record prints, read from the tree-walking engine alone: the two
-    // engines place a failure at a different column by their own convention — a
-    // `.rbc` instruction carries a line and no column — so a printing that both
-    // must agree on cannot include it.
     let rendering =
         "try\n    set sum to 1 + \"a\"\ncatch error of Runtime failure\n    say failure\nend\n";
     let printed = lines(&tree_walk(rendering));
     assert_eq!(
         printed[0],
         "{kind: Runtime, message: Cannot add non-numbers, line: 2, column: 5}"
+    );
+    let printed_bytes = lines(&bytecode(rendering));
+    assert_eq!(
+        printed_bytes, printed,
+        "the bytecode engine renders the same failure record"
     );
 }
 
@@ -919,13 +913,14 @@ fn edge_a_typed_catch_changes_no_operand_shape_in_the_bytecode() {
     );
 
     // Typed catch added no operand to `TRY`; version 7 added pattern-matching
-    // instructions, version 8 added `DROP`, and version 9 added the numeric
-    // fast-path opcodes, so a `.rbc` written today still decodes and names the
-    // kind the handler matches under the version it states.
+    // instructions, version 8 added `DROP`, version 9 added the numeric
+    // fast-path opcodes, and version 10 added the instruction source column, so
+    // a `.rbc` written today still decodes and names the kind the handler
+    // matches under the version it states.
     assert_eq!(
         redblue::bytecode::FORMAT_VERSION,
-        9,
-        "the format version moves with each added instruction (version 7 pattern matching, version 8 DROP, version 9 ADD_INT/ADD_NUM)"
+        10,
+        "the format version moves with each instruction-layout change (version 7 pattern matching, version 8 DROP, version 9 ADD_INT/ADD_NUM, version 10 column)"
     );
     let round_tripped =
         redblue::bytecode::Chunk::decode(&typed_chunk.encode()).expect("a .rbc decodes");

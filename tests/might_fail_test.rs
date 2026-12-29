@@ -120,9 +120,8 @@ fn bytecode_bounded(source: &str, max_iterations: usize, max_steps: usize) -> Ou
 ///
 /// A helper that ran one engine would let a divergence pass as a pass, so this is
 /// the only way a case in this file reaches an engine at all. The comparison is
-/// over the printed lines and the label, message and line of any failure: the
-/// column is compared only where both engines can carry one, because a compiled
-/// instruction has a line and no column.
+/// over the printed lines and the label, message, line and column of any
+/// failure.
 #[track_caller]
 fn both(source: &str) -> (Outcome, Outcome) {
     let tree = tree_walk(source);
@@ -763,19 +762,22 @@ fn edge_a_region_marker_with_no_guard_does_nothing() {
         arg: MIGHT_FAIL_END_MARKER,
         aux: 0,
         line: 1,
-    });
+        column: 1,
+});
     chunk.main.code.push(Instruction {
         opcode: redblue::bytecode::Opcode::PushConst,
         arg: 0,
         aux: 0,
         line: 1,
-    });
+        column: 1,
+});
     chunk.main.code.push(Instruction {
         opcode: redblue::bytecode::Opcode::Say,
         arg: 0,
         aux: 0,
         line: 1,
-    });
+        column: 1,
+});
     let mut vm = BytecodeVm::new();
     vm.set_echo(false);
     let result = vm.run(&chunk);

@@ -43,4 +43,5 @@ pub use format::{
 pub use opcode::Opcode;
 pub use opcode::END_TRY_MARKER;
 pub use opcode::MIGHT_FAIL_END_MARKER;
+pub use opcode::SET_PROPERTY_RECEIVER_LOAD;
 pub use opcode::STATEMENT_MARKER;

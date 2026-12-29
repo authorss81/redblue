@@ -365,7 +365,8 @@ fn edge_unsupported_opcode_is_reported_without_execution() {
                 arg: 0,
                 aux: 0,
                 line: 1,
-            }],
+                column: 1,
+}],
             blocks: Vec::new(),
         },
         &[Constant::Nothing],
@@ -499,7 +500,10 @@ fn edge_type_mismatch_and_missing_variable_errors_are_preserved() {
             instructions: vec![IrInstruction {
                 offset: 0,
                 result: Some(0),
-                op: IrOp::Load(0),
+                op: IrOp::Load {
+                    name: 0,
+                    receiver: false,
+                },
             }],
             terminator: IrTerminator::Return(Some(0)),
         }],
@@ -586,12 +590,18 @@ fn edge_initial_bindings_use_slot_names_not_sorted_names() {
                 IrInstruction {
                     offset: 0,
                     result: Some(0),
-                    op: IrOp::Load(0),
+                    op: IrOp::Load {
+                        name: 0,
+                        receiver: false,
+                    },
                 },
                 IrInstruction {
                     offset: 1,
                     result: Some(1),
-                    op: IrOp::Load(1),
+                    op: IrOp::Load {
+                        name: 1,
+                        receiver: false,
+                    },
                 },
                 IrInstruction {
                     offset: 2,
@@ -1117,31 +1127,36 @@ fn edge_constant_declaration_reassignment_and_drop_parity() {
                     arg: 1,
                     aux: 0,
                     line: 1,
-                },
+                    column: 1,
+},
                 redblue::bytecode::Instruction {
                     opcode: Opcode::Store,
                     arg: 0,
                     aux: 0,
                     line: 2,
-                },
+                    column: 1,
+},
                 redblue::bytecode::Instruction {
                     opcode: Opcode::Drop,
                     arg: 0,
                     aux: 0,
                     line: 3,
-                },
+                    column: 1,
+},
                 redblue::bytecode::Instruction {
                     opcode: Opcode::Load,
                     arg: 0,
                     aux: 0,
                     line: 4,
-                },
+                    column: 1,
+},
                 redblue::bytecode::Instruction {
                     opcode: Opcode::Say,
                     arg: 0,
                     aux: 0,
                     line: 5,
-                },
+                    column: 1,
+},
             ],
             blocks: Vec::new(),
         },
@@ -1401,7 +1416,10 @@ fn edge_sourceless_repeat_header_branching_to_two_body_blocks_charges_each_entry
                     IrInstruction {
                         offset: 4,
                         result: Some(2),
-                        op: IrOp::Load(0),
+                        op: IrOp::Load {
+                            name: 0,
+                            receiver: false,
+                        },
                     },
                     IrInstruction {
                         offset: 5,
@@ -1434,7 +1452,10 @@ fn edge_sourceless_repeat_header_branching_to_two_body_blocks_charges_each_entry
                     IrInstruction {
                         offset: 8,
                         result: Some(5),
-                        op: IrOp::Load(0),
+                        op: IrOp::Load {
+                            name: 0,
+                            receiver: false,
+                        },
                     },
                     IrInstruction {
                         offset: 9,
@@ -1465,7 +1486,10 @@ fn edge_sourceless_repeat_header_branching_to_two_body_blocks_charges_each_entry
                 instructions: vec![IrInstruction {
                     offset: 11,
                     result: Some(8),
-                    op: IrOp::Load(0),
+                    op: IrOp::Load {
+                        name: 0,
+                        receiver: false,
+                    },
                 }],
                 terminator: IrTerminator::Return(Some(8)),
             },
@@ -1580,7 +1604,7 @@ fn edge_loop_without_back_edge_still_charges_turns_and_cap() {
                 && block
                     .instructions
                     .iter()
-                    .any(|instruction| matches!(instruction.op, IrOp::Load(_)))
+                    .any(|instruction| matches!(instruction.op, IrOp::Load { .. }))
         })
         .map(|block| block.id)
         .collect();
@@ -1702,7 +1726,10 @@ fn edge_repeat_header_with_multiple_conditional_back_edges_compiles() {
                     IrInstruction {
                         offset: 3,
                         result: Some(1),
-                        op: IrOp::Load(0),
+                        op: IrOp::Load {
+                            name: 0,
+                            receiver: false,
+                        },
                     },
                     IrInstruction {
                         offset: 4,
@@ -1726,7 +1753,10 @@ fn edge_repeat_header_with_multiple_conditional_back_edges_compiles() {
                     IrInstruction {
                         offset: 7,
                         result: Some(4),
-                        op: IrOp::Load(0),
+                        op: IrOp::Load {
+                            name: 0,
+                            receiver: false,
+                        },
                     },
                     IrInstruction {
                         offset: 8,
@@ -1758,7 +1788,10 @@ fn edge_repeat_header_with_multiple_conditional_back_edges_compiles() {
                     IrInstruction {
                         offset: 10,
                         result: Some(7),
-                        op: IrOp::Load(0),
+                        op: IrOp::Load {
+                            name: 0,
+                            receiver: false,
+                        },
                     },
                     IrInstruction {
                         offset: 11,
@@ -1789,7 +1822,10 @@ fn edge_repeat_header_with_multiple_conditional_back_edges_compiles() {
                 instructions: vec![IrInstruction {
                     offset: 13,
                     result: Some(10),
-                    op: IrOp::Load(0),
+                    op: IrOp::Load {
+                        name: 0,
+                        receiver: false,
+                    },
                 }],
                 terminator: IrTerminator::Return(Some(10)),
             },

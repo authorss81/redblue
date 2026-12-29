@@ -116,6 +116,13 @@ Then `rb`, `rb help` and so on work from any directory.
 # Run a file (canonical .rbl; .redblue and legacy .rb also supported)
 rb run hello.rbl
 
+# `rb run` uses the tiered bytecode VM by default. Its instructions carry the
+# failing statement's source line and column, so runtime errors report the same
+# exact position as the tree-walking interpreter
+# (as do frontend lexer/parser/analyzer errors). `--interpreter` selects the
+# tree-walking fallback.
+rb run --interpreter hello.rbl
+
 # Run with a specific standard library profile (core or the default full)
 rb run --profile core hello.rbl
 rb run --profile=core hello.rbl
@@ -691,7 +698,7 @@ cargo clippy
 ## Status & Verification
 
 - [x] **Core language**: Lexer, recursive-descent parser, semantic analyzer, tree-walking interpreter.
-- [x] **Bytecode Compiler & Virtual Machine**: Deterministic bytecode compilation (`rb compile`), bytecode chunk format v9 with integrity checks, disassembler (`rb dis`), and standalone VM (`rb vm`).
+- [x] **Bytecode Compiler & Virtual Machine**: Deterministic bytecode compilation (`rb compile`), bytecode chunk format v10 with integrity checks, disassembler (`rb dis`), and standalone VM (`rb vm`).
 - [x] **Extensive Verification Suite**: **3,061+ tests** passing across 86 test binaries with 0 failures, 0 ignored tests, and zero clippy warnings.
 - [x] **Differential Dual-Engine Testing**: Automated differential test harness verifying that the tree-walking interpreter and bytecode VM produce identical outputs and error diagnostics across 370+ test programs.
 - [x] **Standard Library**: Native & bound modules including `files`, `time`, `network`, `json`, `csv`, `math`, `text`, `list` (with `sort`, `reverse`, `zip`, `enumerate`, `filter`, `reduce`), `matrix` (`ndarray` binding), `regex`, and `logging`.

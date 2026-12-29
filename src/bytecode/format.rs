@@ -96,7 +96,13 @@ pub const MAGIC: [u8; 4] = *b"RED\x1a";
 /// version used. They are the type-specialized numeric addition fast paths the
 /// bytecode VM installs at monomorphic loop sites; each guards its own
 /// operands and falls back to `ADD` when the guard does not hold.
-pub const FORMAT_VERSION: u16 = 9;
+///
+/// Version 10 widened every instruction record from 13 to 17 bytes to add the
+/// 1-based source column after the line, so runtime diagnostics name the exact
+/// source position rather than only its line. A version-9 reader would read the
+/// column bytes as the next instruction's opcode, so the version word moves and
+/// an older file is refused by its version rather than misdecoded.
+pub const FORMAT_VERSION: u16 = 10;
 
 /// The operand that says "there is no block here".
 ///
@@ -112,8 +118,8 @@ pub const NO_BLOCK: u32 = u32::MAX;
 /// operand is never ambiguous.
 pub const NO_CONST: u32 = u32::MAX;
 
-/// Bytes per instruction record: opcode, `arg`, `aux`, `line`.
-pub const INSTRUCTION_SIZE: usize = 13;
+/// Bytes per instruction record: opcode, `arg`, `aux`, `line`, `column`.
+pub const INSTRUCTION_SIZE: usize = 17;
 
 /// The deepest block nesting a file may declare.
 ///
@@ -192,6 +198,9 @@ pub struct Instruction {
     /// The 1-based source line the instruction came from. `0` for a synthetic
     /// instruction the compiler inserted.
     pub line: u32,
+    /// The 1-based source column the instruction came from. `0` for a
+    /// synthetic instruction the compiler inserted.
+    pub column: u32,
 }
 
 /// What a block is. The kind tells a reader what a block is for; the compiler
@@ -645,6 +654,7 @@ fn write_block_tree(out: &mut Vec<u8>, main: &Block) {
             write_u32(out, instruction.arg);
             write_u32(out, instruction.aux);
             write_u32(out, instruction.line);
+            write_u32(out, instruction.column);
         }
         write_u32(out, block.blocks.len() as u32);
         pending.extend(block.blocks.iter().rev());
@@ -886,6 +896,7 @@ impl<'a> Reader<'a> {
             arg: self.u32()?,
             aux: self.u32()?,
             line: self.u32()?,
+            column: self.u32()?,
         })
     }
 }
@@ -1100,7 +1111,7 @@ The concrete trigger for reversing the deferral is in
             FORMAT_VERSION, documented_version,
             "the build must implement the .rbc version the study documents"
         );
-        assert_eq!(INSTRUCTION_SIZE, 13);
+        assert_eq!(INSTRUCTION_SIZE, 17);
         assert_eq!(MAGIC, *b"RED\x1a");
 
         let chunk =

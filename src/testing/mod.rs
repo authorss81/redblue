@@ -71,15 +71,13 @@ pub fn run_tests_in(dir: impl AsRef<Path>) -> Result<TestResults> {
 /// inspect the listing first (to distinguish "no files" from "no tests") can
 /// pass the same list here instead of walking the directory a second time.
 pub fn run_test_files(files: &[PathBuf]) -> Result<TestResults> {
-    let mut harness = TestHarness::new();
+    run_test_files_with_engine(files, crate::Engine::Bytecode)
+}
 
-    for file in files {
-        if let Err(e) = harness.run_file(file) {
-            harness.add_source_error_at(file, &e);
-        }
-    }
-
-    Ok(harness.results())
+/// Runs the discovered test files with the selected execution engine.
+pub fn run_test_files_with_engine(files: &[PathBuf], engine: crate::Engine) -> Result<TestResults> {
+    let (results, _reports) = run_test_files_with_options(files, engine, false)?;
+    Ok(results)
 }
 
 /// Runs the discovered test files with coverage collection turned on.
@@ -89,8 +87,23 @@ pub fn run_test_files(files: &[PathBuf]) -> Result<TestResults> {
 pub fn run_test_files_with_coverage(
     files: &[PathBuf],
 ) -> Result<(TestResults, Vec<CoverageReport>)> {
+    run_test_files_with_options(files, crate::Engine::Bytecode, true)
+}
+
+/// Runs the discovered test files with the selected execution engine,
+/// optionally collecting coverage. The results and the per-file reports (empty
+/// when coverage is off) are returned together so the command layer can print
+/// the suite outcome and coverage summary from one run.
+pub fn run_test_files_with_options(
+    files: &[PathBuf],
+    engine: crate::Engine,
+    coverage: bool,
+) -> Result<(TestResults, Vec<CoverageReport>)> {
     let mut harness = TestHarness::new();
-    harness.enable_coverage();
+    harness.set_engine(engine);
+    if coverage {
+        harness.enable_coverage();
+    }
 
     for file in files {
         if let Err(e) = harness.run_file(file) {
@@ -99,7 +112,11 @@ pub fn run_test_files_with_coverage(
     }
 
     let results = harness.results();
-    let reports = harness.coverage_reports().to_vec();
+    let reports = if coverage {
+        harness.coverage_reports().to_vec()
+    } else {
+        Vec::new()
+    };
     Ok((results, reports))
 }
 

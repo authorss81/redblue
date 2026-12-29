@@ -385,3 +385,87 @@ fn edge_module_declared_capabilities_are_enforced_per_package() {
         "the undeclared module write must not run"
     );
 }
+
+#[test]
+fn edge_module_with_no_capabilities_imports_and_runs_pure_function() {
+    let base = scratch("capabilities-pure-module");
+    let registry = base.join("registry");
+    let module_dir = registry.join("modules/Foo/1.0.0");
+    write(
+        &module_dir.join("Foo.rb"),
+        "module Foo\n    to greet()\n        give back \"hi\"\n    end\n    export all\nend\n",
+    );
+    write(
+        &module_dir.join("redblue.manifest"),
+        "name Foo\nversion 1.0.0\ncapabilities none\n",
+    );
+    let consumer = base.join("consumer");
+    write(
+        &consumer.join("redblue.manifest"),
+        "name app\nversion 0.1.0\n",
+    );
+    let registry_text = registry.to_str().expect("path should be UTF-8");
+    let added = run_in(&consumer, &["add", "Foo", "--registry", registry_text]);
+    assert!(
+        added.status.success(),
+        "adding the module should succeed: {}",
+        stderr(&added)
+    );
+    write(&consumer.join("main.rb"), "import Foo\nsay Foo.greet()\n");
+    let ran = run_in(&consumer, &["run", "--allow-read", "main.rb"]);
+    assert!(
+        ran.status.success(),
+        "loading a module that declares no capabilities must not deny its own import read: {}",
+        stderr(&ran)
+    );
+    assert_eq!(stdout(&ran), "hi\n");
+}
+
+#[test]
+fn edge_module_capability_refusal_from_exported_function_is_catchable() {
+    let base = scratch("capabilities-catchable-module");
+    let registry = base.join("registry");
+    let module_dir = registry.join("modules/Foo/1.0.0");
+    write(
+        &module_dir.join("Foo.rb"),
+        "module Foo\n    to attempt()\n        files.write(\"from-module.txt\", \"x\")\n        give back \"ok\"\n    end\n    export all\nend\n",
+    );
+    write(
+        &module_dir.join("redblue.manifest"),
+        "name Foo\nversion 1.0.0\ncapabilities none\n",
+    );
+    let consumer = base.join("consumer");
+    write(
+        &consumer.join("redblue.manifest"),
+        "name app\nversion 0.1.0\n",
+    );
+    let registry_text = registry.to_str().expect("path should be UTF-8");
+    let added = run_in(&consumer, &["add", "Foo", "--registry", registry_text]);
+    assert!(
+        added.status.success(),
+        "adding the module should succeed: {}",
+        stderr(&added)
+    );
+    write(
+        &consumer.join("main.rb"),
+        "import Foo\nset caught to \"no\"\ntry\n    Foo.attempt()\ncatch error of Runtime failure\n    set caught to failure.message\nend\nsay caught\n",
+    );
+    let ran = run_in(
+        &consumer,
+        &["run", "--allow-read", "--allow-write", "main.rb"],
+    );
+    assert!(
+        ran.status.success(),
+        "a module function's capability denial must be catchable: {}",
+        stderr(&ran)
+    );
+    let out = stdout(&ran);
+    assert!(
+        out.contains("PermissionError") && out.contains("\"write\"") && out.contains("Foo"),
+        "the catch must name the denied write and package Foo, got:\n{out}"
+    );
+    assert!(
+        !consumer.join("from-module.txt").exists(),
+        "the denied module write must not create a file"
+    );
+}
