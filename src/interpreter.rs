@@ -884,6 +884,15 @@ pub struct Vm {
     /// loop and released on every path out of it, so an error caught by a `try`
     /// inside the body does not leave it raised.
     loop_depth: usize,
+    /// The index in [`Vm::locals`] of the innermost `for each` / `for ... from`
+    /// turn scope, while that turn's body runs.
+    ///
+    /// A name first bound with `set` inside such a body lands in this scope, so
+    /// a closure declared in the turn captures that turn's value and the name
+    /// is gone after the loop. Assignments to names already bound outside the
+    /// loop still target those bindings. Cleared across a function call, which
+    /// is not lexically inside the caller's loop.
+    iteration_scope: Option<usize>,
     /// The signal the body of the running loop raised, cleared by the loop that
     /// consumes it. A flag rather than a returned error, because a `break` is
     /// not a failure: it has to unwind past `if` statements and `try` bodies
@@ -1487,6 +1496,7 @@ impl Vm {
             max_steps: resolve_max_steps(),
             max_iterations: resolve_max_iterations(),
             loop_depth: 0,
+            iteration_scope: None,
             loop_control: None,
             return_value: None,
             line_timer: None,
@@ -1603,6 +1613,7 @@ impl Vm {
         // would hand the watcher the caller's bindings as the frame's own.
         self.frame_scope_base = 0;
         self.loop_depth = 0;
+        self.iteration_scope = None;
         self.loop_control = None;
         self.assertions_failed = 0;
         self.expectation_failure = None;
@@ -1908,6 +1919,13 @@ impl Vm {
     ) -> Result<Option<LoopControl>> {
         let scope_base = self.locals.len();
         self.push_scope();
+        // A for-each or range turn owns this scope for the body's first-bound
+        // names too, so a closure declared in the turn captures them. Other
+        // loops leave an enclosing loop's turn scope active.
+        let previous_iteration_scope = match variable {
+            Some(_) => self.iteration_scope.replace(scope_base),
+            None => self.iteration_scope,
+        };
         let bound = match variable {
             Some(variable) => {
                 self.declare(variable);
@@ -1921,6 +1939,7 @@ impl Vm {
         // variable alive for the rest of the program, and it is a different
         // variable for every one of those turns.
         self.truncate_locals(scope_base);
+        self.iteration_scope = previous_iteration_scope;
         let signal = outcome?;
         // The signal was this turn's loop to act on and it has been handed over,
         // so nothing outside this turn may find it still pending.
@@ -3215,6 +3234,17 @@ impl Vm {
                 // it drops.
                 crate::value::note_released_optional(scope.insert(name.to_string(), value));
                 return Ok(());
+            }
+        }
+        // A name first bound inside a for-each/range turn belongs to that turn,
+        // unless an outer binding (a global, including a constant or builtin)
+        // already exists to receive the assignment.
+        if self.module_depth == 0 && !self.globals.contains_key(name) {
+            if let Some(index) = self.iteration_scope {
+                if let Some(scope) = self.locals.get_mut(index) {
+                    crate::value::note_released_optional(scope.insert(name.to_string(), value));
+                    return Ok(());
+                }
             }
         }
         if self.module_depth > 0 {
@@ -6384,6 +6414,7 @@ impl Vm {
         vm.frame_scope_base = 0;
         vm.frame_writes.clear();
         vm.loop_depth = 0;
+        vm.iteration_scope = None;
         vm.loop_control = None;
         vm.return_value = None;
         vm.statement_depth = 0;
@@ -6918,6 +6949,7 @@ impl Vm {
         // is still inside the region that raised it, so the signal belongs to
         // the loop's caller and the call must not touch it.
         let caller_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+        let caller_iteration_scope = self.iteration_scope.take();
         let caller_loop_control = self.loop_control.take();
         // A `return` pending outside this call belongs to whoever made the call
         // — a `finally` running on the way out of its function, say — so it is
@@ -6930,6 +6962,7 @@ impl Vm {
         let FunctionBody::Statements(body) = &function.body else {
             self.call_depth -= 1;
             self.loop_depth = caller_loop_depth;
+            self.iteration_scope = caller_iteration_scope;
             self.loop_control = caller_loop_control;
             self.return_value = caller_return;
             self.truncate_locals(caller_depth);
@@ -7003,6 +7036,7 @@ impl Vm {
         };
         self.call_depth -= 1;
         self.loop_depth = caller_loop_depth;
+        self.iteration_scope = caller_iteration_scope;
         self.loop_control = caller_loop_control;
         self.return_value = caller_return;
         // Truncated rather than popped one at a time, so the stack is balanced

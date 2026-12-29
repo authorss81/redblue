@@ -384,6 +384,7 @@ to shadowed(PI)
     give back PI * 2
 end
 set from_parameter to shadowed(2)
+set from_loop to 0
 for each PI in [7, 8]
     set from_loop to PI
 end
