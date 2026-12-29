@@ -2430,7 +2430,11 @@ impl Vm {
             .as_ref()
             .map(|package| package.allowed.as_slice())
             .unwrap_or(crate::capability::Capability::ALL);
-        let _module_package_guard = crate::capability::enter_package(name.to_string(), allowed);
+        let package_name = module_package
+            .as_ref()
+            .map(|package| package.package.clone())
+            .unwrap_or_else(|| name.to_string());
+        let _module_package_guard = crate::capability::enter_package(package_name, allowed);
         if let Some(message) =
             crate::parser::module_export_error(name, crate::parser::module_body(&program))
         {
@@ -2608,7 +2612,7 @@ impl Vm {
         self.importing.push(name.to_string());
 
         let _module_package_guard = module_package
-            .map(|package| crate::capability::enter_package(name.to_string(), package.allowed));
+            .map(|package| crate::capability::enter_package(package.package, package.allowed));
 
         self.push_scope();
         self.module_depth += 1;

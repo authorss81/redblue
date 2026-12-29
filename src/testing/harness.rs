@@ -348,7 +348,10 @@ impl TestHarness {
                 Some(root) => {
                     crate::bytecode::vm::BytecodeVm::new_test_in_with_features(root, &self.features)
                 }
-                None => crate::bytecode::vm::BytecodeVm::new_in(std::path::Path::new(".")),
+                None => crate::bytecode::vm::BytecodeVm::new_test_in_with_features(
+                    std::path::Path::new("."),
+                    &self.features,
+                ),
             };
             vm.set_osr_enabled(true);
             let run = vm.run(&chunk);

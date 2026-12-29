@@ -9037,7 +9037,11 @@ impl BytecodeVm {
                 // it runs, not the loader's access to the file itself.
                 let (compiled, functions, program) =
                     self.compile_module(&path, &name, self.span())?;
-                let _module_package_guard = crate::capability::enter_package(name.clone(), allowed);
+                let package_name = module_package
+                    .as_ref()
+                    .map(|package| package.package.clone())
+                    .unwrap_or_else(|| name.clone());
+                let _module_package_guard = crate::capability::enter_package(package_name, allowed);
                 let chunk = Arc::new(compiled);
                 self.record_chunk_invocation(&chunk);
                 let published = parser::module_file_published_names(parser::module_body(&program));
@@ -9272,8 +9276,10 @@ impl BytecodeVm {
         module_frame.module_body = Some(name.clone());
         module_frame.module_exports = exports;
         if let Some(package) = module_package {
-            module_frame.package_guard =
-                Some(crate::capability::enter_package(name, package.allowed));
+            module_frame.package_guard = Some(crate::capability::enter_package(
+                package.package,
+                package.allowed,
+            ));
         }
         // The loop the declaration is written inside, read before the advance
         // below so it is the `MODULE` instruction itself the loop is looked up

@@ -429,15 +429,16 @@ to byte_at(src, i)
 end
 
 // The column of the position after the token that began at `start` in column
-// `col`: a token with no line break advances by the bytes it consumed, and a
-// token that holds one resumes at the first column of its last line. Tracking
-// the column as the lexer advances costs one subtraction per token; asking a
-// `column_at` helper instead scanned back over the whole line prefix for every
-// token, which made lexing a long single-line program quadratic — a single-line
-// list or JSON literal in a generated program made stage 2 do billions of
-// steps. Token columns are only compared for adjacency (`ret -1` vs `ret - 1`),
-// so byte offsets answer exactly as stage 1's character columns do for every
-// token boundary these checks ask about.
+// `col`: a token with no line break advances by the UTF-8 characters it
+// consumed (continuation bytes do not advance the column), and a token that
+// holds a line break resumes at column 1 and counts the characters after its
+// last line break. Tracking the column as the lexer advances costs one pass
+// over the token's bytes; asking a `column_at` helper instead scanned back over
+// the whole line prefix for every token, which made lexing a long single-line
+// program quadratic — a single-line list or JSON literal in a generated
+// program made stage 2 do billions of steps. Character columns are needed both
+// for adjacency checks (`ret -1` vs `ret - 1`) and because v10 instructions
+// carry absolute source columns that must match stage 1's character columns.
 to column_after(src, start, next_pos, newlines, col)
     set column_after_col to 0
     set column_after_i to 0

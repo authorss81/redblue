@@ -864,22 +864,33 @@ fn edge_default_engine_and_interpreter_agree_on_runtime_failure_span() {
 
 #[test]
 fn edge_default_engine_runs_empty_and_unicode_programs() {
-    use redblue::{run_source_in_with_profile_engine, Engine};
-    let root = project_root();
-    for source in ["", "say \"héllo 世界 🚀\"\n"] {
-        for engine in [Engine::Bytecode, Engine::Interpreter] {
-            let result = run_source_in_with_profile_engine(
-                source,
-                &root,
-                redblue::stdlib::StdlibProfile::Full,
-                engine,
-            );
-            assert!(
-                result.is_ok(),
-                "{engine:?} must accept source {source:?}: {result:?}"
-            );
-        }
+    let dir = scratch_dir("empty-unicode");
+    for (name, source, expected) in [
+        ("empty.rbl", "", ""),
+        ("unicode.rbl", "say \"héllo 世界 🚀\"\n", "héllo 世界 🚀\n"),
+    ] {
+        let file = dir.join(name);
+        fs::write(&file, source).expect("program should be writable");
+        let path = file.to_str().expect("utf-8 path");
+        let default = run(&["run", path], &dir);
+        let interpreter = run(&["run", "--interpreter", path], &dir);
+        assert!(
+            default.status.success(),
+            "default engine must accept {source:?}: {}",
+            String::from_utf8_lossy(&default.stderr)
+        );
+        assert!(
+            interpreter.status.success(),
+            "interpreter must accept {source:?}: {}",
+            String::from_utf8_lossy(&interpreter.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&default.stdout), expected, "{name}");
+        assert_eq!(
+            default.stdout, interpreter.stdout,
+            "{name}: engines must agree on the output"
+        );
     }
+    cleanup(&dir);
 }
 
 #[test]
@@ -903,4 +914,170 @@ fn edge_default_engine_missing_file_is_a_clean_error() {
         default_err.contains("IoError: No such file or directory"),
         "the error must be a clean IO error, got: {default_err}"
     );
+}
+
+#[test]
+fn edge_default_engine_utf8_text_round_trip_matches_interpreter() {
+    let dir = scratch_dir("utf8-round-trip");
+    let file = dir.join("utf8.rbl");
+    let source = "set greeting to \"héllo 世界 🚀\"\nsay greeting + \" — ok\"\n";
+    fs::write(&file, source).expect("program should be writable");
+    let path = file.to_str().expect("utf-8 path");
+    let default = run(&["run", path], &dir);
+    let interpreter = run(&["run", "--interpreter", path], &dir);
+    cleanup(&dir);
+    assert_eq!(
+        String::from_utf8_lossy(&default.stdout),
+        "héllo 世界 🚀 — ok\n"
+    );
+    assert_eq!(default.stdout, interpreter.stdout);
+    assert_eq!(default.stderr, interpreter.stderr);
+}
+
+#[test]
+fn edge_default_engine_rejects_unterminated_unicode_string_identically() {
+    let dir = scratch_dir("unterminated-unicode");
+    let file = dir.join("broken.rbl");
+    fs::write(&file, "say \"héllo 世界\n").expect("program should be writable");
+    let path = file.to_str().expect("utf-8 path");
+    let default = run(&["run", path], &dir);
+    let interpreter = run(&["run", "--interpreter", path], &dir);
+    cleanup(&dir);
+    assert!(
+        !default.status.success(),
+        "an unterminated string must be rejected on the default engine"
+    );
+    assert!(
+        !interpreter.status.success(),
+        "an unterminated string must be rejected on the interpreter"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&default.stderr),
+        String::from_utf8_lossy(&interpreter.stderr)
+    );
+}
+
+#[test]
+fn edge_default_engine_comment_only_program_prints_nothing_like_interpreter() {
+    let dir = scratch_dir("comment-only");
+    let file = dir.join("comments.rbl");
+    fs::write(&file, "// 注释 🚀\n").expect("program should be writable");
+    let path = file.to_str().expect("utf-8 path");
+    let default = run(&["run", path], &dir);
+    let interpreter = run(&["run", "--interpreter", path], &dir);
+    cleanup(&dir);
+    assert_eq!(String::from_utf8_lossy(&default.stdout), "");
+    assert_eq!(default.stdout, interpreter.stdout);
+    assert_eq!(default.stderr, interpreter.stderr);
+}
+
+#[test]
+fn edge_default_engine_rejects_malformed_program_as_error() {
+    use redblue::{run_source_in_with_profile_engine, Engine};
+    let root = project_root();
+    let result = run_source_in_with_profile_engine(
+        "set value to 1 +\n",
+        &root,
+        redblue::stdlib::StdlibProfile::Full,
+        Engine::Bytecode,
+    );
+    assert!(
+        result.is_err(),
+        "the default bytecode engine must return a clean error for malformed input"
+    );
+}
+
+#[test]
+fn edge_test_harness_inline_root_forwards_selected_features() {
+    use redblue::testing::TestHarness;
+
+    let feature = "missing-inline-feature";
+    let mut harness = TestHarness::new();
+    harness.set_features(vec![feature.to_string()]);
+    harness
+        .run_source("// test \"inline feature pin\"\nimport files\n// end\n")
+        .expect("the harness should record the test rather than fail the source scan");
+    let results = harness.results();
+    assert_eq!(
+        results.failed, 1,
+        "an unknown selected feature must fail the inline test: {:?}",
+        results.errors
+    );
+    let message = results.errors[0].message.as_str();
+    assert!(
+        message.contains(&format!("Unknown feature '{feature}'")),
+        "the inline bytecode VM must receive the harness's selected features, got: {message}"
+    );
+}
+
+#[test]
+fn edge_packaged_module_capability_diagnostic_names_package_not_import_name() {
+    let dir = scratch_dir("module-package-diagnostic");
+    fs::write(
+        dir.join("redblue.manifest"),
+        "name app\nversion 0.1.0\ndependency Fixture =1.0.0\n",
+    )
+    .expect("manifest should be writable");
+    let module_dir = dir.join("modules/Fixture/1.0.0");
+    fs::create_dir_all(&module_dir).expect("module directory should be creatable");
+    fs::write(
+        module_dir.join("Fixture.rb"),
+        "module Fixture\n    to attempt()\n        files.write(\"from-module.txt\", \"x\")\n        give back \"ok\"\n    end\n    export all\nend\n",
+    )
+    .expect("module source should be writable");
+    fs::write(
+        module_dir.join("redblue.manifest"),
+        "name FixturePkg\nversion 1.0.0\ncapabilities none\n",
+    )
+    .expect("module manifest should be writable");
+    let program = dir.join("main.rbl");
+    fs::write(
+        &program,
+        "import Fixture\nset caught to \"no\"\ntry\n    Fixture.attempt()\ncatch error of Runtime failure\n    set caught to failure.message\nend\nsay caught\n",
+    )
+    .expect("program should be writable");
+    let path = program.to_str().expect("utf-8 path");
+
+    let default = run(&["run", "--allow-read", "--allow-write", path], &dir);
+    let interpreter = run(
+        &[
+            "run",
+            "--interpreter",
+            "--allow-read",
+            "--allow-write",
+            path,
+        ],
+        &dir,
+    );
+
+    assert!(
+        default.status.success(),
+        "the capability refusal must be catchable on the default engine: {}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    assert!(
+        interpreter.status.success(),
+        "the capability refusal must be catchable on the interpreter: {}",
+        String::from_utf8_lossy(&interpreter.stderr)
+    );
+    assert_eq!(
+        default.stdout, interpreter.stdout,
+        "both engines must attribute the module refusal to the same package"
+    );
+    let output = String::from_utf8_lossy(&default.stdout);
+    assert!(
+        output.contains("PermissionError")
+            && output.contains("\"write\"")
+            && output.contains("package \"FixturePkg\""),
+        "the refusal must name the manifest package FixturePkg, got: {output}"
+    );
+    assert!(
+        !output.contains("package \"Fixture\""),
+        "the refusal must not attribute the module to its import name, got: {output}"
+    );
+    assert!(
+        !dir.join("from-module.txt").exists(),
+        "the undeclared module write must not create a file"
+    );
+    cleanup(&dir);
 }

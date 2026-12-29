@@ -3022,6 +3022,98 @@ fn edge_name_heavy_fixture_is_byte_identical_in_both_stages() {
     }
 }
 
+/// The self-hosted lexer counts statement columns in characters, not bytes, both
+/// on the first line and after a newline. A continuation byte must not advance
+/// the column, or a failing statement after multi-byte text gets a byte offset
+/// in its bytecode and diagnostic instead of the character column stage 1
+/// reports.
+#[test]
+fn edge_stage2_utf8_statement_columns_match_stage1() {
+    for (name, source, expected) in [
+        (
+            "utf8_column_inline",
+            "if \"aé世🚀\" is \"aé世🚀\" then set total to 1 + \"x\" end\n",
+            "1:26",
+        ),
+        (
+            "utf8_column_after_newline",
+            "say \"aé世🚀\"\nif \"aé世🚀\" is \"aé世🚀\" then set total to 1 + \"x\" end\n",
+            "2:26",
+        ),
+    ] {
+        let expected_bytes = stage1(name, source);
+        let actual = stage2(name, source);
+        assert!(
+            actual.succeeded,
+            "stage 2 failed on {name}:\n{}",
+            actual.stderr
+        );
+        assert_eq!(
+            actual.bytes, expected_bytes,
+            "{name}: stage 2's UTF-8 statement column is not byte-identical to stage 1"
+        );
+
+        let stage1_path = stage1_file(&format!("{name}_stage1"), source);
+        let stage2_path = scratch(&format!("{name}.rbc"));
+        let stage1_run = vm(&[stage1_path
+            .to_str()
+            .expect("the stage 1 scratch path is UTF-8")]);
+        let stage2_run = vm(&[stage2_path
+            .to_str()
+            .expect("the stage 2 scratch path is UTF-8")]);
+
+        assert!(
+            !stage1_run.succeeded && !stage2_run.succeeded,
+            "{name}: both engines must reject the failing statement; stage1={:?}, stage2={:?}",
+            stage1_run.stderr,
+            stage2_run.stderr
+        );
+        for (stage, run) in [("stage 1", &stage1_run), ("stage 2", &stage2_run)] {
+            assert!(
+                run.stderr.contains("Cannot add non-numbers") && run.stderr.contains(expected),
+                "{name}: {stage} must report the exact character column {expected}, got:\n{}",
+                run.stderr
+            );
+        }
+        assert_eq!(
+            stage2_run.stderr, stage1_run.stderr,
+            "{name}: stage 2 and stage 1 diagnostics must cite the same UTF-8 position"
+        );
+
+        let source_path = scratch(&format!("{name}.rbl"));
+        fs::write(&source_path, source).expect("write the UTF-8 source file");
+        let source_arg = source_path
+            .to_str()
+            .expect("the UTF-8 source path is UTF-8");
+        let run_source = |args: &[&str]| {
+            let run = Command::new(env!("CARGO_BIN_EXE_rb"))
+                .args(args)
+                .output()
+                .expect("the rb binary runs");
+            (
+                run.status.success(),
+                String::from_utf8_lossy(&run.stderr).into_owned(),
+            )
+        };
+        let (default_ok, default_stderr) = run_source(&["run", source_arg]);
+        let (interpreter_ok, interpreter_stderr) =
+            run_source(&["run", "--interpreter", source_arg]);
+        assert!(
+            !default_ok && !interpreter_ok,
+            "{name}: both rb run engines must reject the failing statement; default={default_stderr:?}, interpreter={interpreter_stderr:?}"
+        );
+        for (engine, stderr) in [
+            ("rb run", &default_stderr),
+            ("rb run --interpreter", &interpreter_stderr),
+        ] {
+            assert!(
+                stderr.contains("Cannot add non-numbers") && stderr.contains(expected),
+                "{name}: {engine} must report the exact character column {expected}, got:\n{stderr}"
+            );
+        }
+    }
+}
+
 /// `this` as the operand of a worded form, on both compilers.
 ///
 /// `this` is a primary in both `parse_primary` implementations, but each engine

@@ -3250,7 +3250,7 @@ impl Pins {
             return Ok(None);
         };
         Ok(Some(crate::capability::PackageCapability {
-            package: name.to_string(),
+            package: manifest.name.clone().unwrap_or_else(|| name.to_string()),
             allowed,
         }))
     }
