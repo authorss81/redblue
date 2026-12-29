@@ -835,16 +835,19 @@ pub fn run_source_in_with_profile_engine(
             // module builtins, and a runtime failure or trap discards the
             // buffered output, so replaying the program through the tiered
             // bytecode VM after a failed native attempt cannot duplicate an
-            // effect or emit a pre-trap line twice. The bytecode VM owns the
-            // output flush, diagnostics and limits.
+            // effect or emit a pre-trap line twice. On success the native path
+            // owns the output budget check and flush; when it declines or fails,
+            // the bytecode VM owns diagnostics and limits on the fallback path.
             if profile == stdlib::StdlibProfile::Full {
                 if let Ok(program) = bytecode::jit::compile_chunk(&chunk) {
                     if !program.machine_code().is_empty() {
                         if let Ok(output) = program.run(&[]) {
-                            for line in output.output {
-                                crate::wasm::emit(&format!("{line}\n"));
+                            if bytecode::vm::buffered_output_within_limit(&output.output) {
+                                for line in output.output {
+                                    crate::wasm::emit(&format!("{line}\n"));
+                                }
+                                return Ok(());
                             }
-                            return Ok(());
                         }
                     }
                 }

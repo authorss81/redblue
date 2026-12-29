@@ -687,6 +687,59 @@ fn edge_native_trap_partway_emits_pre_trap_output_once_and_matches_interpreter()
 }
 
 #[test]
+fn edge_native_output_limit_falls_back_once_and_matches_interpreter() {
+    let dir = scratch_dir("native-output-limit");
+    let line = "x".repeat(100);
+    let source_text =
+        format!("set i to 0\nwhile i < 50000\n    say \"{line}\"\n    set i to i + 1\nend\n");
+    let chunk = redblue::compile_source(&source_text).expect("output flood should compile");
+    let native = redblue::bytecode::jit::compile_chunk(&chunk)
+        .expect("output flood must fit the verified native subset");
+    assert!(
+        !native.machine_code().is_empty(),
+        "the native whole-program path must actually emit machine code for this test"
+    );
+    let source = dir.join("output_limit.rbl");
+    fs::write(&source, source_text).expect("source should be writable");
+    let default = run_rb_in(&dir, &["run", source.to_str().unwrap()]);
+    let interpreter = run_rb_in(&dir, &["run", "--interpreter", source.to_str().unwrap()]);
+    assert!(
+        !default.status.success() && !interpreter.status.success(),
+        "a program past MAX_OUTPUT_BYTES must fail on both engines"
+    );
+    let default_err = stderr_of(&default);
+    assert_eq!(
+        default_err.matches("Output past the limit").count(),
+        1,
+        "the output-limit diagnostic must be emitted exactly once: {default_err}"
+    );
+    assert!(
+        default_err.contains(&redblue::wasm::MAX_OUTPUT_BYTES.to_string()),
+        "the diagnostic must name the limit: {default_err}"
+    );
+    let per_line = line.len() + 1;
+    let expected_lines = redblue::wasm::MAX_OUTPUT_BYTES / per_line;
+    assert_eq!(
+        default.stdout.iter().filter(|byte| **byte == b'\n').count(),
+        expected_lines,
+        "the default engine must emit exactly the lines that fit, once each"
+    );
+    assert_eq!(
+        default.stdout, interpreter.stdout,
+        "default engine stdout must match the interpreter without duplicated native output"
+    );
+    assert_eq!(
+        default.stderr, interpreter.stderr,
+        "default engine diagnostic must match the interpreter"
+    );
+    assert_eq!(
+        default.status.code(),
+        interpreter.status.code(),
+        "default engine exit status must match the interpreter"
+    );
+}
+
+#[test]
 fn edge_push_fast_path_is_bound_and_runs_under_every_stdlib_profile() {
     for profile in [
         redblue::stdlib::StdlibProfile::Core,
@@ -735,4 +788,403 @@ fn edge_push_fast_path_is_bound_and_runs_under_every_stdlib_profile() {
             profile.name()
         );
     }
+}
+
+#[test]
+fn edge_push_fast_path_runs_on_the_tiered_default_engine_top_level_loop() {
+    let source = "set xs to []\n\
+                  set i to 0\n\
+                  while i < 20\n\
+                      set xs to push(xs, i)\n\
+                      set i to i + 1\n\
+                  end\n\
+                  [length(xs), xs[0], xs[19]]\n";
+    let chunk = redblue::compile_source(source).expect("top-level push loop should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_tiered_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let value = vm
+        .run(&chunk)
+        .expect("tiered default engine should run the top-level push loop");
+    assert_eq!(value.to_string(), "[20, 0, 19]");
+    assert_eq!(
+        vm.fast_push_stores(),
+        20,
+        "the tiered default engine's top-level frame must reach the fast push path on every iteration"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_counter_counts_multiple_target_bindings_exactly() {
+    let source = "set xs to []\n\
+                  set ys to []\n\
+                  set i to 0\n\
+                  while i < 10\n\
+                      set xs to push(xs, i)\n\
+                      set ys to push(ys, i * 2)\n\
+                      set i to i + 1\n\
+                  end\n\
+                  [length(xs), length(ys), xs[9], ys[9]]\n";
+    let chunk = redblue::compile_source(source).expect("two push loops should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let value = vm
+        .run(&chunk)
+        .expect("two push loops should run through the fast path");
+    assert_eq!(value.to_string(), "[10, 10, 9, 18]");
+    assert_eq!(
+        vm.fast_push_stores(),
+        20,
+        "both bindings' eligible push stores must be counted once per iteration"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_declines_multiple_assignment_and_keeps_regular_semantics() {
+    let source = "set xs to [1]\nset xs, ys to push(xs, 2), 3\n[xs, ys]\n";
+    let chunk = redblue::compile_source(source).expect("multiple-assignment push should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let value = vm
+        .run(&chunk)
+        .expect("multiple assignment must keep ordinary call/store semantics");
+    assert_eq!(value.to_string(), "[[1, 2], 3]");
+    assert_eq!(
+        vm.fast_push_stores(),
+        0,
+        "a multiple-assignment store run must not be counted as a fast-path hit"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_declines_constant_target_and_reports_clean_error() {
+    let source = "constant xs to []\nset xs to push(xs, 1)\n";
+    let chunk = redblue::compile_source(source).expect("constant push program should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let result = vm.run(&chunk);
+    assert!(
+        result.is_err(),
+        "binding a constant target through push must fail"
+    );
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("asserted failure above"),
+    };
+    assert!(
+        error.to_string().contains("Cannot assign to constant 'xs'"),
+        "unexpected constant-rebind diagnostic: {error}"
+    );
+    assert_eq!(
+        vm.fast_push_stores(),
+        0,
+        "a declined constant-target push must not be counted as a fast-path hit"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_function_scoped_constant_is_still_global_and_refused() {
+    let source = "to f()\n\
+                      constant xs to []\n\
+                      set xs to push(xs, 1)\n\
+                  end\n\
+                  f()\n";
+    let chunk =
+        redblue::compile_source(source).expect("function-scoped constant program should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let result = vm.run(&chunk);
+    assert!(
+        result.is_err(),
+        "a function-scoped constant still binds a global and must refuse the store"
+    );
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("asserted failure above"),
+    };
+    assert!(
+        error.to_string().contains("Cannot assign to constant 'xs'"),
+        "unexpected constant-rebind diagnostic: {error}"
+    );
+    assert_eq!(
+        vm.fast_push_stores(),
+        0,
+        "the global constant refusal must decline the fast path in a function frame too"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_local_shadow_of_a_constant_stays_writable() {
+    let source = "constant xs to [9]\n\
+                  to f(xs)\n\
+                      set xs to push(xs, 1)\n\
+                      give back xs\n\
+                  end\n\
+                  set out to f([1])\n\
+                  [out, xs]\n";
+    let chunk = redblue::compile_source(source).expect("shadowed local push should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let value = vm
+        .run(&chunk)
+        .expect("a local shadowing a constant must stay writable through the fast path");
+    assert_eq!(value.to_string(), "[[1, 1], [9]]");
+    assert_eq!(
+        vm.fast_push_stores(),
+        1,
+        "the local shadow has no constant restriction and must take the fast path"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_declines_shadowed_user_push_function() {
+    let source = "to push(a, b)\n\
+                      give back [b, length(a)]\n\
+                  end\n\
+                  set xs to [1]\n\
+                  set xs to push(xs, 7)\n\
+                  xs\n";
+    let chunk = redblue::compile_source(source).expect("shadowed push program should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let value = vm
+        .run(&chunk)
+        .expect("a user-defined push must still be called");
+    assert_eq!(
+        value.to_string(),
+        "[7, 1]",
+        "the user-defined push must run instead of the in-place list builtin"
+    );
+    assert_eq!(
+        vm.fast_push_stores(),
+        0,
+        "a shadowed push binding must decline the fast path"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_declines_loop_variable_target() {
+    let source = "set seen to nothing\n\
+                  for each xs in [[1]]\n\
+                      set xs to push(xs, 2)\n\
+                      set seen to xs\n\
+                  end\n\
+                  seen\n";
+    let chunk = redblue::compile_source(source).expect("loop-variable push program should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let value = vm
+        .run(&chunk)
+        .expect("a loop-variable target must keep ordinary call/store semantics");
+    assert_eq!(
+        value.to_string(),
+        "[1, 2]",
+        "the loop variable's ordinary push store must be preserved"
+    );
+    assert_eq!(
+        vm.fast_push_stores(),
+        0,
+        "a loop-variable target must decline the fast path"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_declines_module_and_globals_only_frames() {
+    let dir = scratch_dir("push-module-decline");
+    fs::create_dir_all(dir.join("modules")).expect("modules dir should be creatable");
+    fs::write(
+        dir.join("modules/PushMod.rbl"),
+        "module PushMod\n\
+         \x20   set xs to []\n\
+         \x20   set xs to push(xs, 1)\n\
+         \x20   to get()\n\
+         \x20       give back xs\n\
+         \x20   end\n\
+         \x20   export all\n\
+         end\n",
+    )
+    .expect("module file should be writable");
+
+    let file_module = "import PushMod\nPushMod.get()\n";
+    let chunk = redblue::compile_source(file_module).expect("file module program should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        &dir,
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let value = vm
+        .run(&chunk)
+        .expect("a file module's globals_only frame must keep ordinary push result");
+    assert_eq!(value.to_string(), "[1]");
+    assert_eq!(
+        vm.fast_push_stores(),
+        0,
+        "a file module's globals_only frame must decline the fast path"
+    );
+
+    let declared_module = "module Local\n\
+                               set xs to []\n\
+                               set xs to push(xs, 2)\n\
+                               to get()\n\
+                                   give back xs\n\
+                               end\n\
+                               export all\n\
+                           end\n\
+                           Local.get()\n";
+    let chunk =
+        redblue::compile_source(declared_module).expect("declared module program should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        &dir,
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let value = vm
+        .run(&chunk)
+        .expect("a declared module body must keep ordinary push result");
+    assert_eq!(value.to_string(), "[2]");
+    assert_eq!(
+        vm.fast_push_stores(),
+        0,
+        "a declared module body must decline the fast path"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_aliased_binding_keeps_the_other_binding_unchanged() {
+    let source = "set xs to []\n\
+                  set ys to xs\n\
+                  set i to 0\n\
+                  while i < 10\n\
+                      set xs to push(xs, i)\n\
+                      set i to i + 1\n\
+                  end\n\
+                  [ys, xs]\n";
+    let chunk = redblue::compile_source(source).expect("aliased push loop should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let value = vm
+        .run(&chunk)
+        .expect("aliased push loop should run through the fast path");
+    assert_eq!(
+        value.to_string(),
+        "[[], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]",
+        "copy-on-write must leave the aliasing binding untouched"
+    );
+    assert_eq!(
+        vm.fast_push_stores(),
+        10,
+        "every iteration after the first copy must still take the fast path"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_declines_target_that_differs_from_first_argument_binding() {
+    let source = "set xs to [1]\n\
+                  set ys to [9]\n\
+                  set ys to push(xs, 2)\n\
+                  [xs, ys]\n";
+    let chunk =
+        redblue::compile_source(source).expect("mismatched-target push program should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let value = vm
+        .run(&chunk)
+        .expect("push stored into a different target binding must keep ordinary semantics");
+    assert_eq!(
+        value.to_string(),
+        "[[1], [1, 2]]",
+        "store target ys must receive the pushed copy while argument binding xs stays unchanged"
+    );
+    assert_eq!(
+        vm.fast_push_stores(),
+        0,
+        "a store whose target differs from the first argument's binding must decline the fast path"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_declines_non_list_first_argument_with_clean_error() {
+    let source = "set xs to 5\nset ys to push(xs, 7)\n";
+    let chunk =
+        redblue::compile_source(source).expect("non-list push program should compile to bytecode");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let result = vm.run(&chunk);
+    assert!(
+        result.is_err(),
+        "push with a non-list first argument must fail cleanly on the bytecode VM"
+    );
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("asserted failure above"),
+    };
+    assert!(
+        matches!(error, redblue::Error::Runtime(_, _)),
+        "non-list push must produce a Runtime error, got {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("push requires a list and a value"),
+        "unexpected non-list push diagnostic: {error}"
+    );
+    assert_eq!(
+        vm.fast_push_stores(),
+        0,
+        "a non-list first argument must decline the fast path"
+    );
+}
+
+#[test]
+fn edge_push_fast_path_declines_wrong_arity_with_clean_error() {
+    let source = "set xs to [1]\nset ys to push(xs)\n";
+    let chunk = redblue::compile_source(source)
+        .expect("one-argument push program should compile to bytecode");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in_with_profile(
+        Path::new("."),
+        redblue::stdlib::StdlibProfile::Full,
+    );
+    let result = vm.run(&chunk);
+    assert!(
+        result.is_err(),
+        "push with one argument must fail cleanly on the bytecode VM"
+    );
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("asserted failure above"),
+    };
+    assert!(
+        matches!(error, redblue::Error::Runtime(_, _)),
+        "one-argument push must produce a Runtime error, got {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("push requires a list and a value"),
+        "unexpected one-argument push diagnostic: {error}"
+    );
+    assert_eq!(
+        vm.fast_push_stores(),
+        0,
+        "a one-argument push call must decline the fast path"
+    );
 }
