@@ -695,6 +695,17 @@ pub struct Vm {
     /// innermost scope, and a function value that closed over scopes pushes
     /// them above its caller's frames — see [`Vm::call_user_function`].
     locals: Vec<CapturedScope>,
+    /// Expanded module runtime scopes, keyed by the raw module scope address and
+    /// holding a weak handle to the scope that produced each entry.
+    ///
+    /// The map holds raw module functions so it cannot form a reference cycle;
+    /// expanding it attaches the scope to each sibling function. That expansion
+    /// is the same for every call to a function in the module, so it is built
+    /// once per run and reused instead of rebuilding a fresh scope on every
+    /// call. The weak handle proves a cache hit still belongs to the live scope
+    /// at that address, so a freed scope whose address was reused cannot serve
+    /// a stale expansion; the map is cleared at each run boundary.
+    module_runtime_scopes: HashMap<usize, (std::sync::Weak<CapturedScope>, CapturedScope)>,
     /// The lines `say` has produced, printed when the program finishes — see
     /// [`Vm::run`]. Bounded by [`Vm::output_bytes`] and [`Vm::output_full`];
     /// see [`Vm::charge_output`].
@@ -1297,31 +1308,6 @@ pub(crate) fn module_private_names_in(
     redblue_parser::module_private_names(redblue_parser::module_body(&ast))
 }
 
-/// Gives a module function the finished module scope as an extra captured
-/// scope, so it reaches sibling helpers declared later and the module's hidden
-/// variables. Non-function members are returned unchanged.
-fn attach_module_scope(value: Value, scope: &CapturedScope) -> Value {
-    match value.kind() {
-        ValueKind::Function(function) => Value::Function(Box::new(
-            (**function).clone().with_captured_scope(scope.clone()),
-        )),
-        _ => value,
-    }
-}
-
-/// Gives a declared module's exported function the module's function siblings,
-/// matching the bytecode VM's `finish_module`: an exported function can reach
-/// private or later-declared helpers, while later variable declarations stay
-/// outside a function declared before them.
-fn attach_module_functions(value: Value, scope: &CapturedScope) -> Value {
-    let siblings: CapturedScope = scope
-        .iter()
-        .filter(|(_, value)| matches!(value.kind(), ValueKind::Function(_)))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    attach_module_scope(value, &siblings)
-}
-
 /// Binds a module's declarations into a [`Vm`] while [`runtime::module_bindings`]
 /// reads them.
 ///
@@ -1482,6 +1468,7 @@ impl Vm {
             globals,
             constants: HashSet::new(),
             locals: vec![CapturedScope::new()],
+            module_runtime_scopes: HashMap::new(),
             output: Vec::new(),
             output_bytes: 0,
             output_full: false,
@@ -1564,6 +1551,7 @@ impl Vm {
         forked.globals = self.globals.clone();
         forked.constants = self.constants.clone();
         forked.locals = self.locals.clone();
+        forked.module_runtime_scopes = self.module_runtime_scopes.clone();
         forked.context = self.context.clone();
         forked.echo = self.echo;
         forked.channel_program = std::sync::Arc::clone(&self.channel_program);
@@ -2506,32 +2494,14 @@ impl Vm {
         // so an unlisted helper calling a later-declared sibling resolves the
         // same way on both engines.
         if failure.is_none() {
-            let module_scope = self.locals.last().cloned().unwrap_or_default();
-            let hidden: CapturedScope = module_scope
-                .iter()
-                .filter(|(_, value)| !matches!(value.kind(), ValueKind::Function(_)))
-                .map(|(member, value)| (member.clone(), value.clone()))
-                .collect();
-            let siblings: CapturedScope = module_scope
-                .iter()
-                .filter(|(_, value)| matches!(value.kind(), ValueKind::Function(_)))
-                .map(|(member, value)| {
-                    let value = if hidden.is_empty() {
-                        value.clone()
-                    } else {
-                        attach_module_scope(value.clone(), &hidden)
-                    };
-                    (member.clone(), value)
-                })
-                .collect();
+            let module_scope = std::sync::Arc::new(self.locals.last().cloned().unwrap_or_default());
             for member in &published {
                 let Some(value) = self.declare_member(member) else {
                     continue;
                 };
                 let value = match value.kind() {
                     ValueKind::Function(_) => {
-                        let value = siblings.get(member).cloned().unwrap_or(value);
-                        attach_module_scope(value, &siblings)
+                        crate::value::attach_module_scope(value, &module_scope)
                     }
                     _ => value,
                 };
@@ -2696,12 +2666,15 @@ impl Vm {
         // members did not run, so there is nothing to read.
         let mut members = Vec::new();
         if failure.is_none() && self.loop_control.is_none() {
-            let module_scope = self.locals.last().cloned().unwrap_or_default();
+            // The module scope carries every binding the body made, not only
+            // its functions: a function declared before a later `set` must see
+            // that hidden variable, exactly as a function in a module file does.
+            let module_scope = std::sync::Arc::new(self.locals.last().cloned().unwrap_or_default());
             for member in &exported {
                 let Some(value) = self.declare_member(member) else {
                     continue;
                 };
-                let value = attach_module_functions(value, &module_scope);
+                let value = crate::value::attach_module_scope(value, &module_scope);
                 let qualified = qualified_member(name, member);
                 self.publish_member(name, member, value.clone());
                 members.push((member.clone(), qualified, value));
@@ -2797,6 +2770,7 @@ impl Vm {
         let _program_package_guard = program_package
             .map(|package| crate::capability::enter_package(package.package, package.allowed));
 
+        self.module_runtime_scopes.clear();
         for value in self.globals.values() {
             reset_caches(value);
         }
@@ -6875,6 +6849,21 @@ impl Vm {
         }
     }
 
+    /// The expanded runtime view of a module's scope, built once per module
+    /// and reused on every call into that module.
+    fn module_runtime_scope(&mut self, scope: &Arc<CapturedScope>) -> CapturedScope {
+        let key = Arc::as_ptr(scope) as *const () as usize;
+        if let Some((weak, cached)) = self.module_runtime_scopes.get(&key) {
+            if weak.upgrade().is_some_and(|held| Arc::ptr_eq(&held, scope)) {
+                return cached.clone();
+            }
+        }
+        let expanded = crate::value::module_runtime_scope(scope);
+        self.module_runtime_scopes
+            .insert(key, (Arc::downgrade(scope), expanded.clone()));
+        expanded
+    }
+
     /// Calls a user function, starting a task when the function is declared
     /// `async to`.
     fn call_user_function(
@@ -6936,6 +6925,10 @@ impl Vm {
         let caller_depth = self.locals.len();
         for scope in function.captured.iter() {
             self.locals.push(scope.clone());
+        }
+        if let Some(scope) = function.module_scope().cloned() {
+            let expanded = self.module_runtime_scope(&scope);
+            self.locals.push(expanded);
         }
         // Where this frame's own scopes begin: above the captured ones it
         // dragged in, so `.locals` inside the frame lists the frame's bindings

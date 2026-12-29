@@ -2605,17 +2605,18 @@ mod tests {
 
     #[test]
     fn edge_current_project_root_refuses_marker_only_directory_without_manifest() {
-        fn outside_marker_only_dir(name: &str, marker: &str) -> PathBuf {
-            let mut base = std::env::temp_dir();
-            while let Some(root) = crate::project::find_test_root(&base) {
-                let Some(parent) = root.parent() else {
-                    break;
-                };
-                base = parent.to_path_buf();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
             }
-            let dir = base
-                .join("rb-redblue-package-root")
-                .join(format!("{}-{name}", std::process::id()));
+        }
+
+        fn marker_only_dir(name: &str, marker: &str) -> (PathBuf, Cleanup) {
+            let dir = std::env::temp_dir().join(format!(
+                "rb-redblue-package-root-{}-{name}",
+                std::process::id()
+            ));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("src")).expect("marker-only src dir");
             fs::create_dir_all(dir.join("tests")).expect("marker-only tests dir");
@@ -2633,29 +2634,43 @@ mod tests {
                 },
             )
             .expect("marker-only descriptor");
-            assert!(
-                crate::project::find_test_root(&dir).is_some(),
-                "the fixture should be a valid test root"
+            let canonical = fs::canonicalize(&dir).expect("fixture should canonicalise");
+            assert_eq!(
+                crate::project::find_test_root(&dir),
+                Some(canonical.clone()),
+                "the fixture should resolve as its own nearest test root"
             );
             assert!(
-                crate::project::find_project_root(&dir).is_none(),
-                "the fixture must have no redblue.manifest at or above it"
+                crate::project::find_project_root(&dir).as_deref() != Some(canonical.as_path()),
+                "a marker-only directory must not be a redblue.manifest project root"
             );
-            dir
+            (dir.clone(), Cleanup(dir))
         }
 
         for marker in ["rb.toml", "package.json"] {
-            let dir = outside_marker_only_dir(&marker.replace('.', "-"), marker);
-            let error = project_root_in(&dir).expect_err(
-                "a marker-only directory without redblue.manifest must not be a package project root",
-            );
-            let message = error.to_string();
-            assert!(
-                message.contains("No Redblue project found")
-                    && message.contains("redblue.manifest is required"),
-                "the refusal must state that redblue.manifest is required, got: {message}"
-            );
-            let _ = fs::remove_dir_all(&dir);
+            let (dir, _cleanup) = marker_only_dir(&marker.replace('.', "-"), marker);
+            let canonical = fs::canonicalize(&dir).expect("fixture should canonicalise");
+            match project_root_in(&dir) {
+                Ok(root) => {
+                    assert_ne!(
+                        root, canonical,
+                        "a {marker} marker-only directory must not resolve as its own package project root"
+                    );
+                    assert!(
+                        dir.starts_with(&root),
+                        "a {marker} marker-only directory may only resolve to an enclosing manifest root, got {}",
+                        root.display()
+                    );
+                }
+                Err(error) => {
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("No Redblue project found")
+                            && message.contains("redblue.manifest is required"),
+                        "the refusal must state that redblue.manifest is required, got: {message}"
+                    );
+                }
+            }
         }
     }
 

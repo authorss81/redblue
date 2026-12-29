@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::manifest::{is_module_name, Manifest, LANGUAGE_VERSION, MANIFEST_FILE};
+use crate::value::{Value, ValueKind};
 
 /// The directory holding a project's entry point.
 pub const SOURCE_DIR: &str = "src";
@@ -57,13 +58,13 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
 ///
 /// Test-file root discovery recognizes the nearest `redblue.manifest` or the
 /// nearest Redblue package root: a directory carrying a regular `rb.toml` with
-/// a `[package]` schema or a regular `package.json` beside Redblue source under
-/// `src/`, together with a `src/` or `tests/` directory. Packages published by
-/// the registry carry that marker beside `src/` and `tests/` instead of
-/// `redblue.manifest`; walking past the package root to an enclosing checkout's
-/// manifest would make the test's `import <name>` look under `tests/`. A
-/// manifest at the same directory still takes precedence and is validated by
-/// [`check_project_root`].
+/// a top-level `[package]` table or a regular `package.json`, together with a
+/// `src/` or `tests/` directory holding Redblue `.rbl`/`.redblue` source.
+/// Packages published by the registry carry that marker beside `src/` and
+/// `tests/` instead of `redblue.manifest`; walking past the package root to an
+/// enclosing checkout's manifest would make the test's `import <name>` look
+/// under `tests/`. A manifest at the same directory still takes precedence and
+/// is validated by [`check_project_root`].
 pub fn find_test_root(start: &Path) -> Option<PathBuf> {
     walk_up(start, has_test_root_marker)
 }
@@ -123,29 +124,47 @@ fn has_test_root_marker(dir: &Path) -> bool {
 /// A bare `package.json` in an unrelated directory — a JavaScript or
 /// TypeScript project with its own `src/`, say — is not a Redblue package and
 /// must not become the root for a test file on its way up to an enclosing
-/// `redblue.manifest`. So `rb.toml` must parse as carrying a `[package]`
-/// section and `package.json` must sit beside Redblue `.rbl`/`.redblue`/`.rb`
-/// source under `src/`. The marker must also resolve to a regular file: a
-/// directory, dangling symlink or unreadable entry named `rb.toml`/`package.json`
-/// is not a package descriptor and must not make the directory a valid package
-/// root.
+/// `redblue.manifest`. So both marker forms share one layout and Redblue-source
+/// predicate: a `src/` or `tests/` directory must hold a `.rbl`/`.redblue`
+/// source module, and `rb.toml` must parse as carrying a top-level `[package]`
+/// table; `package.json` must be a regular file. Bare `.rb` is deliberately
+/// not counted as Redblue source because it is also Ruby's extension. The
+/// marker must also resolve to a regular file: a directory, dangling symlink
+/// or unreadable entry named `rb.toml`/`package.json` is not a package
+/// descriptor and must not make the directory a valid package root.
 fn has_package_marker(dir: &Path) -> bool {
-    if !(dir.join(SOURCE_DIR).is_dir() || dir.join(TESTS_DIR).is_dir()) {
+    if !has_redblue_package_layout(dir) {
         return false;
     }
-    has_redblue_toml_marker(&dir.join("rb.toml"))
-        || (is_regular_file(&dir.join("package.json")) && has_redblue_source_module(dir))
+    has_redblue_toml_marker(&dir.join("rb.toml")) || is_regular_file(&dir.join("package.json"))
 }
 
-/// Whether `path` is a regular file whose `rb.toml` carries a `[package]`
-/// section, the schema a Redblue package descriptor uses.
+/// Whether `dir` has the package layout both marker forms require: a `src/`
+/// or `tests/` directory holding a Redblue source module.
+fn has_redblue_package_layout(dir: &Path) -> bool {
+    (dir.join(SOURCE_DIR).is_dir() || dir.join(TESTS_DIR).is_dir())
+        && has_redblue_source_module(dir)
+}
+
+/// Whether `path` is a regular file whose `rb.toml` parses as TOML and carries
+/// a top-level `[package]` table, the schema a Redblue package descriptor uses.
 fn has_redblue_toml_marker(path: &Path) -> bool {
     if !is_regular_file(path) {
         return false;
     }
-    fs::read_to_string(path)
-        .map(|text| text.lines().any(|line| line.trim() == "[package]"))
-        .unwrap_or(false)
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(document) = crate::formats::toml_parse(&text) else {
+        return false;
+    };
+    match document.kind() {
+        ValueKind::Record(fields) => matches!(
+            fields.get("package").map(Value::kind),
+            Some(ValueKind::Record(_))
+        ),
+        _ => false,
+    }
 }
 
 /// Whether `path` resolves to a regular file.
@@ -155,38 +174,71 @@ fn is_regular_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether `dir` holds a Redblue source module (`.rbl`, `.redblue` or `.rb`)
-/// under its `src/` directory.
+/// How deep [`has_redblue_source_module`] descends before giving up.
+const MAX_PACKAGE_SCAN_DEPTH: usize = 64;
+
+/// How many filesystem entries [`has_redblue_source_module`] inspects before
+/// giving up.
+const MAX_PACKAGE_SCAN_ENTRIES: usize = 100_000;
+
+/// Whether `dir` holds a Redblue source module (`.rbl` or `.redblue`) under
+/// its `src/` or `tests/` directory.
 ///
-/// Directories are walked without following symlinks so a link cycle cannot
-/// make discovery hang.
+/// Bare `.rb` is deliberately not counted here: it is also Ruby's extension,
+/// so a `package.json` beside Ruby sources must not turn an unrelated
+/// directory into a Redblue package root.
+///
+/// The walk uses an explicit worklist bounded by both a depth and an entry
+/// budget, and never descends through a symlinked directory, so an untrusted
+/// tree cannot overflow the stack or make discovery hang. A symlink to a
+/// regular `.rbl`/`.redblue` file is still recognized.
 fn has_redblue_source_module(dir: &Path) -> bool {
-    fn scan(dir: &Path) -> bool {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
+    let mut stack: Vec<(PathBuf, usize)> = [SOURCE_DIR, TESTS_DIR]
+        .into_iter()
+        .map(|name| (dir.join(name), 0))
+        .filter(|(path, _)| path.is_dir())
+        .collect();
+    let mut visited = 0usize;
+    while let Some((current, depth)) = stack.pop() {
+        if depth > MAX_PACKAGE_SCAN_DEPTH {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
         };
         for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_PACKAGE_SCAN_ENTRIES {
+                return false;
+            }
             let path = entry.path();
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
             };
             let file_type = metadata.file_type();
             if file_type.is_dir() {
-                if scan(&path) {
+                stack.push((path, depth + 1));
+            } else if file_type.is_symlink() {
+                let Ok(target) = fs::metadata(&path) else {
+                    continue;
+                };
+                if target.is_file() && is_redblue_source_path(&path) {
                     return true;
                 }
-            } else if file_type.is_file()
-                && matches!(
-                    path.extension().and_then(|extension| extension.to_str()),
-                    Some("rbl" | "redblue" | "rb")
-                )
-            {
+            } else if file_type.is_file() && is_redblue_source_path(&path) {
                 return true;
             }
         }
-        false
     }
-    scan(&dir.join(SOURCE_DIR))
+    false
+}
+
+/// Whether `path` names a Redblue source module by extension.
+fn is_redblue_source_path(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("rbl" | "redblue")
+    )
 }
 
 /// Removes `.` and resolves `..` in `path` without touching the filesystem.

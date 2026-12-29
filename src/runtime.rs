@@ -3207,6 +3207,7 @@ const HASH_DATE: u8 = 15;
 const HASH_DURATION: u8 = 16;
 const HASH_DECIMAL: u8 = 17;
 const HASH_BIGINT: u8 = 18;
+const HASH_FUNCTION_MODULE_SCOPE: u8 = 19;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -3372,6 +3373,15 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
                                 function.captured.len() as u64,
                             ),
                         );
+                        if let Some(scope) = function.module_scope() {
+                            // Module scopes compare by handle identity, so the
+                            // hash only needs their length, not a walk over
+                            // every hidden binding and sibling on each call.
+                            prefix = combine_hash(
+                                prefix,
+                                hash_tagged_u64(HASH_FUNCTION_MODULE_SCOPE, scope.len() as u64),
+                            );
+                        }
                         let scope_counts: Vec<usize> =
                             function.captured.iter().map(|scope| scope.len()).collect();
                         tasks.push(HashTask::FinishFunction {
@@ -8749,6 +8759,64 @@ mod tests {
 ///
 /// The parser turns `expect a to be b` into the `Expect` statement, so this arm
 /// is reached through `builtin` directly rather than through a `.rb` file.
+#[cfg(test)]
+mod module_scope_hash_tests {
+    use super::*;
+    use crate::parser::Stmt;
+    use crate::value::{FunctionBody, FunctionValue};
+    use std::sync::Arc;
+
+    fn scoped_function(scope: Option<Arc<CapturedScope>>) -> Value {
+        let body: Arc<Vec<Stmt>> = Arc::new(Vec::new());
+        let function = FunctionValue::new(
+            "f".to_string(),
+            Vec::new(),
+            FunctionBody::Statements(body),
+            Arc::new(Vec::new()),
+        );
+        let function = match scope {
+            Some(scope) => function.with_module_scope(scope),
+            None => function,
+        };
+        Value::Function(Box::new(function))
+    }
+
+    /// Module scope equality is handle identity, and the collection hash is
+    /// consistent with it even when equal-looking maps were inserted in a
+    /// different order.
+    #[test]
+    fn edge_module_scope_equality_and_hash_are_consistent() {
+        let mut first = CapturedScope::new();
+        first.insert("late".to_string(), Value::Number(7.0));
+        first.insert("helper".to_string(), Value::Number(1.0));
+        let mut reversed = CapturedScope::new();
+        reversed.insert("helper".to_string(), Value::Number(1.0));
+        reversed.insert("late".to_string(), Value::Number(7.0));
+        let scope = Arc::new(first);
+        let reversed_scope = Arc::new(reversed);
+
+        let left = scoped_function(Some(Arc::clone(&scope)));
+        let same = scoped_function(Some(Arc::clone(&scope)));
+        let other = scoped_function(Some(reversed_scope));
+        let plain = scoped_function(None);
+
+        assert_eq!(left, same, "clones sharing a module scope must be equal");
+        assert_eq!(
+            group_value_hash(&left).expect("a module function has a hash"),
+            group_value_hash(&same).expect("a module function has a hash"),
+            "equal module functions must have the same collection hash"
+        );
+        assert_ne!(
+            left, other,
+            "distinct module scopes are not equal even with the same entries in another order"
+        );
+        assert_ne!(
+            left, plain,
+            "an attached module scope is part of a function's identity"
+        );
+    }
+}
+
 #[cfg(test)]
 mod expect_builtin_tests {
     use super::*;

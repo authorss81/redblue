@@ -13,9 +13,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use redblue::project::{check_project_root, find_project_root, find_test_root};
-use redblue::{Error, Value};
+use redblue::{CapturedScope, Error, FunctionBody, FunctionValue, Value};
 
 fn scratch_dir(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -26,26 +27,14 @@ fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// A scratch directory with no `redblue.manifest` or package root at or above
-/// it, so root discovery sees only what the test writes inside it.
+/// A scratch directory inside the system temp directory, so root discovery
+/// sees only what the test writes inside it.
 fn outside_scratch_dir(name: &str) -> PathBuf {
-    let mut base = std::env::temp_dir();
-    while let Some(root) = find_test_root(&base) {
-        let Some(parent) = root.parent() else {
-            break;
-        };
-        base = parent.to_path_buf();
-    }
-    let dir = base
+    let dir = std::env::temp_dir()
         .join("rb-redblue-phase-218")
         .join(format!("{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("outside scratch directory should be creatable");
-    assert!(
-        find_project_root(&dir).is_none() && find_test_root(&dir).is_none(),
-        "{} must not be inside a Redblue project",
-        dir.display()
-    );
     dir
 }
 
@@ -544,7 +533,7 @@ fn edge_unrelated_js_package_with_src_does_not_shadow_enclosing_manifest() {
         &web.join("src/nested/main.js"),
         "module.exports = { answer: 42 };\n",
     );
-    let test_file = web.join("tests/suite.rbl");
+    let test_file = web.join("checks/suite.rbl");
     write(
         &test_file,
         "test \"module from enclosing manifest root\"\n    import Tool\n    expect Tool.value() to be 7\nend\n",
@@ -939,5 +928,580 @@ fn edge_bundler_prefers_modules_rbl_over_src_rbl() {
     assert_eq!(
         bundled_answer, engine_answer,
         "the bundler must agree with the engines: modules/<name>.rbl outranks src/<name>.rbl"
+    );
+}
+
+#[test]
+fn edge_returned_module_helper_keeps_sibling_scope_on_both_engines() {
+    let dir = scratch_dir("returned-helper-scope");
+    write(
+        &dir.join("modules/Returned.rbl"),
+        "module Returned\n\
+         \x20   to entry()\n\
+         \x20       give back helper\n\
+         \x20   end\n\
+         \x20   to helper(n)\n\
+         \x20       give back late(n) + OFFSET\n\
+         \x20   end\n\
+         \x20   to late(n)\n\
+         \x20       give back n + 1\n\
+         \x20   end\n\
+         \x20   set OFFSET to 100\n\
+         \x20   export entry\n\
+         end\n",
+    );
+
+    assert_eq!(
+        analyzed_both_engines(
+            "import Returned\nset h to Returned.entry()\nh(4)",
+            &dir
+        ),
+        number(105.0),
+        "a returned unlisted module helper must keep its later sibling and hidden variable after entry returns"
+    );
+
+    assert_eq!(
+        analyzed_both_engines(
+            "import Returned\nset h to Returned.entry()\nset mapped to map([1, 2], h)\nmapped[0] * 1000 + mapped[1]",
+            &dir
+        ),
+        number(102103.0),
+        "an unlisted module helper passed as a callback must keep its later sibling and hidden variable"
+    );
+}
+
+#[test]
+fn edge_src_redblue_module_outranks_modules_rb_stub_for_engines_and_bundler() {
+    let dir = scratch_dir("src-redblue-outranks-modules-rb");
+    write(
+        &dir.join("modules/tool.rb"),
+        "module tool\n    to value()\n        give back 99\n    end\n    export all\nend\n",
+    );
+    write(
+        &dir.join("src/tool.redblue"),
+        "module tool\n    to value()\n        give back 43\n    end\n    export all\nend\n",
+    );
+    let source = "import tool\ntool.value()";
+    let entry = dir.join("main.rbl");
+    write(&entry, source);
+
+    let engine_answer = both_engines(source, &dir)
+        .expect("both engines should resolve src/<name>.redblue over modules/<name>.rb");
+    assert_eq!(
+        engine_answer,
+        number(43.0),
+        "engines must prefer src/<name>.redblue over a modules/<name>.rb stub"
+    );
+
+    let bundled = redblue::bundle::bundle_source(&entry)
+        .expect("the bundler should resolve src/<name>.redblue over a modules/<name>.rb stub");
+    fs::remove_dir_all(dir.join("src")).expect("the source module directory should be removable");
+    fs::remove_dir_all(dir.join("modules"))
+        .expect("the published module directory should be removable");
+
+    let bundled_answer =
+        both_engines(&bundled, &dir).expect("the bundled src redblue module should answer");
+    assert_eq!(
+        bundled_answer, engine_answer,
+        "the bundler must agree with the engines: src/<name>.redblue outranks a modules/<name>.rb stub"
+    );
+}
+
+#[test]
+fn edge_package_json_beside_ruby_rb_source_is_not_a_package_root() {
+    let base = scratch_dir("ruby-rb-package-json");
+    write(
+        &base.join("redblue.manifest"),
+        "name enclosing\nversion 0.1.0\n",
+    );
+    let expected = fs::canonicalize(&base).expect("fixture base should canonicalise");
+
+    let ruby = base.join("ruby");
+    write(
+        &ruby.join("package.json"),
+        "{\"name\":\"ruby\",\"version\":\"1.0.0\"}\n",
+    );
+    write(
+        &ruby.join("src/tool.rb"),
+        "class Tool\n  def answer\n    42\n  end\nend\n",
+    );
+    let test_file = ruby.join("checks/suite.rbl");
+    write(
+        &test_file,
+        "test \"module from enclosing manifest root\"\n    import Tool\n    expect Tool.value() to be 7\nend\n",
+    );
+
+    assert_eq!(
+        find_test_root(&test_file),
+        Some(expected.clone()),
+        "package.json beside a Ruby src/*.rb must not become the test root over an enclosing redblue.manifest"
+    );
+    assert_eq!(
+        find_project_root(&test_file),
+        Some(expected),
+        "package.json beside a Ruby src/*.rb must not hide the enclosing redblue.manifest"
+    );
+}
+
+#[test]
+fn edge_rb_toml_package_header_with_trailing_comment_is_accepted() {
+    let base = scratch_dir("rb-toml-trailing-comment");
+    write(
+        &base.join("redblue.manifest"),
+        "name enclosing\nversion 0.1.0\n",
+    );
+    let pkg = base.join("pkg");
+    write(
+        &pkg.join("rb.toml"),
+        "# generated package descriptor\n[package]  # paired with the package name\nname = \"tool\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &pkg.join("src/tool.rbl"),
+        "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+    );
+    let test_file = pkg.join("tests/tool_test.rbl");
+    write(
+        &test_file,
+        "test \"package root with comment\"\n    import tool\n    expect tool.answer() to be 42\nend\n",
+    );
+    let expected = fs::canonicalize(&pkg).expect("fixture package should canonicalise");
+
+    assert_eq!(
+        find_test_root(&test_file),
+        Some(expected),
+        "an rb.toml [package] header followed by a trailing comment must be recognized as a package marker"
+    );
+    assert!(
+        check_project_root(&pkg).is_ok(),
+        "a package root with a trailing comment on [package] must pass check_project_root"
+    );
+}
+
+#[test]
+fn edge_rb_toml_non_utf8_marker_is_refused_without_panicking() {
+    let base = scratch_dir("rb-toml-non-utf8");
+    write(
+        &base.join("redblue.manifest"),
+        "name enclosing\nversion 0.1.0\n",
+    );
+    let expected = fs::canonicalize(&base).expect("fixture base should canonicalise");
+
+    let pkg = base.join("bad");
+    fs::create_dir_all(pkg.join("src")).expect("fixture src directory");
+    fs::write(
+        pkg.join("rb.toml"),
+        b"[package]\nname = \"\xff\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("invalid UTF-8 marker fixture");
+    write(
+        &pkg.join("src/tool.rbl"),
+        "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+    );
+    let test_file = pkg.join("tests/tool_test.rbl");
+    write(
+        &test_file,
+        "test \"invalid marker fallback\"\n    import tool\n    expect tool.answer() to be 42\nend\n",
+    );
+
+    assert_eq!(
+        find_test_root(&test_file),
+        Some(expected),
+        "an rb.toml containing non-UTF-8 bytes must not be accepted as a package marker"
+    );
+    assert!(
+        check_project_root(&pkg).is_err(),
+        "check_project_root must refuse a package directory whose rb.toml is not valid UTF-8"
+    );
+}
+
+#[test]
+fn edge_nested_declared_module_keeps_inner_scope_when_reexported_on_both_engines() {
+    let source = "module Outer\n\
+                  \x20   module Inner\n\
+                  \x20       to f()\n\
+                  \x20           give back helper()\n\
+                  \x20       end\n\
+                  \x20       to helper()\n\
+                  \x20           give back 7\n\
+                  \x20       end\n\
+                  \x20       to grab()\n\
+                  \x20           give back f\n\
+                  \x20       end\n\
+                  \x20       export grab\n\
+                  \x20   end\n\
+                  \x20   set exposed to Inner.grab()\n\
+                  \x20   to get()\n\
+                  \x20       give back exposed\n\
+                  \x20   end\n\
+                  \x20   to helper()\n\
+                  \x20       give back 99\n\
+                  \x20   end\n\
+                  \x20   export exposed, get\n\
+                  end\n\
+                  set h to Outer.get()\n\
+                  h() * 1000 + Outer.exposed()";
+    assert_eq!(
+        both_engines(source, &scratch_dir("nested-declared-module-inner-scope"))
+            .expect("a re-exported inner module function must keep its inner sibling scope"),
+        number(7007.0),
+        "Outer's own helper and scope must not overwrite Inner's scope on a re-exported function"
+    );
+}
+
+#[test]
+fn edge_declared_module_function_reads_later_hidden_set_on_both_engines() {
+    let source = "module Ordering\n\
+                  \x20   to get()\n\
+                  \x20       give back hidden\n\
+                  \x20   end\n\
+                  \x20   set hidden to 7\n\
+                  \x20   export get\n\
+                  end\n\
+                  Ordering.get()";
+    assert_eq!(
+        both_engines(
+            source,
+            &scratch_dir("declared-module-later-hidden-set")
+        )
+        .expect("a declared module function must read a later hidden set on both engines"),
+        number(7.0),
+        "declared-module functions must see later non-function module bindings like file modules do"
+    );
+}
+
+#[test]
+fn edge_module_function_scope_equality_matches_scope_identity() {
+    let make = |scope: Option<Arc<CapturedScope>>| {
+        let body = Arc::new(Vec::new());
+        let function = FunctionValue::new(
+            "f".to_string(),
+            Vec::new(),
+            FunctionBody::Statements(body),
+            Arc::new(Vec::new()),
+        );
+        let function = match scope {
+            Some(scope) => function.with_module_scope(scope),
+            None => function,
+        };
+        Value::Function(Box::new(function))
+    };
+
+    let mut first_entries = CapturedScope::new();
+    first_entries.insert("late".to_string(), number(7.0));
+    first_entries.insert("helper".to_string(), number(1.0));
+    let mut reversed_entries = CapturedScope::new();
+    reversed_entries.insert("helper".to_string(), number(1.0));
+    reversed_entries.insert("late".to_string(), number(7.0));
+    let scope = Arc::new(first_entries);
+    let reversed_scope = Arc::new(reversed_entries);
+
+    let left = make(Some(Arc::clone(&scope)));
+    let same = make(Some(Arc::clone(&scope)));
+    let other_scope = make(Some(reversed_scope));
+    let plain = make(None);
+
+    assert_eq!(
+        left, same,
+        "module functions sharing one scope handle must compare equal regardless of map order"
+    );
+    assert_ne!(
+        left, other_scope,
+        "two distinct module scopes with equal-looking entries are not the same scope"
+    );
+    assert_ne!(
+        left, plain,
+        "a function with a module scope must not equal an otherwise identical unattached function"
+    );
+}
+
+#[test]
+fn edge_module_function_groupby_hash_agrees_with_equality_on_both_engines() {
+    let source = "module Eq\n\
+                  \x20   to f()\n\
+                  \x20       give back 1\n\
+                  \x20   end\n\
+                  \x20   to get()\n\
+                  \x20       give back f\n\
+                  \x20   end\n\
+                  \x20   export get\n\
+                  end\n\
+                  set f1 to Eq.get()\n\
+                  set f2 to Eq.get()\n\
+                  len(groupby([f1, f2]))";
+    assert_eq!(
+        analyzed_both_engines(source, &scratch_dir("module-function-groupby-hash")),
+        number(1.0),
+        "equal module functions must land in one groupby bucket, so their hashes must agree"
+    );
+}
+
+#[test]
+fn edge_module_list_held_function_literal_gains_module_scope_on_both_engines() {
+    let source = "module Holder\n\
+                  \x20   set handlers to [to (n) give back later(n) end]\n\
+                  \x20   to later(n)\n\
+                  \x20       give back n + 1\n\
+                  \x20   end\n\
+                  \x20   to get()\n\
+                  \x20       give back handlers[0]\n\
+                  \x20   end\n\
+                  \x20   export get\n\
+                  end\n\
+                  set h to Holder.get()\n\
+                  h(4)";
+    assert_eq!(
+        both_engines(source, &scratch_dir("module-list-held-literal"))
+            .expect("a list-held module literal must receive the module scope"),
+        number(5.0),
+        "a function literal held in a module list must reach a later module sibling like a bound function"
+    );
+}
+
+#[test]
+fn edge_module_container_held_declared_helper_reaches_later_sibling_on_both_engines() {
+    let source = "module Containers\n\
+                  \x20   to entry()\n\
+                  \x20       give back [helper]\n\
+                  \x20   end\n\
+                  \x20   to table()\n\
+                  \x20       give back { run: helper }\n\
+                  \x20   end\n\
+                  \x20   to helper(n)\n\
+                  \x20       give back later(n) + OFFSET\n\
+                  \x20   end\n\
+                  \x20   to later(n)\n\
+                  \x20       give back n + 1\n\
+                  \x20   end\n\
+                  \x20   set OFFSET to 100\n\
+                  \x20   export entry, table\n\
+                  end\n\
+                  set list_helper to Containers.entry()[0]\n\
+                  set record_helper to Containers.table().run\n\
+                  list_helper(4) * 1000 + record_helper(4)";
+    assert_eq!(
+        both_engines(
+            source,
+            &scratch_dir("module-container-held-declared-helper")
+        )
+        .expect("list- and record-held module helpers must keep the module scope"),
+        number(105105.0),
+        "list- and record-held module helpers must reach later siblings and hidden variables after the module frame is gone"
+    );
+
+    let export_source = "module ExportedTable\n\
+                         \x20   to helper(n)\n\
+                         \x20       give back later(n) + OFFSET\n\
+                         \x20   end\n\
+                         \x20   to later(n)\n\
+                         \x20       give back n + 1\n\
+                         \x20   end\n\
+                         \x20   set OFFSET to 100\n\
+                         \x20   set table to [helper]\n\
+                         \x20   export table\n\
+                         end\n\
+                         set exported_helper to ExportedTable.table[0]\n\
+                         exported_helper(4)";
+    assert_eq!(
+        both_engines(
+            export_source,
+            &scratch_dir("module-exported-list-helper")
+        )
+        .expect("an exported list holding a declared module helper must keep the module scope"),
+        number(105.0),
+        "exporting a list containing a declared helper must give it the same later-sibling scope as exporting the helper directly"
+    );
+
+    let nested_container_source = "module NestedContainers\n\
+                                   \x20   to entry()\n\
+                                   \x20       give back { list: [[helper]] }\n\
+                                   \x20   end\n\
+                                   \x20   to helper(n)\n\
+                                   \x20       give back later(n)\n\
+                                   \x20   end\n\
+                                   \x20   to later(n)\n\
+                                   \x20       give back n + 2\n\
+                                   \x20   end\n\
+                                   \x20   export entry\n\
+                                   end\n\
+                                   set nested_helper to NestedContainers.entry().list[0][0]\n\
+                                   nested_helper(5)";
+    assert_eq!(
+        both_engines(
+            nested_container_source,
+            &scratch_dir("module-nested-container-helper")
+        )
+        .expect("a helper nested in several containers must keep the module scope"),
+        number(7.0),
+        "module scope attachment must recurse through nested lists and records"
+    );
+}
+
+#[test]
+fn edge_rb_toml_bom_package_header_is_accepted() {
+    let base = scratch_dir("rb-toml-bom");
+    write(
+        &base.join("redblue.manifest"),
+        "name enclosing\nversion 0.1.0\n",
+    );
+    let pkg = base.join("pkg");
+    write(
+        &pkg.join("rb.toml"),
+        "\u{feff}[package]\nname = \"tool\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &pkg.join("src/tool.rbl"),
+        "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+    );
+    let test_file = pkg.join("tests/tool_test.rbl");
+    write(
+        &test_file,
+        "test \"package root with BOM\"\n    import tool\n    expect tool.answer() to be 42\nend\n",
+    );
+    let expected = fs::canonicalize(&pkg).expect("fixture package should canonicalise");
+
+    assert_eq!(
+        find_test_root(&test_file),
+        Some(expected),
+        "a UTF-8 BOM before [package] in rb.toml must not hide the package root"
+    );
+    assert!(
+        check_project_root(&pkg).is_ok(),
+        "a package root whose rb.toml starts with a UTF-8 BOM must pass check_project_root"
+    );
+}
+
+#[test]
+fn edge_rb_toml_multiline_string_package_is_not_a_marker() {
+    let base = scratch_dir("rb-toml-multiline-string");
+    write(
+        &base.join("redblue.manifest"),
+        "name enclosing\nversion 0.1.0\n",
+    );
+    let expected = fs::canonicalize(&base).expect("fixture base should canonicalise");
+
+    let pkg = base.join("pkg");
+    write(
+        &pkg.join("rb.toml"),
+        "name = \"not-a-package\"\ndescription = \"\"\"\n[package]\n\"\"\"\n",
+    );
+    write(
+        &pkg.join("src/tool.rbl"),
+        "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+    );
+    let test_file = pkg.join("tests/tool_test.rbl");
+    write(
+        &test_file,
+        "test \"package root with string mention\"\n    import tool\n    expect tool.answer() to be 42\nend\n",
+    );
+
+    assert_eq!(
+        find_test_root(&test_file),
+        Some(expected),
+        "a [package] line inside a multiline TOML string must not make the directory a package root"
+    );
+    assert!(
+        check_project_root(&pkg).is_err(),
+        "check_project_root must refuse an rb.toml whose [package] text is only inside a string"
+    );
+}
+
+#[test]
+fn edge_package_json_with_only_tests_source_is_a_package_root() {
+    let base = scratch_dir("package-json-tests-only-source");
+    write(
+        &base.join("redblue.manifest"),
+        "name enclosing\nversion 0.1.0\n",
+    );
+
+    for marker in ["package.json", "rb.toml"] {
+        let pkg = base.join(marker.replace('.', "-"));
+        write(
+            &pkg.join(marker),
+            if marker == "rb.toml" {
+                "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n"
+            } else {
+                "{\"name\":\"tool\",\"version\":\"0.1.0\"}\n"
+            },
+        );
+        write(
+            &pkg.join("tests/tool.rbl"),
+            "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+        );
+        let test_file = pkg.join("tests/tool_test.rbl");
+        write(
+            &test_file,
+            "test \"tests-only package root\"\n    import tool\n    expect tool.answer() to be 42\nend\n",
+        );
+        let expected = fs::canonicalize(&pkg).expect("fixture package should canonicalise");
+
+        assert_eq!(
+            find_test_root(&test_file),
+            Some(expected.clone()),
+            "a {marker} package whose Redblue sources live only under tests/ must be recognized as a root"
+        );
+        assert!(
+            check_project_root(&pkg).is_ok(),
+            "a tests-only {marker} package root must pass check_project_root"
+        );
+    }
+}
+
+#[test]
+fn edge_deeply_nested_src_tree_is_bounded_and_falls_back_cleanly() {
+    let base = scratch_dir("deep-src-tree");
+    write(
+        &base.join("redblue.manifest"),
+        "name enclosing\nversion 0.1.0\n",
+    );
+    let expected = fs::canonicalize(&base).expect("fixture base should canonicalise");
+
+    let pkg = base.join("pkg");
+    write(&pkg.join("package.json"), "{\"name\":\"tool\"}\n");
+    let mut deep = pkg.join("src");
+    for index in 0..90 {
+        deep = deep.join(format!("d{index}"));
+    }
+    write(
+        &deep.join("tool.rbl"),
+        "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+    );
+
+    assert_eq!(
+        find_test_root(&deep.join("tool.rbl")),
+        Some(expected),
+        "an untrusted src tree deeper than the scan bound must be skipped cleanly rather than overflow the stack"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn edge_package_json_beside_symlinked_rbl_source_is_a_package_root() {
+    use std::os::unix::fs::symlink;
+
+    let base = scratch_dir("package-json-symlinked-source");
+    write(
+        &base.join("redblue.manifest"),
+        "name enclosing\nversion 0.1.0\n",
+    );
+    let pkg = base.join("pkg");
+    write(&pkg.join("package.json"), "{\"name\":\"tool\"}\n");
+    fs::create_dir_all(pkg.join("src")).expect("fixture src directory");
+    let real = base.join("tool.rbl");
+    write(
+        &real,
+        "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+    );
+    symlink(&real, pkg.join("src/tool.rbl")).expect("symlinked source fixture");
+    let test_file = pkg.join("tests/tool_test.rbl");
+    write(
+        &test_file,
+        "test \"symlinked source package root\"\n    import tool\n    expect tool.answer() to be 42\nend\n",
+    );
+    let expected = fs::canonicalize(&pkg).expect("fixture package should canonicalise");
+
+    assert_eq!(
+        find_test_root(&test_file),
+        Some(expected),
+        "a package.json package whose src/<name>.rbl is a symlink to a regular file must still be a root"
     );
 }

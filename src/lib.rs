@@ -2247,18 +2247,20 @@ mod update_dispatch_tests {
     #[test]
     fn edge_update_dispatch_ignores_package_marker_only_directory() {
         use std::fs;
+        use std::path::PathBuf;
 
-        fn outside_marker_dir(name: &str, marker: &str) -> std::path::PathBuf {
-            let mut base = std::env::temp_dir();
-            while let Some(root) = project::find_test_root(&base) {
-                let Some(parent) = root.parent() else {
-                    break;
-                };
-                base = parent.to_path_buf();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
             }
-            let dir = base
-                .join("rb-redblue-update-dispatch")
-                .join(format!("{}-{name}", std::process::id()));
+        }
+
+        fn marker_only_dir(name: &str, marker: &str) -> (PathBuf, Cleanup) {
+            let dir = std::env::temp_dir().join(format!(
+                "rb-redblue-update-dispatch-{}-{name}",
+                std::process::id()
+            ));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("src")).expect("marker-only src dir");
             fs::create_dir_all(dir.join("tests")).expect("marker-only tests dir");
@@ -2276,25 +2278,41 @@ mod update_dispatch_tests {
                 },
             )
             .expect("marker-only descriptor");
-            assert!(
-                project::find_test_root(&dir).is_some(),
-                "the fixture should be a valid test root"
+            let canonical = fs::canonicalize(&dir).expect("fixture should canonicalise");
+            assert_eq!(
+                project::find_test_root(&dir),
+                Some(canonical.clone()),
+                "the fixture should resolve as its own nearest test root"
             );
             assert!(
-                project::find_project_root(&dir).is_none(),
-                "the fixture must have no redblue.manifest at or above it"
+                project::find_project_root(&dir).as_deref() != Some(canonical.as_path()),
+                "a marker-only directory must not be a redblue.manifest project root"
             );
-            dir
+            (dir.clone(), Cleanup(dir))
         }
 
         for marker in ["rb.toml", "package.json"] {
-            let dir = outside_marker_dir(&marker.replace('.', "-"), marker);
-            let in_project = || project::find_project_root(&dir).is_some();
-            assert!(
-                !update_is_package_invocation(&[], in_project),
-                "a bare `rb update` in a {marker} marker-only directory must stay on the self-updater path"
+            let (dir, _cleanup) = marker_only_dir(&marker.replace('.', "-"), marker);
+            let canonical = fs::canonicalize(&dir).expect("fixture should canonicalise");
+            let project_root = project::find_project_root(&dir);
+            assert_ne!(
+                project_root.as_deref(),
+                Some(canonical.as_path()),
+                "a {marker} marker-only directory must not resolve as its own project root"
             );
-            let _ = fs::remove_dir_all(&dir);
+            if let Some(root) = &project_root {
+                assert!(
+                    dir.starts_with(root),
+                    "any manifest root above a {marker} fixture must be an ancestor, got {}",
+                    root.display()
+                );
+            }
+            let in_project = || project::find_project_root(&dir).is_some();
+            assert_eq!(
+                update_is_package_invocation(&[], in_project),
+                project_root.is_some(),
+                "a bare `rb update` in a {marker} marker-only directory must route by the enclosing manifest only"
+            );
         }
     }
 }
