@@ -1154,13 +1154,13 @@ pub fn load_aot_chunk(
     let recycle_live = compute_recycle_live_sets(&function);
     #[cfg(all(unix, target_arch = "x86_64"))]
     {
-        let patched = native::relocate(machine_code, relocations, &recycle_live)?;
-        if patched.len() > MAX_NATIVE_CODE_BYTES {
+        if machine_code.len() > MAX_NATIVE_CODE_BYTES {
             return Err(JitError::TooLarge(format!(
                 "AOT machine code is {} bytes, above limit {MAX_NATIVE_CODE_BYTES}",
-                patched.len()
+                machine_code.len()
             )));
         }
+        let patched = native::relocate(machine_code, relocations, &recycle_live)?;
         let executable = native::map_code(&patched)?;
         Ok(NativeProgram {
             function,
@@ -5317,5 +5317,100 @@ mod tests {
             "cross-block value reuse must reject the OSR entry: {error:?}"
         );
         assert_eq!(error.label(), "InvalidIr");
+    }
+
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[test]
+    fn edge_aot_live_list_relocation_patches_loaded_root_pointer() {
+        let chunk = crate::bytecode::compile_source(
+            "set total to 0\n\
+             set i to 0\n\
+             while i < 10\n\
+                 set total to total + i\n\
+                 set i to i + 1\n\
+             end\n\
+             say total\n",
+        )
+        .expect("source should compile");
+        let native = compile_chunk(&chunk).expect("native compile should succeed");
+        assert!(!native.machine_code().is_empty());
+        let live_relocations: Vec<AotRelocation> = native
+            .aot_relocations()
+            .iter()
+            .copied()
+            .filter(|relocation| matches!(relocation.kind, AotRelocationKind::LiveList(_)))
+            .collect();
+        assert!(
+            !live_relocations.is_empty(),
+            "a loop header must record a live-list relocation"
+        );
+        let loaded = load_aot_chunk(&chunk, native.machine_code(), native.aot_relocations())
+            .expect("AOT load should succeed");
+        for relocation in live_relocations {
+            let AotRelocationKind::LiveList(block) = relocation.kind else {
+                unreachable!("filtered to live-list relocations");
+            };
+            let live = loaded.recycle_live[block as usize]
+                .as_deref()
+                .expect("loop block must have a liveness root list");
+            let offset = relocation.offset as usize;
+            let patched = i64::from_le_bytes(
+                loaded.machine_code()[offset..offset + 8]
+                    .try_into()
+                    .expect("eight-byte relocation immediate"),
+            );
+            assert_eq!(
+                patched,
+                live.as_ptr() as usize as i64,
+                "LiveList relocation for block {block} must point at this process's root list"
+            );
+        }
+        let output = loaded.run(&[]).expect("loaded AOT program should run");
+        assert_eq!(output.output, vec!["45".to_string()]);
+    }
+
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[test]
+    fn edge_aot_live_list_relocation_recycles_dynamic_float_slots() {
+        let chunk = crate::bytecode::compile_source(
+            "set total to 0.5\n\
+             set i to 0\n\
+             while i < 70000\n\
+                 set total to total + 1.25\n\
+                 set i to i + 1\n\
+             end\n\
+             say total\n",
+        )
+        .expect("source should compile");
+        let native = compile_chunk(&chunk).expect("native compile should succeed");
+        let loaded = load_aot_chunk(&chunk, native.machine_code(), native.aot_relocations())
+            .expect("AOT load should succeed");
+        let output = loaded
+            .run(&[])
+            .expect("AOT float loop past the slot cap must recycle, not fail");
+        assert_eq!(output.output, vec!["87500.5".to_string()]);
+    }
+
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[test]
+    fn edge_aot_load_rejects_oversized_machine_code_before_relocating() {
+        let chunk = crate::bytecode::compile_source("say 1\n").expect("source should compile");
+        let code = vec![0x90u8; MAX_NATIVE_CODE_BYTES + 1];
+        let relocations = [AotRelocation {
+            offset: u32::MAX,
+            kind: AotRelocationKind::Trampoline(AotSymbol::Say),
+        }];
+        let error = match load_aot_chunk(&chunk, &code, &relocations) {
+            Ok(_) => panic!("oversized AOT machine code must be refused"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, JitError::TooLarge(_)),
+            "oversized AOT code must return TooLarge before relocation: {error:?}"
+        );
+        assert!(
+            error.message().contains("above limit"),
+            "size refusal must state the limit: {error}"
+        );
     }
 }

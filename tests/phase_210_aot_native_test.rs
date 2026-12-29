@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use redblue::bytecode::compile_source;
-use redblue::bytecode::jit::{load_aot_chunk, AotRelocation, AotRelocationKind, AotSymbol};
+use redblue::bytecode::jit::{
+    compile_chunk, load_aot_chunk, AotRelocation, AotRelocationKind, AotSymbol,
+};
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -142,6 +144,22 @@ fn aot_native_build_runs_integer_loop_and_matches_rb_run() {
 }
 
 #[test]
+fn aot_native_loaded_program_run_returns_ok_with_expected_output() {
+    let chunk = compile_source(loop_program()).expect("source should compile");
+    let native = compile_chunk(&chunk).expect("native compile should succeed");
+    assert!(
+        !native.machine_code().is_empty(),
+        "native-subset program must emit machine code"
+    );
+    let loaded = load_aot_chunk(&chunk, native.machine_code(), native.aot_relocations())
+        .expect("AOT machine code should load");
+    let output = loaded
+        .run(&[])
+        .expect("native run must return Ok rather than being masked by a VM replay");
+    assert_eq!(output.output, vec!["499500".to_string()]);
+}
+
+#[test]
 fn edge_aot_native_direct_call_inlined_matches_rb_run() {
     let dir = scratch_dir("call-loop");
     let source = "to add_one(x)\n\
@@ -170,6 +188,77 @@ fn edge_aot_native_float_loop_matches_rb_run() {
      say total\n";
     let ran = assert_parity(&dir, "float_loop", source, true);
     assert_eq!(stdout_of(&ran), "250.5\n");
+}
+
+#[test]
+fn edge_aot_native_recycles_dynamic_float_slots_in_a_loop() {
+    let dir = scratch_dir("float-recycle");
+    let source = "set total to 0.5\n\
+         set i to 0\n\
+         while i < 70000\n\
+             set total to total + 1.25\n\
+             set i to i + 1\n\
+         end\n\
+         say total\n";
+    let ran = assert_parity(&dir, "float_recycle", source, true);
+    assert_eq!(stdout_of(&ran), "87500.5\n");
+}
+
+#[test]
+fn edge_target_native_and_host_aliases_emit_identical_bytecode_payloads() {
+    let dir = scratch_dir("target-alias");
+    let program = loop_program();
+    let source = dir.join("alias.rbl");
+    fs::write(&source, program).expect("source should be writable");
+    let expected = compile_source(program)
+        .expect("source should compile")
+        .encode();
+    let mut payloads = Vec::new();
+    for alias in ["host", "native"] {
+        let out = dir.join(format!("{alias}.bin"));
+        let built = run_rb(&[
+            "build",
+            "--target",
+            alias,
+            source.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ]);
+        assert!(
+            built.status.success(),
+            "rb build --target {alias} failed: {}",
+            stderr_of(&built)
+        );
+        let build_text = stdout_of(&built);
+        assert!(
+            !build_text.contains("Codegen: aot-native"),
+            "`--target {alias}` must not opt into AOT without --native:\n{build_text}"
+        );
+        let bytes = fs::read(&out).expect("artifact should be readable");
+        let (payload_start, metadata_start, _) = trailer_ranges(&bytes);
+        let payload = &bytes[payload_start..metadata_start];
+        assert!(
+            !payload.starts_with(b"RBAOT001"),
+            "`--target {alias}` must not embed an AOT payload"
+        );
+        assert_eq!(
+            payload,
+            expected.as_slice(),
+            "`--target {alias}` must embed the plain bytecode payload"
+        );
+        payloads.push(payload.to_vec());
+        let ran = run_binary(&out);
+        assert!(
+            ran.status.success(),
+            "artifact built with --target {alias} failed: {}",
+            stderr_of(&ran)
+        );
+        assert_eq!(stdout_of(&ran), "499500\n");
+    }
+    assert_eq!(
+        payloads[0], payloads[1],
+        "--target host and --target native must emit the same payload"
+    );
 }
 
 #[test]

@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::bytecode;
-use crate::bytecode::jit::{AotRelocation, AotRelocationKind, AotSymbol};
+use crate::bytecode::jit::{
+    AotRelocation, AotRelocationKind, AotSymbol, JitError, NativeOutput, NativeProgram,
+};
 
 /// The magic that marks a native executable carrying an appended program.
 const EMBEDDED_MAGIC: &[u8; 8] = b"RBLDEXE1";
@@ -723,6 +725,61 @@ fn make_executable(_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What build-time AOT emission decided for a program.
+enum AotEmitDecision {
+    /// Emitted non-empty native machine code to embed in the artifact.
+    Emit(Box<NativeProgram>),
+    /// The program is outside the native subset; fall back to the bytecode VM.
+    Fallback,
+}
+
+/// Classifies the build-time emitter result.
+///
+/// Only unsupported-subset rejections are ordinary fallbacks. An invalid IR,
+/// resource cap, or executable-memory failure is a backend failure and must be
+/// reported to the caller rather than disguised as a working bytecode fallback.
+fn classify_aot_emit(
+    result: std::result::Result<NativeProgram, JitError>,
+) -> Result<AotEmitDecision, String> {
+    match result {
+        Ok(program) if !program.machine_code().is_empty() => {
+            Ok(AotEmitDecision::Emit(Box::new(program)))
+        }
+        Ok(_) => Ok(AotEmitDecision::Fallback),
+        Err(JitError::UnsupportedOpcode { .. })
+        | Err(JitError::UnsupportedOperation(_))
+        | Err(JitError::UnsupportedPlatform(_)) => Ok(AotEmitDecision::Fallback),
+        Err(error) => Err(format!(
+            "rb build --native could not emit native code: {error}"
+        )),
+    }
+}
+
+/// What an embedded AOT executable should do with a native run result.
+enum NativeRunOutcome {
+    /// Native execution produced output to write and a successful exit.
+    EmitOutput(NativeOutput),
+    /// A user runtime failure or guarded trap: replay on the bytecode VM so
+    /// the diagnostic, buffered output and exit status match `rb run`.
+    ReplayOnVm,
+    /// An internal loader/emitter failure that must be surfaced, not masked.
+    SurfaceError(String),
+}
+
+/// Classifies the result of `NativeProgram::run` inside an embedded AOT
+/// executable. Runtime failures and guarded traps replay on the VM for
+/// diagnostic parity; every other emitter/loader error is surfaced.
+fn classify_native_run(result: std::result::Result<NativeOutput, JitError>) -> NativeRunOutcome {
+    match result {
+        Ok(output) => NativeRunOutcome::EmitOutput(output),
+        Err(JitError::Runtime(_)) | Err(JitError::Trap(_)) => NativeRunOutcome::ReplayOnVm,
+        Err(error) => NativeRunOutcome::SurfaceError(format!(
+            "This Redblue executable cannot run its AOT native code \
+             (loader/emitter failure): {error}"
+        )),
+    }
+}
+
 /// Runs the program appended to this binary, if it carries one.
 ///
 /// Called before command dispatch: a `rb build --target <host>` executable is
@@ -803,15 +860,20 @@ pub fn run_embedded_program() -> Option<Result<(), String>> {
                     )))
                 }
             };
-        if let Ok(output) = program.run(&[]) {
-            for line in output.output {
-                crate::wasm::emit(&format!("{line}\n"));
+        match classify_native_run(program.run(&[])) {
+            NativeRunOutcome::EmitOutput(output) => {
+                for line in output.output {
+                    crate::wasm::emit(&format!("{line}\n"));
+                }
+                return Some(Ok(()));
             }
-            return Some(Ok(()));
+            // A genuine user runtime failure (including a resource limit or
+            // guarded recursion trap) is replayed on the bytecode VM so the
+            // built executable reports the exact same buffered output,
+            // diagnostic and exit status as `rb vm` / `rb run`.
+            NativeRunOutcome::ReplayOnVm => {}
+            NativeRunOutcome::SurfaceError(message) => return Some(Err(message)),
         }
-        // A native runtime failure is replayed on the bytecode VM so the
-        // built executable reports the exact same buffered output, diagnostic
-        // and exit status as `rb vm` / `rb run`.
         let mut vm = bytecode::vm::BytecodeVm::new_in(Path::new(&root));
         return Some(
             vm.run(&chunk)
@@ -909,8 +971,10 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| "bytecode".to_string())
     };
     let target = resolve_target(&target_spelling)?;
-    let native_aot_requested = matches!(target, BuildTarget::Host(_))
-        && (parsed.native || target_spelling.eq_ignore_ascii_case("native"));
+    // Only the explicit `--native` flag opts into build-time AOT machine code.
+    // `--target host` and its `--target native` alias name the same canonical
+    // host target and must produce the same bytecode-carrying executable.
+    let native_aot_requested = parsed.native && matches!(target, BuildTarget::Host(_));
     let source = parsed.source.ok_or_else(|| {
         "rb build needs a source file, as in `rb build main.rb`; the default target is bytecode \
          (.rbc), and `--target host` or `--native` builds a native executable"
@@ -941,8 +1005,8 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
     let mut native_relocations = 0usize;
     let mut artifact_payload = payload.clone();
     if native_aot_requested {
-        match bytecode::jit::compile_chunk(&chunk) {
-            Ok(program) if !program.machine_code().is_empty() => {
+        match classify_aot_emit(bytecode::jit::compile_chunk(&chunk))? {
+            AotEmitDecision::Emit(program) => {
                 let code = program.machine_code();
                 let relocations = program.aot_relocations();
                 artifact_payload = encode_aot_payload(&payload, code, relocations)?;
@@ -950,7 +1014,7 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
                 native_relocations = relocations.len();
                 codegen_line = Some("aot-native".to_string());
             }
-            _ => {
+            AotEmitDecision::Fallback => {
                 codegen_line = Some("bytecode-fallback".to_string());
             }
         }
@@ -1558,6 +1622,112 @@ mod tests {
             decode_aot_payload(&out_of_bounds).is_err(),
             "relocation outside machine code must be refused"
         );
+    }
+
+    #[test]
+    fn classify_aot_emit_falls_back_only_on_unsupported_subset_errors() {
+        let fallback_cases = [
+            JitError::UnsupportedOpcode {
+                offset: 4,
+                opcode: bytecode::Opcode::Nop,
+            },
+            JitError::UnsupportedOperation("unsupported operation".to_string()),
+            JitError::UnsupportedPlatform("no native backend".to_string()),
+        ];
+        for error in fallback_cases {
+            let label = error.label();
+            assert!(
+                matches!(classify_aot_emit(Err(error)), Ok(AotEmitDecision::Fallback)),
+                "{label} is a legitimate bytecode fallback"
+            );
+        }
+
+        let failure_cases = [
+            (JitError::InvalidIr("bad ir".to_string()), "invalid IR"),
+            (JitError::TooLarge("too large".to_string()), "too large"),
+            (JitError::Memory("mmap failed".to_string()), "mmap failed"),
+        ];
+        for (error, expected_message) in failure_cases {
+            let message = match classify_aot_emit(Err(error)) {
+                Err(message) => message,
+                Ok(_) => panic!("{expected_message} must not become a fallback"),
+            };
+            assert!(
+                message.contains("rb build --native could not emit native code"),
+                "{message}"
+            );
+            assert!(message.contains(expected_message), "{message}");
+        }
+    }
+
+    #[cfg(all(unix, target_arch = "x86_64"))]
+    #[test]
+    fn classify_aot_emit_emits_compiled_machine_code() {
+        let chunk = bytecode::compile_source("say 1\n").expect("source should compile");
+        match classify_aot_emit(bytecode::jit::compile_chunk(&chunk)) {
+            Ok(AotEmitDecision::Emit(program)) => {
+                assert!(!program.machine_code().is_empty());
+            }
+            Ok(AotEmitDecision::Fallback) => panic!("a simple say program is in the native subset"),
+            Err(error) => panic!("the host backend should emit native code: {error}"),
+        }
+    }
+
+    #[test]
+    fn classify_native_run_surfaces_loader_errors_and_replays_user_failures() {
+        use crate::bytecode::jit::TrapKind;
+
+        let output = NativeOutput {
+            value: crate::Value::Nothing(),
+            output: vec!["hello".to_string()],
+            stats: Default::default(),
+        };
+        match classify_native_run(Ok(output)) {
+            NativeRunOutcome::EmitOutput(output) => {
+                assert_eq!(output.output, vec!["hello".to_string()]);
+            }
+            _ => panic!("successful native run must emit its output"),
+        }
+
+        let runtime = JitError::Runtime(crate::Error::Runtime(
+            "division by zero".to_string(),
+            crate::error::Span::new(1, 1),
+        ));
+        assert!(
+            matches!(
+                classify_native_run(Err(runtime)),
+                NativeRunOutcome::ReplayOnVm
+            ),
+            "a user runtime failure must replay on the VM for diagnostic parity"
+        );
+
+        let trap = JitError::Trap(TrapKind::RecursionDepthLimit {
+            limit: 100,
+            called_as: "f".to_string(),
+            span: None,
+        });
+        assert!(
+            matches!(classify_native_run(Err(trap)), NativeRunOutcome::ReplayOnVm),
+            "a guarded recursion trap must replay on the VM"
+        );
+
+        for error in [
+            JitError::InvalidIr("bad ir".to_string()),
+            JitError::TooLarge("too large".to_string()),
+            JitError::Memory("mmap failed".to_string()),
+            JitError::UnsupportedPlatform("no backend".to_string()),
+            JitError::UnsupportedOperation("unsupported".to_string()),
+            JitError::OsrUnsupported("bad entry".to_string()),
+        ] {
+            let message = match classify_native_run(Err(error)) {
+                NativeRunOutcome::SurfaceError(message) => message,
+                _ => panic!("an internal loader/emitter failure must be surfaced"),
+            };
+            assert!(
+                message.contains("cannot run its AOT native code"),
+                "{message}"
+            );
+        }
     }
 
     #[cfg(unix)]
