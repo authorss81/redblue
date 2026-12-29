@@ -1064,9 +1064,13 @@ When executing any optimization phase, the agent must adhere to the following pr
     source line and caret) instead of the AOT artifact printing only the bare
     `--> line:col` position. Artifacts without the field keep the previous
     formatting fallback. This applies to every Host artifact (including plain
-    `rb build --target host`): the full source is intentionally embedded with
-    no size cap, disclosing source in the artifact and scaling artifact size
-    with source length in exchange for diagnostic parity.
+    `rb build --target host`): the full source is intentionally embedded,
+    disclosing source in the artifact and scaling artifact size with source
+    length in exchange for diagnostic parity. The embedded escaped source is
+    capped at 16 MiB (`MAX_EMBEDDED_SOURCE_BYTES`, rejected through the normal
+    `Result<_, String>` error path rather than a panic), and
+    `rb build --no-embed-source` omits it for distribution builds; `rb help`
+    documents both behaviours.
   * `scripts/bench_vs_rust.py` now compares four workloads across the default
     tiered bytecode/JIT engine (`rb run`), the tree-walker (`rb run
     --interpreter`), typed AOT (`rb build --native`), `rustc -O`, and `cc -O2`
@@ -1074,9 +1078,11 @@ When executing any optimization phase, the agent must adhere to the following pr
     requires the full stdout to equal `<expected>\n` exactly; build output must
     name the expected `Codegen: aot-native` or `Codegen: bytecode-fallback`;
     `--check` enforces a documented `>= 2.0×` (`SPEEDUP_GATE_MARGIN`) speedup
-    over `--interpreter` on gated loop/direct-call/recursive workloads, prints
-    explicit `GATE PASS` / `GATE SKIPPED` lines with measured ratios for exempt
-    workloads, and emits JSON/Markdown results for the registry.
+    over `--interpreter` on every workload except an explicit reviewed
+    `EXEMPT_GATE_REASONS` table with documented reasons (stale or empty
+    exemptions are rejected), prints explicit `GATE PASS` / `GATE SKIPPED`
+    lines with measured ratios and exemption reasons, and emits JSON/Markdown
+    results for the registry.
 * **Hardware**: AMD EPYC 7763 64-Core Processor (4 vCPU visible),
   Linux 7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`,
   `cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0`, release build
@@ -1096,18 +1102,21 @@ When executing any optimization phase, the agent must adhere to the following pr
   `list_sum_50k` remains on the bytecode/list-builtin fallback (`Codegen:
   bytecode-fallback`), so their slower default-engine/AOT timings are printed
   as explicit `GATE SKIPPED` lines with their measured ratios (0.59×, 0.03×)
-  rather than silently exempted. Both builds reported the expected codegen
+  and reviewed exemption reasons rather than silently exempted. Both builds
+  reported the expected codegen
   class (`aot-native` for the first three, `bytecode-fallback` for
   `list_sum_50k`) and every timed engine run produced full stdout exactly equal
   to the expected value plus newline (`499999500000\n`, `500000\n`, `46368\n`,
   `1249975000\n`).
-* **Semantic Invariant**: `phase_216_fast_path_integration_test` (6 tests)
+* **Semantic Invariant**: `phase_216_fast_path_integration_test` (12 tests)
   pins parity across default bytecode/JIT, `--interpreter`, and AOT artifacts
   for packages/modules/async, closures + `when` patterns + numeric lists,
   try/catch/finally + buffers, native loop/recursion, and full runtime-error
-  diagnostics including source path/line/caret; `build_target_test` (23),
+  diagnostics including source path/line/caret, plus legacy artifacts without
+  `source-text`, `--no-embed-source` builds, and CRLF/backslash/unicode
+  `source-text` round-trip parity; `build_target_test` (23),
   `phase_210_aot_native_test` (12), `phase_213_default_engine_test` (27), and
-  the library unit suite (`cargo test --lib`, 1135 passed) are green.
+  the library unit suite (`cargo test --lib`, 1138 passed) are green.
 * **Reproduction**:
   ```bash
   cargo build --release --bin rb

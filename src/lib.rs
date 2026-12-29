@@ -828,16 +828,24 @@ pub fn run_source_in_with_profile_engine(
             let chunk = bytecode::compile_program(&ast)?;
             // A program wholly inside the verified native subset runs in one
             // native image, including recursive helpers that have no loop for
-            // OSR to tier. Any unsupported construct, runtime failure or trap
-            // falls back to the tiered bytecode VM, which replays the program
-            // and owns its diagnostics and limits.
-            if let Ok(program) = bytecode::jit::compile_chunk(&chunk) {
-                if !program.machine_code().is_empty() {
-                    if let Ok(output) = program.run(&[]) {
-                        for line in output.output {
-                            crate::wasm::emit(&format!("{line}\n"));
+            // OSR to tier. The native image has no profile dispatch, so only
+            // the full profile may take it; a restricted profile goes straight
+            // to the bytecode VM that enforces its module refusals. The native
+            // subset is pure except for buffered `say` lines: it cannot call
+            // module builtins, and a runtime failure or trap discards the
+            // buffered output, so replaying the program through the tiered
+            // bytecode VM after a failed native attempt cannot duplicate an
+            // effect or emit a pre-trap line twice. The bytecode VM owns the
+            // output flush, diagnostics and limits.
+            if profile == stdlib::StdlibProfile::Full {
+                if let Ok(program) = bytecode::jit::compile_chunk(&chunk) {
+                    if !program.machine_code().is_empty() {
+                        if let Ok(output) = program.run(&[]) {
+                            for line in output.output {
+                                crate::wasm::emit(&format!("{line}\n"));
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
                     }
                 }
             }
@@ -2040,7 +2048,7 @@ fn print_help() {
     );
     println!("  rb compile <file> [-o out.rbc]  Compile to bytecode");
     println!(
-        "  rb build [--native] [--target <triple>] [-o <out>] <file>  Build a runnable artifact (default target: bytecode; `--native` / `--target host` builds a native executable)"
+        "  rb build [--native] [--no-embed-source] [--target <triple>] [-o <out>] <file>  Build a runnable artifact (default target: bytecode; `--native` / `--target host` builds a native executable; host artifacts embed source for diagnostics unless `--no-embed-source`)"
     );
     println!("  rb dis <file.rbc>  Disassemble bytecode");
     println!("  rb disasm <file.rb|file.rbc>  Annotated disassembly with labeled jumps");

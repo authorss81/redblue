@@ -33,6 +33,12 @@ const EMBEDDED_MAGIC: &[u8; 8] = b"RBLDEXE1";
 /// bytecode length, each with an empty payload.
 const EMBEDDED_TRAILER_MIN: u64 = 8 + 4 + 8;
 
+/// The most escaped source bytes a Host artifact may embed in its metadata
+/// trailer. The trailer length field is a `u32`, and an explicit cap rejects an
+/// oversized source with a clean error well before it can overflow that field
+/// or balloon the executable. `--no-embed-source` builds without the field.
+const MAX_EMBEDDED_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Magic prefixing an AOT native payload inside a `RBLDEXE1` trailer.
 const AOT_MAGIC: &[u8; 8] = b"RBAOT001";
 /// Fixed size of an AOT payload header: magic, chunk length, code length,
@@ -251,6 +257,7 @@ struct BuildArgs {
     target: Option<String>,
     target_flag: Option<String>,
     native: bool,
+    embed_source: bool,
 }
 
 fn parse_build_args(rest: &[String]) -> Result<BuildArgs, String> {
@@ -261,6 +268,7 @@ fn parse_build_args(rest: &[String]) -> Result<BuildArgs, String> {
         target: None,
         target_flag: None,
         native: false,
+        embed_source: true,
     };
     let mut index = 0;
     let mut options_done = false;
@@ -310,6 +318,14 @@ fn parse_build_args(rest: &[String]) -> Result<BuildArgs, String> {
                     return Err("rb build was given --native more than once".to_string());
                 }
                 parsed.native = true;
+                index += 1;
+                continue;
+            }
+            if argument == "--no-embed-source" {
+                if !parsed.embed_source {
+                    return Err("rb build was given --no-embed-source more than once".to_string());
+                }
+                parsed.embed_source = false;
                 index += 1;
                 continue;
             }
@@ -630,6 +646,27 @@ fn decode_aot_payload(bytes: &[u8]) -> Result<DecodedAotPayload<'_>, String> {
     })
 }
 
+fn embedded_trailer_lengths(metadata_len: usize, payload_len: usize) -> Result<(u32, u64), String> {
+    let payload_len = u64::try_from(payload_len)
+        .map_err(|_| "program payload is too large to embed in the artifact".to_string())?;
+    let metadata_len = u32::try_from(metadata_len).map_err(|_| {
+        "artifact metadata is too large to embed (program source exceeds the 4 GiB trailer limit)"
+            .to_string()
+    })?;
+    Ok((metadata_len, payload_len))
+}
+
+fn validate_embedded_source_len(escaped_len: usize) -> Result<(), String> {
+    if escaped_len > MAX_EMBEDDED_SOURCE_BYTES {
+        return Err(format!(
+            "program source is too large to embed in the artifact metadata ({escaped_len} escaped \
+             bytes exceeds the {MAX_EMBEDDED_SOURCE_BYTES} byte limit); pass --no-embed-source to \
+             build without embedded source diagnostics"
+        ));
+    }
+    Ok(())
+}
+
 /// Appends the program trailer to an executable image.
 ///
 /// The layout, read from the end of the file, is:
@@ -637,9 +674,8 @@ fn decode_aot_payload(bytes: &[u8]) -> Result<DecodedAotPayload<'_>, String> {
 /// ```text
 /// [ magic "RBLDEXE1" (8) ][ metadata len (u32 LE) ][ bytecode len (u64 LE) ][ metadata ][ bytecode ]
 /// ```
-fn append_embedded_trailer(base: &[u8], metadata: &str, payload: &[u8]) -> Vec<u8> {
-    let payload_len = u64::try_from(payload.len()).expect("program length fits u64");
-    let metadata_len = u32::try_from(metadata.len()).expect("metadata length fits u32");
+fn append_embedded_trailer(base: &[u8], metadata: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+    let (metadata_len, payload_len) = embedded_trailer_lengths(metadata.len(), payload.len())?;
     let mut artifact = Vec::with_capacity(base.len() + payload.len() + metadata.len() + 8 + 4 + 8);
     artifact.extend_from_slice(base);
     artifact.extend_from_slice(payload);
@@ -647,7 +683,7 @@ fn append_embedded_trailer(base: &[u8], metadata: &str, payload: &[u8]) -> Vec<u
     artifact.extend_from_slice(&payload_len.to_le_bytes());
     artifact.extend_from_slice(&metadata_len.to_le_bytes());
     artifact.extend_from_slice(EMBEDDED_MAGIC);
-    artifact
+    Ok(artifact)
 }
 
 /// The byte range of the appended program, if this image carries one.
@@ -697,11 +733,7 @@ fn encode_host_artifact(metadata: &str, payload: &[u8]) -> Result<Vec<u8>, Strin
             executable.display()
         )
     })?;
-    Ok(append_embedded_trailer(
-        strip_embedded_trailer(&image),
-        metadata,
-        payload,
-    ))
+    append_embedded_trailer(strip_embedded_trailer(&image), metadata, payload)
 }
 
 #[cfg(unix)]
@@ -1038,9 +1070,15 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
             // `--target host`) embeds the full escaped source so VM and AOT
             // runtime failures render the same source line and caret as
             // `rb run`. This discloses the source in the artifact and scales
-            // artifact size with source length; there is no cap. Bytecode
-            // artifacts cannot carry metadata, so they never scan the source.
-            metadata.push_str(&format!("source-text: {}\n", escape_metadata_value(&text)));
+            // artifact size with source length, so the embedded copy is capped
+            // and `--no-embed-source` opts out. Bytecode artifacts cannot
+            // carry metadata, so they never scan the source.
+            if parsed.embed_source {
+                validate_embedded_source_len(text.len())?;
+                let escaped_source = escape_metadata_value(&text);
+                validate_embedded_source_len(escaped_source.len())?;
+                metadata.push_str(&format!("source-text: {escaped_source}\n"));
+            }
             if let Some(codegen) = &codegen_line {
                 metadata.push_str(&format!("codegen: {codegen}\n"));
             }
@@ -1345,7 +1383,8 @@ mod tests {
     fn embedded_trailer_round_trips_and_keeps_the_executable_image() {
         let base = b"EXECUTABLE-BASE";
         let payload = b"\x01\x02\x03bytecode";
-        let artifact = append_embedded_trailer(base, "target: x", payload);
+        let artifact =
+            append_embedded_trailer(base, "target: x", payload).expect("trailer encodes");
         let range = embedded_payload_range(&artifact).expect("trailer must be found");
         assert_eq!(&artifact[range], payload);
         assert_eq!(strip_embedded_trailer(&artifact), &base[..]);
@@ -1354,7 +1393,8 @@ mod tests {
 
     #[test]
     fn edge_embedded_trailer_rejects_truncated_or_corrupted_tails() {
-        let artifact = append_embedded_trailer(b"BASE", "meta", b"payload");
+        let artifact =
+            append_embedded_trailer(b"BASE", "meta", b"payload").expect("trailer encodes");
         for cut in 1..=artifact.len() {
             let truncated = &artifact[..artifact.len() - cut];
             if let Some(range) = embedded_payload_range(truncated) {
@@ -1552,6 +1592,75 @@ mod tests {
 
         let repeated = parse_build_args(&args(&["--native", "--native", "main.rbl"]));
         assert!(repeated.is_err(), "repeated --native must be refused");
+    }
+
+    #[test]
+    fn edge_no_embed_source_flag_disables_source_embedding_and_rejects_repeats() {
+        let parsed = parse_build_args(&args(&[
+            "--target",
+            "host",
+            "--no-embed-source",
+            "main.rbl",
+        ]))
+        .expect("--no-embed-source must parse as a build flag");
+        assert!(
+            !parsed.embed_source,
+            "--no-embed-source must disable source embedding"
+        );
+        assert_eq!(parsed.source.as_deref(), Some("main.rbl"));
+
+        let default = parse_build_args(&args(&["main.rbl"])).expect("default flags parse");
+        assert!(
+            default.embed_source,
+            "Host artifacts must embed source by default"
+        );
+
+        let repeated = parse_build_args(&args(&[
+            "--no-embed-source",
+            "--no-embed-source",
+            "main.rbl",
+        ]));
+        assert!(
+            repeated.is_err(),
+            "repeated --no-embed-source must be refused"
+        );
+    }
+
+    #[test]
+    fn edge_source_text_metadata_round_trips_backslash_crlf_and_unicode() {
+        let source = "say \"naïve\\\\path 世界 🚀\"\r\nset café to 5\r\nsay café / 0\r\n";
+        let metadata = format!("source-text: {}\n", escape_metadata_value(source));
+        assert_eq!(
+            metadata_value(&metadata, "source-text").as_deref(),
+            Some(source),
+            "source-text with backslashes, CRLF and non-ASCII must round-trip byte-for-byte"
+        );
+        assert_eq!(
+            metadata.lines().count(),
+            1,
+            "escaped source control characters must not split metadata lines"
+        );
+    }
+
+    #[test]
+    fn edge_embedded_source_cap_rejects_oversized_source_and_metadata() {
+        assert!(validate_embedded_source_len(MAX_EMBEDDED_SOURCE_BYTES).is_ok());
+        let error = validate_embedded_source_len(MAX_EMBEDDED_SOURCE_BYTES + 1)
+            .expect_err("an oversized escaped source must be refused");
+        assert!(
+            error.contains("--no-embed-source"),
+            "the refusal must name the escape hatch: {error}"
+        );
+        assert!(embedded_trailer_lengths(u32::MAX as usize, 0).is_ok());
+        #[cfg(target_pointer_width = "64")]
+        {
+            let overflow = embedded_trailer_lengths(u32::MAX as usize + 1, 0)
+                .expect_err("metadata larger than u32 must return an error, not panic");
+            assert!(
+                overflow.contains("too large to embed"),
+                "unexpected metadata overflow error: {overflow}"
+            );
+        }
     }
 
     #[test]

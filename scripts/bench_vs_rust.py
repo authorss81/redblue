@@ -5,9 +5,10 @@ tree-walking fallback (`rb run --interpreter`), and typed AOT executables
 (`rb build --native`) against `rustc -O` and `cc -O2` baselines on the same
 machine. Measures median wall-clock of N runs, verifies that each timed run's
 full stdout equals `<expected>\\n` on every engine, optionally enforces the
-JIT/AOT speedup gate (at least 2.0x faster than `--interpreter` on gated
-workloads, with exempt workloads printed as explicit `GATE SKIPPED` lines), and
-prints a Markdown table for docs/PERFORMANCE_HISTORY.md plus JSON results.
+JIT/AOT speedup gate (at least 2.0x faster than `--interpreter` on every
+workload except an explicit reviewed exemption table with documented reasons,
+printed as `GATE SKIPPED` lines), and prints a Markdown table for
+docs/PERFORMANCE_HISTORY.md plus JSON results.
 """
 
 from __future__ import annotations
@@ -27,14 +28,31 @@ from pathlib import Path
 # A 1.0x cutoff accepts run-to-run noise as a speedup. Require a real margin.
 SPEEDUP_GATE_MARGIN = 2.0
 
+# Reviewed exemptions from the >= SPEEDUP_GATE_MARGIN speedup gate, keyed by
+# (benchmark name, engine). Every workload/engine pair NOT listed here MUST
+# clear the gate margin; each exemption must carry a documented reason. An
+# exemption is only honoured while the measured ratio is below the margin: a
+# workload that clears it prints GATE PASS and the stale exemption is ignored.
+# The script refuses unknown or empty entries, and prints every honoured
+# exemption as an explicit GATE SKIPPED line with its measured ratio and reason.
+EXEMPT_GATE_REASONS: dict[tuple[str, str], str] = {
+    ("list_sum_50k", "jit"): (
+        "bytecode/list-builtin fallback path (Codegen: bytecode-fallback); the "
+        "in-place push store fast path removes per-iteration copy-on-write churn "
+        "but the bytecode loop still trails --interpreter"
+    ),
+    ("list_sum_50k", "aot"): (
+        "bytecode/list-builtin fallback path (Codegen: bytecode-fallback), "
+        "not an AOT-native workload"
+    ),
+}
+
 
 BENCHMARKS: list[dict[str, object]] = [
     {
         "name": "tight_int_loop",
         "expected": "499999500000",
         "native": "aot",
-        "jit_fast": True,
-        "aot_fast": True,
         "rbl": """set total to 0
 set i to 0
 while i < 1000000
@@ -71,8 +89,6 @@ int main(void) {
         "name": "call_loop_500k",
         "expected": "500000",
         "native": "aot",
-        "jit_fast": True,
-        "aot_fast": True,
         "rbl": """to add_one(x)
     give back x + 1
 end
@@ -115,8 +131,6 @@ int main(void) {
         "name": "fib_24",
         "expected": "46368",
         "native": "aot",
-        "jit_fast": False,
-        "aot_fast": True,
         "rbl": """to fib(n)
     if n <= 1 then
         give back n
@@ -150,8 +164,6 @@ int main(void) {
         "name": "list_sum_50k",
         "expected": "1249975000",
         "native": "fallback",
-        "jit_fast": False,
-        "aot_fast": False,
         "rbl": """set items to []
 set i to 0
 while i < 50000
@@ -212,7 +224,12 @@ def measure(cmd: list[str], expected: str, runs: int) -> tuple[float, list[float
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rb", default="rb", help="Path to release rb binary")
-    ap.add_argument("--runs", type=int, default=5, help="Number of timed runs per benchmark")
+    ap.add_argument(
+        "--runs",
+        type=int,
+        default=5,
+        help="Number of timed runs per benchmark (must be >= 1)",
+    )
     ap.add_argument("--cc", default="cc", help="C compiler for the C baseline")
     ap.add_argument(
         "--no-c",
@@ -224,13 +241,15 @@ def main() -> int:
         action="store_true",
         help=(
             "Enforce full-stdout parity and the dynamic JIT / typed AOT speedup gate "
-            f"(>= {SPEEDUP_GATE_MARGIN:.1f}x faster than --interpreter on gated "
-            "workloads; exempt workloads print explicit GATE SKIPPED lines)"
+            f"(>= {SPEEDUP_GATE_MARGIN:.1f}x faster than --interpreter on every "
+            "workload except the reviewed exemption table with documented reasons)"
         ),
     )
     ap.add_argument("--md-out", default="", help="Optional Markdown report output path")
     ap.add_argument("--json-out", default="", help="Optional JSON report output path")
     args = ap.parse_args()
+    if args.runs < 1:
+        ap.error("--runs must be at least 1")
 
     rb_ver = subprocess.check_output([args.rb, "version"], text=True).strip()
     rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).strip()
@@ -246,6 +265,21 @@ def main() -> int:
         if cc_path
         else "skipped"
     )
+
+    benchmark_names = {str(bm["name"]) for bm in BENCHMARKS}
+    for (exempt_name, engine), reason in EXEMPT_GATE_REASONS.items():
+        if exempt_name not in benchmark_names:
+            raise SystemExit(
+                f"stale gate exemption for unknown benchmark {exempt_name!r} ({engine})"
+            )
+        if engine not in ("jit", "aot"):
+            raise SystemExit(
+                f"invalid gate exemption engine {engine!r} for benchmark {exempt_name!r}"
+            )
+        if not reason.strip():
+            raise SystemExit(
+                f"gate exemption for {exempt_name} {engine} needs a documented reason"
+            )
 
     results = []
     gate_passes: list[str] = []
@@ -305,39 +339,54 @@ def main() -> int:
             aot_vs_rb = aot_med / max(rb_med, 1e-6)
             aot_vs_rust = aot_med / max(rs_med, 1e-6)
             aot_vs_c = aot_med / max(c_med, 1e-6) if c_med > 0 else 0.0
-            if bm["jit_fast"]:
-                if jit_vs_interp < SPEEDUP_GATE_MARGIN:
-                    gate_failures.append(
-                        f"{name}: dynamic JIT speedup {jit_vs_interp:.3f}x is below the "
-                        f"{SPEEDUP_GATE_MARGIN:.1f}x gate margin "
-                        f"({rb_med:.4f}s vs {interp_med:.4f}s)"
-                    )
-                else:
-                    gate_passes.append(
-                        f"{name}: dynamic JIT {jit_vs_interp:.3f}x >= "
-                        f"{SPEEDUP_GATE_MARGIN:.1f}x"
-                    )
-            else:
+            jit_exemption = EXEMPT_GATE_REASONS.get((name, "jit"))
+            if jit_exemption is not None and jit_vs_interp < SPEEDUP_GATE_MARGIN:
+                # An exemption is honoured only below the margin; a workload
+                # that clears it takes the GATE PASS branch below and the stale
+                # exemption is ignored and named in the pass line.
                 gate_skips.append(
                     f"{name}: dynamic JIT {jit_vs_interp:.3f}x vs --interpreter "
-                    "(exempt workload; ratio measured but not gated)"
+                    f"(reviewed exemption, not gated: {jit_exemption})"
                 )
-            if bm["aot_fast"]:
-                if aot_vs_interp < SPEEDUP_GATE_MARGIN:
-                    gate_failures.append(
-                        f"{name}: typed AOT speedup {aot_vs_interp:.3f}x is below the "
-                        f"{SPEEDUP_GATE_MARGIN:.1f}x gate margin "
-                        f"({aot_med:.4f}s vs {interp_med:.4f}s)"
-                    )
-                else:
-                    gate_passes.append(
-                        f"{name}: typed AOT {aot_vs_interp:.3f}x >= "
-                        f"{SPEEDUP_GATE_MARGIN:.1f}x"
-                    )
+            elif jit_vs_interp < SPEEDUP_GATE_MARGIN:
+                gate_failures.append(
+                    f"{name}: dynamic JIT speedup {jit_vs_interp:.3f}x is below the "
+                    f"{SPEEDUP_GATE_MARGIN:.1f}x gate margin "
+                    f"({rb_med:.4f}s vs {interp_med:.4f}s)"
+                )
+            elif jit_exemption is not None:
+                gate_passes.append(
+                    f"{name}: dynamic JIT {jit_vs_interp:.3f}x >= "
+                    f"{SPEEDUP_GATE_MARGIN:.1f}x (stale exemption ignored: "
+                    f"{jit_exemption})"
+                )
             else:
+                gate_passes.append(
+                    f"{name}: dynamic JIT {jit_vs_interp:.3f}x >= "
+                    f"{SPEEDUP_GATE_MARGIN:.1f}x"
+                )
+            aot_exemption = EXEMPT_GATE_REASONS.get((name, "aot"))
+            if aot_exemption is not None and aot_vs_interp < SPEEDUP_GATE_MARGIN:
                 gate_skips.append(
                     f"{name}: typed AOT {aot_vs_interp:.3f}x vs --interpreter "
-                    "(exempt workload; ratio measured but not gated)"
+                    f"(reviewed exemption, not gated: {aot_exemption})"
+                )
+            elif aot_vs_interp < SPEEDUP_GATE_MARGIN:
+                gate_failures.append(
+                    f"{name}: typed AOT speedup {aot_vs_interp:.3f}x is below the "
+                    f"{SPEEDUP_GATE_MARGIN:.1f}x gate margin "
+                    f"({aot_med:.4f}s vs {interp_med:.4f}s)"
+                )
+            elif aot_exemption is not None:
+                gate_passes.append(
+                    f"{name}: typed AOT {aot_vs_interp:.3f}x >= "
+                    f"{SPEEDUP_GATE_MARGIN:.1f}x (stale exemption ignored: "
+                    f"{aot_exemption})"
+                )
+            else:
+                gate_passes.append(
+                    f"{name}: typed AOT {aot_vs_interp:.3f}x >= "
+                    f"{SPEEDUP_GATE_MARGIN:.1f}x"
                 )
             results.append(
                 {
@@ -391,6 +440,10 @@ def main() -> int:
                     "cc": cc_ver,
                     "check": bool(args.check),
                     "speedup_gate_margin": SPEEDUP_GATE_MARGIN,
+                    "gate_exemptions": [
+                        {"workload": name, "engine": engine, "reason": reason}
+                        for (name, engine), reason in EXEMPT_GATE_REASONS.items()
+                    ],
                     "gate_passes": gate_passes,
                     "gate_skips": gate_skips,
                     "gate_failures": gate_failures,

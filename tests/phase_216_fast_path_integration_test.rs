@@ -40,6 +40,75 @@ fn stderr_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// Returns `(payload_start, metadata_start, metadata_end)` for a built native
+/// artifact whose `RBLDEXE1` trailer is intact.
+fn trailer_ranges(bytes: &[u8]) -> (usize, usize, usize) {
+    let total = bytes.len();
+    assert_eq!(
+        &bytes[total - 8..],
+        b"RBLDEXE1",
+        "artifact must carry an appended program trailer"
+    );
+    let metadata_len = u32::from_le_bytes(
+        bytes[total - 12..total - 8]
+            .try_into()
+            .expect("metadata length"),
+    ) as usize;
+    let payload_len = u64::from_le_bytes(
+        bytes[total - 20..total - 12]
+            .try_into()
+            .expect("payload length"),
+    ) as usize;
+    let metadata_end = total - 20;
+    let metadata_start = metadata_end
+        .checked_sub(metadata_len)
+        .expect("metadata start should be inside the artifact");
+    let payload_start = metadata_start
+        .checked_sub(payload_len)
+        .expect("payload start should be inside the artifact");
+    (payload_start, metadata_start, metadata_end)
+}
+
+fn trailer_metadata(artifact: &Path) -> String {
+    let bytes = fs::read(artifact).expect("artifact should be readable");
+    let (_, metadata_start, metadata_end) = trailer_ranges(&bytes);
+    String::from_utf8(bytes[metadata_start..metadata_end].to_vec())
+        .expect("artifact metadata should be utf-8")
+}
+
+/// Rewrites an artifact's trailer without any metadata line starting with
+/// `prefix`, simulating an artifact produced before that field existed.
+fn strip_metadata_field(artifact: &Path, prefix: &str) {
+    let bytes = fs::read(artifact).expect("artifact should be readable");
+    let (payload_start, metadata_start, metadata_end) = trailer_ranges(&bytes);
+    let payload = &bytes[payload_start..metadata_start];
+    let metadata = std::str::from_utf8(&bytes[metadata_start..metadata_end])
+        .expect("metadata should be utf-8");
+    let mut stripped = String::new();
+    let mut removed = false;
+    for line in metadata.lines() {
+        if line.starts_with(prefix) {
+            removed = true;
+        } else {
+            stripped.push_str(line);
+            stripped.push('\n');
+        }
+    }
+    assert!(
+        removed,
+        "metadata did not contain a {prefix:?} line: {metadata}"
+    );
+
+    let mut rewritten = Vec::new();
+    rewritten.extend_from_slice(&bytes[..payload_start]);
+    rewritten.extend_from_slice(payload);
+    rewritten.extend_from_slice(stripped.as_bytes());
+    rewritten.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+    rewritten.extend_from_slice(&(stripped.len() as u32).to_le_bytes());
+    rewritten.extend_from_slice(b"RBLDEXE1");
+    fs::write(artifact, &rewritten).expect("rewritten artifact should be writable");
+}
+
 fn build_native(dir: &Path, name: &str, source_text: &str) -> (PathBuf, PathBuf, Output) {
     let source = dir.join(format!("{name}.rbl"));
     fs::write(&source, source_text).expect("source should be writable");
@@ -55,6 +124,140 @@ fn build_native(dir: &Path, name: &str, source_text: &str) -> (PathBuf, PathBuf,
         ],
     );
     (source, out, built)
+}
+
+#[test]
+fn edge_legacy_artifact_without_source_text_keeps_old_error_formatting() {
+    let dir = scratch_dir("legacy-no-source-text");
+    let source_text = "say \"before\"\nset bad to 1 / 0\nsay bad\n";
+    let (source, out, built) = build_native(&dir, "legacy_fault", source_text);
+    assert!(
+        built.status.success(),
+        "rb build --native failed: {}",
+        stderr_of(&built)
+    );
+    let reference = run_rb_in(&dir, &["run", source.to_str().unwrap()]);
+    assert!(!reference.status.success());
+    assert!(
+        stderr_of(&reference).contains(source.to_str().unwrap()),
+        "rb run must render the source path: {}",
+        stderr_of(&reference)
+    );
+
+    strip_metadata_field(&out, "source-text: ");
+    let legacy = run_binary_in(&dir, &out);
+    assert!(
+        !legacy.status.success(),
+        "a legacy artifact must still fail on division by zero"
+    );
+    assert_eq!(legacy.status.code(), reference.status.code());
+    assert_eq!(stdout_of(&legacy), stdout_of(&reference));
+    let stderr = stderr_of(&legacy);
+    assert!(
+        stderr.contains("RuntimeError: "),
+        "legacy formatting must keep the runtime label: {stderr}"
+    );
+    assert!(
+        stderr.contains("  --> 2:"),
+        "legacy formatting must keep the bare line:column position: {stderr}"
+    );
+    assert!(
+        !stderr.contains(source.to_str().unwrap()),
+        "legacy formatting must not name the source path: {stderr}"
+    );
+    assert!(
+        !stderr.contains("1 / 0"),
+        "legacy formatting must not render the source line: {stderr}"
+    );
+}
+
+#[test]
+fn edge_build_no_embed_source_omits_source_text_and_uses_legacy_diagnostics() {
+    let dir = scratch_dir("no-embed-source");
+    let source_text = "say \"before\"\nset bad to 1 / 0\nsay bad\n";
+    let source = dir.join("no_embed.rbl");
+    fs::write(&source, source_text).expect("source should be writable");
+    let out = dir.join("no_embed.bin");
+    let built = run_rb_in(
+        &dir,
+        &[
+            "build",
+            "--target",
+            "host",
+            "--no-embed-source",
+            source.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        built.status.success(),
+        "rb build --target host --no-embed-source failed: {}",
+        stderr_of(&built)
+    );
+    let metadata = trailer_metadata(&out);
+    assert!(
+        !metadata
+            .lines()
+            .any(|line| line.starts_with("source-text: ")),
+        "--no-embed-source must omit the source-text metadata field: {metadata}"
+    );
+
+    let reference = run_rb_in(&dir, &["run", source.to_str().unwrap()]);
+    let ran = run_binary_in(&dir, &out);
+    assert!(!ran.status.success(), "the artifact must fail on 1 / 0");
+    assert_eq!(ran.status.code(), reference.status.code());
+    assert_eq!(ran.stdout, reference.stdout);
+    let stderr = stderr_of(&ran);
+    assert!(stderr.contains("  --> 2:"), "{stderr}");
+    assert!(
+        !stderr.contains(source.to_str().unwrap()),
+        "--no-embed-source artifacts must use the legacy diagnostic: {stderr}"
+    );
+}
+
+#[test]
+fn edge_source_text_with_backslash_crlf_and_unicode_round_trips_in_artifact_diagnostics() {
+    let dir = scratch_dir("source-text-escape-unicode");
+    let source_text =
+        "say \"before\"\r\nsay \"naïve\\\\path 世界\"\r\nset café to 5\r\nsay café / 0\r\n";
+    let (source, out, built) = build_native(&dir, "escape_unicode", source_text);
+    assert!(
+        built.status.success(),
+        "rb build --native failed for CRLF/backslash/unicode source: {}",
+        stderr_of(&built)
+    );
+    let reference = run_rb_in(&dir, &["run", source.to_str().unwrap()]);
+    let ran = run_binary_in(&dir, &out);
+    assert!(
+        !ran.status.success(),
+        "division by zero must fail on both engines"
+    );
+    assert_eq!(
+        ran.status.code(),
+        reference.status.code(),
+        "exit status must match rb run"
+    );
+    assert_eq!(ran.stdout, reference.stdout, "stdout must match rb run");
+    assert_eq!(
+        ran.stderr, reference.stderr,
+        "source-text with backslash, CRLF and non-ASCII must round-trip byte-identically:\nartifact: {}\nrb run: {}",
+        stderr_of(&ran),
+        stderr_of(&reference)
+    );
+    let diagnostic = stderr_of(&ran);
+    assert!(
+        diagnostic.contains("RuntimeError: "),
+        "runtime label missing: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains(source.to_str().unwrap()),
+        "artifact diagnostic must render the original source path: {diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("café"),
+        "rendered source line must retain the non-ASCII identifier: {diagnostic}"
+    );
 }
 
 #[test]
@@ -437,4 +640,99 @@ fn edge_negative_and_nested_non_finite_literals_are_refused_on_default_engine() 
         "unexpected diagnostic: {}",
         stderr_of(&ran)
     );
+}
+
+#[test]
+fn edge_native_trap_partway_emits_pre_trap_output_once_and_matches_interpreter() {
+    let dir = scratch_dir("native-trap-once");
+    let source_text = "say \"before\"\nset x to 1 / 0\nsay \"after\"\n";
+    let source = dir.join("native_trap.rbl");
+    fs::write(&source, source_text).expect("source should be writable");
+    let chunk = redblue::compile_source(source_text).expect("source should compile");
+    let native = redblue::bytecode::jit::compile_chunk(&chunk)
+        .expect("division-by-zero program must fit the verified native subset");
+    assert!(
+        !native.machine_code().is_empty(),
+        "the native whole-program path must actually emit machine code for this test"
+    );
+    let default = run_rb_in(&dir, &["run", source.to_str().unwrap()]);
+    let interpreter = run_rb_in(&dir, &["run", "--interpreter", source.to_str().unwrap()]);
+    assert!(
+        !default.status.success() && !interpreter.status.success(),
+        "the trapping program must fail on both engines"
+    );
+    assert_eq!(
+        stdout_of(&default),
+        "before\n",
+        "the pre-trap line must be emitted exactly once after native replay"
+    );
+    assert_eq!(
+        default.stdout, interpreter.stdout,
+        "default engine stdout must match the interpreter"
+    );
+    assert_eq!(
+        default.stderr, interpreter.stderr,
+        "default engine diagnostic must match the interpreter"
+    );
+    assert_eq!(
+        default.status.code(),
+        interpreter.status.code(),
+        "default engine exit status must match the interpreter"
+    );
+    assert!(
+        stderr_of(&default).contains("RuntimeError: Division by zero"),
+        "unexpected diagnostic: {}",
+        stderr_of(&default)
+    );
+}
+
+#[test]
+fn edge_push_fast_path_is_bound_and_runs_under_every_stdlib_profile() {
+    for profile in [
+        redblue::stdlib::StdlibProfile::Core,
+        redblue::stdlib::StdlibProfile::Full,
+    ] {
+        assert_eq!(
+            redblue::stdlib::builtin_module("push"),
+            None,
+            "push must remain a flat builtin with no profile-gated module"
+        );
+        let bound = redblue::stdlib::builtins_for(profile)
+            .get("push")
+            .cloned()
+            .expect("every stdlib profile must bind push");
+        assert!(
+            matches!(
+                bound.kind(),
+                redblue::ValueKind::Builtin(name) if name.as_str() == "push"
+            ),
+            "profile {} did not bind push to the push builtin",
+            profile.name()
+        );
+        let source = "set xs to []\n\
+                      set i to 0\n\
+                      while i < 25\n\
+                          set xs to push(xs, i)\n\
+                          set i to i + 1\n\
+                      end\n\
+                      [length(xs), xs[0], xs[24]]\n";
+        let chunk = redblue::compile_source(source).expect("push loop should compile");
+        let mut vm =
+            redblue::bytecode::vm::BytecodeVm::new_in_with_profile(Path::new("."), profile);
+        let value = vm
+            .run(&chunk)
+            .expect("push loop fast path must run under every profile");
+        assert_eq!(
+            value.to_string(),
+            "[25, 0, 24]",
+            "profile {} push loop produced the wrong list",
+            profile.name()
+        );
+        assert_eq!(
+            vm.fast_push_stores(),
+            25,
+            "profile {} must take the in-place push store fast path on every iteration",
+            profile.name()
+        );
+    }
 }
