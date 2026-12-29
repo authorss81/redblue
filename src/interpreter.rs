@@ -6629,7 +6629,9 @@ impl Vm {
                 let Some(function) = function else {
                     let message = match &bound {
                         Some(value) => crate::fiber::spawn_syntax_requires_function(Some(value)),
-                        None => format!("spawn requires a function, but '{qualified}' is not declared"),
+                        None => {
+                            format!("spawn requires a function, but '{qualified}' is not declared")
+                        }
                     };
                     return Err(Error::Runtime(message, self.span()));
                 };
@@ -6657,10 +6659,7 @@ impl Vm {
             ));
         };
         if program.is_finished(id) {
-            return Err(Error::Runtime(
-                crate::fiber::await_finished(),
-                self.span(),
-            ));
+            return Err(Error::Runtime(crate::fiber::await_finished(), self.span()));
         }
         loop {
             let value = self.resume_fiber(vec![task.clone()])?;

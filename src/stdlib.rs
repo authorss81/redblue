@@ -2843,6 +2843,10 @@ pub const ASYNC_DECLARE: &str = "\u{0}async_declare";
 /// and the target function value.
 pub const SPAWN_CALL: &str = "\u{0}spawn_call";
 
+/// The internal call a compiled `spawn receiver.method(...)` emits with the
+/// call's arguments followed by the receiver and method names.
+pub const SPAWN_METHOD_CALL: &str = "\u{0}spawn_method_call";
+
 /// The internal call a compiled `await <task>` emits with the task handle.
 pub const AWAIT_TASK: &str = "\u{0}await_task";
 

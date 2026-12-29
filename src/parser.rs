@@ -3150,8 +3150,8 @@ impl Parser {
 
     /// Parses `async to name(...) ... end` into [`Statement::AsyncFunction`].
     fn parse_async_function(&mut self) -> Result<Option<Statement>> {
-        self.advance(); // consume 'async'
         let span = self.span();
+        self.advance(); // consume 'async'
         self.advance(); // consume 'to'
         let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
         Ok(Some(Statement::AsyncFunction {
@@ -5044,9 +5044,10 @@ impl Parser {
     /// Whether the cursor is the contextual `await <task>` prefix.
     ///
     /// `await` remains an ordinary identifier: a call `await(x)`, an index
-    /// `await[0]`, a property `await.x` or arithmetic `await - 1` are left to
-    /// the ordinary expression parser. Only a same-line operand makes the
-    /// prefix, mirroring how `at` and `receive from` are recognised.
+    /// `await[0]` or `await at 0`, a property `await.x` or arithmetic
+    /// `await - 1` are left to the ordinary expression parser. Only a same-line
+    /// operand that is not itself a worded `at` index makes the prefix,
+    /// mirroring how `at` and `receive from` are recognised.
     fn await_expression_ahead(&self) -> bool {
         if !self.is_word_ahead(0, "await") {
             return false;
@@ -5062,6 +5063,7 @@ impl Parser {
                         kind,
                         TokenKind::LeftParen | TokenKind::LeftBracket | TokenKind::Minus
                     )
+                    && !self.at_index_ahead_at(1)
             }
             None => false,
         }
@@ -5069,8 +5071,10 @@ impl Parser {
 
     /// Whether the cursor is the contextual `spawn <call>` prefix.
     ///
-    /// Like `await`, `spawn` is still an ordinary identifier unless the next
-    /// token on the same line begins the call shape it prefixes.
+    /// Like `await`, `spawn` is still an ordinary identifier unless the same
+    /// line continues with an actual call shape — `name(...)` or
+    /// `receiver.method(...)`. A worded index such as `spawn at 0` remains an
+    /// ordinary expression on the variable `spawn`.
     fn spawn_expression_ahead(&self) -> bool {
         if !self.is_word_ahead(0, "spawn") {
             return false;
@@ -5078,17 +5082,23 @@ impl Parser {
         let Some(first) = self.current() else {
             return false;
         };
-        match self.tokens.get(self.pos + 1) {
-            Some(Token { kind, line, .. }) => {
-                *line == first.line
-                    && Self::kind_starts_operand(kind)
-                    && !matches!(
-                        kind,
-                        TokenKind::LeftParen | TokenKind::LeftBracket | TokenKind::Minus
-                    )
-            }
-            None => false,
+        let Some(Token {
+            kind: TokenKind::Identifier(_),
+            line,
+            ..
+        }) = self.tokens.get(self.pos + 1)
+        else {
+            return false;
+        };
+        if *line != first.line || self.at_index_ahead_at(1) {
+            return false;
         }
+        if self.current_at(2) == Some(&TokenKind::LeftParen) {
+            return true;
+        }
+        matches!(self.current_at(2), Some(TokenKind::Dot))
+            && matches!(self.current_at(3), Some(TokenKind::Identifier(_)))
+            && self.current_at(4) == Some(&TokenKind::LeftParen)
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
@@ -5114,9 +5124,7 @@ impl Parser {
                         expr: Box::new(expr),
                     });
                 }
-                TokenKind::Identifier(word)
-                    if word == "await" && self.await_expression_ahead() =>
-                {
+                TokenKind::Identifier(word) if word == "await" && self.await_expression_ahead() => {
                     self.advance(); // consume 'await'
                     self.enter_nesting()?;
                     let task = self.parse_unary()?;
@@ -5125,15 +5133,20 @@ impl Parser {
                         task: Box::new(task),
                     });
                 }
-                TokenKind::Identifier(word)
-                    if word == "spawn" && self.spawn_expression_ahead() =>
-                {
+                TokenKind::Identifier(word) if word == "spawn" && self.spawn_expression_ahead() => {
                     let span = token.span();
                     self.advance(); // consume 'spawn'
                     self.enter_nesting()?;
                     let call = self.parse_postfix()?;
                     self.leave_nesting(1);
-                    if !matches!(call, Expr::Call { .. } | Expr::MethodCall { .. }) {
+                    let valid_target = match &call {
+                        Expr::Call { .. } => true,
+                        Expr::MethodCall { receiver, .. } => {
+                            matches!(receiver.as_ref(), Expr::Variable(..))
+                        }
+                        _ => false,
+                    };
+                    if !valid_target {
                         return Err(Error::Parser(
                             "`spawn` must be followed by a function call, as in spawn worker(1)"
                                 .to_string(),
@@ -5171,14 +5184,18 @@ impl Parser {
     /// end of one line and an expression on the next is two statements, and
     /// joining them would silently move the expression into this one.
     fn at_index_ahead(&self) -> bool {
-        if !self.is_word_ahead(0, "at") {
+        self.at_index_ahead_at(0)
+    }
+
+    /// Whether `offset` tokens ahead begins a worded `at <operand>` index.
+    fn at_index_ahead_at(&self, offset: usize) -> bool {
+        if !self.is_word_ahead(offset, "at") {
             return false;
         }
-        let Some(first) = self.current() else {
+        let Some(first) = self.tokens.get(self.pos + offset) else {
             return false;
         };
-        let operand = self.tokens.get(self.pos + 1);
-        match operand {
+        match self.tokens.get(self.pos + offset + 1) {
             Some(Token { kind, line, .. }) => {
                 *line == first.line && Self::kind_starts_operand(kind)
             }

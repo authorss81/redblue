@@ -55,9 +55,7 @@ fn expression_precedence(expr: &Expr) -> u8 {
         // `expect … to be …` parses as a whole expression, so nothing may bind
         // into it and anything it holds must be parenthesised around it.
         Expr::Expect { .. } => 0,
-        Expr::ChannelReceive { .. } | Expr::Spawn { .. } | Expr::Await { .. } => {
-            PRECEDENCE_UNARY
-        }
+        Expr::ChannelReceive { .. } | Expr::Spawn { .. } | Expr::Await { .. } => PRECEDENCE_UNARY,
         _ => PRECEDENCE_PRIMARY,
     }
 }

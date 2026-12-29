@@ -180,3 +180,85 @@ say length(alias)
 "#;
     assert_eq!(both_output(source), vec!["200", "0"]);
 }
+
+#[test]
+fn edge_async_task_preserves_argument_order_and_arithmetic() {
+    let source = r#"
+async to subtract_async(a, b)
+    give back a - b
+end
+set task to spawn subtract_async(10, 3)
+say await task
+"#;
+    assert_eq!(both_output(source), vec!["7"]);
+}
+
+#[test]
+fn edge_channel_capacity_of_one_accepts_a_single_message() {
+    let source = r#"
+set c to new channel(1)
+send "only" to c
+say receive from c
+"#;
+    assert_eq!(both_output(source), vec!["only"]);
+}
+
+#[test]
+fn edge_await_nothing_is_refused() {
+    let message = both_error("say await nothing\n");
+    assert!(
+        message.contains("await requires a task handle"),
+        "awaiting nothing must name the task-handle requirement, got: {message}"
+    );
+}
+
+#[test]
+fn edge_in_place_append_starts_from_existing_items() {
+    let source = r#"
+set xs to [1, 2]
+append("xs", 3)
+say length(xs)
+"#;
+    assert_eq!(both_output(source), vec!["3"]);
+}
+
+#[test]
+fn edge_spawn_and_await_words_still_index_with_at() {
+    let source = r#"
+set spawn to [10, 20]
+say spawn at 0
+set await to [30, 40]
+say await at 1
+"#;
+    assert_eq!(both_output(source), vec!["10", "40"]);
+}
+
+#[test]
+fn module_qualified_spawn_runs_on_both_engines() {
+    let source = r#"
+module Worker
+    to twice(x)
+        give back x * 2
+    end
+    export twice
+end
+set task to spawn Worker.twice(21)
+say await task
+"#;
+    assert_eq!(both_output(source), vec!["42"]);
+}
+
+#[test]
+fn edge_async_function_passed_to_map_returns_task_handles() {
+    let source = r#"
+async to double_async(x)
+    give back x * 2
+end
+set tasks to map([1, 2], double_async)
+set first to tasks at 0
+set second to tasks at 1
+say await first
+say await second
+"#;
+    assert_eq!(both_output(source), vec!["2", "4"]);
+}

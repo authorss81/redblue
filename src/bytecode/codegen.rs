@@ -1415,10 +1415,31 @@ impl Compiler {
                     let spawn = self.text(crate::stdlib::SPAWN_CALL);
                     emit(code, Opcode::Call, spawn, (args.len() + 1) as u32, line);
                 }
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                } => {
+                    let Expr::Variable(receiver_name, _) = receiver.as_ref() else {
+                        return Err(Error::Parser(
+                            "spawn requires a named function call".to_string(),
+                            Span::new(line as usize, 1),
+                        ));
+                    };
+                    for arg in args {
+                        self.expr(arg, code, blocks, depth, line)?;
+                    }
+                    let receiver = self.text(receiver_name);
+                    emit(code, Opcode::PushConst, receiver, 0, line);
+                    let method = self.text(method);
+                    emit(code, Opcode::PushConst, method, 0, line);
+                    let spawn = self.text(crate::stdlib::SPAWN_METHOD_CALL);
+                    emit(code, Opcode::Call, spawn, (args.len() + 2) as u32, line);
+                }
                 _ => {
                     return Err(Error::Parser(
                         "spawn must be followed by a named function call".to_string(),
-                        Span::unknown(),
+                        Span::new(line as usize, 1),
                     ))
                 }
             },
