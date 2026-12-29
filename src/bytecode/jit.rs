@@ -1084,9 +1084,7 @@ pub fn compile_chunk_with_backend(
         .main
         .code
         .iter()
-        .map(|instruction| {
-            Span::new(instruction.line as usize, instruction.column as usize)
-        })
+        .map(|instruction| Span::new(instruction.line as usize, instruction.column as usize))
         .collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
@@ -1135,9 +1133,7 @@ pub fn load_aot_chunk(
         .main
         .code
         .iter()
-        .map(|instruction| {
-            Span::new(instruction.line as usize, instruction.column as usize)
-        })
+        .map(|instruction| Span::new(instruction.line as usize, instruction.column as usize))
         .collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
@@ -1795,7 +1791,14 @@ fn inline_callee_body(
             IrOp::Const(index) => {
                 let result = original?;
                 let mapped = emit.value_for(result, returned, site);
-                emit.push(&mut out, site, line, column, Some(mapped), IrOp::Const(*index));
+                emit.push(
+                    &mut out,
+                    site,
+                    line,
+                    column,
+                    Some(mapped),
+                    IrOp::Const(*index),
+                );
                 map.insert(result, mapped);
                 return_position = (line, column);
             }
@@ -2005,9 +2008,7 @@ pub fn compile_block_with_backend(
     let mut spans: Vec<Span> = block
         .code
         .iter()
-        .map(|instruction| {
-            Span::new(instruction.line as usize, instruction.column as usize)
-        })
+        .map(|instruction| Span::new(instruction.line as usize, instruction.column as usize))
         .collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(

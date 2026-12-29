@@ -388,7 +388,11 @@ impl Compiler {
             positions[index] = rewritten.len() as u32;
             for key in &drops[index] {
                 let line = if index == 0 { 0 } else { code[index - 1].line };
-                let column = if index == 0 { 0 } else { code[index - 1].column };
+                let column = if index == 0 {
+                    0
+                } else {
+                    code[index - 1].column
+                };
                 rewritten.push(Instruction {
                     opcode: Opcode::Drop,
                     arg: *key,
@@ -631,7 +635,14 @@ impl Compiler {
                 value,
             } => {
                 let object = self.text(object_name);
-                emit(code, Opcode::Load, object, SET_PROPERTY_RECEIVER_LOAD, line, column);
+                emit(
+                    code,
+                    Opcode::Load,
+                    object,
+                    SET_PROPERTY_RECEIVER_LOAD,
+                    line,
+                    column,
+                );
                 self.expr(value, code, blocks, depth, line, column)?;
                 let target = self.text(&format!("{object_name}.{property}"));
                 emit(code, Opcode::SetProperty, target, 0, line, column);
@@ -846,8 +857,22 @@ impl Compiler {
                 // condition is reported where it was written.
                 let condition_line = condition_span.line as u32;
                 let condition_column = condition_span.column as u32;
-                self.expr(condition, code, blocks, depth, condition_line, condition_column)?;
-                emit(code, Opcode::JumpIfFalse, top, 0, condition_line, condition_column);
+                self.expr(
+                    condition,
+                    code,
+                    blocks,
+                    depth,
+                    condition_line,
+                    condition_column,
+                )?;
+                emit(
+                    code,
+                    Opcode::JumpIfFalse,
+                    top,
+                    0,
+                    condition_line,
+                    condition_column,
+                );
             }
             Statement::Break => emit(code, Opcode::Break, 0, 0, line, column),
             Statement::Skip => emit(code, Opcode::Skip, 0, 0, line, column),
@@ -889,7 +914,14 @@ impl Compiler {
                     depth,
                     blocks,
                 )?;
-                emit(code, Opcode::DefFunction, block, params.len() as u32, line, column);
+                emit(
+                    code,
+                    Opcode::DefFunction,
+                    block,
+                    params.len() as u32,
+                    line,
+                    column,
+                );
                 let stored = self.text(name);
                 emit(code, Opcode::Store, stored, 0, line, column);
                 // The decoration is a call rather than a field on the block, so
@@ -939,7 +971,14 @@ impl Compiler {
                     depth,
                     blocks,
                 )?;
-                emit(code, Opcode::DefFunction, block, params.len() as u32, line, column);
+                emit(
+                    code,
+                    Opcode::DefFunction,
+                    block,
+                    params.len() as u32,
+                    line,
+                    column,
+                );
                 let stored = self.text(name);
                 emit(code, Opcode::Store, stored, 0, line, column);
                 if let Some(capacity) = cache {
@@ -985,7 +1024,14 @@ impl Compiler {
                     depth,
                     blocks,
                 )?;
-                emit(code, Opcode::DefMethod, block, params.len() as u32, line, column);
+                emit(
+                    code,
+                    Opcode::DefMethod,
+                    block,
+                    params.len() as u32,
+                    line,
+                    column,
+                );
                 // A method inside an object is stored on the type rather than
                 // bound to a name, so its cache is attached after the object is
                 // registered; see `Statement::Object` below. One written outside
@@ -1359,7 +1405,14 @@ impl Compiler {
                     self.expr(arg, code, blocks, depth, line, column)?;
                 }
                 let name = self.method_name(receiver, method);
-                emit(code, Opcode::CallMethod, name, args.len() as u32, line, column);
+                emit(
+                    code,
+                    Opcode::CallMethod,
+                    name,
+                    args.len() as u32,
+                    line,
+                    column,
+                );
             }
             Expr::Property { object, property } => {
                 self.expr(object, code, blocks, depth, line, column)?;
@@ -1389,7 +1442,14 @@ impl Compiler {
                     emit(code, Opcode::PushConst, key, 0, line, column);
                     self.expr(value, code, blocks, depth, line, column)?;
                 }
-                emit(code, Opcode::BuildRecord, fields.len() as u32, 0, line, column);
+                emit(
+                    code,
+                    Opcode::BuildRecord,
+                    fields.len() as u32,
+                    0,
+                    line,
+                    column,
+                );
             }
             Expr::ChannelCreate { capacity } => {
                 let arity = if let Some(capacity) = capacity {
@@ -1420,7 +1480,14 @@ impl Compiler {
                     let target = self.text(name);
                     emit(code, Opcode::PushConst, target, 0, line, column);
                     let spawn = self.text(crate::stdlib::SPAWN_CALL);
-                    emit(code, Opcode::Call, spawn, (args.len() + 1) as u32, line, column);
+                    emit(
+                        code,
+                        Opcode::Call,
+                        spawn,
+                        (args.len() + 1) as u32,
+                        line,
+                        column,
+                    );
                 }
                 Expr::MethodCall {
                     receiver,
@@ -1443,7 +1510,14 @@ impl Compiler {
                     let method = self.text(method);
                     emit(code, Opcode::PushConst, method, 0, line, column);
                     let spawn = self.text(crate::stdlib::SPAWN_METHOD_CALL);
-                    emit(code, Opcode::Call, spawn, (args.len() + 2) as u32, line, column);
+                    emit(
+                        code,
+                        Opcode::Call,
+                        spawn,
+                        (args.len() + 2) as u32,
+                        line,
+                        column,
+                    );
                 }
                 _ => {
                     // Unreachable: the parser requires a call shape for
@@ -1507,7 +1581,14 @@ impl Compiler {
                     depth,
                     blocks,
                 )?;
-                emit(code, Opcode::DefFunction, block, params.len() as u32, line, column);
+                emit(
+                    code,
+                    Opcode::DefFunction,
+                    block,
+                    params.len() as u32,
+                    line,
+                    column,
+                );
             }
         }
 
@@ -1700,14 +1781,7 @@ fn binary_opcode(op: &BinaryOp) -> Opcode {
     }
 }
 
-fn emit(
-    code: &mut Vec<Instruction>,
-    opcode: Opcode,
-    arg: u32,
-    aux: u32,
-    line: u32,
-    column: u32,
-) {
+fn emit(code: &mut Vec<Instruction>, opcode: Opcode, arg: u32, aux: u32, line: u32, column: u32) {
     code.push(Instruction {
         opcode,
         arg,

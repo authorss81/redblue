@@ -299,9 +299,7 @@ pub fn tree_walk(source: &str) -> Outcome {
     let output = vm.take_output();
     Outcome {
         output,
-        result: result
-            .map(|v| Typed::of(&v))
-            .map_err(|e| failure_of(&e)),
+        result: result.map(|v| Typed::of(&v)).map_err(|e| failure_of(&e)),
     }
 }
 
@@ -330,9 +328,7 @@ pub fn run_chunk(chunk: &Chunk) -> Outcome {
     let output = vm.take_output();
     Outcome {
         output,
-        result: result
-            .map(|v| Typed::of(&v))
-            .map_err(|e| failure_of(&e)),
+        result: result.map(|v| Typed::of(&v)).map_err(|e| failure_of(&e)),
     }
 }
 

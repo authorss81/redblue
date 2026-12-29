@@ -400,7 +400,7 @@ fn edge_unbound_set_property_value_expression_markers_still_noop() {
         aux,
         line,
         column: 1,
-};
+    };
     let chunk = Chunk {
         constants: vec![
             Constant::Text("Missing".to_string()),
@@ -621,7 +621,7 @@ fn edge_unbound_set_property_requires_explicit_receiver_flag() {
         aux,
         line,
         column: 1,
-};
+    };
     let constants = || {
         vec![
             Constant::Text("Missing".to_string()),
@@ -709,7 +709,7 @@ fn edge_unbound_receiver_load_tiers_through_ir_without_unknown_variable() {
         aux,
         line,
         column: 1,
-};
+    };
     // A loop whose body carries the compiler's flagged receiver LOAD for an
     // unbound name. OSR lowers and executes the loop through the SSA IR/JIT
     // path, so a dropped receiver flag would surface as `Unknown variable`.
@@ -809,4 +809,98 @@ fn edge_unbound_receiver_load_ir_returns_nothing_on_every_jit_backend() {
         assert_eq!(output.value, redblue::Value::Nothing(), "{backend:?}");
         assert!(output.output.is_empty(), "{backend:?}");
     }
+}
+
+#[test]
+fn edge_default_engine_frontend_error_column_is_exact() {
+    use redblue::{run_source_in_with_profile_engine, Engine};
+    let root = project_root();
+    let source = "set value to 1 +\n";
+    let bytecode = run_source_in_with_profile_engine(
+        source,
+        &root,
+        redblue::stdlib::StdlibProfile::Full,
+        Engine::Bytecode,
+    );
+    let interpreter = run_source_in_with_profile_engine(
+        source,
+        &root,
+        redblue::stdlib::StdlibProfile::Full,
+        Engine::Interpreter,
+    );
+    assert!(bytecode.is_err(), "malformed expression must be rejected");
+    assert!(
+        interpreter.is_err(),
+        "malformed expression must be rejected on the interpreter too"
+    );
+    assert_eq!(
+        bytecode.unwrap_err().to_string(),
+        interpreter.unwrap_err().to_string(),
+        "frontend diagnostics must be column-exact and identical on both engines"
+    );
+}
+
+#[test]
+fn edge_default_engine_and_interpreter_agree_on_runtime_failure_span() {
+    use redblue::{run_source_in_with_profile_engine, Engine};
+    let root = project_root();
+    let source = "set total to 1 + \"x\"\n";
+    let bytecode = run_source_in_with_profile_engine(
+        source,
+        &root,
+        redblue::stdlib::StdlibProfile::Full,
+        Engine::Bytecode,
+    );
+    let interpreter = run_source_in_with_profile_engine(
+        source,
+        &root,
+        redblue::stdlib::StdlibProfile::Full,
+        Engine::Interpreter,
+    );
+    let bytecode_error = bytecode.expect_err("runtime type error must be returned");
+    let interpreter_error = interpreter.expect_err("runtime type error must be returned");
+    assert_eq!(bytecode_error.to_string(), interpreter_error.to_string());
+}
+
+#[test]
+fn edge_default_engine_runs_empty_and_unicode_programs() {
+    use redblue::{run_source_in_with_profile_engine, Engine};
+    let root = project_root();
+    for source in ["", "say \"héllo 世界 🚀\"\n"] {
+        for engine in [Engine::Bytecode, Engine::Interpreter] {
+            let result = run_source_in_with_profile_engine(
+                source,
+                &root,
+                redblue::stdlib::StdlibProfile::Full,
+                engine,
+            );
+            assert!(
+                result.is_ok(),
+                "{engine:?} must accept source {source:?}: {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn edge_default_engine_missing_file_is_a_clean_error() {
+    let dir = scratch_dir("missing-file");
+    let missing = dir.join("does-not-exist.rbl");
+    let path = missing.to_str().expect("utf-8 path");
+    let default = run(&["run", path], &dir);
+    let interpreter = run(&["run", "--interpreter", path], &dir);
+    cleanup(&dir);
+    assert!(
+        !default.status.success(),
+        "a missing file must exit non-zero on the default engine"
+    );
+    assert!(
+        !interpreter.status.success(),
+        "a missing file must exit non-zero on the interpreter"
+    );
+    let default_err = String::from_utf8_lossy(&default.stderr);
+    assert!(
+        default_err.contains("IoError: No such file or directory"),
+        "the error must be a clean IO error, got: {default_err}"
+    );
 }

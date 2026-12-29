@@ -3517,7 +3517,11 @@ fn cli_failure_of(stderr: &[u8]) -> CliFailure {
     let (line, column) = diagnostic_position(&text)
         .map(|(line, column)| (Some(line), Some(column)))
         .unwrap_or((None, None));
-    CliFailure { title, line, column }
+    CliFailure {
+        title,
+        line,
+        column,
+    }
 }
 
 /// Reads the `line:column` at the end of the first `--> ...` diagnostic line.

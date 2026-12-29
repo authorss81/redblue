@@ -763,21 +763,21 @@ fn edge_a_region_marker_with_no_guard_does_nothing() {
         aux: 0,
         line: 1,
         column: 1,
-});
+    });
     chunk.main.code.push(Instruction {
         opcode: redblue::bytecode::Opcode::PushConst,
         arg: 0,
         aux: 0,
         line: 1,
         column: 1,
-});
+    });
     chunk.main.code.push(Instruction {
         opcode: redblue::bytecode::Opcode::Say,
         arg: 0,
         aux: 0,
         line: 1,
         column: 1,
-});
+    });
     let mut vm = BytecodeVm::new();
     vm.set_echo(false);
     let result = vm.run(&chunk);

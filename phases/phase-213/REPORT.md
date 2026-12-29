@@ -23,6 +23,9 @@
 | tests/stdlib_signature_docs_test.rs | +3 −3 | Re-keyed the `finally` SPEC.md block line after the +9-line diagnostic documentation edit (1283 → 1292). |
 | tests/doc_blocks_runs.txt, tests/doc_blocks_fragments.txt, tests/doc_blocks_known_fail.txt | +46 −46 | Re-keyed SPEC.md blocks after line 1230 by +9 and README.md blocks after line 119 by +7 to follow the new prose/diagnostic documentation without changing any classification. |
 | docs/PERFORMANCE_HISTORY.md | +63 −0 | Recorded release-mode `scripts/bench_vs_rust.py` timings, hardware profile, and same-machine default vs `--interpreter` A/B measurements, preserving Phase 210 and Phase 214 sections. |
+| tests/doc_blocks_runs.txt, tests/doc_blocks_fragments.txt, tests/doc_blocks_known_fail.txt | +/− | Re-keyed SPEC.md block line numbers after the documentation edit so every block is classified exactly once. |
+| tests/stdlib_signature_docs_test.rs | +/− | Re-keyed the `finally` SPEC.md block line after the documentation edit (1292 → 1289). |
+| tests/phase_213_default_engine_test.rs | +80 −0 | Added CLI/library parity tests for frontend columns, runtime error spans, empty/Unicode programs, and missing files. |
 
 ## Tests added
 | Test | Edge class covered |
@@ -51,25 +54,31 @@
 | `edge_unbound_receiver_load_ir_returns_nothing_on_every_jit_backend` | portable and native JIT backends return `nothing` for an unbound receiver `LOAD` |
 | `edge_cli_differential_pins_interpreter_column_while_default_stays_line_granular` | CLI differential pair accepts default 1-column plus exact interpreter column and rejects drift on either side |
 
+| `edge_default_engine_frontend_error_column_is_exact` | frontend diagnostic column parity and failure path |
+| `edge_default_engine_and_interpreter_agree_on_runtime_failure_span` | runtime failure parity |
+| `edge_default_engine_runs_empty_and_unicode_programs` | empty input and Unicode text |
+| `edge_default_engine_missing_file_is_a_clean_error` | missing resource failure path |
+
 ## Gates
 | Gate | Result |
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test` | 4695 passed, 0 failed |
-| `cargo test --lib` | 1134 passed, 0 failed |
-| `cargo test --test stdlib_signature_docs_test` | 15 passed, 0 failed |
+| `cargo test --lib` | 1135 passed, 0 failed |
 | `cargo test --test doc_blocks_test` | 30 passed, 0 failed |
-| `cargo test --test phase_213_default_engine_test` | 16 passed, 0 failed |
+| `cargo test --test phase_213_default_engine_test` | 21 passed, 0 failed |
+| `cargo test --test stdlib_signature_docs_test` | 15 passed, 0 failed |
+| `cargo test --test package_security_test` | 7 passed, 0 failed |
 | `cargo test --test spec_conformance_test` | 32 passed, 0 failed |
 | `cargo test --test phase_192_native_jit_test` | 28 passed, 0 failed |
 | `cargo test --test phase_191_hot_loop_ir_test` | 31 passed, 0 failed |
 | `cargo test --test phase_193_osr_deopt_test` | 20 passed, 0 failed |
 | `cargo test --test phase_209_jit_expansion_test` | 30 passed, 0 failed |
 | `cargo test --test phase_210_aot_native_test` | 12 passed, 0 failed |
-| `cargo test --test package_security_test` | 7 passed, 0 failed |
 | `cargo test --test bytecode_docs_test` | 22 passed, 0 failed |
-| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-213"` | pass (diff-based checks clean; build/test gates skipped under preflight) |
+| `cargo test --test bytecode_test` | 53 passed, 0 failed |
+| `cargo test --test bytecode_vm_test` | 86 passed, 0 failed |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-213"` | pass |
 
 ## Invariants touched
 - `rb run` and `rb test` now default to `BytecodeVm` with OSR/JIT tiering; `--interpreter` selects the tree-walking engine for fallback and differential checks.

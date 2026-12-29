@@ -2922,7 +2922,7 @@ fn edge_bytecode_that_asks_for_a_value_it_never_pushed_is_refused() {
         aux: 1,
         line: 1,
         column: 1,
-}];
+    }];
 
     let mut vm = BytecodeVm::new();
     let error = vm
@@ -2948,14 +2948,14 @@ fn edge_a_jump_past_the_end_of_a_block_does_not_read_past_the_code() {
             aux: 0,
             line: 1,
             column: 1,
-},
+        },
         Instruction {
             opcode: Opcode::Say,
             arg: 0,
             aux: 0,
             line: 1,
             column: 1,
-},
+        },
     ];
 
     let mut vm = BytecodeVm::new();
@@ -3016,7 +3016,7 @@ fn edge_a_loop_variable_stored_with_no_sequence_is_an_error_not_a_panic() {
         aux: 0,
         line: 1,
         column: 1,
-};
+    };
 
     let mut vm = BytecodeVm::new();
     let error = vm
@@ -3679,7 +3679,7 @@ fn edge_a_frame_cannot_pop_below_its_own_stack_base() {
         aux: 1,
         line: 1,
         column: 1,
-});
+    });
     chunk.main.code = code;
 
     let mut vm = BytecodeVm::new();
@@ -3875,7 +3875,7 @@ fn edge_a_filler_nop_does_not_close_a_protected_region() {
             aux: 0,
             line: 1,
             column: 1,
-},
+        },
     );
     let mut vm = BytecodeVm::new();
     assert!(

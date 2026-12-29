@@ -5947,12 +5947,10 @@ mod tests {
             // `.compare` keys failures by label, message and exact position, so
             // moving either engine's reported column makes the two differ.
             let failure = |column| {
-                Err::<crate::value::Value, crate::error::Error>(
-                    crate::error::Error::Runtime(
-                        "sqrt was called with arguments it cannot use".to_string(),
-                        crate::error::Span::new(2, column),
-                    ),
-                )
+                Err::<crate::value::Value, crate::error::Error>(crate::error::Error::Runtime(
+                    "sqrt was called with arguments it cannot use".to_string(),
+                    crate::error::Span::new(2, column),
+                ))
             };
             let walked = failure(5);
             let compiled_same = failure(5);

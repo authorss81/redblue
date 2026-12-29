@@ -1865,7 +1865,7 @@ fn edge_the_disassembler_reports_a_block_index_out_of_range() {
                     aux: 0,
                     line: 1,
                     column: 1,
-},
+                },
                 // Past the end of a list that holds one block.
                 Instruction {
                     opcode: Opcode::DefMethod,
@@ -1873,14 +1873,14 @@ fn edge_the_disassembler_reports_a_block_index_out_of_range() {
                     aux: 0,
                     line: 2,
                     column: 1,
-},
+                },
                 Instruction {
                     opcode: Opcode::Test,
                     arg: 7,
                     aux: 0,
                     line: 3,
                     column: 1,
-},
+                },
                 // The parent names a real constant; the block is not there.
                 Instruction {
                     opcode: Opcode::DefObject,
@@ -1888,7 +1888,7 @@ fn edge_the_disassembler_reports_a_block_index_out_of_range() {
                     aux: 0,
                     line: 4,
                     column: 1,
-},
+                },
                 // A parent index past the end of the pool.
                 Instruction {
                     opcode: Opcode::DefObject,
@@ -1896,7 +1896,7 @@ fn edge_the_disassembler_reports_a_block_index_out_of_range() {
                     aux: 5,
                     line: 5,
                     column: 1,
-},
+                },
                 // A catch block that is not there, and a finally that is
                 // legitimately absent.
                 Instruction {
@@ -1905,7 +1905,7 @@ fn edge_the_disassembler_reports_a_block_index_out_of_range() {
                     aux: NO_BLOCK,
                     line: 6,
                     column: 1,
-},
+                },
             ],
             blocks: vec![Block {
                 name: "f".to_string(),
@@ -2043,14 +2043,14 @@ fn edge_the_disassembler_reports_an_out_of_range_operand_instead_of_panicking() 
                     aux: 0,
                     line: 1,
                     column: 1,
-},
+                },
                 Instruction {
                     opcode: Opcode::Jump,
                     arg: 40,
                     aux: 0,
                     line: 1,
                     column: 1,
-},
+                },
             ],
             blocks: Vec::new(),
         },

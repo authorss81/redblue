@@ -404,10 +404,7 @@ fn edge_the_generated_corpus_compares_a_program_s_value_not_only_its_output() {
                 distinct.push(value.tagged());
             }
         }
-        assert!(
-            tree.agrees_with(&byte),
-            "seed {seed} is worth two things",
-        );
+        assert!(tree.agrees_with(&byte), "seed {seed} is worth two things",);
     }
     distinct.sort();
     distinct.dedup();
@@ -648,7 +645,8 @@ fn edge_columns_are_compared_exactly_over_the_corpus() {
             panic!("{}: a failure must carry a position", path.display());
         };
         assert_eq!(
-            column_a, column_b,
+            column_a,
+            column_b,
             "{}: the two engines disagree on the failure column",
             path.display(),
         );

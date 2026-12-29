@@ -910,12 +910,12 @@ fn redblue_block_at(text: &str, line: usize) -> Option<String> {
 #[test]
 fn edge_spec_finally_cleanup_prints_before_the_uncaught_failure() {
     let spec = include_str!("../SPEC.md");
-    let block = redblue_block_at(spec, 1292)
-        .unwrap_or_else(|| panic!("SPEC.md:1292 must open a ```redblue block"));
+    let block = redblue_block_at(spec, 1289)
+        .unwrap_or_else(|| panic!("SPEC.md:1289 must open a ```redblue block"));
     assert_eq!(
         block,
         "try\n    set size to 1 + \"a\"\nfinally\n    print \"closing what was opened\\n\"\nend",
-        "SPEC.md:1292 is not the finally block this test executes"
+        "SPEC.md:1289 is not the finally block this test executes"
     );
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
