@@ -5,7 +5,9 @@
 |---|---|---|
 | src/build.rs | +16 −10 | Embeds escaped `source-text` in executable artifact metadata for every Host artifact (full-source disclosure/size invariant documented) and renders VM/AOT-fallback runtime errors through `Error::render` with the original source path/line/caret, matching `rb run`. |
 | scripts/bench_vs_rust.py | +204 −31 | Adds `rustc -O` / `cc -O2` baselines, `--interpreter` vs default JIT vs AOT comparison, full-stdout exact parity on every timed run, expected `Codegen:` class checks, `--check` JIT/AOT speedup gate with a documented 2.0× margin and explicit `GATE PASS`/`GATE SKIPPED` lines, C baseline warning fallback, Markdown and JSON reports. |
-| tests/phase_216_fast_path_integration_test.rs | +334 | Differential parity tests across default bytecode/JIT, `--interpreter`, and AOT for packages/modules/async, closures/when/numeric lists, errors/buffers, native loop/recursion, failure diagnostics, and full source diagnostics. |
+| src/bytecode/jit.rs | +25 −1 | Refuses non-finite numeric constants in native IR verification (main and helper functions) so the JIT/AOT paths fall back to the bytecode VM and report the same runtime diagnostic as `--interpreter` instead of printing `infinity`. |
+| src/bytecode/vm.rs | +5 −7 | Rustfmt-only line wrapping; no behavior change. |
+| tests/phase_216_fast_path_integration_test.rs | +440 | Differential parity tests across default bytecode/JIT, `--interpreter`, and AOT for packages/modules/async, closures/when/numeric lists, errors/buffers, native loop/recursion, failure diagnostics, full source diagnostics, and non-finite literal diagnostics. |
 | docs/PERFORMANCE_HISTORY.md | +57 | Appends Phase 216 release hardware profile, measured JIT/AOT vs Rust/C timings, gate results, semantic invariant and reproduction. |
 
 ## Tests added
@@ -17,14 +19,17 @@
 | `edge_error_handling_and_buffers_match_on_all_engines` | `try/catch/finally`, `might fail`, byte buffers written/read in a hot loop across engines. |
 | `edge_aot_native_loop_and_recursion_emit_native_and_match` | AOT-native loop and recursive function emit `aot-native` and match stdout/status on all engines. |
 | `edge_feature_failure_diagnostics_match_on_all_engines` | Failure assertion (`is_err`) plus out-of-bounds buffer runtime failure stdout/stderr/status parity. |
+| `edge_non_finite_literal_diagnostics_match_across_engines_and_aot` | Non-finite number literal (`1e400`) must fail with the same message, span, stdout, and exit status on default JIT, `--interpreter`, and AOT. |
+| `edge_non_finite_literal_in_unused_branch_still_lets_fast_path_fall_back_cleanly` | An unexecuted non-finite literal must not prevent the default engine, interpreter, or AOT from running a hot loop with identical output. |
+| `edge_negative_and_nested_non_finite_literals_are_refused_on_default_engine` | Failure assertion (`is_err`) for negated and nested-list non-finite literals with clean runtime diagnostics on all engines. |
 
 ## Gates
 | Gate | Result |
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
-| `cargo test --lib` | 1135 passed, 0 failed |
-| `cargo test --test phase_216_fast_path_integration_test` | 6 passed, 0 failed |
+| `cargo test` (fast suites) | 2271 passed, 0 failed |
+| `cargo test --test phase_216_fast_path_integration_test` | 9 passed, 0 failed |
 | `cargo test --test build_target_test` | 23 passed, 0 failed |
 | `cargo test --test phase_210_aot_native_test` | 12 passed, 0 failed |
 | `cargo test --test phase_213_default_engine_test` | 27 passed, 0 failed |
@@ -57,6 +62,9 @@ to equal `<expected>\n` exactly. Exempt workloads are printed as explicit
 - Built executable artifacts now carry `source-text` trailer metadata and report
   runtime diagnostics identically to `rb run` (full source line and caret);
   artifacts missing that field keep the old formatting fallback.
+- Non-finite numeric constants are now refused at native IR compilation (main
+  and helper functions), so JIT/AOT falls back to the bytecode VM and reports
+  the same runtime diagnostic and source span as `--interpreter`.
 - No bytecode format, VM semantics, or command defaults were changed.
 
 ## Known gaps / follow-ups

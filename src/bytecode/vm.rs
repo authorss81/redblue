@@ -7707,10 +7707,7 @@ impl BytecodeVm {
         name: &str,
         args: &mut Vec<Value>,
     ) -> Result<bool> {
-        if name != "push"
-            || args.len() != 2
-            || !matches!(args[0].kind(), ValueKind::List(_))
-        {
+        if name != "push" || args.len() != 2 || !matches!(args[0].kind(), ValueKind::List(_)) {
             return Ok(false);
         }
         if self.frames[frame].globals_only || self.module_depth != 0 {
@@ -7719,7 +7716,9 @@ impl BytecodeVm {
         let next_ip = self.frames[frame].ip.saturating_add(1);
         let chunk = self.frames[frame].chunk.clone();
         let path = self.frames[frame].path.clone();
-        let Some(next) = block_at(&chunk, &path).and_then(|block| block.code.get(next_ip)).copied()
+        let Some(next) = block_at(&chunk, &path)
+            .and_then(|block| block.code.get(next_ip))
+            .copied()
         else {
             return Ok(false);
         };
@@ -7730,8 +7729,7 @@ impl BytecodeVm {
             return Ok(false);
         };
         let target = target.as_str();
-        if self
-            .frames[frame]
+        if self.frames[frame]
             .sites
             .iter()
             .any(|site| site.iterator && site.top == next_ip as u32)

@@ -337,3 +337,104 @@ say bytes.read_u32_le(b, 2)
         stderr_of(&ran)
     );
 }
+
+#[test]
+fn edge_non_finite_literal_diagnostics_match_across_engines_and_aot() {
+    let dir = scratch_dir("non-finite-literal");
+    let source_text = "say \"before\"\nset x to 1e400\nsay x\n";
+    let (source, out, built) = build_native(&dir, "non_finite", source_text);
+    assert!(
+        built.status.success(),
+        "rb build --native failed: {}",
+        stderr_of(&built)
+    );
+    let default = run_rb_in(&dir, &["run", source.to_str().unwrap()]);
+    let interpreter = run_rb_in(&dir, &["run", "--interpreter", source.to_str().unwrap()]);
+    let aot = run_binary_in(&dir, &out);
+    assert!(
+        !default.status.success(),
+        "the default bytecode/JIT engine must refuse the non-finite literal"
+    );
+    assert_eq!(
+        default.stdout, interpreter.stdout,
+        "default engine stdout must match the interpreter"
+    );
+    assert_eq!(
+        default.stderr, interpreter.stderr,
+        "default engine diagnostic must match the interpreter"
+    );
+    assert_eq!(
+        default.status.code(),
+        interpreter.status.code(),
+        "default engine exit status must match the interpreter"
+    );
+    assert_eq!(aot.stdout, interpreter.stdout, "AOT stdout must match");
+    assert_eq!(aot.stderr, interpreter.stderr, "AOT stderr must match");
+    assert_eq!(
+        aot.status.code(),
+        interpreter.status.code(),
+        "AOT exit status must match"
+    );
+    assert!(
+        stderr_of(&interpreter).contains("infinity is not a finite number"),
+        "unexpected interpreter diagnostic: {}",
+        stderr_of(&interpreter)
+    );
+}
+
+#[test]
+fn edge_non_finite_literal_in_unused_branch_still_lets_fast_path_fall_back_cleanly() {
+    let dir = scratch_dir("non-finite-unused-branch");
+    let source_text = r#"
+if no then
+    set x to 1e400
+end
+set total to 0
+set i to 0
+while i < 2000
+    set total to total + i
+    set i to i + 1
+end
+say total
+"#;
+    let (source, out, built) = build_native(&dir, "unused_branch", source_text);
+    assert!(
+        built.status.success(),
+        "rb build --native failed: {}",
+        stderr_of(&built)
+    );
+    let default = run_rb_in(&dir, &["run", source.to_str().unwrap()]);
+    let interpreter = run_rb_in(&dir, &["run", "--interpreter", source.to_str().unwrap()]);
+    let aot = run_binary_in(&dir, &out);
+    assert!(
+        default.status.success() && interpreter.status.success() && aot.status.success(),
+        "an unexecuted non-finite literal must not fail the program: default={} interp={} aot={}",
+        stderr_of(&default),
+        stderr_of(&interpreter),
+        stderr_of(&aot)
+    );
+    assert_eq!(stdout_of(&default), "1999000\n");
+    assert_eq!(stdout_of(&default), stdout_of(&interpreter));
+    assert_eq!(stdout_of(&default), stdout_of(&aot));
+}
+
+#[test]
+fn edge_negative_and_nested_non_finite_literals_are_refused_on_default_engine() {
+    assert!(
+        redblue::run_source_value("set x to -1e400\nsay x\n").is_err(),
+        "a negated non-finite literal must be a runtime error"
+    );
+    let dir = scratch_dir("non-finite-nested");
+    let source_text = "say \"pre\"\nset xs to [1, 1e400]\n";
+    let ran = assert_feature_parity(&dir, "non_finite_nested", source_text, Some(false));
+    assert!(
+        !ran.status.success(),
+        "a non-finite literal inside a list literal must fail"
+    );
+    assert_eq!(stdout_of(&ran), "pre\n");
+    assert!(
+        stderr_of(&ran).contains("infinity is not a finite number"),
+        "unexpected diagnostic: {}",
+        stderr_of(&ran)
+    );
+}
