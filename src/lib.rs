@@ -51,6 +51,7 @@ pub mod upgrade;
 mod value;
 pub mod vfs;
 pub mod wasm;
+pub mod window;
 
 use std::env;
 use std::fs;
@@ -189,10 +190,10 @@ struct RunOptions {
 
 /// Parses `rb run`'s arguments.
 ///
-/// Recognises `--profile <core|full>`, `--profile=<core|full>` and the five
+/// Recognises `--profile <core|full>`, `--profile=<core|full>` and the six
 /// capability flags (`--allow-read`, `--allow-write`, `--allow-net`,
-/// `--allow-env`, `--allow-ffi`, the first two optionally scoped with
-/// `=<path>`). Anything
+/// `--allow-env`, `--allow-ffi`, `--allow-window`, the first two optionally
+/// scoped with `=<path>`). Anything
 /// else ahead of the file is refused rather than read as a file path. A known
 /// capability spelling written after the file is refused unless the program
 /// arguments are introduced by `--`, so a typo cannot silently grant or drop a
@@ -229,7 +230,8 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
         } else {
             return Err(format!(
                 "`{token}` is not a flag `rb run` knows; it accepts --profile, \
-                 --allow-read, --allow-write, --allow-net, --allow-env and --allow-ffi"
+                 --allow-read, --allow-write, --allow-net, --allow-env, --allow-ffi \
+                 and --allow-window"
             ));
         }
     }
@@ -282,7 +284,7 @@ struct ProfileOptions {
 /// Every flag has to come ahead of the file, exactly as `rb run` requires:
 /// once the path is reached the rest belongs to the program, and `sys.argv()`
 /// is how it reads it. `--folded` (or its alias `--flamegraph`) selects
-/// folded-stack export instead of the hotspot table, and the five capability
+/// folded-stack export instead of the hotspot table, and the six capability
 /// flags are parsed into the same [`capability::Sandbox`] `rb run` builds, so a
 /// profiled program runs under exactly the authority it was granted. `--`
 /// introduces program arguments, and `-h` / `--help` ahead of the file asks for
@@ -584,7 +586,12 @@ fn capability_spelling(argument: &str) -> Option<&str> {
         .map_or(argument, |(name, _value)| name);
     matches!(
         name,
-        "--allow-read" | "--allow-write" | "--allow-net" | "--allow-env" | "--allow-ffi"
+        "--allow-read"
+            | "--allow-write"
+            | "--allow-net"
+            | "--allow-env"
+            | "--allow-ffi"
+            | "--allow-window"
     )
     .then_some(name)
 }

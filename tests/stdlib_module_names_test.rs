@@ -1433,6 +1433,21 @@ say tar.read("{scratch}/names.tar")"#
             r#"say length(uuid.generate())"#.to_string(),
             "36\n".to_string(),
         ),
+        (
+            "window",
+            // Windows are opt-in like the native bridge: without
+            // `--allow-window` every call, including this zero-argument
+            // backend query, is refused with a catchable permission error.
+            r#"set answer to "allowed"
+try
+    window.backend()
+catch error problem
+    set answer to "denied"
+end
+say answer"#
+                .to_string(),
+            "denied\n".to_string(),
+        ),
     ];
 
     let documents = names_each_document_gives();

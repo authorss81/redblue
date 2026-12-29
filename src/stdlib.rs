@@ -44,6 +44,7 @@ pub const MODULES: &[&str] = &[
     "toml",
     "tui",
     "uuid",
+    "window",
     "zip",
 ];
 
@@ -377,6 +378,23 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("uuid", &["generate", "parse"]),
+    // The opt-in OS window, pixel-surface and input-event module. Like `ffi`,
+    // every member is a module-only builtin gated behind `--allow-window`, so
+    // the flat spelling `window_open` is never offered in the registry.
+    (
+        "window",
+        &[
+            "open",
+            "close",
+            "size",
+            "present",
+            "pixels",
+            "fill",
+            "poll_event",
+            "push_event",
+            "backend",
+        ],
+    ),
     ("zip", &["read", "write"]),
     ("tar", &["read", "write"]),
     (
@@ -1587,6 +1605,9 @@ fn resolve_builtin(
     if let Some(value) = crate::runtime::builtin(span, name, args)? {
         return Ok(Some(value));
     }
+    if let Some(value) = crate::window::builtin(span, name, args)? {
+        return Ok(Some(value));
+    }
     if let Some(value) = crate::tui::builtin(span, name, args)? {
         return Ok(Some(value));
     }
@@ -2726,6 +2747,15 @@ pub const MODULE_ONLY_BUILTINS: &[&str] = &[
     "logging_set_timestamps",
     "logging_set_destination",
     "logging_reset",
+    "window_open",
+    "window_close",
+    "window_size",
+    "window_present",
+    "window_pixels",
+    "window_fill",
+    "window_poll_event",
+    "window_push_event",
+    "window_backend",
 ];
 
 /// Whether `name` is an internal builtin whose only spelling is as a member of a
@@ -3833,6 +3863,42 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
         "sys_argv() -> the arguments the program was run with",
     ),
     (
+        "window_open",
+        "window.open(title, width, height) -> a window handle owning an RGBA8 surface (needs --allow-window)",
+    ),
+    (
+        "window_close",
+        "window.close(handle) -> nothing; releases the window and its surface",
+    ),
+    (
+        "window_size",
+        "window.size(handle) -> record with width and height",
+    ),
+    (
+        "window_present",
+        "window.present(handle, pixels) -> nothing; copies a full RGBA8 frame onto the surface",
+    ),
+    (
+        "window_pixels",
+        "window.pixels(handle) -> list of the current RGBA8 surface bytes",
+    ),
+    (
+        "window_fill",
+        "window.fill(handle, rgba) -> nothing; fills the surface with one RGBA colour",
+    ),
+    (
+        "window_poll_event",
+        "window.poll_event(handle) -> the oldest queued event or nothing; never blocks",
+    ),
+    (
+        "window_push_event",
+        "window.push_event(handle, event) -> nothing; queues one validated input event",
+    ),
+    (
+        "window_backend",
+        "window.backend() -> record describing the headless rbos-framebuffer backend",
+    ),
+    (
         "sys_parse",
         "sys_parse(declaration) -> a record of typed flags, arguments, help and usage\nsys_parse(declaration, arguments) -> the same, reading the given argument list",
     ),
@@ -3955,6 +4021,15 @@ pub const EFFECTFUL_BUILTINS: &[&str] = &[
     "ffi_symbol",
     "ffi_call",
     "ffi_close",
+    "window_open",
+    "window_close",
+    "window_size",
+    "window_present",
+    "window_pixels",
+    "window_fill",
+    "window_poll_event",
+    "window_push_event",
+    "window_backend",
     "bytes_write",
     "time_now",
     "time_sleep",

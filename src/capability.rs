@@ -7,7 +7,7 @@
 //! for code the author did not write — a third-party package, a downloaded
 //! script, a tool run from a pipeline.
 //!
-//! `rb run` therefore accepts five capability flags, one per authority the
+//! `rb run` therefore accepts six capability flags, one per authority the
 //! runtime can exercise on a program's behalf:
 //!
 //! | Flag | Authority |
@@ -17,6 +17,7 @@
 //! | `--allow-net` | `network.get` and `network.post` |
 //! | `--allow-env` | the process environment (accepted for forward compatibility; no shipped builtin reads it yet) |
 //! | `--allow-ffi` | the opt-in `ffi` bridge to native shared libraries |
+//! | `--allow-window` | the opt-in `window` module: OS windows, surfaces and input |
 //!
 //! Any capability flag — including `--allow-env` — engages the sandbox, so a
 //! run that names only an authority the runtime cannot yet exercise still
@@ -61,6 +62,8 @@ pub enum Capability {
     Env,
     /// Reaching a native shared library through the `ffi` module.
     Ffi,
+    /// Reaching OS windows, pixel surfaces and input events through `window`.
+    Window,
 }
 
 impl Capability {
@@ -72,6 +75,7 @@ impl Capability {
             Capability::Net => "net",
             Capability::Env => "env",
             Capability::Ffi => "ffi",
+            Capability::Window => "window",
         }
     }
 
@@ -83,12 +87,13 @@ impl Capability {
             Capability::Net => "--allow-net",
             Capability::Env => "--allow-env",
             Capability::Ffi => "--allow-ffi",
+            Capability::Window => "--allow-window",
         }
     }
 
     /// Parses one capability name from a package manifest.
     ///
-    /// The canonical names are the five [`Capability::name`] spellings; a few
+    /// The canonical names are the six [`Capability::name`] spellings; a few
     /// human-friendly aliases (`network`, `filesystem`) are accepted so a
     /// manifest can read the way its author expects.
     pub fn from_name(name: &str) -> Option<Capability> {
@@ -98,13 +103,14 @@ impl Capability {
             "net" | "network" => Some(Capability::Net),
             "env" | "environment" => Some(Capability::Env),
             "ffi" | "native" => Some(Capability::Ffi),
+            "window" | "gui" | "display" => Some(Capability::Window),
             _ => None,
         }
     }
 
     /// The canonical names a manifest may declare.
     pub fn accepted_names() -> &'static str {
-        "read, write, net, env, ffi (or none)"
+        "read, write, net, env, ffi, window (or none)"
     }
 
     /// Every capability, in the order the manifest parser accepts them.
@@ -114,6 +120,7 @@ impl Capability {
         Capability::Net,
         Capability::Env,
         Capability::Ffi,
+        Capability::Window,
     ];
 
     /// Every capability as an owned list.
@@ -128,11 +135,12 @@ impl Capability {
             Capability::Net => 1 << 2,
             Capability::Env => 1 << 3,
             Capability::Ffi => 1 << 4,
+            Capability::Window => 1 << 5,
         }
     }
 }
 
-const ALL_CAPABILITY_MASK: u8 = (1 << 5) - 1;
+const ALL_CAPABILITY_MASK: u8 = (1 << 6) - 1;
 
 fn capability_mask(allowed: &[Capability]) -> u8 {
     allowed
@@ -428,6 +436,7 @@ pub struct Sandbox {
     net: bool,
     env: bool,
     ffi: bool,
+    window: bool,
 }
 
 impl Sandbox {
@@ -452,9 +461,13 @@ impl Sandbox {
             "--allow-net" => self.flag_without_path(name, path).map(|()| self.net = true),
             "--allow-env" => self.flag_without_path(name, path).map(|()| self.env = true),
             "--allow-ffi" => self.flag_without_path(name, path).map(|()| self.ffi = true),
+            "--allow-window" => self
+                .flag_without_path(name, path)
+                .map(|()| self.window = true),
             _ => Err(format!(
                 "`{flag}` is not a capability flag; `rb run` accepts --allow-read, \
-                 --allow-write, --allow-net, --allow-env, --allow-ffi and --profile"
+                 --allow-write, --allow-net, --allow-env, --allow-ffi, --allow-window \
+                 and --profile"
             )),
         }
     }
@@ -482,6 +495,7 @@ impl Sandbox {
             && !self.net
             && !self.env
             && !self.ffi
+            && !self.window
     }
 
     /// Whether reading `path` is inside what was granted.
@@ -553,6 +567,15 @@ impl Sandbox {
             Ok(())
         } else {
             Err(denied(call, Capability::Ffi, span))
+        }
+    }
+
+    /// Whether OS windows, surfaces and input events may be reached.
+    pub fn check_window(&self, call: &str, span: Span) -> Result<()> {
+        if self.window {
+            Ok(())
+        } else {
+            Err(denied(call, Capability::Window, span))
         }
     }
 
@@ -847,6 +870,20 @@ pub fn check_ffi(call: &str, span: Span) -> Result<()> {
     }
 }
 
+/// Refuses `call` unless the run was started with `--allow-window`.
+///
+/// Like `ffi`, this capability has no compatibility mode: an OS window and the
+/// input events it receives are authority no pre-existing program had, so the
+/// absence of a sandbox is a denial rather than a silent grant. An explicit
+/// `--allow-window` is the only thing that makes `window.*` answer.
+pub fn check_window(call: &str, span: Span) -> Result<()> {
+    check_package(call, Capability::Window, span)?;
+    match installed() {
+        Some(sandbox) => sandbox.check_window(call, span),
+        None => Err(denied(call, Capability::Window, span)),
+    }
+}
+
 /// The capability a builtin in the runtime registry needs, if it needs one.
 ///
 /// This is the one table the sandbox reads. It is keyed by the registry name
@@ -875,6 +912,8 @@ enum Need {
     ReadWrite(usize, usize),
     /// The opt-in native-library authority.
     Ffi,
+    /// The opt-in window, surface and input authority.
+    Window,
 }
 
 /// Every builtin the sandbox guards, with the authority it needs.
@@ -915,6 +954,17 @@ const NEEDS: &[(&str, Need)] = &[
     ("ffi_symbol", Need::Ffi),
     ("ffi_call", Need::Ffi),
     ("ffi_close", Need::Ffi),
+    // The `window` module. As with `ffi`, `guard` is the sandbox-side half;
+    // `window::builtin` also asks `check_window` so a no-sandbox run is denied.
+    ("window_open", Need::Window),
+    ("window_close", Need::Window),
+    ("window_size", Need::Window),
+    ("window_present", Need::Window),
+    ("window_pixels", Need::Window),
+    ("window_fill", Need::Window),
+    ("window_poll_event", Need::Window),
+    ("window_push_event", Need::Window),
+    ("window_backend", Need::Window),
 ];
 
 /// The capability a registry builtin needs, or `None` when it needs none.
@@ -943,6 +993,7 @@ pub fn guard(name: &str, args: &[Value], span: Span) -> Result<()> {
         let capability = match need {
             Need::Net => Some(Capability::Net),
             Need::Ffi => Some(Capability::Ffi),
+            Need::Window => Some(Capability::Window),
             Need::Read(_) | Need::ReadBoth(_, _) | Need::ReadWrite(_, _) => Some(Capability::Read),
             Need::Write(_) | Need::WriteDestination(_) | Need::WriteBoth(_, _) => {
                 Some(Capability::Write)
@@ -977,6 +1028,7 @@ fn guard_with(sandbox: &Sandbox, name: &str, args: &[Value], span: Span) -> Resu
     match need {
         Need::Net => sandbox.check_net(&call, span),
         Need::Ffi => sandbox.check_ffi(&call, span),
+        Need::Window => sandbox.check_window(&call, span),
         Need::Read(index) => match path(index) {
             Some(path) => sandbox.check_read_call(&call, path, span),
             None => Ok(()),

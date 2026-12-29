@@ -1025,6 +1025,7 @@ impl Repl {
         // A new session starts with no readers: any handle an earlier session
         // on this thread opened is not a reader this session can name.
         crate::stream::reset();
+        crate::window::reset();
         Self {
             vm: Vm::new(),
             engine: Engine::Walker,
@@ -2618,6 +2619,7 @@ impl Repl {
         // table: a reset releases them, so a session that opened readers and
         // never closed them does not fill the 64-slot table for the next one.
         crate::stream::reset();
+        crate::window::reset();
         self.engine = Engine::Walker;
         self.last_engine = Engine::Walker;
         self.engine_named_in_prompt = false;
