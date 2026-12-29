@@ -727,6 +727,18 @@ fn value_bytes(value: &Value) -> usize {
                         pending.push(captured.clone());
                     }
                 }
+                if let Some(scope) = function.module_scope() {
+                    let address = std::sync::Arc::as_ptr(scope) as *const () as usize;
+                    if seen.insert(address) {
+                        total = total
+                            .saturating_add(std::mem::size_of::<crate::value::CapturedScope>())
+                            .saturating_add(scope.len().saturating_mul(FIELD_ENTRY_OVERHEAD));
+                        for (name, captured) in scope.iter() {
+                            total = total.saturating_add(name.len());
+                            pending.push(captured.clone());
+                        }
+                    }
+                }
             }
             ValueKind::Builtin(name) => {
                 total = total.saturating_add(name.len());
@@ -1725,6 +1737,98 @@ mod tests {
         assert!(
             matches!(channel.send(closure), Err(ChannelFailure::Limit(_))),
             "sending a closure over a large captured value must fail with Limit"
+        );
+    }
+
+    fn module_scope(
+        entries: impl IntoIterator<Item = (String, Value)>,
+    ) -> std::sync::Arc<crate::value::CapturedScope> {
+        std::sync::Arc::new(entries.into_iter().collect())
+    }
+
+    fn module_function(
+        name: &str,
+        scope: Option<std::sync::Arc<crate::value::CapturedScope>>,
+    ) -> Value {
+        let mut function = crate::value::FunctionValue::new(
+            name.to_string(),
+            Vec::new(),
+            crate::value::FunctionBody::Statements(std::sync::Arc::new(Vec::new())),
+            std::sync::Arc::new(Vec::new()),
+        );
+        if let Some(scope) = scope {
+            function = function.with_module_scope(scope);
+        }
+        Value::Function(Box::new(function))
+    }
+
+    fn insert_raw_field(record: &Value, name: &str, value: Value) {
+        let fields = match record.kind() {
+            ValueKind::Record(fields) => fields,
+            other => panic!("expected record, got {other:?}"),
+        };
+        let pointer = crate::value::Shared::as_ptr(fields) as *mut Fields;
+        // SAFETY: the test is the only thread touching the record and the map
+        // is not borrowed across the call.
+        unsafe {
+            (*pointer).insert(name.to_string(), value);
+        }
+    }
+
+    #[test]
+    fn edge_channel_byte_budget_accounts_for_module_scope_once_and_traverses_values() {
+        let payload = 4096usize;
+        let scope = module_scope([("module_value".to_string(), Value::Text("x".repeat(payload)))]);
+        let with_scope = module_function("f", Some(Arc::clone(&scope)));
+        let bare = module_function("f", None);
+        let single_cost = value_bytes(&with_scope) - value_bytes(&bare);
+        assert!(
+            single_cost >= payload,
+            "channel byte accounting must traverse module scope values: {single_cost} < {payload}"
+        );
+        let shared_pair = Value::list(vec![
+            module_function("f", Some(Arc::clone(&scope))),
+            module_function("f", Some(Arc::clone(&scope))),
+        ]);
+        let bare_pair = Value::list(vec![module_function("f", None), module_function("f", None)]);
+        assert_eq!(
+            value_bytes(&shared_pair) - value_bytes(&bare_pair),
+            single_cost,
+            "two functions sharing one module scope must count that scope once"
+        );
+        let channel = ChannelState::new(None);
+        channel
+            .send(module_function("f", Some(scope)))
+            .expect("a module function within budget is sendable");
+        let huge_scope = module_scope([(
+            "payload".to_string(),
+            Value::Text("x".repeat(MAX_CHANNEL_BUFFER_BYTES)),
+        )]);
+        let huge = module_function("f", Some(huge_scope));
+        assert!(
+            matches!(channel.send(huge), Err(ChannelFailure::Limit(_))),
+            "sending a module function over the byte budget must fail with Limit"
+        );
+    }
+
+    #[test]
+    fn edge_channel_byte_budget_terminates_on_cyclic_module_scope() {
+        let payload = 4096usize;
+        let record = Value::record(Fields::new());
+        let scope = module_scope([
+            ("record".to_string(), record.clone()),
+            ("payload".to_string(), Value::Text("x".repeat(payload))),
+        ]);
+        let function = module_function("f", Some(Arc::clone(&scope)));
+        insert_raw_field(&record, "loop", function.clone());
+        let bytes = value_bytes(&function);
+        assert!(
+            bytes >= payload,
+            "cyclic module scope must still count its payload: {bytes} < {payload}"
+        );
+        assert!(
+            bytes < payload * 2,
+            "cyclic module scope must be walked once, not repeated: {bytes}"
         );
     }
 
