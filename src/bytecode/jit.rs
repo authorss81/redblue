@@ -819,7 +819,7 @@ impl NativeProgram {
                 match &instruction.op {
                     IrOp::Nop
                     | IrOp::Const(_)
-                    | IrOp::Load(_)
+                    | IrOp::Load { .. }
                     | IrOp::DefFunction { .. }
                     | IrOp::DropBinding(_)
                     | IrOp::StoreLoopVariable(_) => {}
@@ -1084,7 +1084,7 @@ pub fn compile_chunk_with_backend(
         .main
         .code
         .iter()
-        .map(|instruction| Span::new(instruction.line as usize, 1))
+        .map(|instruction| Span::new(instruction.line as usize, instruction.column as usize))
         .collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
@@ -1133,7 +1133,7 @@ pub fn load_aot_chunk(
         .main
         .code
         .iter()
-        .map(|instruction| Span::new(instruction.line as usize, 1))
+        .map(|instruction| Span::new(instruction.line as usize, instruction.column as usize))
         .collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
@@ -1431,11 +1431,11 @@ fn inline_direct_calls(
         let mut replacement = Vec::with_capacity(old.len());
         for (instruction_index, instruction) in old.into_iter().enumerate() {
             let call_offset = instruction.offset;
-            let call_line = main_block
+            let (call_line, call_column) = main_block
                 .code
                 .get(call_offset as usize)
-                .map(|site| site.line)
-                .unwrap_or(0);
+                .map(|site| (site.line, site.column))
+                .unwrap_or((0, 0));
             let call_result = instruction.result;
             let (name, args) = match &instruction.op {
                 IrOp::Call { name, args } => (*name, args.clone()),
@@ -1482,6 +1482,7 @@ fn inline_direct_calls(
             let site = InlineCallSite {
                 offset: call_offset,
                 line: call_line,
+                column: call_column,
                 result: call_result,
             };
             let inlined = {
@@ -1581,7 +1582,7 @@ fn ir_op_operands(op: &IrOp) -> Vec<ValueId> {
     match op {
         IrOp::Nop
         | IrOp::Const(_)
-        | IrOp::Load(_)
+        | IrOp::Load { .. }
         | IrOp::DefFunction { .. }
         | IrOp::DropBinding(_)
         | IrOp::StoreLoopVariable(_) => Vec::new(),
@@ -1644,7 +1645,7 @@ fn name_referenced_outside(
                 continue;
             }
             let referenced = match &instruction.op {
-                IrOp::Load(constant)
+                IrOp::Load { name: constant, .. }
                 | IrOp::Store { name: constant, .. }
                 | IrOp::DeclareConst { name: constant, .. }
                 | IrOp::DropBinding(constant)
@@ -1681,6 +1682,7 @@ fn find_direct_callee<'a>(
 struct InlineCallSite {
     offset: u32,
     line: u32,
+    column: u32,
     result: Option<ValueId>,
 }
 
@@ -1708,11 +1710,13 @@ impl InlineEmitter<'_> {
         out: &mut Vec<crate::bytecode::ir::IrInstruction>,
         site: InlineCallSite,
         line: u32,
+        column: u32,
         result: Option<ValueId>,
         op: IrOp,
     ) {
         let offset = self.spans.len() as u32;
-        self.spans.push(Span::new(line.max(1) as usize, 1));
+        self.spans
+            .push(Span::new(line.max(1) as usize, column.max(1) as usize));
         self.inline_offsets.insert(offset, site.offset);
         out.push(crate::bytecode::ir::IrInstruction { offset, result, op });
     }
@@ -1753,17 +1757,17 @@ fn inline_callee_body(
     let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let mut dropped_params: BTreeSet<usize> = BTreeSet::new();
     let mut out = Vec::new();
-    let line_for = |offset: u32| {
+    let position_for = |offset: u32| {
         callee_block
             .code
             .get(offset as usize)
-            .map(|instruction| instruction.line)
-            .unwrap_or(site.line)
+            .map(|instruction| (instruction.line, instruction.column))
+            .unwrap_or((site.line, site.column))
     };
-    let mut return_line = site.line;
+    let mut return_position = (site.line, site.column);
     for instruction in &block.instructions {
         let original = instruction.result;
-        let line = line_for(instruction.offset);
+        let (line, column) = position_for(instruction.offset);
         match &instruction.op {
             IrOp::Nop => {}
             IrOp::DropBinding(name) => {
@@ -1774,7 +1778,7 @@ fn inline_callee_body(
                 let index = param_index(*name)?;
                 dropped_params.insert(index);
             }
-            IrOp::Load(name) => {
+            IrOp::Load { name, .. } => {
                 let index = param_index(*name)?;
                 if dropped_params.contains(&index) {
                     return None;
@@ -1782,14 +1786,21 @@ fn inline_callee_body(
                 let argument = *args.get(index)?;
                 let result = original?;
                 map.insert(result, argument);
-                return_line = line;
+                return_position = (line, column);
             }
             IrOp::Const(index) => {
                 let result = original?;
                 let mapped = emit.value_for(result, returned, site);
-                emit.push(&mut out, site, line, Some(mapped), IrOp::Const(*index));
+                emit.push(
+                    &mut out,
+                    site,
+                    line,
+                    column,
+                    Some(mapped),
+                    IrOp::Const(*index),
+                );
                 map.insert(result, mapped);
-                return_line = line;
+                return_position = (line, column);
             }
             IrOp::Binary {
                 opcode,
@@ -1804,6 +1815,7 @@ fn inline_callee_body(
                     &mut out,
                     site,
                     line,
+                    column,
                     Some(mapped),
                     IrOp::Binary {
                         opcode: *opcode,
@@ -1812,7 +1824,7 @@ fn inline_callee_body(
                     },
                 );
                 map.insert(result, mapped);
-                return_line = line;
+                return_position = (line, column);
             }
             IrOp::Unary { opcode, operand } => {
                 let result = original?;
@@ -1822,6 +1834,7 @@ fn inline_callee_body(
                     &mut out,
                     site,
                     line,
+                    column,
                     Some(mapped),
                     IrOp::Unary {
                         opcode: *opcode,
@@ -1829,7 +1842,7 @@ fn inline_callee_body(
                     },
                 );
                 map.insert(result, mapped);
-                return_line = line;
+                return_position = (line, column);
             }
             IrOp::Pop(_) => {}
             _ => return None,
@@ -1841,7 +1854,8 @@ fn inline_callee_body(
             emit.push(
                 &mut out,
                 site,
-                return_line,
+                return_position.0,
+                return_position.1,
                 Some(expected),
                 IrOp::Copy(mapped_return),
             );
@@ -1994,7 +2008,7 @@ pub fn compile_block_with_backend(
     let mut spans: Vec<Span> = block
         .code
         .iter()
-        .map(|instruction| Span::new(instruction.line as usize, 1))
+        .map(|instruction| Span::new(instruction.line as usize, instruction.column as usize))
         .collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
@@ -2336,7 +2350,7 @@ fn prepare(
                         )));
                     }
                 }
-                IrOp::Load(name) => {
+                IrOp::Load { name, .. } => {
                     check_name(*name, offset)?;
                     used_names.insert(*name);
                 }
@@ -3589,14 +3603,18 @@ fn execute_portable(
                         values[result as usize] = tag;
                     }
                 }
-                IrOp::Load(name) => {
+                IrOp::Load { name, receiver } => {
                     let slot = name_slot(program, *name, instruction.offset)?;
                     let value = state.var_values[slot];
                     if value == TAG_UNBOUND {
-                        unknown_var_runtime(state, slot as u32, span);
-                        return Ok(0);
-                    }
-                    if let Some(result) = instruction.result {
+                        if !*receiver {
+                            unknown_var_runtime(state, slot as u32, span);
+                            return Ok(0);
+                        }
+                        if let Some(result) = instruction.result {
+                            values[result as usize] = TAG_NOTHING;
+                        }
+                    } else if let Some(result) = instruction.result {
                         values[result as usize] = value;
                     }
                 }
@@ -4831,18 +4849,24 @@ mod native {
                 emitter.mov_rm(R14, (*index as i32) * 8, RAX);
                 store_result(emitter, instruction.result);
             }
-            IrOp::Load(name) => {
+            IrOp::Load { name, receiver } => {
                 let slot = name_slot_of(constants, prepared, *name, offset)?;
                 let ok = emitter.new_label();
                 emitter.mov_rm(R13, (slot as i32) * 8, RAX);
                 emitter.cmp_ri32(RAX, TAG_UNBOUND as i32);
-                emitter.jcc_label(0x85, ok); // jne
-                emitter.mov_arg_ri(0, slot as i64);
-                emitter.mov_arg_ri(1, offset as i64);
-                emitter.mov_arg_rr(2, R15);
-                emitter.call_abs(rt_unknown_var as *const () as usize);
-                emitter.jmp_label(*error_label);
-                emitter.bind(ok);
+                if *receiver {
+                    emitter.jcc_label(0x85, ok); // jne: binding exists
+                    emitter.mov_ri(RAX, TAG_NOTHING);
+                    emitter.bind(ok);
+                } else {
+                    emitter.jcc_label(0x85, ok); // jne
+                    emitter.mov_arg_ri(0, slot as i64);
+                    emitter.mov_arg_ri(1, offset as i64);
+                    emitter.mov_arg_rr(2, R15);
+                    emitter.call_abs(rt_unknown_var as *const () as usize);
+                    emitter.jmp_label(*error_label);
+                    emitter.bind(ok);
+                }
                 store_result(emitter, instruction.result);
             }
             IrOp::Store { name, value } => {
@@ -5183,18 +5207,21 @@ mod tests {
                     arg: 0,
                     aux: 0,
                     line: 1,
+                    column: 1,
                 },
                 Instruction {
                     opcode: Opcode::Load,
                     arg: 0,
                     aux: 0,
                     line: 2,
+                    column: 5,
                 },
                 Instruction {
                     opcode: Opcode::Return,
                     arg: 0,
                     aux: 0,
                     line: 2,
+                    column: 5,
                 },
             ],
             blocks: Vec::new(),
@@ -5216,7 +5243,10 @@ mod tests {
                     IrInstruction {
                         offset: 1,
                         result: Some(0),
-                        op: IrOp::Load(0),
+                        op: IrOp::Load {
+                            name: 0,
+                            receiver: false,
+                        },
                     },
                 ],
                 terminator: IrTerminator::Return(Some(0)),
@@ -5226,6 +5256,7 @@ mod tests {
         let site = InlineCallSite {
             offset: 0,
             line: 1,
+            column: 1,
             result: Some(1),
         };
         let mut spans = Vec::new();

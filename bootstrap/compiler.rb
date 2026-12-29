@@ -344,7 +344,7 @@ end
 to encode(chunk)
     set G_BYTES to []
     put([82, 69, 68, 26])
-    put([9, 0])
+    put([10, 0])
     put(u32_le(length(chunk.p)))
     for each each_entry in chunk.p
         put([each_entry.t])
@@ -377,6 +377,7 @@ to encode_block(block)
         put(u32_le(each_instruction.a))
         put(u32_le(each_instruction.x))
         put(u32_le(each_instruction.l))
+        put(u32_le(each_instruction.c))
     end
     put(u32_le(length(block.b)))
     for each each_child in block.b
@@ -442,7 +443,11 @@ to column_after(src, start, next_pos, newlines, col)
     set column_after_i to 0
     set column_after_b to 0
     set column_after_stop to 0
-    set column_after_col to col + next_pos - start
+    set column_after_from to start
+    // Columns are counted in source characters, not bytes: every UTF-8
+    // continuation byte leaves the column where it was, so a token after a
+    // non-ASCII character gets the same column stage 1 reports.
+    set column_after_col to col
     if newlines > 0 then
         set column_after_col to 1
         set column_after_i to next_pos - 1
@@ -453,13 +458,25 @@ to column_after(src, start, next_pos, newlines, col)
             else
                 set column_after_b to src[column_after_i]
                 if column_after_b is 10 or column_after_b is 13 then
-                    set column_after_col to next_pos - column_after_i
+                    set column_after_from to column_after_i + 1
                     set column_after_stop to yes
                 else
                     set column_after_i to column_after_i - 1
                 end
             end
         end
+    end
+    set column_after_i to column_after_from
+    while column_after_i < next_pos
+        set column_after_b to src[column_after_i]
+        if column_after_b < 128 then
+            set column_after_col to column_after_col + 1
+        else
+            if column_after_b >= 192 then
+                set column_after_col to column_after_col + 1
+            end
+        end
+        set column_after_i to column_after_i + 1
     end
     give back column_after_col
 end
@@ -504,7 +521,7 @@ to lex(src)
             // some editors write it at the start of a file and some on every
             // lex_line. Stage 1 skips it wherever it finds it.
             set lex_pos to lex_pos + 3
-            set lex_col to lex_col + 3
+            set lex_col to lex_col + 1
         else
             set lex_r to lex_one(src, lex_pos, lex_line, lex_col)
             set lex_col to column_after(src, lex_pos, lex_r[1], lex_r[2], lex_col)
@@ -844,9 +861,10 @@ to token_line(tokens, pos)
     give back token_line_line
 end
 
-// The 1-based byte column of the token at `pos`, recorded by the lexer so the
-// terse-alias lookahead can tell `ret -1` from `ret - 1` and `ret(3)` from
-// `ret (3)` exactly as stage 1 does.
+// The 1-based character column of the token at `pos`, recorded by the lexer so
+// the terse-alias lookahead can tell `ret -1` from `ret - 1` and `ret(3)` from
+// `ret (3)` exactly as stage 1 does, and so every emitted instruction carries
+// the same source column as stage 1.
 to token_column(tokens, pos)
     set token_column_column to 0
     if pos >= 0 then
@@ -952,7 +970,7 @@ end
 to parse_statements(tokens, pos, depth, body)
     set pos to skip_newlines(tokens, pos)
     while token_kind(tokens, pos) is not "eof"
-        set parse_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos))
+        set parse_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos), token_column(tokens, pos))
         if parse_statements_r[0] is not nothing then
             set body to push(body, parse_statements_r[0])
         end
@@ -1303,7 +1321,7 @@ end
 // `Parser::parse_terse_set`: `let NAME = value`, `let NAME.field = value`,
 // `let A, B = x, y` and `let this = value`, building the same `set`,
 // `setproperty` and `setmultiple` nodes `parse_set` builds for `set ... to`.
-to parse_terse_set(tokens, pos, line)
+to parse_terse_set(tokens, pos, line, column)
     set parse_terse_set_out to nothing
     set parse_terse_set_name_pos to pos + 1
     set parse_terse_set_k to token_kind(tokens, parse_terse_set_name_pos)
@@ -1327,7 +1345,7 @@ to parse_terse_set(tokens, pos, line)
         end
         set parse_terse_set_eq to expect_terse_equal(tokens, parse_terse_set_prop_pos + 1, line)
         set parse_terse_set_r to parse_expression(tokens, parse_terse_set_eq, 0, 0)
-        set parse_terse_set_out to [{s: "setproperty", l: line, o: parse_terse_set_name, p: tokens[parse_terse_set_prop_pos].b, e: parse_terse_set_r[0]}, parse_terse_set_r[1]]
+        set parse_terse_set_out to [{s: "setproperty", l: line, col: column, o: parse_terse_set_name, p: tokens[parse_terse_set_prop_pos].b, e: parse_terse_set_r[0]}, parse_terse_set_r[1]]
     end
 
     if token_kind(tokens, parse_terse_set_after) is "comma" then
@@ -1370,7 +1388,7 @@ to parse_terse_set(tokens, pos, line)
             set parse_terse_set_seen to push(parse_terse_set_seen, parse_terse_set_names[parse_terse_set_i])
             set parse_terse_set_i to parse_terse_set_i + 1
         end
-        set parse_terse_set_out to [{s: "setmultiple", l: line, ns: parse_terse_set_names, vs: parse_terse_set_values}, parse_terse_set_values_pos]
+        set parse_terse_set_out to [{s: "setmultiple", l: line, col: column, ns: parse_terse_set_names, vs: parse_terse_set_values}, parse_terse_set_values_pos]
     end
 
     if type_of(parse_terse_set_out) is "nothing" then
@@ -1388,7 +1406,7 @@ to parse_terse_set(tokens, pos, line)
             end
             refuse(parse_terse_set_last_comma_line, "A let with 1 name cannot take " + to_text(parse_terse_set_value_count) + " values")
         end
-        set parse_terse_set_out to [{s: "set", l: line, n: parse_terse_set_name, e: parse_terse_set_r[0]}, parse_terse_set_end]
+        set parse_terse_set_out to [{s: "set", l: line, col: column, n: parse_terse_set_name, e: parse_terse_set_r[0]}, parse_terse_set_end]
     end
     give back parse_terse_set_out
 end
@@ -1396,17 +1414,17 @@ end
 // `Parser::parse_terse_ret`: `ret [expr]` builds the same `return` node
 // `parse_return` builds for `give back [expr]`. The operand must start on the
 // same line as `ret`, so a bare `ret` leaves the next line its own statement.
-to parse_terse_ret(tokens, pos, line)
+to parse_terse_ret(tokens, pos, line, column)
     set parse_terse_ret_out to nothing
     set parse_terse_ret_operand to pos + 1
     if token_line(tokens, parse_terse_ret_operand) is line then
         if is_expression_start(tokens, parse_terse_ret_operand) then
             set parse_terse_ret_r to parse_expression(tokens, parse_terse_ret_operand, 0, 0)
-            set parse_terse_ret_out to [{s: "return", l: line, e: parse_terse_ret_r[0]}, parse_terse_ret_r[1]]
+            set parse_terse_ret_out to [{s: "return", l: line, col: column, e: parse_terse_ret_r[0]}, parse_terse_ret_r[1]]
         end
     end
     if type_of(parse_terse_ret_out) is "nothing" then
-        set parse_terse_ret_out to [{s: "return", l: line, e: nothing}, pos + 1]
+        set parse_terse_ret_out to [{s: "return", l: line, col: column, e: nothing}, pos + 1]
     end
     give back parse_terse_ret_out
 end
@@ -1448,7 +1466,7 @@ end
 // The statement dispatch of `Parser::parse_statement_inner`, one flat branch per
 // keyword so that no branch nests inside another. `line` is a parameter because
 // the line is needed after the branch's own parse has run.
-to parse_statement(tokens, pos, depth, line)
+to parse_statement(tokens, pos, depth, line, column)
     set parse_statement_stmt to nothing
     set parse_statement_pos to pos
 
@@ -1459,28 +1477,28 @@ to parse_statement(tokens, pos, depth, line)
     if token_kind(tokens, pos) is "id" then
         if word_at(tokens, pos) is "let" then
             if terse_let_alias_ahead(tokens, pos) is yes then
-                set parse_statement_r to parse_terse_set(tokens, pos, line)
+                set parse_statement_r to parse_terse_set(tokens, pos, line, column)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
             end
         end
         if word_at(tokens, pos) is "ret" then
             if terse_ret_alias_ahead(tokens, pos) is yes then
-                set parse_statement_r to parse_terse_ret(tokens, pos, line)
+                set parse_statement_r to parse_terse_ret(tokens, pos, line, column)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
             end
         end
         if word_at(tokens, pos) is "fn" then
             if terse_fn_alias_ahead(tokens, pos) is yes then
-                set parse_statement_r to parse_function(tokens, pos, depth, line)
+                set parse_statement_r to parse_function(tokens, pos, depth, line, column)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
             end
         end
         if word_at(tokens, pos) is "when" then
             if when_statement_ahead(tokens, pos) is yes then
-                set parse_statement_r to parse_when(tokens, pos, depth, line)
+                set parse_statement_r to parse_when(tokens, pos, depth, line, column)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
             end
@@ -1489,100 +1507,100 @@ to parse_statement(tokens, pos, depth, line)
 
     if token_kind(tokens, pos) is "say" then
         set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
-        set parse_statement_stmt to {s: "say", l: line, e: parse_statement_r[0]}
+        set parse_statement_stmt to {s: "say", l: line, col: column, e: parse_statement_r[0]}
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "print" then
         set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
-        set parse_statement_stmt to {s: "print", l: line, e: parse_statement_r[0]}
+        set parse_statement_stmt to {s: "print", l: line, col: column, e: parse_statement_r[0]}
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "set" then
-        set parse_statement_r to parse_set(tokens, pos + 1, line)
+        set parse_statement_r to parse_set(tokens, pos + 1, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "constant" then
-        set parse_statement_r to parse_constant(tokens, pos + 1, line)
+        set parse_statement_r to parse_constant(tokens, pos + 1, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "import" then
         set parse_statement_r to parse_import(tokens, pos + 1)
-        set parse_statement_stmt to {s: "import", l: line, items: parse_statement_r[0]}
+        set parse_statement_stmt to {s: "import", l: line, col: column, items: parse_statement_r[0]}
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "if" then
-        set parse_statement_r to parse_if(tokens, pos, depth, line)
+        set parse_statement_r to parse_if(tokens, pos, depth, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "unless" then
-        set parse_statement_r to parse_unless(tokens, pos, depth, line)
+        set parse_statement_r to parse_unless(tokens, pos, depth, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "for" then
-        set parse_statement_r to parse_for(tokens, pos, depth, line)
+        set parse_statement_r to parse_for(tokens, pos, depth, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "repeat" then
-        set parse_statement_r to parse_repeat(tokens, pos, depth, line)
+        set parse_statement_r to parse_repeat(tokens, pos, depth, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "while" then
-        set parse_statement_r to parse_while(tokens, pos, depth, line)
+        set parse_statement_r to parse_while(tokens, pos, depth, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "break" then
-        set parse_statement_stmt to {s: "break", l: line}
+        set parse_statement_stmt to {s: "break", l: line, col: column}
         set parse_statement_pos to pos + 1
     end
     if token_kind(tokens, pos) is "skip" then
-        set parse_statement_stmt to {s: "skip", l: line}
+        set parse_statement_stmt to {s: "skip", l: line, col: column}
         set parse_statement_pos to pos + 1
     end
     if token_kind(tokens, pos) is "return" or token_kind(tokens, pos) is "giveback" then
-        set parse_statement_r to parse_return(tokens, pos, line)
+        set parse_statement_r to parse_return(tokens, pos, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "to" then
-        set parse_statement_r to parse_function(tokens, pos, depth, line)
+        set parse_statement_r to parse_function(tokens, pos, depth, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "object" then
-        set parse_statement_r to parse_object(tokens, pos, depth, line)
+        set parse_statement_r to parse_object(tokens, pos, depth, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "try" then
-        set parse_statement_r to parse_try(tokens, pos, depth, line)
+        set parse_statement_r to parse_try(tokens, pos, depth, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "module" then
-        set parse_statement_r to parse_module(tokens, pos, depth, line)
+        set parse_statement_r to parse_module(tokens, pos, depth, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "export" then
-        set parse_statement_r to parse_export(tokens, pos + 1, line)
+        set parse_statement_r to parse_export(tokens, pos + 1, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "test" then
-        set parse_statement_r to parse_test(tokens, pos, depth, line)
+        set parse_statement_r to parse_test(tokens, pos, depth, line, column)
         set parse_statement_stmt to parse_statement_r[0]
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "expect" then
         set parse_statement_r to parse_expect(tokens, pos + 1)
-        set parse_statement_stmt to {s: "expr", l: line, e: {k: "expect", a: parse_statement_r[0][0], b: parse_statement_r[0][1]}}
+        set parse_statement_stmt to {s: "expr", l: line, col: column, e: {k: "expect", a: parse_statement_r[0][0], b: parse_statement_r[0][1]}}
         set parse_statement_pos to parse_statement_r[1]
     end
     if token_kind(tokens, pos) is "nl" then
@@ -1593,7 +1611,7 @@ to parse_statement(tokens, pos, depth, line)
     // because a name a Redblue function assigns is one program-wide name.
     if is_expression_statement(tokens, pos) is yes then
         set parse_statement_r to parse_expression(tokens, pos, 0, 0)
-        set parse_statement_stmt to {s: "expr", l: line, e: parse_statement_r[0]}
+        set parse_statement_stmt to {s: "expr", l: line, col: column, e: parse_statement_r[0]}
         set parse_statement_pos to parse_statement_r[1]
     end
 
@@ -1682,7 +1700,7 @@ end
 // `give` and `back` are each a `giveback` token, so the pair is two tokens and
 // one statement. Reading only the first left the second to start a statement of
 // its own, which made `give back 5` a valueless return plus the expression `5`.
-to parse_return(tokens, pos, line)
+to parse_return(tokens, pos, line, column)
     set parse_return_out to nothing
     set parse_return_pos to pos + 1
     if token_kind(tokens, pos) is "giveback" and token_kind(tokens, parse_return_pos) is "giveback" then
@@ -1690,10 +1708,10 @@ to parse_return(tokens, pos, line)
     end
     if is_expression_start(tokens, parse_return_pos) then
         set parse_return_r to parse_expression(tokens, parse_return_pos, 0, 0)
-        set parse_return_out to [{s: "return", l: line, e: parse_return_r[0]}, parse_return_r[1]]
+        set parse_return_out to [{s: "return", l: line, col: column, e: parse_return_r[0]}, parse_return_r[1]]
     end
     if type_of(parse_return_out) is "nothing" then
-        set parse_return_out to [{s: "return", l: line, e: nothing}, parse_return_pos]
+        set parse_return_out to [{s: "return", l: line, col: column, e: nothing}, parse_return_pos]
     end
     give back parse_return_out
 end
@@ -1830,7 +1848,7 @@ to is_operand_start(tokens, pos)
 end
 
 // `set NAME to <expr>` and `set NAME.field to <expr>`.
-to parse_set(tokens, pos, line)
+to parse_set(tokens, pos, line, column)
     set parse_set_k to token_kind(tokens, pos)
     set parse_set_out to nothing
     if parse_set_k is not "id" then
@@ -1845,7 +1863,7 @@ to parse_set(tokens, pos, line)
         end
         set parse_set_q to expect_kind(tokens, pos + 3, "to")
         set parse_set_r to parse_expression(tokens, parse_set_q, 0, 0)
-        set parse_set_stmt to {s: "setproperty", l: line, o: tokens[pos].b, p: tokens[pos + 2].b, e: parse_set_r[0]}
+        set parse_set_stmt to {s: "setproperty", l: line, col: column, o: tokens[pos].b, p: tokens[pos + 2].b, e: parse_set_r[0]}
         set parse_set_out to [parse_set_stmt, parse_set_r[1]]
     end
     if token_kind(tokens, pos + 1) is "comma" then
@@ -1890,14 +1908,14 @@ to parse_set(tokens, pos, line)
             set parse_set_seen to push(parse_set_seen, each_set_name)
             set parse_set_name_pos to parse_set_name_pos + 2
         end
-        set parse_set_stmt to {s: "setmultiple", l: line, ns: parse_set_names, vs: parse_set_values}
+        set parse_set_stmt to {s: "setmultiple", l: line, col: column, ns: parse_set_names, vs: parse_set_values}
         set parse_set_out to [parse_set_stmt, parse_set_values_pos]
     end
     if type_of(parse_set_stmt) is "nothing" then
         if token_kind(tokens, pos + 1) is not "dot" then
             set parse_set_q to expect_kind(tokens, pos + 1, "to")
             set parse_set_r to parse_expression(tokens, parse_set_q, 0, 0)
-            set parse_set_stmt to {s: "set", l: line, n: tokens[pos].b, e: parse_set_r[0]}
+            set parse_set_stmt to {s: "set", l: line, col: column, n: tokens[pos].b, e: parse_set_r[0]}
             set parse_set_out to [parse_set_stmt, parse_set_r[1]]
         end
     end
@@ -1905,13 +1923,13 @@ to parse_set(tokens, pos, line)
 end
 
 // `constant NAME to <expr>`.
-to parse_constant(tokens, pos, line)
+to parse_constant(tokens, pos, line, column)
     if token_kind(tokens, pos) is not "id" then
         refuse(line, "expected a name after 'constant'")
     end
     set parse_constant_p to expect_kind(tokens, pos + 1, "to")
     set parse_constant_r to parse_expression(tokens, parse_constant_p, 0, 0)
-    set parse_constant_out to [{s: "constant", l: line, n: tokens[pos].b, e: parse_constant_r[0]}, parse_constant_r[1]]
+    set parse_constant_out to [{s: "constant", l: line, col: column, n: tokens[pos].b, e: parse_constant_r[0]}, parse_constant_r[1]]
     give back parse_constant_out
 end
 
@@ -1986,7 +2004,7 @@ to parse_block_statements(tokens, pos, depth, stops, body, done)
             if contains(stops, token_kind(tokens, pos)) then
                 set done to yes
             else
-                set parse_block_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos))
+                set parse_block_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos), token_column(tokens, pos))
                 if parse_block_statements_r[0] is not nothing then
                     set body to push(body, parse_block_statements_r[0])
                 end
@@ -1998,21 +2016,21 @@ to parse_block_statements(tokens, pos, depth, stops, body, done)
 end
 
 // `if <expr> then ... else ... end`.
-to parse_if(tokens, pos, depth, line)
+to parse_if(tokens, pos, depth, line, column)
     set parse_if_cond to parse_expression(tokens, pos + 1, 0, 0)
-    give back parse_if_then(tokens, parse_if_cond[1], depth, line, parse_if_cond[0])
+    give back parse_if_then(tokens, parse_if_cond[1], depth, line, column, parse_if_cond[0])
 end
 
-to parse_if_then(tokens, pos, depth, line, cond)
+to parse_if_then(tokens, pos, depth, line, column, cond)
     set parse_if_then_p to expect_kind(tokens, skip_newlines(tokens, pos), "then")
     set parse_if_then_body to parse_block_body(tokens, parse_if_then_p, check_depth(line, depth + 1, "blocks"), ["end", "else"])
     set parse_if_then_out to nothing
     if token_kind(tokens, parse_if_then_body[1]) is "else" then
-        set parse_if_then_out to parse_if_else_branch(tokens, parse_if_then_body[1] + 1, depth + 1, line, cond, parse_if_then_body[0])
+        set parse_if_then_out to parse_if_else_branch(tokens, parse_if_then_body[1] + 1, depth + 1, line, column, cond, parse_if_then_body[0])
     end
     if type_of(parse_if_then_out) is "nothing" then
         set parse_if_then_q to expect_kind(tokens, parse_if_then_body[1], "end")
-        set parse_if_then_out to [{s: "if", l: line, c: cond, t: parse_if_then_body[0], e: []}, parse_if_then_q]
+        set parse_if_then_out to [{s: "if", l: line, col: column, c: cond, t: parse_if_then_body[0], e: []}, parse_if_then_q]
     end
     give back parse_if_then_out
 end
@@ -2027,108 +2045,108 @@ end
 // An `if` on the same line as `else` is the next arm of this chain, not a
 // nested statement in its else body: it shares the one `end` the whole chain
 // closes on. A newline between the words keeps the nested-statement reading.
-to parse_if_else_branch(tokens, pos, depth, line, cond, then_branch)
+to parse_if_else_branch(tokens, pos, depth, line, column, cond, then_branch)
     set parse_if_else_branch_after to skip_newlines(tokens, pos)
     set parse_if_else_branch_else_line to token_line(tokens, pos - 1)
     set parse_if_else_branch_out to nothing
     if token_kind(tokens, parse_if_else_branch_after) is "if" then
         if token_line(tokens, parse_if_else_branch_after) is parse_if_else_branch_else_line then
-            set parse_if_else_branch_nested to parse_if(tokens, parse_if_else_branch_after, depth, token_line(tokens, parse_if_else_branch_after))
-            set parse_if_else_branch_out to [{s: "if", l: line, c: cond, t: then_branch, e: [parse_if_else_branch_nested[0]]}, parse_if_else_branch_nested[1]]
+            set parse_if_else_branch_nested to parse_if(tokens, parse_if_else_branch_after, depth, token_line(tokens, parse_if_else_branch_after), token_column(tokens, parse_if_else_branch_after))
+            set parse_if_else_branch_out to [{s: "if", l: line, col: column, c: cond, t: then_branch, e: [parse_if_else_branch_nested[0]]}, parse_if_else_branch_nested[1]]
         end
     end
     if type_of(parse_if_else_branch_out) is "nothing" then
         set parse_if_else_branch_tail to parse_block_body(tokens, pos, depth, ["end"])
-        set parse_if_else_branch_out to parse_if_finish(tokens, parse_if_else_branch_tail[1], line, cond, then_branch, parse_if_else_branch_tail[0])
+        set parse_if_else_branch_out to parse_if_finish(tokens, parse_if_else_branch_tail[1], line, column, cond, then_branch, parse_if_else_branch_tail[0])
     end
     give back parse_if_else_branch_out
 end
 
-to parse_if_finish(tokens, pos, line, cond, then_branch, else_branch)
+to parse_if_finish(tokens, pos, line, column, cond, then_branch, else_branch)
     set parse_if_finish_q to expect_kind(tokens, pos, "end")
-    set parse_if_finish_out to [{s: "if", l: line, c: cond, t: then_branch, e: else_branch}, parse_if_finish_q]
+    set parse_if_finish_out to [{s: "if", l: line, col: column, c: cond, t: then_branch, e: else_branch}, parse_if_finish_q]
     give back parse_if_finish_out
 end
 
 // `unless` has no `else` arm: the grammar refuses one, so a block that writes
 // one is a parse error here as it is in stage 1.
-to parse_unless(tokens, pos, depth, line)
+to parse_unless(tokens, pos, depth, line, column)
     set parse_unless_cond to parse_expression(tokens, pos + 1, 0, 0)
-    give back parse_unless_then(tokens, parse_unless_cond[1], depth, line, parse_unless_cond[0])
+    give back parse_unless_then(tokens, parse_unless_cond[1], depth, line, column, parse_unless_cond[0])
 end
 
-to parse_unless_then(tokens, pos, depth, line, cond)
+to parse_unless_then(tokens, pos, depth, line, column, cond)
     set parse_unless_then_p to expect_kind(tokens, skip_newlines(tokens, pos), "then")
     set parse_unless_then_body to parse_block_body(tokens, parse_unless_then_p, check_depth(line, depth + 1, "blocks"), ["end"])
     set parse_unless_then_q to expect_kind(tokens, parse_unless_then_body[1], "end")
-    set parse_unless_then_out to [{s: "unless", l: line, c: cond, t: parse_unless_then_body[0]}, parse_unless_then_q]
+    set parse_unless_then_out to [{s: "unless", l: line, col: column, c: cond, t: parse_unless_then_body[0]}, parse_unless_then_q]
     give back parse_unless_then_out
 end
 
 // `for each x in <list>` or `for each i from <a> to <b> [by <step>]`. `by` is
 // matched as the identifier the lexer produced, because it is not a keyword: a
 // parameter may be named `by`.
-to parse_for(tokens, pos, depth, line)
+to parse_for(tokens, pos, depth, line, column)
     if token_kind(tokens, pos + 1) is not "each" then
         refuse(line, "expected 'each' after 'for'")
     end
     if token_kind(tokens, pos + 2) is not "id" then
         refuse(line, "expected a variable name")
     end
-    give back parse_for_body(tokens, pos + 3, depth, line, tokens[pos + 2].b)
+    give back parse_for_body(tokens, pos + 3, depth, line, column, tokens[pos + 2].b)
 end
 
-to parse_for_body(tokens, pos, depth, line, variable)
+to parse_for_body(tokens, pos, depth, line, column, variable)
     set parse_for_body_out to nothing
     if token_kind(tokens, pos) is "from" then
         set parse_for_body_start to parse_expression(tokens, pos + 1, 0, 0)
         set parse_for_body_q to expect_kind(tokens, parse_for_body_start[1], "to")
         set parse_for_body_stop to parse_expression(tokens, parse_for_body_q, 0, 0)
-        set parse_for_body_out to parse_for_range(tokens, parse_for_body_stop[1], depth, line, variable, parse_for_body_start[0], parse_for_body_stop[0])
+        set parse_for_body_out to parse_for_range(tokens, parse_for_body_stop[1], depth, line, column, variable, parse_for_body_start[0], parse_for_body_stop[0])
     end
     if type_of(parse_for_body_out) is "nothing" then
         set parse_for_body_q to expect_kind(tokens, pos, "in")
         set parse_for_body_iter to parse_expression(tokens, parse_for_body_q, 0, 0)
-        set parse_for_body_out to parse_for_each(tokens, parse_for_body_iter[1], depth, line, variable, parse_for_body_iter[0])
+        set parse_for_body_out to parse_for_each(tokens, parse_for_body_iter[1], depth, line, column, variable, parse_for_body_iter[0])
     end
     give back parse_for_body_out
 end
 
-to parse_for_each(tokens, pos, depth, line, variable, iterable)
+to parse_for_each(tokens, pos, depth, line, column, variable, iterable)
     set parse_for_each_body to parse_block_body(tokens, pos, check_depth(line, depth + 1, "blocks"), ["end"])
     set parse_for_each_q to expect_kind(tokens, parse_for_each_body[1], "end")
-    set parse_for_each_out to [{s: "foreach", l: line, v: variable, e: iterable, t: parse_for_each_body[0]}, parse_for_each_q]
+    set parse_for_each_out to [{s: "foreach", l: line, col: column, v: variable, e: iterable, t: parse_for_each_body[0]}, parse_for_each_q]
     give back parse_for_each_out
 end
 
-to parse_for_range(tokens, pos, depth, line, variable, start, stop)
+to parse_for_range(tokens, pos, depth, line, column, variable, start, stop)
     set parse_for_range_out to nothing
     if word_at(tokens, pos) is "by" then
         set parse_for_range_step to parse_expression(tokens, pos + 1, 0, 0)
-        set parse_for_range_out to parse_for_range_body(tokens, parse_for_range_step[1], depth, line, variable, start, stop, parse_for_range_step[0], yes)
+        set parse_for_range_out to parse_for_range_body(tokens, parse_for_range_step[1], depth, line, column, variable, start, stop, parse_for_range_step[0], yes)
     end
     if type_of(parse_for_range_out) is "nothing" then
-        set parse_for_range_out to parse_for_range_body(tokens, pos, depth, line, variable, start, stop, nothing, no)
+        set parse_for_range_out to parse_for_range_body(tokens, pos, depth, line, column, variable, start, stop, nothing, no)
     end
     give back parse_for_range_out
 end
 
-to parse_for_range_body(tokens, pos, depth, line, variable, start, stop, step, has_step)
+to parse_for_range_body(tokens, pos, depth, line, column, variable, start, stop, step, has_step)
     set parse_for_range_body_inner to parse_block_body(tokens, pos, check_depth(line, depth + 1, "blocks"), ["end"])
     set parse_for_range_body_q to expect_kind(tokens, parse_for_range_body_inner[1], "end")
-    set parse_for_range_body_out to [{s: "forrange", l: line, v: variable, a: start, b: stop, step: step, has_step: has_step, t: parse_for_range_body_inner[0]}, parse_for_range_body_q]
+    set parse_for_range_body_out to [{s: "forrange", l: line, col: column, v: variable, a: start, b: stop, step: step, has_step: has_step, t: parse_for_range_body_inner[0]}, parse_for_range_body_q]
     give back parse_for_range_body_out
 end
 
 // `repeat <expr> times ... end` or `repeat ... until <condition>`.
-to parse_repeat(tokens, pos, depth, line)
+to parse_repeat(tokens, pos, depth, line, column)
     set parse_repeat_out to nothing
     if opens_post_test_loop(tokens, pos + 1) then
-        set parse_repeat_out to parse_repeat_until(tokens, pos + 1, depth, line)
+        set parse_repeat_out to parse_repeat_until(tokens, pos + 1, depth, line, column)
     end
     if type_of(parse_repeat_out) is "nothing" then
         set parse_repeat_count to parse_expression(tokens, pos + 1, 0, 0)
-        set parse_repeat_out to parse_repeat_body(tokens, parse_repeat_count[1], depth, line, parse_repeat_count[0])
+        set parse_repeat_out to parse_repeat_body(tokens, parse_repeat_count[1], depth, line, column, parse_repeat_count[0])
     end
     give back parse_repeat_out
 end
@@ -2181,22 +2199,23 @@ to line_ends_in_until(tokens, pos)
     give back line_ends_in_until_yes
 end
 
-to parse_repeat_until(tokens, pos, depth, line)
+to parse_repeat_until(tokens, pos, depth, line, column)
     set parse_repeat_until_body to parse_block_body(tokens, skip_newlines(tokens, pos), check_depth(line, depth + 1, "blocks"), ["until", "end"])
     if token_kind(tokens, parse_repeat_until_body[1]) is not "until" then
         refuse(token_line(tokens, parse_repeat_until_body[1]), "A `repeat` loop is closed by an `until <condition>`, and this one has not got one")
     end
     set parse_repeat_until_line to token_line(tokens, parse_repeat_until_body[1])
+    set parse_repeat_until_col to token_column(tokens, parse_repeat_until_body[1])
     set parse_repeat_until_cond to parse_expression(tokens, parse_repeat_until_body[1] + 1, 0, 0)
-    set parse_repeat_until_out to [{s: "repeatuntil", l: line, t: parse_repeat_until_body[0], c: parse_repeat_until_cond[0], cl: parse_repeat_until_line}, parse_repeat_until_cond[1]]
+    set parse_repeat_until_out to [{s: "repeatuntil", l: line, col: column, t: parse_repeat_until_body[0], c: parse_repeat_until_cond[0], cl: parse_repeat_until_line, cc: parse_repeat_until_col}, parse_repeat_until_cond[1]]
     give back parse_repeat_until_out
 end
 
-to parse_repeat_body(tokens, pos, depth, line, count)
+to parse_repeat_body(tokens, pos, depth, line, column, count)
     set parse_repeat_body_p to expect_kind(tokens, pos, "times")
     set parse_repeat_body_inner to parse_block_body(tokens, parse_repeat_body_p, check_depth(line, depth + 1, "blocks"), ["end"])
     set parse_repeat_body_q to expect_kind(tokens, parse_repeat_body_inner[1], "end")
-    set parse_repeat_body_out to [{s: "repeat", l: line, e: count, t: parse_repeat_body_inner[0]}, parse_repeat_body_q]
+    set parse_repeat_body_out to [{s: "repeat", l: line, col: column, e: count, t: parse_repeat_body_inner[0]}, parse_repeat_body_q]
     give back parse_repeat_body_out
 end
 
@@ -2212,9 +2231,9 @@ to when_statement_ahead(tokens, pos)
 end
 
 // `when <value> matches <pattern> [if <guard>] then ... otherwise ... end`.
-to parse_when(tokens, pos, depth, line)
+to parse_when(tokens, pos, depth, line, column)
     set parse_when_value to parse_expression(tokens, pos + 1, 0, 0)
-    give back parse_when_arms(tokens, skip_newlines(tokens, parse_when_value[1]), depth, line, parse_when_value[0], [])
+    give back parse_when_arms(tokens, skip_newlines(tokens, parse_when_value[1]), depth, line, column, parse_when_value[0], [])
 end
 
 // The `matches` arms of one `when`, in a loop whose arm list and cursor are
@@ -2222,7 +2241,7 @@ end
 // per arm, and a nested `when` in an arm body must not overwrite the outer arm
 // list or cursor. The arm body's result is handed to `parse_when_arm_body_done`
 // as a parameter, never read back from a program-wide name after the call.
-to parse_when_arms(tokens, pos, depth, line, value, arms)
+to parse_when_arms(tokens, pos, depth, line, column, value, arms)
     set pos to skip_newlines(tokens, pos)
     while word_at(tokens, pos) is "matches"
         set parse_when_arms_step to parse_when_arms_after_arm(tokens, arms, parse_when_arm(tokens, pos + 1, depth, line))
@@ -2230,13 +2249,13 @@ to parse_when_arms(tokens, pos, depth, line, value, arms)
         set pos to parse_when_arms_step[1]
     end
     if word_at(tokens, pos) is "otherwise" then
-        give back parse_when_otherwise(tokens, skip_newlines(tokens, pos + 1), depth, line, value, arms)
+        give back parse_when_otherwise(tokens, skip_newlines(tokens, pos + 1), depth, line, column, value, arms)
     end
     if length(arms) is 0 then
         refuse(token_line(tokens, pos), "A 'when' statement needs at least one 'matches' arm before 'otherwise' or 'end'")
     end
     set parse_when_arms_end to expect_kind(tokens, pos, "end")
-    give back [{s: "when", l: line, v: value, arms: arms, o: [], ho: no}, parse_when_arms_end]
+    give back [{s: "when", l: line, col: column, v: value, arms: arms, o: [], ho: no}, parse_when_arms_end]
 end
 
 // The arm result is a parameter, and this helper never recurses, so a nested
@@ -2268,17 +2287,17 @@ to parse_when_arm_body_done(pattern, guard, body_r)
     give back [{p: pattern, g: guard, t: body_r[0]}, body_r[1]]
 end
 
-to parse_when_otherwise(tokens, pos, depth, line, value, arms)
-    give back parse_when_otherwise_body(tokens, depth, line, value, arms, parse_when_arm_body(tokens, pos, depth, line))
+to parse_when_otherwise(tokens, pos, depth, line, column, value, arms)
+    give back parse_when_otherwise_body(tokens, depth, line, column, value, arms, parse_when_arm_body(tokens, pos, depth, line))
 end
 
-to parse_when_otherwise_body(tokens, depth, line, value, arms, body_r)
+to parse_when_otherwise_body(tokens, depth, line, column, value, arms, body_r)
     set parse_when_otherwise_body_pos to skip_newlines(tokens, body_r[1])
     if length(arms) is 0 then
         refuse(token_line(tokens, parse_when_otherwise_body_pos), "A 'when' statement needs at least one 'matches' arm before 'otherwise' or 'end'")
     end
     set parse_when_otherwise_body_end to expect_kind(tokens, parse_when_otherwise_body_pos, "end")
-    give back [{s: "when", l: line, v: value, arms: arms, o: body_r[0], ho: yes}, parse_when_otherwise_body_end]
+    give back [{s: "when", l: line, col: column, v: value, arms: arms, o: body_r[0], ho: yes}, parse_when_otherwise_body_end]
 end
 
 // The body of one `when` arm. The loop state is in parameters so a nested
@@ -2296,7 +2315,7 @@ to parse_when_arm_statements(tokens, pos, depth, body, done)
         if at_when_arm_end(tokens, pos) then
             set done to yes
         else
-            set parse_when_arm_statements_step to parse_when_arm_statements_after(tokens, body, parse_statement(tokens, pos, depth, token_line(tokens, pos)))
+            set parse_when_arm_statements_step to parse_when_arm_statements_after(tokens, body, parse_statement(tokens, pos, depth, token_line(tokens, pos), token_column(tokens, pos)))
             set body to parse_when_arm_statements_step[0]
             set pos to parse_when_arm_statements_step[1]
         end
@@ -2615,99 +2634,99 @@ to encode_pattern_record(fields, i, acc)
 end
 
 // `while <expr> ... end` — no `then`: `while` takes the condition and the body.
-to parse_while(tokens, pos, depth, line)
+to parse_while(tokens, pos, depth, line, column)
     set parse_while_cond to parse_expression(tokens, pos + 1, 0, 0)
-    give back parse_while_body(tokens, parse_while_cond[1], depth, line, parse_while_cond[0])
+    give back parse_while_body(tokens, parse_while_cond[1], depth, line, column, parse_while_cond[0])
 end
 
-to parse_while_body(tokens, pos, depth, line, cond)
+to parse_while_body(tokens, pos, depth, line, column, cond)
     set parse_while_body_inner to parse_block_body(tokens, pos, check_depth(line, depth + 1, "blocks"), ["end"])
     set parse_while_body_q to expect_kind(tokens, parse_while_body_inner[1], "end")
-    set parse_while_body_out to [{s: "while", l: line, c: cond, t: parse_while_body_inner[0]}, parse_while_body_q]
+    set parse_while_body_out to [{s: "while", l: line, col: column, c: cond, t: parse_while_body_inner[0]}, parse_while_body_q]
     give back parse_while_body_out
 end
 
 // `to name(params) ... end`
-to parse_function(tokens, pos, depth, line)
-    give back parse_callable(tokens, pos + 1, check_depth(line, depth + 1, "blocks"), line, "function")
+to parse_function(tokens, pos, depth, line, column)
+    give back parse_callable(tokens, pos + 1, check_depth(line, depth + 1, "blocks"), line, column, "function")
 end
 
 // `to can name(params) ... end` inside an object body. `can` is optional
 // because SPEC.md writes the constructor without it.
-to parse_method(tokens, pos, depth, line)
+to parse_method(tokens, pos, depth, line, column)
     set parse_method_out to nothing
     if token_kind(tokens, pos + 1) is "can" then
-        set parse_method_out to parse_callable(tokens, pos + 2, depth, line, "method")
+        set parse_method_out to parse_callable(tokens, pos + 2, depth, line, column, "method")
     end
     if type_of(parse_method_out) is "nothing" then
-        set parse_method_out to parse_callable(tokens, pos + 1, depth, line, "method")
+        set parse_method_out to parse_callable(tokens, pos + 1, depth, line, column, "method")
     end
     give back parse_method_out
 end
 
 // The shared tail of `to name(...)` and `to can name(...)`.
-to parse_callable(tokens, pos, depth, line, kind)
+to parse_callable(tokens, pos, depth, line, column, kind)
     if token_kind(tokens, pos) is not "id" then
         refuse(token_line(tokens, pos), "expected a function name")
     end
-    give back parse_callable_params(tokens, pos + 1, depth, line, kind, tokens[pos].b)
+    give back parse_callable_params(tokens, pos + 1, depth, line, column, kind, tokens[pos].b)
 end
 
-to parse_callable_params(tokens, pos, depth, line, kind, name)
+to parse_callable_params(tokens, pos, depth, line, column, kind, name)
     set parse_callable_params_out to nothing
     if token_kind(tokens, pos) is "lparen" then
-        set parse_callable_params_out to parse_callable_args(tokens, pos + 1, depth, line, kind, name, [])
+        set parse_callable_params_out to parse_callable_args(tokens, pos + 1, depth, line, column, kind, name, [])
     end
     if type_of(parse_callable_params_out) is "nothing" then
         set parse_callable_params_body to parse_block_body(tokens, pos, depth, ["end"])
         set parse_callable_params_q to expect_kind(tokens, parse_callable_params_body[1], "end")
-        set parse_callable_params_out to [{s: kind, l: line, n: name, ps: [], t: parse_callable_params_body[0]}, parse_callable_params_q]
+        set parse_callable_params_out to [{s: kind, l: line, col: column, n: name, ps: [], t: parse_callable_params_body[0]}, parse_callable_params_q]
     end
     give back parse_callable_params_out
 end
 
 // The `(a, b)` of a callable, when it has one. The list is optional, so
 // `to f give back 1 end` and `to f() give back 1 end` are the same function.
-to parse_callable_args(tokens, pos, depth, line, kind, name, params)
+to parse_callable_args(tokens, pos, depth, line, column, kind, name, params)
     set parse_callable_args_out to nothing
     if token_kind(tokens, pos) is "id" then
         set parse_callable_args_next to push(params, tokens[pos].b)
         set parse_callable_args_p to pos + 1
         if token_kind(tokens, parse_callable_args_p) is "comma" then
-            set parse_callable_args_out to parse_callable_args(tokens, parse_callable_args_p + 1, depth, line, kind, name, parse_callable_args_next)
+            set parse_callable_args_out to parse_callable_args(tokens, parse_callable_args_p + 1, depth, line, column, kind, name, parse_callable_args_next)
         end
         if type_of(parse_callable_args_out) is "nothing" then
             set parse_callable_args_q to expect_kind(tokens, parse_callable_args_p, "rparen")
-            set parse_callable_args_out to parse_callable_finish(tokens, parse_callable_args_q, depth, line, kind, name, parse_callable_args_next)
+            set parse_callable_args_out to parse_callable_finish(tokens, parse_callable_args_q, depth, line, column, kind, name, parse_callable_args_next)
         end
     end
     if type_of(parse_callable_args_out) is "nothing" then
         set parse_callable_args_q to expect_kind(tokens, pos, "rparen")
-        set parse_callable_args_out to parse_callable_finish(tokens, parse_callable_args_q, depth, line, kind, name, params)
+        set parse_callable_args_out to parse_callable_finish(tokens, parse_callable_args_q, depth, line, column, kind, name, params)
     end
     give back parse_callable_args_out
 end
 
-to parse_callable_finish(tokens, pos, depth, line, kind, name, params)
+to parse_callable_finish(tokens, pos, depth, line, column, kind, name, params)
     set parse_callable_finish_body to parse_block_body(tokens, pos, depth, ["end"])
     set parse_callable_finish_q to expect_kind(tokens, parse_callable_finish_body[1], "end")
-    set parse_callable_finish_out to [{s: kind, l: line, n: name, ps: params, t: parse_callable_finish_body[0]}, parse_callable_finish_q]
+    set parse_callable_finish_out to [{s: kind, l: line, col: column, n: name, ps: params, t: parse_callable_finish_body[0]}, parse_callable_finish_q]
     give back parse_callable_finish_out
 end
 
 // `has name [default <expr>]`. `default` is not a keyword, so it is matched by
 // name, as stage 1 does.
-to parse_has(tokens, pos, line)
+to parse_has(tokens, pos, line, column)
     if token_kind(tokens, pos + 1) is not "id" then
         refuse(line, "expected a field name after 'has'")
     end
     set parse_has_out to nothing
     if word_at(tokens, pos + 2) is "default" then
         set parse_has_r to parse_expression(tokens, pos + 3, 0, 0)
-        set parse_has_out to [{s: "has", l: line, n: tokens[pos + 1].b, d: parse_has_r[0]}, parse_has_r[1]]
+        set parse_has_out to [{s: "has", l: line, col: column, n: tokens[pos + 1].b, d: parse_has_r[0]}, parse_has_r[1]]
     end
     if type_of(parse_has_out) is "nothing" then
-        set parse_has_out to [{s: "has", l: line, n: tokens[pos + 1].b, d: nothing}, pos + 2]
+        set parse_has_out to [{s: "has", l: line, col: column, n: tokens[pos + 1].b, d: nothing}, pos + 2]
     end
     give back parse_has_out
 end
@@ -2715,36 +2734,36 @@ end
 // An object body splits: `has` and `to can` are declarations the object reads,
 // and everything else is a statement of the enclosing block. The codegen makes
 // the same split, so the two agree about which half a statement lands in.
-to parse_object(tokens, pos, depth, line)
+to parse_object(tokens, pos, depth, line, column)
     if token_kind(tokens, pos + 1) is not "id" then
         refuse(line, "expected an object name")
     end
-    give back parse_object_parent(tokens, pos + 2, depth, line, tokens[pos + 1].b)
+    give back parse_object_parent(tokens, pos + 2, depth, line, column, tokens[pos + 1].b)
 end
 
-to parse_object_parent(tokens, pos, depth, line, name)
+to parse_object_parent(tokens, pos, depth, line, column, name)
     set parse_object_parent_out to nothing
     if token_kind(tokens, pos) is "extends" then
         if token_kind(tokens, pos + 1) is not "id" then
             refuse(line, "expected a parent object name")
         end
-        set parse_object_parent_out to parse_object_body(tokens, pos + 2, depth, line, name, tokens[pos + 1].b)
+        set parse_object_parent_out to parse_object_body(tokens, pos + 2, depth, line, column, name, tokens[pos + 1].b)
     end
     if type_of(parse_object_parent_out) is "nothing" then
-        set parse_object_parent_out to parse_object_body(tokens, pos, depth, line, name, [])
+        set parse_object_parent_out to parse_object_body(tokens, pos, depth, line, column, name, [])
     end
     give back parse_object_parent_out
 end
 
-to parse_object_body(tokens, pos, depth, line, name, parent)
-    give back parse_object_statements(tokens, skip_newlines(tokens, pos), depth, line, name, parent, [])
+to parse_object_body(tokens, pos, depth, line, column, name, parent)
+    give back parse_object_statements(tokens, skip_newlines(tokens, pos), depth, line, column, name, parent, [])
 end
 
-to parse_object_statements(tokens, pos, depth, line, name, parent, body)
+to parse_object_statements(tokens, pos, depth, line, column, name, parent, body)
     set parse_object_statements_p to skip_newlines(tokens, pos)
     set parse_object_statements_out to nothing
     if token_kind(tokens, parse_object_statements_p) is "end" then
-        set parse_object_statements_out to parse_object_finish(tokens, parse_object_statements_p + 1, line, name, parent, body)
+        set parse_object_statements_out to parse_object_finish(tokens, parse_object_statements_p + 1, line, column, name, parent, body)
     end
     if token_kind(tokens, parse_object_statements_p) is "eof" then
         refuse(line, "expected 'end' to close the object")
@@ -2755,7 +2774,7 @@ to parse_object_statements(tokens, pos, depth, line, name, parent, body)
         if parse_object_statements_r[0] is not nothing then
             set parse_object_statements_next to push(body, parse_object_statements_r[0])
         end
-        set parse_object_statements_out to parse_object_statements(tokens, parse_object_statements_r[1], depth, line, name, parent, parse_object_statements_next)
+        set parse_object_statements_out to parse_object_statements(tokens, parse_object_statements_r[1], depth, line, column, name, parent, parse_object_statements_next)
     end
     give back parse_object_statements_out
 end
@@ -2766,49 +2785,49 @@ to parse_object_member(tokens, pos, depth, line)
     // A `has` and a `to can` are lines of their own: each carries the line it
     // was written on, not the line of the `object` above it.
     if token_kind(tokens, pos) is "has" then
-        set parse_object_member_out to parse_has(tokens, pos, token_line(tokens, pos))
+        set parse_object_member_out to parse_has(tokens, pos, token_line(tokens, pos), token_column(tokens, pos))
     end
     if token_kind(tokens, pos) is "to" then
-        set parse_object_member_out to parse_method(tokens, pos, depth, token_line(tokens, pos))
+        set parse_object_member_out to parse_method(tokens, pos, depth, token_line(tokens, pos), token_column(tokens, pos))
     end
     if token_kind(tokens, pos) is not "has" then
         if token_kind(tokens, pos) is not "to" then
-            set parse_object_member_out to parse_statement(tokens, pos, depth, token_line(tokens, pos))
+            set parse_object_member_out to parse_statement(tokens, pos, depth, token_line(tokens, pos), token_column(tokens, pos))
         end
     end
     give back parse_object_member_out
 end
 
-to parse_object_finish(tokens, pos, line, name, parent, body)
-    set parse_object_finish_out to [{s: "object", l: line, n: name, parent: parent, t: body}, pos]
+to parse_object_finish(tokens, pos, line, column, name, parent, body)
+    set parse_object_finish_out to [{s: "object", l: line, col: column, n: name, parent: parent, t: body}, pos]
     give back parse_object_finish_out
 end
 
 // `try ... catch ... finally ... end`
-to parse_try(tokens, pos, depth, line)
+to parse_try(tokens, pos, depth, line, column)
     set parse_try_body to parse_block_body(tokens, pos + 1, check_depth(line, depth + 1, "blocks"), ["catch", "finally", "end"])
-    give back parse_try_catch(tokens, parse_try_body[1], depth, line, parse_try_body[0])
+    give back parse_try_catch(tokens, parse_try_body[1], depth, line, column, parse_try_body[0])
 end
 
-to parse_try_catch(tokens, pos, depth, line, body)
+to parse_try_catch(tokens, pos, depth, line, column, body)
     set parse_try_catch_out to nothing
     if token_kind(tokens, pos) is "catch" then
-        set parse_try_catch_out to parse_try_catch_body(tokens, pos + 1, depth, line, body, [], [])
+        set parse_try_catch_out to parse_try_catch_body(tokens, pos + 1, depth, line, column, body, [], [])
     end
     if type_of(parse_try_catch_out) is "nothing" then
-        set parse_try_catch_out to parse_try_finally(tokens, pos, depth, line, body, [], [], [])
+        set parse_try_catch_out to parse_try_finally(tokens, pos, depth, line, column, body, [], [], [])
     end
     give back parse_try_catch_out
 end
 
-to parse_try_catch_body(tokens, pos, depth, line, body, catch_name, catch_kind)
+to parse_try_catch_body(tokens, pos, depth, line, column, body, catch_name, catch_kind)
     set parse_try_catch_body_out to nothing
     // `catch error of <Type> [name]` — the word `of` and the kind after it on
     // the same line as `error`. Read before the arms below, because `of` is a
     // word the lexer hands back as an identifier and the arm for a plain binder
     // would take it: a typed handler would bind the name `of` and leave the kind
     // a statement of its own, which is what this used to do.
-    set parse_try_catch_body_out to parse_try_catch_typed(tokens, pos, depth, line, body)
+    set parse_try_catch_body_out to parse_try_catch_typed(tokens, pos, depth, line, column, body)
     // `catch error <name>` — the word `error` with a second identifier after it
     // on the same line — binds the name after it. Same rule as the Rust parser:
     // `catch error` on its own still binds a name spelled `error`.
@@ -2816,25 +2835,25 @@ to parse_try_catch_body(tokens, pos, depth, line, body, catch_name, catch_kind)
         if word_at(tokens, pos) is "error" then
             if token_kind(tokens, pos + 1) is "id" then
                 if token_line(tokens, pos + 1) is token_line(tokens, pos) then
-                    set parse_try_catch_body_out to parse_try_catch_body_tail(tokens, pos + 2, depth, line, body, tokens[pos + 1].b, catch_kind)
+                    set parse_try_catch_body_out to parse_try_catch_body_tail(tokens, pos + 2, depth, line, column, body, tokens[pos + 1].b, catch_kind)
                 end
             end
         end
     end
     if type_of(parse_try_catch_body_out) is "nothing" then
         if token_kind(tokens, pos) is "id" then
-            set parse_try_catch_body_out to parse_try_catch_body_tail(tokens, pos + 1, depth, line, body, tokens[pos].b, catch_kind)
+            set parse_try_catch_body_out to parse_try_catch_body_tail(tokens, pos + 1, depth, line, column, body, tokens[pos].b, catch_kind)
         end
     end
     if type_of(parse_try_catch_body_out) is "nothing" then
-        set parse_try_catch_body_out to parse_try_catch_body_tail(tokens, pos, depth, line, body, catch_name, catch_kind)
+        set parse_try_catch_body_out to parse_try_catch_body_tail(tokens, pos, depth, line, column, body, catch_name, catch_kind)
     end
     give back parse_try_catch_body_out
 end
 
 // The typed handler, and `nothing` when the tokens are not one — so the caller
 // falls through to the plain arms rather than binding the name `of`.
-to parse_try_catch_typed(tokens, pos, depth, line, body)
+to parse_try_catch_typed(tokens, pos, depth, line, column, body)
     set parse_try_catch_typed_of to no
     if word_at(tokens, pos) is "error" then
         if word_at(tokens, pos + 1) is "of" then
@@ -2861,7 +2880,7 @@ to parse_try_catch_typed(tokens, pos, depth, line, body)
                 set parse_try_catch_typed_q to pos + 4
             end
         end
-        set parse_try_catch_typed_out to parse_try_catch_body_tail(tokens, parse_try_catch_typed_q, depth, line, body, parse_try_catch_typed_name, parse_try_catch_typed_kind)
+        set parse_try_catch_typed_out to parse_try_catch_body_tail(tokens, parse_try_catch_typed_q, depth, line, column, body, parse_try_catch_typed_name, parse_try_catch_typed_kind)
     end
     give back parse_try_catch_typed_out
 end
@@ -2900,47 +2919,47 @@ to failure_kind_at(tokens, pos, of_pos)
     give back tokens[pos].b
 end
 
-to parse_try_catch_body_tail(tokens, pos, depth, line, body, catch_name, catch_kind)
+to parse_try_catch_body_tail(tokens, pos, depth, line, column, body, catch_name, catch_kind)
     set parse_try_catch_body_tail_inner to parse_block_body(tokens, pos, depth, ["finally", "end"])
     set parse_try_catch_body_tail_out to nothing
-    set parse_try_catch_body_tail_out to parse_try_finally(tokens, parse_try_catch_body_tail_inner[1], depth, line, body, catch_name, catch_kind, parse_try_catch_body_tail_inner[0])
+    set parse_try_catch_body_tail_out to parse_try_finally(tokens, parse_try_catch_body_tail_inner[1], depth, line, column, body, catch_name, catch_kind, parse_try_catch_body_tail_inner[0])
     give back parse_try_catch_body_tail_out
 end
 
-to parse_try_finally(tokens, pos, depth, line, body, catch_name, catch_kind, catch_body)
+to parse_try_finally(tokens, pos, depth, line, column, body, catch_name, catch_kind, catch_body)
     set parse_try_finally_out to nothing
     if token_kind(tokens, pos) is "finally" then
         set parse_try_finally_inner to parse_block_body(tokens, pos + 1, depth, ["end"])
         set parse_try_finally_q to expect_kind(tokens, parse_try_finally_inner[1], "end")
-        set parse_try_finally_out to [{s: "try", l: line, t: body, cn: catch_name, ck: catch_kind, c: catch_body, f: parse_try_finally_inner[0]}, parse_try_finally_q]
+        set parse_try_finally_out to [{s: "try", l: line, col: column, t: body, cn: catch_name, ck: catch_kind, c: catch_body, f: parse_try_finally_inner[0]}, parse_try_finally_q]
     end
     if type_of(parse_try_finally_out) is "nothing" then
         set parse_try_finally_q to expect_kind(tokens, pos, "end")
-        set parse_try_finally_out to [{s: "try", l: line, t: body, cn: catch_name, ck: catch_kind, c: catch_body, f: []}, parse_try_finally_q]
+        set parse_try_finally_out to [{s: "try", l: line, col: column, t: body, cn: catch_name, ck: catch_kind, c: catch_body, f: []}, parse_try_finally_q]
     end
     give back parse_try_finally_out
 end
 
 // `module NAME ... end`
-to parse_module(tokens, pos, depth, line)
+to parse_module(tokens, pos, depth, line, column)
     if token_kind(tokens, pos + 1) is not "id" then
         refuse(line, "expected a module name")
     end
     set parse_module_body to parse_block_body(tokens, pos + 2, check_depth(line, depth + 1, "blocks"), ["end"])
     set parse_module_q to expect_kind(tokens, parse_module_body[1], "end")
-    set parse_module_out to [{s: "module", l: line, n: tokens[pos + 1].b, t: parse_module_body[0]}, parse_module_q]
+    set parse_module_out to [{s: "module", l: line, col: column, n: tokens[pos + 1].b, t: parse_module_body[0]}, parse_module_q]
     give back parse_module_out
 end
 
 // `export name, ...` or `export all`.
-to parse_export(tokens, pos, line)
+to parse_export(tokens, pos, line, column)
     set parse_export_out to nothing
     if word_at(tokens, pos) is "all" then
-        set parse_export_out to parse_export_more(tokens, pos + 1, line, [], yes)
+        set parse_export_out to parse_export_more(tokens, pos + 1, line, column, [], yes)
     end
     if type_of(parse_export_out) is "nothing" then
         if token_kind(tokens, pos) is "id" then
-            set parse_export_out to parse_export_more(tokens, pos + 1, line, [tokens[pos].b], no)
+            set parse_export_out to parse_export_more(tokens, pos + 1, line, column, [tokens[pos].b], no)
         end
     end
     if type_of(parse_export_out) is "nothing" then
@@ -2949,26 +2968,26 @@ to parse_export(tokens, pos, line)
     give back parse_export_out
 end
 
-to parse_export_more(tokens, pos, line, names, all)
+to parse_export_more(tokens, pos, line, column, names, all)
     set parse_export_more_out to nothing
     if token_kind(tokens, pos) is "comma" then
-        set parse_export_more_out to parse_export_more(tokens, pos + 1, line, names, all)
+        set parse_export_more_out to parse_export_more(tokens, pos + 1, line, column, names, all)
     end
     if type_of(parse_export_more_out) is "nothing" then
-        set parse_export_more_out to [{s: "export", l: line, names: names, all: all}, pos]
+        set parse_export_more_out to [{s: "export", l: line, col: column, names: names, all: all}, pos]
     end
     give back parse_export_more_out
 end
 
 // `test "name" ... end`
-to parse_test(tokens, pos, depth, line)
+to parse_test(tokens, pos, depth, line, column)
     set parse_test_out to nothing
     if token_kind(tokens, pos + 1) is "text" then
-        set parse_test_out to parse_test_body(tokens, pos + 2, depth, line, tokens[pos + 1].b)
+        set parse_test_out to parse_test_body(tokens, pos + 2, depth, line, column, tokens[pos + 1].b)
     end
     if type_of(parse_test_out) is "nothing" then
         if token_kind(tokens, pos + 1) is "id" then
-            set parse_test_out to parse_test_body(tokens, pos + 2, depth, line, tokens[pos + 1].b)
+            set parse_test_out to parse_test_body(tokens, pos + 2, depth, line, column, tokens[pos + 1].b)
         end
     end
     if type_of(parse_test_out) is "nothing" then
@@ -2977,10 +2996,10 @@ to parse_test(tokens, pos, depth, line)
     give back parse_test_out
 end
 
-to parse_test_body(tokens, pos, depth, line, name)
+to parse_test_body(tokens, pos, depth, line, column, name)
     set parse_test_body_inner to parse_block_body(tokens, pos, check_depth(line, depth + 1, "blocks"), ["end"])
     set parse_test_body_q to expect_kind(tokens, parse_test_body_inner[1], "end")
-    set parse_test_body_out to [{s: "test", l: line, n: name, t: parse_test_body_inner[0]}, parse_test_body_q]
+    set parse_test_body_out to [{s: "test", l: line, col: column, n: name, t: parse_test_body_inner[0]}, parse_test_body_q]
     give back parse_test_body_out
 end
 
@@ -3942,11 +3961,13 @@ to insert_drops(code, kind, params, name)
         for each each_drop in G_DROPS_PLAN
             if each_drop.at is insert_drops_i then
                 set insert_drops_line to 0
+                set insert_drops_column to 0
                 if insert_drops_i > 0 then
                     set insert_drops_line to code[insert_drops_i - 1].l
+                    set insert_drops_column to code[insert_drops_i - 1].c
                 end
                 // DROP
-                append("G_DROPS_OUT", {o: 53, a: each_drop.key, x: 0, l: insert_drops_line})
+                append("G_DROPS_OUT", {o: 53, a: each_drop.key, x: 0, l: insert_drops_line, c: insert_drops_column})
             end
         end
         if insert_drops_i < length(code) then
@@ -3965,7 +3986,7 @@ to insert_drops(code, kind, params, name)
                 end
             end
         end
-        append("G_DROPS_FINAL", {o: each_instr.o, a: insert_drops_target, x: each_instr.x, l: each_instr.l})
+        append("G_DROPS_FINAL", {o: each_instr.o, a: insert_drops_target, x: each_instr.x, l: each_instr.l, c: each_instr.c})
     end
     give back G_DROPS_FINAL
 end
@@ -4082,24 +4103,24 @@ to compile_statements(body, depth, reads_value, body_kind)
     end
 end
 
-to emit(opcode, arg, aux, line)
-    append("G_CODE", {o: opcode, a: arg, x: aux, l: line})
+to emit(opcode, arg, aux, line, column)
+    append("G_CODE", {o: opcode, a: arg, x: aux, l: line, c: column})
 end
 
 // A jump whose target is not known yet: the slot, and what to do with it once
 // the block is complete.
-to emit_jump(opcode, line)
+to emit_jump(opcode, line, column)
     set emit_jump_slot to length(G_CODE)
-    emit(opcode, 0, 0, line)
+    emit(opcode, 0, 0, line, column)
     append("G_JUMPS", {slot: emit_jump_slot, at: "here", value: 0})
 end
 
 // The same, with the slot it recorded: a caller whose patch target is not the
 // end of the block needs to know where the jump is, and cannot keep that in a
 // name across the code it compiles next.
-to emit_jump_at(opcode, line)
+to emit_jump_at(opcode, line, column)
     set emit_jump_at_slot to length(G_CODE)
-    emit(opcode, 0, 0, line)
+    emit(opcode, 0, 0, line, column)
     append("G_JUMPS", {slot: emit_jump_at_slot, at: "here", value: 0})
     give back emit_jump_at_slot
 end
@@ -4140,7 +4161,7 @@ to apply_patches(code, patches, start)
                 end
             end
         end
-        append("G_PATCHED", {o: code[apply_patches_i].o, a: apply_patches_arg, x: code[apply_patches_i].x, l: code[apply_patches_i].l})
+        append("G_PATCHED", {o: code[apply_patches_i].o, a: apply_patches_arg, x: code[apply_patches_i].x, l: code[apply_patches_i].l, c: code[apply_patches_i].c})
         set apply_patches_i to apply_patches_i + 1
     end
     give back G_PATCHED
@@ -4251,25 +4272,25 @@ to intern_bucket_add(bucket, entry_index)
 end
 
 // `Compiler::text`: intern a name and use it as an operand.
-to emit_name(opcode, raw, aux, line)
-    emit(opcode, intern(raw), aux, line)
+to emit_name(opcode, raw, aux, line, column)
+    emit(opcode, intern(raw), aux, line, column)
 end
 
 // A constant that is **not** interned: a literal, appended every time it is
 // written.
-to emit_const(tag, raw, line)
+to emit_const(tag, raw, line, column)
     set emit_const_index to 0
     set emit_const_index to length(G_POOL)
     append("G_POOL", {t: tag, b: raw})
-    emit(1, emit_const_index, 0, line)
+    emit(1, emit_const_index, 0, line, column)
 end
 
 // `Constant::Nothing`, which is the value a `return` with no value returns.
-to emit_nothing(line)
+to emit_nothing(line, column)
     set emit_nothing_index to 0
     set emit_nothing_index to length(G_POOL)
     append("G_POOL", {t: 0, b: []})
-    emit(1, emit_nothing_index, 0, line)
+    emit(1, emit_nothing_index, 0, line, column)
 end
 
 // Add a `Constant::Pattern` to the pool and return its index without emitting
@@ -4291,57 +4312,57 @@ to compile_when(stmt, depth)
     // Read the line off the `stmt` parameter again after the arms compile:
     // the body may hold a nested `when`, which runs this function again and
     // would overwrite a name this function assigned for itself.
-    compile_expr(stmt.v, stmt.l)
-    set compile_when_done to compile_when_arm_loop(stmt.arms, 0, depth, stmt.l, [])
-    compile_when_finish(stmt, depth, stmt.l, compile_when_done)
+    compile_expr(stmt.v, stmt.l, stmt.col)
+    set compile_when_done to compile_when_arm_loop(stmt.arms, 0, depth, stmt.l, stmt.col, [])
+    compile_when_finish(stmt, depth, stmt.l, stmt.col, compile_when_done)
 end
 
 // The arms are compiled in a loop whose cursor and done-jump list are
 // parameters: a wide `when` with hundreds of arms must not spend a call frame
 // per arm, and a nested `when` compiled in an arm body must not overwrite the
 // outer arm loop's state.
-to compile_when_arm_loop(arms, idx, depth, line, to_done)
+to compile_when_arm_loop(arms, idx, depth, line, column, to_done)
     while idx < length(arms)
-        set to_done to compile_when_arm(arms[idx], depth, line, to_done)
+        set to_done to compile_when_arm(arms[idx], depth, line, column, to_done)
         set idx to idx + 1
     end
     give back to_done
 end
 
-to compile_when_arm(arm, depth, line, to_done)
+to compile_when_arm(arm, depth, line, column, to_done)
     set compile_when_arm_const to add_pattern_constant(arm.p)
-    emit(50, compile_when_arm_const, 0, line)
-    set compile_when_arm_fail to emit_jump_at(35, line)
+    emit(50, compile_when_arm_const, 0, line, column)
+    set compile_when_arm_fail to emit_jump_at(35, line, column)
     if arm.g is nothing then
-        give back compile_when_arm_body(arm, depth, line, to_done, [compile_when_arm_fail])
+        give back compile_when_arm_body(arm, depth, line, column, to_done, [compile_when_arm_fail])
     end
-    give back compile_when_arm_guard(arm, depth, line, to_done, compile_when_arm_fail)
+    give back compile_when_arm_guard(arm, depth, line, column, to_done, compile_when_arm_fail)
 end
 
-to compile_when_arm_guard(arm, depth, line, to_done, fail_slot)
-    compile_expr(arm.g, line)
-    set compile_when_arm_guard_fail2 to emit_jump_at(35, line)
-    give back compile_when_arm_body(arm, depth, line, to_done, [fail_slot, compile_when_arm_guard_fail2])
+to compile_when_arm_guard(arm, depth, line, column, to_done, fail_slot)
+    compile_expr(arm.g, line, column)
+    set compile_when_arm_guard_fail2 to emit_jump_at(35, line, column)
+    give back compile_when_arm_body(arm, depth, line, column, to_done, [fail_slot, compile_when_arm_guard_fail2])
 end
 
-to compile_when_arm_body(arm, depth, line, to_done, fail_slots)
+to compile_when_arm_body(arm, depth, line, column, to_done, fail_slots)
     compile_statements(arm.t, depth, no, "statements")
-    emit(51, 0, 0, line)
-    emit(2, 0, 0, line)
-    set compile_when_arm_body_done_slot to emit_jump_at(34, line)
+    emit(51, 0, 0, line, column)
+    emit(2, 0, 0, line, column)
+    set compile_when_arm_body_done_slot to emit_jump_at(34, line, column)
     set compile_when_arm_body_done to push(to_done, compile_when_arm_body_done_slot)
     set compile_when_arm_body_fail_pos to length(G_CODE)
     patch_slots(fail_slots, compile_when_arm_body_fail_pos)
-    emit(51, 0, 0, line)
+    emit(51, 0, 0, line, column)
     give back compile_when_arm_body_done
 end
 
-to compile_when_finish(stmt, depth, line, to_done)
-    emit(2, 0, 0, line)
+to compile_when_finish(stmt, depth, line, column, to_done)
+    emit(2, 0, 0, line, column)
     if stmt.ho is yes then
         compile_statements(stmt.o, depth, no, "statements")
     else
-        emit(52, 0, 0, line)
+        emit(52, 0, 0, line, column)
     end
     set compile_when_finish_end to length(G_CODE)
     patch_slots(to_done, compile_when_finish_end)
@@ -4369,49 +4390,52 @@ to compile_statement(stmt, depth, reads_value, body_kind)
         end
     end
     if compile_statement_charges is yes then
-        emit(0, STATEMENT_MARKER, 0, stmt.l)
+        emit(0, STATEMENT_MARKER, 0, stmt.l, stmt.col)
     end
 
     if stmt.s is "say" then
-        compile_expr(stmt.e, stmt.l)
-        emit(5, 0, 0, stmt.l)
+        compile_expr(stmt.e, stmt.l, stmt.col)
+        emit(5, 0, 0, stmt.l, stmt.col)
     end
     if stmt.s is "print" then
-        compile_expr(stmt.e, stmt.l)
-        emit(6, 0, 0, stmt.l)
+        compile_expr(stmt.e, stmt.l, stmt.col)
+        emit(6, 0, 0, stmt.l, stmt.col)
     end
     if stmt.s is "expr" then
-        compile_expr(stmt.e, stmt.l)
+        compile_expr(stmt.e, stmt.l, stmt.col)
         // A block nobody reads the value of is a statement, and a statement
         // consumes what it produced. Every expression leaves one value — an
         // `expect` answers `nothing` on both VMs — so the discard is emitted
         // for each of them.
         if reads_value is no then
-            emit(2, 0, 0, stmt.l)
+            emit(2, 0, 0, stmt.l, stmt.col)
         end
     end
     if stmt.s is "set" then
-        compile_expr(stmt.e, stmt.l)
-        emit_name(4, stmt.n, 0, stmt.l)
+        compile_expr(stmt.e, stmt.l, stmt.col)
+        emit_name(4, stmt.n, 0, stmt.l, stmt.col)
     end
     if stmt.s is "setmultiple" then
         for each each_set_value in stmt.vs
-            compile_expr(each_set_value, stmt.l)
+            compile_expr(each_set_value, stmt.l, stmt.col)
         end
         set compile_statement_store_i to length(stmt.ns) - 1
         while compile_statement_store_i >= 0
-            emit_name(4, stmt.ns[compile_statement_store_i], 0, stmt.l)
+            emit_name(4, stmt.ns[compile_statement_store_i], 0, stmt.l, stmt.col)
             set compile_statement_store_i to compile_statement_store_i - 1
         end
     end
     if stmt.s is "constant" then
-        compile_expr(stmt.e, stmt.l)
-        emit_name(46, stmt.n, 0, stmt.l)
+        compile_expr(stmt.e, stmt.l, stmt.col)
+        emit_name(46, stmt.n, 0, stmt.l, stmt.col)
     end
     if stmt.s is "setproperty" then
-        emit_name(3, stmt.o, 0, stmt.l)
-        compile_expr(stmt.e, stmt.l)
-        emit_name(8, cat(cat(stmt.o, [46]), stmt.p), 0, stmt.l)
+        // The receiver LOAD carries aux 1, the compiler signal that lets the
+        // VM treat an unbound target as the tree-walker's no-op without
+        // scanning the value expression's bytecode.
+        emit_name(3, stmt.o, 1, stmt.l, stmt.col)
+        compile_expr(stmt.e, stmt.l, stmt.col)
+        emit_name(8, cat(cat(stmt.o, [46]), stmt.p), 0, stmt.l, stmt.col)
     end
     if stmt.s is "if" then
         // A condition written as `yes` or `no` already says which branch runs,
@@ -4426,8 +4450,8 @@ to compile_statement(stmt, depth, reads_value, body_kind)
         end
         if stmt.c.k is not "yes" then
             if stmt.c.k is not "no" then
-                compile_expr(stmt.c, stmt.l)
-                set compile_statement_r to emit_jump_at(35, stmt.l)
+                compile_expr(stmt.c, stmt.l, stmt.col)
+                set compile_statement_r to emit_jump_at(35, stmt.l, stmt.col)
                 // The slot travels as a parameter into the branch: a name in a variable
                 // would not survive the nested parse of that branch, because a name a
                 // Redblue function assigns is one program-wide name.
@@ -4436,38 +4460,38 @@ to compile_statement(stmt, depth, reads_value, body_kind)
         end
     end
     if stmt.s is "unless" then
-        compile_expr(stmt.c, stmt.l)
+        compile_expr(stmt.c, stmt.l, stmt.col)
         // There is no `JumpIfTrue`, so the condition is negated and the existing
         // jump runs the body exactly when it was false.
-        emit(28, 0, 0, stmt.l)
-        set compile_statement_r to emit_jump_at(35, stmt.l)
+        emit(28, 0, 0, stmt.l, stmt.col)
+        set compile_statement_r to emit_jump_at(35, stmt.l, stmt.col)
         compile_unless_body(stmt, depth, compile_statement_r)
     end
     if stmt.s is "foreach" then
-        compile_expr(stmt.e, stmt.l)
-        emit(36, 0, 0, stmt.l)
-        emit_name(4, stmt.v, 0, stmt.l)
-        compile_loop_body(stmt, depth, length(G_CODE) - 1, stmt.l)
+        compile_expr(stmt.e, stmt.l, stmt.col)
+        emit(36, 0, 0, stmt.l, stmt.col)
+        emit_name(4, stmt.v, 0, stmt.l, stmt.col)
+        compile_loop_body(stmt, depth, length(G_CODE) - 1, stmt.l, stmt.col)
     end
     if stmt.s is "forrange" then
-        compile_expr(stmt.a, stmt.l)
-        compile_expr(stmt.b, stmt.l)
+        compile_expr(stmt.a, stmt.l, stmt.col)
+        compile_expr(stmt.b, stmt.l, stmt.col)
         // Only the bounds the range actually has are compiled. A `for each i
         // from 1 to 3` leaves `step` unset, and stage 1 pushes no step for it
         // and emits no `POP` to undo one: `GET_RANGE`'s arity is the only thing
         // that says how many bounds were pushed.
         if stmt.has_step is yes then
-            compile_expr(stmt.step, stmt.l)
+            compile_expr(stmt.step, stmt.l, stmt.col)
         end
-        emit(37, 0, range_arity(stmt.has_step), stmt.l)
-        emit_name(4, stmt.v, 0, stmt.l)
-        compile_loop_body(stmt, depth, length(G_CODE) - 1, stmt.l)
+        emit(37, 0, range_arity(stmt.has_step), stmt.l, stmt.col)
+        emit_name(4, stmt.v, 0, stmt.l, stmt.col)
+        compile_loop_body(stmt, depth, length(G_CODE) - 1, stmt.l, stmt.col)
     end
     if stmt.s is "repeat" then
-        compile_expr(stmt.e, stmt.l)
-        emit(37, 0, 1, stmt.l)
-        emit_name(4, [36, 99, 111, 117, 110, 116, 101, 114], 0, stmt.l)
-        compile_loop_body(stmt, depth, length(G_CODE) - 1, stmt.l)
+        compile_expr(stmt.e, stmt.l, stmt.col)
+        emit(37, 0, 1, stmt.l, stmt.col)
+        emit_name(4, [36, 99, 111, 117, 110, 116, 101, 114], 0, stmt.l, stmt.col)
+        compile_loop_body(stmt, depth, length(G_CODE) - 1, stmt.l, stmt.col)
     end
     if stmt.s is "repeatuntil" then
         compile_repeat_until(stmt, depth, length(G_CODE))
@@ -4479,41 +4503,41 @@ to compile_statement(stmt, depth, reads_value, body_kind)
         compile_while(stmt, depth, length(G_CODE))
     end
     if stmt.s is "break" then
-        emit(32, 0, 0, stmt.l)
+        emit(32, 0, 0, stmt.l, stmt.col)
     end
     if stmt.s is "skip" then
-        emit(33, 0, 0, stmt.l)
+        emit(33, 0, 0, stmt.l, stmt.col)
     end
     if stmt.s is "return" then
         if stmt.e is nothing then
-            emit_nothing(stmt.l)
+            emit_nothing(stmt.l, stmt.col)
         else
-            compile_expr(stmt.e, stmt.l)
+            compile_expr(stmt.e, stmt.l, stmt.col)
         end
-        emit(31, 0, 0, stmt.l)
+        emit(31, 0, 0, stmt.l, stmt.col)
     end
     if stmt.s is "function" then
         set compile_statement_r to nested_block(stmt.t, 1, stmt.n, length(stmt.ps), stmt.ps, depth, yes, "statements")
-        emit(38, compile_statement_r, length(stmt.ps), stmt.l)
-        emit_name(4, stmt.n, 0, stmt.l)
+        emit(38, compile_statement_r, length(stmt.ps), stmt.l, stmt.col)
+        emit_name(4, stmt.n, 0, stmt.l, stmt.col)
     end
     if stmt.s is "method" then
         set compile_statement_r to nested_block(stmt.t, 2, stmt.n, length(stmt.ps), stmt.ps, depth, yes, "statements")
-        emit(39, compile_statement_r, length(stmt.ps), stmt.l)
+        emit(39, compile_statement_r, length(stmt.ps), stmt.l, stmt.col)
     end
     if stmt.s is "has" then
         if stmt.d is nothing then
-            emit_nothing(stmt.l)
+            emit_nothing(stmt.l, stmt.col)
         else
-            compile_expr(stmt.d, stmt.l)
+            compile_expr(stmt.d, stmt.l, stmt.col)
         end
-        emit_name(41, stmt.n, 0, stmt.l)
+        emit_name(41, stmt.n, 0, stmt.l, stmt.col)
     end
     if stmt.s is "object" then
         compile_object(stmt, depth)
     end
     if stmt.s is "try" then
-        compile_try(stmt, depth, stmt.l)
+        compile_try(stmt, depth, stmt.l, stmt.col)
     end
     if stmt.s is "import" then
         for each each_item in stmt.items
@@ -4521,12 +4545,12 @@ to compile_statement(stmt, depth, reads_value, body_kind)
             if length(each_item.a) is 0 then
                 // An import with no alias binds its module's own name, so the
                 // operand is never the reserved one.
-                emit(43, compile_statement_module_name, compile_statement_module_name, stmt.l)
-                emit_name(4, each_item.n, 0, stmt.l)
+                emit(43, compile_statement_module_name, compile_statement_module_name, stmt.l, stmt.col)
+                emit_name(4, each_item.n, 0, stmt.l, stmt.col)
             else
                 set compile_statement_bound to intern(each_item.a)
-                emit(43, compile_statement_module_name, compile_statement_bound, stmt.l)
-                emit_name(4, each_item.a, 0, stmt.l)
+                emit(43, compile_statement_module_name, compile_statement_bound, stmt.l, stmt.col)
+                emit_name(4, each_item.a, 0, stmt.l, stmt.col)
             end
         end
     end
@@ -4537,7 +4561,7 @@ to compile_statement(stmt, depth, reads_value, body_kind)
     end
     if stmt.s is "test" then
         set compile_statement_r to nested_block(stmt.t, 4, stmt.n, 0, [], depth, yes, "statements")
-        emit(44, compile_statement_r, 0, stmt.l)
+        emit(44, compile_statement_r, 0, stmt.l, stmt.col)
     end
     // An `export` outside a module declaration publishes nothing, and one inside
     // one was already compiled into the run of `EXPORT`s the module's own block
@@ -4553,6 +4577,7 @@ to compile_object(stmt, depth)
     set compile_object_declarations to 0
     set compile_object_rest to 0
     set compile_object_line to stmt.l
+    set compile_object_column to stmt.col
     set compile_object_declarations to []
     set compile_object_rest to []
     for each each_inner in stmt.t
@@ -4571,18 +4596,18 @@ to compile_object(stmt, depth)
     // program: a flag saying "this one extends something" would leave the file
     // unable to say what.
     if length(stmt.parent) is 0 then
-        emit(40, compile_object_r, NO_CONST, compile_object_line)
+        emit(40, compile_object_r, NO_CONST, compile_object_line, compile_object_column)
     else
         set compile_object_parent_name to intern(stmt.parent)
-        emit(40, compile_object_r, compile_object_parent_name, compile_object_line)
+        emit(40, compile_object_r, compile_object_parent_name, compile_object_line, compile_object_column)
     end
-    emit_name(4, stmt.n, 0, compile_object_line)
+    emit_name(4, stmt.n, 0, compile_object_line, compile_object_column)
     compile_statements(compile_object_rest, depth, no, "statements")
 end
 
 // `try ... catch ... finally ... end`: the handlers become blocks of their own,
 // so the protected code stays a straight run of instructions with no patching.
-to compile_try(stmt, depth, line)
+to compile_try(stmt, depth, line, column)
     set compile_try_catch_index to NO_CONST
     if length(stmt.cn) > 0 then
         set compile_try_catch_index to nested_block(stmt.c, 5, stmt.cn, 0, compile_try_catch_params(stmt.ck), depth, no, "statements")
@@ -4598,11 +4623,11 @@ to compile_try(stmt, depth, line)
     // Both the `TRY` and the marked `NOP` below take the line as a *parameter*:
     // the handler bodies are compiled between them, and a nested `try` would
     // overwrite a name held in a variable.
-    emit(42, compile_try_catch_index, compile_try_finally_index, line)
+    emit(42, compile_try_catch_index, compile_try_finally_index, line, column)
     compile_statements(stmt.t, depth, no, "statements")
     // The marked `NOP` closes the protected region: it is where the handlers are
     // popped and the `finally` runs, whether or not the protected code failed.
-    emit(0, END_TRY_MARKER, 0, line)
+    emit(0, END_TRY_MARKER, 0, line, column)
     end
 
 // The parameter list a catch block is written with: the kind a typed handler
@@ -4627,13 +4652,15 @@ end
 to compile_module(stmt, depth, code_start, jumps_start, outer_blocks)
     set compile_module_line to 0
     set compile_module_line to stmt.l
+    set compile_module_column to 0
+    set compile_module_column to stmt.col
     if depth >= 64 then
         refuse(compile_module_line, "program nests blocks more than 64 levels deep")
     end
     // The same cut `compile_block` makes, and for the same reason: a module is a
     // block of its own, built before the `MODULE` that names it.
     set G_BLOCKS to []
-    compile_exports(stmt.t, compile_module_line)
+    compile_exports(stmt.t, compile_module_line, compile_module_column)
     compile_statements(stmt.t, depth + 1, no, "module")
     set compile_module_code to take_from(G_CODE, code_start)
     set compile_module_jumps to take_from(G_JUMPS, jumps_start)
@@ -4642,13 +4669,13 @@ to compile_module(stmt, depth, code_start, jumps_start, outer_blocks)
     set G_JUMPS to compile_module_jumps[1]
     set G_BLOCKS to outer_blocks
     append("G_BLOCKS", {k: 7, n: stmt.n, a: 0, ps: [], code: apply_patches(compile_module_code[0], compile_module_jumps[0], code_start), b: compile_module_own_blocks})
-    emit(47, length(G_BLOCKS) - 1, 0, compile_module_line)
+    emit(47, length(G_BLOCKS) - 1, 0, compile_module_line, compile_module_column)
 end
 
 // The run of `EXPORT`s a module declaration opens with. The names come from the
 // same two rules stage 1 reads them with: the *last* `export` in the body says
 // what is published, and a module publishes the names its body declares.
-to compile_exports(body, line)
+to compile_exports(body, line, column)
     set compile_exports_names to 0
     set compile_exports_all to 0
     set compile_exports_found to 0
@@ -4701,7 +4728,7 @@ to compile_exports(body, line)
                     set compile_exports_flag to 0
                 end
             end
-            emit_name(48, each_name, compile_exports_flag, line)
+            emit_name(48, each_name, compile_exports_flag, line, column)
         end
     end
     end
@@ -4720,10 +4747,10 @@ end
 // between finding it and using it — and recorded as a patch rather than written
 // into the jump, because it is an offset into the run this block is compiled into
 // and only `apply_patches` knows where in the block's own code that run began.
-to compile_loop_body(stmt, depth, top, line)
+to compile_loop_body(stmt, depth, top, line, column)
     compile_statements(stmt.t, depth, no, "statements")
     set compile_loop_body_back to length(G_CODE)
-    emit(34, top, 0, line)
+    emit(34, top, 0, line, column)
     patch_at(compile_loop_body_back, top)
     end
 
@@ -4733,11 +4760,11 @@ to compile_loop_body(stmt, depth, top, line)
 // compiled in the body would otherwise overwrite a name held in a variable, and
 // the outer loop's back-edge would target the inner loop's top.
 to compile_repeat_until(stmt, depth, top)
-    emit(0, 0, 0, stmt.l)
+    emit(0, 0, 0, stmt.l, stmt.col)
     compile_statements(stmt.t, depth, no, "statements")
-    compile_expr(stmt.c, stmt.cl)
+    compile_expr(stmt.c, stmt.cl, stmt.cc)
     set compile_repeat_until_slot to length(G_CODE)
-    emit(35, top, 0, stmt.cl)
+    emit(35, top, 0, stmt.cl, stmt.cc)
     patch_at(compile_repeat_until_slot, top)
 end
 
@@ -4753,8 +4780,8 @@ end
 // compiler found it: `lex_text` has a `while` inside a `while`, and every
 // corpus program it reached had one or the other.
 to compile_while(stmt, depth, top)
-    compile_expr(stmt.c, stmt.l)
-    set compile_while_slot to emit_jump_at(35, stmt.l)
+    compile_expr(stmt.c, stmt.l, stmt.col)
+    set compile_while_slot to emit_jump_at(35, stmt.l, stmt.col)
     compile_while_body(stmt, depth, top, compile_while_slot)
     end
 
@@ -4764,7 +4791,7 @@ to compile_while(stmt, depth, top)
 to compile_while_body(stmt, depth, top, slot)
     compile_statements(stmt.t, depth, no, "statements")
     set compile_while_body_back to length(G_CODE)
-    emit(34, top, 0, stmt.l)
+    emit(34, top, 0, stmt.l, stmt.col)
     patch_at(slot, length(G_CODE))
     patch_at(compile_while_body_back, top)
     end
@@ -4777,7 +4804,7 @@ to compile_if_branches(stmt, depth, slot)
     if length(stmt.e) is 0 then
         patch_at(slot, length(G_CODE))
     else
-        set compile_if_branches_r to emit_jump_at(34, stmt.l)
+        set compile_if_branches_r to emit_jump_at(34, stmt.l, stmt.col)
         // The patch that sends the false branch past the `else` is recorded
         // before the `else` is compiled, and its target is the instruction the
         // `else` begins at: the one after the jump that skips over it, which is
@@ -5013,60 +5040,60 @@ to fold_num_apply(op, left, right)
     give back left mod right
 end
 
-to compile_expr(expr, line)
-    compile_expr_with_fold(expr, line, fold_num(expr))
+to compile_expr(expr, line, column)
+    compile_expr_with_fold(expr, line, column, fold_num(expr))
 end
 
 // Compile `expr`, reusing the fold result `folded` its parent already computed.
 // A binary node carries the results of both sides, so compiling it never walks
 // a subtree that `fold_num` has already walked.
-to compile_expr_with_fold(expr, line, folded)
+to compile_expr_with_fold(expr, line, column, folded)
     if folded[0] is "num" then
-        emit_const(1, number_bytes(folded[1], folded[2]), line)
+        emit_const(1, number_bytes(folded[1], folded[2]), line, column)
     end
     if folded[0] is not "num" then
     if expr.k is "num" then
-        emit_const(1, number_bytes(expr.v, no), line)
+        emit_const(1, number_bytes(expr.v, no), line, column)
     end
     if expr.k is "text" then
-        emit_const(3, expr.b, line)
+        emit_const(3, expr.b, line, column)
     end
     if expr.k is "interp" then
         for each each_part in expr.parts
-            compile_expr(each_part, line)
+            compile_expr(each_part, line, column)
         end
-        emit(12, length(expr.parts), 0, line)
+        emit(12, length(expr.parts), 0, line, column)
     end
     if expr.k is "yes" then
-        emit_const(2, [1], line)
+        emit_const(2, [1], line, column)
     end
     if expr.k is "no" then
-        emit_const(2, [0], line)
+        emit_const(2, [0], line, column)
     end
     if expr.k is "nothing" then
-        emit_nothing(line)
+        emit_nothing(line, column)
     end
     if expr.k is "var" then
-        emit_name(3, expr.n, 0, line)
+        emit_name(3, expr.n, 0, line, column)
     end
     if expr.k is "bin" then
-        compile_expr_with_fold(expr.l, line, folded[1])
-        compile_expr_with_fold(expr.r, line, folded[2])
-        emit(binary_opcode(expr.op), 0, 0, line)
+        compile_expr_with_fold(expr.l, line, column, folded[1])
+        compile_expr_with_fold(expr.r, line, column, folded[2])
+        emit(binary_opcode(expr.op), 0, 0, line, column)
     end
     if expr.k is "un" then
-        compile_expr(expr.e, line)
+        compile_expr(expr.e, line, column)
         set compile_expr_opcode to 27
         if expr.op is "not" then
             set compile_expr_opcode to 28
         end
-        emit(compile_expr_opcode, 0, 0, line)
+        emit(compile_expr_opcode, 0, 0, line, column)
     end
     if expr.k is "call" then
         for each each_arg in expr.args
-            compile_expr(each_arg, line)
+            compile_expr(each_arg, line, column)
         end
-        emit_name(29, expr.n, length(expr.args), line)
+        emit_name(29, expr.n, length(expr.args), line, column)
     end
     if expr.k is "mcall" then
         // A receiver that is a plain name is not loaded: `CALL_METHOD` already
@@ -5074,43 +5101,43 @@ to compile_expr_with_fold(expr, line, folded)
         // *name*. Loading it would ask for a binding that need not exist —
         // `json.parse` names a module and `json` is never a variable.
         if expr.o.k is not "var" then
-            compile_expr(expr.o, line)
+            compile_expr(expr.o, line, column)
         end
         for each each_arg in expr.args
-            compile_expr(each_arg, line)
+            compile_expr(each_arg, line, column)
         end
         if expr.o.k is "var" then
-            emit_name(30, cat(cat(expr.o.n, [46]), expr.m), length(expr.args), line)
+            emit_name(30, cat(cat(expr.o.n, [46]), expr.m), length(expr.args), line, column)
         else
-            emit_name(30, expr.m, length(expr.args), line)
+            emit_name(30, expr.m, length(expr.args), line, column)
         end
     end
     if expr.k is "prop" then
-        compile_expr(expr.o, line)
-        emit_name(7, expr.p, 0, line)
+        compile_expr(expr.o, line, column)
+        emit_name(7, expr.p, 0, line, column)
     end
     if expr.k is "index" then
-        compile_expr(expr.o, line)
-        compile_expr(expr.i, line)
-        emit(9, 0, 0, line)
+        compile_expr(expr.o, line, column)
+        compile_expr(expr.i, line, column)
+        emit(9, 0, 0, line, column)
     end
     if expr.k is "list" then
         for each each_item in expr.items
-            compile_expr(each_item, line)
+            compile_expr(each_item, line, column)
         end
-        emit(10, length(expr.items), 0, line)
+        emit(10, length(expr.items), 0, line, column)
     end
     if expr.k is "record" then
         for each each_field in expr.fields
-            emit_name(1, each_field.k, 0, line)
-            compile_expr(each_field.v, line)
+            emit_name(1, each_field.k, 0, line, column)
+            compile_expr(each_field.v, line, column)
         end
-        emit(11, length(expr.fields), 0, line)
+        emit(11, length(expr.fields), 0, line, column)
     end
     if expr.k is "expect" then
-        compile_expr(expr.a, line)
-        compile_expr(expr.b, line)
-        emit(45, 0, 0, line)
+        compile_expr(expr.a, line, column)
+        compile_expr(expr.b, line, column)
+        emit(45, 0, 0, line, column)
     end
     end
     end

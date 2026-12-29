@@ -475,7 +475,6 @@ mod tests {
                 label: "RuntimeError".to_string(),
                 message: "first\n  --> 3:1\nsecond".to_string(),
                 position: Some((3, 1)),
-                column_exact: true,
             }),
         };
         let text = render(&Expected::of(&outcome));

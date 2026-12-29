@@ -1384,7 +1384,7 @@ fn edge_numeric_boundaries_survive_the_constant_pool() {
         let bytes = chunk.encode();
         assert_eq!(
             bytes.len(),
-            50 + 13 * chunk.main.code.len(),
+            50 + 17 * chunk.main.code.len(),
             "the file must be the documented size for {literal}"
         );
         if literal.starts_with('-') {
@@ -1864,6 +1864,7 @@ fn edge_the_disassembler_reports_a_block_index_out_of_range() {
                     arg: 0,
                     aux: 0,
                     line: 1,
+                    column: 1,
                 },
                 // Past the end of a list that holds one block.
                 Instruction {
@@ -1871,12 +1872,14 @@ fn edge_the_disassembler_reports_a_block_index_out_of_range() {
                     arg: 3,
                     aux: 0,
                     line: 2,
+                    column: 1,
                 },
                 Instruction {
                     opcode: Opcode::Test,
                     arg: 7,
                     aux: 0,
                     line: 3,
+                    column: 1,
                 },
                 // The parent names a real constant; the block is not there.
                 Instruction {
@@ -1884,6 +1887,7 @@ fn edge_the_disassembler_reports_a_block_index_out_of_range() {
                     arg: 9,
                     aux: 0,
                     line: 4,
+                    column: 1,
                 },
                 // A parent index past the end of the pool.
                 Instruction {
@@ -1891,6 +1895,7 @@ fn edge_the_disassembler_reports_a_block_index_out_of_range() {
                     arg: 0,
                     aux: 5,
                     line: 5,
+                    column: 1,
                 },
                 // A catch block that is not there, and a finally that is
                 // legitimately absent.
@@ -1899,6 +1904,7 @@ fn edge_the_disassembler_reports_a_block_index_out_of_range() {
                     arg: 4,
                     aux: NO_BLOCK,
                     line: 6,
+                    column: 1,
                 },
             ],
             blocks: vec![Block {
@@ -2036,12 +2042,14 @@ fn edge_the_disassembler_reports_an_out_of_range_operand_instead_of_panicking() 
                     arg: 9,
                     aux: 0,
                     line: 1,
+                    column: 1,
                 },
                 Instruction {
                     opcode: Opcode::Jump,
                     arg: 40,
                     aux: 0,
                     line: 1,
+                    column: 1,
                 },
             ],
             blocks: Vec::new(),

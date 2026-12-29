@@ -233,6 +233,7 @@ fn edge_a_drop_naming_a_missing_constant_is_a_clean_error() {
         arg: 9_999,
         aux: 0,
         line: 0,
+        column: 0,
     });
 
     let mut vm = BytecodeVm::new();
@@ -291,6 +292,7 @@ fn edge_a_drop_naming_a_non_text_constant_is_a_clean_error() {
         arg: number as u32,
         aux: 0,
         line: 0,
+        column: 0,
     });
 
     let mut vm = BytecodeVm::new();

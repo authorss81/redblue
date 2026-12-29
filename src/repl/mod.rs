@@ -5336,10 +5336,9 @@ impl Repl {
     /// value in the session it was asked from.
     ///
     /// The comparison covers output as well as the final value, because `say`
-    /// is part of what a program does. A failure is compared with its position,
-    /// which is the one thing the two engines are known to differ on — a
-    /// bytecode instruction carries a line and no column — so `.compare` can
-    /// report DIFFER for a program both engines refuse for the same reason.
+    /// is part of what a program does. A failure is compared with its exact
+    /// source position, so a position that moved on either engine is reported
+    /// as a difference.
     fn print_compare(&self, code: &str) {
         match self.compare_answer(code) {
             Ok(lines) => {
@@ -5914,13 +5913,11 @@ mod tests {
         }
 
         #[test]
-        fn edge_compare_reports_differ_when_one_engine_places_a_failure_elsewhere() {
-            // The two engines genuinely disagree here: the failure inside a
-            // function is placed at the call by the tree-walker, while a
-            // bytecode instruction carries a line and no column.
-            // `tests/common/vm.rs` calls that a format limit rather than a
-            // divergence; `.compare` names it, because the whole point of
-            // asking is to see it.
+        fn edge_compare_reports_agreement_when_both_engines_place_a_failure_identically() {
+            // Both engines carry the failing statement's exact source column,
+            // so a failure inside a function is placed at the call's column by
+            // both and `.compare` reports agreement on the whole answer,
+            // position included.
             let repl = Repl::new();
 
             let answer = repl
@@ -5929,8 +5926,8 @@ mod tests {
             let joined = answer.join("\n");
 
             assert!(
-                answer.iter().any(|line| line.trim() == "DIFFER"),
-                "a difference is named as one: {joined}"
+                answer.iter().any(|line| line.trim() == "AGREE"),
+                "identical failures including position agree: {joined}"
             );
             assert_eq!(
                 joined
@@ -5940,9 +5937,34 @@ mod tests {
                 "both failures are named, one per engine: {joined}"
             );
             assert!(
-                joined.contains("2:5") && joined.contains("2:1"),
-                "the difference is the position: the tree-walker names the call's \
-                 column and a bytecode instruction cannot: {joined}"
+                joined.matches("(at 2:5)").count() == 2 && !joined.contains("2:1"),
+                "both engines report the failing statement's exact column: {joined}"
+            );
+        }
+
+        #[test]
+        fn edge_compare_key_reports_difference_when_one_engine_moves_a_failure() {
+            // `.compare` keys failures by label, message and exact position, so
+            // moving either engine's reported column makes the two differ.
+            let failure = |column| {
+                Err::<crate::value::Value, crate::error::Error>(crate::error::Error::Runtime(
+                    "sqrt was called with arguments it cannot use".to_string(),
+                    crate::error::Span::new(2, column),
+                ))
+            };
+            let walked = failure(5);
+            let compiled_same = failure(5);
+            let compiled_moved = failure(1);
+
+            assert_eq!(
+                Repl::comparison_key(&walked, &[]),
+                Repl::comparison_key(&compiled_same, &[]),
+                "an identical failure position compares equal"
+            );
+            assert_ne!(
+                Repl::comparison_key(&walked, &[]),
+                Repl::comparison_key(&compiled_moved, &[]),
+                "a moved failure column must be reported as a difference"
             );
         }
 
@@ -10547,12 +10569,11 @@ mod tests {
         }
 
         #[test]
-        fn edge_engine_specific_divergence_is_reported_with_the_engine_named() {
-            // The differential-corpus edge: the two engines place the same
-            // failure differently. The tree-walker names the call's column, a
-            // bytecode instruction carries a line and no column. The program is
-            // run once on each engine so the test cannot pass on one engine
-            // twice.
+        fn edge_engine_specific_failure_names_the_engine_and_exact_column() {
+            // The two engines run the same failing program and each names
+            // itself beside the same failure at the same exact source column.
+            // The program is run once on each engine so the test cannot pass on
+            // one engine twice.
             let program = "to f(n)\n    give back sqrt(\"x\")\nend\nsay f(1)";
             let mut repl = Repl::new();
 
@@ -10571,8 +10592,8 @@ mod tests {
                 "the bytecode engine is named beside its failure: {bytecode}"
             );
             assert!(
-                bytecode.contains("2:1"),
-                "and the failure is the bytecode engine's placement: {bytecode}"
+                bytecode.contains("2:5"),
+                "and the failure names the failing statement's column: {bytecode}"
             );
 
             assert!(repl.handle_command(".vm walker"));
@@ -10591,9 +10612,12 @@ mod tests {
             );
             assert!(
                 walker.contains("2:5"),
-                "and it places the call's column where the other engine cannot: {walker}"
+                "and it places the failure at the same exact column: {walker}"
             );
-            assert_ne!(bytecode, walker, "the two engines really did diverge");
+            assert_ne!(
+                bytecode, walker,
+                "each engine names itself in its diagnostic"
+            );
         }
 
         #[test]

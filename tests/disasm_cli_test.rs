@@ -217,12 +217,14 @@ fn edge_disasm_labels_a_jump_to_the_end_of_a_block() {
                     arg: 0,
                     aux: 0,
                     line: 1,
+                    column: 1,
                 },
                 Instruction {
                     opcode: Opcode::Jump,
                     arg: 2,
                     aux: 0,
                     line: 1,
+                    column: 1,
                 },
             ],
             blocks: Vec::new(),
@@ -259,6 +261,7 @@ fn edge_disasm_reports_an_out_of_range_constant_index() {
                 arg: 999,
                 aux: 0,
                 line: 1,
+                column: 1,
             }],
             blocks: Vec::new(),
         },
@@ -268,6 +271,41 @@ fn edge_disasm_reports_an_out_of_range_constant_index() {
     assert!(
         text.contains("constant 999 is out of range"),
         "the listing must name the bad constant instead of indexing it:\n{text}"
+    );
+}
+
+#[test]
+fn edge_disasm_prints_a_nonzero_load_receiver_aux_and_column() {
+    let chunk = Chunk {
+        constants: vec![Constant::Text("Missing".to_string())],
+        main: Block {
+            name: "main".to_string(),
+            kind: BlockKind::Main,
+            arity: 0,
+            params: Vec::new(),
+            code: vec![Instruction {
+                opcode: Opcode::Load,
+                arg: 0,
+                aux: redblue::bytecode::SET_PROPERTY_RECEIVER_LOAD,
+                line: 2,
+                column: 5,
+            }],
+            blocks: Vec::new(),
+        },
+    };
+
+    let text = disassemble_annotated(&chunk);
+    let line = text
+        .lines()
+        .find(|line| line.contains("LOAD"))
+        .expect("the LOAD instruction is rendered");
+    assert!(
+        line.contains("LOAD") && line.contains("0, 1"),
+        "a receiver LOAD must print its aux flag, got: {line}"
+    );
+    assert!(
+        line.contains("line 2:5"),
+        "the instruction comment must name line and column, got: {line}"
     );
 }
 

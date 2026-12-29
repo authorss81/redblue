@@ -196,19 +196,6 @@ pub enum Failure {
         message: String,
         /// `None` for a failure with no position at all.
         position: Option<(usize, usize)>,
-        /// Whether the engine that reported this could name the **column** of the
-        /// statement that failed, or only its line.
-        ///
-        /// This is a property of the engine that ran the program, not of the
-        /// label it happened to report, and it is recorded **per failure** rather
-        /// than inferred. A `.rbc` instruction carries a line and no column, so
-        /// the bytecode VM places a runtime failure at the start of the line its
-        /// instruction is on while the tree-walking VM places it at the column of
-        /// the failing statement. A blanket "a runtime failure's column does not
-        /// count" rule hid a column that had *moved* on either engine; see
-        /// [`same_place`], which asserts the line-granular convention instead of
-        /// excusing it.
-        column_exact: bool,
     },
 }
 
@@ -227,30 +214,22 @@ impl Failure {
         }
     }
 
-    /// Whether this failure's column is the column of the statement that failed.
-    pub fn column_exact(&self) -> bool {
-        match self {
-            Failure::Label { column_exact, .. } => *column_exact,
-        }
-    }
-
     /// The same failure reported at `column`.
     ///
-    /// This is how a test asks the question the limit exists for — *"would the
-    /// comparison notice if this column moved?"* — over the corpus rather than
-    /// over a fixture, so a corpus that cannot fail that question says so.
+    /// This is how a test asks the question the corpus comparison exists for —
+    /// *"would the comparison notice if this column moved?"* — over the corpus
+    /// rather than over a fixture, so a corpus that cannot fail that question
+    /// says so.
     pub fn with_column(&self, column: usize) -> Failure {
         match self {
             Failure::Label {
                 label,
                 message,
                 position,
-                column_exact,
             } => Failure::Label {
                 label: label.clone(),
                 message: message.clone(),
                 position: position.map(|(line, _)| (line, column)),
-                column_exact: *column_exact,
             },
         }
     }
@@ -281,39 +260,19 @@ impl Outcome {
         }
     }
 
-    /// Whether two engines said exactly the same thing: same lines, and the same
-    /// value or the same failure including the position *and* whether that
-    /// position could name a column.
-    ///
-    /// Equality, not agreement — see [`Outcome::agrees_within_format_limits`] for
-    /// the comparison a harness makes across two engines.
+    /// Whether two engines said exactly the same thing: same output, and the
+    /// same value or the same failure including its label, message and exact
+    /// source position.
     pub fn agrees_with(&self, other: &Outcome) -> bool {
         self == other
     }
-
-    /// The same verdict, with the position compared as far as the two formats
-    /// can carry it; see [`same_place`].
-    ///
-    /// This is the comparison a caller makes across engines. It is not
-    /// [`Outcome::agrees_with`], which is equality: two engines can say the same
-    /// thing while one of them could not name a column, and a harness that asked
-    /// for equality there would report a format limit as a divergence.
-    pub fn agrees_within_format_limits(&self, other: &Outcome) -> bool {
-        self.output == other.output
-            && match (&self.result, &other.result) {
-                (Ok(a), Ok(b)) => a == b,
-                (Err(a), Err(b)) => same_place(a, b) && a.message() == b.message(),
-                _ => false,
-            }
-    }
 }
 
-fn failure_of(error: &Error, column_exact: bool) -> Failure {
+fn failure_of(error: &Error) -> Failure {
     Failure::Label {
         label: error.label().to_string(),
         message: error.message().to_string(),
         position: error.span().map(|s| (s.line, s.column)),
-        column_exact,
     }
 }
 
@@ -326,23 +285,21 @@ fn failure_of(error: &Error, column_exact: bool) -> Failure {
 pub fn tree_walk(source: &str) -> Outcome {
     let tokens = match redblue::lexer::Lexer::tokenize(source) {
         Ok(tokens) => tokens,
-        Err(error) => return Outcome::failed(failure_of(&error, true)),
+        Err(error) => return Outcome::failed(failure_of(&error)),
     };
     let ast = match redblue::parser::parse(tokens) {
         Ok(ast) => ast,
-        Err(error) => return Outcome::failed(failure_of(&error, true)),
+        Err(error) => return Outcome::failed(failure_of(&error)),
     };
     if let Err(error) = redblue::analyzer::analyze(&ast) {
-        return Outcome::failed(failure_of(&error, true));
+        return Outcome::failed(failure_of(&error));
     }
     let (mut vm, result) =
         run_isolated_with_limits(&ast, MAX_CALL_DEPTH, MAX_ITERATIONS, MAX_STEPS);
     let output = vm.take_output();
     Outcome {
         output,
-        result: result
-            .map(|v| Typed::of(&v))
-            .map_err(|e| failure_of(&e, true)),
+        result: result.map(|v| Typed::of(&v)).map_err(|e| failure_of(&e)),
     }
 }
 
@@ -357,7 +314,7 @@ pub fn bytecode(source: &str) -> Outcome {
         Ok(chunk) => run_chunk(&chunk),
         // A refusal of the compiler's own is exact: the compiler has the source it
         // refused in front of it.
-        Err(error) => Outcome::failed(failure_of(&error, true)),
+        Err(error) => Outcome::failed(failure_of(&error)),
     }
 }
 
@@ -371,56 +328,16 @@ pub fn run_chunk(chunk: &Chunk) -> Outcome {
     let output = vm.take_output();
     Outcome {
         output,
-        result: result
-            .map(|v| Typed::of(&v))
-            // A compiled instruction carries a line and no column, so every
-            // failure raised while running one is placed at the start of its line.
-            // Recorded per failure so `same_place` can hold this engine to that
-            // convention rather than to nothing at all.
-            .map_err(|e| failure_of(&e, false)),
+        result: result.map(|v| Typed::of(&v)).map_err(|e| failure_of(&e)),
     }
 }
 
 /// Whether two engines place the same failure in the same place.
 ///
-/// The **line** is always comparable and always compared. The **column** is
-/// compared wherever both engines can carry one, and where only one can the other
-/// is held to the convention its format imposes — see
-/// [`Failure::column_exact`] and [`same_column`]. The limit is per failure and
-/// recorded in the outcome, not inferred from the failure's label: "every
-/// `RuntimeError` ignores its column" widened the gate over 43 corpus programs,
-/// which is exactly how a column that moved on one engine or the other became
-/// invisible.
+/// Both engines carry the exact source line and column of a failure, so both
+/// halves of the position are compared.
 pub fn same_place(a: &Failure, b: &Failure) -> bool {
-    match (a.position(), b.position()) {
-        (Some((line_a, column_a)), Some((line_b, column_b))) => {
-            line_a == line_b && same_column(a, b, column_a, column_b)
-        }
-        (None, None) => true,
-        _ => false,
-    }
-}
-
-/// Whether two reported columns may be the same column.
-///
-/// Both engines can name the column: they have to agree on it. Where one cannot
-/// — a runtime failure on the bytecode VM, whose instruction carries a line and
-/// no column — that engine's column has to be the start of the line, which is
-/// what `Span::new(line, 1)` is. Asserting the convention is what makes the limit
-/// a limit: a column that is anything else is a change in the interpreter, not a
-/// property of the format.
-fn same_column(a: &Failure, b: &Failure, column_a: usize, column_b: usize) -> bool {
-    match (a.column_exact(), b.column_exact()) {
-        // Both engines can name the column: it has to be the same column.
-        (true, true) => column_a == column_b,
-        // Neither can: both report the start of the line they are on.
-        (false, false) => column_a == 1 && column_b == 1,
-        // One can and one cannot. The engine that cannot is held to the
-        // convention, which is what keeps the limit a limit; the engine that can
-        // is left to the golden file, which records its column for the corpus.
-        (false, true) => column_a == 1,
-        (true, false) => column_b == 1,
-    }
+    a.position() == b.position()
 }
 
 /// Renders a failure for a report or a golden file.
@@ -560,17 +477,16 @@ mod tests {
                 ref label,
                 ref message,
                 position,
-                column_exact,
             }) => {
                 assert_eq!(label, "RuntimeError");
                 assert!(
                     message.starts_with("Index 9 is out of bounds"),
                     "unexpected message {message}",
                 );
-                assert_eq!(position, Some((2, 1)), "the line the failure happened on");
-                assert!(
-                    column_exact,
-                    "the tree-walking VM walks the source, so it can name the column",
+                assert_eq!(
+                    position,
+                    Some((2, 1)),
+                    "the line and column the failure happened on"
                 );
             }
             other => panic!("expected a labelled failure, got {other:?}"),
@@ -603,16 +519,9 @@ mod tests {
             "the harness must keep what ran before the failure, or a program that \
              prints and then fails is recorded as having printed nothing",
         );
-        // Two engines, so the format-limited comparison: they report the same
-        // failure at the same line, and only one of them can name the column.
-        assert!(
-            tree.agrees_within_format_limits(&byte),
-            "tree={tree:?} bytecode={byte:?}",
-        );
-        // Running one engine twice is equality, and it is equality on both halves
-        // of the outcome — the flag that says which columns are comparable
-        // included, so a fixture cannot pass by having the two engines answer
-        // differently in a way the harness does not look at.
+        // Two engines agree on the exact failure position as well as the output.
+        assert!(tree.agrees_with(&byte), "tree={tree:?} bytecode={byte:?}");
+        // Running one engine twice is equality on both halves of the outcome.
         assert!(tree.agrees_with(&tree_walk(source)));
     }
 
@@ -789,7 +698,6 @@ mod tests {
             label: "ParserError".to_string(),
             message: "Expected 'end'".to_string(),
             position: Some((3, 1)),
-            column_exact: true,
         };
         assert_eq!(show(&failure), "ParserError: Expected 'end' at 3:1");
         assert_eq!(
@@ -797,33 +705,16 @@ mod tests {
                 label: "IoError".to_string(),
                 message: "cannot read".to_string(),
                 position: None,
-                column_exact: false,
             }),
             "IoError: cannot read",
         );
         assert_eq!(failure.position(), Some((3, 1)));
         assert_eq!(failure.message(), "Expected 'end'");
-        assert!(failure.column_exact());
-    }
-
-    /// A recorded format limit, not a blanket exemption.
-    ///
-    /// A `.rbc` instruction carries a line and no column, so the bytecode VM can
-    /// only place a runtime failure at the start of its line — and this holds it
-    /// to *that*, rather than to any column at all. `is exact` says which side of
-    /// the comparison is speaking.
-    fn at(label: &str, line: usize, column: usize, is_exact: bool) -> Failure {
-        Failure::Label {
-            label: label.to_string(),
-            message: "boom".to_string(),
-            position: Some((line, column)),
-            column_exact: is_exact,
-        }
     }
 
     #[test]
-    fn edge_a_column_only_one_engine_can_name_is_held_to_the_convention() {
-        let source = "set xs to [1, 2]\nsay xs[9]\n";
+    fn edge_both_engines_name_the_exact_statement_column() {
+        let source = "set xs to [1, 2]\n    say xs[9]\n";
         let tree = tree_walk(source).result.expect_err("the fixture must fail");
         let byte = bytecode(source).result.expect_err("the fixture must fail");
         assert!(
@@ -831,34 +722,13 @@ mod tests {
             "the bytecode VM reports the same failure: {}",
             byte.message(),
         );
-        assert!(
-            !byte.column_exact(),
-            "a compiled instruction carries a line and no column, so the bytecode \
-             VM's position is a line-granular one",
-        );
-
-        // What the two engines really report: the same line, and a column of 1
-        // from each, which the convention allows.
-        assert_eq!(tree.position(), Some((2, 1)));
-        assert_eq!(byte.position(), Some((2, 1)));
+        assert_eq!(tree.position(), Some((2, 5)));
+        assert_eq!(byte.position(), Some((2, 5)));
         assert!(same_place(&tree, &byte));
 
-        // The column the old blanket rule hid: the bytecode VM reporting a column
-        // other than the start of the line is a change in the interpreter, and it
-        // is a divergence rather than a format limit.
-        assert!(
-            !same_place(&at("RuntimeError", 2, 7, false), &tree),
-            "a line-granular column that is not the start of the line must not pass",
-        );
-        // And the other direction: an exact column that has moved.
-        assert!(!same_place(&at("RuntimeError", 2, 5, true), &tree));
-        // Two exact columns have to be the same column.
-        assert!(same_place(
-            &at("RuntimeError", 2, 5, true),
-            &at("RuntimeError", 2, 5, true)
-        ));
-        // The line is compared either way.
-        assert!(!same_place(&at("RuntimeError", 3, 1, false), &tree));
+        // A moved column on either engine is a divergence.
+        assert!(!same_place(&tree.with_column(6), &byte));
+        assert!(!same_place(&tree, &byte.with_column(6)));
     }
 
     /// The mutation this column comparison exists to catch: a position that is
@@ -869,11 +739,12 @@ mod tests {
             label: "RuntimeError".to_string(),
             message: "boom".to_string(),
             position,
-            column_exact: true,
         };
         assert!(same_place(&with(Some((2, 1))), &with(Some((2, 1)))));
         assert!(same_place(&with(None), &with(None)));
         assert!(!same_place(&with(Some((2, 1))), &with(None)));
         assert!(!same_place(&with(None), &with(Some((2, 1)))));
+        assert!(!same_place(&with(Some((2, 5))), &with(Some((2, 1)))));
+        assert!(!same_place(&with(Some((2, 1))), &with(Some((3, 1)))));
     }
 }

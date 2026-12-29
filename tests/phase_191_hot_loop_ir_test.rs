@@ -40,6 +40,7 @@ fn instruction(opcode: Opcode, arg: u32, aux: u32) -> Instruction {
         arg,
         aux,
         line: 1,
+        column: 1,
     }
 }
 

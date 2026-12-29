@@ -54,6 +54,17 @@ pub const STATEMENT_MARKER: u32 = u32::MAX - 1;
 /// that marker or with the filler `0` the same byte carries everywhere else.
 pub const MIGHT_FAIL_END_MARKER: u32 = u32::MAX - 2;
 
+/// The `aux` that marks a [`Opcode::Load`] as the receiver the compiler emits
+/// for a `set OBJECT.field to value` statement.
+///
+/// The compiler writes this flag on the receiver `LOAD` so the VM knows that
+/// an unbound `OBJECT` is the tree-walker's no-op rather than an ordinary
+/// unbound-variable failure. The receiver is still loaded normally when the
+/// binding exists; the flag only says how a miss is handled. Every other
+/// `LOAD` carries `0`, including every `LOAD` a version-9 file written before
+/// this flag existed can contain, so such a file keeps its old behaviour.
+pub const SET_PROPERTY_RECEIVER_LOAD: u32 = 1;
+
 /// One instruction. The byte values are stable; see [`Opcode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -85,6 +96,11 @@ pub enum Opcode {
     /// Discards the top of the stack.
     Pop,
     /// Reads the variable named `constants[arg]`.
+    ///
+    /// `aux` is [`SET_PROPERTY_RECEIVER_LOAD`] when this `LOAD` supplies the
+    /// object receiver of a `set OBJECT.field to value` statement, and `0`
+    /// otherwise. Only a flagged receiver may turn an unbound name into the
+    /// tree-walker's no-op; an ordinary `LOAD` still reports `Unknown variable`.
     Load,
     /// Binds the top of the stack to the variable named `constants[arg]`.
     Store,

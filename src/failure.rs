@@ -13,14 +13,12 @@
 //!
 //! Both engines call the same two functions, so a failure caught on the
 //! tree-walking VM and the same failure caught on the bytecode VM are built the
-//! same way: the same four fields, in the same order, by the same code. What
-//! they are not is the same *failure* — the two engines place a runtime failure
-//! at different columns by their own convention, because a `.rbc` instruction
-//! carries a line and no column (`src/bytecode/vm.rs`, `line_span`). So the
-//! `kind` and the `message` a handler reads are the same on both engines, and
-//! the `line` is too, while `column` says where each engine says it happened. A
-//! program that compares the whole record across the two is comparing two
-//! different failures; one that reads `kind` is not.
+//! same way: the same four fields, in the same order, by the same code, at the
+//! same source line and column. A `.rbc` instruction carries the position of
+//! the statement it came from (`src/bytecode/vm.rs`, `instruction_span`), so the
+//! `kind`, `message`, `line` and `column` a handler reads are the same on both
+//! engines. A program that catches a failure therefore sees one record
+//! whichever engine ran it.
 //!
 //! The list is closed and small. A program cannot invent a kind, cannot raise
 //! one, and cannot match `Io` against a failure that never touched the host:

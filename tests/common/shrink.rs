@@ -120,8 +120,7 @@ mod tests {
     /// in what counts as a divergence is a change in this predicate and not a
     /// change in the shrinker's idea of minimal.
     fn diverges(source: &str) -> bool {
-        !crate::common::vm::tree_walk(source)
-            .agrees_within_format_limits(&crate::common::vm::bytecode(source))
+        !crate::common::vm::tree_walk(source).agrees_with(&crate::common::vm::bytecode(source))
     }
 
     /// The other interpreter verdict a counterexample can be: a program that

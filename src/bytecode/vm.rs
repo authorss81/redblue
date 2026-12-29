@@ -48,7 +48,8 @@ use crate::bytecode::jit::{
 use crate::bytecode::opcode::Opcode;
 use crate::bytecode::sra::{self, SraAction, SraCandidate, SraPlan, DISCARD_FIELD};
 use crate::bytecode::{
-    END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, STATEMENT_MARKER,
+    END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, SET_PROPERTY_RECEIVER_LOAD,
+    STATEMENT_MARKER,
 };
 use crate::error::{Error, LimitKind, Result, Span};
 use crate::failure::{value_of as failure_value, FailureKind};
@@ -733,10 +734,11 @@ fn block_key(chunk: &Arc<Chunk>, path: &[u32]) -> (usize, u64) {
     (Arc::as_ptr(chunk) as usize, hash)
 }
 
-/// The `Span` a failure at `line` is reported against. A `0` is a synthetic
-/// instruction the compiler inserted, and has no line to name.
-fn line_span(line: u32) -> Span {
-    Span::new(line as usize, 1)
+/// The `Span` a failure at `line:column` is reported against. A `0` line or
+/// column is a synthetic instruction the compiler inserted, and has no source
+/// position to name.
+fn instruction_span(line: u32, column: u32) -> Span {
+    Span::new(line as usize, column as usize)
 }
 
 /// The `BinaryOp` an arithmetic opcode stands for.
@@ -1493,6 +1495,44 @@ impl BytecodeVm {
         let mut vm = Self::in_dir(root);
         vm.profile = profile;
         vm.globals = stdlib::builtins_for(profile);
+        vm
+    }
+
+    /// Builds a CLI program VM with OSR/JIT tiering enabled.
+    ///
+    /// This is the default engine for `rb run`: the chunk is compiled to
+    /// bytecode and hot loops tier into native code through OSR. The tree-walker
+    /// remains available through `--interpreter` for differential checks.
+    pub fn new_tiered_in(root: &std::path::Path) -> Self {
+        let mut vm = Self::new_in(root);
+        vm.set_osr_enabled(true);
+        vm
+    }
+
+    /// Builds a CLI program VM with OSR/JIT tiering and `profile`'s standard
+    /// library.
+    pub fn new_tiered_in_with_profile(
+        root: &std::path::Path,
+        profile: crate::stdlib::StdlibProfile,
+    ) -> Self {
+        let mut vm = Self::new_in_with_profile(root, profile);
+        vm.set_osr_enabled(true);
+        vm
+    }
+
+    /// Builds a test-suite VM rooted at `root` with `features` selected.
+    ///
+    /// Test runs resolve dev-dependencies and validate the production lock
+    /// without writing a lockfile for the test-only graph, matching
+    /// [`crate::manifest::Pins::for_test_with_features`]. OSR is enabled by the
+    /// caller when the test suite uses the tiered engine.
+    pub fn new_test_in_with_features(root: &std::path::Path, features: &[String]) -> Self {
+        // A test body is a program boundary, so the reader and window handle
+        // tables start empty just as they do for `new_in`.
+        crate::stream::reset();
+        crate::window::reset();
+        let mut vm = Self::in_dir(root);
+        vm.pins = crate::manifest::Pins::for_test_with_features(root, features);
         vm
     }
 
@@ -3243,7 +3283,10 @@ impl BytecodeVm {
             self.frames[frame].ip = usize::MAX;
             return Ok(());
         };
-        let previous_span = std::mem::replace(&mut self.current_span, line_span(instruction.line));
+        let previous_span = std::mem::replace(
+            &mut self.current_span,
+            instruction_span(instruction.line, instruction.column),
+        );
         let outcome = self.execute(instruction, frame);
         self.current_span = previous_span;
         // A loop can build and drop a cycle on every turn, so waiting for the
@@ -3290,17 +3333,34 @@ impl BytecodeVm {
         }
     }
 
-    fn load_variable(&mut self, name: &str, frame: usize) -> Result<()> {
-        let value = self.get_var(name).ok_or_else(|| {
-            if name == "$_" {
+    fn load_variable(
+        &mut self,
+        name: &str,
+        frame: usize,
+        set_property_receiver: bool,
+    ) -> Result<()> {
+        let Some(value) = self.get_var(name) else {
+            // The tree-walking VM treats `set Missing.field to value` as a
+            // no-op when `Missing` is unbound: it evaluates the value, finds
+            // no binding to write back to, and leaves the program running.
+            // The compiler marks that receiver `LOAD` with
+            // `SET_PROPERTY_RECEIVER_LOAD`, so only a flagged receiver pushes
+            // `nothing` here and lets the following `SET_PROPERTY` find the
+            // binding absent. Every ordinary `LOAD` still fails as before.
+            if set_property_receiver {
+                self.push(Value::Nothing());
+                self.advance(frame);
+                return Ok(());
+            }
+            return Err(if name == "$_" {
                 Error::Runtime(
                     "no last result yet; '$_' names the last successful value and no line has produced one.".to_string(),
                     self.span(),
                 )
             } else {
                 Error::Runtime(format!("Unknown variable '{}'", name), self.span())
-            }
-        })?;
+            });
+        };
         self.push(value);
         self.advance(frame);
         Ok(())
@@ -3398,7 +3458,7 @@ impl BytecodeVm {
                     Ok(())
                 } else {
                     let name = self.constant_text(instruction.arg)?;
-                    self.load_variable(&name, frame)
+                    self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
                 }
             }
             SraAction::ReadProperty { candidate, field } => {
@@ -3417,7 +3477,7 @@ impl BytecodeVm {
                     Ok(())
                 } else {
                     let name = self.constant_text(instruction.arg)?;
-                    self.load_variable(&name, frame)
+                    self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
                 }
             }
             SraAction::WriteProperty { candidate, field } => {
@@ -3653,7 +3713,7 @@ impl BytecodeVm {
             }
             Opcode::Load => {
                 let name = self.constant_text(instruction.arg)?;
-                self.load_variable(&name, frame)
+                self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
             }
             Opcode::Store => self.store(instruction, frame),
             Opcode::Drop => {
@@ -8971,9 +9031,13 @@ impl BytecodeVm {
                     .as_ref()
                     .map(|package| package.allowed.as_slice())
                     .unwrap_or(crate::capability::Capability::ALL);
-                let _module_package_guard = crate::capability::enter_package(name.clone(), allowed);
+                // Reading and compiling the module's own file happens before
+                // its package capability scope is entered, matching the
+                // tree-walking VM: the module's declaration governs the code
+                // it runs, not the loader's access to the file itself.
                 let (compiled, functions, program) =
                     self.compile_module(&path, &name, self.span())?;
+                let _module_package_guard = crate::capability::enter_package(name.clone(), allowed);
                 let chunk = Arc::new(compiled);
                 self.record_chunk_invocation(&chunk);
                 let published = parser::module_file_published_names(parser::module_body(&program));

@@ -115,9 +115,9 @@ fn every_corpus_program_agrees_between_the_two_vms() {
         let source = source_of(&path);
         let tree = vm::tree_walk(&source);
         let byte = vm::bytecode(&source);
-        if !tree.agrees_within_format_limits(&byte) {
+        if !tree.agrees_with(&byte) {
             let minimal = shrink::shrinks_to(&source, |candidate| {
-                !vm::tree_walk(candidate).agrees_within_format_limits(&vm::bytecode(candidate))
+                !vm::tree_walk(candidate).agrees_with(&vm::bytecode(candidate))
             });
             divergences.push(match minimal {
                 Some(minimal) => format!(
@@ -305,9 +305,9 @@ fn the_two_vms_agree_on_every_generated_program() {
         let generated = generator::generate(seed);
         let tree = vm::tree_walk(&generated.source);
         let byte = vm::bytecode(&generated.source);
-        if !tree.agrees_within_format_limits(&byte) {
+        if !tree.agrees_with(&byte) {
             let minimal = shrink::shrinks_to(&generated.source, |candidate| {
-                !vm::tree_walk(candidate).agrees_within_format_limits(&vm::bytecode(candidate))
+                !vm::tree_walk(candidate).agrees_with(&vm::bytecode(candidate))
             });
             divergences.push(match minimal {
                 Some(minimal) => shrink::report(seed, &generated.source, &minimal),
@@ -404,10 +404,7 @@ fn edge_the_generated_corpus_compares_a_program_s_value_not_only_its_output() {
                 distinct.push(value.tagged());
             }
         }
-        assert!(
-            tree.agrees_within_format_limits(&byte),
-            "seed {seed} is worth two things",
-        );
+        assert!(tree.agrees_with(&byte), "seed {seed} is worth two things",);
     }
     distinct.sort();
     distinct.dedup();
@@ -455,7 +452,7 @@ fn a_generated_program_runs_the_same_way_every_time() {
         let second = vm::tree_walk(&generated.source);
         assert_eq!(first, second, "seed {seed} is not deterministic");
         assert!(
-            first.agrees_within_format_limits(&vm::bytecode(&generated.source)),
+            first.agrees_with(&vm::bytecode(&generated.source)),
             "seed {seed} diverges",
         );
     }
@@ -494,7 +491,7 @@ fn a_generated_program_either_completes_or_reports_a_failure() {
         }
         let byte = vm::bytecode(&generated.source);
         assert!(
-            outcome.agrees_within_format_limits(&byte),
+            outcome.agrees_with(&byte),
             "seed {seed}: the two engines said different things: {outcome:?} and {byte:?}",
         );
     }
@@ -628,20 +625,13 @@ fn edge_both_vms_place_every_failure_in_the_same_place() {
     );
 }
 
-/// The limit on comparing a column is **per failure**, and this is what it says.
-///
-/// A `.rbc` instruction carries a line and no column, so the bytecode VM places
-/// a runtime failure at the start of the line its instruction is on, while the
-/// tree-walking VM places it at the column of the failing statement. The limit is
-/// recorded in each failure rather than inferred from its label, and the engine
-/// that cannot name a column is **held to the convention** instead of excused
-/// from comparison — which is what a blanket "a `RuntimeError`'s column does not
-/// count" rule could not do. The counts are here so the rule cannot be satisfied
-/// by a corpus that has stopped exercising either side of it.
+/// Both engines carry the exact source column, so a moved column on either side
+/// must be visible to the comparison over the whole corpus — not just on a
+/// fixture. The corpus must exercise columns other than 1 or the column half of
+/// the comparison would be arithmetic rather than a check.
 #[test]
-fn edge_a_column_is_compared_exactly_wherever_both_engines_can_name_one() {
-    let mut frontend = 0usize;
-    let mut runtime = 0usize;
+fn edge_columns_are_compared_exactly_over_the_corpus() {
+    let mut compared = 0usize;
     let mut off_column_one = 0usize;
     for path in corpus::corpus() {
         let source = source_of(&path);
@@ -650,47 +640,31 @@ fn edge_a_column_is_compared_exactly_wherever_both_engines_can_name_one() {
         let (Err(a), Err(b)) = (&tree.result, &byte.result) else {
             continue;
         };
-        // The tree-walking VM reads the source, so every failure it reports can
-        // name a column. If that ever stops being true the gate above is
-        // comparing less than it says it compares.
-        assert!(
-            a.column_exact(),
-            "{}: the tree-walking VM has the source in hand",
+        compared += 1;
+        let (Some((_, column_a)), Some((_, column_b))) = (a.position(), b.position()) else {
+            panic!("{}: a failure must carry a position", path.display());
+        };
+        assert_eq!(
+            column_a,
+            column_b,
+            "{}: the two engines disagree on the failure column",
             path.display(),
         );
-        if b.column_exact() {
-            frontend += 1;
-        } else {
-            runtime += 1;
-            // The line-granular convention, asserted over the whole corpus: a
-            // runtime failure on the bytecode VM is at the start of its line or
-            // it is somewhere the format never put it.
-            assert_eq!(
-                b.position().map(|(_, column)| column),
-                Some(1),
-                "{}: a runtime failure the bytecode VM cannot place by column is \
-                 reported at the start of its line",
-                path.display(),
-            );
-            // And the limit is a check rather than an exemption: a column that
-            // moved on the engine that cannot name one is a divergence, asked of
-            // this corpus and not of a fixture.
-            assert!(
-                !vm::same_place(a, &b.with_column(2)),
-                "{}: a moved column on the bytecode VM is invisible to the \
-                 comparison, so the format limit has become a blanket exemption",
-                path.display(),
-            );
-        }
-        if a.position().map(|(_, column)| column) != Some(1) {
+        assert!(
+            !vm::same_place(a, &b.with_column(column_b + 1)),
+            "{}: a moved bytecode column must be visible to same_place",
+            path.display(),
+        );
+        assert!(
+            !vm::same_place(&a.with_column(column_a + 1), b),
+            "{}: a moved interpreter column must be visible to same_place",
+            path.display(),
+        );
+        if column_a != 1 {
             off_column_one += 1;
         }
     }
-    assert!(
-        frontend >= 20 && runtime >= 20,
-        "the corpus holds {frontend} failures both engines place by column and \
-         {runtime} only one can: both sides of the rule have to be exercised",
-    );
+    assert!(compared >= 40, "only {compared} failures were compared");
     assert!(
         off_column_one > 0,
         "every failure the two engines agree on is at column 1, so the column \
@@ -1118,7 +1092,7 @@ fn edge_a_higher_order_call_answers_the_same_way_on_both_engines() {
         let tree = vm::tree_walk(&source);
         let byte = vm::bytecode(&source);
         assert!(
-            tree.agrees_within_format_limits(&byte),
+            tree.agrees_with(&byte),
             "{name}: the two engines disagree.\n--- tree-walking VM\n{}\n--- bytecode VM\n{}",
             show_outcome(&tree),
             show_outcome(&byte),
@@ -1259,7 +1233,7 @@ fn edge_a_shrunk_program_still_diverges() {
     // The shrinker must not reduce a program that does not fail.
     assert_eq!(
         shrink::shrinks_to("say 1\nsay 2\n", |candidate| {
-            !vm::tree_walk(candidate).agrees_within_format_limits(&vm::bytecode(candidate))
+            !vm::tree_walk(candidate).agrees_with(&vm::bytecode(candidate))
         }),
         None,
     );
