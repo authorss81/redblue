@@ -275,6 +275,10 @@ fn write_operands(line: &mut String, instruction: &Instruction) {
         } else {
             let _ = write!(line, ", {}", instruction.aux);
         }
+    } else if opcode == Opcode::Load && instruction.aux != 0 {
+        // `LOAD`'s `aux` marks the receiver of a `SET_PROPERTY`. The flag
+        // changes what an unbound name does, so a reader has to see it.
+        let _ = write!(line, ", {}", instruction.aux);
     } else if opcode == Opcode::Export && instruction.aux == NO_CONST {
         // `EXPORT` carries its one operand in `arg` and a refusal marker in
         // `aux`, so the marker is printed here rather than as a second index
@@ -363,10 +367,11 @@ fn describe(chunk: &Chunk, block: &Block, instruction: &Instruction, labels: boo
         }
     }
 
+    let place = format!("line {}:{}", instruction.line, instruction.column);
     if clauses.is_empty() {
-        return format!("line {}", instruction.line);
+        return place;
     }
-    format!("line {}: {}", instruction.line, clauses.join("; "))
+    format!("{place}: {}", clauses.join("; "))
 }
 
 /// What the constant at `index` holds, or that the index is past the end of the

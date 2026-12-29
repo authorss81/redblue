@@ -290,11 +290,10 @@ fn edge_an_expression_that_fails_inside_braces_is_a_runtime_error() {
             "{engine}: the failure names the line the string is written on"
         );
     }
-    // The tree-walking VM walks the source, so it can name the column; a `.rbc`
-    // instruction carries a line and no column, so that engine reports the
-    // start of its line. Both are the same *place*, which is the claim.
+    // Both engines carry the failing statement's source column, so each names
+    // the place the string is written.
     assert_eq!(tree_failure(source).span().map(|s| s.column), Some(5));
-    assert_eq!(bytecode_failure(source).span().map(|s| s.column), Some(1));
+    assert_eq!(bytecode_failure(source).span().map(|s| s.column), Some(5));
 }
 
 #[test]

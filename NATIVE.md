@@ -58,7 +58,7 @@ lookups.
 
 A realistic first backend has this pipeline:
 
-1. **Read the existing IR.** Decode `.rbc` version 9 (`src/bytecode/format.rs:99`)
+1. **Read the existing IR.** Decode `.rbc` version 10 (`src/bytecode/format.rs:105`)
    or take a `Chunk` in memory.
 2. **Build a control-flow graph.** Bytecode jumps are block-local
    (`docs/BYTECODE.md` block section), but a function is still a block tree and a
@@ -177,13 +177,13 @@ be written down and tested, not assumed.
 
 ### 7. The `.rbc` format is a compatibility contract
 
-`FORMAT_VERSION` is 9 (`src/bytecode/format.rs:99`). The decoder refuses any
-other version (`src/bytecode/format.rs:336`), and the format rules say a byte
+`FORMAT_VERSION` is 10 (`src/bytecode/format.rs:105`). The decoder refuses any
+other version (`src/bytecode/format.rs:465`), and the format rules say a byte
 value already written never changes while any change an earlier reader would
 refuse or decode differently bumps the version (`docs/BYTECODE.md:25`). `rb dis`
 prints the version in its banner (`src/bytecode/disasm.rs:107`).
 
-**Cost:** a first backend should consume version 9 unchanged. If it needs slot
+**Cost:** a first backend should consume version 10 unchanged. If it needs slot
 annotations, type feedback, a different closure layout, or new opcodes, that is
 a new format version, a decoder change, a `docs/BYTECODE.md` change, a
 disassembler change, and new tests that old files are still refused or still
@@ -239,14 +239,14 @@ optimisation ceiling is higher, but paying its system-toolchain cost before the
 IR has slot resolution and type feedback would be optimising the wrong layer.
 No crate is added by this phase, so none of these costs are incurred yet.
 
-## Effect on `.rbc` version 9 and `rb dis`
+## Effect on `.rbc` version 10 and `rb dis`
 
-A first backend should **read version 9 unchanged**. That has three consequences:
+A first backend should **read version 10 unchanged**. That has three consequences:
 
 1. **No format bump is required for execution.** The backend consumes the same
    `Chunk`, `Block`, `Instruction` and `Constant` values the VM consumes
-   (`src/bytecode/format.rs:272`, `src/bytecode/format.rs:250`, `src/bytecode/format.rs:186`, `src/bytecode/format.rs:129`). `FORMAT_VERSION`
-   stays 9 (`src/bytecode/format.rs:99`).
+   (`src/bytecode/format.rs:281`, `src/bytecode/format.rs:259`, `src/bytecode/format.rs:192`, `src/bytecode/format.rs:135`). `FORMAT_VERSION`
+   stays 10 (`src/bytecode/format.rs:105`).
 2. **`rb dis` is unaffected.** It is a pure function of a chunk and its banner
    prints the format version (`src/bytecode/disasm.rs:102`, `src/bytecode/disasm.rs:107`). If the
    backend adds no opcodes and no operand meanings, the disassembly of an
@@ -352,7 +352,7 @@ A future reader should check these conditions rather than re-derive the whole
 study. The deferral is wrong if any of them becomes true.
 
 1. **The cost of the missing layers collapses.** If a minimal Cranelift lowerer
-   for version 9 can be built in a few hundred lines, with a runtime ABI that is
+   for version 10 can be built in a few hundred lines, with a runtime ABI that is
    already stable, and gives at least 3x on the benchmark suite, then waiting for
    slot resolution and type feedback is unnecessary.
 2. **CI or self-hosting becomes the bottleneck.** If running the corpus and the
@@ -383,13 +383,14 @@ study. The deferral is wrong if any of them becomes true.
 
 - **Decision:** defer.
 - **First implementation if the trigger fires:** a Cranelift backend that consumes
-  `.rbc` version 9, preserves the existing runtime semantics, and is gated by
+  `.rbc` version 10, preserves the existing runtime semantics, and is gated by
   differential tests plus the byte-identical self-hosted fixed point.
 - **Not part of this phase:** any code generator, any new dependency, any
   format change, any OS or GPU work.
 - **Review note:** the opening line of `docs/BYTECODE.md` now states "Format
-  version: 9", matching `src/bytecode/format.rs:99` and `docs/BYTECODE.md:3`.
+  version: 10", matching `src/bytecode/format.rs:105` and `docs/BYTECODE.md:3`.
   Phase 182 updated the statement after the format gained pattern matching,
-  phase 156 did so again after `DROP` moved the format to version 8, and phase
-  188 did so again after `ADD_INT`/`ADD_NUM` moved it to version 9; phase 130
-  corrected the former version-4 sentence and added a guard test.
+  phase 156 did so again after `DROP` moved the format to version 8, phase 188
+  did so again after `ADD_INT`/`ADD_NUM` moved it to version 9, and phase 213
+  did so again after source columns widened instructions to version 10; phase
+  130 corrected the former version-4 sentence and added a guard test.

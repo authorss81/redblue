@@ -351,7 +351,8 @@ fn edge_specialized_opcode_with_empty_stack_is_a_clean_error() {
             arg: 0,
             aux: 0,
             line: 1,
-        }];
+            column: 1,
+}];
         let (_, result) = run_chunk(&chunk);
 
         let error = result.expect_err("a specialized ADD with no operands must fail");

@@ -1,6 +1,6 @@
 # The Redblue bytecode format (`.rbc`)
 
-**Format version: 9.** This document is the normative description of the file
+**Format version: 10.** This document is the normative description of the file
 `rb compile` writes and `rb dis` reads. The encoder and decoder that implement
 it are `src/bytecode/format.rs`; the instruction set is
 `src/bytecode/opcode.rs`.
@@ -28,8 +28,9 @@ Two rules govern every change to this format:
    reader older than the addition has no instruction for the new byte and
    refuses the file, so the file must say a version that reader does not know
    rather than one it claims to support. A reader refuses a version it does not
-   know rather than guessing. Versions 3, 4, 6, 7, 8 and 9 all bumped the
-   version for an added instruction.
+   know rather than guessing. Versions 3, 4, 6, 7, 8 and 9 bumped the version
+   for an added instruction; version 10 bumped it for a widened instruction
+   record.
 
 ## File layout
 
@@ -58,8 +59,8 @@ A file that does not begin with the magic is refused with
 
 ### Format version
 
-A `u16`. This build reads and writes `9`. Any other value is refused with
-`unknown bytecode format version <n>: this build reads version 9`.
+A `u16`. This build reads and writes `10`. Any other value is refused with
+`unknown bytecode format version <n>: this build reads version 10`.
 
 #### What each version changed
 
@@ -69,7 +70,10 @@ instructions, constant tags or record fields at byte values no earlier version
 used, so the numbers written into a file still mean what they meant; the
 version word moved with each addition, under rule 2. Version 5 changed no byte
 value: it gave the `NOP` a second marker operand, which is an operand a `NOP`
-had no use for.
+had no use for. Version 10 widened each instruction record from 13 to 17
+bytes to carry a source column; its opcode bytes and operand meanings are
+unchanged, but an earlier reader would decode the extra field as later
+instructions and records, so the version word moved.
 
 | Version | Change |
 |---|---|
@@ -82,6 +86,7 @@ had no use for.
 | 7 | Added `MATCH`, `END_MATCH` and `MATCH_FAIL` at bytes 50–52, which `when … matches` compiles to, and added constant tag 4 `Pattern`, which `MATCH` reads. A version-6 file is refused rather than half-read as a program with pattern instructions it cannot run or pattern constants it cannot decode. |
 | 8 | Added `DROP` at byte 53, which releases a local binding after its last use: a loop turn, a parameter path or a catch body gives its value back then rather than waiting for teardown. No earlier version assigned byte 53, so every earlier file still means what it meant; a version-7 build, though, has no instruction for that byte, and the version word moves with the addition so a reader older than it refuses the version rather than reaching an instruction it cannot read. A version-7 file is refused by this build for the same reason: one version word names one instruction set. |
 | 9 | Added `ADD_INT` and `ADD_NUM` at bytes 54 and 55, the type-specialized numeric addition fast paths the VM installs at monomorphic loop sites. Each guards its own operands and falls back to `ADD` on a type switch or overflow, so they add no new result or failure of their own. No earlier version assigned bytes 54 or 55; a version-8 build has no instruction for them and the version word moves so it refuses the file rather than reaching an unknown byte. |
+| 10 | Added the `column` field to every instruction, widening the record from 13 to 17 bytes. A version-9 reader would read the extra field as part of the next instruction, so it must refuse the version rather than decode a shifted file. The opcodes and the meanings of `arg` and `aux` did not change. |
 
 An earlier file is refused rather than half-read: the same bytes would mean
 two different things, and rule 2 above is what makes that a new version rather
@@ -137,7 +142,7 @@ params          that many length-prefixed UTF-8 strings
 name length     4 bytes  u32
 name            that many bytes of UTF-8
 instruction count 4 bytes u32
-instructions    instruction count * 13 bytes
+instructions    instruction count * 17 bytes
 child block count  4 bytes u32
 child blocks    variable
 ```
@@ -181,13 +186,14 @@ decoder refuses.
 
 ### Instructions
 
-Every instruction is exactly **13 bytes**.
+Every instruction is exactly **17 bytes**.
 
 ```
 opcode     1 byte
 arg        4 bytes  u32   primary operand
 aux        4 bytes  u32   secondary operand
 line       4 bytes  u32   1-based source line, 0 when synthetic
+column     4 bytes  u32   1-based source column, 0 when synthetic
 ```
 
 `arg` is a constant index, a block index, a jump target or an element count,
@@ -195,9 +201,12 @@ depending on the opcode. `aux` is a second operand where the opcode needs one.
 An opcode that uses neither leaves both at `0`; the encoders never leave a
 meaningful value in an unused field.
 
-`line` is the line of the statement the instruction came from, for a reader
-stepping through a `.rbc` next to the source it came from. It is not used for
-anything else.
+`line` and `column` are the 1-based source position of the statement the
+instruction came from, for a reader stepping through a `.rbc` next to the source
+it came from and for a runtime diagnostic to report the same position as the
+tree-walking interpreter. A synthetic instruction with no source position uses
+`0` for both, and the VM reports no position for a failure it raises there. They
+do not otherwise affect execution.
 
 ## The instruction set
 
@@ -548,18 +557,18 @@ stack and an unknown variable are refused on the same terms.
 ## What `rb dis` prints
 
 ```
-; redblue bytecode v9
+; redblue bytecode v10
 ; constants: 2
 ;   [0] 1
 ;   [1] n
 
 main (main, arity 0)
-0000  NOP                ; line 1: start of a statement
-0001  PUSH_CONST       0  ; line 1: 1
-0002  STORE            1  ; line 1: n
-0003  NOP                ; line 2: start of a statement
-0004  LOAD             1  ; line 2: n
-0005  SAY                ; line 2
+0000  NOP                ; line 1:1: start of a statement
+0001  PUSH_CONST       0  ; line 1:1: 1
+0002  STORE            1  ; line 1:1: n
+0003  NOP                ; line 2:1: start of a statement
+0004  LOAD             1  ; line 2:1: n
+0005  SAY                ; line 2:1
 ```
 
 (from `rb compile` / `rb dis` on `set n to 1` + `say n`)
@@ -572,7 +581,7 @@ nesting. The mnemonic column is padded to the width of the longest mnemonic in
 the *whole* table, so it does not shift with the program.
 
 Each instruction line is the offset, the mnemonic, the operands, and a comment
-carrying the source line and what each operand names. **Every index it prints
+carrying the source line and column and what each operand names. **Every index it prints
 is checked** against the thing it indexes, and an index that is out of range is
 reported in that comment rather than read:
 

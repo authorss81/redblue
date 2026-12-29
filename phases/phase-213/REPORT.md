@@ -20,6 +20,7 @@
 | tests/package_security_test.rs | +84 −0 | Added two regression tests for the default-engine switch: package module capability scoping and catchable exported-function capability refusals must keep working when `rb run` moves to the bytecode VM. |
 | tests/phase_192_native_jit_test.rs | +41 −11 | Updated manual IR function fixtures to the explicit `IrOp::Load { name, receiver }` shape. |
 | tests/spec_conformance_test.rs | +160 −9 | Made the CLI differential harness observe `rb run --interpreter` as the exact-column reference, assert its exact expected column, and verify default `rb run` stays line-granular at column 1; added guard coverage for interpreter column drift. |
+| tests/stdlib_signature_docs_test.rs | +3 −3 | Re-keyed the `finally` SPEC.md block line after the +9-line diagnostic documentation edit (1283 → 1292). |
 | tests/doc_blocks_runs.txt, tests/doc_blocks_fragments.txt, tests/doc_blocks_known_fail.txt | +46 −46 | Re-keyed SPEC.md blocks after line 1230 by +9 and README.md blocks after line 119 by +7 to follow the new prose/diagnostic documentation without changing any classification. |
 | docs/PERFORMANCE_HISTORY.md | +63 −0 | Recorded release-mode `scripts/bench_vs_rust.py` timings, hardware profile, and same-machine default vs `--interpreter` A/B measurements, preserving Phase 210 and Phase 214 sections. |
 
@@ -55,7 +56,9 @@
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
+| `cargo test` | 4695 passed, 0 failed |
 | `cargo test --lib` | 1134 passed, 0 failed |
+| `cargo test --test stdlib_signature_docs_test` | 15 passed, 0 failed |
 | `cargo test --test doc_blocks_test` | 30 passed, 0 failed |
 | `cargo test --test phase_213_default_engine_test` | 16 passed, 0 failed |
 | `cargo test --test spec_conformance_test` | 32 passed, 0 failed |

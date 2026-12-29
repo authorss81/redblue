@@ -388,11 +388,13 @@ impl Compiler {
             positions[index] = rewritten.len() as u32;
             for key in &drops[index] {
                 let line = if index == 0 { 0 } else { code[index - 1].line };
+                let column = if index == 0 { 0 } else { code[index - 1].column };
                 rewritten.push(Instruction {
                     opcode: Opcode::Drop,
                     arg: *key,
                     aux: 0,
                     line,
+                    column,
                 });
             }
             if index < length {
@@ -437,22 +439,23 @@ impl Compiler {
             ));
         }
         let line = span.line as u32;
+        let column = span.column as u32;
         let mut code = Vec::new();
         let inner = Vec::new();
         let snapshot = self.text(USING_RESOURCE);
-        emit(&mut code, Opcode::Load, snapshot, 0, line);
+        emit(&mut code, Opcode::Load, snapshot, 0, line, column);
         // A `using` block closes the MATCH scopes it opened here, in the
         // cleanup that runs on every exit — normal completion, return, loop
         // exit and failure. They run before the fallible close call, so even a
         // close that fails has already popped both scopes.
         for _ in 0..scope_closes {
-            emit(&mut code, Opcode::EndMatch, 0, 0, line);
+            emit(&mut code, Opcode::EndMatch, 0, 0, line, column);
         }
         let close = self.text(crate::stdlib::USING_CLOSE);
-        emit(&mut code, Opcode::Call, close, 1, line);
+        emit(&mut code, Opcode::Call, close, 1, line, column);
         // The cleanup's value is discarded: the statement's result is
         // `nothing`, exactly as the tree-walking VM's `using` answers.
-        emit(&mut code, Opcode::Pop, 0, 0, line);
+        emit(&mut code, Opcode::Pop, 0, 0, line, column);
         self.insert_drops(&mut code, BlockKind::FinallyBody, &[], "");
         let block = Block {
             name: String::new(),
@@ -553,6 +556,7 @@ impl Compiler {
         body_kind: BodyKind,
     ) -> Result<()> {
         let line = stmt.span.line as u32;
+        let column = stmt.span.column as u32;
         let charges_step = match body_kind {
             BodyKind::Statements => true,
             BodyKind::Module => !matches!(&stmt.statement, Statement::Export { .. }),
@@ -562,53 +566,53 @@ impl Compiler {
             ),
         };
         if charges_step {
-            emit(code, Opcode::Nop, STATEMENT_MARKER, 0, line);
+            emit(code, Opcode::Nop, STATEMENT_MARKER, 0, line, column);
         }
 
         match &stmt.statement {
             Statement::Say(expr) => {
-                self.expr(expr, code, blocks, depth, line)?;
-                emit(code, Opcode::Say, 0, 0, line);
+                self.expr(expr, code, blocks, depth, line, column)?;
+                emit(code, Opcode::Say, 0, 0, line, column);
             }
             Statement::Print(expr) => {
-                self.expr(expr, code, blocks, depth, line)?;
-                emit(code, Opcode::Print, 0, 0, line);
+                self.expr(expr, code, blocks, depth, line, column)?;
+                emit(code, Opcode::Print, 0, 0, line, column);
             }
             Statement::Send { value, channel } => {
                 // `send <value> to <channel>` evaluates its value before its
                 // channel; the bytecode VM swaps the `$channel.send` operands
                 // back to the handle-then-value order of the runtime primitive.
-                self.expr(value, code, blocks, depth, line)?;
-                self.expr(channel, code, blocks, depth, line)?;
+                self.expr(value, code, blocks, depth, line, column)?;
+                self.expr(channel, code, blocks, depth, line, column)?;
                 let name = self.text(&format!("{}.send", crate::channel::NATIVE_SYNTAX_RECEIVER));
-                emit(code, Opcode::CallMethod, name, 2, line);
+                emit(code, Opcode::CallMethod, name, 2, line, column);
                 if !reads_value {
-                    emit(code, Opcode::Pop, 0, 0, line);
+                    emit(code, Opcode::Pop, 0, 0, line, column);
                 }
             }
             Statement::Expr(expr) => {
-                self.expr(expr, code, blocks, depth, line)?;
+                self.expr(expr, code, blocks, depth, line, column)?;
                 // A block whose value nobody reads is a statement, and a
                 // statement consumes what it produced; `POP` is how the file
                 // says so. Every expression leaves one value — an `expect`
                 // answers `nothing` on both VMs — so the discard is the same
                 // for each of them.
                 if !reads_value {
-                    emit(code, Opcode::Pop, 0, 0, line);
+                    emit(code, Opcode::Pop, 0, 0, line, column);
                 }
             }
             Statement::Set { name, value } => {
-                self.expr(value, code, blocks, depth, line)?;
+                self.expr(value, code, blocks, depth, line, column)?;
                 let name = self.text(name);
-                emit(code, Opcode::Store, name, 0, line);
+                emit(code, Opcode::Store, name, 0, line, column);
             }
             Statement::SetMultiple { names, values } => {
                 for value in values {
-                    self.expr(value, code, blocks, depth, line)?;
+                    self.expr(value, code, blocks, depth, line, column)?;
                 }
                 for name in names.iter().rev() {
                     let name = self.text(name);
-                    emit(code, Opcode::Store, name, 0, line);
+                    emit(code, Opcode::Store, name, 0, line, column);
                 }
             }
             // `constant` is its own opcode, not the `STORE` a `set` compiles to: the
@@ -617,9 +621,9 @@ impl Compiler {
             // tree-walking VM refuses at runtime and what `DECLARE_CONST`
             // declares in the file.
             Statement::Constant { name, value } => {
-                self.expr(value, code, blocks, depth, line)?;
+                self.expr(value, code, blocks, depth, line, column)?;
                 let name = self.text(name);
-                emit(code, Opcode::DeclareConst, name, 0, line);
+                emit(code, Opcode::DeclareConst, name, 0, line, column);
             }
             Statement::SetProperty {
                 object: object_name,
@@ -627,10 +631,10 @@ impl Compiler {
                 value,
             } => {
                 let object = self.text(object_name);
-                emit(code, Opcode::Load, object, SET_PROPERTY_RECEIVER_LOAD, line);
-                self.expr(value, code, blocks, depth, line)?;
+                emit(code, Opcode::Load, object, SET_PROPERTY_RECEIVER_LOAD, line, column);
+                self.expr(value, code, blocks, depth, line, column)?;
                 let target = self.text(&format!("{object_name}.{property}"));
-                emit(code, Opcode::SetProperty, target, 0, line);
+                emit(code, Opcode::SetProperty, target, 0, line, column);
             }
             Statement::If {
                 condition,
@@ -650,10 +654,10 @@ impl Compiler {
                     let branch = if *taken { then_branch } else { else_branch };
                     self.statements(branch, code, blocks, depth, false, BodyKind::Statements)?;
                 } else {
-                    self.expr(condition, code, blocks, depth, line)?;
+                    self.expr(condition, code, blocks, depth, line, column)?;
                     // The `end` of an `if` with no `else` is where a false
                     // condition lands, so there is one jump either way.
-                    let to_else = jump(code, Opcode::JumpIfFalse, line);
+                    let to_else = jump(code, Opcode::JumpIfFalse, line, column);
                     self.statements(
                         then_branch,
                         code,
@@ -665,7 +669,7 @@ impl Compiler {
                     if else_branch.is_empty() {
                         patch_here(code, to_else);
                     } else {
-                        let to_end = jump(code, Opcode::Jump, line);
+                        let to_end = jump(code, Opcode::Jump, line, column);
                         let else_start = code.len() as u32;
                         patch(code, to_else, else_start);
                         self.statements(
@@ -681,12 +685,12 @@ impl Compiler {
                 }
             }
             Statement::Unless { condition, body } => {
-                self.expr(condition, code, blocks, depth, line)?;
+                self.expr(condition, code, blocks, depth, line, column)?;
                 // There is no `JumpIfTrue`, so the condition is negated and the
                 // existing jump runs the body exactly when it was false. The
                 // `end` of a one-branch block is that jump's landing pad.
-                emit(code, Opcode::Not, 0, 0, line);
-                let to_end = jump(code, Opcode::JumpIfFalse, line);
+                emit(code, Opcode::Not, 0, 0, line, column);
+                let to_end = jump(code, Opcode::JumpIfFalse, line, column);
                 self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
                 patch_here(code, to_end);
             }
@@ -701,7 +705,7 @@ impl Compiler {
                 // subject of an arm that is still running, a `break` drops it
                 // with the loop's own operand stack, and a frame that returns
                 // gives it back with the frame.
-                self.expr(value, code, blocks, depth, line)?;
+                self.expr(value, code, blocks, depth, line, column)?;
 
                 let mut to_done = Vec::new();
                 for arm in arms {
@@ -713,33 +717,33 @@ impl Compiler {
                     // pattern misses. The subject stays under it all, and is
                     // popped only once the statement has chosen its path.
                     let pattern = self.constant(Constant::Pattern(arm.pattern.clone()));
-                    emit(code, Opcode::Match, pattern, 0, line);
-                    let mut to_fail = vec![jump(code, Opcode::JumpIfFalse, line)];
+                    emit(code, Opcode::Match, pattern, 0, line, column);
+                    let mut to_fail = vec![jump(code, Opcode::JumpIfFalse, line, column)];
                     if let Some(guard) = &arm.guard {
-                        self.expr(guard, code, blocks, depth, line)?;
-                        to_fail.push(jump(code, Opcode::JumpIfFalse, line));
+                        self.expr(guard, code, blocks, depth, line, column)?;
+                        to_fail.push(jump(code, Opcode::JumpIfFalse, line, column));
                     }
                     self.statements(&arm.body, code, blocks, depth, false, BodyKind::Statements)?;
-                    emit(code, Opcode::EndMatch, 0, 0, line);
-                    emit(code, Opcode::Pop, 0, 0, line);
-                    to_done.push(jump(code, Opcode::Jump, line));
+                    emit(code, Opcode::EndMatch, 0, 0, line, column);
+                    emit(code, Opcode::Pop, 0, 0, line, column);
+                    to_done.push(jump(code, Opcode::Jump, line, column));
                     let fail = code.len() as u32;
                     for jump_to_fail in to_fail {
                         patch(code, jump_to_fail, fail);
                     }
-                    emit(code, Opcode::EndMatch, 0, 0, line);
+                    emit(code, Opcode::EndMatch, 0, 0, line, column);
                 }
 
                 // No arm was taken; the subject is the only value left on this
                 // statement's stack and is dropped before its fallback.
-                emit(code, Opcode::Pop, 0, 0, line);
+                emit(code, Opcode::Pop, 0, 0, line, column);
                 match otherwise {
                     Some(body) => {
                         self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
                     }
                     // No arm matched and there is no `otherwise`: the statement
                     // fails rather than quietly producing `nothing`.
-                    None => emit(code, Opcode::MatchFail, 0, 0, line),
+                    None => emit(code, Opcode::MatchFail, 0, 0, line, column),
                 }
 
                 for jump_to_done in to_done {
@@ -751,13 +755,13 @@ impl Compiler {
                 iterable,
                 body,
             } => {
-                self.expr(iterable, code, blocks, depth, line)?;
-                emit(code, Opcode::GetIter, 0, 0, line);
+                self.expr(iterable, code, blocks, depth, line, column)?;
+                emit(code, Opcode::GetIter, 0, 0, line, column);
                 let top = code.len() as u32;
                 let variable = self.text(variable);
-                emit(code, Opcode::Store, variable, 0, line);
+                emit(code, Opcode::Store, variable, 0, line, column);
                 self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
-                emit(code, Opcode::Jump, top, 0, line);
+                emit(code, Opcode::Jump, top, 0, line, column);
             }
             Statement::ParallelForEach {
                 variable,
@@ -778,9 +782,9 @@ impl Compiler {
                         },
                     ],
                 };
-                self.expr(&call, code, blocks, depth, line)?;
+                self.expr(&call, code, blocks, depth, line, column)?;
                 if !reads_value {
-                    emit(code, Opcode::Pop, 0, 0, line);
+                    emit(code, Opcode::Pop, 0, 0, line, column);
                 }
             }
             Statement::ForRange {
@@ -790,37 +794,37 @@ impl Compiler {
                 step,
                 body,
             } => {
-                self.expr(start, code, blocks, depth, line)?;
-                self.expr(end, code, blocks, depth, line)?;
+                self.expr(start, code, blocks, depth, line, column)?;
+                self.expr(end, code, blocks, depth, line, column)?;
                 let arity = match step {
                     Some(step) => {
-                        self.expr(step, code, blocks, depth, line)?;
+                        self.expr(step, code, blocks, depth, line, column)?;
                         3
                     }
                     None => 2,
                 };
-                emit(code, Opcode::GetRange, 0, arity, line);
+                emit(code, Opcode::GetRange, 0, arity, line, column);
                 let top = code.len() as u32;
                 let variable = self.text(variable);
-                emit(code, Opcode::Store, variable, 0, line);
+                emit(code, Opcode::Store, variable, 0, line, column);
                 self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
-                emit(code, Opcode::Jump, top, 0, line);
+                emit(code, Opcode::Jump, top, 0, line, column);
             }
             Statement::Repeat { count, body } => {
-                self.expr(count, code, blocks, depth, line)?;
-                emit(code, Opcode::GetRange, 0, 1, line);
+                self.expr(count, code, blocks, depth, line, column)?;
+                emit(code, Opcode::GetRange, 0, 1, line, column);
                 let top = code.len() as u32;
                 let counter = self.text(REPEAT_COUNTER);
-                emit(code, Opcode::Store, counter, 0, line);
+                emit(code, Opcode::Store, counter, 0, line, column);
                 self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
-                emit(code, Opcode::Jump, top, 0, line);
+                emit(code, Opcode::Jump, top, 0, line, column);
             }
             Statement::While { condition, body } => {
                 let top = code.len() as u32;
-                self.expr(condition, code, blocks, depth, line)?;
-                let to_end = jump(code, Opcode::JumpIfFalse, line);
+                self.expr(condition, code, blocks, depth, line, column)?;
+                let to_end = jump(code, Opcode::JumpIfFalse, line, column);
                 self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
-                emit(code, Opcode::Jump, top, 0, line);
+                emit(code, Opcode::Jump, top, 0, line, column);
                 patch_here(code, to_end);
             }
             // `repeat ... until <condition>`: the body, then the condition, then a
@@ -834,27 +838,28 @@ impl Compiler {
                 condition_span,
             } => {
                 let top = code.len() as u32;
-                emit(code, Opcode::Nop, 0, 0, line);
+                emit(code, Opcode::Nop, 0, 0, line, column);
                 self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
                 // The condition and the jump that reads it belong to the `until`
                 // line rather than to the `repeat` above them, so both are
                 // compiled with the condition's own line and a failure in the
                 // condition is reported where it was written.
                 let condition_line = condition_span.line as u32;
-                self.expr(condition, code, blocks, depth, condition_line)?;
-                emit(code, Opcode::JumpIfFalse, top, 0, condition_line);
+                let condition_column = condition_span.column as u32;
+                self.expr(condition, code, blocks, depth, condition_line, condition_column)?;
+                emit(code, Opcode::JumpIfFalse, top, 0, condition_line, condition_column);
             }
-            Statement::Break => emit(code, Opcode::Break, 0, 0, line),
-            Statement::Skip => emit(code, Opcode::Skip, 0, 0, line),
+            Statement::Break => emit(code, Opcode::Break, 0, 0, line, column),
+            Statement::Skip => emit(code, Opcode::Skip, 0, 0, line, column),
             Statement::Return(expr) | Statement::GiveBack(expr) => {
                 match expr {
-                    Some(expr) => self.expr(expr, code, blocks, depth, line)?,
+                    Some(expr) => self.expr(expr, code, blocks, depth, line, column)?,
                     None => {
                         let nothing = self.constant(Constant::Nothing);
-                        emit(code, Opcode::PushConst, nothing, 0, line);
+                        emit(code, Opcode::PushConst, nothing, 0, line, column);
                     }
                 }
-                emit(code, Opcode::Return, 0, 0, line);
+                emit(code, Opcode::Return, 0, 0, line, column);
             }
             Statement::Function {
                 name,
@@ -884,9 +889,9 @@ impl Compiler {
                     depth,
                     blocks,
                 )?;
-                emit(code, Opcode::DefFunction, block, params.len() as u32, line);
+                emit(code, Opcode::DefFunction, block, params.len() as u32, line, column);
                 let stored = self.text(name);
-                emit(code, Opcode::Store, stored, 0, line);
+                emit(code, Opcode::Store, stored, 0, line, column);
                 // The decoration is a call rather than a field on the block, so
                 // the `.rbc` format does not change: a compiled declaration is
                 // still the same instructions followed by a call that records
@@ -900,11 +905,11 @@ impl Compiler {
                 if let Some(capacity) = cache {
                     let declared = self.text(name);
                     let capacity = self.constant(Constant::Number(*capacity as f64));
-                    emit(code, Opcode::PushConst, declared, 0, line);
-                    emit(code, Opcode::PushConst, capacity, 0, line);
+                    emit(code, Opcode::PushConst, declared, 0, line, column);
+                    emit(code, Opcode::PushConst, capacity, 0, line, column);
                     let declare = self.text(crate::stdlib::LRU_CACHE_DECLARE);
-                    emit(code, Opcode::Call, declare, 2, line);
-                    emit(code, Opcode::Pop, 0, 0, line);
+                    emit(code, Opcode::Call, declare, 2, line, column);
+                    emit(code, Opcode::Pop, 0, 0, line, column);
                 }
             }
             Statement::AsyncFunction {
@@ -934,23 +939,23 @@ impl Compiler {
                     depth,
                     blocks,
                 )?;
-                emit(code, Opcode::DefFunction, block, params.len() as u32, line);
+                emit(code, Opcode::DefFunction, block, params.len() as u32, line, column);
                 let stored = self.text(name);
-                emit(code, Opcode::Store, stored, 0, line);
+                emit(code, Opcode::Store, stored, 0, line, column);
                 if let Some(capacity) = cache {
                     let declared = self.text(name);
                     let capacity = self.constant(Constant::Number(*capacity as f64));
-                    emit(code, Opcode::PushConst, declared, 0, line);
-                    emit(code, Opcode::PushConst, capacity, 0, line);
+                    emit(code, Opcode::PushConst, declared, 0, line, column);
+                    emit(code, Opcode::PushConst, capacity, 0, line, column);
                     let declare = self.text(crate::stdlib::LRU_CACHE_DECLARE);
-                    emit(code, Opcode::Call, declare, 2, line);
-                    emit(code, Opcode::Pop, 0, 0, line);
+                    emit(code, Opcode::Call, declare, 2, line, column);
+                    emit(code, Opcode::Pop, 0, 0, line, column);
                 }
                 let declared = self.text(name);
-                emit(code, Opcode::PushConst, declared, 0, line);
+                emit(code, Opcode::PushConst, declared, 0, line, column);
                 let declare = self.text(crate::stdlib::ASYNC_DECLARE);
-                emit(code, Opcode::Call, declare, 1, line);
-                emit(code, Opcode::Pop, 0, 0, line);
+                emit(code, Opcode::Call, declare, 1, line, column);
+                emit(code, Opcode::Pop, 0, 0, line, column);
             }
             Statement::Method {
                 name,
@@ -980,7 +985,7 @@ impl Compiler {
                     depth,
                     blocks,
                 )?;
-                emit(code, Opcode::DefMethod, block, params.len() as u32, line);
+                emit(code, Opcode::DefMethod, block, params.len() as u32, line, column);
                 // A method inside an object is stored on the type rather than
                 // bound to a name, so its cache is attached after the object is
                 // registered; see `Statement::Object` below. One written outside
@@ -990,11 +995,11 @@ impl Compiler {
                     if let Some(capacity) = cache {
                         let declared = self.text(name);
                         let capacity = self.constant(Constant::Number(*capacity as f64));
-                        emit(code, Opcode::PushConst, declared, 0, line);
-                        emit(code, Opcode::PushConst, capacity, 0, line);
+                        emit(code, Opcode::PushConst, declared, 0, line, column);
+                        emit(code, Opcode::PushConst, capacity, 0, line, column);
                         let declare = self.text(crate::stdlib::LRU_CACHE_DECLARE);
-                        emit(code, Opcode::Call, declare, 2, line);
-                        emit(code, Opcode::Pop, 0, 0, line);
+                        emit(code, Opcode::Call, declare, 2, line, column);
+                        emit(code, Opcode::Pop, 0, 0, line, column);
                     }
                 }
             }
@@ -1005,14 +1010,14 @@ impl Compiler {
                 // no `default` is initialised to `nothing`, which is what the
                 // tree-walking VM gives it.
                 match default {
-                    Some(expr) => self.expr(expr, code, blocks, depth, line)?,
+                    Some(expr) => self.expr(expr, code, blocks, depth, line, column)?,
                     None => {
                         let nothing = self.constant(Constant::Nothing);
-                        emit(code, Opcode::PushConst, nothing, 0, line);
+                        emit(code, Opcode::PushConst, nothing, 0, line, column);
                     }
                 }
                 let name = self.text(name);
-                emit(code, Opcode::DefField, name, 0, line);
+                emit(code, Opcode::DefField, name, 0, line, column);
             }
             Statement::Object {
                 name,
@@ -1071,9 +1076,9 @@ impl Compiler {
                     Some(parent) => self.text(parent),
                     None => NO_CONST,
                 };
-                emit(code, Opcode::DefObject, block, parent, line);
+                emit(code, Opcode::DefObject, block, parent, line, column);
                 let stored = self.text(name);
-                emit(code, Opcode::Store, stored, 0, line);
+                emit(code, Opcode::Store, stored, 0, line, column);
                 // The object is registered now, so each decorated method can be
                 // reached on its type and given its memory before any statement
                 // after the declaration can call it.
@@ -1081,12 +1086,12 @@ impl Compiler {
                     let object = self.text(name);
                     let method = self.text(&method);
                     let capacity = self.constant(Constant::Number(capacity as f64));
-                    emit(code, Opcode::PushConst, object, 0, line);
-                    emit(code, Opcode::PushConst, method, 0, line);
-                    emit(code, Opcode::PushConst, capacity, 0, line);
+                    emit(code, Opcode::PushConst, object, 0, line, column);
+                    emit(code, Opcode::PushConst, method, 0, line, column);
+                    emit(code, Opcode::PushConst, capacity, 0, line, column);
                     let declare = self.text(crate::stdlib::LRU_CACHE_DECLARE_METHOD);
-                    emit(code, Opcode::Call, declare, 3, line);
-                    emit(code, Opcode::Pop, 0, 0, line);
+                    emit(code, Opcode::Call, declare, 3, line, column);
+                    emit(code, Opcode::Pop, 0, 0, line, column);
                 }
                 self.statements(&rest, code, blocks, depth, false, BodyKind::Statements)?;
             }
@@ -1101,24 +1106,24 @@ impl Compiler {
                 // the body reassigns `name`, and the inner one binds `name` for
                 // the body. Both scopes are closed by the `END_MATCH` pair in
                 // the cleanup, which runs on every exit path.
-                self.expr(resource, code, blocks, depth, line)?;
+                self.expr(resource, code, blocks, depth, line, column)?;
                 let snapshot =
                     self.constant(Constant::Pattern(Pattern::Bind(USING_RESOURCE.to_string())));
-                emit(code, Opcode::Match, snapshot, 0, line);
+                emit(code, Opcode::Match, snapshot, 0, line, column);
                 // `MATCH` leaves the subject under its answer; drop the answer
                 // and match the same subject again for the user's binding.
-                emit(code, Opcode::Pop, 0, 0, line);
+                emit(code, Opcode::Pop, 0, 0, line, column);
                 let pattern = self.constant(Constant::Pattern(Pattern::Bind(name.clone())));
-                emit(code, Opcode::Match, pattern, 0, line);
+                emit(code, Opcode::Match, pattern, 0, line, column);
                 // Drop the second answer and the subject before the protected
                 // body, so the operand stack is empty when the cleanup frame is
                 // entered.
-                emit(code, Opcode::Pop, 0, 0, line);
-                emit(code, Opcode::Pop, 0, 0, line);
+                emit(code, Opcode::Pop, 0, 0, line, column);
+                emit(code, Opcode::Pop, 0, 0, line, column);
                 let finally = self.nested_cleanup(2, stmt.span, depth, blocks)?;
-                emit(code, Opcode::Try, NO_BLOCK, finally, line);
+                emit(code, Opcode::Try, NO_BLOCK, finally, line, column);
                 self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
-                emit(code, Opcode::Nop, END_TRY_MARKER, 0, line);
+                emit(code, Opcode::Nop, END_TRY_MARKER, 0, line, column);
             }
             Statement::Try {
                 body,
@@ -1173,14 +1178,14 @@ impl Compiler {
                         blocks,
                     )?
                 };
-                emit(code, Opcode::Try, catch, finally, line);
+                emit(code, Opcode::Try, catch, finally, line, column);
                 self.statements(body, code, blocks, depth, false, BodyKind::Statements)?;
                 // The marked `NOP` closes the protected region: it is where the
                 // handlers are popped and the `finally` runs, whether or not the
                 // protected code failed. See `Opcode::Nop` and
                 // `END_TRY_MARKER`; the operand is what tells it apart from the
                 // filler the same byte is everywhere else.
-                emit(code, Opcode::Nop, END_TRY_MARKER, 0, line);
+                emit(code, Opcode::Nop, END_TRY_MARKER, 0, line, column);
             }
             Statement::Import(items) => {
                 for item in items {
@@ -1192,8 +1197,8 @@ impl Compiler {
                     // import's. An import with no alias binds its module's own
                     // name, so the operand is never reserved.
                     let bound = self.text(item.alias.as_ref().unwrap_or(&item.name));
-                    emit(code, Opcode::Import, module, bound, line);
-                    emit(code, Opcode::Store, bound, 0, line);
+                    emit(code, Opcode::Import, module, bound, line, column);
+                    emit(code, Opcode::Store, bound, 0, line, column);
                 }
             }
             Statement::Module { name, body, .. } => {
@@ -1211,7 +1216,7 @@ impl Compiler {
                 // What the declaration publishes is emitted *in front of* the body,
                 // so a jump inside the body still points at the instruction it was
                 // compiled for: nothing is inserted after the body was compiled.
-                self.module_exports(name, stmt.span, body, &mut module_body.code, line)?;
+                self.module_exports(name, stmt.span, body, &mut module_body.code, line, column)?;
                 if depth >= MAX_BLOCK_DEPTH {
                     return Err(Error::Parser(
                         format!("program nests blocks more than {MAX_BLOCK_DEPTH} levels deep"),
@@ -1228,7 +1233,7 @@ impl Compiler {
                 )?;
                 let index = blocks.len() as u32;
                 blocks.push(module_body);
-                emit(code, Opcode::Module, index, 0, line);
+                emit(code, Opcode::Module, index, 0, line, column);
             }
             // An `export` outside a module declaration publishes nothing: there is
             // no module for it to publish into, and the tree-walking VM says so
@@ -1249,7 +1254,7 @@ impl Compiler {
                     depth,
                     blocks,
                 )?;
-                emit(code, Opcode::Test, block, 0, line);
+                emit(code, Opcode::Test, block, 0, line, column);
             }
         }
 
@@ -1270,27 +1275,28 @@ impl Compiler {
         blocks: &mut Vec<Block>,
         depth: usize,
         line: u32,
+        column: u32,
     ) -> Result<()> {
         match expr {
             Expr::Number(n) => {
                 let index = self.constant(Constant::Number(*n));
-                emit(code, Opcode::PushConst, index, 0, line);
+                emit(code, Opcode::PushConst, index, 0, line, column);
             }
             Expr::Text(text) => {
                 let index = self.constant(Constant::Text(text.clone()));
-                emit(code, Opcode::PushConst, index, 0, line);
+                emit(code, Opcode::PushConst, index, 0, line, column);
             }
             Expr::YesNo(b) => {
                 let index = self.constant(Constant::YesNo(*b));
-                emit(code, Opcode::PushConst, index, 0, line);
+                emit(code, Opcode::PushConst, index, 0, line, column);
             }
             Expr::Nothing => {
                 let index = self.constant(Constant::Nothing);
-                emit(code, Opcode::PushConst, index, 0, line);
+                emit(code, Opcode::PushConst, index, 0, line, column);
             }
             Expr::Variable(name, _) => {
                 let name = self.text(name);
-                emit(code, Opcode::Load, name, 0, line);
+                emit(code, Opcode::Load, name, 0, line, column);
             }
             Expr::Binary { op, left, right } => {
                 // A binary expression whose two sides are both numeric
@@ -1307,15 +1313,15 @@ impl Compiler {
                 // is left in the file for the same reason.
                 if let Some(value) = self.fold_numeric(op, left, right) {
                     let index = self.constant(Constant::Number(value));
-                    emit(code, Opcode::PushConst, index, 0, line);
+                    emit(code, Opcode::PushConst, index, 0, line, column);
                 } else {
-                    self.expr(left, code, blocks, depth, line)?;
-                    self.expr(right, code, blocks, depth, line)?;
-                    emit(code, binary_opcode(op), 0, 0, line);
+                    self.expr(left, code, blocks, depth, line, column)?;
+                    self.expr(right, code, blocks, depth, line, column)?;
+                    emit(code, binary_opcode(op), 0, 0, line, column);
                 }
             }
             Expr::Unary { op, expr: inner } => {
-                self.expr(inner, code, blocks, depth, line)?;
+                self.expr(inner, code, blocks, depth, line, column)?;
                 emit(
                     code,
                     match op {
@@ -1325,14 +1331,15 @@ impl Compiler {
                     0,
                     0,
                     line,
+                    column,
                 );
             }
             Expr::Call { name, args } => {
                 for arg in args {
-                    self.expr(arg, code, blocks, depth, line)?;
+                    self.expr(arg, code, blocks, depth, line, column)?;
                 }
                 let name = self.text(name);
-                emit(code, Opcode::Call, name, args.len() as u32, line);
+                emit(code, Opcode::Call, name, args.len() as u32, line, column);
             }
             Expr::MethodCall {
                 receiver,
@@ -1346,47 +1353,47 @@ impl Compiler {
                 // never a variable. A receiver that is an expression is loaded,
                 // because the value is what says whether it is an object at all.
                 if !matches!(receiver.as_ref(), Expr::Variable(..)) {
-                    self.expr(receiver, code, blocks, depth, line)?;
+                    self.expr(receiver, code, blocks, depth, line, column)?;
                 }
                 for arg in args {
-                    self.expr(arg, code, blocks, depth, line)?;
+                    self.expr(arg, code, blocks, depth, line, column)?;
                 }
                 let name = self.method_name(receiver, method);
-                emit(code, Opcode::CallMethod, name, args.len() as u32, line);
+                emit(code, Opcode::CallMethod, name, args.len() as u32, line, column);
             }
             Expr::Property { object, property } => {
-                self.expr(object, code, blocks, depth, line)?;
+                self.expr(object, code, blocks, depth, line, column)?;
                 let property = self.text(property);
-                emit(code, Opcode::LoadProperty, property, 0, line);
+                emit(code, Opcode::LoadProperty, property, 0, line, column);
             }
             Expr::Index { object, index } => {
-                self.expr(object, code, blocks, depth, line)?;
-                self.expr(index, code, blocks, depth, line)?;
-                emit(code, Opcode::Index, 0, 0, line);
+                self.expr(object, code, blocks, depth, line, column)?;
+                self.expr(index, code, blocks, depth, line, column)?;
+                emit(code, Opcode::Index, 0, 0, line, column);
             }
             Expr::InterpolatedText(parts) => {
                 for part in parts {
-                    self.expr(part, code, blocks, depth, line)?;
+                    self.expr(part, code, blocks, depth, line, column)?;
                 }
-                emit(code, Opcode::BuildText, parts.len() as u32, 0, line);
+                emit(code, Opcode::BuildText, parts.len() as u32, 0, line, column);
             }
             Expr::List(items) => {
                 for item in items {
-                    self.expr(item, code, blocks, depth, line)?;
+                    self.expr(item, code, blocks, depth, line, column)?;
                 }
-                emit(code, Opcode::BuildList, items.len() as u32, 0, line);
+                emit(code, Opcode::BuildList, items.len() as u32, 0, line, column);
             }
             Expr::Record(fields) => {
                 for (key, value) in fields {
                     let key = self.text(key);
-                    emit(code, Opcode::PushConst, key, 0, line);
-                    self.expr(value, code, blocks, depth, line)?;
+                    emit(code, Opcode::PushConst, key, 0, line, column);
+                    self.expr(value, code, blocks, depth, line, column)?;
                 }
-                emit(code, Opcode::BuildRecord, fields.len() as u32, 0, line);
+                emit(code, Opcode::BuildRecord, fields.len() as u32, 0, line, column);
             }
             Expr::ChannelCreate { capacity } => {
                 let arity = if let Some(capacity) = capacity {
-                    self.expr(capacity, code, blocks, depth, line)?;
+                    self.expr(capacity, code, blocks, depth, line, column)?;
                     1
                 } else {
                     0
@@ -1395,25 +1402,25 @@ impl Compiler {
                     "{}.create",
                     crate::channel::NATIVE_SYNTAX_RECEIVER
                 ));
-                emit(code, Opcode::CallMethod, name, arity, line);
+                emit(code, Opcode::CallMethod, name, arity, line, column);
             }
             Expr::ChannelReceive { channel } => {
-                self.expr(channel, code, blocks, depth, line)?;
+                self.expr(channel, code, blocks, depth, line, column)?;
                 let name = self.text(&format!(
                     "{}.receive",
                     crate::channel::NATIVE_SYNTAX_RECEIVER
                 ));
-                emit(code, Opcode::CallMethod, name, 1, line);
+                emit(code, Opcode::CallMethod, name, 1, line, column);
             }
             Expr::Spawn { call, span } => match call.as_ref() {
                 Expr::Call { name, args } => {
                     for arg in args {
-                        self.expr(arg, code, blocks, depth, line)?;
+                        self.expr(arg, code, blocks, depth, line, column)?;
                     }
                     let target = self.text(name);
-                    emit(code, Opcode::PushConst, target, 0, line);
+                    emit(code, Opcode::PushConst, target, 0, line, column);
                     let spawn = self.text(crate::stdlib::SPAWN_CALL);
-                    emit(code, Opcode::Call, spawn, (args.len() + 1) as u32, line);
+                    emit(code, Opcode::Call, spawn, (args.len() + 1) as u32, line, column);
                 }
                 Expr::MethodCall {
                     receiver,
@@ -1429,14 +1436,14 @@ impl Compiler {
                         ));
                     };
                     for arg in args {
-                        self.expr(arg, code, blocks, depth, line)?;
+                        self.expr(arg, code, blocks, depth, line, column)?;
                     }
                     let receiver = self.text(receiver_name);
-                    emit(code, Opcode::PushConst, receiver, 0, line);
+                    emit(code, Opcode::PushConst, receiver, 0, line, column);
                     let method = self.text(method);
-                    emit(code, Opcode::PushConst, method, 0, line);
+                    emit(code, Opcode::PushConst, method, 0, line, column);
                     let spawn = self.text(crate::stdlib::SPAWN_METHOD_CALL);
-                    emit(code, Opcode::Call, spawn, (args.len() + 2) as u32, line);
+                    emit(code, Opcode::Call, spawn, (args.len() + 2) as u32, line, column);
                 }
                 _ => {
                     // Unreachable: the parser requires a call shape for
@@ -1448,14 +1455,14 @@ impl Compiler {
                 }
             },
             Expr::Await { task } => {
-                self.expr(task, code, blocks, depth, line)?;
+                self.expr(task, code, blocks, depth, line, column)?;
                 let await_name = self.text(crate::stdlib::AWAIT_TASK);
-                emit(code, Opcode::Call, await_name, 1, line);
+                emit(code, Opcode::Call, await_name, 1, line, column);
             }
             Expr::Expect { actual, expected } => {
-                self.expr(actual, code, blocks, depth, line)?;
-                self.expr(expected, code, blocks, depth, line)?;
-                emit(code, Opcode::Expect, 0, 0, line);
+                self.expr(actual, code, blocks, depth, line, column)?;
+                self.expr(expected, code, blocks, depth, line, column)?;
+                emit(code, Opcode::Expect, 0, 0, line, column);
             }
             // `might fail <call>`: a guard, the call, the marker that takes the
             // guard away again on the path where nothing failed, a jump over the
@@ -1465,13 +1472,13 @@ impl Compiler {
             // The recovery is compiled here rather than in a block of its own
             // because it is one instruction and needs none of a frame's scope.
             Expr::MightFail(inner) => {
-                let guard = jump(code, Opcode::MightFail, line);
-                self.expr(inner, code, blocks, depth, line)?;
-                emit(code, Opcode::Nop, MIGHT_FAIL_END_MARKER, 0, line);
-                let over = jump(code, Opcode::Jump, line);
+                let guard = jump(code, Opcode::MightFail, line, column);
+                self.expr(inner, code, blocks, depth, line, column)?;
+                emit(code, Opcode::Nop, MIGHT_FAIL_END_MARKER, 0, line, column);
+                let over = jump(code, Opcode::Jump, line, column);
                 let recovery = code.len() as u32;
                 let nothing = self.constant(Constant::Nothing);
-                emit(code, Opcode::PushConst, nothing, 0, line);
+                emit(code, Opcode::PushConst, nothing, 0, line, column);
                 patch_here(code, over);
                 patch(code, guard, recovery);
             }
@@ -1500,7 +1507,7 @@ impl Compiler {
                     depth,
                     blocks,
                 )?;
-                emit(code, Opcode::DefFunction, block, params.len() as u32, line);
+                emit(code, Opcode::DefFunction, block, params.len() as u32, line, column);
             }
         }
 
@@ -1539,6 +1546,7 @@ impl Compiler {
         body: &[Stmt],
         code: &mut Vec<Instruction>,
         line: u32,
+        column: u32,
     ) -> Result<()> {
         let Some((names, all)) = crate::parser::module_exports(body) else {
             // No `export` at all: the module publishes nothing, which is not an
@@ -1590,6 +1598,7 @@ impl Compiler {
                 index,
                 if all || known { 0 } else { NO_CONST },
                 line,
+                column,
             );
         }
         Ok(())
@@ -1691,18 +1700,26 @@ fn binary_opcode(op: &BinaryOp) -> Opcode {
     }
 }
 
-fn emit(code: &mut Vec<Instruction>, opcode: Opcode, arg: u32, aux: u32, line: u32) {
+fn emit(
+    code: &mut Vec<Instruction>,
+    opcode: Opcode,
+    arg: u32,
+    aux: u32,
+    line: u32,
+    column: u32,
+) {
     code.push(Instruction {
         opcode,
         arg,
         aux,
         line,
+        column,
     });
 }
 
 /// Appends a jump whose target is not known yet and returns the index to patch.
-fn jump(code: &mut Vec<Instruction>, opcode: Opcode, line: u32) -> usize {
-    emit(code, opcode, 0, 0, line);
+fn jump(code: &mut Vec<Instruction>, opcode: Opcode, line: u32, column: u32) -> usize {
+    emit(code, opcode, 0, 0, line, column);
     code.len() - 1
 }
 

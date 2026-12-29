@@ -734,10 +734,11 @@ fn block_key(chunk: &Arc<Chunk>, path: &[u32]) -> (usize, u64) {
     (Arc::as_ptr(chunk) as usize, hash)
 }
 
-/// The `Span` a failure at `line` is reported against. A `0` is a synthetic
-/// instruction the compiler inserted, and has no line to name.
-fn line_span(line: u32) -> Span {
-    Span::new(line as usize, 1)
+/// The `Span` a failure at `line:column` is reported against. A `0` line or
+/// column is a synthetic instruction the compiler inserted, and has no source
+/// position to name.
+fn instruction_span(line: u32, column: u32) -> Span {
+    Span::new(line as usize, column as usize)
 }
 
 /// The `BinaryOp` an arithmetic opcode stands for.
@@ -3282,7 +3283,10 @@ impl BytecodeVm {
             self.frames[frame].ip = usize::MAX;
             return Ok(());
         };
-        let previous_span = std::mem::replace(&mut self.current_span, line_span(instruction.line));
+        let previous_span = std::mem::replace(
+            &mut self.current_span,
+            instruction_span(instruction.line, instruction.column),
+        );
         let outcome = self.execute(instruction, frame);
         self.current_span = previous_span;
         // A loop can build and drop a cycle on every turn, so waiting for the

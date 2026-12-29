@@ -256,7 +256,7 @@ fn edge_unbound_set_property_is_noop_and_does_not_hide_value_failure() {
 }
 
 #[test]
-fn edge_run_default_engine_reports_line_granular_runtime_column() {
+fn edge_run_default_engine_reports_statement_runtime_column() {
     let dir = scratch_dir("runtime-column-drift");
     let file = dir.join("indented.rbl");
     fs::write(
@@ -278,21 +278,50 @@ fn edge_run_default_engine_reports_line_granular_runtime_column() {
     let interpreter_err = String::from_utf8_lossy(&interpreter.stderr);
     assert!(
         default_err.contains("RuntimeError: Cannot add non-numbers")
-            && default_err.contains("indented.rbl:2:1"),
-        "the default bytecode engine is line-granular and reports column 1, got: {default_err}"
+            && default_err.contains("indented.rbl:2:5"),
+        "the default bytecode engine reports the statement's start column, got: {default_err}"
     );
     assert!(
         interpreter_err.contains("RuntimeError: Cannot add non-numbers")
             && interpreter_err.contains("indented.rbl:2:5"),
         "the interpreter reports the statement's exact start column, got: {interpreter_err}"
     );
+    assert_eq!(
+        default_err, interpreter_err,
+        "bytecode and interpreter diagnostics must cite the same location"
+    );
+}
+
+#[test]
+fn edge_bound_fieldless_receiver_write_matches_interpreter() {
+    let dir = scratch_dir("bound-fieldless-receiver");
+    let file = dir.join("fieldless.rbl");
+    fs::write(
+        &file,
+        "set n to 5\nset n.field to 1\nsay n\nset xs to [1, 2]\nset xs.field to 3\nsay xs\nset s to \"hi\"\nset s.field to \"x\"\nsay s\n",
+    )
+    .expect("program should be writable");
+    let path = file.to_str().expect("utf-8 path");
+
+    let default = run(&["run", path], &dir);
+    let interpreter = run(&["run", "--interpreter", path], &dir);
+    cleanup(&dir);
+
     assert!(
-        default_err.contains("indented.rbl:2:") && interpreter_err.contains("indented.rbl:2:"),
-        "both engines must agree on the failing line, got: default={default_err:?}, interpreter={interpreter_err:?}"
+        default.status.success(),
+        "the default engine must accept a field write to a number/list/text receiver: {}",
+        String::from_utf8_lossy(&default.stderr)
     );
     assert!(
-        interpreter_err.lines().next() == default_err.lines().next(),
-        "the diagnostic title must stay identical across engines: default={default_err:?}, interpreter={interpreter_err:?}"
+        interpreter.status.success(),
+        "the interpreter must accept the same program: {}",
+        String::from_utf8_lossy(&interpreter.stderr)
+    );
+    assert_eq!(default.stdout, interpreter.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&default.stdout),
+        "5\n[1, 2]\nhi\n",
+        "a receiver without writable fields must keep its value on both engines"
     );
 }
 
@@ -370,7 +399,8 @@ fn edge_unbound_set_property_value_expression_markers_still_noop() {
         arg,
         aux,
         line,
-    };
+        column: 1,
+};
     let chunk = Chunk {
         constants: vec![
             Constant::Text("Missing".to_string()),
@@ -590,7 +620,8 @@ fn edge_unbound_set_property_requires_explicit_receiver_flag() {
         arg,
         aux,
         line,
-    };
+        column: 1,
+};
     let constants = || {
         vec![
             Constant::Text("Missing".to_string()),
@@ -677,7 +708,8 @@ fn edge_unbound_receiver_load_tiers_through_ir_without_unknown_variable() {
         arg,
         aux,
         line,
-    };
+        column: 1,
+};
     // A loop whose body carries the compiler's flagged receiver LOAD for an
     // unbound name. OSR lowers and executes the loop through the SSA IR/JIT
     // path, so a dropped receiver flag would surface as `Unknown variable`.

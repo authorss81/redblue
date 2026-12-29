@@ -1084,7 +1084,9 @@ pub fn compile_chunk_with_backend(
         .main
         .code
         .iter()
-        .map(|instruction| Span::new(instruction.line as usize, 1))
+        .map(|instruction| {
+            Span::new(instruction.line as usize, instruction.column as usize)
+        })
         .collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
@@ -1133,7 +1135,9 @@ pub fn load_aot_chunk(
         .main
         .code
         .iter()
-        .map(|instruction| Span::new(instruction.line as usize, 1))
+        .map(|instruction| {
+            Span::new(instruction.line as usize, instruction.column as usize)
+        })
         .collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
@@ -1431,11 +1435,11 @@ fn inline_direct_calls(
         let mut replacement = Vec::with_capacity(old.len());
         for (instruction_index, instruction) in old.into_iter().enumerate() {
             let call_offset = instruction.offset;
-            let call_line = main_block
+            let (call_line, call_column) = main_block
                 .code
                 .get(call_offset as usize)
-                .map(|site| site.line)
-                .unwrap_or(0);
+                .map(|site| (site.line, site.column))
+                .unwrap_or((0, 0));
             let call_result = instruction.result;
             let (name, args) = match &instruction.op {
                 IrOp::Call { name, args } => (*name, args.clone()),
@@ -1482,6 +1486,7 @@ fn inline_direct_calls(
             let site = InlineCallSite {
                 offset: call_offset,
                 line: call_line,
+                column: call_column,
                 result: call_result,
             };
             let inlined = {
@@ -1681,6 +1686,7 @@ fn find_direct_callee<'a>(
 struct InlineCallSite {
     offset: u32,
     line: u32,
+    column: u32,
     result: Option<ValueId>,
 }
 
@@ -1708,11 +1714,13 @@ impl InlineEmitter<'_> {
         out: &mut Vec<crate::bytecode::ir::IrInstruction>,
         site: InlineCallSite,
         line: u32,
+        column: u32,
         result: Option<ValueId>,
         op: IrOp,
     ) {
         let offset = self.spans.len() as u32;
-        self.spans.push(Span::new(line.max(1) as usize, 1));
+        self.spans
+            .push(Span::new(line.max(1) as usize, column.max(1) as usize));
         self.inline_offsets.insert(offset, site.offset);
         out.push(crate::bytecode::ir::IrInstruction { offset, result, op });
     }
@@ -1753,17 +1761,17 @@ fn inline_callee_body(
     let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let mut dropped_params: BTreeSet<usize> = BTreeSet::new();
     let mut out = Vec::new();
-    let line_for = |offset: u32| {
+    let position_for = |offset: u32| {
         callee_block
             .code
             .get(offset as usize)
-            .map(|instruction| instruction.line)
-            .unwrap_or(site.line)
+            .map(|instruction| (instruction.line, instruction.column))
+            .unwrap_or((site.line, site.column))
     };
-    let mut return_line = site.line;
+    let mut return_position = (site.line, site.column);
     for instruction in &block.instructions {
         let original = instruction.result;
-        let line = line_for(instruction.offset);
+        let (line, column) = position_for(instruction.offset);
         match &instruction.op {
             IrOp::Nop => {}
             IrOp::DropBinding(name) => {
@@ -1782,14 +1790,14 @@ fn inline_callee_body(
                 let argument = *args.get(index)?;
                 let result = original?;
                 map.insert(result, argument);
-                return_line = line;
+                return_position = (line, column);
             }
             IrOp::Const(index) => {
                 let result = original?;
                 let mapped = emit.value_for(result, returned, site);
-                emit.push(&mut out, site, line, Some(mapped), IrOp::Const(*index));
+                emit.push(&mut out, site, line, column, Some(mapped), IrOp::Const(*index));
                 map.insert(result, mapped);
-                return_line = line;
+                return_position = (line, column);
             }
             IrOp::Binary {
                 opcode,
@@ -1804,6 +1812,7 @@ fn inline_callee_body(
                     &mut out,
                     site,
                     line,
+                    column,
                     Some(mapped),
                     IrOp::Binary {
                         opcode: *opcode,
@@ -1812,7 +1821,7 @@ fn inline_callee_body(
                     },
                 );
                 map.insert(result, mapped);
-                return_line = line;
+                return_position = (line, column);
             }
             IrOp::Unary { opcode, operand } => {
                 let result = original?;
@@ -1822,6 +1831,7 @@ fn inline_callee_body(
                     &mut out,
                     site,
                     line,
+                    column,
                     Some(mapped),
                     IrOp::Unary {
                         opcode: *opcode,
@@ -1829,7 +1839,7 @@ fn inline_callee_body(
                     },
                 );
                 map.insert(result, mapped);
-                return_line = line;
+                return_position = (line, column);
             }
             IrOp::Pop(_) => {}
             _ => return None,
@@ -1841,7 +1851,8 @@ fn inline_callee_body(
             emit.push(
                 &mut out,
                 site,
-                return_line,
+                return_position.0,
+                return_position.1,
                 Some(expected),
                 IrOp::Copy(mapped_return),
             );
@@ -1994,7 +2005,9 @@ pub fn compile_block_with_backend(
     let mut spans: Vec<Span> = block
         .code
         .iter()
-        .map(|instruction| Span::new(instruction.line as usize, 1))
+        .map(|instruction| {
+            Span::new(instruction.line as usize, instruction.column as usize)
+        })
         .collect();
     let mut inline_offsets = BTreeMap::new();
     inline_direct_calls(
@@ -5193,18 +5206,21 @@ mod tests {
                     arg: 0,
                     aux: 0,
                     line: 1,
+                    column: 1,
                 },
                 Instruction {
                     opcode: Opcode::Load,
                     arg: 0,
                     aux: 0,
                     line: 2,
+                    column: 5,
                 },
                 Instruction {
                     opcode: Opcode::Return,
                     arg: 0,
                     aux: 0,
                     line: 2,
+                    column: 5,
                 },
             ],
             blocks: Vec::new(),
@@ -5239,6 +5255,7 @@ mod tests {
         let site = InlineCallSite {
             offset: 0,
             line: 1,
+            column: 1,
             result: Some(1),
         };
         let mut spans = Vec::new();

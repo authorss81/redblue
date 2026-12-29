@@ -1996,10 +1996,10 @@ fn print_help() {
     println!("  rb              Start interactive REPL");
     println!("  rb <file>      Run a Redblue file");
     println!(
-        "  rb run <file>  Run a Redblue file on the tiered bytecode VM (runtime errors are line-granular at column 1)"
+        "  rb run <file>  Run a Redblue file on the tiered bytecode VM (exact source line and column in runtime errors)"
     );
     println!(
-        "  rb run [--profile <core|full>] [--interpreter] <file> [args...]  Run with a profile or tree-walking fallback (--interpreter keeps exact statement columns)"
+        "  rb run [--profile <core|full>] [--interpreter] <file> [args...]  Run with a profile or tree-walking fallback (--interpreter selects the tree-walking engine)"
     );
     println!(
         "  rb profile [--folded|--flamegraph] [--allow-*] <file> [args...]  Profile function calls (report on stderr)"
