@@ -2499,17 +2499,42 @@ impl Vm {
         // kinds of module are called the same way. Binding them is what makes
         // `import MathUtils as M` then `M.circle_area(5)` run.
         //
-        // Each published function captures the finished module scope, so it
-        // can call a sibling helper declared later (or one left off an explicit
-        // export list) and read the module's hidden variables, matching the
-        // sibling scope the bytecode VM attaches after loading a module.
+        // Every module function sees the module's hidden variables and the
+        // sibling scope holding every function the module declared, private
+        // and unlisted ones included, before export filtering chooses what to
+        // publish. This mirrors the bytecode VM's `publish_module_functions`,
+        // so an unlisted helper calling a later-declared sibling resolves the
+        // same way on both engines.
         if failure.is_none() {
             let module_scope = self.locals.last().cloned().unwrap_or_default();
+            let hidden: CapturedScope = module_scope
+                .iter()
+                .filter(|(_, value)| !matches!(value.kind(), ValueKind::Function(_)))
+                .map(|(member, value)| (member.clone(), value.clone()))
+                .collect();
+            let siblings: CapturedScope = module_scope
+                .iter()
+                .filter(|(_, value)| matches!(value.kind(), ValueKind::Function(_)))
+                .map(|(member, value)| {
+                    let value = if hidden.is_empty() {
+                        value.clone()
+                    } else {
+                        attach_module_scope(value.clone(), &hidden)
+                    };
+                    (member.clone(), value)
+                })
+                .collect();
             for member in &published {
                 let Some(value) = self.declare_member(member) else {
                     continue;
                 };
-                let value = attach_module_scope(value, &module_scope);
+                let value = match value.kind() {
+                    ValueKind::Function(_) => {
+                        let value = siblings.get(member).cloned().unwrap_or(value);
+                        attach_module_scope(value, &siblings)
+                    }
+                    _ => value,
+                };
                 self.publish_member(name, member, value);
             }
         }
