@@ -96,7 +96,16 @@ pub fn value_bytes(value: &Value) -> usize {
                 let address = std::sync::Arc::as_ptr(&function.captured) as *const () as usize;
                 if seen.insert(address) {
                     for scope in function.captured.iter() {
-                        for (name, value) in scope {
+                        for (name, value) in scope.iter() {
+                            bytes += name.len();
+                            pending.push(Pending::Value(value.kind()));
+                        }
+                    }
+                }
+                if let Some(scope) = function.module_scope() {
+                    let address = std::sync::Arc::as_ptr(scope) as *const () as usize;
+                    if seen.insert(address) {
+                        for (name, value) in scope.iter() {
                             bytes += name.len();
                             pending.push(Pending::Value(value.kind()));
                         }
