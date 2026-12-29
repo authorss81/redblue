@@ -625,7 +625,7 @@ fn push_expression<'a>(
             }
         }
         Expr::ChannelReceive { channel } => pending.push(Pending::Expr(channel)),
-        Expr::Spawn { call } => pending.push(Pending::Expr(call)),
+        Expr::Spawn { call, .. } => pending.push(Pending::Expr(call)),
         Expr::Await { task } => pending.push(Pending::Expr(task)),
         Expr::Expect { actual, expected } => {
             pending.push(Pending::Expr(expected));

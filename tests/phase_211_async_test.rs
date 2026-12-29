@@ -1,5 +1,5 @@
 //! Phase 211 — `async to`, `spawn`, `await` and channel interplay on both
-//! engines, plus in-place list growth in tight loops.
+//! engines, plus copy-on-write list append aliasing semantics.
 
 use redblue::bytecode::vm::BytecodeVm;
 
@@ -17,7 +17,7 @@ fn walker_output(source: &str) -> Result<Vec<String>, String> {
 
 fn vm_output(source: &str) -> Result<Vec<String>, String> {
     let program = parse(source)?;
-    let chunk = redblue::bytecode::compile_program(&program).map_err(|e| format!("{e:?}"))?;
+    let chunk = redblue::bytecode::compile_program(&program).map_err(|e| e.to_string())?;
     let mut vm = BytecodeVm::new();
     vm.set_echo(false);
     let outcome = vm.run(&chunk);
@@ -42,6 +42,24 @@ fn both_error(source: &str) -> String {
         "the two engines must refuse with the same message"
     );
     walked
+}
+
+fn both_runtime_errors(source: &str) -> (redblue::Error, redblue::Error) {
+    let program = parse(source).expect("source should parse");
+    let (_, walked) = redblue::run_isolated(&program);
+    let walked = walked.expect_err("the tree-walking engine must refuse the program");
+    let chunk = redblue::bytecode::compile_program(&program).expect("source should compile");
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    let vmmed = vm
+        .run(&chunk)
+        .expect_err("the bytecode VM must refuse the program");
+    assert_eq!(
+        walked.to_string(),
+        vmmed.to_string(),
+        "the two engines must refuse with the same message"
+    );
+    (walked, vmmed)
 }
 
 #[test]
@@ -168,7 +186,7 @@ say async_task
 }
 
 #[test]
-fn in_place_append_grows_a_list_in_a_tight_loop_without_aliasing() {
+fn copy_on_write_append_grows_a_list_in_a_tight_loop_without_aliasing() {
     let source = r#"
 set xs to []
 set alias to xs
@@ -213,7 +231,7 @@ fn edge_await_nothing_is_refused() {
 }
 
 #[test]
-fn edge_in_place_append_starts_from_existing_items() {
+fn edge_copy_on_write_append_starts_from_existing_items() {
     let source = r#"
 set xs to [1, 2]
 append("xs", 3)
@@ -261,4 +279,306 @@ say await first
 say await second
 "#;
     assert_eq!(both_output(source), vec!["2", "4"]);
+}
+
+#[test]
+fn edge_spawn_of_undeclared_name_matches_on_both_engines() {
+    let message = both_error("say await spawn missing_fn()\n");
+    assert!(
+        message.contains("spawn requires a function, but 'missing_fn' is not declared"),
+        "spawn of an undeclared name must name the missing binding, got: {message}"
+    );
+}
+
+#[test]
+fn edge_spawn_of_builtin_matches_on_both_engines() {
+    let message = both_error("say await spawn length([1])\n");
+    assert!(
+        message.contains("spawn requires a function, got <builtin length>"),
+        "spawn of a builtin must report the builtin value, got: {message}"
+    );
+}
+
+#[test]
+fn edge_spawn_of_non_named_method_call_is_rejected_before_execution() {
+    let source = r#"
+to get_record()
+    give back { value: 1 }
+end
+set task to spawn get_record().value(1)
+"#;
+    assert!(
+        parse(source).is_err(),
+        "spawn must be rejected in the parser when its receiver is not a name"
+    );
+    let message = both_error(source);
+    assert!(
+        message.contains("`spawn` must be followed by a function call"),
+        "both engines must reject the shape at parse time, got: {message}"
+    );
+}
+
+#[test]
+fn edge_await_resumes_a_task_that_yields_before_returning() {
+    let source = r#"
+async to yielding_task()
+    set resumed to fiber.yield("paused")
+    if resumed is nothing then
+        give back 42
+    end
+    give back "unexpected"
+end
+set task to spawn yielding_task()
+say await task
+"#;
+    assert_eq!(both_output(source), vec!["42"]);
+}
+
+#[test]
+fn edge_await_bounds_a_task_that_never_stops_yielding() {
+    let source = r#"
+async to spinner()
+    repeat 5000 times
+        fiber.yield(1)
+    end
+    give back 0
+end
+say await spinner()
+"#;
+    let (walked, vmmed) = both_runtime_errors(source);
+    for (engine, error) in [("walker", walked), ("vm", vmmed)] {
+        assert!(
+            matches!(
+                error,
+                redblue::Error::Limit(redblue::LimitKind::Fiber, _, _)
+            ),
+            "the {engine} engine must report a fiber limit for a forever-yielding task, got: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("await resumed a yielding task more than 1024 times"),
+            "the {engine} refusal must name the await resume bound, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn edge_async_recursion_reports_the_fiber_limit_on_both_engines() {
+    let source = r#"
+async to recurse(n)
+    if n <= 0 then
+        give back 0
+    end
+    set child to spawn recurse(n - 1)
+    give back 1 + await child
+end
+say await recurse(100)
+"#;
+    let (walked, vmmed) = both_runtime_errors(source);
+    for (engine, error) in [("walker", walked), ("vm", vmmed)] {
+        assert!(
+            matches!(
+                error,
+                redblue::Error::Limit(redblue::LimitKind::Fiber, _, _)
+            ),
+            "the {engine} engine must report a fiber limit for async recursion, got: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("at most 16 live fibers may exist at once"),
+            "the {engine} refusal must name the live-fiber cap, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn edge_unawaited_spawned_task_does_not_run_or_error_at_exit() {
+    let source = r#"
+async to never_run()
+    say "task ran"
+    give back 1
+end
+set dropped to spawn never_run()
+say "main done"
+"#;
+    assert_eq!(both_output(source), vec!["main done"]);
+}
+
+#[test]
+fn edge_async_map_holds_sixteen_handles_and_refuses_a_seventeenth() {
+    let items = (1..=16)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sixteen = format!(
+        r#"
+async to double_async(x)
+    give back x * 2
+end
+set tasks to map([{items}], double_async)
+set total to 0
+for each task in tasks
+    set total to total + await task
+end
+say length(tasks)
+say total
+"#
+    );
+    assert_eq!(both_output(&sixteen), vec!["16", "272"]);
+
+    let seventeen = format!(
+        r#"
+async to double_async(x)
+    give back x * 2
+end
+set tasks to map([{items}, 17], double_async)
+say length(tasks)
+"#
+    );
+    let (walked, vmmed) = both_runtime_errors(&seventeen);
+    for (engine, error) in [("walker", walked), ("vm", vmmed)] {
+        assert!(
+            matches!(
+                error,
+                redblue::Error::Limit(redblue::LimitKind::Fiber, _, _)
+            ),
+            "the {engine} engine must report a fiber limit for a 17-item async map, got: {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("at most 16 live fibers may exist at once"),
+            "the {engine} refusal must name the live-fiber cap, got: {message}"
+        );
+    }
+}
+
+#[test]
+fn edge_private_and_public_async_module_declarations_parse_and_format() {
+    let source = r#"
+module Worker
+    private async to hidden()
+        give back 42
+    end
+    public async to open()
+        set task to spawn hidden()
+        give back await task
+    end
+    export all
+end
+say await Worker.open()
+"#;
+    assert_eq!(both_output(source), vec!["42"]);
+    assert!(
+        redblue::parser::parse(
+            redblue::lexer::Lexer::tokenize(
+                "public async to f()\n    give back 1\nend\n"
+            )
+            .expect("public async declaration should lex")
+        )
+        .is_ok(),
+        "an explicit public async declaration should parse"
+    );
+    let formatted = redblue::formatter::format(source).expect("async module should format");
+    assert!(
+        formatted.contains("private async to hidden()"),
+        "the formatter must preserve private on async declarations:\n{formatted}"
+    );
+    assert_eq!(
+        redblue::formatter::format(&formatted).expect("formatting a second time"),
+        formatted,
+        "formatting a private async declaration must be stable"
+    );
+}
+
+#[test]
+fn edge_await_inside_task_spawns_and_awaits_child() {
+    let source = r#"
+async to child_task(n)
+    give back n + 1
+end
+async to parent_task(n)
+    set child to spawn child_task(n)
+    set answer to await child
+    give back answer * 2
+end
+set root to spawn parent_task(20)
+say await root
+"#;
+    assert_eq!(both_output(source), vec!["42"]);
+}
+
+#[test]
+fn edge_spawn_and_await_words_remain_callable_functions() {
+    let source = r#"
+to spawn(x)
+    give back x + 1
+end
+to await(x)
+    give back x + 2
+end
+say spawn(10)
+say await(20)
+"#;
+    assert_eq!(both_output(source), vec!["11", "22"]);
+}
+
+#[test]
+fn module_qualified_async_function_call_returns_task_handle() {
+    let source = r#"
+module Worker
+    async to twice(x)
+        give back x * 2
+    end
+    export twice
+end
+set task to Worker.twice(21)
+say await task
+"#;
+    assert_eq!(both_output(source), vec!["42"]);
+}
+
+#[test]
+fn edge_async_function_with_lru_cache_memoises_on_both_engines() {
+    let source = r#"
+set calls to 0
+lru_cache(10) async to cached_async(n)
+    set calls to calls + 1
+    give back n * 2
+end
+set first to spawn cached_async(21)
+say await first
+set second to spawn cached_async(21)
+say await second
+say calls
+"#;
+    assert_eq!(both_output(source), vec!["42", "42", "1"]);
+}
+
+#[test]
+fn edge_async_function_contracts_are_rejected_by_both_engines() {
+    let source = r#"
+async to positive(x)
+    needs x > 0
+    give back x
+end
+say await positive(1)
+"#;
+    let message = both_error(source);
+    assert!(
+        message.contains("contracts are not supported on `async to` declarations yet"),
+        "async contracts must be refused with the documented message, got: {message}"
+    );
+    let program = parse(source).expect("the parser still accepts contract clauses");
+    let analyzed = redblue::analyzer::analyze(&program)
+        .expect_err("the analyzer must reject contracts on async declarations");
+    assert!(
+        analyzed
+            .message()
+            .contains("contracts are not supported on `async to` declarations yet"),
+        "the analyzer refusal must match, got: {analyzed}"
+    );
+    assert!(
+        !analyzed.message().contains("Unknown variable"),
+        "rejecting an async contract must still declare its name, got: {analyzed}"
+    );
 }

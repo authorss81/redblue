@@ -1426,8 +1426,11 @@ returns a handle. `spawn` starts another call directly, `await` waits for a
 task and answers its result, and `new channel` with `send ... to` and
 `receive from` passes values between tasks. `async`, `spawn` and `await`
 remain ordinary identifiers outside these same-line statement and expression
-shapes. Not implemented: the legacy `wait` and `parallel ... until done`
-forms.
+shapes. An `async to` declaration may also carry an `lru_cache(n)` decorator
+(`lru_cache(10) async to f(x)`), and contracts (`needs`/`guarantees`) on
+`async to` declarations are not yet supported — the analyzer and both engines
+refuse them with the same diagnostic. Not implemented: the legacy `wait` and
+`parallel ... until done` forms.
 
 ```redblue
 async to double(x)
@@ -2774,7 +2777,8 @@ answers are recorded, so a failed call is tried again. The cache belongs to the
 function value the declaration produces, not to one spelling of calling it or to
 its name: a direct call and an element of `map` all consult the same memory and
 answer a hit without running the body. The decorator is written on a plain `to`
-declaration or on a `to can` declaration, inside an object or on its own; a
+declaration, a `to can` declaration, or an `async to` declaration, inside an
+object or on its own; a
 decorated method's memory belongs to the method value, just as a decorated
 function's belongs to the function value, and it is cleared with the run like
 every other cache. A method-shaped call reaches a cache when the value it calls

@@ -6902,6 +6902,11 @@ impl BytecodeVm {
         vm.holds_runnable_slot = self.holds_runnable_slot;
         vm.echo = false;
         vm.drive_depth = 0;
+        // Mirror the tree-walking engine: keep a copy of the caller's scopes
+        // inside the worker so a spawned async function can still resolve its
+        // own binding (which its declaration-time capture predates). Writes
+        // stay confined to the copy.
+        vm.locals = self.locals.clone();
         vm
     }
 
@@ -7094,10 +7099,21 @@ impl BytecodeVm {
         if program.is_finished(id) {
             return Err(Error::Runtime(crate::fiber::await_finished(), self.span()));
         }
+        let mut resumes = 0usize;
         loop {
             let value = self.resume_fiber(vec![task.clone()])?;
             if program.is_finished(id) {
                 return Ok(value);
+            }
+            resumes += 1;
+            if resumes > crate::fiber::MAX_AWAIT_RESUMES {
+                drop(program.take(id));
+                program.remember_finished(id);
+                return Err(Error::Limit(
+                    LimitKind::Fiber,
+                    crate::fiber::too_many_await_resumes(),
+                    self.span(),
+                ));
             }
         }
     }
@@ -7249,20 +7265,36 @@ impl BytecodeVm {
             return Ok(());
         }
         if name == crate::stdlib::SPAWN_CALL {
-            if args.is_empty() {
+            let Some(target) = args.pop() else {
                 return Err(Error::Runtime(
                     crate::fiber::spawn_syntax_requires_function(None),
                     self.span(),
                 ));
-            }
-            let target = args.pop().expect("checked non-empty");
-            let ValueKind::Function(function) = target.kind() else {
+            };
+            let ValueKind::Text(target_name) = target.kind() else {
                 return Err(Error::Runtime(
                     crate::fiber::spawn_syntax_requires_function(Some(&target)),
                     self.span(),
                 ));
             };
-            let handle = self.spawn_function_task(function.as_ref().clone(), args)?;
+            let bound = self.get_var(target_name);
+            let function = self
+                .local_function(target_name)
+                .or_else(|| self.global_function(target_name))
+                .or_else(|| match bound.as_ref().map(|value| value.kind()) {
+                    Some(ValueKind::Function(function)) => Some((**function).clone()),
+                    _ => None,
+                });
+            let Some(function) = function else {
+                let message = match &bound {
+                    Some(value) => crate::fiber::spawn_syntax_requires_function(Some(value)),
+                    None => {
+                        format!("spawn requires a function, but '{target_name}' is not declared")
+                    }
+                };
+                return Err(Error::Runtime(message, self.span()));
+            };
+            let handle = self.spawn_function_task(function, args)?;
             self.push(handle);
             self.advance(frame);
             return Ok(());

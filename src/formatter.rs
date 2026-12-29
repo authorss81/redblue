@@ -1261,7 +1261,7 @@ impl Formatter {
                 self.write("receive from ");
                 self.format_expression_at(channel, PRECEDENCE_PRIMARY);
             }
-            Expr::Spawn { call } => {
+            Expr::Spawn { call, .. } => {
                 self.write("spawn ");
                 self.format_expression_at(call, PRECEDENCE_PRIMARY);
             }

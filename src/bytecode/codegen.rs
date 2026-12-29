@@ -917,8 +917,7 @@ impl Compiler {
             } => {
                 if !needs.is_empty() || !guarantees.is_empty() {
                     return Err(Error::Parser(
-                        "function contracts are not supported by the bytecode compiler yet"
-                            .to_string(),
+                        crate::fiber::ASYNC_CONTRACTS_UNSUPPORTED.to_string(),
                         stmt.span,
                     ));
                 }
@@ -1405,13 +1404,13 @@ impl Compiler {
                 ));
                 emit(code, Opcode::CallMethod, name, 1, line);
             }
-            Expr::Spawn { call } => match call.as_ref() {
+            Expr::Spawn { call, span } => match call.as_ref() {
                 Expr::Call { name, args } => {
                     for arg in args {
                         self.expr(arg, code, blocks, depth, line)?;
                     }
                     let target = self.text(name);
-                    emit(code, Opcode::Load, target, 0, line);
+                    emit(code, Opcode::PushConst, target, 0, line);
                     let spawn = self.text(crate::stdlib::SPAWN_CALL);
                     emit(code, Opcode::Call, spawn, (args.len() + 1) as u32, line);
                 }
@@ -1421,9 +1420,11 @@ impl Compiler {
                     args,
                 } => {
                     let Expr::Variable(receiver_name, _) = receiver.as_ref() else {
+                        // Unreachable: the parser rejects a non-name receiver
+                        // when it builds `Expr::Spawn`, before codegen runs.
                         return Err(Error::Parser(
-                            "spawn requires a named function call".to_string(),
-                            Span::new(line as usize, 1),
+                            crate::fiber::SPAWN_CALL_SHAPE_ERROR.to_string(),
+                            *span,
                         ));
                     };
                     for arg in args {
@@ -1437,10 +1438,12 @@ impl Compiler {
                     emit(code, Opcode::Call, spawn, (args.len() + 2) as u32, line);
                 }
                 _ => {
+                    // Unreachable: the parser requires a call shape for
+                    // `Expr::Spawn`, before codegen runs.
                     return Err(Error::Parser(
-                        "spawn must be followed by a named function call".to_string(),
-                        Span::new(line as usize, 1),
-                    ))
+                        crate::fiber::SPAWN_CALL_SHAPE_ERROR.to_string(),
+                        *span,
+                    ));
                 }
             },
             Expr::Await { task } => {

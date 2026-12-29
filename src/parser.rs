@@ -105,6 +105,7 @@ pub enum Expr {
     // spawn <call> — starts the call as a task and answers its handle.
     Spawn {
         call: Box<Expr>,
+        span: Span,
     },
 
     // await <task> — waits for a task to finish and answers its result.
@@ -1386,7 +1387,7 @@ impl Parser {
                 BlockStarter::Using => Some(self.parse_using()?),
                 BlockStarter::When => Some(self.parse_when()?),
                 BlockStarter::LruCache => Some(self.parse_cached_function()?),
-                BlockStarter::AsyncTo => self.parse_async_function()?,
+                BlockStarter::AsyncTo => self.parse_async_function(Visibility::Public)?,
             })
         })();
         self.visibility_declaration_allowed = allowed_before;
@@ -3149,20 +3150,30 @@ impl Parser {
     }
 
     /// Parses `async to name(...) ... end` into [`Statement::AsyncFunction`].
-    fn parse_async_function(&mut self) -> Result<Option<Statement>> {
+    fn parse_async_function(&mut self, visibility: Visibility) -> Result<Option<Statement>> {
         let span = self.span();
+        Ok(Some(self.parse_async_declaration(visibility, None, span)?))
+    }
+
+    /// Parses the `async to` header after any prefix has been recognised.
+    fn parse_async_declaration(
+        &mut self,
+        visibility: Visibility,
+        cache: Option<usize>,
+        span: Span,
+    ) -> Result<Statement> {
         self.advance(); // consume 'async'
         self.advance(); // consume 'to'
         let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
-        Ok(Some(Statement::AsyncFunction {
+        Ok(Statement::AsyncFunction {
             name,
             params,
             body,
-            cache: None,
+            cache,
             needs,
             guarantees,
-            visibility: Visibility::Public,
-        }))
+            visibility,
+        })
     }
 
     /// Parses the terse `fn name(...) ... end` spelling into the same
@@ -3207,8 +3218,8 @@ impl Parser {
         terse_function_ahead_in(self.tokens.get(self.pos..).unwrap_or_default())
     }
 
-    /// `public to name(...)` or `private to name(...)` — a `to` declaration
-    /// carrying a visibility modifier.
+    /// `public to name(...)`, `private to name(...)`, or the same modifiers
+    /// before an `async to` declaration.
     ///
     /// The modifier is a keyword so that `private to helper()` cannot be read
     /// as a bare expression `private` followed by an ordinary public `to`, which
@@ -3247,6 +3258,7 @@ impl Parser {
 
         match self.current().map(|token| &token.kind) {
             Some(TokenKind::To) => self.parse_function(visibility),
+            _ if self.async_to_ahead() => self.parse_async_function(visibility),
             _ => Err(Error::Parser(
                 "`public` and `private` mark a `to` declaration, as in `private to helper()`"
                     .to_string(),
@@ -3270,7 +3282,11 @@ impl Parser {
         if !self.is_word_ahead(0, "lru_cache") {
             return false;
         }
-        if matches!(self.current_at(1), Some(TokenKind::To)) {
+        let declaration_follows = |offset: usize| {
+            matches!(self.current_at(offset), Some(TokenKind::To))
+                || async_to_ahead_in(self.tokens.get(self.pos + offset..).unwrap_or_default(), 0)
+        };
+        if declaration_follows(1) {
             return true;
         }
         if !matches!(self.current_at(1), Some(TokenKind::LeftParen)) {
@@ -3284,7 +3300,7 @@ impl Parser {
                 TokenKind::RightParen => {
                     depth -= 1;
                     if depth == 0 {
-                        return matches!(self.current_at(offset + 1), Some(TokenKind::To));
+                        return declaration_follows(offset + 1);
                     }
                 }
                 _ => {}
@@ -3349,6 +3365,13 @@ impl Parser {
             Self::DEFAULT_LRU_CAPACITY
         };
 
+        if self.async_to_ahead() {
+            return self.parse_async_declaration(
+                Visibility::Public,
+                Some(capacity),
+                span,
+            );
+        }
         self.expect(&TokenKind::To)?;
         let is_method = matches!(
             self.current().map(|token| &token.kind),
@@ -5148,13 +5171,13 @@ impl Parser {
                     };
                     if !valid_target {
                         return Err(Error::Parser(
-                            "`spawn` must be followed by a function call, as in spawn worker(1)"
-                                .to_string(),
+                            crate::fiber::SPAWN_CALL_SHAPE_ERROR.to_string(),
                             span,
                         ));
                     }
                     return Ok(Expr::Spawn {
                         call: Box::new(call),
+                        span,
                     });
                 }
                 _ => {}
@@ -6294,26 +6317,29 @@ fn lru_cache_decorator_ahead(tokens: &[Token], start: usize) -> bool {
     ) {
         return false;
     }
+    let declaration_follows = |offset: usize| {
+        matches!(
+            tokens.get(offset).map(|token| &token.kind),
+            Some(TokenKind::To)
+        ) || async_to_ahead_in(tokens, offset)
+    };
     let Some(next) = tokens.get(start + 1).map(|token| &token.kind) else {
         return false;
     };
-    if matches!(next, TokenKind::To) {
+    if declaration_follows(start + 1) {
         return true;
     }
     if !matches!(next, TokenKind::LeftParen) {
         return false;
     }
     let mut depth = 0usize;
-    for index in start + 1..tokens.len() {
-        match &tokens[index].kind {
+    for (index, token) in tokens.iter().enumerate().skip(start + 1) {
+        match &token.kind {
             TokenKind::LeftParen => depth += 1,
             TokenKind::RightParen => {
                 depth -= 1;
                 if depth == 0 {
-                    return matches!(
-                        tokens.get(index + 1).map(|token| &token.kind),
-                        Some(TokenKind::To)
-                    );
+                    return declaration_follows(index + 1);
                 }
             }
             _ => {}
@@ -6408,7 +6434,7 @@ pub fn describe_expr(expr: &Expr) -> String {
         Expr::ChannelReceive { channel } => {
             format!("receive from {}", describe_expr(channel))
         }
-        Expr::Spawn { call } => format!("spawn {}", describe_expr(call)),
+        Expr::Spawn { call, .. } => format!("spawn {}", describe_expr(call)),
         Expr::Await { task } => format!("await {}", describe_expr(task)),
     }
 }

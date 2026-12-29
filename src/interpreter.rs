@@ -3995,6 +3995,12 @@ impl Vm {
                 guarantees,
                 ..
             } => {
+                if !needs.is_empty() || !guarantees.is_empty() {
+                    return Err(Error::Parser(
+                        crate::fiber::ASYNC_CONTRACTS_UNSUPPORTED.to_string(),
+                        self.span(),
+                    ));
+                }
                 let function = match (
                     cache,
                     (self.make_function_with_contracts(
@@ -4544,7 +4550,7 @@ impl Vm {
                 )
                 .map_err(|failure| failure.into_error(self.span()))
             }
-            Expr::Spawn { call } => self.evaluate_spawn(call),
+            Expr::Spawn { call, .. } => self.evaluate_spawn(call),
             Expr::Await { task } => {
                 let task = self.evaluate(task)?;
                 self.await_task(task)
@@ -6357,7 +6363,12 @@ impl Vm {
         vm.fiber_program = self.fiber_program.inherit();
         vm.fiber_spawn_log = self.fiber_spawn_log.clone();
         vm.echo = false;
-        vm.locals = vec![CapturedScope::new()];
+        // Keep a copy of the caller's live scopes inside the worker, just as
+        // the caller's scopes remain below a direct call's frame. A recursive
+        // function's declaration-time capture predates its own binding, so
+        // without the caller's current top-level scope a spawned async
+        // function could not call itself. Copies keep writes isolated.
+        vm.locals = self.locals.clone();
         vm.output.clear();
         vm.output_bytes = 0;
         vm.output_full = false;
@@ -6607,7 +6618,7 @@ impl Vm {
                 let arg_values = arg_values?;
                 let Expr::Variable(receiver_name, _) = receiver.as_ref() else {
                     return Err(Error::Runtime(
-                        "spawn requires a named function call".to_string(),
+                        crate::fiber::SPAWN_CALL_SHAPE_ERROR.to_string(),
                         self.span(),
                     ));
                 };
@@ -6638,7 +6649,7 @@ impl Vm {
                 self.spawn_function_task(function, arg_values)
             }
             _ => Err(Error::Runtime(
-                "spawn requires a function call".to_string(),
+                crate::fiber::SPAWN_CALL_SHAPE_ERROR.to_string(),
                 self.span(),
             )),
         }
@@ -6661,10 +6672,21 @@ impl Vm {
         if program.is_finished(id) {
             return Err(Error::Runtime(crate::fiber::await_finished(), self.span()));
         }
+        let mut resumes = 0usize;
         loop {
             let value = self.resume_fiber(vec![task.clone()])?;
             if program.is_finished(id) {
                 return Ok(value);
+            }
+            resumes += 1;
+            if resumes > crate::fiber::MAX_AWAIT_RESUMES {
+                drop(program.take(id));
+                program.remember_finished(id);
+                return Err(Error::Limit(
+                    LimitKind::Fiber,
+                    crate::fiber::too_many_await_resumes(),
+                    self.span(),
+                ));
             }
         }
     }

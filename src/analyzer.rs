@@ -1686,6 +1686,12 @@ impl Analyzer {
                 if let Some(scope) = self.function_signatures.last_mut() {
                     scope.insert(name.clone(), signature.clone());
                 }
+                if matches!(&stmt.statement, Statement::AsyncFunction { .. })
+                    && (!needs.is_empty() || !guarantees.is_empty())
+                {
+                    self.add_error(crate::fiber::ASYNC_CONTRACTS_UNSUPPORTED, span);
+                    return;
+                }
                 self.push_scope();
                 for (index, param) in params.iter().enumerate() {
                     self.refuse_last_value_target(param, span);
@@ -2310,7 +2316,7 @@ impl Analyzer {
                 self.pop_scope();
             }
             Expr::MightFail(inner) => self.analyze_expr(inner, span),
-            Expr::Spawn { call } => self.analyze_expr(call, span),
+            Expr::Spawn { call, .. } => self.analyze_expr(call, span),
             Expr::Await { task } => self.analyze_expr(task, span),
             Expr::ChannelCreate { capacity } => {
                 if let Some(capacity) = capacity {
@@ -2813,7 +2819,7 @@ fn collect_effect_scope_expr(
         Expr::ChannelReceive { channel } => {
             collect_effect_scope_expr(channel, declared_modules, imports);
         }
-        Expr::Spawn { call } => collect_effect_scope_expr(call, declared_modules, imports),
+        Expr::Spawn { call, .. } => collect_effect_scope_expr(call, declared_modules, imports),
         Expr::Await { task } => collect_effect_scope_expr(task, declared_modules, imports),
     }
 }
@@ -3068,7 +3074,7 @@ impl EffectScan<'_> {
                 }
             }
             Expr::ChannelReceive { channel } => self.scan_expr(channel),
-            Expr::Spawn { call } => self.scan_expr(call),
+            Expr::Spawn { call, .. } => self.scan_expr(call),
             Expr::Await { task } => self.scan_expr(task),
         }
     }
@@ -3503,7 +3509,7 @@ impl EffectDefCollector<'_> {
             Expr::ChannelReceive { channel } => {
                 self.collect_expr(channel, current_object);
             }
-            Expr::Spawn { call } => self.collect_expr(call, current_object),
+            Expr::Spawn { call, .. } => self.collect_expr(call, current_object),
             Expr::Await { task } => self.collect_expr(task, current_object),
         }
     }

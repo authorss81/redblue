@@ -335,7 +335,7 @@ pub fn value_bytes(value: &Value) -> usize {
                     Expr::ChannelReceive { channel } => {
                         pending.push(Pending::Expression(channel));
                     }
-                    Expr::Spawn { call } => pending.push(Pending::Expression(call)),
+                    Expr::Spawn { call, .. } => pending.push(Pending::Expression(call)),
                     Expr::Await { task } => pending.push(Pending::Expression(task)),
                     Expr::Expect { actual, expected } => {
                         pending.push(Pending::Expression(expected));
