@@ -727,6 +727,18 @@ fn value_bytes(value: &Value) -> usize {
                         pending.push(captured.clone());
                     }
                 }
+                if let Some(scope) = function.module_scope() {
+                    let address = std::sync::Arc::as_ptr(scope) as *const () as usize;
+                    if seen.insert(address) {
+                        total = total
+                            .saturating_add(std::mem::size_of::<crate::value::CapturedScope>())
+                            .saturating_add(scope.len().saturating_mul(FIELD_ENTRY_OVERHEAD));
+                        for (name, captured) in scope.iter() {
+                            total = total.saturating_add(name.len());
+                            pending.push(captured.clone());
+                        }
+                    }
+                }
             }
             ValueKind::Builtin(name) => {
                 total = total.saturating_add(name.len());

@@ -83,6 +83,11 @@ set G_DROPS_FINAL to []
 // that folding a left-deep chain is linear rather than quadratic; the
 // two-argument form that produces the reference bytes never reads it.
 set G_FOLD_CALLS to 0
+// The module names, import names and import aliases the parsed program can
+// name as a property receiver, matching `Compiler::module_receivers` in
+// `src/bytecode/codegen.rs`. The parser fills it before code generation, so a
+// property read before its declaration still agrees with stage 1.
+set G_MODULE_NAMES to []
 
 // ---------------------------------------------------------------------------
 // Entry
@@ -954,6 +959,7 @@ end
 
 // `[statements, next position]`
 to parse_program(tokens)
+    set G_MODULE_NAMES to []
     set parse_program_body to parse_statements(tokens, 0, 0, [])
     give back parse_program_body[0]
 end
@@ -1953,6 +1959,12 @@ to parse_import(tokens, pos)
     if type_of(parse_import_out) is "nothing" then
         set parse_import_out to parse_import_more(tokens, pos + 1, [{n: tokens[pos].b, a: []}])
     end
+    for each each_import_name in parse_import_out[0]
+        append("G_MODULE_NAMES", each_import_name.n)
+        if length(each_import_name.a) is not 0 then
+            append("G_MODULE_NAMES", each_import_name.a)
+        end
+    end
     give back parse_import_out
 end
 
@@ -2948,6 +2960,7 @@ to parse_module(tokens, pos, depth, line, column)
     end
     set parse_module_body to parse_block_body(tokens, pos + 2, check_depth(line, depth + 1, "blocks"), ["end"])
     set parse_module_q to expect_kind(tokens, parse_module_body[1], "end")
+    append("G_MODULE_NAMES", tokens[pos + 1].b)
     set parse_module_out to [{s: "module", l: line, col: column, n: tokens[pos + 1].b, t: parse_module_body[0]}, parse_module_q]
     give back parse_module_out
 end
@@ -5114,7 +5127,21 @@ to compile_expr_with_fold(expr, line, column, folded)
         end
     end
     if expr.k is "prop" then
-        compile_expr(expr.o, line, column)
+        // A receiver that is a plain name carries aux 2 on its LOAD only when
+        // it can name a module/import alias, so the VM can resolve
+        // `Module.member` while ordinary record/object/`this` property reads
+        // keep their plain load (and stay eligible for native/JIT lowering).
+        if expr.o.k is "var" then
+            if contains(G_MODULE_NAMES, expr.o.n) then
+                emit_name(3, expr.o.n, 2, line, column)
+            end
+            if contains(G_MODULE_NAMES, expr.o.n) is no then
+                emit_name(3, expr.o.n, 0, line, column)
+            end
+        end
+        if expr.o.k is not "var" then
+            compile_expr(expr.o, line, column)
+        end
         emit_name(7, expr.p, 0, line, column)
     end
     if expr.k is "index" then
