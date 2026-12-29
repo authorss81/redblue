@@ -277,7 +277,14 @@ fn parse_options(command: &str, rest: &[String]) -> Result<Options> {
 fn current_project_root() -> Result<PathBuf> {
     let cwd = env::current_dir()
         .map_err(|error| Error::Io(format!("Cannot read the working directory: {error}")))?;
-    find_project_root(&cwd).ok_or_else(|| {
+    project_root_in(&cwd)
+}
+
+/// The project root for package commands: only a `redblue.manifest` marks the
+/// root here, never a bare package marker such as an unrelated JavaScript
+/// directory's `package.json`.
+fn project_root_in(cwd: &Path) -> Result<PathBuf> {
+    find_project_root(cwd).ok_or_else(|| {
         Error::Io(format!(
             "No Redblue project found at or above '{}': redblue.manifest is required",
             cwd.display()
@@ -2593,6 +2600,62 @@ mod tests {
                     && message.contains(&format!("field '{field}'")),
                 "the non-text refusal for '{field}' must be labelled, got: {message}"
             );
+        }
+    }
+
+    #[test]
+    fn edge_current_project_root_refuses_marker_only_directory_without_manifest() {
+        fn outside_marker_only_dir(name: &str, marker: &str) -> PathBuf {
+            let mut base = std::env::temp_dir();
+            while let Some(root) = crate::project::find_test_root(&base) {
+                let Some(parent) = root.parent() else {
+                    break;
+                };
+                base = parent.to_path_buf();
+            }
+            let dir = base
+                .join("rb-redblue-package-root")
+                .join(format!("{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("src")).expect("marker-only src dir");
+            fs::create_dir_all(dir.join("tests")).expect("marker-only tests dir");
+            fs::write(
+                dir.join("src/tool.rbl"),
+                "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+            )
+            .expect("marker-only module");
+            fs::write(
+                dir.join(marker),
+                if marker == "rb.toml" {
+                    "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n"
+                } else {
+                    "{\"name\":\"tool\",\"version\":\"0.1.0\"}\n"
+                },
+            )
+            .expect("marker-only descriptor");
+            assert!(
+                crate::project::find_test_root(&dir).is_some(),
+                "the fixture should be a valid test root"
+            );
+            assert!(
+                crate::project::find_project_root(&dir).is_none(),
+                "the fixture must have no redblue.manifest at or above it"
+            );
+            dir
+        }
+
+        for marker in ["rb.toml", "package.json"] {
+            let dir = outside_marker_only_dir(&marker.replace('.', "-"), marker);
+            let error = project_root_in(&dir).expect_err(
+                "a marker-only directory without redblue.manifest must not be a package project root",
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains("No Redblue project found")
+                    && message.contains("redblue.manifest is required"),
+                "the refusal must state that redblue.manifest is required, got: {message}"
+            );
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 

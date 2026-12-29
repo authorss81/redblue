@@ -871,10 +871,10 @@ fn module_paths(root: &std::path::Path, pinned: Option<&str>, name: &str) -> Vec
     }
     paths.extend([
         format!("modules/{name}.rbl"),
-        format!("modules/{name}.redblue"),
-        format!("modules/{name}.rb"),
         format!("src/{name}.rbl"),
+        format!("modules/{name}.redblue"),
         format!("src/{name}.redblue"),
+        format!("modules/{name}.rb"),
         format!("src/{name}.rb"),
         format!("./modules/{name}"),
         name.to_string(),

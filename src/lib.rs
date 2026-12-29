@@ -968,19 +968,20 @@ pub fn run_test_with_options(
         None => {
             // Bare `rb test` is about the project the caller is standing in,
             // not about whichever `tests/` happens to be in the working
-            // directory. The walk finds the nearest manifest at or above the
-            // working directory, so `rb test` from `src/` still runs the
-            // project's own suite.
+            // directory. Test-root discovery finds the nearest manifest or
+            // package root at or above the working directory, so `rb test`
+            // from `src/` still runs the project's own suite and a package
+            // rooted by `rb.toml`/`package.json` runs without a manifest.
             let cwd = env::current_dir().map_err(|error| {
                 Error::Io(format!("Cannot read the working directory: {error}"))
             })?;
-            let root = project::find_project_root(&cwd).ok_or_else(|| {
+            let root = project::find_test_root(&cwd).ok_or_else(|| {
                 Error::Runtime(
                     "No Redblue project found here: run `rb new <name>` to create one".to_string(),
                     Span::unknown(),
                 )
             })?;
-            project::check_manifest(&root)?;
+            project::check_project_root(&root)?;
 
             let tests = project::tests_dir(&root);
             let test_files = testing::find_test_files(&tests)?;
@@ -2236,6 +2237,64 @@ mod update_dispatch_tests {
                     malformed.join(" ")
                 );
             }
+        }
+    }
+
+    /// A directory carrying only a package marker (`rb.toml`/`package.json`)
+    /// beside `src/`/`tests/` is not a Redblue project root for the updater
+    /// switch: without a `redblue.manifest` a bare `rb update` must stay on the
+    /// self-updater path instead of routing into `package::run(["update"])`.
+    #[test]
+    fn edge_update_dispatch_ignores_package_marker_only_directory() {
+        use std::fs;
+
+        fn outside_marker_dir(name: &str, marker: &str) -> std::path::PathBuf {
+            let mut base = std::env::temp_dir();
+            while let Some(root) = project::find_test_root(&base) {
+                let Some(parent) = root.parent() else {
+                    break;
+                };
+                base = parent.to_path_buf();
+            }
+            let dir = base
+                .join("rb-redblue-update-dispatch")
+                .join(format!("{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("src")).expect("marker-only src dir");
+            fs::create_dir_all(dir.join("tests")).expect("marker-only tests dir");
+            fs::write(
+                dir.join("src/tool.rbl"),
+                "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+            )
+            .expect("marker-only module");
+            fs::write(
+                dir.join(marker),
+                if marker == "rb.toml" {
+                    "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n"
+                } else {
+                    "{\"name\":\"tool\",\"version\":\"0.1.0\"}\n"
+                },
+            )
+            .expect("marker-only descriptor");
+            assert!(
+                project::find_test_root(&dir).is_some(),
+                "the fixture should be a valid test root"
+            );
+            assert!(
+                project::find_project_root(&dir).is_none(),
+                "the fixture must have no redblue.manifest at or above it"
+            );
+            dir
+        }
+
+        for marker in ["rb.toml", "package.json"] {
+            let dir = outside_marker_dir(&marker.replace('.', "-"), marker);
+            let in_project = || project::find_project_root(&dir).is_some();
+            assert!(
+                !update_is_package_invocation(&[], in_project),
+                "a bare `rb update` in a {marker} marker-only directory must stay on the self-updater path"
+            );
+            let _ = fs::remove_dir_all(&dir);
         }
     }
 }

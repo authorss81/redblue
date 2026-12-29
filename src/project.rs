@@ -34,15 +34,47 @@ pub const DEFAULT_VERSION: &str = "0.1.0";
 /// A project root is the nearest directory at or above `start` holding a
 /// `redblue.manifest` entry. The walk follows every ancestor to the filesystem
 /// root, so a directory nested inside a project finds that project. A directory
-/// is outside every project only when neither it nor any ancestor holds a
-/// manifest entry; then the answer is `None`. Discovery stops at an entry even
-/// when it is a symlink or a directory, leaving [`check_manifest`] to refuse it:
-/// walking past an unusable manifest would silently run an ancestor project's
-/// suite instead. `start` may be a directory or a file;
-/// a relative `start` is resolved against the working directory and the path is
-/// canonicalised (or lexically cleaned when it does not exist), so `..`
-/// components walk toward the parent rather than being treated as a child.
+/// is outside every project only when neither it nor any ancestor is a project
+/// root; then the answer is `None`.
+///
+/// Discovery stops at any manifest entry even when it is a symlink or a
+/// directory: walking past it would silently run an ancestor project's suite
+/// instead, so [`check_manifest`] is left to refuse an unusable one. A package
+/// marker (`rb.toml` / `package.json`) does not by itself make a project root
+/// here: package lifecycle commands and the `rb update` switch require the
+/// manifest this function names. Test-root discovery uses [`find_test_root`],
+/// which also recognizes a package layout.
+///
+/// `start` may be a directory or a file; a relative `start` is resolved against
+/// the working directory and the path is canonicalised (or lexically cleaned
+/// when it does not exist), so `..` components walk toward the parent rather
+/// than being treated as a child.
 pub fn find_project_root(start: &Path) -> Option<PathBuf> {
+    walk_up(start, has_manifest)
+}
+
+/// The root a test file belongs to.
+///
+/// Test-file root discovery recognizes the nearest `redblue.manifest` or the
+/// nearest Redblue package root: a directory carrying a regular `rb.toml` with
+/// a `[package]` schema or a regular `package.json` beside Redblue source under
+/// `src/`, together with a `src/` or `tests/` directory. Packages published by
+/// the registry carry that marker beside `src/` and `tests/` instead of
+/// `redblue.manifest`; walking past the package root to an enclosing checkout's
+/// manifest would make the test's `import <name>` look under `tests/`. A
+/// manifest at the same directory still takes precedence and is validated by
+/// [`check_project_root`].
+pub fn find_test_root(start: &Path) -> Option<PathBuf> {
+    walk_up(start, has_test_root_marker)
+}
+
+/// Walks from `start` (or its containing directory for a file) upward until
+/// `is_root` accepts a directory.
+///
+/// `start` may be relative to the working directory; the path is canonicalised
+/// when it exists and lexically cleaned otherwise, so `..` walks toward the
+/// parent rather than being treated as a child name.
+fn walk_up(start: &Path, is_root: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let absolute = if start.is_absolute() {
         start.to_path_buf()
     } else {
@@ -55,7 +87,7 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
         start
     };
     loop {
-        if has_manifest(&current) {
+        if is_root(&current) {
             return Some(current);
         }
         if !current.pop() {
@@ -76,6 +108,85 @@ fn has_manifest(dir: &Path) -> bool {
         Ok(_) => true,
         Err(error) => error.kind() != ErrorKind::NotFound,
     }
+}
+
+/// Whether `dir` is either a manifest project or a package-layout root, the
+/// marker rule [`find_test_root`] applies.
+fn has_test_root_marker(dir: &Path) -> bool {
+    has_manifest(dir) || has_package_marker(dir)
+}
+
+/// Whether `dir` carries a registry package marker beside a plausible Redblue
+/// package layout (`src/` or `tests/`) and the marker itself identifies a
+/// Redblue package.
+///
+/// A bare `package.json` in an unrelated directory — a JavaScript or
+/// TypeScript project with its own `src/`, say — is not a Redblue package and
+/// must not become the root for a test file on its way up to an enclosing
+/// `redblue.manifest`. So `rb.toml` must parse as carrying a `[package]`
+/// section and `package.json` must sit beside Redblue `.rbl`/`.redblue`/`.rb`
+/// source under `src/`. The marker must also resolve to a regular file: a
+/// directory, dangling symlink or unreadable entry named `rb.toml`/`package.json`
+/// is not a package descriptor and must not make the directory a valid package
+/// root.
+fn has_package_marker(dir: &Path) -> bool {
+    if !(dir.join(SOURCE_DIR).is_dir() || dir.join(TESTS_DIR).is_dir()) {
+        return false;
+    }
+    has_redblue_toml_marker(&dir.join("rb.toml"))
+        || (is_regular_file(&dir.join("package.json")) && has_redblue_source_module(dir))
+}
+
+/// Whether `path` is a regular file whose `rb.toml` carries a `[package]`
+/// section, the schema a Redblue package descriptor uses.
+fn has_redblue_toml_marker(path: &Path) -> bool {
+    if !is_regular_file(path) {
+        return false;
+    }
+    fs::read_to_string(path)
+        .map(|text| text.lines().any(|line| line.trim() == "[package]"))
+        .unwrap_or(false)
+}
+
+/// Whether `path` resolves to a regular file.
+fn is_regular_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|metadata| metadata.is_file())
+        .unwrap_or(false)
+}
+
+/// Whether `dir` holds a Redblue source module (`.rbl`, `.redblue` or `.rb`)
+/// under its `src/` directory.
+///
+/// Directories are walked without following symlinks so a link cycle cannot
+/// make discovery hang.
+fn has_redblue_source_module(dir: &Path) -> bool {
+    fn scan(dir: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let file_type = metadata.file_type();
+            if file_type.is_dir() {
+                if scan(&path) {
+                    return true;
+                }
+            } else if file_type.is_file()
+                && matches!(
+                    path.extension().and_then(|extension| extension.to_str()),
+                    Some("rbl" | "redblue" | "rb")
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+    scan(&dir.join(SOURCE_DIR))
 }
 
 /// Removes `.` and resolves `..` in `path` without touching the filesystem.
@@ -256,6 +367,22 @@ pub fn check_manifest(root: &Path) -> Result<()> {
     let text = fs::read_to_string(&path)
         .map_err(|error| Error::Io(format!("Cannot read '{}': {}", path.display(), error)))?;
     Manifest::parse(&text, &path.display().to_string()).map(|_| ())
+}
+
+/// Validates a root returned by [`find_project_root`] or [`find_test_root`].
+///
+/// A directory holding a `redblue.manifest` has that manifest parsed and
+/// refused if unusable, exactly as [`check_manifest`] does; a same-directory
+/// manifest takes precedence over a package marker. A package root carrying
+/// only a valid `rb.toml`/`package.json` Redblue marker beside `src/`/`tests/`
+/// has no Redblue manifest to parse, so the layout, marker-schema and
+/// regular-file guards in discovery are its validation.
+pub fn check_project_root(root: &Path) -> Result<()> {
+    if has_manifest(root) || !has_package_marker(root) {
+        check_manifest(root)
+    } else {
+        Ok(())
+    }
 }
 
 /// The `tests/` directory of the project in `root`.

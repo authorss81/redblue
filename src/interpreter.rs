@@ -1164,10 +1164,10 @@ fn module_search_paths(pinned: Option<String>, name: &str) -> Vec<String> {
     }
     paths.extend([
         format!("modules/{name}.rbl"),
-        format!("modules/{name}.redblue"),
-        format!("modules/{name}.rb"),
         format!("src/{name}.rbl"),
+        format!("modules/{name}.redblue"),
         format!("src/{name}.redblue"),
+        format!("modules/{name}.rb"),
         format!("src/{name}.rb"),
         format!("./modules/{name}"),
         name.to_string(),
@@ -1297,6 +1297,31 @@ pub(crate) fn module_private_names_in(
     redblue_parser::module_private_names(redblue_parser::module_body(&ast))
 }
 
+/// Gives a module function the finished module scope as an extra captured
+/// scope, so it reaches sibling helpers declared later and the module's hidden
+/// variables. Non-function members are returned unchanged.
+fn attach_module_scope(value: Value, scope: &CapturedScope) -> Value {
+    match value.kind() {
+        ValueKind::Function(function) => Value::Function(Box::new(
+            (**function).clone().with_captured_scope(scope.clone()),
+        )),
+        _ => value,
+    }
+}
+
+/// Gives a declared module's exported function the module's function siblings,
+/// matching the bytecode VM's `finish_module`: an exported function can reach
+/// private or later-declared helpers, while later variable declarations stay
+/// outside a function declared before them.
+fn attach_module_functions(value: Value, scope: &CapturedScope) -> Value {
+    let siblings: CapturedScope = scope
+        .iter()
+        .filter(|(_, value)| matches!(value.kind(), ValueKind::Function(_)))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    attach_module_scope(value, &siblings)
+}
+
 /// Binds a module's declarations into a [`Vm`] while [`runtime::module_bindings`]
 /// reads them.
 ///
@@ -1375,6 +1400,10 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
         } else {
             self.vm.bind_module_local(name, value);
         }
+    }
+
+    fn declare_function(&mut self, statement: &Stmt) -> Result<()> {
+        self.vm.execute_statement(statement).map(|_| ())
     }
 }
 
@@ -2449,19 +2478,20 @@ impl Vm {
         // globals; one left out of an explicit export list stays here, where the
         // module's functions capture it and the importer never sees it.
         self.push_scope();
-        {
+
+        // Run the module's top-level declarations in source order, the same
+        // selection and order the bytecode compiler keeps: `set`/`constant`
+        // bind through the loader, and function declarations bind into the
+        // module scope. A module's top-level declaration can therefore call a
+        // helper declared before it, as it can on the bytecode VM.
+        let failure = {
             let mut loader = VmModuleLoader {
                 vm: self,
                 published: &published,
                 private_constants: HashSet::new(),
             };
-            if let Err(error) = runtime::module_bindings(&program, &mut loader) {
-                self.pop_scope();
-                self.importing.pop();
-                self.rollback_import();
-                return Err(error);
-            }
-        }
+            runtime::module_bindings(&program, &mut loader).err()
+        };
         self.importing.pop();
 
         // The module's functions are reached as `Name.function`, which is the
@@ -2469,26 +2499,41 @@ impl Vm {
         // kinds of module are called the same way. Binding them is what makes
         // `import MathUtils as M` then `M.circle_area(5)` run.
         //
-        // They are built in a scope of the module's own, so a function the
-        // module declares is not a name the importing program reads.
-        let mut failure = None;
-        for stmt in crate::parser::module_body(&program) {
-            if failure.is_some() {
-                continue;
-            }
-            if matches!(
-                stmt.statement,
-                Statement::Function { .. } | Statement::AsyncFunction { .. }
-            ) {
-                if let Err(error) = self.execute_statement(stmt) {
-                    failure = Some(error);
-                }
-            }
-        }
+        // Every module function sees the module's hidden variables and the
+        // sibling scope holding every function the module declared, private
+        // and unlisted ones included, before export filtering chooses what to
+        // publish. This mirrors the bytecode VM's `publish_module_functions`,
+        // so an unlisted helper calling a later-declared sibling resolves the
+        // same way on both engines.
         if failure.is_none() {
+            let module_scope = self.locals.last().cloned().unwrap_or_default();
+            let hidden: CapturedScope = module_scope
+                .iter()
+                .filter(|(_, value)| !matches!(value.kind(), ValueKind::Function(_)))
+                .map(|(member, value)| (member.clone(), value.clone()))
+                .collect();
+            let siblings: CapturedScope = module_scope
+                .iter()
+                .filter(|(_, value)| matches!(value.kind(), ValueKind::Function(_)))
+                .map(|(member, value)| {
+                    let value = if hidden.is_empty() {
+                        value.clone()
+                    } else {
+                        attach_module_scope(value.clone(), &hidden)
+                    };
+                    (member.clone(), value)
+                })
+                .collect();
             for member in &published {
                 let Some(value) = self.declare_member(member) else {
                     continue;
+                };
+                let value = match value.kind() {
+                    ValueKind::Function(_) => {
+                        let value = siblings.get(member).cloned().unwrap_or(value);
+                        attach_module_scope(value, &siblings)
+                    }
+                    _ => value,
                 };
                 self.publish_member(name, member, value);
             }
@@ -2651,10 +2696,12 @@ impl Vm {
         // members did not run, so there is nothing to read.
         let mut members = Vec::new();
         if failure.is_none() && self.loop_control.is_none() {
+            let module_scope = self.locals.last().cloned().unwrap_or_default();
             for member in &exported {
                 let Some(value) = self.declare_member(member) else {
                     continue;
                 };
+                let value = attach_module_functions(value, &module_scope);
                 let qualified = qualified_member(name, member);
                 self.publish_member(name, member, value.clone());
                 members.push((member.clone(), qualified, value));
