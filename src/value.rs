@@ -192,6 +192,36 @@ impl CapturedScope {
             map: Arc::new(IndexMap::new()),
         }
     }
+
+    /// A weak handle to this scope's shared bindings, for a cache that must not
+    /// keep the scope alive.
+    pub(crate) fn downgrade(&self) -> WeakCapturedScope {
+        WeakCapturedScope {
+            map: Arc::downgrade(&self.map),
+        }
+    }
+}
+
+/// A [`CapturedScope`] handle that does not keep its bindings alive.
+///
+/// Module runtime scope caches store one of these so a cached expanded view,
+/// whose functions hold the raw module scope strongly, cannot retain the raw
+/// scope after the last program-reachable function using it is gone.
+#[derive(Clone)]
+pub(crate) struct WeakCapturedScope {
+    map: std::sync::Weak<IndexMap<String, Value>>,
+}
+
+impl WeakCapturedScope {
+    /// Rebuilds a scope handle if the bindings it names are still live.
+    pub(crate) fn upgrade(&self) -> Option<CapturedScope> {
+        self.map.upgrade().map(|map| CapturedScope { map })
+    }
+
+    /// Whether the scope this handle names is still alive.
+    pub(crate) fn is_live(&self) -> bool {
+        self.map.strong_count() > 0
+    }
 }
 
 impl Default for CapturedScope {
@@ -614,12 +644,16 @@ const MAX_MODULE_SCOPE_DEPTH: usize = 128;
 /// functions held inside lists, records, and objects.
 ///
 /// A function that already belongs to a nested module keeps its inner scope.
-/// Container cycles are broken with an active-path set and nesting is bounded
-/// by [`MAX_MODULE_SCOPE_DEPTH`], so a cyclic or very deep value cannot recurse
-/// without end.
+/// Container cycles are broken with an active-path set, and each container is
+/// transformed at most once via a memo keyed by its shared handle, so a DAG
+/// with many distinct paths to one subtree is walked in linear time rather
+/// than once per path. Nesting is bounded by [`MAX_MODULE_SCOPE_DEPTH`]: a
+/// container at that depth is left unchanged, so a leaf function more than
+/// `MAX_MODULE_SCOPE_DEPTH` container layers below the root receives no scope.
 pub(crate) fn attach_module_scope(value: Value, scope: &Arc<CapturedScope>) -> Value {
     let mut active = std::collections::HashSet::new();
-    attach_module_scope_in(value, scope, 0, &mut active)
+    let mut visited = std::collections::HashMap::new();
+    attach_module_scope_in(value, scope, 0, &mut active, &mut visited)
 }
 
 fn attach_module_scope_in(
@@ -627,6 +661,7 @@ fn attach_module_scope_in(
     scope: &Arc<CapturedScope>,
     depth: usize,
     active: &mut std::collections::HashSet<usize>,
+    visited: &mut std::collections::HashMap<usize, Value>,
 ) -> Value {
     match value.kind() {
         ValueKind::Function(function) => {
@@ -643,6 +678,9 @@ fn attach_module_scope_in(
                 return value;
             }
             let address = Arc::as_ptr(&value.0) as *const () as usize;
+            if let Some(done) = visited.get(&address) {
+                return done.clone();
+            }
             if !active.insert(address) {
                 return value;
             }
@@ -651,7 +689,8 @@ fn attach_module_scope_in(
                     let mut changed = false;
                     let mut transformed = Vec::with_capacity(items.len());
                     for item in items.iter() {
-                        let next = attach_module_scope_in(item.clone(), scope, depth + 1, active);
+                        let next =
+                            attach_module_scope_in(item.clone(), scope, depth + 1, active, visited);
                         if !next.ptr_eq(item) {
                             changed = true;
                         }
@@ -667,7 +706,13 @@ fn attach_module_scope_in(
                     let mut changed = false;
                     let mut transformed = Fields::new();
                     for (name, field) in fields.iter() {
-                        let next = attach_module_scope_in(field.clone(), scope, depth + 1, active);
+                        let next = attach_module_scope_in(
+                            field.clone(),
+                            scope,
+                            depth + 1,
+                            active,
+                            visited,
+                        );
                         if !next.ptr_eq(field) {
                             changed = true;
                         }
@@ -683,7 +728,13 @@ fn attach_module_scope_in(
                     let mut changed = false;
                     let mut transformed = Fields::new();
                     for (name, field) in object.fields.iter() {
-                        let next = attach_module_scope_in(field.clone(), scope, depth + 1, active);
+                        let next = attach_module_scope_in(
+                            field.clone(),
+                            scope,
+                            depth + 1,
+                            active,
+                            visited,
+                        );
                         if !next.ptr_eq(field) {
                             changed = true;
                         }
@@ -698,7 +749,9 @@ fn attach_module_scope_in(
                 _ => None,
             };
             active.remove(&address);
-            attached.unwrap_or(value)
+            let result = attached.unwrap_or(value);
+            visited.insert(address, result.clone());
+            result
         }
         _ => value,
     }

@@ -1582,3 +1582,287 @@ fn edge_declared_module_property_does_not_shadow_bound_record_on_both_engines() 
         "an ordinary bound record must still win over a same-named module when reading a property"
     );
 }
+
+#[test]
+fn edge_explicit_nothing_shadows_declared_module_property_on_both_engines() {
+    let dir = scratch_dir("explicit-nothing-module-property");
+    let module = "module Bag\n\
+                  \x20   set value to 7\n\
+                  \x20   export all\n\
+                  end\n";
+    let cases = [
+        (
+            "explicit set after import alias",
+            format!("{module}import Bag as B\nset B to nothing\nB.value"),
+        ),
+        (
+            "explicit set before import",
+            format!("{module}set Bag to nothing\nimport Bag as B\nBag.value"),
+        ),
+        (
+            "explicit constant to nothing",
+            format!("{module}constant Bag to nothing\nBag.value"),
+        ),
+        (
+            "local parameter bound to nothing",
+            format!("{module}to read_bag(Bag)\n    give back Bag.value\nend\nread_bag(nothing)"),
+        ),
+    ];
+    for (label, source) in cases {
+        let refused = both_engines(&source, &dir).expect_err(&format!(
+            "{label} must shadow the module property namespace"
+        ));
+        let message = refused.to_string();
+        assert!(
+            message.contains("Cannot access property on non-object"),
+            "{label}: expected a non-object property failure, got {message}"
+        );
+    }
+}
+
+#[test]
+fn edge_import_placeholder_still_resolves_declared_module_property_on_both_engines() {
+    let source = "module Bag\n\
+                  \x20   set value to 7\n\
+                  \x20   export all\n\
+                  end\n\
+                  import Bag as B\n\
+                  B.value + Bag.value";
+    assert_eq!(
+        analyzed_both_engines(source, &scratch_dir("import-placeholder-module-property")),
+        number(14.0),
+        "an unbound import alias placeholder must keep resolving the declared module's properties"
+    );
+}
+
+#[test]
+fn edge_native_declared_module_property_read_falls_back_to_bytecode() {
+    let dir = scratch_dir("native-declared-module-property");
+    let source = "module Bag\n\
+                  \x20   set items to [3, 4]\n\
+                  \x20   to sum()\n\
+                  \x20       give back items[0] + items[1]\n\
+                  \x20   end\n\
+                  \x20   export all\n\
+                  end\n\
+                  import Bag as B\n\
+                  say B.items[0] * 10 + B.sum()\n";
+    let input = dir.join("module_property.rbl");
+    write(&input, source);
+    let artifact = dir.join("module_property.bin");
+    let built = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .current_dir(&dir)
+        .args([
+            "build",
+            "--native",
+            input.to_str().unwrap(),
+            "-o",
+            artifact.to_str().unwrap(),
+        ])
+        .output()
+        .expect("rb should be runnable");
+    let build_stdout = String::from_utf8_lossy(&built.stdout);
+    let build_stderr = String::from_utf8_lossy(&built.stderr);
+    assert!(
+        built.status.success(),
+        "rb build --native failed: {build_stderr}"
+    );
+    assert!(
+        build_stdout.contains("Format: native-executable"),
+        "missing native execution metadata:\n{build_stdout}"
+    );
+    assert!(
+        build_stdout.contains("Codegen: bytecode-fallback"),
+        "a module-namespace property receiver must fall back to the bytecode VM instead of lowering as an ordinary variable load:\n{build_stdout}"
+    );
+
+    let reference = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .current_dir(&dir)
+        .args(["run", input.to_str().unwrap()])
+        .output()
+        .expect("rb should be runnable");
+    assert!(
+        reference.status.success(),
+        "rb run failed: {}",
+        String::from_utf8_lossy(&reference.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&reference.stdout), "37\n");
+
+    let mut attempts = 0;
+    let ran = loop {
+        match Command::new(&artifact).current_dir(&dir).output() {
+            Ok(output) => break output,
+            Err(error) if error.raw_os_error() == Some(26) && attempts < 19 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(error) => panic!("built native executable should run: {error}"),
+        }
+    };
+    assert!(
+        ran.status.success(),
+        "built executable failed: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&reference.stdout),
+        "the bytecode-fallback artifact must print the same module property answer as rb run"
+    );
+    assert_eq!(ran.status.code(), reference.status.code());
+}
+
+fn stage2_bytes(name: &str, source: &str) -> Result<Vec<u8>, String> {
+    let dir = scratch_dir(&format!("stage2-{name}"));
+    let input = dir.join(format!("{name}.rb"));
+    let output = dir.join(format!("{name}.rbc"));
+    fs::write(&input, source).expect("stage2 source should be writable");
+    let compiler = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rb");
+    let run = Command::new(env!("CARGO_BIN_EXE_rb"))
+        .arg("run")
+        .arg(&compiler)
+        .arg(&input)
+        .arg(&output)
+        .output()
+        .expect("the rb binary should run");
+    if !run.status.success() {
+        return Err(String::from_utf8_lossy(&run.stderr).into_owned());
+    }
+    fs::read(&output).map_err(|error| format!("stage2 wrote no readable output: {error}"))
+}
+
+fn stage1_bytes(source: &str) -> Result<Vec<u8>, String> {
+    let tokens = redblue::lexer::Lexer::tokenize(source).map_err(|e| e.to_string())?;
+    let ast = redblue::parser::parse(tokens).map_err(|e| e.to_string())?;
+    let chunk = redblue::bytecode::compile_program(&ast).map_err(|e| e.to_string())?;
+    Ok(chunk.encode())
+}
+
+#[test]
+fn edge_stage2_agrees_on_variable_receiver_property_read() {
+    let source = "object Shape\n\
+                  \x20   has label default \"shape\"\n\
+                  \x20   to can describe()\n\
+                  \x20       give back this.label\n\
+                  \x20   end\n\
+                  end\n\
+                  to show(Shape)\n\
+                  \x20   set alias to Shape\n\
+                  \x20   give back Shape.describe()\n\
+                  end\n\
+                  say show({ label: \"parameter\" })\n";
+    let expected = stage1_bytes(source).expect("stage 1 should compile the property-read program");
+    let actual = stage2_bytes("property_receiver", source).expect("stage 2 should compile it");
+    assert!(!expected.is_empty(), "stage 1 must emit bytes");
+    assert_eq!(
+        actual, expected,
+        "stage 2 must emit the same flagged LOAD for a variable property receiver as stage 1"
+    );
+}
+
+#[test]
+fn edge_stage2_agrees_on_nested_property_and_member_read_chain() {
+    let source = "module Bag\n\
+                  \x20   set items to [3, 4]\n\
+                  \x20   export all\n\
+                  end\n\
+                  set holder to { inside: { value: 7 } }\n\
+                  say holder.inside.value + Bag.items[0]\n";
+    let expected =
+        stage1_bytes(source).expect("stage 1 should compile the nested property program");
+    let actual = stage2_bytes("property_nested", source).expect("stage 2 should compile it");
+    assert!(!expected.is_empty(), "stage 1 must emit bytes");
+    assert_eq!(
+        actual, expected,
+        "stage 2 must agree with stage 1 on chained and indexed property receivers"
+    );
+}
+
+#[test]
+fn edge_stage2_refuses_malformed_property_read_with_a_clean_error() {
+    let result = stage2_bytes(
+        "property_malformed",
+        "set holder to { value: 1 }\nholder.\n",
+    );
+    assert!(
+        result.is_err(),
+        "stage 2 must refuse a property read with no property name instead of emitting bytes"
+    );
+}
+
+#[test]
+fn edge_exported_shared_dag_attaches_module_scope_without_exponential_walk() {
+    let source = "module Dag\n\
+                  \x20   to leaf(n)\n\
+                  \x20       give back n + OFFSET\n\
+                  \x20   end\n\
+                  \x20   set OFFSET to 100\n\
+                  \x20   set shared to leaf\n\
+                  \x20   repeat 30 times\n\
+                  \x20       set shared to [shared, shared]\n\
+                  \x20   end\n\
+                  \x20   export shared\n\
+                  end\n\
+                  set extracted to Dag.shared\n\
+                  repeat 30 times\n\
+                  \x20   set extracted to extracted[0]\n\
+                  end\n\
+                  extracted(4)";
+    assert_eq!(
+        both_engines(source, &scratch_dir("exported-shared-dag"))
+            .expect("exporting a shared [x, x] DAG must finish and keep the leaf module scope"),
+        number(104.0),
+        "a shared DAG export must be visited once per node and its leaf helper must reach OFFSET"
+    );
+}
+
+fn depth_module_source(depth: usize) -> String {
+    format!(
+        "module Depth\n\
+         \x20   to helper(n)\n\
+         \x20       give back later(n) + OFFSET\n\
+         \x20   end\n\
+         \x20   to later(n)\n\
+         \x20       give back n + 1\n\
+         \x20   end\n\
+         \x20   set OFFSET to 100\n\
+         \x20   set nested to helper\n\
+         \x20   repeat {depth} times\n\
+         \x20       set nested to [nested]\n\
+         \x20   end\n\
+         \x20   export nested\n\
+         end\n\
+         set extracted to Depth.nested\n\
+         repeat {depth} times\n\
+         \x20   set extracted to extracted[0]\n\
+         end\n\
+         extracted(4)\n"
+    )
+}
+
+#[test]
+fn edge_module_scope_depth_boundary_is_128_containers_on_both_engines() {
+    for depth in [127usize, 128] {
+        assert_eq!(
+            both_engines(
+                &depth_module_source(depth),
+                &scratch_dir(&format!("scope-depth-{depth}"))
+            )
+            .unwrap_or_else(|error| panic!("depth {depth} should keep module scope: {error}")),
+            number(105.0),
+            "a helper at container depth {depth} must still receive the module scope"
+        );
+    }
+
+    let too_deep = depth_module_source(129);
+    let result = both_engines(&too_deep, &scratch_dir("scope-depth-129"));
+    match result {
+        Err(Error::Runtime(message, _)) => assert!(
+            message.contains("later"),
+            "a helper at depth 129 is left without module scope and must fail on its sibling lookup, got: {message}"
+        ),
+        other => panic!(
+            "a helper at container depth 129 must be left unchanged and fail its sibling lookup, got {other:?}"
+        ),
+    }
+}

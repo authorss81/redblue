@@ -18,7 +18,7 @@ use crate::testing::coverage::Coverage;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
     reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Value, ValueKind,
-    ValueKindOption, THIS_TYPE_NAME,
+    ValueKindOption, WeakCapturedScope, THIS_TYPE_NAME,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -618,6 +618,12 @@ pub struct CallContext {
     /// points at, so the alias is a name for the module rather than a second
     /// copy of it.
     pub(crate) module_aliases: HashMap<String, String>,
+    /// Names a program assignment explicitly bound to `nothing` at global
+    /// scope. An import installs a module name as `nothing` as a placeholder,
+    /// but an explicit `set Module to nothing` shadows that placeholder, so a
+    /// module property read on the name behaves as a read on `nothing` instead
+    /// of resolving the module namespace.
+    pub(crate) explicit_nothing_bindings: HashSet<String>,
     /// Every `module` declaration that has run, by module name.
     ///
     /// An entry is what a second declaration of the same name is refused
@@ -652,6 +658,10 @@ enum ImportUndo {
     Global {
         name: String,
         previous: Option<Value>,
+    },
+    ExplicitNothing {
+        name: String,
+        was_explicit: bool,
     },
     Constant {
         name: String,
@@ -695,17 +705,19 @@ pub struct Vm {
     /// innermost scope, and a function value that closed over scopes pushes
     /// them above its caller's frames — see [`Vm::call_user_function`].
     locals: Vec<CapturedScope>,
-    /// Expanded module runtime scopes, keyed by the raw module scope address and
-    /// holding a weak handle to the scope that produced each entry.
+    /// Expanded module runtime views, keyed by the raw module scope address and
+    /// holding weak handles to both the raw scope and the expanded view.
     ///
-    /// The map holds raw module functions so it cannot form a reference cycle;
-    /// expanding it attaches the scope to each sibling function. That expansion
-    /// is the same for every call to a function in the module, so it is built
-    /// once per run and reused instead of rebuilding a fresh scope on every
-    /// call. The weak handle proves a cache hit still belongs to the live scope
-    /// at that address, so a freed scope whose address was reused cannot serve
-    /// a stale expansion; the map is cleared at each run boundary.
-    module_runtime_scopes: HashMap<usize, (std::sync::Weak<CapturedScope>, CapturedScope)>,
+    /// The raw scope holds raw module functions so it cannot form a reference
+    /// cycle; expanding it attaches the scope to each sibling function, so the
+    /// expanded view holds the raw scope strongly. Keeping the cached view
+    /// weakly means the cache itself cannot pin the raw scope after the last
+    /// program-reachable function using it is gone, and dead entries are pruned
+    /// on the next miss. The raw weak handle proves a cache hit still belongs
+    /// to the live scope at that address, so a freed scope whose address was
+    /// reused cannot serve a stale expansion; the map is cleared at each run
+    /// boundary.
+    module_runtime_scopes: HashMap<usize, (std::sync::Weak<CapturedScope>, WeakCapturedScope)>,
     /// The lines `say` has produced, printed when the program finishes — see
     /// [`Vm::run`]. Bounded by [`Vm::output_bytes`] and [`Vm::output_full`];
     /// see [`Vm::charge_output`].
@@ -1385,7 +1397,7 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
                 Ok(())
             }
         } else if published {
-            self.vm.bind_module_name(name, value)
+            self.vm.bind_module_value(name, value)
         } else {
             self.refuse_private_constant(name, false)?;
             self.vm.bind_module_local(name, value);
@@ -2555,8 +2567,18 @@ impl Vm {
     /// an ordinary value. `None` means the receiver is not a module namespace and
     /// the property read should proceed as a normal value read.
     fn module_member_property(&self, receiver: &str, member: &str) -> Option<Result<Value>> {
-        if let Some(value) = self.get_var(receiver) {
-            if !matches!(value.kind(), ValueKind::Nothing) {
+        if self
+            .locals
+            .iter()
+            .rev()
+            .any(|scope| scope.contains_key(receiver))
+        {
+            return None;
+        }
+        if let Some(value) = self.globals.get(receiver) {
+            let placeholder = matches!(value.kind(), ValueKind::Nothing)
+                && !self.context.explicit_nothing_bindings.contains(receiver);
+            if !placeholder {
                 return None;
             }
         }
@@ -2936,9 +2958,17 @@ impl Vm {
     pub(crate) fn set_global_binding(&mut self, name: &str, value: Option<Value>) {
         match value {
             Some(value) => {
+                if matches!(value.kind(), ValueKind::Nothing) {
+                    self.context
+                        .explicit_nothing_bindings
+                        .insert(name.to_string());
+                } else {
+                    self.context.explicit_nothing_bindings.remove(name);
+                }
                 crate::value::note_released_optional(self.globals.insert(name.to_string(), value));
             }
             None => {
+                self.context.explicit_nothing_bindings.remove(name);
                 crate::value::note_released_optional(self.globals.remove(name));
             }
         }
@@ -3052,6 +3082,13 @@ impl Vm {
                         self.globals.remove(&name);
                     }
                 },
+                ImportUndo::ExplicitNothing { name, was_explicit } => {
+                    if was_explicit {
+                        self.context.explicit_nothing_bindings.insert(name);
+                    } else {
+                        self.context.explicit_nothing_bindings.remove(&name);
+                    }
+                }
                 ImportUndo::Constant { name, was_bound } => {
                     if was_bound {
                         self.constants.insert(name);
@@ -3203,8 +3240,32 @@ impl Vm {
         if let Some(writes) = self.frame_writes.last_mut() {
             writes.insert(name.to_string());
         }
+        self.note_explicit_global_value(name, &value);
         self.set_global(name.to_string(), value);
         Ok(())
+    }
+
+    /// Tracks whether a global write put an explicit `nothing` there, recording
+    /// the previous mark so a failed import restores it.
+    fn note_explicit_global_value(&mut self, name: &str, value: &Value) {
+        let explicit = matches!(value.kind(), ValueKind::Nothing);
+        let was_explicit = self.context.explicit_nothing_bindings.contains(name);
+        if explicit == was_explicit {
+            return;
+        }
+        if !self.import_marks.is_empty() {
+            self.import_undo_log.push(ImportUndo::ExplicitNothing {
+                name: name.to_string(),
+                was_explicit,
+            });
+        }
+        if explicit {
+            self.context
+                .explicit_nothing_bindings
+                .insert(name.to_string());
+        } else {
+            self.context.explicit_nothing_bindings.remove(name);
+        }
     }
 
     /// The refusal [`Vm::bind_constant`] gives, split out so a module loader can
@@ -3278,6 +3339,22 @@ impl Vm {
         self.set_global(name.to_string(), value);
     }
 
+    /// Binds a variable a module file publishes into the importing program's
+    /// globals. Unlike an import placeholder, this is a real module value, so
+    /// an exported `nothing` must count as an explicit binding.
+    fn bind_module_value(&mut self, name: &str, value: Value) -> Result<()> {
+        self.refuse_constant_rebind(name)?;
+        self.bind_module_value_checked(name, value);
+        Ok(())
+    }
+
+    /// The checked counterpart of [`Vm::bind_module_value`], for a loader that
+    /// already validated all of the statement's targets.
+    fn bind_module_value_checked(&mut self, name: &str, value: Value) {
+        self.note_explicit_global_value(name, &value);
+        self.set_global(name.to_string(), value);
+    }
+
     fn set_var(&mut self, name: &str, value: Value) -> Result<()> {
         for scope in self.locals.iter_mut().rev() {
             if scope.contains_key(name) {
@@ -3307,6 +3384,7 @@ impl Vm {
         if let Some(writes) = self.frame_writes.last_mut() {
             writes.insert(name.to_string());
         }
+        self.note_explicit_global_value(name, &value);
         self.set_global(name.to_string(), value);
         Ok(())
     }
@@ -6904,18 +6982,29 @@ impl Vm {
         }
     }
 
-    /// The expanded runtime view of a module's scope, built once per module
-    /// and reused on every call into that module.
+    /// The expanded runtime view of a module's scope, reused while a live view
+    /// of the same raw scope is already held on the call stack.
     fn module_runtime_scope(&mut self, scope: &Arc<CapturedScope>) -> CapturedScope {
         let key = Arc::as_ptr(scope) as *const () as usize;
-        if let Some((weak, cached)) = self.module_runtime_scopes.get(&key) {
-            if weak.upgrade().is_some_and(|held| Arc::ptr_eq(&held, scope)) {
-                return cached.clone();
-            }
+        let hit = self
+            .module_runtime_scopes
+            .get(&key)
+            .and_then(|(weak_raw, weak_expanded)| {
+                weak_raw
+                    .upgrade()
+                    .filter(|held| Arc::ptr_eq(held, scope))
+                    .and_then(|_| weak_expanded.upgrade())
+            });
+        if let Some(expanded) = hit {
+            return expanded;
         }
+        self.module_runtime_scopes
+            .retain(|_, (weak_raw, weak_expanded)| {
+                weak_raw.strong_count() > 0 && weak_expanded.is_live()
+            });
         let expanded = crate::value::module_runtime_scope(scope);
         self.module_runtime_scopes
-            .insert(key, (Arc::downgrade(scope), expanded.clone()));
+            .insert(key, (Arc::downgrade(scope), expanded.downgrade()));
         expanded
     }
 
@@ -7907,6 +7996,56 @@ end
             parallel.steps, sequential.steps,
             "both merge paths must charge the same steps through the cancelled item"
         );
+    }
+
+    #[test]
+    fn edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope() {
+        let mut vm = Vm::new();
+        let mut scope = CapturedScope::new();
+        let sibling = FunctionValue::new(
+            "sibling".to_string(),
+            Vec::new(),
+            FunctionBody::Statements(Arc::new(Vec::new())),
+            Arc::new(Vec::new()),
+        );
+        scope.insert("sibling".to_string(), Value::Function(Box::new(sibling)));
+        let raw = Arc::new(scope);
+        let weak_raw = Arc::downgrade(&raw);
+
+        let expanded = vm.module_runtime_scope(&raw);
+        assert_eq!(
+            vm.module_runtime_scopes.len(),
+            1,
+            "expanding a module scope should populate the cache"
+        );
+        match expanded
+            .get("sibling")
+            .expect("the expanded scope should hold the module function")
+            .kind()
+        {
+            ValueKind::Function(function) => assert!(
+                function
+                    .module_scope()
+                    .is_some_and(|scope| Arc::ptr_eq(scope, &raw)),
+                "the expanded sibling should carry the raw module scope"
+            ),
+            other => panic!("expected a function sibling, got {other:?}"),
+        }
+        drop(expanded);
+        drop(raw);
+        assert!(
+            weak_raw.upgrade().is_none(),
+            "the module runtime scope cache must not keep the raw module scope alive through a cached expanded view"
+        );
+
+        let fresh = Arc::new(CapturedScope::new());
+        let fresh_expanded = vm.module_runtime_scope(&fresh);
+        assert_eq!(
+            vm.module_runtime_scopes.len(),
+            1,
+            "a cache miss must prune dead entries instead of retaining them"
+        );
+        drop(fresh_expanded);
     }
 
     #[test]

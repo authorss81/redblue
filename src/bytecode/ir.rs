@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::bytecode::format::{loop_sites, Block, Constant, Instruction, LoopSite};
-use crate::bytecode::opcode::{Opcode, SET_PROPERTY_RECEIVER_LOAD};
+use crate::bytecode::opcode::{Opcode, MODULE_PROPERTY_RECEIVER_LOAD, SET_PROPERTY_RECEIVER_LOAD};
 
 /// The index of a basic block inside an [`IrFunction`].
 pub type BlockId = u32;
@@ -739,6 +739,13 @@ fn validate_instructions(
     for (offset, instruction) in code.iter().enumerate() {
         let offset = offset as u32;
         let opcode = instruction.opcode;
+        // The native/JIT/portable tiers do not model a module-namespace property
+        // receiver: their `Load` lowering has no `MODULE_PROPERTY_RECEIVER_LOAD`
+        // path and would read an unbound module name as an ordinary variable.
+        // Refuse it here so those tiers fall back to the bytecode VM instead.
+        if opcode == Opcode::Load && instruction.aux == MODULE_PROPERTY_RECEIVER_LOAD {
+            return Err(LowerError::UnsupportedOpcode { offset, opcode });
+        }
         let supported = matches!(
             opcode,
             Opcode::Nop

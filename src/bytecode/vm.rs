@@ -68,7 +68,7 @@ use crate::stdlib;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
     reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, SmallList, Value,
-    ValueKind, ValueKindOption,
+    ValueKind, ValueKindOption, WeakCapturedScope,
 };
 
 /// The block at `path` of `chunk`, or `None` when a name a file wrote points past
@@ -935,6 +935,7 @@ struct PendingStore {
     target: StoreTarget,
     name: String,
     previous: Option<Value>,
+    previous_explicit_nothing: bool,
 }
 
 /// One table write an `import` made, with what the table held before it.
@@ -945,6 +946,10 @@ enum ImportUndo {
     Global {
         name: String,
         previous: Option<Value>,
+    },
+    ExplicitNothing {
+        name: String,
+        was_explicit: bool,
     },
     Constant {
         name: String,
@@ -1065,17 +1070,19 @@ pub struct BytecodeVm {
     /// innermost scope, and a closure pushes the scopes it captured above its
     /// caller's frames — see [`BytecodeVm::call_function`].
     locals: Vec<CapturedScope>,
-    /// Expanded module runtime scopes, keyed by the raw module scope address and
-    /// holding a weak handle to the scope that produced each entry.
+    /// Expanded module runtime views, keyed by the raw module scope address and
+    /// holding weak handles to both the raw scope and the expanded view.
     ///
-    /// The map holds raw module functions so it cannot form a reference cycle;
-    /// expanding it attaches the scope to each sibling function. That expansion
-    /// is the same for every call to a function in the module, so it is built
-    /// once per run and reused instead of rebuilding a fresh scope on every
-    /// call. The weak handle proves a cache hit still belongs to the live scope
-    /// at that address, so a freed scope whose address was reused cannot serve
-    /// a stale expansion; the map is cleared at each run boundary.
-    module_runtime_scopes: HashMap<usize, (std::sync::Weak<CapturedScope>, CapturedScope)>,
+    /// The raw scope holds raw module functions so it cannot form a reference
+    /// cycle; expanding it attaches the scope to each sibling function, so the
+    /// expanded view holds the raw scope strongly. Keeping the cached view
+    /// weakly means the cache itself cannot pin the raw scope after the last
+    /// program-reachable function using it is gone, and dead entries are pruned
+    /// on the next miss. The raw weak handle proves a cache hit still belongs
+    /// to the live scope at that address, so a freed scope whose address was
+    /// reused cannot serve a stale expansion; the map is cleared at each run
+    /// boundary.
+    module_runtime_scopes: HashMap<usize, (std::sync::Weak<CapturedScope>, WeakCapturedScope)>,
     /// The lines `say` has produced. Printed when the program finishes, which is
     /// where the tree-walking VM prints them too, so a program that mixes `say`
     /// and `print` writes its lines in the same order either way.
@@ -1125,6 +1132,16 @@ pub struct BytecodeVm {
     /// `X_member`, not `Y_member`. The tree-walking VM keeps the same table; see
     /// [`crate::interpreter::Vm`]'s `module_aliases`.
     module_aliases: HashMap<String, String>,
+    /// Names a program assignment explicitly bound to `nothing` at global
+    /// scope. An import installs a module name as `nothing` as a placeholder,
+    /// but an explicit `set Module to nothing` shadows that placeholder, so a
+    /// module property read on the name behaves as a read on `nothing` instead
+    /// of resolving the module namespace.
+    explicit_nothing_bindings: HashSet<String>,
+    /// The alias an `IMPORT` is about to bind through the following `STORE`, so
+    /// that import placeholder binding is not mistaken for an explicit `set` to
+    /// `nothing`.
+    pending_import_placeholder: Option<String>,
     /// Every `module` declaration that has run, by module name.
     ///
     /// An entry is what a second declaration of the same name is refused
@@ -1382,6 +1399,7 @@ struct FiberSnapshot {
     constants: HashSet<String>,
     modules: HashMap<String, Arc<Program>>,
     module_aliases: HashMap<String, String>,
+    explicit_nothing_bindings: HashSet<String>,
     declared_modules: HashMap<String, DeclaredModule>,
     published_members: HashSet<String>,
     objects: HashMap<String, ObjectType>,
@@ -1578,6 +1596,8 @@ impl BytecodeVm {
             objects: HashMap::new(),
             modules: HashMap::new(),
             module_aliases: HashMap::new(),
+            explicit_nothing_bindings: HashSet::new(),
+            pending_import_placeholder: None,
             declared_modules: HashMap::new(),
             module_depth: 0,
             importing: Vec::new(),
@@ -1874,6 +1894,7 @@ impl BytecodeVm {
         CallContext {
             modules: self.modules.clone(),
             module_aliases: self.module_aliases.clone(),
+            explicit_nothing_bindings: self.explicit_nothing_bindings.clone(),
             declared_modules: self.declared_modules.clone(),
             qualified_members: self.published_members.clone(),
             objects: self
@@ -1899,6 +1920,7 @@ impl BytecodeVm {
     pub(crate) fn observe_context(&mut self, context: &CallContext) {
         self.modules = context.modules.clone();
         self.module_aliases = context.module_aliases.clone();
+        self.explicit_nothing_bindings = context.explicit_nothing_bindings.clone();
         self.declared_modules = context.declared_modules.clone();
         self.published_members = context.qualified_members.clone();
         self.objects = context
@@ -1947,6 +1969,7 @@ impl BytecodeVm {
         // run used may be gone by now. Nothing learnt from another program is
         // valid here, so the caches start empty and the counters with them.
         self.module_runtime_scopes.clear();
+        self.pending_import_placeholder = None;
         self.property_caches.fill(None);
         self.sra_plans.clear();
         self.osr_blocks.clear();
@@ -2587,6 +2610,13 @@ impl BytecodeVm {
                         self.globals.remove(&name);
                     }
                 },
+                ImportUndo::ExplicitNothing { name, was_explicit } => {
+                    if was_explicit {
+                        self.explicit_nothing_bindings.insert(name);
+                    } else {
+                        self.explicit_nothing_bindings.remove(&name);
+                    }
+                }
                 ImportUndo::Constant { name, was_bound } => {
                     if was_bound {
                         self.constants.insert(name);
@@ -2862,7 +2892,40 @@ impl BytecodeVm {
             }
             return;
         }
+        self.note_explicit_global_value(name, &value);
         self.set_global(name.to_string(), value);
+    }
+
+    /// Tracks whether a global write that reached the program's own bindings
+    /// put an explicit `nothing` there (as opposed to an import placeholder).
+    fn note_explicit_global_value(&mut self, name: &str, value: &Value) {
+        let explicit = matches!(value.kind(), ValueKind::Nothing);
+        let was_explicit = self.explicit_nothing_bindings.contains(name);
+        if explicit == was_explicit {
+            return;
+        }
+        if !self.import_marks.is_empty() {
+            self.import_undo_log.push(ImportUndo::ExplicitNothing {
+                name: name.to_string(),
+                was_explicit,
+            });
+        }
+        if explicit {
+            self.explicit_nothing_bindings.insert(name.to_string());
+        } else {
+            self.explicit_nothing_bindings.remove(name);
+        }
+    }
+
+    /// Clears the explicit-`nothing` mark for `name`, recording the change for
+    /// an import rollback if one is in progress.
+    fn clear_explicit_nothing(&mut self, name: &str) {
+        if self.explicit_nothing_bindings.remove(name) && !self.import_marks.is_empty() {
+            self.import_undo_log.push(ImportUndo::ExplicitNothing {
+                name: name.to_string(),
+                was_explicit: true,
+            });
+        }
     }
 
     /// Binds `name` as a constant, refusing a second declaration of a name that
@@ -2879,6 +2942,7 @@ impl BytecodeVm {
             ));
         }
         self.set_constant(name.to_string());
+        self.note_explicit_global_value(name, &value);
         self.set_global(name.to_string(), value);
         Ok(())
     }
@@ -3358,24 +3422,40 @@ impl BytecodeVm {
         }
     }
 
+    /// Whether `name` resolves to a module namespace rather than an ordinary
+    /// value for a `Module.member` property receiver. A local binding always
+    /// shadows the module; a global `nothing` is a module placeholder only when
+    /// it was installed by an import rather than by an explicit `set` or
+    /// `constant` assigning `nothing`.
+    fn is_module_placeholder_receiver(&self, name: &str) -> bool {
+        if self
+            .locals
+            .iter()
+            .rev()
+            .any(|scope| scope.contains_key(name))
+        {
+            return false;
+        }
+        match self.globals.get(name) {
+            None => true,
+            Some(value) => {
+                matches!(value.kind(), ValueKind::Nothing)
+                    && !self.explicit_nothing_bindings.contains(name)
+            }
+        }
+    }
+
     fn load_variable(&mut self, name: &str, frame: usize, aux: u32) -> Result<()> {
-        if aux == MODULE_PROPERTY_RECEIVER_LOAD {
-            let bound = self.get_var(name);
-            let module_placeholder = match bound.as_ref() {
-                None => true,
-                Some(value) => matches!(value.kind(), ValueKind::Nothing),
-            };
-            if module_placeholder {
-                let module = self
-                    .module_aliases
-                    .get(name)
-                    .cloned()
-                    .unwrap_or_else(|| name.to_string());
-                if self.is_declared_module(&module) {
-                    self.push(module_namespace_value(&module));
-                    self.advance(frame);
-                    return Ok(());
-                }
+        if aux == MODULE_PROPERTY_RECEIVER_LOAD && self.is_module_placeholder_receiver(name) {
+            let module = self
+                .module_aliases
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| name.to_string());
+            if self.is_declared_module(&module) {
+                self.push(module_namespace_value(&module));
+                self.advance(frame);
+                return Ok(());
             }
         }
         let set_property_receiver = aux == SET_PROPERTY_RECEIVER_LOAD;
@@ -3670,7 +3750,10 @@ impl BytecodeVm {
     /// Writes a materialised record back to the binding target resolved for it.
     fn write_sra_record(&mut self, target: StoreTarget, name: &str, record: Value) {
         match target {
-            StoreTarget::Global => self.set_global(name.to_string(), record),
+            StoreTarget::Global => {
+                self.note_explicit_global_value(name, &record);
+                self.set_global(name.to_string(), record);
+            }
             StoreTarget::Local(index) => {
                 if let Some(scope) = self.locals.get_mut(index) {
                     crate::value::note_released_optional(scope.insert(name.to_string(), record));
@@ -3687,6 +3770,7 @@ impl BytecodeVm {
         // keeps the bindings it wrote.
         if opcode != Opcode::Store {
             self.pending_stores.clear();
+            self.pending_import_placeholder = None;
         }
         if let Some(action) = self.sra_action(frame) {
             return self.execute_sra(action, instruction, frame);
@@ -4835,16 +4919,25 @@ impl BytecodeVm {
     fn rollback_pending_stores(&mut self) {
         while let Some(pending) = self.pending_stores.pop() {
             match pending.target {
-                StoreTarget::Global => match pending.previous {
-                    Some(value) => {
-                        crate::value::note_released_optional(
-                            self.globals.insert(pending.name, value),
-                        );
+                StoreTarget::Global => {
+                    match pending.previous {
+                        Some(value) => {
+                            crate::value::note_released_optional(
+                                self.globals.insert(pending.name.clone(), value),
+                            );
+                        }
+                        None => {
+                            crate::value::note_released_optional(
+                                self.globals.remove(&pending.name),
+                            );
+                        }
                     }
-                    None => {
-                        crate::value::note_released_optional(self.globals.remove(&pending.name));
+                    if pending.previous_explicit_nothing {
+                        self.explicit_nothing_bindings.insert(pending.name);
+                    } else {
+                        self.explicit_nothing_bindings.remove(&pending.name);
                     }
-                },
+                }
                 StoreTarget::Local(index) => {
                     let Some(scope) = self.locals.get_mut(index) else {
                         continue;
@@ -4908,12 +5001,20 @@ impl BytecodeVm {
             self.refuse_constant_rebind(name)?;
         }
         let previous = self.binding_at(&target, name);
+        let previous_explicit_nothing = self.explicit_nothing_bindings.contains(name);
         let value = self.pop()?;
+        let pending_import_placeholder = self.pending_import_placeholder.take();
+        let is_import_placeholder = pending_import_placeholder.as_deref() == Some(name)
+            && matches!(value.kind(), ValueKind::Nothing);
         self.bind(frame, name, value);
+        if is_import_placeholder {
+            self.clear_explicit_nothing(name);
+        }
         self.pending_stores.push(PendingStore {
             target,
             name: name.to_string(),
             previous,
+            previous_explicit_nothing,
         });
         self.advance(frame);
         Ok(())
@@ -4950,6 +5051,7 @@ impl BytecodeVm {
         // A loop variable is not part of a multiple assignment's run, even if a
         // malformed file placed it next to one.
         self.pending_stores.clear();
+        self.pending_import_placeholder = None;
         let index = self.loop_entry(frame, site);
         // The value for this turn is taken before the turn is charged, so a loop
         // that has run out does not spend an iteration on the fact.
@@ -5016,6 +5118,7 @@ impl BytecodeVm {
                     return;
                 }
             }
+            self.note_explicit_global_value(name, &value);
             self.set_global(name.to_string(), value);
         } else {
             self.set_var(name, value);
@@ -7024,6 +7127,7 @@ impl BytecodeVm {
         vm.constants = self.constants.clone();
         vm.modules = self.modules.clone();
         vm.module_aliases = self.module_aliases.clone();
+        vm.explicit_nothing_bindings = self.explicit_nothing_bindings.clone();
         vm.declared_modules = self.declared_modules.clone();
         vm.published_members = self.published_members.clone();
         vm.objects = self.objects.clone();
@@ -7073,6 +7177,7 @@ impl BytecodeVm {
             constants: self.constants.clone(),
             modules: self.modules.clone(),
             module_aliases: self.module_aliases.clone(),
+            explicit_nothing_bindings: self.explicit_nothing_bindings.clone(),
             declared_modules: self.declared_modules.clone(),
             published_members: self.published_members.clone(),
             objects: self.objects.clone(),
@@ -7089,6 +7194,7 @@ impl BytecodeVm {
             constants: self.constants.clone(),
             modules: self.modules.clone(),
             module_aliases: self.module_aliases.clone(),
+            explicit_nothing_bindings: self.explicit_nothing_bindings.clone(),
             declared_modules: self.declared_modules.clone(),
             published_members: self.published_members.clone(),
             objects: self.objects.clone(),
@@ -7103,6 +7209,7 @@ impl BytecodeVm {
         self.constants = snapshot.constants;
         self.modules = snapshot.modules;
         self.module_aliases = snapshot.module_aliases;
+        self.explicit_nothing_bindings = snapshot.explicit_nothing_bindings;
         self.declared_modules = snapshot.declared_modules;
         self.published_members = snapshot.published_members;
         self.objects = snapshot.objects;
@@ -7126,6 +7233,7 @@ impl BytecodeVm {
             constants,
             modules,
             module_aliases,
+            explicit_nothing_bindings,
             declared_modules,
             published_members,
             objects,
@@ -7145,6 +7253,7 @@ impl BytecodeVm {
         self.constants = constants;
         self.modules = modules;
         self.module_aliases = module_aliases;
+        self.explicit_nothing_bindings = explicit_nothing_bindings;
         self.declared_modules = declared_modules;
         self.published_members = published_members;
         self.objects = objects;
@@ -8307,18 +8416,29 @@ impl BytecodeVm {
         self.call_function(called_as, function, args, this)
     }
 
-    /// The expanded runtime view of a module's scope, built once per module
-    /// and reused on every call into that module.
+    /// The expanded runtime view of a module's scope, reused while a live view
+    /// of the same raw scope is already held on the call stack.
     fn module_runtime_scope(&mut self, scope: &Arc<CapturedScope>) -> CapturedScope {
         let key = Arc::as_ptr(scope) as *const () as usize;
-        if let Some((weak, cached)) = self.module_runtime_scopes.get(&key) {
-            if weak.upgrade().is_some_and(|held| Arc::ptr_eq(&held, scope)) {
-                return cached.clone();
-            }
+        let hit = self
+            .module_runtime_scopes
+            .get(&key)
+            .and_then(|(weak_raw, weak_expanded)| {
+                weak_raw
+                    .upgrade()
+                    .filter(|held| Arc::ptr_eq(held, scope))
+                    .and_then(|_| weak_expanded.upgrade())
+            });
+        if let Some(expanded) = hit {
+            return expanded;
         }
+        self.module_runtime_scopes
+            .retain(|_, (weak_raw, weak_expanded)| {
+                weak_raw.strong_count() > 0 && weak_expanded.is_live()
+            });
         let expanded = crate::value::module_runtime_scope(scope);
         self.module_runtime_scopes
-            .insert(key, (Arc::downgrade(scope), expanded.clone()));
+            .insert(key, (Arc::downgrade(scope), expanded.downgrade()));
         expanded
     }
 
@@ -9267,12 +9387,12 @@ impl BytecodeVm {
                 // A variable the export list leaves out stays inside the
                 // module: its value is captured for the module's functions and
                 // whatever the importer held under that name is put back.
-                let mut private_variables: Vec<(String, Option<Value>, bool)> = Vec::new();
+                let mut private_variables: Vec<(String, Option<Value>, bool, bool)> = Vec::new();
                 for member in parser::module_variable_names(parser::module_body(&program)) {
                     if published.iter().any(|exported| exported == &member)
                         || private_variables
                             .iter()
-                            .any(|(saved, _, _)| saved == &member)
+                            .any(|(saved, _, _, _)| saved == &member)
                     {
                         continue;
                     }
@@ -9280,6 +9400,7 @@ impl BytecodeVm {
                         member.clone(),
                         self.globals.get(&member).cloned(),
                         self.constants.contains(&member),
+                        self.explicit_nothing_bindings.contains(&member),
                     ));
                 }
                 // Read before the module runs, because the module's own `STORE`
@@ -9306,9 +9427,10 @@ impl BytecodeVm {
                 // A hidden variable is the module's own: remove any importer
                 // binding (and constant) of that name while the module runs so
                 // it cannot see or collide with it, then put it back after.
-                for (member, _, was_constant) in &private_variables {
+                for (member, _, was_constant, _) in &private_variables {
                     self.record_global(member);
                     crate::value::note_released_optional(self.globals.remove(member));
+                    self.clear_explicit_nothing(member);
                     if *was_constant {
                         self.record_constant(member);
                         self.constants.remove(member);
@@ -9343,7 +9465,7 @@ impl BytecodeVm {
                 self.handlers = handlers_before;
                 self.commit_import();
                 let mut hidden = CapturedScope::new();
-                for (member, previous, was_constant) in private_variables {
+                for (member, previous, was_constant, was_explicit) in private_variables {
                     if let Some(value) = self.globals.get(&member).cloned() {
                         hidden.insert(member.clone(), value);
                     }
@@ -9356,6 +9478,11 @@ impl BytecodeVm {
                         None => {
                             crate::value::note_released_optional(self.globals.remove(&member));
                         }
+                    }
+                    if was_explicit {
+                        self.explicit_nothing_bindings.insert(member.clone());
+                    } else {
+                        self.explicit_nothing_bindings.remove(&member);
                     }
                     if was_constant {
                         self.constants.insert(member);
@@ -9417,6 +9544,9 @@ impl BytecodeVm {
             Some(next) if next.opcode == Opcode::Store
         );
         if self.get_var(&alias).is_none() {
+            if follows {
+                self.pending_import_placeholder = Some(alias.clone());
+            }
             self.push(Value::Nothing());
         } else if follows {
             self.advance(frame);
@@ -10514,6 +10644,56 @@ end
             parallel.steps, sequential.steps,
             "both bytecode merge paths must charge the same steps through the cancelled item"
         );
+    }
+
+    #[test]
+    fn edge_module_runtime_scope_cache_does_not_retain_dead_raw_scope() {
+        let mut vm = BytecodeVm::new();
+        let mut scope = CapturedScope::new();
+        let sibling = FunctionValue::new(
+            "sibling".to_string(),
+            Vec::new(),
+            FunctionBody::Statements(Arc::new(Vec::new())),
+            Arc::new(Vec::new()),
+        );
+        scope.insert("sibling".to_string(), Value::Function(Box::new(sibling)));
+        let raw = Arc::new(scope);
+        let weak_raw = Arc::downgrade(&raw);
+
+        let expanded = vm.module_runtime_scope(&raw);
+        assert_eq!(
+            vm.module_runtime_scopes.len(),
+            1,
+            "expanding a module scope should populate the cache"
+        );
+        match expanded
+            .get("sibling")
+            .expect("the expanded scope should hold the module function")
+            .kind()
+        {
+            ValueKind::Function(function) => assert!(
+                function
+                    .module_scope()
+                    .is_some_and(|scope| Arc::ptr_eq(scope, &raw)),
+                "the expanded sibling should carry the raw module scope"
+            ),
+            other => panic!("expected a function sibling, got {other:?}"),
+        }
+        drop(expanded);
+        drop(raw);
+        assert!(
+            weak_raw.upgrade().is_none(),
+            "the module runtime scope cache must not keep the raw module scope alive through a cached expanded view"
+        );
+
+        let fresh = Arc::new(CapturedScope::new());
+        let fresh_expanded = vm.module_runtime_scope(&fresh);
+        assert_eq!(
+            vm.module_runtime_scopes.len(),
+            1,
+            "a cache miss must prune dead entries instead of retaining them"
+        );
+        drop(fresh_expanded);
     }
 
     #[test]
