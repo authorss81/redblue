@@ -906,6 +906,51 @@ impl Compiler {
                     emit(code, Opcode::Pop, 0, 0, line);
                 }
             }
+            Statement::AsyncFunction {
+                name,
+                params,
+                body,
+                cache,
+                needs,
+                guarantees,
+                visibility: _,
+            } => {
+                if !needs.is_empty() || !guarantees.is_empty() {
+                    return Err(Error::Parser(
+                        crate::fiber::ASYNC_CONTRACTS_UNSUPPORTED.to_string(),
+                        stmt.span,
+                    ));
+                }
+                let block = self.nested(
+                    Decl {
+                        kind: BlockKind::Function,
+                        name,
+                        arity: params.len(),
+                        params,
+                        body,
+                        span: stmt.span,
+                    },
+                    depth,
+                    blocks,
+                )?;
+                emit(code, Opcode::DefFunction, block, params.len() as u32, line);
+                let stored = self.text(name);
+                emit(code, Opcode::Store, stored, 0, line);
+                if let Some(capacity) = cache {
+                    let declared = self.text(name);
+                    let capacity = self.constant(Constant::Number(*capacity as f64));
+                    emit(code, Opcode::PushConst, declared, 0, line);
+                    emit(code, Opcode::PushConst, capacity, 0, line);
+                    let declare = self.text(crate::stdlib::LRU_CACHE_DECLARE);
+                    emit(code, Opcode::Call, declare, 2, line);
+                    emit(code, Opcode::Pop, 0, 0, line);
+                }
+                let declared = self.text(name);
+                emit(code, Opcode::PushConst, declared, 0, line);
+                let declare = self.text(crate::stdlib::ASYNC_DECLARE);
+                emit(code, Opcode::Call, declare, 1, line);
+                emit(code, Opcode::Pop, 0, 0, line);
+            }
             Statement::Method {
                 name,
                 params,
@@ -1358,6 +1403,53 @@ impl Compiler {
                     crate::channel::NATIVE_SYNTAX_RECEIVER
                 ));
                 emit(code, Opcode::CallMethod, name, 1, line);
+            }
+            Expr::Spawn { call, span } => match call.as_ref() {
+                Expr::Call { name, args } => {
+                    for arg in args {
+                        self.expr(arg, code, blocks, depth, line)?;
+                    }
+                    let target = self.text(name);
+                    emit(code, Opcode::PushConst, target, 0, line);
+                    let spawn = self.text(crate::stdlib::SPAWN_CALL);
+                    emit(code, Opcode::Call, spawn, (args.len() + 1) as u32, line);
+                }
+                Expr::MethodCall {
+                    receiver,
+                    method,
+                    args,
+                } => {
+                    let Expr::Variable(receiver_name, _) = receiver.as_ref() else {
+                        // Unreachable: the parser rejects a non-name receiver
+                        // when it builds `Expr::Spawn`, before codegen runs.
+                        return Err(Error::Parser(
+                            crate::fiber::SPAWN_CALL_SHAPE_ERROR.to_string(),
+                            *span,
+                        ));
+                    };
+                    for arg in args {
+                        self.expr(arg, code, blocks, depth, line)?;
+                    }
+                    let receiver = self.text(receiver_name);
+                    emit(code, Opcode::PushConst, receiver, 0, line);
+                    let method = self.text(method);
+                    emit(code, Opcode::PushConst, method, 0, line);
+                    let spawn = self.text(crate::stdlib::SPAWN_METHOD_CALL);
+                    emit(code, Opcode::Call, spawn, (args.len() + 2) as u32, line);
+                }
+                _ => {
+                    // Unreachable: the parser requires a call shape for
+                    // `Expr::Spawn`, before codegen runs.
+                    return Err(Error::Parser(
+                        crate::fiber::SPAWN_CALL_SHAPE_ERROR.to_string(),
+                        *span,
+                    ));
+                }
+            },
+            Expr::Await { task } => {
+                self.expr(task, code, blocks, depth, line)?;
+                let await_name = self.text(crate::stdlib::AWAIT_TASK);
+                emit(code, Opcode::Call, await_name, 1, line);
             }
             Expr::Expect { actual, expected } => {
                 self.expr(actual, code, blocks, depth, line)?;

@@ -55,7 +55,7 @@ fn expression_precedence(expr: &Expr) -> u8 {
         // `expect … to be …` parses as a whole expression, so nothing may bind
         // into it and anything it holds must be parenthesised around it.
         Expr::Expect { .. } => 0,
-        Expr::ChannelReceive { .. } => PRECEDENCE_UNARY,
+        Expr::ChannelReceive { .. } | Expr::Spawn { .. } | Expr::Await { .. } => PRECEDENCE_UNARY,
         _ => PRECEDENCE_PRIMARY,
     }
 }
@@ -687,6 +687,26 @@ impl Formatter {
                 self.format_contract_body(body, needs, guarantees);
                 self.write_keyword_line("end");
             }
+            Statement::AsyncFunction {
+                name,
+                params,
+                body,
+                cache,
+                visibility,
+                needs,
+                guarantees,
+            } => {
+                if !visibility.is_public() {
+                    self.write("private ");
+                }
+                if let Some(capacity) = cache {
+                    self.write(&format!("lru_cache({capacity}) "));
+                }
+                self.write_signature("async to ", name, params, stmt.span);
+                self.open_line(stmt.span.line);
+                self.format_contract_body(body, needs, guarantees);
+                self.write_keyword_line("end");
+            }
             Statement::Method {
                 name,
                 params,
@@ -1240,6 +1260,14 @@ impl Formatter {
             Expr::ChannelReceive { channel } => {
                 self.write("receive from ");
                 self.format_expression_at(channel, PRECEDENCE_PRIMARY);
+            }
+            Expr::Spawn { call, .. } => {
+                self.write("spawn ");
+                self.format_expression_at(call, PRECEDENCE_PRIMARY);
+            }
+            Expr::Await { task } => {
+                self.write("await ");
+                self.format_expression_at(task, PRECEDENCE_UNARY);
             }
             Expr::Expect { actual, expected } => {
                 self.write("expect ");

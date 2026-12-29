@@ -313,6 +313,7 @@ fn visit_statement(stmt: &Stmt, lines: &mut BTreeSet<usize>, branches: &mut Vec<
         | Statement::RepeatUntil { body, .. }
         | Statement::While { body, .. }
         | Statement::Function { body, .. }
+        | Statement::AsyncFunction { body, .. }
         | Statement::Method { body, .. }
         | Statement::Object { body, .. }
         | Statement::Module { body, .. } => {

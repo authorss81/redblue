@@ -101,6 +101,17 @@ pub enum Expr {
     ChannelReceive {
         channel: Box<Expr>,
     },
+
+    // spawn <call> — starts the call as a task and answers its handle.
+    Spawn {
+        call: Box<Expr>,
+        span: Span,
+    },
+
+    // await <task> — waits for a task to finish and answers its result.
+    Await {
+        task: Box<Expr>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +277,18 @@ pub enum Statement {
         /// The visibility the declaration carries. `private` keeps a module
         /// helper out of the module's published surface; every legacy
         /// declaration, which writes no modifier, is `Public`.
+        visibility: Visibility,
+    },
+
+    // async to function(args) ... end — a function whose call starts a task
+    // instead of running its body on the caller's stack.
+    AsyncFunction {
+        name: String,
+        params: Vec<String>,
+        body: Vec<Stmt>,
+        cache: Option<usize>,
+        needs: Vec<Expr>,
+        guarantees: Vec<Expr>,
         visibility: Visibility,
     },
 
@@ -763,7 +786,9 @@ pub fn module_declared_names(body: &[Stmt]) -> Vec<String> {
     let mut names = Vec::new();
     for stmt in body {
         match &stmt.statement {
-            Statement::Function { name, .. } => names.push(name.clone()),
+            Statement::Function { name, .. } | Statement::AsyncFunction { name, .. } => {
+                names.push(name.clone())
+            }
             Statement::Set { name, .. } | Statement::Constant { name, .. } => {
                 names.push(name.clone())
             }
@@ -823,6 +848,9 @@ pub fn module_public_names(body: &[Stmt]) -> Vec<String> {
         match &stmt.statement {
             Statement::Function {
                 name, visibility, ..
+            }
+            | Statement::AsyncFunction {
+                name, visibility, ..
             } if visibility.is_public() => names.push(name.clone()),
             Statement::Set { name, .. } | Statement::Constant { name, .. } => {
                 names.push(name.clone())
@@ -857,6 +885,9 @@ pub fn module_private_names(body: &[Stmt]) -> Vec<String> {
     let mut names = Vec::new();
     for stmt in body {
         if let Statement::Function {
+            name, visibility, ..
+        }
+        | Statement::AsyncFunction {
             name, visibility, ..
         } = &stmt.statement
         {
@@ -993,6 +1024,7 @@ enum BlockStarter {
     Using,
     When,
     LruCache,
+    AsyncTo,
 }
 
 /// A parsed callable: name, parameters, `needs` clauses, `guarantees`
@@ -1173,6 +1205,9 @@ impl Parser {
         if self.lru_cache_declaration_ahead() {
             return Some(BlockStarter::LruCache);
         }
+        if self.async_to_ahead() {
+            return Some(BlockStarter::AsyncTo);
+        }
         if self.terse_function_ahead() {
             return Some(BlockStarter::Fn);
         }
@@ -1352,6 +1387,7 @@ impl Parser {
                 BlockStarter::Using => Some(self.parse_using()?),
                 BlockStarter::When => Some(self.parse_when()?),
                 BlockStarter::LruCache => Some(self.parse_cached_function()?),
+                BlockStarter::AsyncTo => self.parse_async_function(Visibility::Public)?,
             })
         })();
         self.visibility_declaration_allowed = allowed_before;
@@ -3096,6 +3132,50 @@ impl Parser {
         }))
     }
 
+    /// Whether the cursor is the contextual `async to ...` declaration.
+    ///
+    /// `async` is not a reserved word: it remains an ordinary identifier and
+    /// only the same-line `to` after it makes the declaration shape.
+    fn async_to_ahead(&self) -> bool {
+        let Some(token) = self.current() else {
+            return false;
+        };
+        if !matches!(&token.kind, TokenKind::Identifier(word) if word == "async") {
+            return false;
+        }
+        matches!(
+            self.tokens.get(self.pos + 1),
+            Some(next) if next.kind == TokenKind::To && next.line == token.line
+        )
+    }
+
+    /// Parses `async to name(...) ... end` into [`Statement::AsyncFunction`].
+    fn parse_async_function(&mut self, visibility: Visibility) -> Result<Option<Statement>> {
+        let span = self.span();
+        Ok(Some(self.parse_async_declaration(visibility, None, span)?))
+    }
+
+    /// Parses the `async to` header after any prefix has been recognised.
+    fn parse_async_declaration(
+        &mut self,
+        visibility: Visibility,
+        cache: Option<usize>,
+        span: Span,
+    ) -> Result<Statement> {
+        self.advance(); // consume 'async'
+        self.advance(); // consume 'to'
+        let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
+        Ok(Statement::AsyncFunction {
+            name,
+            params,
+            body,
+            cache,
+            needs,
+            guarantees,
+            visibility,
+        })
+    }
+
     /// Parses the terse `fn name(...) ... end` spelling into the same
     /// [`Statement::Function`] that `to name(...) ... end` builds.
     ///
@@ -3138,8 +3218,8 @@ impl Parser {
         terse_function_ahead_in(self.tokens.get(self.pos..).unwrap_or_default())
     }
 
-    /// `public to name(...)` or `private to name(...)` — a `to` declaration
-    /// carrying a visibility modifier.
+    /// `public to name(...)`, `private to name(...)`, or the same modifiers
+    /// before an `async to` declaration.
     ///
     /// The modifier is a keyword so that `private to helper()` cannot be read
     /// as a bare expression `private` followed by an ordinary public `to`, which
@@ -3178,6 +3258,7 @@ impl Parser {
 
         match self.current().map(|token| &token.kind) {
             Some(TokenKind::To) => self.parse_function(visibility),
+            _ if self.async_to_ahead() => self.parse_async_function(visibility),
             _ => Err(Error::Parser(
                 "`public` and `private` mark a `to` declaration, as in `private to helper()`"
                     .to_string(),
@@ -3201,7 +3282,11 @@ impl Parser {
         if !self.is_word_ahead(0, "lru_cache") {
             return false;
         }
-        if matches!(self.current_at(1), Some(TokenKind::To)) {
+        let declaration_follows = |offset: usize| {
+            matches!(self.current_at(offset), Some(TokenKind::To))
+                || async_to_ahead_in(self.tokens.get(self.pos + offset..).unwrap_or_default(), 0)
+        };
+        if declaration_follows(1) {
             return true;
         }
         if !matches!(self.current_at(1), Some(TokenKind::LeftParen)) {
@@ -3215,7 +3300,7 @@ impl Parser {
                 TokenKind::RightParen => {
                     depth -= 1;
                     if depth == 0 {
-                        return matches!(self.current_at(offset + 1), Some(TokenKind::To));
+                        return declaration_follows(offset + 1);
                     }
                 }
                 _ => {}
@@ -3280,6 +3365,13 @@ impl Parser {
             Self::DEFAULT_LRU_CAPACITY
         };
 
+        if self.async_to_ahead() {
+            return self.parse_async_declaration(
+                Visibility::Public,
+                Some(capacity),
+                span,
+            );
+        }
         self.expect(&TokenKind::To)?;
         let is_method = matches!(
             self.current().map(|token| &token.kind),
@@ -4972,6 +5064,66 @@ impl Parser {
         Ok(left)
     }
 
+    /// Whether the cursor is the contextual `await <task>` prefix.
+    ///
+    /// `await` remains an ordinary identifier: a call `await(x)`, an index
+    /// `await[0]` or `await at 0`, a property `await.x` or arithmetic
+    /// `await - 1` are left to the ordinary expression parser. Only a same-line
+    /// operand that is not itself a worded `at` index makes the prefix,
+    /// mirroring how `at` and `receive from` are recognised.
+    fn await_expression_ahead(&self) -> bool {
+        if !self.is_word_ahead(0, "await") {
+            return false;
+        }
+        let Some(first) = self.current() else {
+            return false;
+        };
+        match self.tokens.get(self.pos + 1) {
+            Some(Token { kind, line, .. }) => {
+                *line == first.line
+                    && Self::kind_starts_operand(kind)
+                    && !matches!(
+                        kind,
+                        TokenKind::LeftParen | TokenKind::LeftBracket | TokenKind::Minus
+                    )
+                    && !self.at_index_ahead_at(1)
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the cursor is the contextual `spawn <call>` prefix.
+    ///
+    /// Like `await`, `spawn` is still an ordinary identifier unless the same
+    /// line continues with an actual call shape — `name(...)` or
+    /// `receiver.method(...)`. A worded index such as `spawn at 0` remains an
+    /// ordinary expression on the variable `spawn`.
+    fn spawn_expression_ahead(&self) -> bool {
+        if !self.is_word_ahead(0, "spawn") {
+            return false;
+        }
+        let Some(first) = self.current() else {
+            return false;
+        };
+        let Some(Token {
+            kind: TokenKind::Identifier(_),
+            line,
+            ..
+        }) = self.tokens.get(self.pos + 1)
+        else {
+            return false;
+        };
+        if *line != first.line || self.at_index_ahead_at(1) {
+            return false;
+        }
+        if self.current_at(2) == Some(&TokenKind::LeftParen) {
+            return true;
+        }
+        matches!(self.current_at(2), Some(TokenKind::Dot))
+            && matches!(self.current_at(3), Some(TokenKind::Identifier(_)))
+            && self.current_at(4) == Some(&TokenKind::LeftParen)
+    }
+
     fn parse_unary(&mut self) -> Result<Expr> {
         if let Some(token) = self.current() {
             match &token.kind {
@@ -4993,6 +5145,39 @@ impl Parser {
                     return Ok(Expr::Unary {
                         op: UnaryOp::Neg,
                         expr: Box::new(expr),
+                    });
+                }
+                TokenKind::Identifier(word) if word == "await" && self.await_expression_ahead() => {
+                    self.advance(); // consume 'await'
+                    self.enter_nesting()?;
+                    let task = self.parse_unary()?;
+                    self.leave_nesting(1);
+                    return Ok(Expr::Await {
+                        task: Box::new(task),
+                    });
+                }
+                TokenKind::Identifier(word) if word == "spawn" && self.spawn_expression_ahead() => {
+                    let span = token.span();
+                    self.advance(); // consume 'spawn'
+                    self.enter_nesting()?;
+                    let call = self.parse_postfix()?;
+                    self.leave_nesting(1);
+                    let valid_target = match &call {
+                        Expr::Call { .. } => true,
+                        Expr::MethodCall { receiver, .. } => {
+                            matches!(receiver.as_ref(), Expr::Variable(..))
+                        }
+                        _ => false,
+                    };
+                    if !valid_target {
+                        return Err(Error::Parser(
+                            crate::fiber::SPAWN_CALL_SHAPE_ERROR.to_string(),
+                            span,
+                        ));
+                    }
+                    return Ok(Expr::Spawn {
+                        call: Box::new(call),
+                        span,
                     });
                 }
                 _ => {}
@@ -5022,14 +5207,18 @@ impl Parser {
     /// end of one line and an expression on the next is two statements, and
     /// joining them would silently move the expression into this one.
     fn at_index_ahead(&self) -> bool {
-        if !self.is_word_ahead(0, "at") {
+        self.at_index_ahead_at(0)
+    }
+
+    /// Whether `offset` tokens ahead begins a worded `at <operand>` index.
+    fn at_index_ahead_at(&self, offset: usize) -> bool {
+        if !self.is_word_ahead(offset, "at") {
             return false;
         }
-        let Some(first) = self.current() else {
+        let Some(first) = self.tokens.get(self.pos + offset) else {
             return false;
         };
-        let operand = self.tokens.get(self.pos + 1);
-        match operand {
+        match self.tokens.get(self.pos + offset + 1) {
             Some(Token { kind, line, .. }) => {
                 *line == first.line && Self::kind_starts_operand(kind)
             }
@@ -5923,6 +6112,12 @@ pub fn open_block_depth(tokens: &[Token]) -> i32 {
                 depth += 1;
                 at_statement_start = false;
             }
+            // `async to` is contextual, so the token stream has to recognise
+            // the same-line pair at a statement start to count its `end`.
+            _ if at_statement_start && async_to_ahead_in(tokens, index) => {
+                depth += 1;
+                at_statement_start = false;
+            }
             // `using` is contextual, like `when`, so the token stream alone
             // has to recognise its `using <expr> as <name>` shape at a statement
             // start to know it opens a block waiting for `end`.
@@ -6093,6 +6288,26 @@ fn when_statement_ahead_at(tokens: &[Token], start: usize) -> bool {
     )
 }
 
+/// Whether the tokens from `start` spell the contextual `async to`
+/// declaration opener, matching [`Parser::async_to_ahead`].
+fn async_to_ahead_in(tokens: &[Token], start: usize) -> bool {
+    match (tokens.get(start), tokens.get(start + 1)) {
+        (
+            Some(Token {
+                kind: TokenKind::Identifier(word),
+                line: first_line,
+                ..
+            }),
+            Some(Token {
+                kind: TokenKind::To,
+                line: second_line,
+                ..
+            }),
+        ) => word == "async" && first_line == second_line,
+        _ => false,
+    }
+}
+
 /// Whether the tokens from `start` are the `lru_cache` decorator of a `to`
 /// declaration: the word, an optional parenthesised capacity, then `to`.
 fn lru_cache_decorator_ahead(tokens: &[Token], start: usize) -> bool {
@@ -6102,26 +6317,29 @@ fn lru_cache_decorator_ahead(tokens: &[Token], start: usize) -> bool {
     ) {
         return false;
     }
+    let declaration_follows = |offset: usize| {
+        matches!(
+            tokens.get(offset).map(|token| &token.kind),
+            Some(TokenKind::To)
+        ) || async_to_ahead_in(tokens, offset)
+    };
     let Some(next) = tokens.get(start + 1).map(|token| &token.kind) else {
         return false;
     };
-    if matches!(next, TokenKind::To) {
+    if declaration_follows(start + 1) {
         return true;
     }
     if !matches!(next, TokenKind::LeftParen) {
         return false;
     }
     let mut depth = 0usize;
-    for index in start + 1..tokens.len() {
-        match &tokens[index].kind {
+    for (index, token) in tokens.iter().enumerate().skip(start + 1) {
+        match &token.kind {
             TokenKind::LeftParen => depth += 1,
             TokenKind::RightParen => {
                 depth -= 1;
                 if depth == 0 {
-                    return matches!(
-                        tokens.get(index + 1).map(|token| &token.kind),
-                        Some(TokenKind::To)
-                    );
+                    return declaration_follows(index + 1);
                 }
             }
             _ => {}
@@ -6216,6 +6434,8 @@ pub fn describe_expr(expr: &Expr) -> String {
         Expr::ChannelReceive { channel } => {
             format!("receive from {}", describe_expr(channel))
         }
+        Expr::Spawn { call, .. } => format!("spawn {}", describe_expr(call)),
+        Expr::Await { task } => format!("await {}", describe_expr(task)),
     }
 }
 

@@ -955,6 +955,7 @@ impl Analyzer {
             };
             match &statement.statement {
                 Statement::Function { name, .. }
+                | Statement::AsyncFunction { name, .. }
                 | Statement::Method { name, .. }
                 | Statement::Set { name, .. }
                 | Statement::Constant { name, .. } => add(name),
@@ -1667,6 +1668,14 @@ impl Analyzer {
                 needs,
                 guarantees,
                 ..
+            }
+            | Statement::AsyncFunction {
+                name,
+                params,
+                body,
+                needs,
+                guarantees,
+                ..
             } => {
                 self.refuse_last_value_target(name, span);
                 let effectful_callable = self.declaration_is_effectful(span, name);
@@ -1676,6 +1685,12 @@ impl Analyzer {
                 let signature = self.declared_signature(span, params);
                 if let Some(scope) = self.function_signatures.last_mut() {
                     scope.insert(name.clone(), signature.clone());
+                }
+                if matches!(&stmt.statement, Statement::AsyncFunction { .. })
+                    && (!needs.is_empty() || !guarantees.is_empty())
+                {
+                    self.add_error(crate::fiber::ASYNC_CONTRACTS_UNSUPPORTED, span);
+                    return;
                 }
                 self.push_scope();
                 for (index, param) in params.iter().enumerate() {
@@ -2301,6 +2316,8 @@ impl Analyzer {
                 self.pop_scope();
             }
             Expr::MightFail(inner) => self.analyze_expr(inner, span),
+            Expr::Spawn { call, .. } => self.analyze_expr(call, span),
+            Expr::Await { task } => self.analyze_expr(task, span),
             Expr::ChannelCreate { capacity } => {
                 if let Some(capacity) = capacity {
                     self.analyze_expr(capacity, span);
@@ -2409,6 +2426,7 @@ pub(crate) fn program_has_import(statements: &[Stmt]) -> bool {
         | Statement::RepeatUntil { body, .. }
         | Statement::While { body, .. }
         | Statement::Function { body, .. }
+        | Statement::AsyncFunction { body, .. }
         | Statement::Method { body, .. }
         | Statement::Object { body, .. }
         | Statement::Module { body, .. }
@@ -2524,6 +2542,7 @@ fn collect_later_names(
             // walk still collects `constants`/`imported` names from inside the
             // body for deferred reads, but never marks them as outer bindings.
             Statement::Function { body, .. }
+            | Statement::AsyncFunction { body, .. }
             | Statement::Method { body, .. }
             | Statement::Object { body, .. }
             | Statement::Module { body, .. }
@@ -2608,6 +2627,12 @@ fn collect_effect_scope(
                 }
             }
             Statement::Function {
+                body,
+                needs,
+                guarantees,
+                ..
+            }
+            | Statement::AsyncFunction {
                 body,
                 needs,
                 guarantees,
@@ -2794,6 +2819,8 @@ fn collect_effect_scope_expr(
         Expr::ChannelReceive { channel } => {
             collect_effect_scope_expr(channel, declared_modules, imports);
         }
+        Expr::Spawn { call, .. } => collect_effect_scope_expr(call, declared_modules, imports),
+        Expr::Await { task } => collect_effect_scope_expr(task, declared_modules, imports),
     }
 }
 
@@ -2929,7 +2956,9 @@ impl EffectScan<'_> {
             // A nested named declaration is summarized under its own name and
             // does not itself run when its enclosing body runs. Its `needs`
             // and `guarantees` are likewise checked only on a call.
-            Statement::Function { .. } | Statement::Method { .. } => {}
+            Statement::Function { .. }
+            | Statement::AsyncFunction { .. }
+            | Statement::Method { .. } => {}
             Statement::Object { body, .. } => {
                 for member in body {
                     if matches!(member.statement, Statement::Has { .. }) {
@@ -3045,6 +3074,8 @@ impl EffectScan<'_> {
                 }
             }
             Expr::ChannelReceive { channel } => self.scan_expr(channel),
+            Expr::Spawn { call, .. } => self.scan_expr(call),
+            Expr::Await { task } => self.scan_expr(task),
         }
     }
 }
@@ -3151,6 +3182,14 @@ impl EffectDefCollector<'_> {
             let key = (stmt.span.line, stmt.span.column);
             match &stmt.statement {
                 Statement::Function {
+                    name,
+                    params,
+                    body,
+                    needs,
+                    guarantees,
+                    ..
+                }
+                | Statement::AsyncFunction {
                     name,
                     params,
                     body,
@@ -3470,6 +3509,8 @@ impl EffectDefCollector<'_> {
             Expr::ChannelReceive { channel } => {
                 self.collect_expr(channel, current_object);
             }
+            Expr::Spawn { call, .. } => self.collect_expr(call, current_object),
+            Expr::Await { task } => self.collect_expr(task, current_object),
         }
     }
 }
@@ -3570,7 +3611,7 @@ fn resolve_module_effects(
     for stmt in body {
         let key = (stmt.span.line, stmt.span.column);
         match &stmt.statement {
-            Statement::Function { name, .. } => {
+            Statement::Function { name, .. } | Statement::AsyncFunction { name, .. } => {
                 if collected
                     .effectful_decl_spans
                     .contains(&(key, name.clone()))

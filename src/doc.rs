@@ -180,6 +180,10 @@ impl Writer<'_> {
                 self.heading(depth, &format!("to {}({})", name, params.join(", ")));
                 self.prose(stmt.span.line);
             }
+            Statement::AsyncFunction { name, params, .. } => {
+                self.heading(depth, &format!("async to {}({})", name, params.join(", ")));
+                self.prose(stmt.span.line);
+            }
             Statement::Method {
                 name,
                 params,

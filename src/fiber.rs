@@ -47,6 +47,24 @@ const HANDLE_MARKER_PREFIX: &str = "__fiber_handle_marker:";
 /// of fibers one after another; only the live set is capped.
 pub(crate) const MAX_LIVE_FIBERS: usize = 16;
 
+/// The most times one `await` re-resumes a task that yielded before giving up.
+///
+/// A task that calls `fiber.yield` is resumed with `nothing` until it finishes.
+/// Without a bound, awaiting a task that yields forever would spin inside one
+/// Rust call frame and never surface a limit error or a scheduler hand-back.
+pub(crate) const MAX_AWAIT_RESUMES: usize = 1024;
+
+/// The shared diagnostic for contract clauses on an `async to` declaration.
+///
+/// Engine-neutral because the analyzer, the tree-walking interpreter and the
+/// bytecode compiler all refuse the same syntax and must say the same thing.
+pub(crate) const ASYNC_CONTRACTS_UNSUPPORTED: &str =
+    "contracts are not supported on `async to` declarations yet";
+
+/// The parser's shape refusal for a `spawn` prefix with no call after it.
+pub(crate) const SPAWN_CALL_SHAPE_ERROR: &str =
+    "`spawn` must be followed by a function call, as in spawn worker(1)";
+
 /// The most finished fiber ids a VM remembers so a stale handle can answer
 /// "finished" once before it becomes an unknown handle.
 const MAX_FINISHED_FIBERS: usize = 64;
@@ -634,6 +652,30 @@ pub(crate) fn spawn_requires_function(got: Option<&Value>) -> String {
         Some(value) => format!("fiber.spawn requires a function, got {value}"),
         None => "fiber.spawn requires a function, got no arguments".to_string(),
     }
+}
+
+pub(crate) fn await_requires_handle(got: Option<&Value>) -> String {
+    match got {
+        Some(value) => format!("await requires a task handle, got {value}"),
+        None => "await requires a task handle, got no arguments".to_string(),
+    }
+}
+
+pub(crate) fn spawn_syntax_requires_function(got: Option<&Value>) -> String {
+    match got {
+        Some(value) => format!("spawn requires a function, got {value}"),
+        None => "spawn requires a function, got no arguments".to_string(),
+    }
+}
+
+pub(crate) fn await_finished() -> String {
+    "Cannot await a task that has already finished".to_string()
+}
+
+pub(crate) fn too_many_await_resumes() -> String {
+    format!(
+        "await resumed a yielding task more than {MAX_AWAIT_RESUMES} times without it finishing"
+    )
 }
 
 pub(crate) fn yield_outside_fiber() -> String {

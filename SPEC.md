@@ -1421,20 +1421,23 @@ set result to might fail divide(1, 0)   // -> nothing
 
 ## Asynchronous Programming
 
-Not implemented. The words `async`, `wait`, `parallel` and `done` are ordinary
-identifiers: they were reserved by the lexer with no rule in the parser to read
-them, so a program written in the form below died with a parser error rather than
-running. They are names again, and this form is not part of the language until
-an interpreter arm exists for it. (`parallel` is also the contextual opener of
-the implemented `parallel for each` loop described above; the legacy
-`parallel ... wait ... until done` block below remains unimplemented.)
+An `async to` declaration defines a function whose call starts a task and
+returns a handle. `spawn` starts another call directly, `await` waits for a
+task and answers its result, and `new channel` with `send ... to` and
+`receive from` passes values between tasks. `async`, `spawn` and `await`
+remain ordinary identifiers outside these same-line statement and expression
+shapes. An `async to` declaration may also carry an `lru_cache(n)` decorator
+(`lru_cache(10) async to f(x)`), and contracts (`needs`/`guarantees`) on
+`async to` declarations are not yet supported — the analyzer and both engines
+refuse them with the same diagnostic. Not implemented: the legacy `wait` and
+`parallel ... until done` forms.
 
 ```redblue
-// Not Redblue. Nothing below parses.
-async to fetch_data(url)
-    set response to wait network.get(url)
-    give back json.parse(response)
+async to double(x)
+    give back x * 2
 end
+set task to spawn double(21)
+say await task   // -> 42
 ```
 
 ---
@@ -2774,7 +2777,8 @@ answers are recorded, so a failed call is tried again. The cache belongs to the
 function value the declaration produces, not to one spelling of calling it or to
 its name: a direct call and an element of `map` all consult the same memory and
 answer a hit without running the body. The decorator is written on a plain `to`
-declaration or on a `to can` declaration, inside an object or on its own; a
+declaration, a `to can` declaration, or an `async to` declaration, inside an
+object or on its own; a
 decorated method's memory belongs to the method value, just as a decorated
 function's belongs to the function value, and it is cleared with the run like
 every other cache. A method-shaped call reaches a cache when the value it calls
@@ -2900,14 +2904,14 @@ A word that is not on this list is an ordinary identifier, including `are`,
 `ask`, `async`, `done`, `new`, `parallel`, `that`, `wait` and `when`. They were
 reserved by the lexer with no rule anywhere in the parser to read them, which
 made them unusable as names as well as unimplemented; they are identifiers again.
-`when` and `parallel` are also contextual statement words, and the four legacy
-forms that used to be promised for the remaining words are not part of the
-language. `until` is reserved and belongs to the `while`/`repeat` forms above.
+`when` and `parallel` are contextual statement words, `async` opens an `async to`
+declaration, and `spawn`/`await` are contextual expression prefixes; all stay
+ordinary names outside those shapes. Legacy async/parallel forms are not part
+of the language. `until` is reserved and belongs to the `while`/`repeat` forms above.
 `takes`, `called`, `either`, `neither`, `every`, `error`, `number`,
 `text`, `list` and `record` have never been reserved and are ordinary
-identifiers too. `needs` and `guarantees` are contextual: they are read as
-function-contract clause keywords only at the head and the tail of a callable
-body, and are ordinary identifiers everywhere else — see "Function Contracts".
+identifiers too. `needs` and `guarantees` are contextual clause keywords of a
+callable body only — see "Function Contracts".
 
 ---
 
