@@ -1455,6 +1455,7 @@ impl BytecodeVm {
         // builds a session VM per line and its handles live across lines, so
         // the REPL owns the reset (`Repl::reset_session`).
         crate::stream::reset();
+        crate::window::reset();
         Self::new_session_in(std::path::Path::new("."))
     }
 
@@ -1477,6 +1478,7 @@ impl BytecodeVm {
     pub fn new_in(root: &std::path::Path) -> Self {
         // A program VM starts from an empty reader table — see `BytecodeVm::new`.
         crate::stream::reset();
+        crate::window::reset();
         Self::in_dir(root)
     }
 
@@ -1487,6 +1489,7 @@ impl BytecodeVm {
     ) -> Self {
         // A program VM starts from an empty reader table — see `BytecodeVm::new`.
         crate::stream::reset();
+        crate::window::reset();
         let mut vm = Self::in_dir(root);
         vm.profile = profile;
         vm.globals = stdlib::builtins_for(profile);

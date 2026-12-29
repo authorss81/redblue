@@ -613,6 +613,33 @@ to 1024. Widths are measured in display columns, so a double-width glyph counts
 as two, and a split that would render more than 4 MiB is refused. A bad argument
 is a catchable `RuntimeError` naming the function.
 
+### Window
+```
+window.open(title, width, height)      // needs rb run --allow-window
+window.close(handle)                   // release the window and its surface
+window.size(handle)                    // {width, height}
+window.present(handle, pixels)         // copy a full RGBA8 frame onto the surface
+window.pixels(handle)                  // the current surface as a byte list
+window.fill(handle, rgba)              // fill every pixel with one RGBA colour
+window.poll_event(handle)              // oldest queued event, or nothing; never blocks
+window.push_event(handle, event)       // queue one validated input event
+window.backend()                       // {backend, surface, parity, gpu}
+```
+The `window` module provides opt-in OS-level windows, an RGBA8 pixel surface with the
+same row-major layout the `rbos` framebuffer uses, and a non-blocking input event
+stream. Without `--allow-window` every call is a catchable `PermissionError` naming the
+call and the flag; `--allow-window` takes no path. `window.open` accepts a title up to
+256 bytes and whole-number dimensions from 1 to 4096 whose RGBA surface is at most
+16 MiB, answers an opaque handle record that cannot be forged or reused after
+`window.close`, and a program holds at most 64 live windows. `window.present` requires
+exactly `width * height * 4` byte values from 0 to 255; `window.fill` takes four RGBA
+bytes. `window.push_event` accepts `key_down`/`key_up` (`key`), `pointer_move`,
+`pointer_down`/`pointer_up` (`x`, `y` and `button` for button events), and `resize`
+(`width`, `height`, reallocating the surface while preserving the top-left overlap).
+A window queues at most 1024 events; `window.poll_event` drains them oldest-first and
+answers `nothing` when empty. The headless backend reports `parity: "rbos-framebuffer"`
+so UI code behaves identically on Linux, Windows and headless test hosts.
+
 ## Project Structure
 
 ```

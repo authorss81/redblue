@@ -2697,6 +2697,63 @@ the first queued key text, or `nothing` when empty. Negative or fractional dimen
 gauge ratio outside 0..1, an empty option list, an out-of-range index, a split past the
 output ceiling and a non-text event are catchable `RuntimeError`s naming the function.
 
+### window
+
+The `window` module provides OS-level window, RGBA8 pixel-surface and non-blocking
+input primitives. It is opt-in like `ffi`: every `window.*` call is refused with a
+catchable `PermissionError` unless `rb run` was started with `--allow-window`, and
+`--allow-window` takes no path. The capability is checked before arguments, so a
+denied call with missing arguments still reports the missing grant.
+
+```redblue
+try
+    set win to window.open("Demo", 64, 64)
+    window.fill(win, [0, 0, 0, 255])
+    window.present(win, window.pixels(win))
+    say window.size(win)
+    window.push_event(win, {kind: "resize", width: 32, height: 32})
+    say window.poll_event(win)
+    window.close(win)
+    say window.backend()
+catch error problem
+    say "window needs --allow-window"
+end
+```
+
+`window.open(title, width, height)` answers an opaque window handle record owning a
+zero-filled RGBA8 surface. `title` is text of at most 256 bytes; `width` and `height`
+are whole numbers from 1 to 4096, and a surface over 16 MiB is refused before
+allocation. A program may hold at most 64 live windows. Handles carry a kind, an id
+and a per-open serial: a forged record, a record of another kind, a window closed with
+`window.close`, and a handle reused after close are all catchable `Runtime` failures
+naming the call. `window.close` releases the window and its surface and answers
+`nothing`.
+
+The surface is row-major RGBA8 — four bytes per pixel, red, green, blue, alpha,
+with the top-left pixel first — matching the `rbos` framebuffer layout.
+`window.size(handle)` answers `{width, height}`. `window.pixels(handle)` copies the
+current surface into a list of whole numbers from 0 to 255, and
+`window.present(handle, pixels)` replaces the whole surface with a list of exactly
+`width * height * 4` such bytes. `window.fill(handle, rgba)` fills every pixel with a
+four-entry RGBA list; a wrong list length or a byte outside 0..255 is refused.
+`window.backend()` answers
+`{backend: "headless", surface: "rgba8", parity: "rbos-framebuffer", gpu: yes/no}`,
+so a UI can target the deterministic headless framebuffer on Linux, Windows and test
+hosts without branching.
+
+`window.push_event(handle, event)` validates and queues one input event; `event` is a
+record whose `kind` is `key_down` or `key_up` (with a non-empty text `key` of at most 64
+bytes), `pointer_move`, `pointer_down` or `pointer_up` (with whole-number `x` and `y`
+coordinates from -1000000 to 1000000, plus a non-empty text `button` of at most 32
+bytes for the button events), or `resize` (with whole-number `width` and `height` in
+the same 1..4096 and 16 MiB limits as `window.open`). A `resize` updates the window's
+size and reallocates its surface, copying the overlapping top-left pixels and zeroing
+the rest. A malformed event is rejected by naming `window.push_event` and the field.
+Each window's queue holds at most 1024 events; pushing past that is refused until
+`window.poll_event(handle)` drains events. `window.poll_event(handle)` never blocks:
+it answers the oldest queued event record (with its normalised fields) or `nothing`
+when the queue is empty.
+
 ### files path sys
 
 ```redblue

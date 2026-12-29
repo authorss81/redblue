@@ -1392,6 +1392,7 @@ impl Vm {
     /// the line. A program found in a directory uses [`Vm::new_program_in`].
     pub fn new() -> Self {
         crate::stream::reset();
+        crate::window::reset();
         Self::new_session_in(std::path::Path::new("."))
     }
 
@@ -1412,6 +1413,7 @@ impl Vm {
     /// scratch VM that must keep the handles the running program already holds.
     pub fn new_program_in(root: &std::path::Path) -> Self {
         crate::stream::reset();
+        crate::window::reset();
         Self::new_in(root)
     }
 
@@ -1421,6 +1423,7 @@ impl Vm {
         profile: stdlib::StdlibProfile,
     ) -> Self {
         crate::stream::reset();
+        crate::window::reset();
         Self::new_in_with_profile(root, profile)
     }
 
