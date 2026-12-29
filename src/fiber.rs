@@ -636,6 +636,24 @@ pub(crate) fn spawn_requires_function(got: Option<&Value>) -> String {
     }
 }
 
+pub(crate) fn await_requires_handle(got: Option<&Value>) -> String {
+    match got {
+        Some(value) => format!("await requires a task handle, got {value}"),
+        None => "await requires a task handle, got no arguments".to_string(),
+    }
+}
+
+pub(crate) fn spawn_syntax_requires_function(got: Option<&Value>) -> String {
+    match got {
+        Some(value) => format!("spawn requires a function, got {value}"),
+        None => "spawn requires a function, got no arguments".to_string(),
+    }
+}
+
+pub(crate) fn await_finished() -> String {
+    "Cannot await a task that has already finished".to_string()
+}
+
 pub(crate) fn yield_outside_fiber() -> String {
     "fiber.yield can only be called inside a fiber".to_string()
 }

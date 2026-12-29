@@ -2835,6 +2835,17 @@ pub const LRU_CACHE_DECLARE_METHOD: &str = "\u{0}lru_cache_declare_method";
 /// program from spelling it, and it is not in [`BUILTIN_NAMES`].
 pub const USING_CLOSE: &str = "\u{0}using_close";
 
+/// The internal call a compiled `async to` declaration emits after binding its
+/// closure, to mark that closure async without changing the `.rbc` format.
+pub const ASYNC_DECLARE: &str = "\u{0}async_declare";
+
+/// The internal call a compiled `spawn <call>` emits with the call's arguments
+/// and the target function value.
+pub const SPAWN_CALL: &str = "\u{0}spawn_call";
+
+/// The internal call a compiled `await <task>` emits with the task handle.
+pub const AWAIT_TASK: &str = "\u{0}await_task";
+
 /// Every name [`builtins`] registers.
 ///
 /// This is the list a registered-but-unreachable builtin shows up against, and
