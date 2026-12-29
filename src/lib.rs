@@ -826,6 +826,21 @@ pub fn run_source_in_with_profile_engine(
         }
         Engine::Bytecode => {
             let chunk = bytecode::compile_program(&ast)?;
+            // A program wholly inside the verified native subset runs in one
+            // native image, including recursive helpers that have no loop for
+            // OSR to tier. Any unsupported construct, runtime failure or trap
+            // falls back to the tiered bytecode VM, which replays the program
+            // and owns its diagnostics and limits.
+            if let Ok(program) = bytecode::jit::compile_chunk(&chunk) {
+                if !program.machine_code().is_empty() {
+                    if let Ok(output) = program.run(&[]) {
+                        for line in output.output {
+                            crate::wasm::emit(&format!("{line}\n"));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
             let mut vm = bytecode::vm::BytecodeVm::new_tiered_in_with_profile(root, profile);
             vm.run(&chunk).map(|_| ())
         }
