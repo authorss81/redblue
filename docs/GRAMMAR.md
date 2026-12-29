@@ -70,15 +70,15 @@ word the parser cannot read is not a feature: it cannot be an identifier either,
 and the rejection names an internal token kind rather than the word the writer
 typed. Nine words — `are`, `ask`, `async`, `done`, `new`, `parallel`, `that`,
 `wait`, `when` — were listed and read by nothing; they are identifiers now, so
-they are not listed here. `when` and `parallel` are also contextual words in the
-implemented `when_statement` and `parallel_for_statement` (§4.3), and still bind
-as ordinary names elsewhere. The
-productions that once read the remaining words are kept as the shape a future
-implementation has to match, each under a **Not implemented** note: §4.8's
-`async_function` / `async_call` / `parallel_block` and §7's `object_literal`.
-`object_literal` is therefore not an alternative of `primary` in §5.1. The table
-is checked against `Lexer::keywords()` by `tests/keyword_reservation_test.rs`,
-so a word added here without a parser arm fails the suite rather than shipping.
+they are not listed here. `when`, `parallel` and `async` are also contextual
+words in the implemented `when_statement`, `parallel_for_statement` and
+`async to` declaration (§4.3, §4.8); `spawn`/`await` are contextual expression
+prefixes too, and all stay ordinary names elsewhere. The legacy productions
+that remain unimplemented keep a **Not implemented** note: §4.8's `async_call` /
+`parallel_block` and §7's `object_literal`. `object_literal` is therefore not
+an alternative of `primary` in §5.1. The table is checked against
+`Lexer::keywords()` by `tests/keyword_reservation_test.rs`, so a word added
+here without a parser arm fails the suite rather than shipping.
 
 ### 1.4 Literals
 
@@ -547,16 +547,22 @@ Two things in that `finally` are not the failure being reported:
 
 ### 4.8 Async Statements
 
-Not implemented. `async`, `wait`, `parallel` and `done` are ordinary
-identifiers now — the lexer once reserved them, but no rule in the parser reads
-them for these forms. (`parallel for each` is implemented as a loop statement in
-§4.3.) The productions are kept here as the shape a future implementation has
-to match; nothing below parses today.
+`async to` declares a function whose call starts a task and answers its handle;
+`await <task>` waits for that task's result (`§5.3`); `spawn <call>` starts a
+call as a task directly (`§5.3`). The three words are contextual, not reserved:
+`async`, `spawn` and `await` remain ordinary identifiers outside those
+same-line shapes, and `new channel`, `send ... to` and `receive from` carry
+the bounded/unbounded channel primitives between tasks. `parallel for each` is
+the loop in §4.3. Not implemented: the legacy `async_call` and `parallel_block`
+forms below.
 
 ```
 async_function   = 'async' function_decl
+
+// NOT IMPLEMENTED: legacy declaration form; `async` is not a reserved word.
 async_call       = 'async' declaration
 
+// NOT IMPLEMENTED: legacy block form; `parallel` and `done` are ordinary names.
 parallel_block   = 'parallel'
                     { declaration 'wait' }
                     'until' 'done'
@@ -626,6 +632,8 @@ is not.
 prefix           = postfix
                  | 'not' prefix
                  | '-' prefix                          // negation
+                 | 'await' prefix                      // wait for a task
+                 | 'spawn' call                        // start a call as a task
 ```
 
 ### 5.4 Multiplicative Expressions

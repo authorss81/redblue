@@ -7031,6 +7031,15 @@ impl BytecodeVm {
                 ))
             }
         };
+        self.spawn_function_task(function, args[1..].to_vec())
+    }
+
+    /// Spawns one task for `function` with `call_args`, answering its handle.
+    fn spawn_function_task(
+        &mut self,
+        function: FunctionValue,
+        call_args: Vec<Value>,
+    ) -> Result<Value> {
         let Some(program) = self.fiber_program.upgrade() else {
             return Err(Error::Runtime(
                 "fiber was resumed after its joiner ended".to_string(),
@@ -7044,7 +7053,6 @@ impl BytecodeVm {
                 self.span(),
             ));
         };
-        let call_args = args[1..].to_vec();
         let Some(id) = program.next_id() else {
             return Err(Error::Limit(
                 LimitKind::Fiber,
@@ -7067,6 +7075,34 @@ impl BytecodeVm {
             log.record(id);
         }
         Ok(program.make_handle(id))
+    }
+
+    /// Waits for a task handle to finish and answers its result.
+    fn await_task(&mut self, task: Value) -> Result<Value> {
+        let Some(program) = self.fiber_program.upgrade() else {
+            return Err(Error::Runtime(
+                "fiber was resumed after its joiner ended".to_string(),
+                self.span(),
+            ));
+        };
+        let Some(id) = program.handle_id(&task) else {
+            return Err(Error::Runtime(
+                crate::fiber::await_requires_handle(Some(&task)),
+                self.span(),
+            ));
+        };
+        if program.is_finished(id) {
+            return Err(Error::Runtime(
+                crate::fiber::await_finished(),
+                self.span(),
+            ));
+        }
+        loop {
+            let value = self.resume_fiber(vec![task.clone()])?;
+            if program.is_finished(id) {
+                return Ok(value);
+            }
+        }
     }
 
     fn resume_fiber(&mut self, args: Vec<Value>) -> Result<Value> {
@@ -7181,7 +7217,68 @@ impl BytecodeVm {
             .local_function(name)
             .or_else(|| self.global_function(name))
         {
+            if function.is_async() {
+                let handle = self.spawn_function_task(function, args)?;
+                self.push(handle);
+                self.advance(frame);
+                return Ok(());
+            }
             self.call_function(name, &function, &args, None)?;
+            self.advance(frame);
+            return Ok(());
+        }
+        if name == crate::stdlib::ASYNC_DECLARE {
+            let kinds = Value::kinds(&args);
+            let [ValueKind::Text(declared)] = kinds.as_slice() else {
+                return Err(Error::Runtime(
+                    "async declaration requires a function name".to_string(),
+                    self.span(),
+                ));
+            };
+            let declared_function = if self.frames[frame].globals_only {
+                self.globals.get(declared.as_str()).cloned()
+            } else {
+                self.get_var(declared)
+            };
+            let Some(ValueKind::Function(function)) = (declared_function).kind() else {
+                return Err(Error::Runtime(
+                    format!("async declaration '{declared}' is not a function"),
+                    self.span(),
+                ));
+            };
+            function.mark_async();
+            self.push(Value::Nothing());
+            self.advance(frame);
+            return Ok(());
+        }
+        if name == crate::stdlib::SPAWN_CALL {
+            if args.is_empty() {
+                return Err(Error::Runtime(
+                    crate::fiber::spawn_syntax_requires_function(None),
+                    self.span(),
+                ));
+            }
+            let target = args.pop().expect("checked non-empty");
+            let ValueKind::Function(function) = target.kind() else {
+                return Err(Error::Runtime(
+                    crate::fiber::spawn_syntax_requires_function(Some(&target)),
+                    self.span(),
+                ));
+            };
+            let handle = self.spawn_function_task(function.as_ref().clone(), args)?;
+            self.push(handle);
+            self.advance(frame);
+            return Ok(());
+        }
+        if name == crate::stdlib::AWAIT_TASK {
+            let [task] = args.as_slice() else {
+                return Err(Error::Runtime(
+                    "await requires a task handle".to_string(),
+                    self.span(),
+                ));
+            };
+            let value = self.await_task(task.clone())?;
+            self.push(value);
             self.advance(frame);
             return Ok(());
         }
@@ -7427,6 +7524,12 @@ impl BytecodeVm {
         }
         match (self.get_var(name)).kind() {
             Some(ValueKind::Function(function)) => {
+                if function.is_async() {
+                    let handle = self.spawn_function_task(function.as_ref().clone(), args)?;
+                    self.push(handle);
+                    self.advance(frame);
+                    return Ok(());
+                }
                 self.call_function(name, &function, &args, None)?;
                 self.advance(frame);
                 Ok(())
@@ -9254,6 +9357,9 @@ impl BytecodeVm {
             .filter_map(|stmt| match &stmt.statement {
                 Statement::Function {
                     name, visibility, ..
+                }
+                | Statement::AsyncFunction {
+                    name, visibility, ..
                 } => Some((name.clone(), !visibility.is_public())),
                 _ => None,
             })
@@ -9269,6 +9375,7 @@ impl BytecodeVm {
                             | Statement::SetMultiple { .. }
                             | Statement::Constant { .. }
                             | Statement::Function { .. }
+                            | Statement::AsyncFunction { .. }
                     )
                 })
                 .cloned()

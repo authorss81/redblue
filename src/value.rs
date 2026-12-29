@@ -275,6 +275,10 @@ pub struct FunctionValue {
     /// The package capability declaration that was in force when this function
     /// was declared, if it came from a package that declared its capabilities.
     package: Option<crate::capability::PackageCapability>,
+    /// Whether calling this function starts a task instead of running its body
+    /// on the caller's stack. Shared across clones so the bytecode VM can mark
+    /// a closure after defining it without changing the `.rbc` format.
+    async_flag: Arc<AtomicBool>,
 }
 
 /// The next identity [`FunctionValue::new`] hands out.
@@ -304,7 +308,25 @@ impl FunctionValue {
             guarantees: Arc::new(Vec::new()),
             declaration_span: Span::unknown(),
             package: crate::capability::current_package(),
+            async_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Marks this function as async, keeping the shared flag so every clone
+    /// observes the change.
+    pub fn with_async(self) -> Self {
+        self.mark_async();
+        self
+    }
+
+    /// Marks this function as async in place.
+    pub fn mark_async(&self) {
+        self.async_flag.store(true, Ordering::Release);
+    }
+
+    /// Whether calling this function starts a task.
+    pub fn is_async(&self) -> bool {
+        self.async_flag.load(Ordering::Acquire)
     }
 
     /// The package capability scope that must be active while this function's
@@ -807,6 +829,7 @@ fn dismantle(handle: Arc<CycleCell>) {
                     guarantees: _,
                     declaration_span: _,
                     package: _,
+                    async_flag: _,
                 } = *function;
                 match Arc::try_unwrap(captured) {
                     Ok(scopes) => {
