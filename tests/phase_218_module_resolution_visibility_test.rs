@@ -156,7 +156,7 @@ fn edge_bundler_embeds_src_module_when_modules_is_absent() {
         "module tool\n    to value()\n        give back 7\n    end\n    export all\nend\n",
     );
     let entry = dir.join("main.rbl");
-    write(&entry, "import tool\nsay tool.value()\n");
+    write(&entry, "import tool\nsay tool.value()\ntool.value() + 1\n");
 
     let bundled = redblue::bundle::bundle_source(&entry)
         .expect("the bundler should resolve a package module under src/");
@@ -171,6 +171,12 @@ fn edge_bundler_embeds_src_module_when_modules_is_absent() {
         )
         .unwrap_or_else(|error| panic!("the bundled src module should run on {engine:?}: {error}"));
     }
+
+    assert_eq!(
+        both_engines(&bundled, &dir).expect("the bundled src module should answer"),
+        number(8.0),
+        "the bundled src module must return what it computed after the source is gone"
+    );
 }
 
 #[test]
@@ -262,4 +268,139 @@ fn edge_missing_module_is_refused_cleanly_on_both_engines() {
         ),
         other => panic!("a missing module should be a clean runtime error, got {other:?}"),
     }
+}
+
+#[test]
+fn edge_src_rbl_module_outranks_src_rb_sibling_on_both_engines() {
+    let dir = scratch_dir("src-rbl-outranks-src-rb");
+    write(
+        &dir.join("src/tool.rbl"),
+        "module tool\n    to value()\n        give back 11\n    end\n    export all\nend\n",
+    );
+    write(
+        &dir.join("src/tool.rb"),
+        "module tool\n    to value()\n        give back 99\n    end\n    export all\nend\n",
+    );
+
+    assert_eq!(
+        analyzed_both_engines("import tool\ntool.value()", &dir),
+        number(11.0),
+        "src/<name>.rbl must outrank a src/<name>.rb sibling on both engines"
+    );
+}
+
+#[test]
+fn edge_modules_redblue_is_outranked_by_src_rbl() {
+    let dir = scratch_dir("src-rbl-outranks-modules-redblue");
+    write(
+        &dir.join("modules/tool.redblue"),
+        "module tool\n    to value()\n        give back 99\n    end\n    export all\nend\n",
+    );
+    write(
+        &dir.join("src/tool.rbl"),
+        "module tool\n    to value()\n        give back 12\n    end\n    export all\nend\n",
+    );
+
+    assert_eq!(
+        analyzed_both_engines("import tool\ntool.value()", &dir),
+        number(12.0),
+        "src/<name>.rbl must outrank a modules/<name>.redblue copy on both engines"
+    );
+}
+
+#[test]
+fn edge_module_resolves_from_src_rb_on_both_engines() {
+    let dir = scratch_dir("src-rb-module");
+    write(
+        &dir.join("src/tool.rb"),
+        "module tool\n    to value()\n        give back 13\n    end\n    export all\nend\n",
+    );
+
+    assert_eq!(
+        analyzed_both_engines("import tool\ntool.value()", &dir),
+        number(13.0),
+        "a module living only at src/<name>.rb must resolve on both engines"
+    );
+}
+
+#[test]
+fn edge_module_resolves_from_src_redblue_on_both_engines() {
+    let dir = scratch_dir("src-redblue-module");
+    write(
+        &dir.join("src/tool.redblue"),
+        "module tool\n    to value()\n        give back 14\n    end\n    export all\nend\n",
+    );
+
+    assert_eq!(
+        analyzed_both_engines("import tool\ntool.value()", &dir),
+        number(14.0),
+        "a module living only at src/<name>.redblue must resolve on both engines"
+    );
+}
+
+#[test]
+fn edge_bundler_embeds_src_rb_module_when_modules_is_absent() {
+    let dir = scratch_dir("bundle-src-rb-module");
+    write(
+        &dir.join("src/tool.rb"),
+        "module tool\n    to value()\n        give back 21\n    end\n    export all\nend\n",
+    );
+    let entry = dir.join("main.rb");
+    write(&entry, "import tool\nsay tool.value()\ntool.value() + 1\n");
+
+    let bundled = redblue::bundle::bundle_source(&entry)
+        .expect("the bundler should resolve a package module under src/<name>.rb");
+    fs::remove_dir_all(dir.join("src")).expect("the source module directory should be removable");
+
+    for engine in [redblue::Engine::Bytecode, redblue::Engine::Interpreter] {
+        redblue::run_source_in_with_profile_engine(
+            &bundled,
+            &dir,
+            redblue::stdlib::StdlibProfile::Full,
+            engine,
+        )
+        .unwrap_or_else(|error| {
+            panic!("the bundled src rb module should run on {engine:?}: {error}")
+        });
+    }
+
+    assert_eq!(
+        both_engines(&bundled, &dir).expect("the bundled src rb module should answer"),
+        number(22.0),
+        "the bundled src/<name>.rb module must return what it computed after the source is gone"
+    );
+}
+
+#[test]
+fn edge_private_helper_in_declared_module_is_not_exported() {
+    let dir = scratch_dir("private-helper-not-exported");
+    let source = "module Guard\n\
+                  \x20   private to secret()\n\
+                  \x20       give back 3\n\
+                  \x20   end\n\
+                  \x20   export all\n\
+                  end\n\
+                  Guard.secret()";
+    let result = both_engines(source, &dir);
+    assert!(
+        result.is_err(),
+        "a private helper must not be callable through the module alias, got {result:?}"
+    );
+    match result {
+        Err(Error::Runtime(message, _)) => assert!(
+            message.contains("Module 'Guard' has no function 'secret'"),
+            "the refusal should name the private helper: {message}"
+        ),
+        other => panic!("a private helper call should fail at runtime, got {other:?}"),
+    }
+}
+
+#[test]
+fn edge_missing_module_import_is_an_error_on_both_engines() {
+    let dir = scratch_dir("missing-import-err");
+    let result = both_engines("import missing_for_error_check\n1", &dir);
+    assert!(
+        result.is_err(),
+        "importing a missing module must be an error on both engines, got {result:?}"
+    );
 }
