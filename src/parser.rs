@@ -3366,11 +3366,7 @@ impl Parser {
         };
 
         if self.async_to_ahead() {
-            return self.parse_async_declaration(
-                Visibility::Public,
-                Some(capacity),
-                span,
-            );
+            return self.parse_async_declaration(Visibility::Public, Some(capacity), span);
         }
         self.expect(&TokenKind::To)?;
         let is_method = matches!(

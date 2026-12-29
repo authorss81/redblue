@@ -45,6 +45,14 @@
 | `module_qualified_async_function_call_returns_task_handle` | Module dispatch: `Worker.twice(21)` on an `async to` module function returns an awaitable handle on both engines |
 | `edge_async_function_with_lru_cache_memoises_on_both_engines` | Cache branch: `lru_cache(10) async to` memoises repeated spawns on both engines |
 | `edge_async_function_contracts_are_rejected_by_both_engines` | Asserts failure: contracts on `async to` are rejected consistently by analyzer, walker and bytecode compiler |
+| `edge_await_bounds_a_task_that_never_stops_yielding` | Resource boundary: a task repeatedly yielding is bounded and refused on both engines |
+| `edge_async_recursion_reports_the_fiber_limit_on_both_engines` | Recursion boundary: async self-recursion reports the fiber limit identically |
+| `edge_unawaited_spawned_task_does_not_run_or_error_at_exit` | Lifecycle boundary: an unawaited spawned task neither runs silently nor errors at exit |
+| `edge_async_map_holds_sixteen_handles_and_refuses_a_seventeenth` | Collection boundary: async map callback handles stop at the sixteen-handle limit with a clean refusal |
+| `edge_private_and_public_async_module_declarations_parse_and_format` | Module declaration boundary: private/public `async to` forms parse and format stably |
+| `edge_channel_zero_capacity_is_refused` | Asserts failure: `new channel(0)` is refused with the documented capacity error on both engines |
+| `edge_channel_capacity_above_maximum_is_refused` | Asserts failure: a channel above the maximum capacity is refused on both engines |
+| `edge_async_task_carries_nested_record_through_channel` | Nested payload boundary: a record containing a list crosses a bounded channel from a spawned task |
 
 ## Gates
 | Gate | Result |
@@ -52,10 +60,10 @@
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
 | `cargo test --lib` | 1130 passed, 0 failed |
-| `cargo test --test phase_211_async_test` | 25 passed, 0 failed |
+| `cargo test --test phase_211_async_test` | 33 passed, 0 failed |
 | `cargo test --test keyword_reservation_test` | 50 passed, 0 failed |
 | `cargo test --test doc_blocks_test` | 30 passed, 0 failed |
-| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-211"` | PREFLIGHT CLEAN (all diff/report/test-policy checks passed) |
+| `RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-211"` | PREFLIGHT CLEAN (all diff/report/test-policy checks passed; report-honesty prints the documented under-claimed warning against the earlier 1993-test fast-suite run) |
 
 ## Invariants touched
 - `async`, `spawn` and `await` are contextual keywords rather than newly reserved lexer keywords, so programs using them as ordinary identifiers continue to parse and run.

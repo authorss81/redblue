@@ -470,10 +470,8 @@ say await Worker.open()
     assert_eq!(both_output(source), vec!["42"]);
     assert!(
         redblue::parser::parse(
-            redblue::lexer::Lexer::tokenize(
-                "public async to f()\n    give back 1\nend\n"
-            )
-            .expect("public async declaration should lex")
+            redblue::lexer::Lexer::tokenize("public async to f()\n    give back 1\nend\n")
+                .expect("public async declaration should lex")
         )
         .is_ok(),
         "an explicit public async declaration should parse"
@@ -581,4 +579,56 @@ say await positive(1)
         !analyzed.message().contains("Unknown variable"),
         "rejecting an async contract must still declare its name, got: {analyzed}"
     );
+}
+
+#[test]
+fn edge_channel_zero_capacity_is_refused() {
+    let source = "set c to new channel(0)\n";
+    let program = parse(source).expect("the channel declaration should parse");
+    let (_, walked) = redblue::run_isolated(&program);
+    assert!(
+        walked.is_err(),
+        "the tree-walking engine must refuse a zero-capacity channel"
+    );
+    let chunk = redblue::bytecode::compile_program(&program).expect("source should compile");
+    let mut vm = BytecodeVm::new();
+    vm.set_echo(false);
+    let vmmed = vm.run(&chunk);
+    assert!(
+        vmmed.is_err(),
+        "the bytecode VM must refuse a zero-capacity channel"
+    );
+    let message = vmmed
+        .expect_err("the zero-capacity channel must fail")
+        .to_string();
+    assert!(
+        message.contains("whole capacity from 1"),
+        "a zero-capacity channel must be refused with the documented capacity error, got: {message}"
+    );
+}
+
+#[test]
+fn edge_channel_capacity_above_maximum_is_refused() {
+    let message = both_error("set c to new channel(1048577)\n");
+    assert!(
+        message.contains("whole capacity from 1"),
+        "a channel above the maximum capacity must be refused with the documented capacity error, got: {message}"
+    );
+}
+
+#[test]
+fn edge_async_task_carries_nested_record_through_channel() {
+    let source = r#"
+async to produce(channel)
+    send { name: "worker", scores: [1, 2, 3] } to channel
+    give back 1
+end
+set c to new channel(1)
+set task to spawn produce(c)
+say await task
+set payload to receive from c
+say payload.name
+say length(payload.scores)
+"#;
+    assert_eq!(both_output(source), vec!["1", "worker", "3"]);
 }
