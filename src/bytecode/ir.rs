@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::bytecode::format::{loop_sites, Block, Constant, Instruction, LoopSite};
-use crate::bytecode::opcode::Opcode;
+use crate::bytecode::opcode::{Opcode, SET_PROPERTY_RECEIVER_LOAD};
 
 /// The index of a basic block inside an [`IrFunction`].
 pub type BlockId = u32;
@@ -218,7 +218,12 @@ pub enum IrOp {
     /// Pushes `constants[arg]`.
     Const(u32),
     /// Reads the named variable.
-    Load(u32),
+    ///
+    /// `receiver` is true when the load supplies the object of a
+    /// `set OBJECT.field to value` statement. An unbound receiver yields
+    /// `nothing` instead of `Unknown variable`, matching the bytecode VM and
+    /// tree-walking interpreter; every other load keeps failing on a miss.
+    Load { name: u32, receiver: bool },
     /// Binds the named variable to a value.
     Store { name: u32, value: ValueId },
     /// Binds a loop header's variable from the active loop sequence.
@@ -425,7 +430,10 @@ fn lower_block_internal(
                     instructions[block_id].push(IrInstruction {
                         offset: offset_u32,
                         result: Some(result),
-                        op: IrOp::Load(instruction.arg),
+                        op: IrOp::Load {
+                            name: instruction.arg,
+                            receiver: instruction.aux == SET_PROPERTY_RECEIVER_LOAD,
+                        },
                     });
                     stack.push(result);
                 }
@@ -1115,7 +1123,7 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
                         matches!(
                             instruction.op,
                             IrOp::Const(_)
-                                | IrOp::Load(_)
+                                | IrOp::Load { .. }
                                 | IrOp::DefFunction { .. }
                                 | IrOp::Copy(_)
                                 | IrOp::Binary { .. }
@@ -1194,7 +1202,7 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
             let produces = matches!(
                 instruction.op,
                 IrOp::Const(_)
-                    | IrOp::Load(_)
+                    | IrOp::Load { .. }
                     | IrOp::DefFunction { .. }
                     | IrOp::Copy(_)
                     | IrOp::Binary { .. }
@@ -1383,7 +1391,7 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
             let uses: Vec<ValueId> = match &instruction.op {
                 IrOp::Nop
                 | IrOp::Const(_)
-                | IrOp::Load(_)
+                | IrOp::Load { .. }
                 | IrOp::DefFunction { .. }
                 | IrOp::StoreLoopVariable(_)
                 | IrOp::DropBinding(_) => Vec::new(),

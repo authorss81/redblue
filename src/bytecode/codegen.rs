@@ -19,7 +19,8 @@ use crate::parser::{BinaryOp, Expr, Pattern, Program, Statement, Stmt, UnaryOp};
 use crate::bytecode::format::{Block, BlockKind, Chunk, Constant, Instruction, MAX_BLOCK_DEPTH};
 use crate::bytecode::opcode::Opcode;
 use crate::bytecode::{
-    END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, STATEMENT_MARKER,
+    END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, SET_PROPERTY_RECEIVER_LOAD,
+    STATEMENT_MARKER,
 };
 
 /// The name a `repeat ... times` loop counts in.
@@ -626,7 +627,7 @@ impl Compiler {
                 value,
             } => {
                 let object = self.text(object_name);
-                emit(code, Opcode::Load, object, 0, line);
+                emit(code, Opcode::Load, object, SET_PROPERTY_RECEIVER_LOAD, line);
                 self.expr(value, code, blocks, depth, line)?;
                 let target = self.text(&format!("{object_name}.{property}"));
                 emit(code, Opcode::SetProperty, target, 0, line);

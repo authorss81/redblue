@@ -254,3 +254,527 @@ fn edge_unbound_set_property_is_noop_and_does_not_hide_value_failure() {
         String::from_utf8_lossy(&default_bad_load.stderr)
     );
 }
+
+#[test]
+fn edge_run_default_engine_reports_line_granular_runtime_column() {
+    let dir = scratch_dir("runtime-column-drift");
+    let file = dir.join("indented.rbl");
+    fs::write(
+        &file,
+        "to failing()\n    set total to 1 + \"x\"\nend\nfailing()\n",
+    )
+    .expect("program should be writable");
+    let path = file.to_str().expect("utf-8 path");
+
+    let default = run(&["run", path], &dir);
+    let interpreter = run(&["run", "--interpreter", path], &dir);
+    cleanup(&dir);
+
+    assert!(
+        !default.status.success() && !interpreter.status.success(),
+        "both engines must fail on the same runtime error"
+    );
+    let default_err = String::from_utf8_lossy(&default.stderr);
+    let interpreter_err = String::from_utf8_lossy(&interpreter.stderr);
+    assert!(
+        default_err.contains("RuntimeError: Cannot add non-numbers")
+            && default_err.contains("indented.rbl:2:1"),
+        "the default bytecode engine is line-granular and reports column 1, got: {default_err}"
+    );
+    assert!(
+        interpreter_err.contains("RuntimeError: Cannot add non-numbers")
+            && interpreter_err.contains("indented.rbl:2:5"),
+        "the interpreter reports the statement's exact start column, got: {interpreter_err}"
+    );
+    assert!(
+        default_err.contains("indented.rbl:2:") && interpreter_err.contains("indented.rbl:2:"),
+        "both engines must agree on the failing line, got: default={default_err:?}, interpreter={interpreter_err:?}"
+    );
+    assert!(
+        interpreter_err.lines().next() == default_err.lines().next(),
+        "the diagnostic title must stay identical across engines: default={default_err:?}, interpreter={interpreter_err:?}"
+    );
+}
+
+#[test]
+fn edge_unbound_set_property_noop_in_loop_branch_and_function_bodies() {
+    let dir = scratch_dir("unbound-set-property-control-flow");
+    let file = dir.join("control.rbl");
+    fs::write(
+        &file,
+        "for each x in [1, 2]\n\
+             set Missing.count to x + 1\n\
+         end\n\
+         if yes then\n\
+             set Missing.flag to \"on\"\n\
+         end\n\
+         to update()\n\
+             set Missing.done to yes\n\
+         end\n\
+         update()\n\
+         say \"ok\"\n",
+    )
+    .expect("program should be writable");
+    let path = file.to_str().expect("utf-8 path");
+
+    let default = run(&["run", path], &dir);
+    let interpreter = run(&["run", "--interpreter", path], &dir);
+    cleanup(&dir);
+
+    assert!(
+        default.status.success(),
+        "default engine must treat unbound property targets as no-ops inside loop/if/function: {}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    assert!(
+        interpreter.status.success(),
+        "interpreter failed on the same control-flow program: {}",
+        String::from_utf8_lossy(&interpreter.stderr)
+    );
+    assert_eq!(default.stdout, b"ok\n");
+    assert_eq!(default.stdout, interpreter.stdout);
+}
+
+#[test]
+fn edge_unbound_set_property_value_expression_markers_still_noop() {
+    let dir = scratch_dir("unbound-set-property-markers");
+    let file = dir.join("might_fail.rbl");
+    fs::write(
+        &file,
+        "to helper()\n    give back 1\nend\nset Missing.f to (might fail helper())\nsay \"ok\"\n",
+    )
+    .expect("program should be writable");
+    let path = file.to_str().expect("utf-8 path");
+
+    let default = run(&["run", path], &dir);
+    let interpreter = run(&["run", "--interpreter", path], &dir);
+    cleanup(&dir);
+
+    assert!(
+        default.status.success(),
+        "a `might fail` value expression must still reach SET_PROPERTY: {}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    assert!(interpreter.status.success());
+    assert_eq!(default.stdout, b"ok\n");
+    assert_eq!(default.stdout, interpreter.stdout);
+
+    // A synthetic value expression carrying its own STATEMENT_MARKER must not
+    // disturb the compiler's explicit receiver flag on the receiver `LOAD`.
+    use redblue::bytecode::{
+        Block, BlockKind, Chunk, Constant, Instruction, Opcode, SET_PROPERTY_RECEIVER_LOAD,
+        STATEMENT_MARKER,
+    };
+    let instruction = |opcode, arg, aux, line| Instruction {
+        opcode,
+        arg,
+        aux,
+        line,
+    };
+    let chunk = Chunk {
+        constants: vec![
+            Constant::Text("Missing".to_string()),
+            Constant::Number(1.0),
+            Constant::Text("Missing.f".to_string()),
+            Constant::Text("ok".to_string()),
+        ],
+        main: Block {
+            name: "main".to_string(),
+            kind: BlockKind::Main,
+            arity: 0,
+            params: Vec::new(),
+            code: vec![
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 1),
+                instruction(Opcode::Load, 0, SET_PROPERTY_RECEIVER_LOAD, 1),
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 1),
+                instruction(Opcode::PushConst, 1, 0, 1),
+                instruction(Opcode::SetProperty, 2, 0, 1),
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 2),
+                instruction(Opcode::PushConst, 3, 0, 2),
+                instruction(Opcode::Say, 0, 0, 2),
+            ],
+            blocks: Vec::new(),
+        },
+    };
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    vm.set_echo(false);
+    let run = vm
+        .run(&chunk)
+        .expect("a nested statement marker inside the value expression must still no-op");
+    assert_eq!(run, redblue::Value::Nothing());
+    assert_eq!(vm.take_output(), vec!["ok".to_string()]);
+}
+
+#[test]
+fn edge_unbound_set_property_rejects_nested_index_targets_and_property_reads() {
+    let dir = scratch_dir("unbound-set-property-negative");
+    let nested_property = dir.join("nested_property.rbl");
+    let index_target = dir.join("index_target.rbl");
+    let property_read = dir.join("property_read.rbl");
+    fs::write(&nested_property, "set Missing.a.b to 1\n")
+        .expect("nested property program should be writable");
+    fs::write(&index_target, "set Missing[0] to 1\n")
+        .expect("index target program should be writable");
+    fs::write(&property_read, "say Missing.field\n")
+        .expect("property read program should be writable");
+
+    for (name, file, expected) in [
+        (
+            "nested property target",
+            &nested_property,
+            "ParserError: Expected 'to' but got Dot",
+        ),
+        (
+            "index target",
+            &index_target,
+            "ParserError: Expected 'to' but got LeftBracket",
+        ),
+        (
+            "property read",
+            &property_read,
+            "AnalyzerError: Unknown variable 'Missing'",
+        ),
+    ] {
+        let path = file.to_str().expect("utf-8 path");
+        let default = run(&["run", path], &dir);
+        let interpreter = run(&["run", "--interpreter", path], &dir);
+        let default_err = String::from_utf8_lossy(&default.stderr);
+        let interpreter_err = String::from_utf8_lossy(&interpreter.stderr);
+        assert!(
+            !default.status.success(),
+            "{name} must still be refused on the default engine, got: {default_err}"
+        );
+        assert!(
+            !interpreter.status.success(),
+            "{name} must still be refused on the interpreter, got: {interpreter_err}"
+        );
+        assert!(
+            default_err.contains(expected) && interpreter_err.contains(expected),
+            "{name} must report {expected:?}: default={default_err:?}, interpreter={interpreter_err:?}"
+        );
+    }
+    cleanup(&dir);
+}
+
+#[test]
+fn edge_bytecode_default_engine_reports_missing_module_as_error() {
+    let dir = scratch_dir("missing-module-error");
+    let result = redblue::run_source_in_with_profile_engine(
+        "import DefinitelyMissingModule\n",
+        &dir,
+        redblue::stdlib::StdlibProfile::Full,
+        redblue::Engine::Bytecode,
+    );
+    cleanup(&dir);
+    assert!(
+        result.is_err(),
+        "importing a module that does not exist must fail cleanly"
+    );
+    let error = result.expect_err("missing module must be an error");
+    assert!(
+        error
+            .to_string()
+            .contains("Cannot find module 'DefinitelyMissingModule'"),
+        "the failure must name the missing module, got: {error}"
+    );
+}
+
+#[test]
+fn edge_unbound_statement_starts_are_not_receiver_noops() {
+    let dir = scratch_dir("unbound-statement-starts");
+    let cases = [
+        (
+            "set_value",
+            "set x to Missing\n",
+            "AnalyzerError: Unknown variable 'Missing'",
+        ),
+        (
+            "if_condition",
+            "if Missing then\n    say \"yes\"\nend\n",
+            "AnalyzerError: Unknown variable 'Missing'",
+        ),
+        (
+            "for_iterable",
+            "for each x in Missing\n    say x\nend\n",
+            "AnalyzerError: Unknown variable 'Missing'",
+        ),
+        (
+            "give_back",
+            "to f()\n    give back Missing\nend\nsay f()\n",
+            "AnalyzerError: Unknown variable 'Missing'",
+        ),
+        (
+            "expect_actual",
+            "expect Missing to be 1\n",
+            "AnalyzerError: Unknown variable 'Missing'",
+        ),
+        (
+            "call_expression",
+            "Missing()\n",
+            "RuntimeError: Unknown function 'Missing'",
+        ),
+    ];
+    for (name, source, expected) in cases {
+        let file = dir.join(format!("{name}.rbl"));
+        fs::write(&file, source).expect("program should be writable");
+        let path = file.to_str().expect("utf-8 path");
+        let default = run(&["run", path], &dir);
+        let interpreter = run(&["run", "--interpreter", path], &dir);
+        let default_err = String::from_utf8_lossy(&default.stderr);
+        let interpreter_err = String::from_utf8_lossy(&interpreter.stderr);
+        assert!(
+            !default.status.success(),
+            "{name} must fail on the default engine, got: {default_err}"
+        );
+        assert!(
+            !interpreter.status.success(),
+            "{name} must fail on the interpreter, got: {interpreter_err}"
+        );
+        assert!(
+            default_err.contains(expected) && interpreter_err.contains(expected),
+            "{name} must report {expected:?}: default={default_err:?}, interpreter={interpreter_err:?}"
+        );
+    }
+    cleanup(&dir);
+}
+
+#[test]
+fn edge_unbound_set_property_evaluates_value_expression_forms_then_noops() {
+    let dir = scratch_dir("unbound-set-property-value-forms");
+    let file = dir.join("value_forms.rbl");
+    fs::write(
+        &file,
+        "set xs to [10, 20]\n\
+         set Missing.indexed to xs[0]\n\
+         set Missing.lambda to to (x)\n\
+             give back x + 1\n\
+         end\n\
+         set Missing.both to yes and no\n\
+         set Missing.either to no or yes\n\
+         set Missing.negated to not yes\n\
+         set Missing.list to [1, 2]\n\
+         set Missing.record to {a: 1}\n\
+         set Missing.text to \"n={xs[0]}\"\n\
+         set Missing.call to length(xs)\n\
+         say \"ok\"\n",
+    )
+    .expect("program should be writable");
+    let path = file.to_str().expect("utf-8 path");
+
+    let default = run(&["run", path], &dir);
+    let interpreter = run(&["run", "--interpreter", path], &dir);
+    cleanup(&dir);
+
+    assert!(
+        default.status.success(),
+        "default engine must evaluate every value form then no-op the unbound target: {}",
+        String::from_utf8_lossy(&default.stderr)
+    );
+    assert!(
+        interpreter.status.success(),
+        "interpreter failed on the same value-form program: {}",
+        String::from_utf8_lossy(&interpreter.stderr)
+    );
+    assert_eq!(default.stdout, b"ok\n");
+    assert_eq!(default.stdout, interpreter.stdout);
+}
+
+#[test]
+fn edge_unbound_set_property_requires_explicit_receiver_flag() {
+    use redblue::bytecode::{
+        Block, BlockKind, Chunk, Constant, Instruction, Opcode, SET_PROPERTY_RECEIVER_LOAD,
+        STATEMENT_MARKER,
+    };
+    let instruction = |opcode, arg, aux, line| Instruction {
+        opcode,
+        arg,
+        aux,
+        line,
+    };
+    let constants = || {
+        vec![
+            Constant::Text("Missing".to_string()),
+            Constant::Number(1.0),
+            Constant::Text("Missing.f".to_string()),
+            Constant::Text("ok".to_string()),
+        ]
+    };
+
+    // An unflagged LOAD immediately before SET_PROPERTY is still an ordinary
+    // load, not a receiver: the old shape scan would have accepted this.
+    let unflagged = Chunk {
+        constants: constants(),
+        main: Block {
+            name: "main".to_string(),
+            kind: BlockKind::Main,
+            arity: 0,
+            params: Vec::new(),
+            code: vec![
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 1),
+                instruction(Opcode::Load, 0, 0, 1),
+                instruction(Opcode::PushConst, 1, 0, 1),
+                instruction(Opcode::SetProperty, 2, 0, 1),
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 2),
+                instruction(Opcode::PushConst, 3, 0, 2),
+                instruction(Opcode::Say, 0, 0, 2),
+            ],
+            blocks: Vec::new(),
+        },
+    };
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    vm.set_echo(false);
+    let error = vm
+        .run(&unflagged)
+        .expect_err("an unflagged unbound LOAD before SET_PROPERTY must still fail");
+    assert!(
+        error.to_string().contains("Unknown variable 'Missing'"),
+        "the failure must name the unbound load, got: {error}"
+    );
+
+    // An unflagged load in one statement must not be rescued by a flagged
+    // SET_PROPERTY receiver in a later statement either.
+    let cross_statement = Chunk {
+        constants: constants(),
+        main: Block {
+            name: "main".to_string(),
+            kind: BlockKind::Main,
+            arity: 0,
+            params: Vec::new(),
+            code: vec![
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 1),
+                instruction(Opcode::Load, 0, 0, 1),
+                instruction(Opcode::Pop, 0, 0, 1),
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 2),
+                instruction(Opcode::Load, 0, SET_PROPERTY_RECEIVER_LOAD, 2),
+                instruction(Opcode::PushConst, 1, 0, 2),
+                instruction(Opcode::SetProperty, 2, 0, 2),
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 3),
+                instruction(Opcode::PushConst, 3, 0, 3),
+                instruction(Opcode::Say, 0, 0, 3),
+            ],
+            blocks: Vec::new(),
+        },
+    };
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    vm.set_echo(false);
+    let error = vm
+        .run(&cross_statement)
+        .expect_err("an unflagged load must fail even when a later statement sets a property");
+    assert!(
+        error.to_string().contains("Unknown variable 'Missing'"),
+        "the failure must name the unbound load, got: {error}"
+    );
+}
+
+#[test]
+fn edge_unbound_receiver_load_tiers_through_ir_without_unknown_variable() {
+    use redblue::bytecode::{
+        Block, BlockKind, Chunk, Constant, Instruction, Opcode, SET_PROPERTY_RECEIVER_LOAD,
+        STATEMENT_MARKER,
+    };
+    let instruction = |opcode, arg, aux, line| Instruction {
+        opcode,
+        arg,
+        aux,
+        line,
+    };
+    // A loop whose body carries the compiler's flagged receiver LOAD for an
+    // unbound name. OSR lowers and executes the loop through the SSA IR/JIT
+    // path, so a dropped receiver flag would surface as `Unknown variable`.
+    let chunk = Chunk {
+        constants: vec![
+            Constant::Text("i".to_string()),
+            Constant::Text("Missing".to_string()),
+            Constant::Number(0.0),
+            Constant::Number(3.0),
+            Constant::Number(1.0),
+            Constant::Text("ok".to_string()),
+        ],
+        main: Block {
+            name: "main".to_string(),
+            kind: BlockKind::Main,
+            arity: 0,
+            params: Vec::new(),
+            code: vec![
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 1),
+                instruction(Opcode::PushConst, 2, 0, 1),
+                instruction(Opcode::Store, 0, 0, 1),
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 2),
+                instruction(Opcode::Load, 0, 0, 2),
+                instruction(Opcode::PushConst, 3, 0, 2),
+                instruction(Opcode::Less, 0, 0, 2),
+                instruction(Opcode::JumpIfFalse, 17, 0, 2),
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 3),
+                instruction(Opcode::Load, 1, SET_PROPERTY_RECEIVER_LOAD, 3),
+                instruction(Opcode::Pop, 0, 0, 3),
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 4),
+                instruction(Opcode::Load, 0, 0, 4),
+                instruction(Opcode::PushConst, 4, 0, 4),
+                instruction(Opcode::Add, 0, 0, 4),
+                instruction(Opcode::Store, 0, 0, 4),
+                instruction(Opcode::Jump, 4, 0, 4),
+                instruction(Opcode::Nop, STATEMENT_MARKER, 0, 5),
+                instruction(Opcode::PushConst, 5, 0, 5),
+                instruction(Opcode::Say, 0, 0, 5),
+            ],
+            blocks: Vec::new(),
+        },
+    };
+    let mut vm = redblue::bytecode::vm::BytecodeVm::with_hot_loop_threshold(1);
+    vm.set_echo(false);
+    vm.set_osr_enabled(true);
+    let result = vm.run(&chunk);
+    assert!(
+        result.is_ok(),
+        "tiered OSR must treat a flagged unbound receiver LOAD as nothing: {result:?}"
+    );
+    assert_eq!(vm.take_output(), vec!["ok".to_string()]);
+    assert!(
+        vm.osr_entries() >= 1,
+        "the hot loop must enter tiered IR execution"
+    );
+    assert_eq!(
+        vm.osr_bailouts(),
+        0,
+        "the flagged receiver LOAD must execute in IR without deoptimizing"
+    );
+}
+
+#[test]
+fn edge_unbound_receiver_load_ir_returns_nothing_on_every_jit_backend() {
+    use redblue::bytecode::ir::{IrBlock, IrFunction, IrInstruction, IrOp, IrTerminator};
+    use redblue::bytecode::jit::{compile_function_with_backend, BackendKind};
+    let function = IrFunction {
+        name: "receiver".to_string(),
+        blocks: vec![IrBlock {
+            id: 0,
+            offset: 0,
+            stack_depth: 0,
+            phis: Vec::new(),
+            instructions: vec![IrInstruction {
+                offset: 0,
+                result: Some(0),
+                op: IrOp::Load {
+                    name: 0,
+                    receiver: true,
+                },
+            }],
+            terminator: IrTerminator::Return(Some(0)),
+        }],
+        value_count: 1,
+    };
+    let constants = vec![redblue::bytecode::Constant::Text("Missing".to_string())];
+    let mut backends = vec![BackendKind::Portable];
+    if BackendKind::native_supported() {
+        backends.insert(0, BackendKind::X86_64Native);
+    }
+    for backend in backends {
+        let program = compile_function_with_backend(&function, &constants, backend)
+            .unwrap_or_else(|error| panic!("{backend:?} must compile the receiver load: {error}"));
+        let output = program
+            .run(&[])
+            .unwrap_or_else(|error| panic!("{backend:?} must run the receiver load: {error}"));
+        assert_eq!(output.value, redblue::Value::Nothing(), "{backend:?}");
+        assert!(output.output.is_empty(), "{backend:?}");
+    }
+}

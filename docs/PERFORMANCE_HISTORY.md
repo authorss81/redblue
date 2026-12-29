@@ -1007,13 +1007,15 @@ When executing any optimization phase, the agent must adhere to the following pr
   authoritative engine comparison.
 * **Semantic Invariant**: output is identical on both engines for all four
   benchmarks (`499999500000`, `500000`, `46368`, `1249975000`) and the benchmark
-  script verifies exact output on every timed run. `cargo test --lib`
-  (1020 passed), `tests/differential_test.rs` (85 passed),
-  `tests/doc_blocks_test.rs` (30 passed), `tests/spec_conformance_test.rs`
-  (31 passed), `tests/phase_213_default_engine_test.rs` (6 passed),
+  script verifies exact output on every timed run. At the final round-2
+  verification snapshot, `cargo test --lib` (1134 passed),
+  `tests/differential_test.rs` (85 passed), `tests/doc_blocks_test.rs`
+  (30 passed), `tests/spec_conformance_test.rs` (31 passed),
+  `tests/phase_213_default_engine_test.rs` (14 passed),
   `tests/phase_208_say_flush_test.rs` (7 passed), `tests/capability_test.rs`
   (19 passed), `tests/coverage_test.rs` (24 passed), `tests/package_cli_test.rs`
-  (34 passed), `tests/stdlib_profile_test.rs` (19 passed), and
+  (34 passed), `tests/stdlib_profile_test.rs` (19 passed),
+  `tests/package_security_test.rs` (7 passed), and
   `tests/bytecode_vm_test.rs` (86 passed) are green.
 * **Reproduction**:
   ```bash

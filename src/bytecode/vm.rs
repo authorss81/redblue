@@ -48,7 +48,8 @@ use crate::bytecode::jit::{
 use crate::bytecode::opcode::Opcode;
 use crate::bytecode::sra::{self, SraAction, SraCandidate, SraPlan, DISCARD_FIELD};
 use crate::bytecode::{
-    END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, STATEMENT_MARKER,
+    END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, SET_PROPERTY_RECEIVER_LOAD,
+    STATEMENT_MARKER,
 };
 use crate::error::{Error, LimitKind, Result, Span};
 use crate::failure::{value_of as failure_value, FailureKind};
@@ -1525,9 +1526,10 @@ impl BytecodeVm {
     /// [`crate::manifest::Pins::for_test_with_features`]. OSR is enabled by the
     /// caller when the test suite uses the tiered engine.
     pub fn new_test_in_with_features(root: &std::path::Path, features: &[String]) -> Self {
-        // A test body is a program boundary, so the reader table starts empty
-        // just as it does for `new_in`.
+        // A test body is a program boundary, so the reader and window handle
+        // tables start empty just as they do for `new_in`.
         crate::stream::reset();
+        crate::window::reset();
         let mut vm = Self::in_dir(root);
         vm.pins = crate::manifest::Pins::for_test_with_features(root, features);
         vm
@@ -3327,17 +3329,21 @@ impl BytecodeVm {
         }
     }
 
-    fn load_variable(&mut self, name: &str, frame: usize) -> Result<()> {
+    fn load_variable(
+        &mut self,
+        name: &str,
+        frame: usize,
+        set_property_receiver: bool,
+    ) -> Result<()> {
         let Some(value) = self.get_var(name) else {
             // The tree-walking VM treats `set Missing.field to value` as a
             // no-op when `Missing` is unbound: it evaluates the value, finds
             // no binding to write back to, and leaves the program running.
-            // The compiler still emits a receiver `LOAD` so `SET_PROPERTY`
-            // can keep its stack effect. If this `LOAD` is that receiver,
-            // push `nothing` for it; the following `SET_PROPERTY` will find
-            // the binding absent and do nothing, exactly as the tree walker
-            // does. A `LOAD` used as a value still fails as before.
-            if self.is_unbound_set_property_receiver(frame, name) {
+            // The compiler marks that receiver `LOAD` with
+            // `SET_PROPERTY_RECEIVER_LOAD`, so only a flagged receiver pushes
+            // `nothing` here and lets the following `SET_PROPERTY` find the
+            // binding absent. Every ordinary `LOAD` still fails as before.
+            if set_property_receiver {
                 self.push(Value::Nothing());
                 self.advance(frame);
                 return Ok(());
@@ -3354,46 +3360,6 @@ impl BytecodeVm {
         self.push(value);
         self.advance(frame);
         Ok(())
-    }
-
-    /// Whether the `LOAD` at this frame's current instruction is the receiver
-    /// the compiler emitted for the `set OBJECT.field to value` statement it
-    /// begins, so an unbound `OBJECT` behaves as the tree-walker's no-op.
-    fn is_unbound_set_property_receiver(&self, frame: usize, name: &str) -> bool {
-        let Some(ip) = self.frames.get(frame).map(|current| current.ip) else {
-            return false;
-        };
-        let Ok(Some(previous)) = (if ip > 0 {
-            self.instruction_at(frame, ip - 1)
-        } else {
-            Ok(None)
-        }) else {
-            return false;
-        };
-        if previous.opcode != Opcode::Nop || previous.arg != STATEMENT_MARKER {
-            return false;
-        }
-        let len = self.code_len(frame);
-        for index in ip + 1..len {
-            let Ok(Some(instruction)) = self.instruction_at(frame, index) else {
-                return false;
-            };
-            if instruction.opcode == Opcode::Nop && instruction.arg == STATEMENT_MARKER {
-                return false;
-            }
-            if instruction.opcode != Opcode::SetProperty {
-                continue;
-            }
-            let Ok(target) = self.constant_text(instruction.arg) else {
-                return false;
-            };
-            if let Some((object, _)) = target.split_once('.') {
-                if object == name {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// Runs one instruction a scalar-replacement plan intercepts.
@@ -3488,7 +3454,7 @@ impl BytecodeVm {
                     Ok(())
                 } else {
                     let name = self.constant_text(instruction.arg)?;
-                    self.load_variable(&name, frame)
+                    self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
                 }
             }
             SraAction::ReadProperty { candidate, field } => {
@@ -3507,7 +3473,7 @@ impl BytecodeVm {
                     Ok(())
                 } else {
                     let name = self.constant_text(instruction.arg)?;
-                    self.load_variable(&name, frame)
+                    self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
                 }
             }
             SraAction::WriteProperty { candidate, field } => {
@@ -3743,7 +3709,7 @@ impl BytecodeVm {
             }
             Opcode::Load => {
                 let name = self.constant_text(instruction.arg)?;
-                self.load_variable(&name, frame)
+                self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
             }
             Opcode::Store => self.store(instruction, frame),
             Opcode::Drop => {
@@ -9061,9 +9027,13 @@ impl BytecodeVm {
                     .as_ref()
                     .map(|package| package.allowed.as_slice())
                     .unwrap_or(crate::capability::Capability::ALL);
-                let _module_package_guard = crate::capability::enter_package(name.clone(), allowed);
+                // Reading and compiling the module's own file happens before
+                // its package capability scope is entered, matching the
+                // tree-walking VM: the module's declaration governs the code
+                // it runs, not the loader's access to the file itself.
                 let (compiled, functions, program) =
                     self.compile_module(&path, &name, self.span())?;
+                let _module_package_guard = crate::capability::enter_package(name.clone(), allowed);
                 let chunk = Arc::new(compiled);
                 self.record_chunk_invocation(&chunk);
                 let published = parser::module_file_published_names(parser::module_body(&program));

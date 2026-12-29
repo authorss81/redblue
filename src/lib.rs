@@ -968,22 +968,8 @@ pub fn run_test_with_options(
             // Run the listing this command already collected. Calling
             // `run_tests_in` here would walk the whole tree again and could even
             // disagree with the emptiness check if a file changed between walks.
-            let (results, reports) = if coverage {
-                let mut harness = testing::TestHarness::new();
-                harness.set_engine(engine);
-                harness.enable_coverage();
-                for file in &test_files {
-                    if let Err(error) = harness.run_file(file) {
-                        harness.add_source_error_at(file, &error);
-                    }
-                }
-                (harness.results(), harness.coverage_reports().to_vec())
-            } else {
-                (
-                    testing::run_test_files_with_engine(&test_files, engine)?,
-                    Vec::new(),
-                )
-            };
+            let (results, reports) =
+                testing::run_test_files_with_options(&test_files, engine, coverage)?;
             if coverage {
                 print_coverage(&reports);
             }
@@ -2009,9 +1995,11 @@ fn print_help() {
     println!("Usage:");
     println!("  rb              Start interactive REPL");
     println!("  rb <file>      Run a Redblue file");
-    println!("  rb run <file>  Run a Redblue file on the tiered bytecode VM");
     println!(
-        "  rb run [--profile <core|full>] [--interpreter] <file> [args...]  Run with a profile or tree-walking fallback"
+        "  rb run <file>  Run a Redblue file on the tiered bytecode VM (runtime errors are line-granular at column 1)"
+    );
+    println!(
+        "  rb run [--profile <core|full>] [--interpreter] <file> [args...]  Run with a profile or tree-walking fallback (--interpreter keeps exact statement columns)"
     );
     println!(
         "  rb profile [--folded|--flamegraph] [--allow-*] <file> [args...]  Profile function calls (report on stderr)"

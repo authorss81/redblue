@@ -1228,6 +1228,15 @@ with no position says so without a second spelling. `line` is the position to
 read on both engines — a `.rbc` instruction carries a line and no column, so the
 two place a failure at a different column by their own convention.
 
+The CLI contract follows the same rule. Lexer, parser and analyzer diagnostics
+carry the exact source column on every path. For runtime failures, the default
+`rb run` engine (the tiered bytecode VM, like `rb vm`) is line-granular and
+reports column 1; the exact runtime column is only available under
+`rb run --interpreter`, whose tree-walking engine reports the failing
+statement's column. A differential run of default `rb run` against
+`rb run --interpreter` therefore compares line and message while pinning the
+exact column through the interpreter side.
+
 The name a typed handler binds is an ordinary name, and it is optional:
 `catch error of Runtime problem` binds `problem`, and `catch error of Runtime`
 binds `error` — the same word the untyped handler binds it as, written where the

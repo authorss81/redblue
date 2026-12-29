@@ -209,7 +209,7 @@ always `0`.
 | 0 | `NOP` | `STATEMENT_MARKER`, `END_TRY_MARKER`, or `0` for the filler | — | nothing; see below |
 | 1 | `PUSH_CONST` | constant index | — | pushes the constant |
 | 2 | `POP` | — | — | drops the top |
-| 3 | `LOAD` | name index | — | pushes the value of a variable |
+| 3 | `LOAD` | name index | `1` when the receiver of a `SET_PROPERTY`, else — | pushes the value of a variable |
 | 4 | `STORE` | name index | — | pops into a variable |
 | 5 | `SAY` | — | — | prints and pops |
 | 6 | `PRINT` | — | — | prints in internal form and pops |
@@ -262,6 +262,12 @@ always `0`.
 | 53 | `DROP` | name index | — | releases the named local binding: the last use is over, so its value may be reclaimed now; a global of the same name is left alone |
 | 54 | `ADD_INT` | — | — | pops two, pushes their sum through the exact-`i64` fast path; a non-integer operand or `i64` overflow falls back to `ADD` |
 | 55 | `ADD_NUM` | — | — | pops two, pushes their sum through the finite-`f64` fast path; a non-number operand or non-finite sum falls back to `ADD` |
+
+`LOAD`'s `aux` is `1` only when the compiler emitted it as the receiver of a
+`set OBJECT.field to value` statement, and `0` for every other load. The flag
+lets a VM treat an unbound `OBJECT` as a no-op after evaluating the value
+without guessing from the surrounding bytecode; a `LOAD` without it always
+reports an unknown variable when the binding is absent.
 
 A recovery target names an instruction, so an offset of `len` or more — the block's
 own length, one past its last instruction — is a malformed file and is reported
