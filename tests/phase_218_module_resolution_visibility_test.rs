@@ -1044,6 +1044,53 @@ fn edge_package_json_beside_ruby_rb_source_is_not_a_package_root() {
 }
 
 #[test]
+fn edge_rb_toml_package_with_legacy_rb_source_is_a_package_root() {
+    let base = scratch_dir("rb-toml-legacy-rb-source");
+    write(
+        &base.join("redblue.manifest"),
+        "name enclosing\nversion 0.1.0\n",
+    );
+    let pkg = base.join("pkg");
+    write(
+        &pkg.join("rb.toml"),
+        "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &pkg.join("src/tool.rb"),
+        "module tool\n    to answer()\n        give back 42\n    end\n    export all\nend\n",
+    );
+    let test_file = pkg.join("tests/tool_test.rbl");
+    write(
+        &test_file,
+        "test \"legacy rb package root\"\n    import tool\n    expect tool.answer() to be 42\nend\n",
+    );
+    let expected = fs::canonicalize(&pkg).expect("fixture package should canonicalise");
+
+    assert_eq!(
+        find_test_root(&test_file),
+        Some(expected),
+        "an rb.toml [package] marker beside legacy src/*.rb sources must still root its tests"
+    );
+    assert!(
+        check_project_root(&pkg).is_ok(),
+        "an rb.toml [package] package with legacy .rb sources must pass check_project_root"
+    );
+    for engine in [redblue::Engine::Bytecode, redblue::Engine::Interpreter] {
+        let mut harness = redblue::testing::TestHarness::new();
+        harness.set_engine(engine);
+        harness
+            .run_file(&test_file)
+            .expect("the harness should read the legacy-rb package test file");
+        let results = harness.results();
+        assert_eq!(
+            (results.passed, results.failed),
+            (1, 0),
+            "a legacy .rb module in an rb.toml package must resolve on {engine:?}: {results:?}"
+        );
+    }
+}
+
+#[test]
 fn edge_rb_toml_package_header_with_trailing_comment_is_accepted() {
     let base = scratch_dir("rb-toml-trailing-comment");
     write(
@@ -1635,6 +1682,58 @@ fn edge_import_placeholder_still_resolves_declared_module_property_on_both_engin
     );
 }
 
+fn collect_flagged_load_names(
+    block: &redblue::bytecode::Block,
+    constants: &[redblue::bytecode::Constant],
+    names: &mut Vec<String>,
+) {
+    for instruction in &block.code {
+        if instruction.opcode == redblue::bytecode::Opcode::Load
+            && instruction.aux == redblue::bytecode::MODULE_PROPERTY_RECEIVER_LOAD
+        {
+            let name = match constants.get(instruction.arg as usize) {
+                Some(redblue::bytecode::Constant::Text(text)) => text.clone(),
+                other => panic!("flagged LOAD names no text constant: {other:?}"),
+            };
+            names.push(name);
+        }
+    }
+    for child in &block.blocks {
+        collect_flagged_load_names(child, constants, names);
+    }
+}
+
+#[test]
+fn edge_property_receiver_flag_is_scoped_to_module_and_import_names() {
+    let source = "module Bag\n\
+                  \x20   set items to [3, 4]\n\
+                  \x20   export all\n\
+                  end\n\
+                  import Bag as B\n\
+                  object Shape\n\
+                  \x20   has label default \"shape\"\n\
+                  \x20   to can describe()\n\
+                  \x20       give back this.label\n\
+                  \x20   end\n\
+                  end\n\
+                  set r to { x: 1 }\n\
+                  set shape to Shape\n\
+                  say r.x\n\
+                  say shape.label\n\
+                  say B.items[0] + Bag.items[1]\n";
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut flagged = Vec::new();
+    collect_flagged_load_names(&chunk.main, &chunk.constants, &mut flagged);
+    flagged.sort();
+    assert_eq!(
+        flagged,
+        vec!["B".to_string(), "Bag".to_string()],
+        "only module/import receivers may carry MODULE_PROPERTY_RECEIVER_LOAD; ordinary record, object and this receivers must keep the plain load"
+    );
+}
+
 #[test]
 fn edge_native_declared_module_property_read_falls_back_to_bytecode() {
     let dir = scratch_dir("native-declared-module-property");
@@ -1756,7 +1855,7 @@ fn edge_stage2_agrees_on_variable_receiver_property_read() {
     assert!(!expected.is_empty(), "stage 1 must emit bytes");
     assert_eq!(
         actual, expected,
-        "stage 2 must emit the same flagged LOAD for a variable property receiver as stage 1"
+        "stage 2 must emit the same plain LOAD for an ordinary variable property receiver as stage 1"
     );
 }
 

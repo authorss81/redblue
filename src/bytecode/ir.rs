@@ -267,6 +267,19 @@ pub enum IrOp {
     },
     /// Declares a read-only constant binding.
     DeclareConst { name: u32, value: ValueId },
+    /// Starts an object declaration whose fields follow before `FinishObject`.
+    DefObject {
+        name: u32,
+        parent: Option<u32>,
+    },
+    /// Declares one field on the object currently being assembled.
+    DefField { name: u32, value: ValueId },
+    /// Completes the object declaration and produces its record value.
+    FinishObject { name: u32 },
+    /// Builds a record from `(key, value)` pairs.
+    BuildRecord { pairs: Vec<(ValueId, ValueId)> },
+    /// Reads `constants[name]` off the record or object in `receiver`.
+    LoadProperty { receiver: ValueId, name: u32 },
 }
 
 /// How a basic block leaves to another block or returns.
@@ -497,6 +510,88 @@ fn lower_block_internal(
                         },
                     });
                 }
+                Opcode::DefObject => {
+                    let name = following_store_name(code, offset, constants)?;
+                    let parent = if instruction.aux == crate::bytecode::NO_CONST {
+                        None
+                    } else {
+                        constant_text(constants, instruction.aux, offset_u32)?;
+                        Some(instruction.aux)
+                    };
+                    let child = block.blocks.get(instruction.arg as usize).ok_or_else(|| {
+                        LowerError::Verification(format!(
+                            "DEF_OBJECT at offset {offset_u32} names missing block {}",
+                            instruction.arg
+                        ))
+                    })?;
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: None,
+                        op: IrOp::DefObject { name, parent },
+                    });
+                    lower_object_body(
+                        child,
+                        constants,
+                        offset_u32,
+                        &mut instructions[block_id],
+                        &mut next_value,
+                    )?;
+                    let result = allocate(&mut next_value);
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: Some(result),
+                        op: IrOp::FinishObject { name },
+                    });
+                    stack.push(result);
+                }
+                Opcode::DefField => {
+                    let names = constant_text(constants, instruction.arg, offset_u32)?;
+                    let _ = names;
+                    let values = pop_values(&mut stack, 1, offset_u32, opcode)?;
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: None,
+                        op: IrOp::DefField {
+                            name: instruction.arg,
+                            value: values[0],
+                        },
+                    });
+                }
+                Opcode::BuildRecord => {
+                    let count = instruction.arg as usize;
+                    let needed = count.checked_mul(2).ok_or(LowerError::TooLarge {
+                        instructions: len,
+                        max_instructions: MAX_LOWERED_INSTRUCTIONS,
+                        blocks: 0,
+                        max_blocks: MAX_LOWERED_BLOCKS,
+                    })?;
+                    let values = pop_values(&mut stack, needed, offset_u32, opcode)?;
+                    let pairs = values
+                        .chunks_exact(2)
+                        .map(|pair| (pair[0], pair[1]))
+                        .collect();
+                    let result = allocate(&mut next_value);
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: Some(result),
+                        op: IrOp::BuildRecord { pairs },
+                    });
+                    stack.push(result);
+                }
+                Opcode::LoadProperty => {
+                    constant_text(constants, instruction.arg, offset_u32)?;
+                    let values = pop_values(&mut stack, 1, offset_u32, opcode)?;
+                    let result = allocate(&mut next_value);
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: Some(result),
+                        op: IrOp::LoadProperty {
+                            receiver: values[0],
+                            name: instruction.arg,
+                        },
+                    });
+                    stack.push(result);
+                }
                 Opcode::Add
                 | Opcode::AddInt
                 | Opcode::AddNum
@@ -711,6 +806,203 @@ fn allocate(next_value: &mut ValueId) -> ValueId {
     let value = *next_value;
     *next_value += 1;
     value
+}
+
+fn constant_text(constants: &[Constant], index: u32, offset: u32) -> Result<String, LowerError> {
+    match constants.get(index as usize) {
+        Some(Constant::Text(text)) => Ok(text.clone()),
+        Some(_) => Err(LowerError::Verification(format!(
+            "constant {index} at offset {offset} is not text"
+        ))),
+        None => Err(LowerError::ConstantOutOfBounds {
+            offset,
+            index,
+            len: constants.len(),
+        }),
+    }
+}
+
+fn following_store_name(
+    code: &[Instruction],
+    offset: usize,
+    constants: &[Constant],
+) -> Result<u32, LowerError> {
+    match code.get(offset + 1) {
+        Some(next) if next.opcode == Opcode::Store => {
+            constant_text(constants, next.arg, offset as u32)?;
+            Ok(next.arg)
+        }
+        _ => Err(LowerError::UnsupportedOpcode {
+            offset: offset as u32,
+            opcode: Opcode::DefObject,
+        }),
+    }
+}
+
+/// Lowers the straight-line field initializer portion of an object body into
+/// the enclosing block. Nested control flow or calls stay on the VM.
+fn lower_object_body(
+    child: &crate::bytecode::format::Block,
+    constants: &[Constant],
+    parent_offset: u32,
+    instructions: &mut Vec<IrInstruction>,
+    next_value: &mut ValueId,
+) -> Result<(), LowerError> {
+    let mut stack = Vec::new();
+    for instruction in &child.code {
+        let opcode = instruction.opcode;
+        let stack_op = |stack: &mut Vec<ValueId>,
+                        pop: usize,
+                        push: bool,
+                        code: impl FnOnce(Vec<ValueId>) -> IrOp|
+         -> Result<(), LowerError> {
+            if stack.len() < pop {
+                return Err(LowerError::StackUnderflow {
+                    offset: parent_offset,
+                    opcode,
+                    needed: pop,
+                    available: stack.len(),
+                });
+            }
+            let start = stack.len() - pop;
+            let values = stack.split_off(start);
+            let result = if push {
+                let result = allocate(next_value);
+                instructions.push(IrInstruction {
+                    offset: parent_offset,
+                    result: Some(result),
+                    op: code(values),
+                });
+                Some(result)
+            } else {
+                instructions.push(IrInstruction {
+                    offset: parent_offset,
+                    result: None,
+                    op: code(values),
+                });
+                None
+            };
+            if let Some(result) = result {
+                stack.push(result);
+            }
+            Ok(())
+        };
+        match opcode {
+            Opcode::Nop => {}
+            Opcode::PushConst => {
+                if instruction.arg as usize >= constants.len() {
+                    return Err(LowerError::ConstantOutOfBounds {
+                        offset: parent_offset,
+                        index: instruction.arg,
+                        len: constants.len(),
+                    });
+                }
+                let result = allocate(next_value);
+                instructions.push(IrInstruction {
+                    offset: parent_offset,
+                    result: Some(result),
+                    op: IrOp::Const(instruction.arg),
+                });
+                stack.push(result);
+            }
+            Opcode::Load => {
+                if instruction.aux == MODULE_PROPERTY_RECEIVER_LOAD {
+                    return Err(LowerError::UnsupportedOpcode {
+                        offset: parent_offset,
+                        opcode,
+                    });
+                }
+                constant_text(constants, instruction.arg, parent_offset)?;
+                stack_op(&mut stack, 0, true, |_| IrOp::Load {
+                    name: instruction.arg,
+                    receiver: instruction.aux == SET_PROPERTY_RECEIVER_LOAD,
+                })?;
+            }
+            Opcode::DefField => {
+                constant_text(constants, instruction.arg, parent_offset)?;
+                stack_op(&mut stack, 1, false, |values| IrOp::DefField {
+                    name: instruction.arg,
+                    value: values[0],
+                })?;
+            }
+            // Methods live on the object type, which the native subset does not
+            // expose; the declaration itself still needs no field record entry.
+            Opcode::DefMethod => {}
+            Opcode::Binary => {
+                stack_op(&mut stack, 2, true, |values| IrOp::Binary {
+                    opcode,
+                    left: values[0],
+                    right: values[1],
+                })?;
+            }
+            Opcode::Unary => {
+                stack_op(&mut stack, 1, true, |values| IrOp::Unary {
+                    opcode,
+                    operand: values[0],
+                })?;
+            }
+            Opcode::BuildRecord => {
+                let count = instruction.arg as usize;
+                let needed = count.checked_mul(2).ok_or(LowerError::UnsupportedOpcode {
+                    offset: parent_offset,
+                    opcode,
+                })?;
+                stack_op(&mut stack, needed, true, |values| IrOp::BuildRecord {
+                    pairs: values
+                        .chunks_exact(2)
+                        .map(|pair| (pair[0], pair[1]))
+                        .collect(),
+                })?;
+            }
+            Opcode::LoadProperty => {
+                constant_text(constants, instruction.arg, parent_offset)?;
+                stack_op(&mut stack, 1, true, |values| IrOp::LoadProperty {
+                    receiver: values[0],
+                    name: instruction.arg,
+                })?;
+            }
+            Opcode::Add
+            | Opcode::AddInt
+            | Opcode::AddNum
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Mod
+            | Opcode::Equal
+            | Opcode::NotEqual
+            | Opcode::Less
+            | Opcode::LessEqual
+            | Opcode::Greater
+            | Opcode::GreaterEqual
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::In => {
+                stack_op(&mut stack, 2, true, |values| IrOp::Binary {
+                    opcode,
+                    left: values[0],
+                    right: values[1],
+                })?;
+            }
+            Opcode::Neg | Opcode::Not => {
+                stack_op(&mut stack, 1, true, |values| IrOp::Unary {
+                    opcode,
+                    operand: values[0],
+                })?;
+            }
+            _ => {
+                return Err(LowerError::UnsupportedOpcode {
+                    offset: parent_offset,
+                    opcode,
+                })
+            }
+        }
+    }
+    if let Some(extra) = stack.last() {
+        return Err(LowerError::Verification(format!(
+            "object body at offset {parent_offset} left SSA value {extra} on its expression stack"
+        )));
+    }
+    Ok(())
 }
 
 fn pop_values(

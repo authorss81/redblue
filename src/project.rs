@@ -58,13 +58,13 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
 ///
 /// Test-file root discovery recognizes the nearest `redblue.manifest` or the
 /// nearest Redblue package root: a directory carrying a regular `rb.toml` with
-/// a top-level `[package]` table or a regular `package.json`, together with a
-/// `src/` or `tests/` directory holding Redblue `.rbl`/`.redblue` source.
-/// Packages published by the registry carry that marker beside `src/` and
-/// `tests/` instead of `redblue.manifest`; walking past the package root to an
-/// enclosing checkout's manifest would make the test's `import <name>` look
-/// under `tests/`. A manifest at the same directory still takes precedence and
-/// is validated by [`check_project_root`].
+/// a top-level `[package]` table beside a `src/` or `tests/` directory, or a
+/// regular `package.json` beside a `src/` or `tests/` directory holding Redblue
+/// `.rbl`/`.redblue` source. Packages published by the registry carry that
+/// marker beside `src/` and `tests/` instead of `redblue.manifest`; walking
+/// past the package root to an enclosing checkout's manifest would make the
+/// test's `import <name>` look under `tests/`. A manifest at the same directory
+/// still takes precedence and is validated by [`check_project_root`].
 pub fn find_test_root(start: &Path) -> Option<PathBuf> {
     walk_up(start, has_test_root_marker)
 }
@@ -121,29 +121,33 @@ fn has_test_root_marker(dir: &Path) -> bool {
 /// package layout (`src/` or `tests/`) and the marker itself identifies a
 /// Redblue package.
 ///
+/// A regular `rb.toml` carrying a top-level `[package]` table is an explicit
+/// Redblue package descriptor, so it qualifies over the `src/`/`tests/` layout
+/// regardless of the source extension — legacy `.rb` modules are valid Redblue
+/// source (the package publishing path itself expects `src/<name>.rb`).
+///
 /// A bare `package.json` in an unrelated directory — a JavaScript or
 /// TypeScript project with its own `src/`, say — is not a Redblue package and
 /// must not become the root for a test file on its way up to an enclosing
-/// `redblue.manifest`. So both marker forms share one layout and Redblue-source
-/// predicate: a `src/` or `tests/` directory must hold a `.rbl`/`.redblue`
-/// source module, and `rb.toml` must parse as carrying a top-level `[package]`
-/// table; `package.json` must be a regular file. Bare `.rb` is deliberately
-/// not counted as Redblue source because it is also Ruby's extension. The
-/// marker must also resolve to a regular file: a directory, dangling symlink
-/// or unreadable entry named `rb.toml`/`package.json` is not a package
-/// descriptor and must not make the directory a valid package root.
+/// `redblue.manifest`. Because `package.json` is ambiguous, it additionally
+/// requires a `src/` or `tests/` directory holding a `.rbl`/`.redblue` source
+/// module; bare `.rb` is deliberately not counted there because it is also
+/// Ruby's extension. The marker must also resolve to a regular file: a
+/// directory, dangling symlink or unreadable entry named `rb.toml`/
+/// `package.json` is not a package descriptor and must not make the directory a
+/// valid package root.
 fn has_package_marker(dir: &Path) -> bool {
-    if !has_redblue_package_layout(dir) {
+    if !has_package_layout(dir) {
         return false;
     }
-    has_redblue_toml_marker(&dir.join("rb.toml")) || is_regular_file(&dir.join("package.json"))
+    has_redblue_toml_marker(&dir.join("rb.toml"))
+        || (is_regular_file(&dir.join("package.json")) && has_redblue_source_module(dir))
 }
 
-/// Whether `dir` has the package layout both marker forms require: a `src/`
-/// or `tests/` directory holding a Redblue source module.
-fn has_redblue_package_layout(dir: &Path) -> bool {
-    (dir.join(SOURCE_DIR).is_dir() || dir.join(TESTS_DIR).is_dir())
-        && has_redblue_source_module(dir)
+/// Whether `dir` has the package layout every marker form requires: a `src/`
+/// or `tests/` directory.
+fn has_package_layout(dir: &Path) -> bool {
+    dir.join(SOURCE_DIR).is_dir() || dir.join(TESTS_DIR).is_dir()
 }
 
 /// Whether `path` is a regular file whose `rb.toml` parses as TOML and carries

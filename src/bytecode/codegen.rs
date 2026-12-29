@@ -10,6 +10,8 @@
 //! captured scope. Resolving names to slots is a later stage and a version
 //! bump.
 
+use std::collections::HashSet;
+
 use indexmap::IndexMap;
 
 use crate::error::{Error, Result, Span};
@@ -42,7 +44,8 @@ pub fn compile(program: &Program) -> Result<Chunk> {
     let mut compiler = Compiler {
         constants: Vec::new(),
         names: IndexMap::new(),
-        unfoldable: std::collections::HashSet::new(),
+        unfoldable: HashSet::new(),
+        module_receivers: collect_module_receivers(&program.statements),
     };
 
     let main = compiler.block(
@@ -123,7 +126,235 @@ struct Compiler {
     /// same address until the cache is dropped. A future path that clones or
     /// relocates an expression while the cache is live would need an explicit
     /// node id instead.
-    unfoldable: std::collections::HashSet<*const Expr>,
+    unfoldable: HashSet<*const Expr>,
+    /// Names that can denote a module namespace: every declared `module` and
+    /// every `import` name or alias. Only a property read on one of these names
+    /// may lower to the flagged `LOAD` the bytecode VM uses to resolve
+    /// `Module.member`; ordinary variables keep the plain load so native and
+    /// JIT tiers are not forced off for every `record.field` read.
+    module_receivers: HashSet<String>,
+}
+
+/// Collects every module name, import name and import alias in the program.
+///
+/// The walk is a prepass so a use written before the declaration (inside a
+/// function body that runs later, or a top-level use before `import`) is still
+/// recognized; membership is a conservative superset, so shadowing a name with
+/// an ordinary value stays on the module-receiver path and resolves through the
+/// VM's normal shadowing check.
+fn collect_module_receivers(statements: &[Stmt]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    collect_receivers_in_statements(statements, &mut names);
+    names
+}
+
+fn collect_receivers_in_statements(statements: &[Stmt], names: &mut HashSet<String>) {
+    for stmt in statements {
+        match &stmt.statement {
+            Statement::Say(expr)
+            | Statement::Print(expr)
+            | Statement::Expr(expr)
+            | Statement::Return(Some(expr))
+            | Statement::GiveBack(Some(expr)) => collect_receivers_in_expr(expr, names),
+            Statement::Send { value, channel } => {
+                collect_receivers_in_expr(value, names);
+                collect_receivers_in_expr(channel, names);
+            }
+            Statement::Set { value, .. } | Statement::Constant { value, .. } => {
+                collect_receivers_in_expr(value, names)
+            }
+            Statement::SetMultiple { values, .. } => {
+                for value in values {
+                    collect_receivers_in_expr(value, names);
+                }
+            }
+            Statement::SetProperty { value, .. } => collect_receivers_in_expr(value, names),
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                collect_receivers_in_expr(condition, names);
+                collect_receivers_in_statements(then_branch, names);
+                collect_receivers_in_statements(else_branch, names);
+            }
+            Statement::Unless { condition, body } => {
+                collect_receivers_in_expr(condition, names);
+                collect_receivers_in_statements(body, names);
+            }
+            Statement::ForEach { iterable, body, .. }
+            | Statement::ParallelForEach { iterable, body, .. } => {
+                collect_receivers_in_expr(iterable, names);
+                collect_receivers_in_statements(body, names);
+            }
+            Statement::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                collect_receivers_in_expr(start, names);
+                collect_receivers_in_expr(end, names);
+                if let Some(step) = step {
+                    collect_receivers_in_expr(step, names);
+                }
+                collect_receivers_in_statements(body, names);
+            }
+            Statement::Repeat { count, body } => {
+                collect_receivers_in_expr(count, names);
+                collect_receivers_in_statements(body, names);
+            }
+            Statement::RepeatUntil {
+                body, condition, ..
+            } => {
+                collect_receivers_in_statements(body, names);
+                collect_receivers_in_expr(condition, names);
+            }
+            Statement::While { condition, body } => {
+                collect_receivers_in_expr(condition, names);
+                collect_receivers_in_statements(body, names);
+            }
+            Statement::Break
+            | Statement::Skip
+            | Statement::Return(None)
+            | Statement::GiveBack(None) => {}
+            Statement::Function {
+                body,
+                needs,
+                guarantees,
+                ..
+            }
+            | Statement::AsyncFunction {
+                body,
+                needs,
+                guarantees,
+                ..
+            } => {
+                collect_receivers_in_statements(body, names);
+                for expr in needs.iter().chain(guarantees) {
+                    collect_receivers_in_expr(expr, names);
+                }
+            }
+            Statement::Method {
+                body,
+                needs,
+                guarantees,
+                ..
+            } => {
+                collect_receivers_in_statements(body, names);
+                for expr in needs.iter().chain(guarantees) {
+                    collect_receivers_in_expr(expr, names);
+                }
+            }
+            Statement::Has { default, .. } => {
+                if let Some(default) = default {
+                    collect_receivers_in_expr(default, names);
+                }
+            }
+            Statement::Object { body, .. } => collect_receivers_in_statements(body, names),
+            Statement::Try {
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                collect_receivers_in_statements(body, names);
+                collect_receivers_in_statements(catch_body, names);
+                collect_receivers_in_statements(finally_body, names);
+            }
+            Statement::Using { resource, body, .. } => {
+                collect_receivers_in_expr(resource, names);
+                collect_receivers_in_statements(body, names);
+            }
+            Statement::Import(items) => {
+                for item in items {
+                    names.insert(item.name.clone());
+                    if let Some(alias) = &item.alias {
+                        names.insert(alias.clone());
+                    }
+                }
+            }
+            Statement::Module { name, body } => {
+                names.insert(name.clone());
+                collect_receivers_in_statements(body, names);
+            }
+            Statement::Export { .. } => {}
+            Statement::Test { body, .. } => collect_receivers_in_statements(body, names),
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                collect_receivers_in_expr(value, names);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        collect_receivers_in_expr(guard, names);
+                    }
+                    collect_receivers_in_statements(&arm.body, names);
+                }
+                if let Some(otherwise) = otherwise {
+                    collect_receivers_in_statements(otherwise, names);
+                }
+            }
+        }
+    }
+}
+
+fn collect_receivers_in_expr(expr: &Expr, names: &mut HashSet<String>) {
+    match expr {
+        Expr::Number(_) | Expr::Text(_) | Expr::YesNo(_) | Expr::Nothing | Expr::Variable(..) => {}
+        Expr::Binary { left, right, .. } => {
+            collect_receivers_in_expr(left, names);
+            collect_receivers_in_expr(right, names);
+        }
+        Expr::Unary { expr: inner, .. } => collect_receivers_in_expr(inner, names),
+        Expr::Call { args, .. } => {
+            for arg in args {
+                collect_receivers_in_expr(arg, names);
+            }
+        }
+        Expr::Property { object, .. } => collect_receivers_in_expr(object, names),
+        Expr::MethodCall { receiver, args, .. } => {
+            collect_receivers_in_expr(receiver, names);
+            for arg in args {
+                collect_receivers_in_expr(arg, names);
+            }
+        }
+        Expr::Index { object, index } => {
+            collect_receivers_in_expr(object, names);
+            collect_receivers_in_expr(index, names);
+        }
+        Expr::InterpolatedText(parts) => {
+            for part in parts {
+                collect_receivers_in_expr(part, names);
+            }
+        }
+        Expr::List(items) => {
+            for item in items {
+                collect_receivers_in_expr(item, names);
+            }
+        }
+        Expr::Record(fields) => {
+            for (_, value) in fields {
+                collect_receivers_in_expr(value, names);
+            }
+        }
+        Expr::FunctionLiteral { body, .. } => collect_receivers_in_statements(body, names),
+        Expr::Expect { actual, expected } => {
+            collect_receivers_in_expr(actual, names);
+            collect_receivers_in_expr(expected, names);
+        }
+        Expr::MightFail(inner) => collect_receivers_in_expr(inner, names),
+        Expr::ChannelCreate { capacity } => {
+            if let Some(capacity) = capacity {
+                collect_receivers_in_expr(capacity, names);
+            }
+        }
+        Expr::ChannelReceive { channel } => collect_receivers_in_expr(channel, names),
+        Expr::Spawn { call, .. } => collect_receivers_in_expr(call, names),
+        Expr::Await { task } => collect_receivers_in_expr(task, names),
+    }
 }
 
 impl Compiler {
@@ -1416,7 +1647,7 @@ impl Compiler {
             }
             Expr::Property { object, property } => {
                 match object.as_ref() {
-                    Expr::Variable(name, _) => {
+                    Expr::Variable(name, _) if self.module_receivers.contains(name) => {
                         let name = self.text(name);
                         emit(
                             code,
