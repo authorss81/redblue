@@ -645,11 +645,13 @@ const MAX_MODULE_SCOPE_DEPTH: usize = 128;
 ///
 /// A function that already belongs to a nested module keeps its inner scope.
 /// Container cycles are broken with an active-path set, and each container is
-/// transformed at most once via a memo keyed by its shared handle, so a DAG
-/// with many distinct paths to one subtree is walked in linear time rather
-/// than once per path. Nesting is bounded by [`MAX_MODULE_SCOPE_DEPTH`]: a
-/// container at that depth is left unchanged, so a leaf function more than
-/// `MAX_MODULE_SCOPE_DEPTH` container layers below the root receives no scope.
+/// transformed at most once per `(shared handle, depth)`, so a DAG with many
+/// distinct paths to one subtree is walked in linear time rather than once per
+/// path while a shallow path still sees the full depth allowance when a deep
+/// path reaches the same container first. Nesting is bounded by
+/// [`MAX_MODULE_SCOPE_DEPTH`]: a container at that depth is left unchanged, so
+/// a leaf function more than `MAX_MODULE_SCOPE_DEPTH` container layers below
+/// the root receives no scope.
 pub(crate) fn attach_module_scope(value: Value, scope: &Arc<CapturedScope>) -> Value {
     let mut active = std::collections::HashSet::new();
     let mut visited = std::collections::HashMap::new();
@@ -661,7 +663,7 @@ fn attach_module_scope_in(
     scope: &Arc<CapturedScope>,
     depth: usize,
     active: &mut std::collections::HashSet<usize>,
-    visited: &mut std::collections::HashMap<usize, Value>,
+    visited: &mut std::collections::HashMap<(usize, usize), Value>,
 ) -> Value {
     match value.kind() {
         ValueKind::Function(function) => {
@@ -678,7 +680,8 @@ fn attach_module_scope_in(
                 return value;
             }
             let address = Arc::as_ptr(&value.0) as *const () as usize;
-            if let Some(done) = visited.get(&address) {
+            let memo_key = (address, depth);
+            if let Some(done) = visited.get(&memo_key) {
                 return done.clone();
             }
             if !active.insert(address) {
@@ -750,7 +753,7 @@ fn attach_module_scope_in(
             };
             active.remove(&address);
             let result = attached.unwrap_or(value);
-            visited.insert(address, result.clone());
+            visited.insert(memo_key, result.clone());
             result
         }
         _ => value,
