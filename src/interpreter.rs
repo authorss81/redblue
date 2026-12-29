@@ -1126,6 +1126,19 @@ pub(crate) fn qualified_member(module: &str, member: &str) -> String {
     format!("{module}_{member}")
 }
 
+/// The prefix a temporary module-namespace receiver carries through the
+/// bytecode stack between a `LOAD` and the `LOAD_PROPERTY` that reads a member.
+///
+/// A program cannot spell a builtin name, so the sentinel cannot collide with
+/// one it creates, and it is consumed by the immediately following property
+/// read.
+pub(crate) const MODULE_NAMESPACE_PREFIX: &str = "\u{0}redblue.module:";
+
+/// Builds the temporary receiver value naming `module` for a property read.
+pub(crate) fn module_namespace_value(module: &str) -> Value {
+    Value::Builtin(format!("{MODULE_NAMESPACE_PREFIX}{module}"))
+}
+
 /// One `object` declaration, after its parent has been merged into it.
 ///
 /// Crate-visible rather than private because it is one of the tables
@@ -2536,6 +2549,43 @@ impl Vm {
         crate::parser::module_private_names(crate::parser::module_body(program))
             .iter()
             .any(|private| private == member)
+    }
+
+    /// Reads `receiver.member` when `receiver` names a module rather than holding
+    /// an ordinary value. `None` means the receiver is not a module namespace and
+    /// the property read should proceed as a normal value read.
+    fn module_member_property(&self, receiver: &str, member: &str) -> Option<Result<Value>> {
+        if let Some(value) = self.get_var(receiver) {
+            if !matches!(value.kind(), ValueKind::Nothing) {
+                return None;
+            }
+        }
+        let module = self
+            .context
+            .module_aliases
+            .get(receiver)
+            .cloned()
+            .unwrap_or_else(|| receiver.to_string());
+        if !self.declares_module(&module) {
+            return None;
+        }
+        if self.member_is_private(&module, member) {
+            return Some(Err(Error::Runtime(
+                format!("Module '{module}' member '{member}' is private"),
+                self.span(),
+            )));
+        }
+        let qualified = qualified_member(&module, member);
+        if let Some(value) = self.get_var(&qualified) {
+            return Some(Ok(value));
+        }
+        let alias_qualified = qualified_member(receiver, member);
+        if alias_qualified != qualified {
+            if let Some(value) = self.get_var(&alias_qualified) {
+                return Some(Ok(value));
+            }
+        }
+        Some(Ok(Value::Nothing()))
     }
 
     /// Whether `name` names a module this program built: a module file it
@@ -4485,6 +4535,11 @@ impl Vm {
                 args,
             } => self.call_method(receiver, method, args),
             Expr::Property { object, property } => {
+                if let Expr::Variable(name, _) = object.as_ref() {
+                    if let Some(result) = self.module_member_property(name, property) {
+                        return result;
+                    }
+                }
                 let obj = self.evaluate(object)?;
                 runtime::property(self.span(), obj, property)
             }

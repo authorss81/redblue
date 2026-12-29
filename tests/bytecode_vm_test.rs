@@ -4329,8 +4329,8 @@ fn a_module_declaration_publishes_what_it_exports_on_both_vms() {
     assert_agrees(&source);
     assert_eq!(
         bytecode(&source).output,
-        vec!["12.56636".to_string()],
-        "the module's function must be published under the module's name"
+        vec!["12.56636".to_string(), "2".to_string()],
+        "the module's function and published set must be readable under the module's name"
     );
 }
 

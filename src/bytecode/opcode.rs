@@ -65,6 +65,16 @@ pub const MIGHT_FAIL_END_MARKER: u32 = u32::MAX - 2;
 /// this flag existed can contain, so such a file keeps its old behaviour.
 pub const SET_PROPERTY_RECEIVER_LOAD: u32 = 1;
 
+/// The `aux` that marks a [`Opcode::Load`] as the receiver of a `receiver.field`
+/// property read.
+///
+/// When the name is an unbound (or module-placeholder) module namespace, the
+/// load pushes a temporary module-namespace receiver the following
+/// `LOAD_PROPERTY` resolves to the module's published member. An ordinary bound
+/// value changes nothing, and every older file carries `0`, so it keeps its old
+/// behaviour.
+pub const MODULE_PROPERTY_RECEIVER_LOAD: u32 = 2;
+
 /// One instruction. The byte values are stable; see [`Opcode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

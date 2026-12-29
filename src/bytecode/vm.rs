@@ -48,13 +48,14 @@ use crate::bytecode::jit::{
 use crate::bytecode::opcode::Opcode;
 use crate::bytecode::sra::{self, SraAction, SraCandidate, SraPlan, DISCARD_FIELD};
 use crate::bytecode::{
-    END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, SET_PROPERTY_RECEIVER_LOAD,
-    STATEMENT_MARKER,
+    END_TRY_MARKER, MIGHT_FAIL_END_MARKER, MODULE_PROPERTY_RECEIVER_LOAD, NO_BLOCK, NO_CONST,
+    SET_PROPERTY_RECEIVER_LOAD, STATEMENT_MARKER,
 };
 use crate::error::{Error, LimitKind, Result, Span};
 use crate::failure::{value_of as failure_value, FailureKind};
 use crate::interpreter::{
-    qualified_member, CallContext, DeclaredModule, ObjectType as WalkerObjectType,
+    module_namespace_value, qualified_member, CallContext, DeclaredModule,
+    ObjectType as WalkerObjectType, MODULE_NAMESPACE_PREFIX,
 };
 use crate::interpreter::{
     resolve_max_call_depth, resolve_max_iterations, resolve_max_iterations_from, resolve_max_steps,
@@ -3357,12 +3358,27 @@ impl BytecodeVm {
         }
     }
 
-    fn load_variable(
-        &mut self,
-        name: &str,
-        frame: usize,
-        set_property_receiver: bool,
-    ) -> Result<()> {
+    fn load_variable(&mut self, name: &str, frame: usize, aux: u32) -> Result<()> {
+        if aux == MODULE_PROPERTY_RECEIVER_LOAD {
+            let bound = self.get_var(name);
+            let module_placeholder = match bound.as_ref() {
+                None => true,
+                Some(value) => matches!(value.kind(), ValueKind::Nothing),
+            };
+            if module_placeholder {
+                let module = self
+                    .module_aliases
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| name.to_string());
+                if self.is_declared_module(&module) {
+                    self.push(module_namespace_value(&module));
+                    self.advance(frame);
+                    return Ok(());
+                }
+            }
+        }
+        let set_property_receiver = aux == SET_PROPERTY_RECEIVER_LOAD;
         let Some(value) = self.get_var(name) else {
             // The tree-walking VM treats `set Missing.field to value` as a
             // no-op when `Missing` is unbound: it evaluates the value, finds
@@ -3388,6 +3404,21 @@ impl BytecodeVm {
         self.push(value);
         self.advance(frame);
         Ok(())
+    }
+
+    /// The value `module.member` reads when `module` is a module namespace.
+    fn module_member_property(&self, module: &str, member: &str) -> Result<Value> {
+        if self.member_is_private(module, member) {
+            return Err(Error::Runtime(
+                format!("Module '{module}' member '{member}' is private"),
+                self.span(),
+            ));
+        }
+        let qualified = qualified_member(module, member);
+        if let Some(value) = self.get_var(&qualified) {
+            return Ok(value);
+        }
+        Ok(Value::Nothing())
     }
 
     /// Runs one instruction a scalar-replacement plan intercepts.
@@ -3482,7 +3513,7 @@ impl BytecodeVm {
                     Ok(())
                 } else {
                     let name = self.constant_text(instruction.arg)?;
-                    self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
+                    self.load_variable(&name, frame, instruction.aux)
                 }
             }
             SraAction::ReadProperty { candidate, field } => {
@@ -3501,7 +3532,7 @@ impl BytecodeVm {
                     Ok(())
                 } else {
                     let name = self.constant_text(instruction.arg)?;
-                    self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
+                    self.load_variable(&name, frame, instruction.aux)
                 }
             }
             SraAction::WriteProperty { candidate, field } => {
@@ -3737,7 +3768,7 @@ impl BytecodeVm {
             }
             Opcode::Load => {
                 let name = self.constant_text(instruction.arg)?;
-                self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
+                self.load_variable(&name, frame, instruction.aux)
             }
             Opcode::Store => self.store(instruction, frame),
             Opcode::Drop => {
@@ -5519,6 +5550,15 @@ impl BytecodeVm {
     fn load_property(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
         let object = self.pop()?;
         let field = self.constant_text(instruction.arg)?;
+        if let ValueKind::Builtin(name) = object.kind() {
+            if let Some(module) = name.strip_prefix(MODULE_NAMESPACE_PREFIX) {
+                let module = module.to_string();
+                let value = self.module_member_property(&module, &field)?;
+                self.push(value);
+                self.advance(frame);
+                return Ok(());
+            }
+        }
         let chunk = Arc::as_ptr(&self.frames[frame].chunk) as usize;
         let value = self.cached_property((chunk, instruction.arg), object, &field)?;
         self.push(value);

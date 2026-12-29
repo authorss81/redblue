@@ -1505,3 +1505,80 @@ fn edge_package_json_beside_symlinked_rbl_source_is_a_package_root() {
         "a package.json package whose src/<name>.rbl is a symlink to a regular file must still be a root"
     );
 }
+
+#[test]
+fn edge_declared_module_property_reads_exported_value_through_alias_on_both_engines() {
+    let source = "module Bag\n\
+                  \x20   set items to [3, 4]\n\
+                  \x20   to sum()\n\
+                  \x20       give back items[0] + items[1]\n\
+                  \x20   end\n\
+                  \x20   export all\n\
+                  end\n\
+                  import Bag as B\n\
+                  B.items[0] * 10 + B.sum()";
+    assert_eq!(
+        analyzed_both_engines(source, &scratch_dir("declared-module-property-alias")),
+        number(37.0),
+        "a declared module's exported value must be readable as a property through its import alias"
+    );
+}
+
+#[test]
+fn edge_declared_module_property_missing_member_answers_nothing_on_both_engines() {
+    let source = "module Bag\n\
+                  \x20   set items to [1]\n\
+                  \x20   export items\n\
+                  end\n\
+                  import Bag\n\
+                  Bag.missing is nothing";
+    assert_eq!(
+        analyzed_both_engines(source, &scratch_dir("declared-module-property-missing")),
+        Value::YesNo(true),
+        "a property read of an unpublished declared-module member must answer nothing on both engines"
+    );
+}
+
+#[test]
+fn edge_module_file_property_refuses_private_member_through_alias_on_both_engines() {
+    let dir = scratch_dir("module-file-property-private-alias");
+    write(
+        &dir.join("modules/Secret.rb"),
+        "module Secret\n\
+             private to hidden()\n\
+                 give back 1\n\
+             end\n\
+             to shown()\n\
+                 give back 2\n\
+             end\n\
+             export all\n\
+         end\n",
+    );
+    let source = "import Secret as S\nS.hidden";
+    let refused = both_engines(source, &dir)
+        .expect_err("reading a private module-file member as a property must be refused");
+    assert!(
+        refused
+            .to_string()
+            .contains("Module 'Secret' member 'hidden' is private"),
+        "the refusal should name the module and private member, got {refused}"
+    );
+}
+
+#[test]
+fn edge_declared_module_property_does_not_shadow_bound_record_on_both_engines() {
+    let source = "module Target\n\
+                  \x20   set value to 1\n\
+                  \x20   export all\n\
+                  end\n\
+                  set Target to { value: 9 }\n\
+                  Target.value";
+    assert_eq!(
+        analyzed_both_engines(
+            source,
+            &scratch_dir("declared-module-property-shadowed-record")
+        ),
+        number(9.0),
+        "an ordinary bound record must still win over a same-named module when reading a property"
+    );
+}
