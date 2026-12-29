@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::{Error, LimitKind, Result, Span};
 use crate::lexer::Lexer;
-use crate::parser::{BinaryOp, Expr, Program, Statement, UnaryOp};
+use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
 use crate::value::{CapturedScope, Fields, Shared, Value, ValueKind, ValueKindOption};
 
 /// Parses a module file into the program its top level declares.
@@ -99,6 +99,17 @@ pub trait ModuleLoader {
     /// `check_bind`, so after the whole run has been checked there is no way
     /// for a later target to fail part-way through the writes.
     fn bind_checked(&mut self, name: &str, value: Value);
+
+    /// Binds a function declaration reached while the module's top-level
+    /// statements run in source order.
+    ///
+    /// A loader that keeps the module's functions in the module's own scope
+    /// overrides this so a top-level `set` or `constant` can call a helper
+    /// declared before it. The default ignores function declarations, which is
+    /// enough for loaders that only collect a module's variable bindings.
+    fn declare_function(&mut self, _statement: &Stmt) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Binds the declarations of a parsed module into `loader`, in source order.
@@ -116,18 +127,16 @@ pub trait ModuleLoader {
 /// leaves the loader unchanged, and the loader is atomic by itself rather than
 /// only when its caller rolls the whole module back.
 pub fn module_bindings(program: &Program, loader: &mut impl ModuleLoader) -> Result<()> {
-    // A module's functions are not bound to a name, so a member stays
-    // unreachable — see FINDINGS.md. The declarations below are the whole of
-    // what an import currently contributes.
-    //
-    // Each declaration is bound as it is read, not collected and bound at the
-    // end: a module may read a name an earlier declaration of the same module
-    // bound, exactly as those statements would read it inline. A multiple
-    // assignment still evaluates all of its right-hand sides before checking or
-    // binding any of its names. The check runs in the same reverse order both
-    // VMs store, so a constant among the targets is refused before any target
-    // is written and the two engines name the same target.
     for stmt in crate::parser::module_body(program) {
+        // Each declaration is bound as it is read, not collected and bound at
+        // the end: a module may read a name an earlier declaration of the same
+        // module bound, exactly as those statements would read it inline, and a
+        // top-level declaration can call a function declared before it. A
+        // multiple assignment still evaluates all of its right-hand sides before
+        // checking or binding any of its names. The check runs in the same
+        // reverse order both VMs store, so a constant among the targets is
+        // refused before any target is written and the two engines name the same
+        // target.
         match &stmt.statement {
             Statement::Set { name, value } => {
                 let value = loader.evaluate(value)?;
@@ -148,6 +157,9 @@ pub fn module_bindings(program: &Program, loader: &mut impl ModuleLoader) -> Res
                 for (name, value) in names.iter().zip(evaluated).rev() {
                     loader.bind_checked(name, value);
                 }
+            }
+            Statement::Function { .. } | Statement::AsyncFunction { .. } => {
+                loader.declare_function(stmt)?;
             }
             _ => continue,
         }
