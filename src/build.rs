@@ -832,6 +832,14 @@ pub fn run_embedded_program() -> Option<Result<(), String>> {
     };
     crate::logging::reset();
     crate::runtime::set_program_args(std::env::args().skip(1).collect());
+    let source_text = metadata_value(metadata, "source-text");
+    let source_name = metadata_value(metadata, "source");
+    let render = |error: crate::Error| -> String {
+        match source_text.as_deref() {
+            Some(text) => error.render(text, source_name.as_deref()),
+            None => error.to_string(),
+        }
+    };
     let codegen = metadata_value(metadata, "codegen");
     if codegen.as_deref() == Some("aot-native") {
         let payload = match decode_aot_payload(&bytes[range]) {
@@ -875,11 +883,7 @@ pub fn run_embedded_program() -> Option<Result<(), String>> {
             NativeRunOutcome::SurfaceError(message) => return Some(Err(message)),
         }
         let mut vm = bytecode::vm::BytecodeVm::new_in(Path::new(&root));
-        return Some(
-            vm.run(&chunk)
-                .map(|_| ())
-                .map_err(|error| error.to_string()),
-        );
+        return Some(vm.run(&chunk).map(|_| ()).map_err(render));
     }
     let chunk = match bytecode::Chunk::decode(&bytes[range]) {
         Ok(chunk) => chunk,
@@ -890,11 +894,7 @@ pub fn run_embedded_program() -> Option<Result<(), String>> {
         }
     };
     let mut vm = bytecode::vm::BytecodeVm::new_in(Path::new(&root));
-    Some(
-        vm.run(&chunk)
-            .map(|_| ())
-            .map_err(|error| error.to_string()),
-    )
+    Some(vm.run(&chunk).map(|_| ()).map_err(render))
 }
 
 fn source_root(source: &str) -> Result<String, String> {
@@ -1028,15 +1028,24 @@ pub fn build_command(rest: &[String]) -> Result<(), String> {
         payload.len(),
         digest,
     );
-    if let Some(codegen) = &codegen_line {
-        metadata.push_str(&format!("codegen: {codegen}\n"));
-    }
     let output = parsed
         .output
         .unwrap_or_else(|| default_output_path(&source, &target));
     let artifact = match &target {
         BuildTarget::Bytecode => payload.clone(),
-        BuildTarget::Host(_) => encode_host_artifact(&metadata, &artifact_payload)?,
+        BuildTarget::Host(_) => {
+            // Deliberate invariant: every Host artifact (including plain
+            // `--target host`) embeds the full escaped source so VM and AOT
+            // runtime failures render the same source line and caret as
+            // `rb run`. This discloses the source in the artifact and scales
+            // artifact size with source length; there is no cap. Bytecode
+            // artifacts cannot carry metadata, so they never scan the source.
+            metadata.push_str(&format!("source-text: {}\n", escape_metadata_value(&text)));
+            if let Some(codegen) = &codegen_line {
+                metadata.push_str(&format!("codegen: {codegen}\n"));
+            }
+            encode_host_artifact(&metadata, &artifact_payload)?
+        }
     };
     if matches!(target, BuildTarget::Host(_)) {
         let range = embedded_payload_range(&artifact)
