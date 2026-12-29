@@ -1075,14 +1075,22 @@ When executing any optimization phase, the agent must adhere to the following pr
     tiered bytecode/JIT engine (`rb run`), the tree-walker (`rb run
     --interpreter`), typed AOT (`rb build --native`), `rustc -O`, and `cc -O2`
     (a missing C compiler is warned about and skipped). Every timed run
-    requires the full stdout to equal `<expected>\n` exactly; build output must
-    name the expected `Codegen: aot-native` or `Codegen: bytecode-fallback`;
-    `--check` enforces a documented `>= 2.0×` (`SPEEDUP_GATE_MARGIN`) speedup
-    over `--interpreter` on every workload except an explicit reviewed
-    `EXEMPT_GATE_REASONS` table with documented reasons (stale or empty
-    exemptions are rejected), prints explicit `GATE PASS` / `GATE SKIPPED`
-    lines with measured ratios and exemption reasons, and emits JSON/Markdown
-    results for the registry.
+    requires the full stdout to equal `<expected>\n` byte-for-byte on Unix
+    (on Windows only, `\r\n` is normalized to `\n` before the comparison);
+    build output must name the expected `Codegen: aot-native`
+    or `Codegen: bytecode-fallback`; `--check` enforces a documented `>= 2.0×`
+    (`SPEEDUP_GATE_MARGIN`) speedup over `--interpreter` on every workload
+    except an explicit reviewed `EXEMPT_GATE_REASONS` table with documented
+    reasons and a per-entry minimum acceptable ratio floor (0.5× for
+    `list_sum_50k` JIT/AOT; unknown benchmark names, invalid engines, empty
+    reasons and floors outside `(0, 2.0)` are rejected; a ratio below its floor
+    is a `GATE FAIL` regression, while a stale exemption whose workload clears
+    the margin is ignored and named in the pass line), prints explicit
+    `GATE PASS` / `GATE SKIPPED` lines with measured ratios, floors and
+    exemption reasons, and emits JSON/Markdown results for the registry. The whole-program
+    native path's buffered `say` lines are charged through the same
+    `charge_output_budget` limit as the bytecode VM before emission, and the
+    in-place push fast path has a tiered default-engine top-level loop test.
 * **Hardware**: AMD EPYC 7763 64-Core Processor (4 vCPU visible),
   Linux 7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`,
   `cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0`, release build
@@ -1091,32 +1099,43 @@ When executing any optimization phase, the agent must adhere to the following pr
 
   | Benchmark | `rb run` JIT (median) | `--interpreter` (median) | JIT speedup | AOT (median) | AOT speedup | `rustc -O` | `cc -O2` | AOT / rustc | AOT / C |
   |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-  | `tight_int_loop` | 0.0151 s | 0.5861 s | **38.77×** | 0.0227 s | **25.83×** | 0.0010 s | 0.0010 s | 22.9× | 21.8× |
-  | `call_loop_500k` | 0.0105 s | 0.5699 s | **54.47×** | 0.0174 s | **32.76×** | 0.0017 s | 0.0015 s | 10.0× | 11.5× |
-  | `fib_24` | 0.2414 s | 0.1419 s | 0.59× | 0.0133 s | **10.68×** | 0.0011 s | 0.0008 s | 11.8× | 16.3× |
-  | `list_sum_50k` | 2.7770 s | 0.0700 s | 0.03× | 2.7744 s | 0.03× | 0.0011 s | 0.0009 s | 2429.0× | 3185.5× |
+  | `tight_int_loop` | 0.0136 s | 0.5867 s | **43.03×** | 0.0227 s | **25.87×** | 0.0009 s | 0.0010 s | **23.9×** | **21.7×** |
+  | `call_loop_500k` | 0.0080 s | 0.5409 s | **67.92×** | 0.0168 s | **32.28×** | 0.0016 s | 0.0014 s | **10.2×** | **11.7×** |
+  | `fib_24` | 0.0039 s | 0.1394 s | **35.73×** | 0.0130 s | **10.73×** | 0.0010 s | 0.0007 s | **12.9×** | **17.7×** |
+  | `list_sum_50k` | 0.1188 s | 0.0687 s | **0.58×** | 0.1247 s | **0.55×** | 0.0012 s | 0.0009 s | **105.7×** | **139.2×** |
 
-  Under the `>= 2.0×` gate margin, dynamic JIT passed on `tight_int_loop`
-  (38.77×) and `call_loop_500k` (54.47×); typed AOT passed on those two plus
-  recursive `fib_24` (10.68×). `fib_24` and `list_sum_50k` have no OSR loop and
-  `list_sum_50k` remains on the bytecode/list-builtin fallback (`Codegen:
-  bytecode-fallback`), so their slower default-engine/AOT timings are printed
-  as explicit `GATE SKIPPED` lines with their measured ratios (0.59×, 0.03×)
-  and reviewed exemption reasons rather than silently exempted. Both builds
-  reported the expected codegen
+  Under the `>= 2.0×` gate margin, dynamic JIT passed on all three native-subset
+  workloads: `tight_int_loop` (43.03×), `call_loop_500k` (67.92×) and recursive
+  `fib_24` (35.73×, now executed by the whole-program verified native path);
+  typed AOT passed on those same three (25.87×, 32.28×, 10.73×), for
+  **6 `GATE PASS`** lines total. `list_sum_50k` remains on the
+  bytecode/list-builtin fallback (`Codegen: bytecode-fallback`) because its hot
+  loop contains a builtin `push` call the native OSR subset rejects; its
+  `rb run` 0.1188 s and AOT 0.1247 s vs `--interpreter` 0.0687 s are printed as
+  explicit `GATE SKIPPED` lines with the reviewed exemption reasons and their
+  0.5× floors (2 skips, 0 failures — both measured ratios 0.58× and 0.55× clear
+  the floor, so a regression below 0.5× fails instead of being skipped; the
+  in-place fast push path removed the earlier O(n²) churn and
+  reduced `rb run` from the previously reported 2.7770 s, but bytecode dispatch still trails the
+  tree-walker on this workload, tracked as `[OPEN]` F-216-01 in
+  `phases/phase-216/FINDINGS.md`). Both builds reported the expected codegen
   class (`aot-native` for the first three, `bytecode-fallback` for
   `list_sum_50k`) and every timed engine run produced full stdout exactly equal
   to the expected value plus newline (`499999500000\n`, `500000\n`, `46368\n`,
   `1249975000\n`).
-* **Semantic Invariant**: `phase_216_fast_path_integration_test` (12 tests)
+* **Semantic Invariant**: `phase_216_fast_path_integration_test` (28 tests)
   pins parity across default bytecode/JIT, `--interpreter`, and AOT artifacts
   for packages/modules/async, closures + `when` patterns + numeric lists,
-  try/catch/finally + buffers, native loop/recursion, and full runtime-error
-  diagnostics including source path/line/caret, plus legacy artifacts without
-  `source-text`, `--no-embed-source` builds, and CRLF/backslash/unicode
-  `source-text` round-trip parity; `build_target_test` (23),
+  try/catch/finally + buffers, native loop/recursion, full runtime-error
+  diagnostics including source path/line/caret, legacy artifacts without
+  `source-text`, `--no-embed-source` builds, CRLF/backslash/unicode
+  `source-text` round-trip parity, and the in-place push fast path on both
+  plain and tiered default-engine VMs (including declined multiple-assignment,
+  constant, shadowed-`push`, loop-variable, module and mismatched-store-target
+  cases, plus clean runtime errors for non-list and wrong-arity `push`);
+  `build_target_test` (23),
   `phase_210_aot_native_test` (12), `phase_213_default_engine_test` (27), and
-  the library unit suite (`cargo test --lib`, 1138 passed) are green.
+  the library unit suite (`cargo test --lib`, 1139 passed) are green.
 * **Reproduction**:
   ```bash
   cargo build --release --bin rb

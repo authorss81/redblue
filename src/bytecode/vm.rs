@@ -4835,6 +4835,19 @@ impl BytecodeVm {
         })
     }
 
+    /// Whether `name` is bound in the per-turn iteration scope of an active
+    /// `for each` or `for ... from` loop in `frame`.
+    fn is_iteration_loop_variable(&self, frame: usize, name: &str) -> bool {
+        self.loops.iter().rev().any(|entry| {
+            entry.frame == frame
+                && entry.iteration_scope.is_some_and(|index| {
+                    self.locals
+                        .get(index)
+                        .is_some_and(|scope| scope.contains_key(name))
+                })
+        })
+    }
+
     /// A plain `STORE`: binds the top of the stack and remembers the binding it
     /// displaced until the run of stores ends.
     fn store_plain(&mut self, name: &str, frame: usize) -> Result<()> {
@@ -7747,7 +7760,9 @@ impl BytecodeVm {
         {
             return Ok(false);
         }
-        if self.is_active_loop_variable(frame, target) {
+        if self.is_active_loop_variable(frame, target)
+            || self.is_iteration_loop_variable(frame, target)
+        {
             return Ok(false);
         }
         if let Some(after) = block_at(&chunk, &path).and_then(|block| block.code.get(next_ip + 1)) {
@@ -7769,6 +7784,10 @@ impl BytecodeVm {
         let store_target = self.store_target(frame, target);
         let matches_target = match store_target {
             StoreTarget::Global => {
+                // A `constant` always binds a global (`declare_const` calls
+                // `set_global` whatever scope it is written in), so the
+                // immutability refusal belongs to the global target and is
+                // applied by the ordinary `STORE` this declines to.
                 if self.constants.contains(target) {
                     return Ok(false);
                 }
@@ -7776,6 +7795,11 @@ impl BytecodeVm {
                     .get(target)
                     .is_some_and(|bound| bound.ptr_eq(&args[0]))
             }
+            // No constant binding can live in a local scope: `declare_const`
+            // only ever writes globals, and `self.constants` only ever gates a
+            // store whose target is `Global` (`store_plain`). A local with the
+            // same name shadows the constant and is writable, so refusing it
+            // here would diverge from the ordinary `STORE` path.
             StoreTarget::Local(index) => self
                 .locals
                 .get(index)
@@ -7800,6 +7824,7 @@ impl BytecodeVm {
         if let Some(current) = self.frames.get_mut(frame) {
             current.ip = current.ip.saturating_add(2);
         }
+        self.fast_push_stores = self.fast_push_stores.saturating_add(1);
         Ok(true)
     }
 
@@ -9728,6 +9753,28 @@ pub fn run(chunk: &Chunk) -> Result<Value> {
     BytecodeVm::new().run(chunk)
 }
 
+/// Whether buffered `say` lines fit the program output limit enforced by
+/// [`BytecodeVm::charge_output`].
+///
+/// The whole-program native path produces its output without a VM instance, so
+/// it checks the same [`crate::parallel::charge_output_budget`] budget before
+/// replaying those lines through [`crate::wasm::emit`]. A run that does not fit
+/// falls back to the tiered bytecode VM, which reports the exact output-limit
+/// diagnostic with its source span.
+pub(crate) fn buffered_output_within_limit(lines: &[String]) -> bool {
+    let limit = crate::wasm::MAX_OUTPUT_BYTES;
+    let mut output_bytes = 0usize;
+    let mut output_full = false;
+    lines.iter().all(|line| {
+        crate::parallel::charge_output_budget(
+            &mut output_bytes,
+            &mut output_full,
+            line.len().saturating_add(1),
+            limit,
+        )
+    })
+}
+
 /// The limits, re-exported from the tree-walking VM so a caller does not have to
 /// know which VM declares them.
 pub const DEFAULT_MAX_CALL_DEPTH: usize = MAX_CALL_DEPTH;
@@ -9735,6 +9782,29 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = MAX_CALL_DEPTH;
 pub const DEFAULT_MAX_ITERATIONS: usize = MAX_ITERATIONS;
 /// See [`DEFAULT_MAX_CALL_DEPTH`].
 pub const DEFAULT_MAX_STEPS: usize = MAX_STEPS;
+
+#[cfg(test)]
+mod buffered_output_limit_tests {
+    use super::*;
+
+    #[test]
+    fn edge_buffered_output_limit_accepts_exact_fit_and_refuses_overflow() {
+        let limit = crate::wasm::MAX_OUTPUT_BYTES;
+        let exact = "x".repeat(limit - 1);
+        assert!(
+            buffered_output_within_limit(std::slice::from_ref(&exact)),
+            "one line of limit - 1 bytes plus its newline must fit"
+        );
+        assert!(
+            !buffered_output_within_limit(&[exact.clone(), String::from("y")]),
+            "a second line after an exact fit must overflow the output budget"
+        );
+        assert!(
+            !buffered_output_within_limit(&["x".repeat(limit)]),
+            "a line whose bytes plus newline exceed the limit must be refused"
+        );
+    }
+}
 
 #[cfg(test)]
 mod globals_only_loop_tests {

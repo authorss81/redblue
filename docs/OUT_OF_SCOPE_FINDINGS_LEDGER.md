@@ -126,6 +126,12 @@ Historically, this produced over **416 individual findings scattered across 67 s
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **F-197-01** | `phase-197/FINDINGS.md` §1 | `src/build.rs` (`resolve_target_for`, `encode_host_artifact`) | No code generator from Redblue bytecode to native machine code (Cranelift/ELF/Mach-O/PE) or WebAssembly/WASI exists. `rb build` therefore emits only runnable artifacts — `.rbc` bytecode and a host self-extracting native executable (`RBLDEXE1` trailer) — and refuses foreign host triples and `wasm32-*` with an explicit error instead of writing an inert container. The roadmap's Phase 197 Cranelift/musl backend and a WASI emitter remain unimplemented. | **Phase 197 follow-up (Cranelift / WASI backend)** | `[OPEN]` |
 
+### J. Performance & Bytecode Fast Paths
+
+| Finding ID | Originating Phase | Defect Location | Description & Symptoms | Target Phase | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **F-216-01** | `phase-216/FINDINGS.md` §1 | `src/bytecode/vm.rs` (`try_fast_push_store`, OSR lowering of builtin `push` loops) | On `list_sum_50k` the default bytecode engine still trails the tree-walker: release medians are `rb run` 0.1188 s vs `--interpreter` 0.0687 s (0.58×), and `rb build --native` falls back to `Codegen: bytecode-fallback` (0.1247 s). The phase-216 in-place push fast path removed the O(n²) copy-on-write churn (previously reported 2.7770 s) and is reached on the tiered top-level frame, but bytecode dispatch plus the rejected builtin-`push` OSR loop keep it below the 2.0× benchmark parity gate, so `list_sum_50k` JIT/AOT remains an explicit reviewed exemption. Repro: `python3 scripts/bench_vs_rust.py --rb target/release/rb --runs 3 --check`. | **Performance follow-up (native lowering/specialization for grow-list push loops)** | `[OPEN]` |
+
 ---
 
 ## 4. Complete Remediation Workflow (Phases 172–180)
