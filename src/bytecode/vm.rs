@@ -1274,6 +1274,9 @@ pub struct BytecodeVm {
     numeric_fast_path_hits: usize,
     /// How many specialized numeric additions fell back to the generic path.
     numeric_fast_path_fallbacks: usize,
+    /// How many `set xs to push(xs, item)` calls the in-place store fast path
+    /// completed during the last run.
+    fast_push_stores: usize,
     /// Scalar-replacement plans already analysed this run, cached by chunk
     /// address and block path. A `None` plan is cached too, so a called block
     /// without an eligible record literal is not rescanned on every call.
@@ -1604,6 +1607,7 @@ impl BytecodeVm {
             numeric_block_ids: HashMap::new(),
             numeric_fast_path_hits: 0,
             numeric_fast_path_fallbacks: 0,
+            fast_push_stores: 0,
             sra_plans: HashMap::new(),
             osr_blocks: HashMap::new(),
             hot_loop_threshold: DEFAULT_HOT_LOOP_THRESHOLD,
@@ -1938,6 +1942,7 @@ impl BytecodeVm {
         self.numeric_block_ids.clear();
         self.numeric_fast_path_hits = 0;
         self.numeric_fast_path_fallbacks = 0;
+        self.fast_push_stores = 0;
         self.chunk_profiles.clear();
         self.chunk_profile_ids.clear();
         self.block_profiles.clear();
@@ -2037,6 +2042,12 @@ impl BytecodeVm {
     /// operation since the last [`BytecodeVm::run`] began.
     pub fn numeric_fast_path_fallbacks(&self) -> usize {
         self.numeric_fast_path_fallbacks
+    }
+
+    /// How many `set xs to push(xs, item)` calls took the in-place store fast
+    /// path during the last [`BytecodeVm::run`].
+    pub fn fast_push_stores(&self) -> usize {
+        self.fast_push_stores
     }
 
     /// Charges `bytes` to the buffered `say` output, failing once one program's
@@ -7633,6 +7644,15 @@ impl BytecodeVm {
             self.advance(frame);
             return Ok(());
         }
+        // `set xs to push(xs, item)` is the bytecode spelling of the same
+        // growing-list fast path the tree-walker takes before evaluating a
+        // `push` call. Detaching the target binding first leaves the stack's
+        // argument as the list's only handle, so `into_pushed` grows its buffer
+        // in place instead of copying every element on every iteration; the
+        // following `STORE` puts the grown handle straight back.
+        if self.try_fast_push_store(frame, name, &mut args)? {
+            return Ok(());
+        }
         // The same single resolver the tree-walker uses, so the two engines
         // cannot disagree about which names exist. See `stdlib::builtin`.
         //
@@ -7680,6 +7700,107 @@ impl BytecodeVm {
                 self.span(),
             )),
         }
+    }
+
+    /// Grows a list through its own binding for the bytecode shape
+    /// `set xs to push(xs, item)`, avoiding the copy-on-write clone of every
+    /// element on each turn of a list-building loop.
+    ///
+    /// The fast path is only taken when the next instruction is a single plain
+    /// `STORE` of the same target and the first argument is that binding's
+    /// current handle. It appends through the binding in place and skips both
+    /// instructions. It is declined for modules, loop-variable stores,
+    /// shadowed `push` bindings and multiple assignments, so those keep the
+    /// ordinary call/store semantics.
+    fn try_fast_push_store(
+        &mut self,
+        frame: usize,
+        name: &str,
+        args: &mut Vec<Value>,
+    ) -> Result<bool> {
+        if name != "push" || args.len() != 2 || !matches!(args[0].kind(), ValueKind::List(_)) {
+            return Ok(false);
+        }
+        if self.frames[frame].globals_only || self.module_depth != 0 {
+            return Ok(false);
+        }
+        let next_ip = self.frames[frame].ip.saturating_add(1);
+        let chunk = self.frames[frame].chunk.clone();
+        let path = self.frames[frame].path.clone();
+        let Some(next) = block_at(&chunk, &path)
+            .and_then(|block| block.code.get(next_ip))
+            .copied()
+        else {
+            return Ok(false);
+        };
+        if next.opcode != Opcode::Store {
+            return Ok(false);
+        }
+        let Some(Constant::Text(target)) = chunk.constants.get(next.arg as usize) else {
+            return Ok(false);
+        };
+        let target = target.as_str();
+        if self.frames[frame]
+            .sites
+            .iter()
+            .any(|site| site.iterator && site.top == next_ip as u32)
+        {
+            return Ok(false);
+        }
+        if self.is_active_loop_variable(frame, target) {
+            return Ok(false);
+        }
+        if let Some(after) = block_at(&chunk, &path).and_then(|block| block.code.get(next_ip + 1)) {
+            if after.opcode == Opcode::Store {
+                return Ok(false);
+            }
+        }
+        // `push` is a flat builtin bound by every `StdlibProfile`
+        // (`stdlib::builtins_for` keeps every name with no owning module for
+        // both profiles), so there is no profile module refusal to apply here.
+        // Requiring the builtin placeholder rather than accepting a missing
+        // binding keeps the fast path honest if a profile ever stops binding
+        // `push`: it declines to the ordinary `CALL` path, which resolves the
+        // same binding through `builtin_for_owned` and reports the refusal.
+        match self.get_var(name).as_ref().map(|bound| bound.kind()) {
+            Some(ValueKind::Builtin(builtin)) if builtin.as_str() == "push" => {}
+            _ => return Ok(false),
+        }
+        let store_target = self.store_target(frame, target);
+        let matches_target = match store_target {
+            StoreTarget::Global => {
+                if self.constants.contains(target) {
+                    return Ok(false);
+                }
+                self.globals
+                    .get(target)
+                    .is_some_and(|bound| bound.ptr_eq(&args[0]))
+            }
+            StoreTarget::Local(index) => self
+                .locals
+                .get(index)
+                .and_then(|scope| scope.get(target))
+                .is_some_and(|bound| bound.ptr_eq(&args[0])),
+            StoreTarget::None => false,
+        };
+        if !matches_target {
+            return Ok(false);
+        }
+        crate::capability::guard(name, args.as_slice(), self.span())?;
+        if matches!(store_target, StoreTarget::Global) {
+            self.record_global(target);
+        }
+        // Drop the stack's extra handle before growing the binding so the
+        // list's storage is uniquely owned and `append_through` can mutate it
+        // in place instead of copying every element on every iteration.
+        args.remove(0);
+        let value = args.remove(0);
+        let span = self.span();
+        crate::runtime::append_through(span, target, self.get_var_mut(target), value)?;
+        if let Some(current) = self.frames.get_mut(frame) {
+            current.ip = current.ip.saturating_add(2);
+        }
+        Ok(true)
     }
 
     /// `receiver.method(args)`.
