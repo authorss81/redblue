@@ -695,6 +695,17 @@ pub struct Vm {
     /// innermost scope, and a function value that closed over scopes pushes
     /// them above its caller's frames — see [`Vm::call_user_function`].
     locals: Vec<CapturedScope>,
+    /// Expanded module runtime scopes, keyed by the raw module scope address and
+    /// holding a weak handle to the scope that produced each entry.
+    ///
+    /// The map holds raw module functions so it cannot form a reference cycle;
+    /// expanding it attaches the scope to each sibling function. That expansion
+    /// is the same for every call to a function in the module, so it is built
+    /// once per run and reused instead of rebuilding a fresh scope on every
+    /// call. The weak handle proves a cache hit still belongs to the live scope
+    /// at that address, so a freed scope whose address was reused cannot serve
+    /// a stale expansion; the map is cleared at each run boundary.
+    module_runtime_scopes: HashMap<usize, (std::sync::Weak<CapturedScope>, CapturedScope)>,
     /// The lines `say` has produced, printed when the program finishes — see
     /// [`Vm::run`]. Bounded by [`Vm::output_bytes`] and [`Vm::output_full`];
     /// see [`Vm::charge_output`].
@@ -1115,6 +1126,19 @@ pub(crate) fn qualified_member(module: &str, member: &str) -> String {
     format!("{module}_{member}")
 }
 
+/// The prefix a temporary module-namespace receiver carries through the
+/// bytecode stack between a `LOAD` and the `LOAD_PROPERTY` that reads a member.
+///
+/// A program cannot spell a builtin name, so the sentinel cannot collide with
+/// one it creates, and it is consumed by the immediately following property
+/// read.
+pub(crate) const MODULE_NAMESPACE_PREFIX: &str = "\u{0}redblue.module:";
+
+/// Builds the temporary receiver value naming `module` for a property read.
+pub(crate) fn module_namespace_value(module: &str) -> Value {
+    Value::Builtin(format!("{MODULE_NAMESPACE_PREFIX}{module}"))
+}
+
 /// One `object` declaration, after its parent has been merged into it.
 ///
 /// Crate-visible rather than private because it is one of the tables
@@ -1164,10 +1188,10 @@ fn module_search_paths(pinned: Option<String>, name: &str) -> Vec<String> {
     }
     paths.extend([
         format!("modules/{name}.rbl"),
-        format!("modules/{name}.redblue"),
-        format!("modules/{name}.rb"),
         format!("src/{name}.rbl"),
+        format!("modules/{name}.redblue"),
         format!("src/{name}.redblue"),
+        format!("modules/{name}.rb"),
         format!("src/{name}.rb"),
         format!("./modules/{name}"),
         name.to_string(),
@@ -1376,6 +1400,10 @@ impl runtime::ModuleLoader for VmModuleLoader<'_> {
             self.vm.bind_module_local(name, value);
         }
     }
+
+    fn declare_function(&mut self, statement: &Stmt) -> Result<()> {
+        self.vm.execute_statement(statement).map(|_| ())
+    }
 }
 
 impl Vm {
@@ -1453,6 +1481,7 @@ impl Vm {
             globals,
             constants: HashSet::new(),
             locals: vec![CapturedScope::new()],
+            module_runtime_scopes: HashMap::new(),
             output: Vec::new(),
             output_bytes: 0,
             output_full: false,
@@ -1535,6 +1564,7 @@ impl Vm {
         forked.globals = self.globals.clone();
         forked.constants = self.constants.clone();
         forked.locals = self.locals.clone();
+        forked.module_runtime_scopes = self.module_runtime_scopes.clone();
         forked.context = self.context.clone();
         forked.echo = self.echo;
         forked.channel_program = std::sync::Arc::clone(&self.channel_program);
@@ -2449,19 +2479,20 @@ impl Vm {
         // globals; one left out of an explicit export list stays here, where the
         // module's functions capture it and the importer never sees it.
         self.push_scope();
-        {
+
+        // Run the module's top-level declarations in source order, the same
+        // selection and order the bytecode compiler keeps: `set`/`constant`
+        // bind through the loader, and function declarations bind into the
+        // module scope. A module's top-level declaration can therefore call a
+        // helper declared before it, as it can on the bytecode VM.
+        let failure = {
             let mut loader = VmModuleLoader {
                 vm: self,
                 published: &published,
                 private_constants: HashSet::new(),
             };
-            if let Err(error) = runtime::module_bindings(&program, &mut loader) {
-                self.pop_scope();
-                self.importing.pop();
-                self.rollback_import();
-                return Err(error);
-            }
-        }
+            runtime::module_bindings(&program, &mut loader).err()
+        };
         self.importing.pop();
 
         // The module's functions are reached as `Name.function`, which is the
@@ -2469,26 +2500,23 @@ impl Vm {
         // kinds of module are called the same way. Binding them is what makes
         // `import MathUtils as M` then `M.circle_area(5)` run.
         //
-        // They are built in a scope of the module's own, so a function the
-        // module declares is not a name the importing program reads.
-        let mut failure = None;
-        for stmt in crate::parser::module_body(&program) {
-            if failure.is_some() {
-                continue;
-            }
-            if matches!(
-                stmt.statement,
-                Statement::Function { .. } | Statement::AsyncFunction { .. }
-            ) {
-                if let Err(error) = self.execute_statement(stmt) {
-                    failure = Some(error);
-                }
-            }
-        }
+        // Every module function sees the module's hidden variables and the
+        // sibling scope holding every function the module declared, private
+        // and unlisted ones included, before export filtering chooses what to
+        // publish. This mirrors the bytecode VM's `publish_module_functions`,
+        // so an unlisted helper calling a later-declared sibling resolves the
+        // same way on both engines.
         if failure.is_none() {
+            let module_scope = std::sync::Arc::new(self.locals.last().cloned().unwrap_or_default());
             for member in &published {
                 let Some(value) = self.declare_member(member) else {
                     continue;
+                };
+                let value = match value.kind() {
+                    ValueKind::Function(_) => {
+                        crate::value::attach_module_scope(value, &module_scope)
+                    }
+                    _ => value,
                 };
                 self.publish_member(name, member, value);
             }
@@ -2521,6 +2549,43 @@ impl Vm {
         crate::parser::module_private_names(crate::parser::module_body(program))
             .iter()
             .any(|private| private == member)
+    }
+
+    /// Reads `receiver.member` when `receiver` names a module rather than holding
+    /// an ordinary value. `None` means the receiver is not a module namespace and
+    /// the property read should proceed as a normal value read.
+    fn module_member_property(&self, receiver: &str, member: &str) -> Option<Result<Value>> {
+        if let Some(value) = self.get_var(receiver) {
+            if !matches!(value.kind(), ValueKind::Nothing) {
+                return None;
+            }
+        }
+        let module = self
+            .context
+            .module_aliases
+            .get(receiver)
+            .cloned()
+            .unwrap_or_else(|| receiver.to_string());
+        if !self.declares_module(&module) {
+            return None;
+        }
+        if self.member_is_private(&module, member) {
+            return Some(Err(Error::Runtime(
+                format!("Module '{module}' member '{member}' is private"),
+                self.span(),
+            )));
+        }
+        let qualified = qualified_member(&module, member);
+        if let Some(value) = self.get_var(&qualified) {
+            return Some(Ok(value));
+        }
+        let alias_qualified = qualified_member(receiver, member);
+        if alias_qualified != qualified {
+            if let Some(value) = self.get_var(&alias_qualified) {
+                return Some(Ok(value));
+            }
+        }
+        Some(Ok(Value::Nothing()))
     }
 
     /// Whether `name` names a module this program built: a module file it
@@ -2651,10 +2716,15 @@ impl Vm {
         // members did not run, so there is nothing to read.
         let mut members = Vec::new();
         if failure.is_none() && self.loop_control.is_none() {
+            // The module scope carries every binding the body made, not only
+            // its functions: a function declared before a later `set` must see
+            // that hidden variable, exactly as a function in a module file does.
+            let module_scope = std::sync::Arc::new(self.locals.last().cloned().unwrap_or_default());
             for member in &exported {
                 let Some(value) = self.declare_member(member) else {
                     continue;
                 };
+                let value = crate::value::attach_module_scope(value, &module_scope);
                 let qualified = qualified_member(name, member);
                 self.publish_member(name, member, value.clone());
                 members.push((member.clone(), qualified, value));
@@ -2750,6 +2820,7 @@ impl Vm {
         let _program_package_guard = program_package
             .map(|package| crate::capability::enter_package(package.package, package.allowed));
 
+        self.module_runtime_scopes.clear();
         for value in self.globals.values() {
             reset_caches(value);
         }
@@ -4464,6 +4535,11 @@ impl Vm {
                 args,
             } => self.call_method(receiver, method, args),
             Expr::Property { object, property } => {
+                if let Expr::Variable(name, _) = object.as_ref() {
+                    if let Some(result) = self.module_member_property(name, property) {
+                        return result;
+                    }
+                }
                 let obj = self.evaluate(object)?;
                 runtime::property(self.span(), obj, property)
             }
@@ -6828,6 +6904,21 @@ impl Vm {
         }
     }
 
+    /// The expanded runtime view of a module's scope, built once per module
+    /// and reused on every call into that module.
+    fn module_runtime_scope(&mut self, scope: &Arc<CapturedScope>) -> CapturedScope {
+        let key = Arc::as_ptr(scope) as *const () as usize;
+        if let Some((weak, cached)) = self.module_runtime_scopes.get(&key) {
+            if weak.upgrade().is_some_and(|held| Arc::ptr_eq(&held, scope)) {
+                return cached.clone();
+            }
+        }
+        let expanded = crate::value::module_runtime_scope(scope);
+        self.module_runtime_scopes
+            .insert(key, (Arc::downgrade(scope), expanded.clone()));
+        expanded
+    }
+
     /// Calls a user function, starting a task when the function is declared
     /// `async to`.
     fn call_user_function(
@@ -6889,6 +6980,10 @@ impl Vm {
         let caller_depth = self.locals.len();
         for scope in function.captured.iter() {
             self.locals.push(scope.clone());
+        }
+        if let Some(scope) = function.module_scope().cloned() {
+            let expanded = self.module_runtime_scope(&scope);
+            self.locals.push(expanded);
         }
         // Where this frame's own scopes begin: above the captured ones it
         // dragged in, so `.locals` inside the frame lists the frame's bindings

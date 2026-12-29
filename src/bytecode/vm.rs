@@ -48,13 +48,14 @@ use crate::bytecode::jit::{
 use crate::bytecode::opcode::Opcode;
 use crate::bytecode::sra::{self, SraAction, SraCandidate, SraPlan, DISCARD_FIELD};
 use crate::bytecode::{
-    END_TRY_MARKER, MIGHT_FAIL_END_MARKER, NO_BLOCK, NO_CONST, SET_PROPERTY_RECEIVER_LOAD,
-    STATEMENT_MARKER,
+    END_TRY_MARKER, MIGHT_FAIL_END_MARKER, MODULE_PROPERTY_RECEIVER_LOAD, NO_BLOCK, NO_CONST,
+    SET_PROPERTY_RECEIVER_LOAD, STATEMENT_MARKER,
 };
 use crate::error::{Error, LimitKind, Result, Span};
 use crate::failure::{value_of as failure_value, FailureKind};
 use crate::interpreter::{
-    qualified_member, CallContext, DeclaredModule, ObjectType as WalkerObjectType,
+    module_namespace_value, qualified_member, CallContext, DeclaredModule,
+    ObjectType as WalkerObjectType, MODULE_NAMESPACE_PREFIX,
 };
 use crate::interpreter::{
     resolve_max_call_depth, resolve_max_iterations, resolve_max_iterations_from, resolve_max_steps,
@@ -871,10 +872,10 @@ fn module_paths(root: &std::path::Path, pinned: Option<&str>, name: &str) -> Vec
     }
     paths.extend([
         format!("modules/{name}.rbl"),
-        format!("modules/{name}.redblue"),
-        format!("modules/{name}.rb"),
         format!("src/{name}.rbl"),
+        format!("modules/{name}.redblue"),
         format!("src/{name}.redblue"),
+        format!("modules/{name}.rb"),
         format!("src/{name}.rb"),
         format!("./modules/{name}"),
         name.to_string(),
@@ -1064,6 +1065,17 @@ pub struct BytecodeVm {
     /// innermost scope, and a closure pushes the scopes it captured above its
     /// caller's frames — see [`BytecodeVm::call_function`].
     locals: Vec<CapturedScope>,
+    /// Expanded module runtime scopes, keyed by the raw module scope address and
+    /// holding a weak handle to the scope that produced each entry.
+    ///
+    /// The map holds raw module functions so it cannot form a reference cycle;
+    /// expanding it attaches the scope to each sibling function. That expansion
+    /// is the same for every call to a function in the module, so it is built
+    /// once per run and reused instead of rebuilding a fresh scope on every
+    /// call. The weak handle proves a cache hit still belongs to the live scope
+    /// at that address, so a freed scope whose address was reused cannot serve
+    /// a stale expansion; the map is cleared at each run boundary.
+    module_runtime_scopes: HashMap<usize, (std::sync::Weak<CapturedScope>, CapturedScope)>,
     /// The lines `say` has produced. Printed when the program finishes, which is
     /// where the tree-walking VM prints them too, so a program that mixes `say`
     /// and `print` writes its lines in the same order either way.
@@ -1555,6 +1567,7 @@ impl BytecodeVm {
             published_members: HashSet::new(),
             constants: HashSet::new(),
             locals: vec![CapturedScope::new()],
+            module_runtime_scopes: HashMap::new(),
             output: Vec::new(),
             output_bytes: 0,
             output_full: false,
@@ -1933,6 +1946,7 @@ impl BytecodeVm {
         // A cache entry names a chunk by its address, and the chunk a previous
         // run used may be gone by now. Nothing learnt from another program is
         // valid here, so the caches start empty and the counters with them.
+        self.module_runtime_scopes.clear();
         self.property_caches.fill(None);
         self.sra_plans.clear();
         self.osr_blocks.clear();
@@ -3344,12 +3358,27 @@ impl BytecodeVm {
         }
     }
 
-    fn load_variable(
-        &mut self,
-        name: &str,
-        frame: usize,
-        set_property_receiver: bool,
-    ) -> Result<()> {
+    fn load_variable(&mut self, name: &str, frame: usize, aux: u32) -> Result<()> {
+        if aux == MODULE_PROPERTY_RECEIVER_LOAD {
+            let bound = self.get_var(name);
+            let module_placeholder = match bound.as_ref() {
+                None => true,
+                Some(value) => matches!(value.kind(), ValueKind::Nothing),
+            };
+            if module_placeholder {
+                let module = self
+                    .module_aliases
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| name.to_string());
+                if self.is_declared_module(&module) {
+                    self.push(module_namespace_value(&module));
+                    self.advance(frame);
+                    return Ok(());
+                }
+            }
+        }
+        let set_property_receiver = aux == SET_PROPERTY_RECEIVER_LOAD;
         let Some(value) = self.get_var(name) else {
             // The tree-walking VM treats `set Missing.field to value` as a
             // no-op when `Missing` is unbound: it evaluates the value, finds
@@ -3375,6 +3404,21 @@ impl BytecodeVm {
         self.push(value);
         self.advance(frame);
         Ok(())
+    }
+
+    /// The value `module.member` reads when `module` is a module namespace.
+    fn module_member_property(&self, module: &str, member: &str) -> Result<Value> {
+        if self.member_is_private(module, member) {
+            return Err(Error::Runtime(
+                format!("Module '{module}' member '{member}' is private"),
+                self.span(),
+            ));
+        }
+        let qualified = qualified_member(module, member);
+        if let Some(value) = self.get_var(&qualified) {
+            return Ok(value);
+        }
+        Ok(Value::Nothing())
     }
 
     /// Runs one instruction a scalar-replacement plan intercepts.
@@ -3469,7 +3513,7 @@ impl BytecodeVm {
                     Ok(())
                 } else {
                     let name = self.constant_text(instruction.arg)?;
-                    self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
+                    self.load_variable(&name, frame, instruction.aux)
                 }
             }
             SraAction::ReadProperty { candidate, field } => {
@@ -3488,7 +3532,7 @@ impl BytecodeVm {
                     Ok(())
                 } else {
                     let name = self.constant_text(instruction.arg)?;
-                    self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
+                    self.load_variable(&name, frame, instruction.aux)
                 }
             }
             SraAction::WriteProperty { candidate, field } => {
@@ -3724,7 +3768,7 @@ impl BytecodeVm {
             }
             Opcode::Load => {
                 let name = self.constant_text(instruction.arg)?;
-                self.load_variable(&name, frame, instruction.aux == SET_PROPERTY_RECEIVER_LOAD)
+                self.load_variable(&name, frame, instruction.aux)
             }
             Opcode::Store => self.store(instruction, frame),
             Opcode::Drop => {
@@ -5506,6 +5550,15 @@ impl BytecodeVm {
     fn load_property(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
         let object = self.pop()?;
         let field = self.constant_text(instruction.arg)?;
+        if let ValueKind::Builtin(name) = object.kind() {
+            if let Some(module) = name.strip_prefix(MODULE_NAMESPACE_PREFIX) {
+                let module = module.to_string();
+                let value = self.module_member_property(&module, &field)?;
+                self.push(value);
+                self.advance(frame);
+                return Ok(());
+            }
+        }
         let chunk = Arc::as_ptr(&self.frames[frame].chunk) as usize;
         let value = self.cached_property((chunk, instruction.arg), object, &field)?;
         self.push(value);
@@ -6994,6 +7047,7 @@ impl BytecodeVm {
         // own binding (which its declaration-time capture predates). Writes
         // stay confined to the copy.
         vm.locals = self.locals.clone();
+        vm.module_runtime_scopes = self.module_runtime_scopes.clone();
         vm
     }
 
@@ -8253,6 +8307,21 @@ impl BytecodeVm {
         self.call_function(called_as, function, args, this)
     }
 
+    /// The expanded runtime view of a module's scope, built once per module
+    /// and reused on every call into that module.
+    fn module_runtime_scope(&mut self, scope: &Arc<CapturedScope>) -> CapturedScope {
+        let key = Arc::as_ptr(scope) as *const () as usize;
+        if let Some((weak, cached)) = self.module_runtime_scopes.get(&key) {
+            if weak.upgrade().is_some_and(|held| Arc::ptr_eq(&held, scope)) {
+                return cached.clone();
+            }
+        }
+        let expanded = crate::value::module_runtime_scope(scope);
+        self.module_runtime_scopes
+            .insert(key, (Arc::downgrade(scope), expanded.clone()));
+        expanded
+    }
+
     /// Runs a closure's block, binding `args` to its parameters.
     ///
     /// `called_as` is the name the call site spelled, and it is what a call-depth
@@ -8328,6 +8397,10 @@ impl BytecodeVm {
         let captured: Captured = (*function.captured).clone();
         for scope in captured {
             self.locals.push(scope);
+        }
+        if let Some(scope) = function.module_scope().cloned() {
+            let expanded = self.module_runtime_scope(&scope);
+            self.locals.push(expanded);
         }
         self.locals.push(CapturedScope::new());
         for (index, param) in block.params.iter().enumerate() {
@@ -9495,30 +9568,19 @@ impl BytecodeVm {
         let Some(name) = frame.module_body.clone() else {
             return;
         };
-        // Every function the module's body declared, private helpers included:
-        // a member calling a sibling by its bare name has to find it, exactly
-        // as it does in the tree-walking VM, where a module's declarations
-        // share one scope. A private helper is captured here and never
-        // published, so it stays the module's own.
-        let mut siblings = CapturedScope::new();
-        if let Some(scope) = self.locals.last() {
-            for (member, value) in scope.iter() {
-                if matches!(value.kind(), ValueKind::Function(_)) {
-                    siblings.insert(member.clone(), value.clone());
-                }
-            }
-        }
+        // Every binding the module body made, functions and hidden variables
+        // alike: a member calling a sibling by its bare name has to find it,
+        // and a member reading a variable declared later must see it exactly
+        // as the tree-walking VM and a module file function do. A private
+        // helper is captured here and never published, so it stays the
+        // module's own.
+        let module_scope = Arc::new(self.locals.last().cloned().unwrap_or_default());
         let mut members = Vec::new();
         for member in &frame.module_exports {
             let Some(value) = self.declare_member(member) else {
                 continue;
             };
-            let value = match value.kind() {
-                ValueKind::Function(function) => Value::Function(Box::new(
-                    (**function).clone().with_captured_scope(siblings.clone()),
-                )),
-                _ => value,
-            };
+            let value = crate::value::attach_module_scope(value, &module_scope);
             let qualified = qualified_member(&name, member);
             self.publish_name(qualified.clone());
             self.set_global(qualified.clone(), value.clone());
@@ -9586,42 +9648,20 @@ impl BytecodeVm {
         if functions.is_empty() {
             return;
         }
-        // Every module function sees the module's hidden variables, including a
-        // helper another function reaches through the sibling scope below.
-        let functions: Vec<(String, Value, bool)> = if private_variables.is_empty() {
-            functions
-        } else {
-            functions
-                .into_iter()
-                .map(|(member, value, is_private)| {
-                    let value = match value.kind() {
-                        ValueKind::Function(function) => Value::Function(Box::new(
-                            (**function)
-                                .clone()
-                                .with_captured_scope(private_variables.clone()),
-                        )),
-                        _ => value,
-                    };
-                    (member, value, is_private)
-                })
-                .collect()
-        };
-        // The module's own functions call each other by their bare names, so
-        // the sibling scope holds every function the module declared — the
-        // private ones included, since a helper is the module's to call.
-        let mut siblings = CapturedScope::new();
+        // The module's hidden variables and every function it declared form
+        // the module scope each function carries. The map holds raw function
+        // values and is shared through an Arc, so a sibling returned from a
+        // function or passed as a callback keeps its module environment
+        // without forming a reference cycle.
+        let mut module_scope = private_variables;
         for (member, value, _) in &functions {
             if matches!(value.kind(), ValueKind::Function(_)) {
-                siblings.insert(member.clone(), value.clone());
+                module_scope.insert(member.clone(), value.clone());
             }
         }
+        let module_scope = Arc::new(module_scope);
         for (member, value, is_private) in functions {
-            let value = match value.kind() {
-                ValueKind::Function(function) => Value::Function(Box::new(
-                    (**function).clone().with_captured_scope(siblings.clone()),
-                )),
-                _ => value,
-            };
+            let value = crate::value::attach_module_scope(value, &module_scope);
             // A `private` declaration stays in the module: it is not published
             // under a qualified name, so no importer reaches it. A public one
             // left out of an explicit `export` list stays inside as well.

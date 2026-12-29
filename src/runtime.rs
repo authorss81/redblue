@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::{Error, LimitKind, Result, Span};
 use crate::lexer::Lexer;
-use crate::parser::{BinaryOp, Expr, Program, Statement, UnaryOp};
+use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
 use crate::value::{CapturedScope, Fields, Shared, Value, ValueKind, ValueKindOption};
 
 /// Parses a module file into the program its top level declares.
@@ -99,6 +99,17 @@ pub trait ModuleLoader {
     /// `check_bind`, so after the whole run has been checked there is no way
     /// for a later target to fail part-way through the writes.
     fn bind_checked(&mut self, name: &str, value: Value);
+
+    /// Binds a function declaration reached while the module's top-level
+    /// statements run in source order.
+    ///
+    /// A loader that keeps the module's functions in the module's own scope
+    /// overrides this so a top-level `set` or `constant` can call a helper
+    /// declared before it. The default ignores function declarations, which is
+    /// enough for loaders that only collect a module's variable bindings.
+    fn declare_function(&mut self, _statement: &Stmt) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Binds the declarations of a parsed module into `loader`, in source order.
@@ -116,18 +127,16 @@ pub trait ModuleLoader {
 /// leaves the loader unchanged, and the loader is atomic by itself rather than
 /// only when its caller rolls the whole module back.
 pub fn module_bindings(program: &Program, loader: &mut impl ModuleLoader) -> Result<()> {
-    // A module's functions are not bound to a name, so a member stays
-    // unreachable — see FINDINGS.md. The declarations below are the whole of
-    // what an import currently contributes.
-    //
-    // Each declaration is bound as it is read, not collected and bound at the
-    // end: a module may read a name an earlier declaration of the same module
-    // bound, exactly as those statements would read it inline. A multiple
-    // assignment still evaluates all of its right-hand sides before checking or
-    // binding any of its names. The check runs in the same reverse order both
-    // VMs store, so a constant among the targets is refused before any target
-    // is written and the two engines name the same target.
     for stmt in crate::parser::module_body(program) {
+        // Each declaration is bound as it is read, not collected and bound at
+        // the end: a module may read a name an earlier declaration of the same
+        // module bound, exactly as those statements would read it inline, and a
+        // top-level declaration can call a function declared before it. A
+        // multiple assignment still evaluates all of its right-hand sides before
+        // checking or binding any of its names. The check runs in the same
+        // reverse order both VMs store, so a constant among the targets is
+        // refused before any target is written and the two engines name the same
+        // target.
         match &stmt.statement {
             Statement::Set { name, value } => {
                 let value = loader.evaluate(value)?;
@@ -148,6 +157,9 @@ pub fn module_bindings(program: &Program, loader: &mut impl ModuleLoader) -> Res
                 for (name, value) in names.iter().zip(evaluated).rev() {
                     loader.bind_checked(name, value);
                 }
+            }
+            Statement::Function { .. } | Statement::AsyncFunction { .. } => {
+                loader.declare_function(stmt)?;
             }
             _ => continue,
         }
@@ -3195,6 +3207,7 @@ const HASH_DATE: u8 = 15;
 const HASH_DURATION: u8 = 16;
 const HASH_DECIMAL: u8 = 17;
 const HASH_BIGINT: u8 = 18;
+const HASH_FUNCTION_MODULE_SCOPE: u8 = 19;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -3360,6 +3373,15 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
                                 function.captured.len() as u64,
                             ),
                         );
+                        if let Some(scope) = function.module_scope() {
+                            // Module scopes compare by handle identity, so the
+                            // hash only needs their length, not a walk over
+                            // every hidden binding and sibling on each call.
+                            prefix = combine_hash(
+                                prefix,
+                                hash_tagged_u64(HASH_FUNCTION_MODULE_SCOPE, scope.len() as u64),
+                            );
+                        }
                         let scope_counts: Vec<usize> =
                             function.captured.iter().map(|scope| scope.len()).collect();
                         tasks.push(HashTask::FinishFunction {
@@ -8737,6 +8759,64 @@ mod tests {
 ///
 /// The parser turns `expect a to be b` into the `Expect` statement, so this arm
 /// is reached through `builtin` directly rather than through a `.rb` file.
+#[cfg(test)]
+mod module_scope_hash_tests {
+    use super::*;
+    use crate::parser::Stmt;
+    use crate::value::{FunctionBody, FunctionValue};
+    use std::sync::Arc;
+
+    fn scoped_function(scope: Option<Arc<CapturedScope>>) -> Value {
+        let body: Arc<Vec<Stmt>> = Arc::new(Vec::new());
+        let function = FunctionValue::new(
+            "f".to_string(),
+            Vec::new(),
+            FunctionBody::Statements(body),
+            Arc::new(Vec::new()),
+        );
+        let function = match scope {
+            Some(scope) => function.with_module_scope(scope),
+            None => function,
+        };
+        Value::Function(Box::new(function))
+    }
+
+    /// Module scope equality is handle identity, and the collection hash is
+    /// consistent with it even when equal-looking maps were inserted in a
+    /// different order.
+    #[test]
+    fn edge_module_scope_equality_and_hash_are_consistent() {
+        let mut first = CapturedScope::new();
+        first.insert("late".to_string(), Value::Number(7.0));
+        first.insert("helper".to_string(), Value::Number(1.0));
+        let mut reversed = CapturedScope::new();
+        reversed.insert("helper".to_string(), Value::Number(1.0));
+        reversed.insert("late".to_string(), Value::Number(7.0));
+        let scope = Arc::new(first);
+        let reversed_scope = Arc::new(reversed);
+
+        let left = scoped_function(Some(Arc::clone(&scope)));
+        let same = scoped_function(Some(Arc::clone(&scope)));
+        let other = scoped_function(Some(reversed_scope));
+        let plain = scoped_function(None);
+
+        assert_eq!(left, same, "clones sharing a module scope must be equal");
+        assert_eq!(
+            group_value_hash(&left).expect("a module function has a hash"),
+            group_value_hash(&same).expect("a module function has a hash"),
+            "equal module functions must have the same collection hash"
+        );
+        assert_ne!(
+            left, other,
+            "distinct module scopes are not equal even with the same entries in another order"
+        );
+        assert_ne!(
+            left, plain,
+            "an attached module scope is part of a function's identity"
+        );
+    }
+}
+
 #[cfg(test)]
 mod expect_builtin_tests {
     use super::*;
