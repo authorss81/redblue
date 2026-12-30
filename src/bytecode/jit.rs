@@ -3424,9 +3424,8 @@ impl RuntimeState {
     fn tag_value_at(&mut self, value: Value, span: Span) -> i64 {
         match value.kind() {
             ValueKind::Nothing => return TAG_NOTHING,
-            ValueKind::YesNo(flag) => return encode_bool(*flag),
+            ValueKind::YesNo(flag) => return encode_bool(flag),
             ValueKind::Number(number) => {
-                let number = *number;
                 if let Some(integer) = exact_tag_int(number) {
                     return encode_int(integer);
                 }

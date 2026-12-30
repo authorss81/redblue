@@ -317,7 +317,7 @@ fn diff_is_empty_for_identical_text_and_pinpoints_one_changed_line() {
         panic!("diff must answer text");
     };
     assert_eq!(
-        apply_unified_diff(old, diff_text),
+        apply_unified_diff(old, &diff_text),
         new,
         "an independent unified-diff reader must be able to apply the output"
     );
