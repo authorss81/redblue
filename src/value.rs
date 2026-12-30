@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::fmt;
+use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -662,12 +663,14 @@ pub(crate) fn attach_module_scope(value: Value, scope: &Arc<CapturedScope>) -> V
                     if function.module_scope.is_some() {
                         results.push(value);
                     } else {
-                        let scoped = (**function).clone().with_module_scope(Arc::clone(scope));
+                        let scoped = (*function).clone().with_module_scope(Arc::clone(scope));
                         results.push(Value::Function(Box::new(scoped)));
                     }
                 }
                 ValueKind::List(items) => {
-                    let address = Arc::as_ptr(&value.0) as *const () as usize;
+                    let address = value
+                        .heap_address()
+                        .expect("a container value has a heap node");
                     if let Some(done) = visited.get(&address) {
                         results.push(done.clone());
                     } else if !active.insert(address) {
@@ -684,7 +687,9 @@ pub(crate) fn attach_module_scope(value: Value, scope: &Arc<CapturedScope>) -> V
                     }
                 }
                 ValueKind::Record(fields) => {
-                    let address = Arc::as_ptr(&value.0) as *const () as usize;
+                    let address = value
+                        .heap_address()
+                        .expect("a container value has a heap node");
                     if let Some(done) = visited.get(&address) {
                         results.push(done.clone());
                     } else if !active.insert(address) {
@@ -701,7 +706,9 @@ pub(crate) fn attach_module_scope(value: Value, scope: &Arc<CapturedScope>) -> V
                     }
                 }
                 ValueKind::Object(object) => {
-                    let address = Arc::as_ptr(&value.0) as *const () as usize;
+                    let address = value
+                        .heap_address()
+                        .expect("a container value has a heap node");
                     if let Some(done) = visited.get(&address) {
                         results.push(done.clone());
                     } else if !active.insert(address) {
@@ -834,7 +841,7 @@ pub fn reset_caches(value: &Value) {
 }
 
 fn reset_caches_in(value: &Value, seen: &mut std::collections::HashSet<usize>) {
-    match value.kind() {
+    value.with_kind(|kind| match kind {
         ValueKind::Function(function) => {
             if !seen.insert(function.id) {
                 return;
@@ -870,7 +877,7 @@ fn reset_caches_in(value: &Value, seen: &mut std::collections::HashSet<usize>) {
             }
         }
         _ => {}
-    }
+    });
 }
 
 /// `2^53`, the largest magnitude at which every whole number is still held
@@ -939,13 +946,13 @@ pub fn finite_number(n: f64, span: Span) -> Result<f64> {
 /// are named in the failure. Silently skipping a loop whose bounds are text
 /// would leave the reader with a program that runs and does nothing.
 pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<f64> {
-    match value.kind() {
-        ValueKind::Number(n) => Ok(*n),
-        other => Err(Error::Runtime(
+    match value.as_number() {
+        Some(number) => Ok(number),
+        None => Err(Error::Runtime(
             format!(
                 "The '{}' value of a range loop must be a number, but it is {}",
                 argument,
-                other.type_name()
+                value.type_name()
             ),
             span,
         )),
@@ -960,12 +967,12 @@ pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<
 /// Both VMs call this, so a non-list iterable is the same clean `Runtime` error
 /// on either engine rather than zero silent turns.
 pub fn expect_for_each_list(value: Value, span: Span) -> Result<SmallList> {
-    match value.kind() {
-        ValueKind::List(items) => Ok(items.clone()),
-        other => Err(Error::Runtime(
+    match value.as_list() {
+        Some(items) => Ok(items.clone()),
+        None => Err(Error::Runtime(
             format!(
                 "The 'for each' loop needs a list to draw its values from, but it was given {}",
-                other.type_name()
+                value.type_name()
             ),
             span,
         )),
@@ -998,9 +1005,8 @@ pub fn expect_for_each_list(value: Value, span: Span) -> Result<SmallList> {
 ///
 /// Both VMs call this, so a count cannot be read two ways.
 pub fn expect_repeat_count(value: &Value, span: Span) -> Result<i64> {
-    let count = match value.kind() {
-        ValueKind::Number(n) => *n,
-        _ => return Ok(0),
+    let Some(count) = value.as_number() else {
+        return Ok(0);
     };
     let count = finite_number(count, span)?;
     // `trunc` towards zero is what leaves `-5` at zero rather than at a negative
@@ -1031,13 +1037,15 @@ pub fn range_has_next(current: f64, end: f64, step: f64) -> bool {
     }
 }
 
-/// The variants a [`Value`] can hold.
+/// The heap-backed payloads a [`Value`] can hold.
 ///
-/// This is the full tagged representation, and it is deliberately not the type
-/// a program or the VM stores. A [`Value`] is one machine word: a shared pointer
-/// to one of these, so every stack slot, list element and record field is eight
-/// bytes rather than the width of the widest payload. `ValueKind` exists only so
-/// the variant data has a home behind that pointer.
+/// This is the full tagged representation for values that carry a payload wider
+/// than a machine word. It is deliberately not the type a program or the VM
+/// stores: a [`Value`] is one machine word, holding the three inline scalars
+/// (`Nothing`, `Number`, `YesNo`) directly and keeping every other variant in a
+/// [`ValueKind`] behind a tagged [`Arc<CycleCell>`] pointer. `ValueKind` exists
+/// so that variant data has a home behind that pointer, and it also supplies the
+/// owned `kind()` snapshot callers match on.
 #[derive(Debug, Clone)]
 pub enum ValueKind {
     Nothing,
@@ -1066,39 +1074,185 @@ pub enum ValueKind {
     BigInt(Box<BigInt>),
 }
 
-/// A Redblue runtime value: one machine word.
+/// A Redblue runtime value: one machine word, NaN-boxed.
 ///
-/// The variants live behind a shared pointer in [`ValueKind`], so
-/// `size_of::<Value>()` is the width of a pointer (eight bytes on the supported
-/// 64-bit targets) regardless of how wide an individual payload is. The handle
-/// is an [`Arc`] rather than a `Box` so reading a binding clones the handle: a
-/// refcount increment with no payload copy, whatever the variant. Copy-on-write
-/// is preserved by cloning the shared `ValueKind` through [`Arc::make_mut`]
-/// before the one writer, [`Value::append`], mutates it.
+/// `Value` is a `u64`. The `Nothing`, `YesNo` and `Number` scalars live
+/// entirely inside that word: `Nothing` and `YesNo` use reserved quiet-NaN tags
+/// (`TAG_NOTHING`, `TAG_YESNO`), any NaN number canonicalizes to
+/// `CANONICAL_NAN_BITS` so it cannot collide with a tag, and every other float
+/// (`-0.0`, the infinities and subnormals included) stores its raw IEEE-754 bits.
+/// Constructing a scalar therefore performs no heap allocation and reading one
+/// never dereferences a pointer.
 ///
-/// The trade-off is deliberate and measurable: constructing any value,
-/// including a scalar, allocates one `Arc` control block and `ValueKind`, while
-/// reading it is a refcount clone rather than the 112-byte copy the pre-phase
-/// inline enum performed. That is why the shipped benchmarks compare the whole
-/// tree against the pre-phase tree instead of assuming allocation alone decides
-/// the result; the raw alternating-run medians are in
-/// `docs/PERFORMANCE_HISTORY.md` §3. An `Rc` would remove the atomic traffic
-/// but cannot be used here: a [`crate::interpreter::Vm`] carrying `Value`s is
-/// moved to the sized interpreter thread, so `Value` must be `Send`.
+/// Every other variant is stored in a [`ValueKind`] inside an `Arc` cell
+/// pointed to by `TAG_HEAP` and the low 48 bits of the node address shifted
+/// past alignment. The encoding requires heap node addresses to be 8-byte
+/// aligned and fit in 51 bits; that is enforced at runtime in release builds
+/// too, and the node type's alignment is checked at compile time, so an
+/// unsupported target fails cleanly instead of corrupting the tag. The shared
+/// pointer makes reads cheap clones and preserves copy-on-write:
+/// [`Value::kind_mut`] installs a fresh node before handing out a write, and
+/// [`Value::append`] only grows the list through that copy. The cell carries
+/// the collector's link so a record/function cycle can be reclaimed without a
+/// tracing collector's root scan.
+///
+/// The `PhantomData<Arc<CycleCell>>` field ties `Value`'s auto traits
+/// (`Send`/`Sync`) to the `CycleCell` the raw tagged pointer reconstitutes.
+/// It is zero-sized, so it changes neither the eight-byte layout nor any
+/// encoding. The pointer is stored as `u64` and reconstituted to `Arc` only
+/// while the handle owns a live strong count.
 ///
 /// Every constructor below is named after the variant it builds, so
 /// `Value::Number(1.0)` and `Value::Text(..)` read exactly as they did when
-/// `Value` was the enum itself.
+/// `Value` was the enum itself. Numbers are `f64`s and keep their IEEE-754
+/// semantics (`NaN != NaN`, `-0.0 == 0.0` with the sign bit stored, exact
+/// 53-bit integer boundaries); the `Value::number` guarded constructor refuses a
+/// non-finite value with a clean error. The custom [`Drop`] dismantles a deeply
+/// nested heap graph iteratively without recursing through the call stack; an
+/// inline scalar's drop is a no-op.
+pub struct Value(u64, PhantomData<Arc<CycleCell>>);
+
+const _: () = assert!(std::mem::size_of::<Value>() == 8);
+
+/// Tag bits reserved in the quiet-NaN space for inline scalar payloads.
 ///
-/// The `Arc` sits in a [`ManuallyDrop`] so the custom [`Drop`] can move the
-/// handle out and dismantle a deeply nested value iteratively, without the
-/// compiler's field drop running the same handle a second time.
-pub struct Value(ManuallyDrop<Arc<CycleCell>>);
+/// A stored float is raw IEEE-754 bits except when it is a NaN: every NaN is
+/// canonicalized to [`CANONICAL_NAN_BITS`], whose top sixteen bits (`0x7FF8`)
+/// are not one of the tags below. The tags therefore never collide with any
+/// stored number, including `-0.0`, the infinities and subnormals.
+const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
+const TAG_NOTHING: u64 = 0x7FF9_0000_0000_0000;
+const TAG_YESNO: u64 = 0x7FFA_0000_0000_0000;
+const TAG_HEAP: u64 = 0x7FFB_0000_0000_0000;
+const PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
+const CANONICAL_NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
+
+impl Value {
+    const fn from_word(word: u64) -> Value {
+        Value(word, PhantomData)
+    }
+
+    fn encode_number(number: f64) -> u64 {
+        if number.is_nan() {
+            CANONICAL_NAN_BITS
+        } else {
+            number.to_bits()
+        }
+    }
+
+    /// Packs a heap node address behind `TAG_HEAP`.
+    ///
+    /// Both checks are real runtime assertions, not `debug_assert!`s: losing the
+    /// alignment or range here would overwrite the tag and let `heap_ptr` decode
+    /// the node as an inline `Number`, which is silent type corruption. Failing
+    /// closed with a panic is the only safe answer for an address the payload
+    /// cannot represent.
+    fn encode_heap_address(address: u64) -> u64 {
+        assert_eq!(
+            address & 7,
+            0,
+            "heap node pointer {address:#x} is not 8-byte aligned"
+        );
+        assert!(
+            address >> 51 == 0,
+            "heap node pointer {address:#x} does not fit in the 51-bit NaN-box payload"
+        );
+        TAG_HEAP | (address >> 3)
+    }
+
+    fn encode_heap_ptr(pointer: *const CycleCell) -> u64 {
+        Self::encode_heap_address(pointer as usize as u64)
+    }
+
+    fn encode_heap_arc(handle: Arc<CycleCell>) -> Value {
+        Value::from_word(Self::encode_heap_ptr(Arc::into_raw(handle)))
+    }
+
+    fn heap_ptr(&self) -> Option<*const CycleCell> {
+        if (self.0 & TAG_MASK) == TAG_HEAP {
+            Some(((self.0 & PAYLOAD_MASK) << 3) as *const CycleCell)
+        } else {
+            None
+        }
+    }
+
+    fn heap_address(&self) -> Option<usize> {
+        self.heap_ptr().map(|pointer| pointer as usize)
+    }
+
+    fn inline_kind(&self) -> Option<ValueKind> {
+        let tag = self.0 & TAG_MASK;
+        if tag == TAG_NOTHING {
+            Some(ValueKind::Nothing)
+        } else if tag == TAG_YESNO {
+            Some(ValueKind::YesNo((self.0 & 1) != 0))
+        } else if tag == TAG_HEAP {
+            None
+        } else {
+            Some(ValueKind::Number(f64::from_bits(self.0)))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_kind<R>(&self, visit: impl FnOnce(&ValueKind) -> R) -> R {
+        if let Some(pointer) = self.heap_ptr() {
+            // SAFETY: this handle keeps the cell alive for the borrow, and the
+            // collector never writes a reachable node.
+            visit(unsafe { &*(*pointer).get() })
+        } else {
+            let kind = self
+                .inline_kind()
+                .expect("a non-heap value has an inline kind");
+            visit(&kind)
+        }
+    }
+
+    fn with_heap_arc<R>(&self, visit: impl FnOnce(&Arc<CycleCell>) -> R) -> Option<R> {
+        let pointer = self.heap_ptr()?;
+        // SAFETY: the handle is live, so reconstructing an `Arc` from its raw
+        // pointer is valid; `ManuallyDrop` keeps the borrow from changing the
+        // strong count.
+        let handle = unsafe { ManuallyDrop::new(Arc::from_raw(pointer)) };
+        Some(visit(&handle))
+    }
+
+    fn heap_arc(&self) -> Option<Arc<CycleCell>> {
+        let pointer = self.heap_ptr()?;
+        // SAFETY: the handle is live; the explicit increment balances the
+        // clone we hand back.
+        unsafe {
+            Arc::increment_strong_count(pointer);
+            Some(Arc::from_raw(pointer))
+        }
+    }
+
+    fn take_heap_handle(&mut self) -> Option<Arc<CycleCell>> {
+        let pointer = self.heap_ptr()?;
+        self.0 = TAG_NOTHING;
+        // SAFETY: the caller gave up the handle stored in this value.
+        Some(unsafe { Arc::from_raw(pointer) })
+    }
+}
 
 impl Clone for Value {
     fn clone(&self) -> Self {
-        Value(ManuallyDrop::new(Arc::clone(&self.0)))
+        if let Some(pointer) = self.heap_ptr() {
+            // SAFETY: the source handle is alive, so incrementing its count is
+            // a valid clone of the shared node.
+            unsafe { Arc::increment_strong_count(pointer) };
+        }
+        Value::from_word(self.0)
     }
+}
+
+/// Moves a child's backing handle out of its [`Value`] without running
+/// [`Value::drop`], so the dismantling loop owns every child. Inline scalars
+/// hold no heap node and answer `None`.
+fn take_handle(value: Value) -> Option<Arc<CycleCell>> {
+    let pointer = value.heap_ptr()?;
+    std::mem::forget(value);
+    // SAFETY: the value owned one strong handle and is not dropped again.
+    Some(unsafe { Arc::from_raw(pointer) })
 }
 
 /// Releases the value graph without recursing through the call stack.
@@ -1107,16 +1261,15 @@ impl Clone for Value {
 /// on the stack per level (`Value` -> `ValueKind` -> `SmallList` -> `Value`)
 /// and abort the process. Instead, when this handle is the last owner, its
 /// children are moved into an explicit work list and released one by one; a
-/// handle that still has another owner just decrements its count.
+/// handle that still has another owner just decrements its count. Inline
+/// scalars own no heap node, so their drop is a no-op.
 impl Drop for Value {
     fn drop(&mut self) {
-        // SAFETY: the field is in `ManuallyDrop` and this is its only removal.
-        let handle = unsafe { ManuallyDrop::take(&mut self.0) };
-        // `dismantle` claims the payload with `Arc::into_inner`, so a handle
-        // another owner still holds is released there without harvesting its
-        // children. Checking the count here as well would only add a racy read.
-        // Leaf kinds hold no nested `Value`, so their ordinary drop cannot
-        // recurse; skipping the work list keeps the common scalar path cheap.
+        let Some(pointer) = self.heap_ptr() else {
+            return;
+        };
+        // SAFETY: this value owned one strong handle to the cell.
+        let handle = unsafe { Arc::from_raw(pointer) };
         let is_leaf = matches!(
             // SAFETY: this handle keeps the cell alive for the read.
             unsafe { &*handle.get() },
@@ -1138,15 +1291,6 @@ impl Drop for Value {
     }
 }
 
-/// Moves a child's backing handle out of its [`Value`] without running
-/// [`Value::drop`], so the dismantling loop owns every child.
-fn take_handle(value: Value) -> Arc<CycleCell> {
-    let mut value = ManuallyDrop::new(value);
-    // SAFETY: the `ManuallyDrop<Value>` suppresses `Value`'s own destructor, so
-    // the handle is taken exactly once.
-    unsafe { ManuallyDrop::take(&mut value.0) }
-}
-
 /// Releases one owned value node, harvesting every child into an explicit work
 /// list instead of letting nested `Drop` glue recurse.
 fn dismantle(handle: Arc<CycleCell>) {
@@ -1164,7 +1308,9 @@ fn dismantle(handle: Arc<CycleCell>) {
             ValueKind::Record(fields) => match Shared::into_inner(fields) {
                 Ok(fields) => {
                     for (_, value) in fields {
-                        work.push(take_handle(value));
+                        if let Some(handle) = take_handle(value) {
+                            work.push(handle);
+                        }
                     }
                 }
                 Err(fields) => drop(fields),
@@ -1174,7 +1320,9 @@ fn dismantle(handle: Arc<CycleCell>) {
                 match Shared::into_inner(fields) {
                     Ok(fields) => {
                         for (_, value) in fields {
-                            work.push(take_handle(value));
+                            if let Some(handle) = take_handle(value) {
+                                work.push(handle);
+                            }
                         }
                     }
                     Err(fields) => drop(fields),
@@ -1199,7 +1347,9 @@ fn dismantle(handle: Arc<CycleCell>) {
                     Ok(scopes) => {
                         for scope in scopes {
                             for (_, value) in scope {
-                                work.push(take_handle(value));
+                                if let Some(handle) = take_handle(value) {
+                                    work.push(handle);
+                                }
                             }
                         }
                     }
@@ -1209,7 +1359,9 @@ fn dismantle(handle: Arc<CycleCell>) {
                     match Arc::try_unwrap(scope) {
                         Ok(scope) => {
                             for (_, value) in scope {
-                                work.push(take_handle(value));
+                                if let Some(handle) = take_handle(value) {
+                                    work.push(handle);
+                                }
                             }
                         }
                         Err(scope) => drop(scope),
@@ -1224,11 +1376,17 @@ fn dismantle(handle: Arc<CycleCell>) {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     for (args, entry) in cache.into_entries() {
                         for value in args {
-                            work.push(take_handle(value));
+                            if let Some(handle) = take_handle(value) {
+                                work.push(handle);
+                            }
                         }
-                        work.push(take_handle(entry.value));
+                        if let Some(handle) = take_handle(entry.value) {
+                            work.push(handle);
+                        }
                         for (_, value) in entry.frame {
-                            work.push(take_handle(value));
+                            if let Some(handle) = take_handle(value) {
+                                work.push(handle);
+                            }
                         }
                     }
                 }
@@ -1266,7 +1424,9 @@ impl SmallList {
             match Shared::into_inner(handle) {
                 Ok(items) => {
                     for value in items {
-                        work.push(take_handle(value));
+                        if let Some(handle) = take_handle(value) {
+                            work.push(handle);
+                        }
                     }
                 }
                 Err(handle) => drop(handle),
@@ -1281,7 +1441,9 @@ impl SmallList {
             // SAFETY: only the first `len` slots were initialized, and `len` is
             // now zero so the inline destructor will not drop them again.
             let value = unsafe { std::ptr::read(pointer.add(index)) };
-            work.push(take_handle(value));
+            if let Some(handle) = take_handle(value) {
+                work.push(handle);
+            }
         }
     }
 }
@@ -1294,8 +1456,8 @@ pub trait ValueKindOption {
     fn kind(self) -> Self::Output;
 }
 
-impl<'a> ValueKindOption for Option<&'a Value> {
-    type Output = Option<&'a ValueKind>;
+impl ValueKindOption for Option<&Value> {
+    type Output = Option<ValueKind>;
     fn kind(self) -> Self::Output {
         self.map(Value::kind)
     }
@@ -1414,100 +1576,110 @@ fn step_eq(
     work: &mut Vec<EqTask>,
     active: &mut std::collections::HashSet<(usize, usize)>,
 ) -> bool {
-    let (left_kind, right_kind) = ((left).kind(), (right).kind());
+    let left_identity = value_node_identity(left);
+    let right_identity = value_node_identity(right);
     let (left_value, right_value) = (left, right);
-    match (left_kind, right_kind) {
-        (ValueKind::Nothing, ValueKind::Nothing) => true,
-        (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
-        (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
-        (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
-        (ValueKind::List(left), ValueKind::List(right)) => {
-            // One storage allocation means one list: no walk or visited entry
-            // is needed.
-            if left.identity(left_kind) == right.identity(right_kind) {
-                return true;
-            }
-            if left.len() != right.len() {
-                return false;
-            }
-            if !enter_pair(left_kind, right_kind, work, active) {
-                return true;
-            }
-            work.extend(
-                left.iter()
-                    .cloned()
-                    .zip(right.iter().cloned())
-                    .map(|(left, right)| EqTask::Compare(left, right)),
-            );
-            true
-        }
-        (ValueKind::Record(left), ValueKind::Record(right)) => {
-            if Shared::ptr_eq(left, right) {
-                return true;
-            }
-            if left.len() != right.len() {
-                return false;
-            }
-            if !enter_pair(left_kind, right_kind, work, active) {
-                return true;
-            }
-            queue_scope(left, right, work)
-        }
-        (ValueKind::Object(object), ValueKind::Text(text)) => {
-            crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
-        }
-        (ValueKind::Text(text), ValueKind::Object(object)) => {
-            crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
-        }
-        (ValueKind::Object(left), ValueKind::Object(right)) => {
-            if left.name == right.name && Shared::ptr_eq(&left.fields, &right.fields) {
-                return true;
-            }
-            if left.name == "deque" && right.name == "deque" {
-                if let Some(equal) = crate::runtime::deques_equal(left_value, right_value) {
-                    return equal;
+    // Borrow both variants for the comparison: cloning each kind into an owned
+    // snapshot would atomically bump and drop every container handle on every
+    // step, defeating uniqueness fast paths for no benefit.
+    left.with_kind(|left_kind| {
+        right.with_kind(|right_kind| match (left_kind, right_kind) {
+            (ValueKind::Nothing, ValueKind::Nothing) => true,
+            (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
+            (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
+            (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
+            (ValueKind::List(left), ValueKind::List(right)) => {
+                // One storage allocation means one list: no walk or visited entry
+                // is needed.
+                if left_identity.is_some() && left_identity == right_identity {
+                    return true;
                 }
+                if left.len() != right.len() {
+                    return false;
+                }
+                if !enter_pair(left_identity, right_identity, work, active) {
+                    return true;
+                }
+                work.extend(
+                    left.iter()
+                        .cloned()
+                        .zip(right.iter().cloned())
+                        .map(|(left, right)| EqTask::Compare(left, right)),
+                );
+                true
             }
-            if left.name != right.name || left.fields.len() != right.fields.len() {
-                return false;
+            (ValueKind::Record(left), ValueKind::Record(right)) => {
+                if Shared::ptr_eq(left, right) {
+                    return true;
+                }
+                if left.len() != right.len() {
+                    return false;
+                }
+                if !enter_pair(left_identity, right_identity, work, active) {
+                    return true;
+                }
+                queue_scope(left, right, work)
             }
-            if !enter_pair(left_kind, right_kind, work, active) {
-                return true;
+            (ValueKind::Object(object), ValueKind::Text(text)) => {
+                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
             }
-            queue_scope(&left.fields, &right.fields, work)
-        }
-        (ValueKind::Function(left), ValueKind::Function(right)) => {
-            if left.name != right.name
-                || left.params != right.params
-                || left.captured.len() != right.captured.len()
-            {
-                return false;
+            (ValueKind::Text(text), ValueKind::Object(object)) => {
+                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
             }
-            if !same_module_scope(&left.module_scope, &right.module_scope) {
-                return false;
+            (ValueKind::Object(left), ValueKind::Object(right)) => {
+                if left.name == right.name && Shared::ptr_eq(&left.fields, &right.fields) {
+                    return true;
+                }
+                if left.name == "deque" && right.name == "deque" {
+                    if let Some(equal) = crate::runtime::deques_equal(left_value, right_value) {
+                        return equal;
+                    }
+                }
+                if left.name != right.name || left.fields.len() != right.fields.len() {
+                    return false;
+                }
+                if !enter_pair(left_identity, right_identity, work, active) {
+                    return true;
+                }
+                queue_scope(&left.fields, &right.fields, work)
             }
-            if Arc::ptr_eq(&left.captured, &right.captured) {
-                return true;
+            (ValueKind::Function(left), ValueKind::Function(right)) => {
+                if left.name != right.name
+                    || left.params != right.params
+                    || left.captured.len() != right.captured.len()
+                {
+                    return false;
+                }
+                if !same_module_scope(&left.module_scope, &right.module_scope) {
+                    return false;
+                }
+                if Arc::ptr_eq(&left.captured, &right.captured) {
+                    return true;
+                }
+                if !enter_pair(left_identity, right_identity, work, active) {
+                    return true;
+                }
+                left.captured
+                    .iter()
+                    .zip(right.captured.iter())
+                    .all(|(left, right)| queue_scope(left, right, work))
             }
-            if !enter_pair(left_kind, right_kind, work, active) {
-                return true;
+            (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
+            (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
+            (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
+            (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
+            (ValueKind::BigInt(left), ValueKind::BigInt(right)) => left == right,
+            (ValueKind::BigInt(left), ValueKind::Number(right)) => {
+                crate::runtime::compare_bigint_number(left, *right)
+                    == Some(std::cmp::Ordering::Equal)
             }
-            left.captured
-                .iter()
-                .zip(right.captured.iter())
-                .all(|(left, right)| queue_scope(left, right, work))
-        }
-        (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
-        (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
-        (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
-        (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
-        (ValueKind::BigInt(left), ValueKind::BigInt(right)) => left == right,
-        (ValueKind::BigInt(left), ValueKind::Number(right))
-        | (ValueKind::Number(right), ValueKind::BigInt(left)) => {
-            crate::runtime::compare_bigint_number(left, *right) == Some(std::cmp::Ordering::Equal)
-        }
-        _ => false,
-    }
+            (ValueKind::Number(right), ValueKind::BigInt(left)) => {
+                crate::runtime::compare_bigint_number(left, *right)
+                    == Some(std::cmp::Ordering::Equal)
+            }
+            _ => false,
+        })
+    })
 }
 
 /// Marks a pair of containers as being compared, answering `false` when the
@@ -1518,16 +1690,16 @@ fn step_eq(
 /// the subtree it covers.
 ///
 /// A `ValueKind` borrowed from a value lives inside its `Arc` and does not move
-/// while the top-level pair is held, so [`node_identity`] stays fixed for the
+/// while the top-level pair is held, so [`value_node_identity`] stays fixed for the
 /// whole walk, and every container the walk reaches is kept alive by the value
 /// it was reached through.
 fn enter_pair(
-    left: &ValueKind,
-    right: &ValueKind,
+    left: Option<usize>,
+    right: Option<usize>,
     work: &mut Vec<EqTask>,
     active: &mut std::collections::HashSet<(usize, usize)>,
 ) -> bool {
-    match (node_identity(left), node_identity(right)) {
+    match (left, right) {
         (Some(left), Some(right)) => {
             let pair = (left, right);
             if !active.insert(pair) {
@@ -1567,30 +1739,40 @@ fn queue_scope(
     true
 }
 
-/// The process-unique identity of one [`Value`] allocation.
+/// The process-unique identity of one heap-backed [`Value`] allocation.
 ///
 /// Cloning a `Value` shares its underlying `CycleCell`, so every copy of a
 /// handle token keeps the same identity while a separately constructed value
-/// with the same shape never can.
+/// with the same shape never can. Inline scalars own no allocation and have no
+/// process-unique identity; callers pass heap-backed values (the channel
+/// markers and window tokens this authenticates are objects) and this panics
+/// with a clear message if handed a scalar instead of inventing an identity
+/// from its inline bits.
 pub(crate) fn value_identity(value: &Value) -> usize {
-    Arc::as_ptr(&value.0) as *const () as usize
+    value
+        .heap_address()
+        .expect("value_identity requires a heap-backed value, not an inline scalar")
 }
 
 /// A process-unique address for a container value, or `None` for a scalar.
 ///
 /// Used to recognise a pair the equality walk has already assumed equal, and by
 /// the runtime's mixed-kind scan for the same purpose. An inline list is
-/// identified by the `ValueKind` that owns it, which the caller must pass.
-pub(crate) fn node_identity(kind: &ValueKind) -> Option<usize> {
-    match kind {
-        ValueKind::List(items) => Some(items.identity(kind)),
+/// identified by the node that owns it, which only the value itself knows.
+pub(crate) fn value_node_identity(value: &Value) -> Option<usize> {
+    value.with_kind(|kind| match kind {
+        ValueKind::List(items) => Some(if items.is_numeric() || items.is_heap() {
+            items.identity(kind)
+        } else {
+            value_identity(value)
+        }),
         ValueKind::Record(fields) => Some(Shared::as_ptr(fields) as *const () as usize),
         ValueKind::Object(object) => Some(Shared::as_ptr(&object.fields) as *const () as usize),
         ValueKind::Function(function) => {
             Some(Arc::as_ptr(&function.captured) as *const () as usize)
         }
         _ => None,
-    }
+    })
 }
 
 /// Storage a list or a record's contents live in, shared rather than owned.
@@ -1622,10 +1804,10 @@ pub const SMALL_STRING_CAPACITY: usize = 24;
 /// How many items a [`SmallList`] can hold without allocating.
 ///
 /// Two is the largest inline list that fits in the same 24-byte payload a text
-/// value uses. A four-item array would be 32 bytes and would push
-/// `size_of::<ValueKind>()` from 32 to 40, growing *every* scalar allocation
-/// (a bare number, `yes`, `nothing`) to make short lists cheaper. This phase
-/// keeps the scalar footprint unchanged and inlines the two-item case instead.
+/// value uses. A four-item array would be 32 bytes and push
+/// `size_of::<ValueKind>()` from 32 to 40, growing every heap-backed container
+/// node to make short lists cheaper. Inline scalars are stored in the word
+/// itself and pay neither size, so the capacity stays at two.
 pub const SMALL_LIST_CAPACITY: usize = 2;
 
 /// A byte that never appears in valid UTF-8, used as the inline end marker.
@@ -2102,18 +2284,13 @@ impl NumericList {
     fn from_values(values: &[Value]) -> Option<Self> {
         // Check homogeneity before allocating the numeric buffer, so building a
         // mixed or non-numeric list does not pay for a rejected `Vec<i64>`.
-        if !values
-            .iter()
-            .all(|value| matches!(value.kind(), ValueKind::Number(_)))
-        {
+        if !values.iter().all(|value| value.as_number().is_some()) {
             return None;
         }
         let mut data = NumericData::Ints(Vec::with_capacity(values.len()));
         for value in values {
-            let ValueKind::Number(number) = value.kind() else {
-                return None;
-            };
-            data.push_number(*number);
+            let number = value.as_number()?;
+            data.push_number(number);
         }
         Some(Self {
             data,
@@ -2275,26 +2452,25 @@ impl SmallList {
             (Some(first), Some(second), Some(third)) => {
                 let capacity = 3 + values.size_hint().0;
                 let staged = [first, second, third];
-                if staged
-                    .iter()
-                    .all(|value| matches!(value.kind(), ValueKind::Number(_)))
-                {
+                if staged.iter().all(|value| value.as_number().is_some()) {
                     let mut numeric = NumericList {
                         data: NumericData::Ints(Vec::with_capacity(capacity)),
                         materialized: OnceLock::new(),
                     };
                     for value in staged {
-                        if let ValueKind::Number(number) = value.kind() {
-                            numeric.data.push_number(*number);
+                        if let Some(number) = value.as_number() {
+                            numeric.data.push_number(number);
                         }
                     }
                     let mut overflow: Option<Vec<Value>> = None;
                     for value in values {
-                        if overflow.is_none() && matches!(value.kind(), ValueKind::Number(_)) {
-                            if let ValueKind::Number(number) = value.kind() {
-                                numeric.data.push_number(*number);
+                        if overflow.is_none() {
+                            if let Some(number) = value.as_number() {
+                                numeric.data.push_number(number);
+                                continue;
                             }
-                        } else {
+                        }
+                        {
                             let items = overflow.get_or_insert_with(|| {
                                 let mut items = Vec::with_capacity(capacity);
                                 items.extend(numeric.data.to_values());
@@ -2332,8 +2508,7 @@ impl SmallList {
                 vec.push(value);
                 continue;
             }
-            if let ValueKind::Number(number) = value.kind() {
-                let number = *number;
+            if let Some(number) = value.as_number() {
                 let numeric = numeric.get_or_insert_with(|| {
                     let data = if exact_i64(number).is_some() {
                         NumericData::Ints(Vec::with_capacity(capacity))
@@ -2611,11 +2786,7 @@ impl SmallList {
     /// list grows its contiguous unboxed `i64`/`f64` buffer instead.
     pub fn push(&mut self, value: Value) {
         if self.is_numeric() {
-            let numeric_value = match value.kind() {
-                ValueKind::Number(number) => Some(*number),
-                _ => None,
-            };
-            if let Some(number) = numeric_value {
+            if let Some(number) = value.as_number() {
                 let items: &mut Shared<NumericList> = unsafe { &mut self.repr.numeric };
                 Shared::make_mut(items).push_number(number);
                 return;
@@ -2652,17 +2823,17 @@ impl SmallList {
             let inline = unsafe { &self.repr.inline };
             let used = inline.len as usize;
             for (index, slot) in inline.items.iter().take(used).enumerate() {
-                match unsafe { slot.assume_init_ref() }.kind() {
-                    ValueKind::Number(number) => numbers[index] = *number,
-                    _ => {
+                match unsafe { slot.assume_init_ref() }.as_number() {
+                    Some(number) => numbers[index] = number,
+                    None => {
                         all_numbers = false;
                         break;
                     }
                 }
             }
-            match value.kind() {
-                ValueKind::Number(number) => numbers[used] = *number,
-                _ => all_numbers = false,
+            match value.as_number() {
+                Some(number) => numbers[used] = number,
+                None => all_numbers = false,
             }
             if all_numbers {
                 let numeric = NumericList::from_numbers(&numbers[..=used]);
@@ -2897,30 +3068,104 @@ pub(crate) const THIS_TYPE_NAME: &str = "\u{0}this_type";
 
 #[allow(non_snake_case)]
 impl Value {
-    /// The variant this value holds, borrowed.
-    pub fn kind(&self) -> &ValueKind {
-        // `CycleCell` wraps an `UnsafeCell`, and the only write through it is
-        // the collector's, which never touches a reachable value.
-        unsafe { &*self.0.get() }
+    /// The variant this value holds.
+    ///
+    /// Inline scalars have no backing node, so the variant is returned by
+    /// value; the heap variants clone their shared payload handle. Callers
+    /// that only need to inspect a field can borrow without materialising the
+    /// payload through the internal `with_kind` path.
+    pub fn kind(&self) -> ValueKind {
+        self.with_kind(ValueKind::clone)
+    }
+
+    /// The process-unique address of this value's heap node, when it has one.
+    ///
+    /// A cloned value shares the same node, while an independently built value
+    /// with equal contents has a different one. Inline scalars have no heap
+    /// node and answer `None`.
+    pub fn heap_identity(&self) -> Option<usize> {
+        self.heap_address()
+    }
+
+    /// The variant this value holds, borrowed, when it lives in a heap node.
+    ///
+    /// Inline scalars (`Number`, `YesNo`, `Nothing`) have no backing node and
+    /// answer `None`. Callers that need a reference into a container's storage
+    /// (a text's bytes, a record's fields, a list's items) use this so the
+    /// borrow stays tied to the handle that keeps the node alive.
+    pub(crate) fn kind_ref(&self) -> Option<&ValueKind> {
+        let pointer = self.heap_ptr()?;
+        // SAFETY: this handle keeps the cell alive for the borrow, and the
+        // collector never writes a reachable node.
+        Some(unsafe { &*(*pointer).get() })
+    }
+
+    /// The number this value holds, copied out without cloning a heap payload.
+    #[inline]
+    pub(crate) fn as_number(&self) -> Option<f64> {
+        self.with_kind(|kind| match kind {
+            ValueKind::Number(number) => Some(*number),
+            _ => None,
+        })
+    }
+
+    /// The text this value holds, borrowed without cloning its bytes.
+    #[inline]
+    pub(crate) fn as_text(&self) -> Option<&str> {
+        match self.kind_ref()? {
+            ValueKind::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The list this value holds, borrowed without cloning its items.
+    #[inline]
+    pub(crate) fn as_list(&self) -> Option<&SmallList> {
+        match self.kind_ref()? {
+            ValueKind::List(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// Whether this value is the inline `Nothing` scalar.
+    #[inline]
+    pub(crate) fn is_nothing(&self) -> bool {
+        self.with_kind(|kind| matches!(kind, ValueKind::Nothing))
     }
 
     /// The variant this value holds, mutably.
     ///
-    /// The handle is shared, and the collector may hold a weak handle to any
-    /// cycle-capable node, so this always copies the variant into a fresh node
-    /// before handing out the write. The fresh node is not registered until the
-    /// returned `KindMut` is dropped, so no collector can reach it while the
-    /// caller still holds the `&mut`. That is what keeps a write through one
-    /// binding from reaching a clone, and it is why the only writer goes through
-    /// [`Value::append`] rather than holding onto a `&mut` across a read.
+    /// For a heap-backed value the handle is shared, and the collector may hold
+    /// a weak handle to any cycle-capable node, so this always copies the
+    /// variant into a fresh node before handing out the write. The fresh node is
+    /// not registered until the returned `KindMut` is dropped, so no collector
+    /// can reach it while the caller still holds the `&mut`. That is what keeps
+    /// a write through one binding from reaching a clone, and it is why the
+    /// only writer goes through [`Value::append`] rather than holding onto a
+    /// `&mut` across a read.
+    ///
+    /// An inline scalar has no node to copy: the guard holds the scalar variant
+    /// in a scratch value and writes it back into the same word on drop, so
+    /// reading or writing a scalar through `kind_mut` keeps it inline and
+    /// allocation-free unless the caller actually changes it to a heap kind.
     pub fn kind_mut(&mut self) -> KindMut<'_> {
-        let kind = self.kind().clone();
-        // SAFETY: the field is a `ManuallyDrop`, so the old handle is removed
-        // explicitly and released once the new node is installed.
-        let previous = unsafe { ManuallyDrop::take(&mut self.0) };
-        self.0 = ManuallyDrop::new(Arc::new(CycleCell::new(kind)));
-        drop(previous);
-        KindMut { value: self }
+        if self.heap_ptr().is_some() {
+            let kind = self.kind();
+            let previous = self.take_heap_handle();
+            self.0 = Value::encode_heap_ptr(Arc::into_raw(Arc::new(CycleCell::new(kind))));
+            drop(previous);
+            return KindMut {
+                value: self,
+                inline: None,
+            };
+        }
+        let kind = self
+            .inline_kind()
+            .expect("a non-heap value has an inline kind");
+        KindMut {
+            value: self,
+            inline: Some(kind),
+        }
     }
 
     /// The variants a slice of values holds, borrowed in order.
@@ -2928,7 +3173,7 @@ impl Value {
     /// Slice patterns need a slice of the same element type, and the variants
     /// are behind each value's pointer, so this collects their borrows. The
     /// original slice stays available for bindings that need a `&Value`.
-    pub(crate) fn kinds(values: &[Value]) -> Vec<&ValueKind> {
+    pub(crate) fn kinds(values: &[Value]) -> Vec<ValueKind> {
         values.iter().map(Value::kind).collect()
     }
 
@@ -2946,11 +3191,31 @@ impl Value {
     /// when it is constructed. Functions are rare next to records and lists, so
     /// the hot path stays clean.
     pub fn from_kind(kind: ValueKind) -> Value {
-        let value = Value(ManuallyDrop::new(Arc::new(CycleCell::new(kind))));
-        if matches!(value.kind(), ValueKind::Function(_)) {
-            register_cycle_node(&value.0);
+        let register = matches!(&kind, ValueKind::Function(_));
+        let value = Value::encode_kind_unregistered(kind);
+        if register {
+            let _ = value.with_heap_arc(register_cycle_node);
         }
         value
+    }
+
+    /// Encodes `kind` into a [`Value`] without the function-registration side
+    /// effect [`Value::from_kind`] applies.
+    ///
+    /// [`KindMut::drop`] uses this to write a scalar's scratch variant back into
+    /// its word and then registers the resulting heap node exactly once, just
+    /// as it does for a copied container node. Keeping the registration in one
+    /// place there avoids double-registering a scalar promoted to a function.
+    fn encode_kind_unregistered(kind: ValueKind) -> Value {
+        match kind {
+            ValueKind::Nothing => Value::from_word(TAG_NOTHING),
+            ValueKind::Number(number) => Value::from_word(Value::encode_number(number)),
+            ValueKind::YesNo(flag) => Value::from_word(TAG_YESNO | u64::from(flag)),
+            other => {
+                let handle = Arc::new(CycleCell::new(other));
+                Value::encode_heap_arc(handle)
+            }
+        }
     }
 
     /// The variant this value holds, moved out of the handle.
@@ -2958,10 +3223,15 @@ impl Value {
     /// When this value holds the last handle the variant moves without copying.
     /// When another handle still shares it the variant is cloned, because the
     /// caller asked to own one and the other binding must keep its value.
-    pub fn into_kind(mut self) -> ValueKind {
-        // SAFETY: the field is a `ManuallyDrop`; taking it leaves the `Value`
-        // with no handle, and `forget` keeps its destructor from reading it.
-        let handle = unsafe { ManuallyDrop::take(&mut self.0) };
+    pub fn into_kind(self) -> ValueKind {
+        let Some(pointer) = self.heap_ptr() else {
+            return self
+                .inline_kind()
+                .expect("a non-heap value has an inline kind");
+        };
+        // SAFETY: this value owned one strong handle; taking it and forgetting
+        // the value transfers that handle to `handle` exactly once.
+        let handle = unsafe { Arc::from_raw(pointer) };
         std::mem::forget(self);
         match Arc::try_unwrap(handle) {
             Ok(kind) => {
@@ -2986,12 +3256,12 @@ impl Value {
     /// after the write; otherwise the collector cannot see that node.
     #[doc(hidden)]
     pub fn register_cycle_candidate(&self) {
-        register_cycle_node(&self.0);
+        let _ = self.with_heap_arc(register_cycle_node);
     }
 
     /// The `nothing` value.
     pub fn Nothing() -> Value {
-        Value::from_kind(ValueKind::Nothing)
+        Value::from_word(TAG_NOTHING)
     }
 
     /// Whether two handles refer to the same value node.
@@ -3000,13 +3270,21 @@ impl Value {
     /// binding still holds the same list it read before evaluating the
     /// appended value; a different handle means the value changed underneath
     /// and the normal copy-on-write call path must run.
+    ///
+    /// Inline scalars have no shared node: independently constructed scalars
+    /// are distinct values even when their bits match (and canonical `NaN`
+    /// must never compare equal to itself), so they never report node identity
+    /// and callers fall through to structural comparison.
     pub(crate) fn ptr_eq(&self, other: &Value) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (self.heap_ptr(), other.heap_ptr()) {
+            (Some(left), Some(right)) => std::ptr::eq(left, right),
+            _ => false,
+        }
     }
 
     /// A number, as a `f64`.
     pub fn Number(number: f64) -> Value {
-        Value::from_kind(ValueKind::Number(number))
+        Value::from_word(Value::encode_number(number))
     }
 
     /// A text value.
@@ -3019,7 +3297,7 @@ impl Value {
 
     /// A `yes`/`no` value.
     pub fn YesNo(flag: bool) -> Value {
-        Value::from_kind(ValueKind::YesNo(flag))
+        Value::from_word(TAG_YESNO | u64::from(flag))
     }
 
     /// A list backed by the given storage, inlined when it is short enough.
@@ -3109,7 +3387,7 @@ impl Value {
     /// grow a list another binding can see, which is what makes sharing the
     /// storage invisible.
     pub fn append(&mut self, value: Value) -> bool {
-        let inserted = if is_cycle_node(value.kind()) {
+        let inserted = if is_cycle_value(&value) {
             Some(cycle_node_address(&value))
         } else {
             None
@@ -3135,7 +3413,7 @@ impl Value {
     /// one kind while it works on the other. Any other kind is left alone and
     /// reported by the `false` answer rather than replaced with a field map.
     pub fn set_field(&mut self, name: &str, value: Value) -> bool {
-        let inserted = if is_cycle_node(value.kind()) {
+        let inserted = if is_cycle_value(&value) {
             Some(cycle_node_address(&value))
         } else {
             None
@@ -3186,6 +3464,11 @@ use std::sync::{MutexGuard, Weak};
 /// re-checks the count immediately before a write as a second line of defence.
 struct CycleCell(UnsafeCell<ValueKind>);
 
+// The tagged heap encoding shifts node addresses right by three bits, so every
+// node the allocator hands out must be 8-byte aligned. Fail at compile time if
+// the cell's layout ever drops below that alignment.
+const _: () = assert!(std::mem::align_of::<CycleCell>() >= 8);
+
 impl CycleCell {
     fn new(value: ValueKind) -> Self {
         Self(UnsafeCell::new(value))
@@ -3219,46 +3502,72 @@ impl Drop for CycleCell {
 /// A mutable borrow of a [`Value`]'s variant that registers the new node for
 /// cycle collection when the borrow ends.
 ///
-/// [`Value::kind_mut`] always copies the variant into a fresh, unregistered
+/// [`Value::kind_mut`] copies a heap-backed variant into a fresh, unregistered
 /// node, so while this guard is alive no collector can see the node being
-/// written. Dropping the guard is what publishes it to a later collection, and
-/// a guard that published a cycle-capable node also arms the next end-of-run
-/// pass. A write can close a cycle on the node it just installed, and that
-/// cycle may then lose its last outside binding through a path that never notes
-/// the release (a whole scope or global map dropped at once, or a non-binding
-/// handle dropped). Marking the candidate here, on the same write
-/// that could close the cycle, means those paths cannot hide a cycle behind the
-/// allocation-free staging slot.
+/// written; an inline scalar stays inline in the value's word and is held in
+/// the guard's scratch variant instead. Dropping the guard writes the scratch
+/// scalar back (encoding a heap node only if the variant actually changed to a
+/// heap kind) and publishes any heap node to a later collection. A guard that
+/// published a cycle-capable node also arms the next end-of-run pass. A write
+/// can close a cycle on the node it just installed, and that cycle may then
+/// lose its last outside binding through a path that never notes the release
+/// (a whole scope or global map dropped at once, or a non-binding handle
+/// dropped). Marking the candidate here, on the same write that could close the
+/// cycle, means those paths cannot hide a cycle behind the allocation-free
+/// staging slot.
 pub struct KindMut<'a> {
     value: &'a mut Value,
+    /// The variant of an inline scalar, mutated in place and written back on
+    /// drop. `None` means `value` itself holds the fresh heap node.
+    inline: Option<ValueKind>,
 }
 
 impl std::ops::Deref for KindMut<'_> {
     type Target = ValueKind;
 
     fn deref(&self) -> &ValueKind {
-        self.value.kind()
+        if let Some(kind) = &self.inline {
+            return kind;
+        }
+        let pointer = self
+            .value
+            .heap_ptr()
+            .expect("kind_mut installs a heap node for a heap-backed value");
+        // SAFETY: the fresh node is owned by this value and is not published
+        // to the collector until this guard drops.
+        unsafe { &*(*pointer).get() }
     }
 }
 
 impl std::ops::DerefMut for KindMut<'_> {
     fn deref_mut(&mut self) -> &mut ValueKind {
-        // SAFETY: `kind_mut` installed an unregistered node behind `value.0`,
+        if let Some(kind) = &mut self.inline {
+            return kind;
+        }
+        let pointer = self
+            .value
+            .heap_ptr()
+            .expect("kind_mut installs a heap node for a heap-backed value");
+        // SAFETY: `kind_mut` installed an unregistered node behind `value`,
         // and this guard is the only handle to it; no collector can upgrade a
         // weak handle that does not exist yet.
-        unsafe { &mut *self.value.0.get() }
+        unsafe { &mut *(*pointer).get() }
     }
 }
 
 impl Drop for KindMut<'_> {
     fn drop(&mut self) {
-        let cycle_capable = is_cycle_node(self.value.kind());
-        register_cycle_node(&self.value.0);
+        if let Some(kind) = self.inline.take() {
+            *self.value = Value::encode_kind_unregistered(kind);
+        }
+        let cycle_capable = self.value.with_kind(is_cycle_node);
+        let address = self.value.heap_address();
+        let _ = self.value.with_heap_arc(register_cycle_node);
         if cycle_capable {
             // A write can close a cycle, and the cycle can then be torn down
             // without any release hook call. Arm the end-of-run pass
             // from the write itself so that shape is still collected.
-            mark_cycle_candidate_at(Some(Arc::as_ptr(&self.value.0) as *const () as usize));
+            mark_cycle_candidate_at(address);
         }
     }
 }
@@ -3273,12 +3582,15 @@ impl Drop for KindMut<'_> {
 unsafe impl Send for CycleCell {}
 unsafe impl Sync for CycleCell {}
 
-// The `Sync` bound above only makes `Value` soundly `Sync` if the variant it
-// shares (`ValueKind`) is itself `Sync`. Anchor that here so the auto-trait is
-// a checked fact rather than an assumption: if a future payload stops being
-// `Sync`, this fails to compile instead of silently making `Value` unsound.
+// `Value` carries `PhantomData<Arc<CycleCell>>`, so its derived `Send`/`Sync`
+// bounds are whatever `CycleCell` and `ValueKind` allow. Anchor those facts
+// here as compile-time checks: if a future payload stops being `Send`/`Sync`,
+// or `CycleCell` loses its justified manual impls, this fails to compile
+// instead of leaving `Value` silently auto-trait through its raw `u64` word.
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CycleCell>();
+    assert_send_sync::<Arc<CycleCell>>();
     assert_send_sync::<ValueKind>();
     assert_send_sync::<Value>();
 };
@@ -3424,11 +3736,48 @@ struct ThreadCycleRegistry {
 /// `interpreter` and the bytecode VM that exercise collection take this lock
 /// too; every holder clears the flag only while holding it.
 #[cfg(test)]
-pub(crate) fn cycle_test_lock() -> MutexGuard<'static, ()> {
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-    TEST_LOCK
+pub(crate) static CYCLE_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this thread is one of the tests serialized by
+    /// [`cycle_test_lock`] and may therefore push incidental purple roots.
+    static IN_CYCLE_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Guard for [`cycle_test_lock`] that tracks whether the current thread is the
+/// serialized cycle test, so unrelated parallel tests cannot disturb its
+/// purple-buffer counts.
+#[cfg(test)]
+pub(crate) struct CycleTestLock {
+    _guard: MutexGuard<'static, ()>,
+    previous: bool,
+}
+
+#[cfg(test)]
+impl Drop for CycleTestLock {
+    fn drop(&mut self) {
+        IN_CYCLE_TEST.with(|flag| flag.set(self.previous));
+    }
+}
+
+/// Allows a child thread spawned by a cycle test to buffer roots as the test
+/// expects.
+#[cfg(test)]
+pub(crate) fn allow_cycle_test_buffering() {
+    IN_CYCLE_TEST.with(|flag| flag.set(true));
+}
+
+#[cfg(test)]
+pub(crate) fn cycle_test_lock() -> CycleTestLock {
+    let guard = CYCLE_TEST_SERIAL
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let previous = IN_CYCLE_TEST.with(|flag| flag.replace(true));
+    CycleTestLock {
+        _guard: guard,
+        previous,
+    }
 }
 
 impl Drop for ThreadCycleRegistry {
@@ -3745,12 +4094,36 @@ fn has_cycle_candidate_mark() -> bool {
 /// edge or a host handle. Buffering it as a purple root lets the next bounded
 /// step decide whether its component is garbage; an unshared child is about to
 /// be freed itself, and its own node-teardown hook handles whatever it owns.
+fn is_cycle_value(value: &Value) -> bool {
+    value
+        .with_heap_arc(|node| {
+            // SAFETY: the handle keeps the cell alive for the read.
+            is_cycle_node(unsafe { &*node.get() })
+        })
+        .unwrap_or(false)
+}
+
+fn cycle_weak(value: &Value) -> Option<Weak<CycleCell>> {
+    value
+        .with_heap_arc(|node| {
+            // SAFETY: the handle keeps the cell alive for the read.
+            is_cycle_node(unsafe { &*node.get() }).then(|| Arc::downgrade(node))
+        })
+        .flatten()
+}
+
 fn note_dropped_edge(value: &Value) {
-    if !is_cycle_node(value.kind()) || Arc::strong_count(&value.0) <= 1 {
+    let Some(address) = value.heap_address() else {
         return;
-    }
-    mark_cycle_candidate_at(Some(cycle_node_address(value)));
-    buffer_purple_root(&value.0);
+    };
+    let _ = value.with_heap_arc(|node| {
+        // SAFETY: the handle keeps the cell alive for the read.
+        if !is_cycle_node(unsafe { &*node.get() }) || Arc::strong_count(node) <= 1 {
+            return;
+        }
+        mark_cycle_candidate_at(Some(address));
+        buffer_purple_root(node);
+    });
 }
 
 /// Buffers any shared child edges a node is about to release.
@@ -3883,9 +4256,9 @@ fn run_interleaved_mutation_between_steps() {
 /// old subtree walk that turned a loop rebuilding a large list into extra O(n)
 /// work per release.
 pub(crate) fn note_released_value(value: Value) {
-    if !is_cycle_node(value.kind()) {
+    let Some(weak) = cycle_weak(&value) else {
         return;
-    }
+    };
     // Capture a weak handle and the address, then release this binding's own
     // strong handle *before* noting the mutation or buffering the root. A
     // step that interleaves while the releasing handle still exists sees the
@@ -3896,7 +4269,6 @@ pub(crate) fn note_released_value(value: Value) {
     // candidate flag is armed after the root is buffered, so a complete
     // collection that slipped in between the drop and the buffer still has a
     // pending candidate to notice instead of finishing with the root stranded.
-    let weak = Arc::downgrade(&value.0);
     let address = cycle_node_address(&value);
     drop(value);
     if let Some(node) = weak.upgrade() {
@@ -3942,8 +4314,8 @@ pub(crate) fn note_released_scope(scope: CapturedScope) {
     let mut roots = Vec::new();
     let mut addresses = Vec::new();
     for (_, value) in scope {
-        if is_cycle_node(value.kind()) {
-            roots.push(Arc::downgrade(&value.0));
+        if let Some(weak) = cycle_weak(&value) {
+            roots.push(weak);
             addresses.push(cycle_node_address(&value));
         }
         drop(value);
@@ -3978,30 +4350,30 @@ fn remember_cycle_answer(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (remembered, entry) in cache.entries() {
             for arg in remembered {
-                if is_cycle_node(arg.kind()) {
+                if is_cycle_value(arg) {
                     affected.push(cycle_node_address(arg));
                 }
             }
-            if is_cycle_node(entry.value.kind()) {
+            if is_cycle_value(&entry.value) {
                 affected.push(cycle_node_address(&entry.value));
             }
             for held in entry.frame.values() {
-                if is_cycle_node(held.kind()) {
+                if is_cycle_value(held) {
                     affected.push(cycle_node_address(held));
                 }
             }
         }
     }
     for arg in args {
-        if is_cycle_node(arg.kind()) {
+        if is_cycle_value(arg) {
             affected.push(cycle_node_address(arg));
         }
     }
-    if is_cycle_node(value.kind()) {
+    if is_cycle_value(&value) {
         affected.push(cycle_node_address(&value));
     }
     for held in frame.values() {
-        if is_cycle_node(held.kind()) {
+        if is_cycle_value(held) {
             affected.push(cycle_node_address(held));
         }
     }
@@ -4052,7 +4424,7 @@ fn expect_late_handle(node: &Arc<CycleCell>) {
 
 /// The address of the variant behind a value, used as the node's identity.
 fn cycle_node_address(value: &Value) -> usize {
-    Arc::as_ptr(&value.0) as *const () as usize
+    value.heap_address().unwrap_or(0)
 }
 
 /// Calls `visit` on every value directly held by `kind`.
@@ -4718,6 +5090,20 @@ fn lock_purple_buffer() -> MutexGuard<'static, PurpleBuffer> {
 /// is popped, so a later node that reuses the address is buffered again.
 fn buffer_purple_root(node: &Arc<CycleCell>) {
     let address = Arc::as_ptr(node) as *const () as usize;
+    #[cfg(test)]
+    let _parallel_test_guard = if IN_CYCLE_TEST.with(|flag| flag.get()) {
+        None
+    } else {
+        // Parallel tests that are not driving the cycle collector must not
+        // pollute the exact purple-buffer counts asserted by the serialized
+        // cycle tests. While one of those tests holds the serial lock, an
+        // unrelated thread's incidental root is skipped; otherwise its push
+        // is itself serialized so it cannot interleave with a cycle test.
+        match CYCLE_TEST_SERIAL.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(_) => return,
+        }
+    };
     note_graph_mutation_at(Some(address));
     let mut buffer = lock_purple_buffer();
     buffer.push(address, Arc::downgrade(node));
@@ -4949,12 +5335,14 @@ impl PendingSweep {
                         ..
                     } = self;
                     visit_cycle_edges(kind, walked_containers, |value| {
-                        if !is_cycle_node(value.kind()) {
+                        if !is_cycle_value(value) {
                             return;
                         }
                         let address = cycle_node_address(value);
                         if seen.insert(address) {
-                            let child = Arc::clone(&value.0);
+                            let Some(child) = value.heap_arc() else {
+                                return;
+                            };
                             reachable.push(child.clone());
                             nodes.push(child);
                         }
@@ -5542,17 +5930,18 @@ pub(crate) fn date_text(date: NaiveDateTime) -> String {
 /// Debug prints the variant directly, `Nothing` rather than `Value(Nothing)`.
 ///
 /// `Value` used to be the enum itself, so its derived `Debug` rendered the
-/// variant name. It is now a one-word handle, and delegating keeps that output
-/// identical for every caller that renders a `Value` with `{:?}`.
+/// variant name. It is now one tagged machine word, and delegating to its
+/// current [`ValueKind`] keeps that output identical for every caller that
+/// renders a `Value` with `{:?}`.
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.kind(), f)
+        self.with_kind(|kind| fmt::Debug::fmt(kind, f))
     }
 }
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.kind().fmt(f)
+        self.with_kind(|kind| kind.fmt(f))
     }
 }
 
@@ -5665,11 +6054,11 @@ impl Value {
     /// The name `type_of` reports, and the name a `Runtime` error quotes when
     /// it has to say what it was handed instead of the type it wanted.
     pub fn type_name(&self) -> &'static str {
-        self.kind().type_name()
+        self.with_kind(ValueKind::type_name)
     }
 
     pub fn is_truthy(&self) -> bool {
-        self.kind().is_truthy()
+        self.with_kind(ValueKind::is_truthy)
     }
 }
 
@@ -5745,17 +6134,17 @@ mod module_scope_tests {
     fn leaf_has_scope(value: &Value, layers: usize) -> bool {
         let mut cursor = value;
         for _ in 0..layers {
-            cursor = match cursor.kind() {
-                ValueKind::List(items) => items
+            cursor = match cursor.kind_ref() {
+                Some(ValueKind::List(items)) => items
                     .iter()
                     .next()
                     .expect("the nested export should hold its child"),
-                other => panic!("expected a nested list, got {other:?}"),
+                _ => panic!("expected a nested list, got {:?}", cursor.kind()),
             };
         }
-        match cursor.kind() {
-            ValueKind::Function(function) => function.module_scope().is_some(),
-            other => panic!("expected the leaf function, got {other:?}"),
+        match cursor.kind_ref() {
+            Some(ValueKind::Function(function)) => function.module_scope().is_some(),
+            _ => panic!("expected the leaf function, got {:?}", cursor.kind()),
         }
     }
 
@@ -5775,8 +6164,6 @@ mod module_scope_tests {
 
 #[cfg(test)]
 mod cycle_registry_tests {
-    use std::sync::MutexGuard;
-
     use super::*;
 
     /// Serialises the tests in this module and the other cycle-collection
@@ -5789,8 +6176,21 @@ mod cycle_registry_tests {
     /// "a pass did not run" assertion could see a pass (or the reverse). Every
     /// test that can touch the flag or run a collection holds this lock, and
     /// clears the flag while holding it.
-    fn test_lock() -> MutexGuard<'static, ()> {
+    fn test_lock() -> super::CycleTestLock {
         super::cycle_test_lock()
+    }
+
+    /// The heap node behind a test value, for tests that observe strong/weak
+    /// counts or drive the collector's registration directly.
+    fn heap_arc(value: &Value) -> Arc<CycleCell> {
+        value.heap_arc().expect("the test value has a heap node")
+    }
+
+    /// Strong count without temporarily adding the helper's own handle.
+    fn heap_strong_count(value: &Value) -> usize {
+        value
+            .with_heap_arc(Arc::strong_count)
+            .expect("the test value has a heap node")
     }
 
     #[test]
@@ -5802,7 +6202,7 @@ mod cycle_registry_tests {
         let mut registry = CycleNodes::new();
         for _ in 0..5_000 {
             let value = Value::record(Fields::new());
-            registry.push(Arc::downgrade(&value.0));
+            registry.push(Arc::downgrade(&heap_arc(&value)));
             drop(value);
         }
 
@@ -5825,6 +6225,7 @@ mod cycle_registry_tests {
         // path. A write registers its node and arms the pass, so the full
         // registry exists once the first write returns.
         let (after_scalars, after_construction, after_write) = std::thread::spawn(|| {
+            allow_cycle_test_buffering();
             let _number = Value::Number(1.0);
             let _text = Value::Text("scalar");
             let after_scalars = test_registry_created();
@@ -5871,9 +6272,9 @@ mod cycle_registry_tests {
             fields.insert("items".to_string(), list.clone());
             fields
         });
-        let watch = Shared::downgrade(match record.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected a record, got {other:?}"),
+        let watch = Shared::downgrade(match record.kind_ref() {
+            Some(ValueKind::Record(fields)) => fields,
+            _ => panic!("expected a record, got {:?}", record.kind()),
         });
 
         let mut list = list;
@@ -5959,16 +6360,16 @@ mod cycle_registry_tests {
         let mut record = Value::record(Fields::new());
         {
             let mut write = record.kind_mut();
-            let node = Arc::clone(&write.value.0);
+            let node = heap_arc(write.value);
             match &mut *write {
                 ValueKind::Record(fields) => {
                     Shared::make_mut(fields)
-                        .insert("self".to_string(), Value(ManuallyDrop::new(node)));
+                        .insert("self".to_string(), Value::encode_heap_arc(node));
                 }
                 other => panic!("expected a record, got {other:?}"),
             }
         }
-        let watch = Arc::downgrade(&record.0);
+        let watch = Arc::downgrade(&heap_arc(&record));
 
         assert!(
             has_cycle_candidates(),
@@ -5993,9 +6394,9 @@ mod cycle_registry_tests {
     /// storage, so a test can observe whether the cycle was freed.
     fn cache_answer_cycle() -> (Value, crate::intrusive::SharedWeak<Fields>) {
         let mut answer = Value::record(Fields::new());
-        let watch = Shared::downgrade(match answer.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected a record, got {other:?}"),
+        let watch = Shared::downgrade(match answer.kind_ref() {
+            Some(ValueKind::Record(fields)) => fields,
+            _ => panic!("expected a record, got {:?}", answer.kind()),
         });
         let function = Value::Function(Box::new(
             FunctionValue::new(
@@ -6026,7 +6427,7 @@ mod cycle_registry_tests {
         for _ in 0..50_000 {
             deep = Value::list(vec![deep]);
         }
-        let watch = Arc::downgrade(&deep.0);
+        let watch = Arc::downgrade(&heap_arc(&deep));
         let function = Value::Function(Box::new(
             FunctionValue::new(
                 "deep_memo".to_string(),
@@ -6067,9 +6468,9 @@ mod cycle_registry_tests {
             .with_cache(4),
         ));
         let mut record = Value::record(Fields::new());
-        let watch = Shared::downgrade(match record.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected a record, got {other:?}"),
+        let watch = Shared::downgrade(match record.kind_ref() {
+            Some(ValueKind::Record(fields)) => fields,
+            _ => panic!("expected a record, got {:?}", record.kind()),
         });
         assert!(record.set_field("function", function.clone()));
         let mut frame = CapturedScope::new();
@@ -6104,7 +6505,7 @@ mod cycle_registry_tests {
             )
             .with_cache(4),
         ));
-        let watch = Arc::downgrade(&function.0);
+        let watch = Arc::downgrade(&heap_arc(&function));
 
         // Close a one-node self cycle: the function's cache holds the function.
         if let ValueKind::Function(inner) = function.kind() {
@@ -6115,17 +6516,17 @@ mod cycle_registry_tests {
 
         // Ask the next pass to take a strong handle after the root pass, as a
         // clone that slipped in since the snapshot would.
-        expect_late_handle(&function.0);
+        expect_late_handle(&heap_arc(&function));
         drop(function);
 
         // First pass: the node is garbage at the root test, but the late handle
         // appears before the write, so the re-check must leave it untouched.
         collect_cycles_locked();
-        let node = Value(ManuallyDrop::new(
+        let node = Value::encode_heap_arc(
             watch
                 .upgrade()
                 .expect("the node must survive the pass that skipped it"),
-        ));
+        );
         let still_cached = match node.kind() {
             ValueKind::Function(inner) => inner.cached(&[]).is_some(),
             other => panic!("expected a function, got {other:?}"),
@@ -6152,9 +6553,9 @@ mod cycle_registry_tests {
     /// clone still points at. Single-threaded, and the map is not borrowed
     /// across the call.
     fn force_insert_record(value: &Value, name: &str, item: Value) {
-        let fields = match value.kind() {
-            ValueKind::Record(fields) => Shared::as_ptr(fields) as *mut Fields,
-            other => panic!("expected a record, got {other:?}"),
+        let fields = match value.kind_ref() {
+            Some(ValueKind::Record(fields)) => Shared::as_ptr(fields) as *mut Fields,
+            _ => panic!("expected a record, got {:?}", value.kind()),
         };
         // SAFETY: the test is the only thread touching the record and the map is
         // not borrowed across the call.
@@ -6168,9 +6569,9 @@ mod cycle_registry_tests {
     ///
     /// Single-threaded, and the map is not borrowed across the call.
     fn force_remove_record(value: &Value, name: &str) -> Option<Value> {
-        let fields = match value.kind() {
-            ValueKind::Record(fields) => Shared::as_ptr(fields) as *mut Fields,
-            other => panic!("expected a record, got {other:?}"),
+        let fields = match value.kind_ref() {
+            Some(ValueKind::Record(fields)) => Shared::as_ptr(fields) as *mut Fields,
+            _ => panic!("expected a record, got {:?}", value.kind()),
         };
         // SAFETY: the same single-threaded, unborrowed-map argument as
         // [`force_insert_record`].
@@ -6190,19 +6591,19 @@ mod cycle_registry_tests {
         let m = Value::record(Fields::new());
         // Construction no longer registers, so register M explicitly. The order
         // matters: the collector must visit M before N.
-        register_cycle_node(&m.0);
+        register_cycle_node(&heap_arc(&m));
 
         // N is built raw (no automatic registration) so it can be registered
         // after M. It carries a self-cycle so it stays garbage but alive
         // through the pass that skips it.
-        let n = Value(ManuallyDrop::new(Arc::new(CycleCell::new(
-            ValueKind::Record(Shared::new_typed(Fields::new(), TYPE_RECORD)),
+        let n = Value::encode_heap_arc(Arc::new(CycleCell::new(ValueKind::Record(
+            Shared::new_typed(Fields::new(), TYPE_RECORD),
         ))));
-        let n_watch = match n.kind() {
-            ValueKind::Record(fields) => Shared::downgrade(fields),
-            other => panic!("expected a record, got {other:?}"),
+        let n_watch = match n.kind_ref() {
+            Some(ValueKind::Record(fields)) => Shared::downgrade(fields),
+            _ => panic!("expected a record, got {:?}", n.kind()),
         };
-        register_cycle_node(&n.0);
+        register_cycle_node(&heap_arc(&n));
 
         // M -> N is the incoming edge an earlier clear removes; N -> N keeps N
         // alive as garbage; M -> M keeps M in the snapshot until the pass
@@ -6213,7 +6614,7 @@ mod cycle_registry_tests {
 
         // Ask the next pass to take a strong handle to N after the root pass,
         // as a clone appearing since the snapshot would.
-        expect_late_handle(&n.0);
+        expect_late_handle(&heap_arc(&n));
         drop(n);
         drop(m);
 
@@ -6251,7 +6652,7 @@ mod cycle_registry_tests {
         // release was noted but before the releasing scope drops its copy,
         // modeling a collector thread that interleaves at the worst moment.
         let record = Value::record(Fields::new());
-        let watch = Arc::downgrade(&record.0);
+        let watch = Arc::downgrade(&heap_arc(&record));
         force_insert_record(&record, "self", record.clone());
 
         RELEASE_STEP_HOOK.with(|armed| armed.set(true));
@@ -6275,10 +6676,10 @@ mod cycle_registry_tests {
         assert_eq!(purple_roots_buffered(), 0);
 
         let record = Value::record(Fields::new());
-        let watch = Arc::downgrade(&record.0);
+        let watch = Arc::downgrade(&heap_arc(&record));
         force_insert_record(&record, "self", record.clone());
         assert_eq!(
-            Arc::strong_count(&record.0),
+            heap_strong_count(&record),
             2,
             "the record must hold only its own self-edge plus this handle"
         );
@@ -6329,6 +6730,7 @@ mod cycle_registry_tests {
         let _ = take_cycle_candidates();
 
         let releasing = std::thread::spawn(move || {
+            allow_cycle_test_buffering();
             note_released_value(function);
         });
         releasing
@@ -6360,6 +6762,7 @@ mod cycle_registry_tests {
         // survive the consumption, or this thread's own run end never collects.
         let held = function.clone();
         std::thread::spawn(move || {
+            allow_cycle_test_buffering();
             collect_then(());
             drop(held);
         })
@@ -6409,6 +6812,7 @@ mod cycle_registry_tests {
         assert!(has_thread_cycle_candidate());
 
         std::thread::spawn(|| {
+            allow_cycle_test_buffering();
             let _ = take_cycle_candidates();
         })
         .join()
@@ -6437,16 +6841,16 @@ mod cycle_registry_tests {
                 let mut record = Value::record(Fields::new());
                 {
                     let mut write = record.kind_mut();
-                    let node = Arc::clone(&write.value.0);
+                    let node = heap_arc(write.value);
                     match &mut *write {
                         ValueKind::Record(fields) => {
                             Shared::make_mut(fields)
-                                .insert("self".to_string(), Value(ManuallyDrop::new(node)));
+                                .insert("self".to_string(), Value::encode_heap_arc(node));
                         }
                         other => panic!("expected a record, got {other:?}"),
                     }
                 }
-                watches.push(Arc::downgrade(&record.0));
+                watches.push(Arc::downgrade(&heap_arc(&record)));
                 drop(record);
             }
             assert!(
@@ -6508,7 +6912,8 @@ mod cycle_registry_tests {
         let keep_alive = Value::record(Fields::new());
         let clone = keep_alive.clone();
         let kept = std::thread::spawn(move || {
-            buffer_purple_root(&clone.0);
+            allow_cycle_test_buffering();
+            buffer_purple_root(&heap_arc(&clone));
             let _ = take_cycle_candidates();
             clone
         })
@@ -6558,7 +6963,7 @@ mod cycle_registry_tests {
             let record = Value::record(Fields::new());
             force_insert_record(&record, "self", record.clone());
             record.register_cycle_candidate();
-            watches.push(Arc::downgrade(&record.0));
+            watches.push(Arc::downgrade(&heap_arc(&record)));
             drop(record);
         }
         let _ = take_cycle_candidates();
@@ -6574,9 +6979,12 @@ mod cycle_registry_tests {
 
         // Another thread completes a full collection, reclaiming the deferred
         // roots and discharging this thread's obligation.
-        std::thread::spawn(collect_cycles)
-            .join()
-            .expect("the draining thread should finish");
+        std::thread::spawn(|| {
+            allow_cycle_test_buffering();
+            collect_cycles();
+        })
+        .join()
+        .expect("the draining thread should finish");
         assert!(
             !has_deferred_purple_work(),
             "a complete collection on another thread must discharge this thread's obligation"
@@ -6608,7 +7016,7 @@ mod cycle_registry_tests {
             let record = Value::record(Fields::new());
             force_insert_record(&record, "self", record.clone());
             record.register_cycle_candidate();
-            watches.push(Arc::downgrade(&record.0));
+            watches.push(Arc::downgrade(&heap_arc(&record)));
             drop(record);
         }
         let _ = take_cycle_candidates();
@@ -6656,7 +7064,7 @@ mod cycle_registry_tests {
         // Build a self-cycle through the raw-map escape hatch so the watch is on
         // the node itself, not on a field map that a copy-on-write would replace.
         let inner = Value::record(Fields::new());
-        let watch = Arc::downgrade(&inner.0);
+        let watch = Arc::downgrade(&heap_arc(&inner));
         force_insert_record(&inner, "self", inner.clone());
         inner.register_cycle_candidate();
 
@@ -6684,7 +7092,7 @@ mod cycle_registry_tests {
             fields
         });
         assert_eq!(
-            Arc::strong_count(&outer.0),
+            heap_strong_count(&outer),
             1,
             "the outer container must be unshared"
         );
@@ -6795,8 +7203,8 @@ mod cycle_registry_tests {
             let mut buffer = lock_purple_buffer();
             for _ in 0..PURPLE_BUFFER_CAPACITY {
                 let node = Value::record(Fields::new());
-                let address = Arc::as_ptr(&node.0) as *const () as usize;
-                buffer.push(address, Arc::downgrade(&node.0));
+                let address = node.heap_address().expect("heap value");
+                buffer.push(address, Arc::downgrade(&heap_arc(&node)));
                 nodes.push(node);
             }
         }
@@ -6828,8 +7236,8 @@ mod cycle_registry_tests {
             let mut buffer = lock_purple_buffer();
             for _ in 0..PURPLE_BUFFER_CAPACITY {
                 let node = Value::record(Fields::new());
-                let address = Arc::as_ptr(&node.0) as *const () as usize;
-                buffer.push(address, Arc::downgrade(&node.0));
+                let address = node.heap_address().expect("heap value");
+                buffer.push(address, Arc::downgrade(&heap_arc(&node)));
                 nodes.push(node);
             }
         }
@@ -6843,16 +7251,16 @@ mod cycle_registry_tests {
         let mut orphan = Value::record(Fields::new());
         {
             let mut write = orphan.kind_mut();
-            let node = Arc::clone(&write.value.0);
+            let node = heap_arc(write.value);
             match &mut *write {
                 ValueKind::Record(fields) => {
                     Shared::make_mut(fields)
-                        .insert("self".to_string(), Value(ManuallyDrop::new(node)));
+                        .insert("self".to_string(), Value::encode_heap_arc(node));
                 }
                 other => panic!("expected a record, got {other:?}"),
             }
         }
-        let watch = Arc::downgrade(&orphan.0);
+        let watch = Arc::downgrade(&heap_arc(&orphan));
         // Drain the write-buffered root while the binding still holds the
         // cycle; the plain drop below then releases it with no candidate note.
         collect_cycles_locked();
@@ -6965,16 +7373,16 @@ mod cycle_registry_tests {
         let mut orphan = Value::record(Fields::new());
         {
             let mut write = orphan.kind_mut();
-            let node = Arc::clone(&write.value.0);
+            let node = heap_arc(write.value);
             match &mut *write {
                 ValueKind::Record(fields) => {
                     Shared::make_mut(fields)
-                        .insert("self".to_string(), Value(ManuallyDrop::new(node)));
+                        .insert("self".to_string(), Value::encode_heap_arc(node));
                 }
                 other => panic!("expected a record, got {other:?}"),
             }
         }
-        let orphan_watch = Arc::downgrade(&orphan.0);
+        let orphan_watch = Arc::downgrade(&heap_arc(&orphan));
 
         // Drain the write-buffered roots while both bindings still hold the
         // cycles, then buffer only the live one so the candidate set is
@@ -7033,8 +7441,8 @@ mod cycle_registry_tests {
     fn edge_reused_address_is_buffered_after_stale_root_dies() {
         let _serial = test_lock();
         let dead = Value::record(Fields::new());
-        let address = Arc::as_ptr(&dead.0) as *const () as usize;
-        let dead_weak = Arc::downgrade(&dead.0);
+        let address = dead.heap_address().expect("heap value");
+        let dead_weak = Arc::downgrade(&heap_arc(&dead));
         drop(dead);
         assert!(
             dead_weak.upgrade().is_none(),
@@ -7042,7 +7450,7 @@ mod cycle_registry_tests {
         );
 
         let live = Value::record(Fields::new());
-        let live_weak = Arc::downgrade(&live.0);
+        let live_weak = Arc::downgrade(&heap_arc(&live));
 
         let mut buffer = PurpleBuffer::default();
         buffer.push(address, dead_weak);
@@ -7102,7 +7510,7 @@ mod cycle_registry_tests {
             )
             .with_cache(4),
         ));
-        let watch = Arc::downgrade(&function.0);
+        let watch = Arc::downgrade(&heap_arc(&function));
 
         let answer = Value::list(vec![function.clone(), Value::Number(1.0)]);
         if let ValueKind::Function(inner) = function.kind() {
@@ -7130,8 +7538,8 @@ mod cycle_registry_tests {
         let p = Value::record(Fields::new());
         force_insert_record(&b, "next", p.clone());
         force_insert_record(&p, "next", b.clone());
-        let b_watch = Arc::downgrade(&b.0);
-        let p_watch = Arc::downgrade(&p.0);
+        let b_watch = Arc::downgrade(&heap_arc(&b));
+        let p_watch = Arc::downgrade(&heap_arc(&p));
         let b_seed = b_watch.upgrade().expect("B is alive");
         drop(b);
         drop(p);
@@ -7152,7 +7560,7 @@ mod cycle_registry_tests {
         // is gone and B now has an outside handle held by a live record, so
         // B's strong count is unchanged although its outside reference count
         // went from zero to one. The parked snapshot still expects P's edge.
-        let p_value = Value(ManuallyDrop::new(p_watch.upgrade().expect("P is alive")));
+        let p_value = Value::encode_heap_arc(p_watch.upgrade().expect("P is alive"));
         let removed = force_remove_record(&p_value, "next");
         assert!(
             removed.is_some(),
@@ -7160,7 +7568,7 @@ mod cycle_registry_tests {
         );
         note_released_optional(removed);
 
-        let b_value = Value(ManuallyDrop::new(b_watch.upgrade().expect("B is alive")));
+        let b_value = Value::encode_heap_arc(b_watch.upgrade().expect("B is alive"));
         let mut keeper = Value::record(Fields::new());
         assert!(
             keeper.set_field("b", b_value),
@@ -7186,20 +7594,20 @@ mod cycle_registry_tests {
             );
         }
 
-        let keeper_fields = match keeper.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected a record, got {other:?}"),
+        let keeper_fields = match keeper.kind_ref() {
+            Some(ValueKind::Record(fields)) => fields,
+            _ => panic!("expected a record, got {:?}", keeper.kind()),
         };
         let reachable = keeper_fields
             .get("b")
             .expect("the live keeper must still point at B");
-        match reachable.kind() {
-            ValueKind::Record(fields) => assert!(
+        match reachable.kind_ref() {
+            Some(ValueKind::Record(fields)) => assert!(
                 fields.contains_key("next"),
                 "a node reachable from a live root must keep its edges even when the \
                  sweep's snapshot predates the external handle"
             ),
-            other => panic!("expected a record, got {other:?}"),
+            _ => panic!("expected a record, got {:?}", reachable.kind()),
         }
         assert!(
             p_watch.upgrade().is_some(),
@@ -7230,9 +7638,9 @@ mod cycle_registry_tests {
         // handles keep the whole component alive while it is parked.
         let depth = PURPLE_SWEEP_NODE_BUDGET;
         let mut root = Value::record(Fields::new());
-        let bottom_watch = match root.kind() {
-            ValueKind::Record(fields) => Shared::downgrade(fields),
-            other => panic!("expected a record, got {other:?}"),
+        let bottom_watch = match root.kind_ref() {
+            Some(ValueKind::Record(fields)) => Shared::downgrade(fields),
+            _ => panic!("expected a record, got {:?}", root.kind()),
         };
         let bottom = root.clone();
         for _ in 0..depth {
@@ -7290,7 +7698,7 @@ mod cycle_registry_tests {
     /// node budget, and returns its top and a handle watching the bottom cell.
     fn bounded_overflow_cycle(depth: usize) -> (Value, Weak<CycleCell>) {
         let mut root = Value::record(Fields::new());
-        let watch = Arc::downgrade(&root.0);
+        let watch = Arc::downgrade(&heap_arc(&root));
         let bottom = root.clone();
         for _ in 0..depth {
             let mut parent = Value::record(Fields::new());
@@ -7356,7 +7764,7 @@ mod cycle_registry_tests {
     /// observation point) and a weak handle to it.
     fn raw_cycle_over_budget() -> (Value, Weak<CycleCell>) {
         let mut root = Value::record(Fields::new());
-        let watch = Arc::downgrade(&root.0);
+        let watch = Arc::downgrade(&heap_arc(&root));
         let bottom = root.clone();
         for _ in 0..(PURPLE_SWEEP_NODE_BUDGET + 64) {
             let parent = Value::record(Fields::new());
@@ -7376,11 +7784,11 @@ mod cycle_registry_tests {
         assert_eq!(purple_roots_buffered(), 0);
 
         let (cycle, watch) = raw_cycle_over_budget();
-        buffer_purple_root(&cycle.0);
+        buffer_purple_root(&heap_arc(&cycle));
         drop(cycle);
 
         let dead = Value::record(Fields::new());
-        buffer_purple_root(&dead.0);
+        buffer_purple_root(&heap_arc(&dead));
         drop(dead);
         assert_eq!(
             purple_roots_buffered(),
@@ -7423,15 +7831,15 @@ mod cycle_registry_tests {
         collect_cycles_locked();
 
         let (cycle, watch) = raw_cycle_over_budget();
-        buffer_purple_root(&cycle.0);
+        buffer_purple_root(&heap_arc(&cycle));
         drop(cycle);
 
         let dead = Value::record(Fields::new());
-        buffer_purple_root(&dead.0);
+        buffer_purple_root(&heap_arc(&dead));
         drop(dead);
 
         let live = Value::record(Fields::new());
-        let live_watch = Arc::downgrade(&live.0);
+        let live_watch = Arc::downgrade(&heap_arc(&live));
         force_insert_record(&live, "self", live.clone());
         live.register_cycle_candidate();
         assert_eq!(purple_roots_buffered(), 3);
@@ -7480,7 +7888,7 @@ mod cycle_registry_tests {
         assert_eq!(purple_roots_buffered(), 0);
 
         let dead = Value::record(Fields::new());
-        buffer_purple_root(&dead.0);
+        buffer_purple_root(&heap_arc(&dead));
         drop(dead);
         assert_eq!(purple_roots_buffered(), 1);
 
@@ -7523,14 +7931,14 @@ mod cycle_registry_tests {
         // roots at the head of the FIFO with the live cycle behind them — the
         // state an acyclic release leaves between two cadence ticks.
         let dead_a = Value::record(Fields::new());
-        buffer_purple_root(&dead_a.0);
+        buffer_purple_root(&heap_arc(&dead_a));
         let dead_b = Value::record(Fields::new());
-        buffer_purple_root(&dead_b.0);
+        buffer_purple_root(&heap_arc(&dead_b));
 
         let cycle = Value::record(Fields::new());
-        let watch = Arc::downgrade(&cycle.0);
+        let watch = Arc::downgrade(&heap_arc(&cycle));
         force_insert_record(&cycle, "self", cycle.clone());
-        buffer_purple_root(&cycle.0);
+        buffer_purple_root(&heap_arc(&cycle));
 
         drop(dead_a);
         drop(dead_b);
@@ -7600,5 +8008,95 @@ mod cycle_registry_tests {
             0,
             "the end-of-run drain must empty the purple buffer"
         );
+    }
+}
+
+#[cfg(test)]
+mod representation_invariants_tests {
+    use super::*;
+    use std::panic::AssertUnwindSafe;
+
+    #[test]
+    fn edge_heap_pointer_encoding_rejects_unaligned_and_oversized_addresses() {
+        let valid = 0x0000_1234_5678_9000u64;
+        assert_eq!(
+            Value::encode_heap_address(valid),
+            TAG_HEAP | (valid >> 3),
+            "a valid aligned address packs into the tag and shifted payload"
+        );
+
+        let unaligned =
+            std::panic::catch_unwind(AssertUnwindSafe(|| Value::encode_heap_address(valid + 4)));
+        assert!(
+            unaligned.is_err(),
+            "an unaligned heap address must be refused in release builds too"
+        );
+        let oversized =
+            std::panic::catch_unwind(AssertUnwindSafe(|| Value::encode_heap_address(1u64 << 51)));
+        assert!(
+            oversized.is_err(),
+            "an address above the 51-bit payload must be refused rather than overwrite the tag"
+        );
+    }
+
+    #[test]
+    fn edge_value_identity_requires_a_heap_allocation() {
+        for scalar in [Value::Number(42.0), Value::YesNo(true), Value::Nothing()] {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| value_identity(&scalar)));
+            assert!(
+                result.is_err(),
+                "an inline scalar has no process-unique allocation identity"
+            );
+        }
+
+        let list = Value::list(vec![Value::Number(1.0)]);
+        let shared = list.clone();
+        assert_eq!(
+            value_identity(&list),
+            value_identity(&shared),
+            "clones of one heap value share its allocation identity"
+        );
+        let other = Value::list(vec![Value::Number(1.0)]);
+        assert_ne!(
+            value_identity(&list),
+            value_identity(&other),
+            "separately allocated values never share an identity"
+        );
+    }
+
+    #[test]
+    fn edge_heap_value_crosses_threads_with_shared_node() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Value>();
+
+        let record = Value::record(Fields::new());
+        let shared = record.clone();
+        let type_name = std::thread::spawn(move || shared.type_name())
+            .join()
+            .expect("a heap value should cross a thread boundary");
+        assert_eq!(type_name, "record");
+        assert_eq!(record.type_name(), "record");
+    }
+
+    #[test]
+    fn edge_inline_scalars_have_no_node_identity() {
+        assert!(!Value::Number(1.0).ptr_eq(&Value::Number(1.0)));
+        assert!(!Value::YesNo(true).ptr_eq(&Value::YesNo(true)));
+        assert!(!Value::Nothing().ptr_eq(&Value::Nothing()));
+
+        let nan = Value::Number(f64::NAN);
+        assert!(
+            !nan.ptr_eq(&nan.clone()),
+            "canonical NaN must not gain node identity through inlining"
+        );
+
+        let list = Value::list(vec![Value::Number(1.0)]);
+        assert!(
+            list.ptr_eq(&list.clone()),
+            "clones of one heap node still share its identity"
+        );
+        let other = Value::list(vec![Value::Number(1.0)]);
+        assert!(!list.ptr_eq(&other));
+        assert!(!Value::Number(1.0).ptr_eq(&list));
     }
 }

@@ -71,7 +71,7 @@ fn draws_from(preamble: &str, expr: &str, count: usize) -> Vec<f64> {
     items
         .iter()
         .map(|value| match (value).kind() {
-            ValueKind::Number(n) => *n,
+            ValueKind::Number(n) => n,
             other => panic!("every draw should be a number, one is {other:?}"),
         })
         .collect()
@@ -1064,4 +1064,75 @@ fn edge_random_draws_from_a_range_too_wide_to_count_exactly() {
         "100 draws from [-1e16, 1e16] put {signs:?} on each side of zero, so the \
          range is not being drawn from evenly"
     );
+}
+
+/// A wrong-typed argument in either position is refused, not read as a
+/// missing argument and quietly replaced by a zero bound.
+#[test]
+fn edge_random_range_refuses_wrong_typed_bounds_in_either_position() {
+    for source in [
+        "random(\"a\")",
+        "random(\"a\", 1)",
+        "random(1, \"b\")",
+        "random_number(\"a\")",
+        "random_number(\"a\", 1)",
+        "random_number(1, \"b\")",
+        "random(yes)",
+        "random(nothing, 2)",
+    ] {
+        let error = eval_err(source);
+        assert!(
+            matches!(error, Error::Runtime(_, _)),
+            "`{source}` should be refused with a Runtime error, got {error:?}"
+        );
+    }
+}
+
+/// The missing-argument and present-but-wrong-type cases stay distinct: no
+/// arguments still uses the documented default, while one numeric argument is
+/// the high end and two numeric arguments are the full range.
+#[test]
+fn edge_random_range_keeps_its_default_and_partial_argument_forms() {
+    let no_args = eval("random()");
+    let ValueKind::Number(no_args) = no_args.into_kind() else {
+        panic!("random() should answer a number");
+    };
+    assert!(
+        (0.0..=100.0).contains(&no_args) && no_args.fract() == 0.0,
+        "random() should draw a whole number from [0, 100], got {no_args}"
+    );
+    let one_arg = eval("random(3)");
+    let ValueKind::Number(one_arg) = one_arg.into_kind() else {
+        panic!("random(3) should answer a number");
+    };
+    assert!(
+        (0.0..=3.0).contains(&one_arg) && one_arg.fract() == 0.0,
+        "random(3) should draw a whole number from [0, 3], got {one_arg}"
+    );
+    let two_args = eval("random(3, 3)");
+    assert_eq!(
+        two_args,
+        Value::Number(3.0),
+        "random(3, 3) has exactly one member and must answer it"
+    );
+}
+
+/// A refused bound is a named Runtime error, not a panic or a silent draw.
+#[test]
+fn failure_random_range_names_the_builtin_for_a_wrong_typed_bound() {
+    for (source, name) in [
+        ("random(\"a\", 1)", "random"),
+        ("random(1, \"b\")", "random"),
+        ("random_number(\"a\")", "random_number"),
+        ("random_number(1, [2])", "random_number"),
+    ] {
+        let error = eval_err(source);
+        let Error::Runtime(message, _) = error else {
+            panic!("`{source}` should be a Runtime error, got {error:?}");
+        };
+        assert!(
+            message.contains(name) && message.contains("requires numbers"),
+            "`{source}` should name {name} and say it requires numbers, got: {message}"
+        );
+    }
 }

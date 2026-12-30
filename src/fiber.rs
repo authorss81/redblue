@@ -203,13 +203,14 @@ impl<T> FiberProgram<T> {
     /// The fiber id a handle value names in this program, or `None` for anything
     /// else: an ordinary record, a forged record, or a handle from another VM.
     pub(crate) fn handle_id(&self, value: &Value) -> Option<usize> {
-        let ValueKind::Record(fields) = value.kind() else {
+        let Some(ValueKind::Record(fields)) = value.kind_ref() else {
             return None;
         };
         if fields.len() != 1 {
             return None;
         }
-        let ValueKind::Object(marker) = fields.get(HANDLE_FIELD)?.kind() else {
+        let marker = fields.get(HANDLE_FIELD)?;
+        let Some(ValueKind::Object(marker)) = marker.kind_ref() else {
             return None;
         };
         if !is_handle_marker_name(&marker.name) {

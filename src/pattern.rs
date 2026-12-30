@@ -30,28 +30,28 @@ pub fn match_pattern(
     bindings: &mut Vec<(String, Value)>,
 ) -> bool {
     match pattern {
-        Pattern::Number(expected) => match value.kind() {
+        Pattern::Number(expected) => match value.as_number() {
             // Bit-for-bit equality would refuse a `-0` a program wrote as `0`,
             // and `NaN` is never a value a pattern can name. Numbers are the
             // language's `f64`, so this is the same equality `is` uses.
-            ValueKind::Number(found) => *found == *expected,
-            _ => false,
+            Some(found) => found == *expected,
+            None => false,
         },
-        Pattern::Text(expected) => match value.kind() {
-            ValueKind::Text(found) => found.as_str() == expected.as_str(),
-            _ => false,
+        Pattern::Text(expected) => match value.as_text() {
+            Some(found) => found == expected.as_str(),
+            None => false,
         },
-        Pattern::YesNo(expected) => match value.kind() {
-            ValueKind::YesNo(found) => found == expected,
+        Pattern::YesNo(expected) => value.with_kind(|kind| match kind {
+            ValueKind::YesNo(found) => *found == *expected,
             _ => false,
-        },
-        Pattern::Nothing => matches!(value.kind(), ValueKind::Nothing),
+        }),
+        Pattern::Nothing => value.is_nothing(),
         Pattern::Bind(name) => {
             bindings.push((name.clone(), value.clone()));
             true
         }
         Pattern::List { items, rest } => {
-            let ValueKind::List(found) = value.kind() else {
+            let Some(found) = value.as_list() else {
                 return false;
             };
             if rest.is_none() {
@@ -73,7 +73,7 @@ pub fn match_pattern(
             true
         }
         Pattern::Record { fields } => {
-            let ValueKind::Record(found) = value.kind() else {
+            let Some(ValueKind::Record(found)) = value.kind_ref() else {
                 return false;
             };
             for (key, pattern) in fields {

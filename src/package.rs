@@ -1420,7 +1420,7 @@ fn advisory_yanked_field(fields: &crate::value::Fields, label: &str) -> Result<O
         return Ok(None);
     };
     match value.kind() {
-        ValueKind::YesNo(flag) => Ok(Some(*flag)),
+        ValueKind::YesNo(flag) => Ok(Some(flag)),
         ValueKind::Text(text) => Ok(Some(
             text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("yanked"),
         )),
@@ -1601,9 +1601,9 @@ fn collect_advisories(
         }
         ValueKind::Record(fields) => {
             if let Some(advisories) = fields.get("advisories") {
-                let package = match advisory_text_field(fields, "package", label)? {
+                let package = match advisory_text_field(&fields, "package", label)? {
                     Some(package) => Some(package),
-                    None => match advisory_text_field(fields, "module", label)? {
+                    None => match advisory_text_field(&fields, "module", label)? {
                         Some(module) => Some(module),
                         None => default_package.map(str::to_string),
                     },
@@ -1649,7 +1649,7 @@ fn collect_advisories(
                     || fields.contains_key("yanked")
                     || fields.contains_key("advisory_id"));
             if looks_like_record {
-                return parse_advisory_record(fields, default_package, label, out);
+                return parse_advisory_record(&fields, default_package, label, out);
             }
             let mut parsed_any = false;
             for (package, item) in fields.iter() {

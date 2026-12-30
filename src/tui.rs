@@ -41,7 +41,7 @@ fn whole_number(span: Span, function: &str, args: &[Value], index: usize) -> Res
         )
     })?;
     let number = match value.kind() {
-        ValueKind::Number(number) => *number,
+        ValueKind::Number(number) => number,
         other => {
             return Err(runtime(
                 span,
@@ -108,16 +108,18 @@ fn text_argument<'a>(
     args: &'a [Value],
     index: usize,
 ) -> Result<&'a str> {
-    match args.get(index).kind() {
-        Some(ValueKind::Text(text)) => Ok(text),
-        Some(other) => Err(runtime(
-            span,
-            format!(
-                "{function} requires text at argument {}, not a {}",
-                index + 1,
-                other.type_name()
-            ),
-        )),
+    match args.get(index) {
+        Some(value) => match value.kind_ref() {
+            Some(ValueKind::Text(text)) => Ok(text.as_str()),
+            _ => Err(runtime(
+                span,
+                format!(
+                    "{function} requires text at argument {}, not a {}",
+                    index + 1,
+                    value.type_name()
+                ),
+            )),
+        },
         None => Err(runtime(
             span,
             format!("{function} requires text at argument {}", index + 1),
@@ -131,16 +133,18 @@ fn list_argument<'a>(
     args: &'a [Value],
     index: usize,
 ) -> Result<&'a [Value]> {
-    match args.get(index).kind() {
-        Some(ValueKind::List(items)) => Ok(items.as_slice()),
-        Some(other) => Err(runtime(
-            span,
-            format!(
-                "{function} requires a list at argument {}, not a {}",
-                index + 1,
-                other.type_name()
-            ),
-        )),
+    match args.get(index) {
+        Some(value) => match value.kind_ref() {
+            Some(ValueKind::List(items)) => Ok(items.as_slice()),
+            _ => Err(runtime(
+                span,
+                format!(
+                    "{function} requires a list at argument {}, not a {}",
+                    index + 1,
+                    value.type_name()
+                ),
+            )),
+        },
         None => Err(runtime(
             span,
             format!("{function} requires a list at argument {}", index + 1),
@@ -317,7 +321,7 @@ fn vsplit(span: Span, function: &str, args: &[Value]) -> Result<Value> {
 
 fn gauge(span: Span, function: &str, args: &[Value]) -> Result<Value> {
     let ratio = match args.first().kind() {
-        Some(ValueKind::Number(number)) => *number,
+        Some(ValueKind::Number(number)) => number,
         Some(other) => {
             return Err(runtime(
                 span,
@@ -349,15 +353,15 @@ fn gauge(span: Span, function: &str, args: &[Value]) -> Result<Value> {
 
 /// Reads one option as a single line of text, refusing anything else by name.
 fn option_text<'a>(span: Span, function: &str, item: &'a Value, index: usize) -> Result<&'a str> {
-    let text = match item.kind() {
-        ValueKind::Text(text) => text,
-        other => {
+    let text = match item.kind_ref() {
+        Some(ValueKind::Text(text)) => text.as_str(),
+        _ => {
             return Err(runtime(
                 span,
                 format!(
                     "{function} requires text options, but option {} is a {}",
                     index + 1,
-                    other.type_name()
+                    item.type_name()
                 ),
             ))
         }

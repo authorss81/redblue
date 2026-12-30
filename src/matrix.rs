@@ -38,15 +38,15 @@ fn shape_text(rows: usize, cols: usize) -> String {
 fn whole(span: Span, value: &Value, what: &str) -> Result<usize> {
     match (value).kind() {
         ValueKind::Number(n)
-            if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= usize::MAX as f64 =>
+            if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= usize::MAX as f64 =>
         {
-            Ok(*n as usize)
+            Ok(n as usize)
         }
         ValueKind::Number(n) => Err(failure(
             span,
             format!(
                 "{what} must be a whole number of at least 0, got {}",
-                Value::Number(*n)
+                Value::Number(n)
             ),
         )),
         other => Err(failure(
@@ -106,12 +106,12 @@ fn check_matmul_work(span: Span, left: &Array2<f64>, right: &Array2<f64>) -> Res
 
 fn finite_number(span: Span, value: &Value) -> Result<f64> {
     match (value).kind() {
-        ValueKind::Number(n) if n.is_finite() => Ok(*n),
+        ValueKind::Number(n) if n.is_finite() => Ok(n),
         ValueKind::Number(n) => Err(failure(
             span,
             format!(
                 "Matrix values must be finite numbers, got {}",
-                Value::Number(*n)
+                Value::Number(n)
             ),
         )),
         other => Err(failure(
@@ -194,11 +194,11 @@ pub fn text(name: &str, fields: &Fields) -> Option<String> {
         return None;
     }
     let rows = match (fields.get(ROWS_FIELD)).kind() {
-        Some(ValueKind::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
+        Some(ValueKind::Number(n)) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => n as usize,
         _ => return None,
     };
     let cols = match (fields.get(COLS_FIELD)).kind() {
-        Some(ValueKind::Number(n)) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => *n as usize,
+        Some(ValueKind::Number(n)) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => n as usize,
         _ => return None,
     };
     let Some(ValueKind::List(items)) = (fields.get(DATA_FIELD)).kind() else {
@@ -274,22 +274,22 @@ fn index_of(span: Span, value: &Value, len: usize, what: &str) -> Result<usize> 
             span,
             format!(
                 "Index {} is out of bounds: the matrix has {} {}{}, so a {what} index must be a whole number",
-                Value::Number(*n),
+                Value::Number(n),
                 len,
                 what,
                 if len == 1 { "" } else { "s" }
             ),
         ));
     }
-    let offset = if *n < 0.0 { None } else { Some(*n as i64) }
-        .and_then(|offset| usize::try_from(offset).ok());
+    let offset =
+        if n < 0.0 { None } else { Some(n as i64) }.and_then(|offset| usize::try_from(offset).ok());
     match offset {
         Some(offset) if offset < len => Ok(offset),
         _ => Err(failure(
             span,
             format!(
                 "Index {} is out of bounds: the matrix has {} {}{}",
-                Value::Number(*n),
+                Value::Number(n),
                 len,
                 what,
                 if len == 1 { "" } else { "s" }
