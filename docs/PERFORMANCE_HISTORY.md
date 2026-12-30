@@ -1208,3 +1208,87 @@ When executing any optimization phase, the agent must adhere to the following pr
   cargo test --test phase_219_nan_boxing_test \
     --test phase_149_allocation_test --test phase_149_value_size_test
   ```
+
+
+### Phase 227: Zero-Allocation Reused Loop-Turn Scopes (Both Engines)
+* **Reuse Mechanism**:
+  * `CapturedScope` now carries a per-scope key-string recycle cache and
+    `clear_for_reuse`, `insert_reusing` and `remove_reusing` helpers. An
+    uncontested turn scope clears in place (keeping its `IndexMap` allocation
+    and key strings) and is reused by the next turn; a scope shared with a
+    closure capture is never cleared in place. It is detached or replaced and
+    passed through `note_released_scope`, preserving every phase-217 per-turn
+    closure capture and cycle-release guarantee.
+  * The tree-walking `Vm` pools cleared scopes in `recycled_locals` between
+    `pop_scope`/`truncate_locals` and `push_scope`; local writes reuse keys via
+    `insert_reusing`, and existing globals update in place (`set_global_str`).
+  * The bytecode `BytecodeVm` reuses its loop turn slot via `clear_local_scope`
+    and `insert_reusing`, recycles `PendingStore` names across `STORE` runs,
+    recycles `Drop`-removed binding keys, and borrows variable names straight
+    from the frame chunk (`with_constant_text`) instead of cloning a `String`
+    per `Load`/`Store`/`Drop`. Existing globals update in place through
+    `set_global_str`. Hot-loop profiling remains enabled by default; the
+    allocation test measures both above-threshold turn counts (1100 vs 2100)
+    in that default mode so the one-time threshold-1000 lowering allocation
+    cancels out, and a dedicated test pins the default-mode behavior.
+* **Hardware**: AMD EPYC 7763 64-Core Processor (4 vCPU visible),
+  Linux 7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`,
+  `cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0`, release build
+  (`cargo build --release --bin rb`), same machine back-to-back. Baseline
+  binaries: `v0.58.6` release built from commit `27dd185` and `v0.58.3` release
+  built from tag `v0.58.3`; phase-227 release built from the working tree.
+* **Allocation result (counting allocator)**:
+  * Before: interpreter range loop `for each i from 1 to N` with two body
+    assignments allocated **151** times for 20 turns and **7151** times for
+    1020 turns (per-turn scope map + key strings).
+  * After: interpreter **18** allocations for 20 turns and **18** for 1020
+    turns; bytecode VM in the shipped default hot-loop-profiling mode is flat
+    between 1100 and 2100 turns (both above the threshold-1000 one-time
+    lowering cost). Both engines are flat across turns.
+  * `tests/phase_227_loop_scope_overhead_test.rs` (8 tests) pins the flat
+    per-turn allocation behavior on both engines for `for each` range loops and
+    `while` loops, pins the default-mode above-threshold allocation behavior,
+    plus closure-capture isolation, empty/singleton/unicode turns, recovered
+    turns after runtime errors, nested loops/recursion, malformed input, and
+    iteration-limit failure assertions.
+* **Measured Timings (release, medians)**:
+  * Dedicated 1,000,000-turn `for each i from 1 to 1000000` range-scope
+    workload with body-local assignment (5 runs):
+    `v0.58.6` before **1.1348 s** JIT / **0.5398 s** interpreter; after
+    **0.9089 s** JIT / **0.4319 s** interpreter (**1.25×** JIT, **1.25×**
+    interpreter); `v0.58.3` (pre-phase-217) **1.1873 s** JIT / **0.6726 s**
+    interpreter, so phase 227 beats `v0.58.3` by **1.31×** JIT and **1.56×**
+    interpreter.
+  * Standard `scripts/bench_vs_rust.py --runs 3 --check` suite (medians):
+
+    | Benchmark | `rb run` JIT before | `rb run` JIT after | `--interpreter` before | `--interpreter` after | AOT before | AOT after |
+    |---|---:|---:|---:|---:|---:|---:|
+    | `tight_int_loop` | 0.0134 s | 0.0131 s | 0.4370 s | 0.3638 s | 0.0224 s | 0.0225 s |
+    | `call_loop_500k` | 0.0082 s | 0.0080 s | 0.4293 s | 0.3687 s | 0.0172 s | 0.0170 s |
+    | `fib_24` | 0.0040 s | 0.0040 s | 0.0998 s | 0.0892 s | 0.0135 s | 0.0135 s |
+    | `list_sum_50k` | 0.1207 s | 0.1066 s | 0.0603 s | 0.0512 s | 0.1305 s | 0.1096 s |
+
+    The first three standard workloads use `while` loops and show parity with
+    `v0.58.3` within run noise; `list_sum_50k` (which includes a `for each`
+    summing loop) improved 11.7% JIT / 16.0% AOT. It remains on the documented
+    bytecode/list-builtin fallback exemption and its measured ratio against
+    `--interpreter` fluctuates at the reviewed 0.50× floor (this check run
+    printed `GATE FAIL` for `list_sum_50k` at 0.481× JIT / 0.468× AOT, a
+    pre-existing fallback limitation tracked as F-216-01, not a new regression
+    from per-turn scope overhead). All six native-subset gate checks passed.
+* **Bytecode fixed point and semantic parity**: Runtime-only changes leave
+  emitted `.rbc` byte-identical (`cmp` of `rb compile` from the commit
+  `27dd185` baseline and the phase-227 binary on a closure-capturing `for each`
+  program reports identical), and both engines print identical outputs
+  (`[10, 20, 30, 40, 50]` and `9007199254740992`). Phase-217 closure capture
+  (67 tests), multiple-assignment (44), module resolution/visibility, cycle
+  collector, allocation, and NaN-boxing suites are green; `cargo test --lib`
+  reports 1167 passed, 0 failed.
+* **Reproduction**:
+  ```bash
+  cargo build --release --bin rb
+  cargo test --test phase_227_loop_scope_overhead_test
+  TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
+    --rb "$PWD/target/release/rb" --runs 3 --check \
+    --json-out target/tmp/bench_after.json
+  ```
