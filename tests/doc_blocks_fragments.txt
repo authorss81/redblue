@@ -6,7 +6,6 @@
 #
 # FORMAT
 #   <doc>:<line><TAB><reason>
-
 SPEC.md:145	excerpt - a catalogue of five refusals, one per line, each of which is a separate program that fails on purpose; run as one program it is neither a program nor a promise about a single outcome
 SPEC.md:225	excerpt - a declaration-refusal catalogue: `set numbers to list of number`, `record { x: number, y: number }` and `set Person to object` are declaration spellings the parser still refuses; `list of number` is a type only after an annotation's colon, never a declaration value, and each line fails on its own so the block is a catalogue rather than one program
 SPEC.md:256	excerpt - an "Explicit Types" illustration; `as number` is not a form the parser accepts, and the block above it says the same thing without it
@@ -22,19 +21,19 @@ SPEC.md:517	excerpt - `is_valid` is introduced by the prose about `unless` and b
 SPEC.md:525	excerpt - `items` is introduced by the prose about `for each ... in` and bound nowhere in the block
 SPEC.md:645	excerpt - `x` is introduced by the prose about `while` and bound nowhere in the block
 SPEC.md:653	excerpt - `x` is introduced by the prose about `repeat`/`until` and bound nowhere in the block
-SPEC.md:661	excerpt - `items` and `process` are bound nowhere in the block
-SPEC.md:698	excerpt - `names` and `record` are bound nowhere in the block
-SPEC.md:772	excerpt - placeholder body (`// parameters`) plus `default`, which the parser does not accept in a parameter list
-SPEC.md:800	excerpt - a type-annotated signature; `a as number` and `as number` are not forms the parser accepts
-SPEC.md:812	excerpt - a declaration-only illustration of the contract clauses; bytecode support for `needs`/`guarantees` is not implemented in this release, so `rb compile` refuses it and the block does not compile as a program. The behaviour is executed by tests/contract_test.rs
-SPEC.md:961	excerpt - `Employee extends Person` with no `Person` in the block; the parent is declared elsewhere
-SPEC.md:1130	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
-SPEC.md:1264	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
-SPEC.md:1273	excerpt - `process` is bound nowhere in the block
-SPEC.md:1363	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
-SPEC.md:1724	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
-SPEC.md:2056	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
-SPEC.md:2777	excerpt - `lock_path`, `records_path`, `link_path` and `status` are introduced by the prose about lock files and bound nowhere in the block. The behaviour is executed by tests/phase_203_sysmon_core_test.rs
+SPEC.md:678	excerpt - `items` and `process` are bound nowhere in the block
+SPEC.md:715	excerpt - `names` and `record` are bound nowhere in the block
+SPEC.md:789	excerpt - placeholder body (`// parameters`) plus `default`, which the parser does not accept in a parameter list
+SPEC.md:817	excerpt - a type-annotated signature; `a as number` and `as number` are not forms the parser accepts
+SPEC.md:829	excerpt - a declaration-only illustration of the contract clauses; bytecode support for `needs`/`guarantees` is not implemented in this release, so `rb compile` refuses it and the block does not compile as a program. The behaviour is executed by tests/contract_test.rs
+SPEC.md:978	excerpt - `Employee extends Person` with no `Person` in the block; the parent is declared elsewhere
+SPEC.md:1147	excerpt - `process` is bound nowhere in the block, and `config.rb` is a file the block never creates
+SPEC.md:1281	network - `network.get("https://api.example.com")` is a live HTTP request to a host that does not exist; AGENTS.md § 3.1.4 forbids a test that depends on the network
+SPEC.md:1290	excerpt - `process` is bound nowhere in the block
+SPEC.md:1380	excerpt - `body` is bound nowhere: the guarded read was bound to `report`, so the last line reads a field that is not in scope
+SPEC.md:1741	excerpt - `xs` is bound nowhere in the block; the four `random*` calls are shown against a list the prose has not written
+SPEC.md:2073	network - `network.get` and `network.post` are live HTTP requests; `data` is also bound nowhere. AGENTS.md § 3.1.4
+SPEC.md:2794	excerpt - `lock_path`, `records_path`, `link_path` and `status` are introduced by the prose about lock files and bound nowhere in the block. The behaviour is executed by tests/phase_203_sysmon_core_test.rs
 PHILOSOPHY.md:9	excerpt - illustrative pseudo-English, not Redblue: `allow user to vote` and `user age` are not forms the parser accepts, and `user` is bound nowhere
 PHILOSOPHY.md:16	excerpt - the block PHILOSOPHY.md itself shows is NOT Redblue: braces, `;` and `vote()` from another language
 PHILOSOPHY.md:142	excerpt - `temperature` is introduced by the prose about `else if` and bound nowhere in the block

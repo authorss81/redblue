@@ -735,6 +735,7 @@ say out
 #[test]
 fn edge_sra_loop_variable_shadowing_preserves_global_binding() {
     let source = "\
+set out to 0
 set r to {x: 1}
 for each r from 1 to 3
     set r to {x: 5}
