@@ -9,7 +9,7 @@
 | `src/value.rs` cfg(test) | +− | Serialized cycle tests against parallel incidental purple-root buffering and updated test helpers for the new heap-node/scalar split. |
 | `tests/phase_219_nan_boxing_test.rs` | new | New dual-engine and allocation-counting acceptance suite for the inline scalar representation. |
 | `tests/phase_149_allocation_test.rs` | +− | Updated the phase-149 construction probe: scalar construction now asserts zero allocations; heap list construction still asserts an allocation. |
-| `tests/phase_149_value_size_test.rs`, `tests/phase_152_small_value_test.rs`, `tests/phase_153_cycle_collector_test.rs`, `tests/phase_157_reuse_test.rs`, `tests/phase_158_purple_roots_test.rs`, `tests/phase_178_structural_equality_test.rs`, `tests/collections_test.rs`, `tests/module_system_test.rs`, `tests/stdlib_modules_test.rs`, `tests/random_builtin_test.rs`, `tests/matrix_test.rs`, `tests/text_utilities_test.rs`, `tests/bench/mod.rs`, `tests/common/vm.rs` | +− | Adapted callers to owned `ValueKind` payloads and heap-node identities; no assertions weakened or removed (only the superseded phase-149 assertion that scalar construction allocates was updated to the new zero-allocation contract). |
+| `tests/phase_149_value_size_test.rs`, `tests/phase_152_small_value_test.rs`, `tests/phase_153_cycle_collector_test.rs`, `tests/phase_155_intrusive_rc_test.rs`, `tests/phase_157_reuse_test.rs`, `tests/phase_158_purple_roots_test.rs`, `tests/phase_178_structural_equality_test.rs`, `tests/collections_test.rs`, `tests/module_system_test.rs`, `tests/stdlib_modules_test.rs`, `tests/random_builtin_test.rs`, `tests/matrix_test.rs`, `tests/text_utilities_test.rs`, `tests/bench/mod.rs`, `tests/common/vm.rs` | +− | Adapted callers to owned `ValueKind` payloads and heap-node identities; no assertions weakened or removed (only the superseded phase-149 assertion that scalar construction allocates was updated to the new zero-allocation contract). In `phase_155_intrusive_rc_test.rs`, the record `kind()` snapshot owns one handle to the record storage, so the test drops the original value before asserting the header reports the single remaining owner. |
 | `docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md` | 1 | Marked `F-149-01` `[RESOLVED by phase-219]` with the inline NaN-boxing resolution and tests. |
 | `docs/PERFORMANCE_HISTORY.md` | +56 | Appended Phase 219 allocation, same-machine benchmark, hardware and bytecode fixed-point results. |
 
@@ -23,6 +23,9 @@
 | `edge_scalar_semantics_agree_on_both_engines` | Both tree-walker and bytecode VM preserve `-0.0` bits, zero equality, IEEE-754 rounding and produce the same division-by-zero failure. |
 | `failure_guarded_number_refuses_non_finite` | Failure assertion: `Value::number` refuses NaN and ±Infinity with `Err`; accepts `-0.0` and the 53-bit boundary. |
 | Updated `edge_constructing_a_scalar_does_not_allocate_the_handle` | Updated phase-149 contract: scalar construction allocates zero times while heap-backed list construction still allocates. |
+| `edge_kind_snapshot_owns_one_container_handle_until_dropped` | Kind snapshot ownership: header counts the value plus snapshot, drops to one after the value is dropped. |
+| `edge_multiple_kind_snapshots_count_each_owner_exactly` | Multiple kind snapshots each count as an owner and release in order. |
+| `failure_shared_record_refuses_mutation_while_kind_snapshot_lives` | Failure assertion: `Shared::try_get_mut` returns a named shared-ownership error while a snapshot is live and succeeds after release. |
 
 ## Gates
 | Gate | Result |
@@ -30,7 +33,9 @@
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
 | `cargo check --lib` | pass |
-| `cargo test --lib` | 1149 passed, 0 failed, 0 ignored |
+| `cargo test` | 3367 passed, 0 failed |
+| library unit suite (`--lib`) | 1,149 passed, 0 failed, 0 ignored |
+| `cargo test --test phase_155_intrusive_rc_test` | 16 passed, 0 failed, 0 ignored |
 | `cargo test --test phase_219_nan_boxing_test` | 6 passed, 0 failed, 0 ignored |
 | `cargo test --test phase_149_allocation_test` | 2 passed, 0 failed, 0 ignored |
 | `cargo test --test phase_149_value_size_test` | 19 passed, 0 failed, 0 ignored |
