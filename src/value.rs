@@ -181,9 +181,26 @@ impl IntoIterator for Fields {
 /// handle. A `set` to a local goes through [`std::ops::DerefMut`], which copies the map
 /// on write (`Arc::make_mut`) and so keeps the declaration-time snapshot a
 /// closure captured isolated from later writes.
-#[derive(Clone)]
 pub struct CapturedScope {
     map: Arc<IndexMap<String, Value>>,
+    /// Key strings released by [`CapturedScope::clear_for_reuse`] and
+    /// [`CapturedScope::remove_reusing`], kept so the next binding of the same
+    /// name reuses the allocation instead of allocating a fresh `String` for
+    /// every loop turn. These are not visible bindings: equality, iteration and
+    /// capture inspect only `map`.
+    recycled: Vec<String>,
+}
+
+impl Clone for CapturedScope {
+    fn clone(&self) -> Self {
+        // A closure capture clones the scope handle, not the spare key cache;
+        // the cache belongs to the loop turn that is being reused, and copying
+        // it into every captured function would itself allocate.
+        Self {
+            map: Arc::clone(&self.map),
+            recycled: Vec::new(),
+        }
+    }
 }
 
 impl CapturedScope {
@@ -191,6 +208,7 @@ impl CapturedScope {
     pub fn new() -> Self {
         Self {
             map: Arc::new(IndexMap::new()),
+            recycled: Vec::new(),
         }
     }
 
@@ -200,6 +218,82 @@ impl CapturedScope {
         WeakCapturedScope {
             map: Arc::downgrade(&self.map),
         }
+    }
+
+    /// Binds `name` to `value`, reusing a key string kept by
+    /// [`CapturedScope::clear_for_reuse`] or [`CapturedScope::remove_reusing`]
+    /// when one is available.
+    ///
+    /// Returns the value the binding displaced, exactly like
+    /// [`IndexMap::insert`], so callers can release-note it.
+    pub(crate) fn insert_reusing(&mut self, name: &str, value: Value) -> Option<Value> {
+        let map = Arc::make_mut(&mut self.map);
+        if let Some(existing) = map.get_mut(name) {
+            return Some(std::mem::replace(existing, value));
+        }
+        let key = match self.recycled.iter().rposition(|key| key == name) {
+            Some(index) => self.recycled.swap_remove(index),
+            None => name.to_string(),
+        };
+        map.insert(key, value)
+    }
+
+    /// Removes `name`, returning its value and keeping the key string for a
+    /// later binding of the same name in this scope.
+    pub(crate) fn remove_reusing(&mut self, name: &str) -> Option<Value> {
+        let map = Arc::make_mut(&mut self.map);
+        let (key, value) = map.shift_remove_entry(name)?;
+        if !self.recycled.iter().any(|kept| kept == &key) {
+            self.recycled.push(key);
+        }
+        Some(value)
+    }
+
+    /// Removes every binding while keeping the map's allocation and recycling
+    /// its key strings, noting each released value for cycle collection.
+    ///
+    /// Returns `false` without touching anything when the scope is shared with
+    /// a closure snapshot: clearing a captured turn would destroy what a
+    /// closure captured, so the caller must detach or replace it instead. An
+    /// uncontested turn scope is cleared in place with no allocation.
+    pub(crate) fn clear_for_reuse(&mut self) -> bool {
+        // A weak handle names this exact map allocation. If the map is cleared
+        // in place (or kept alive in a reuse pool) the weak handle stays live
+        // and could upgrade to a later turn's bindings, so a weak handle is a
+        // contest on the scope just like another strong handle.
+        if Arc::strong_count(&self.map) != 1 || Arc::weak_count(&self.map) != 0 {
+            return false;
+        }
+        let Self { map, recycled } = self;
+        let Some(map) = Arc::get_mut(map) else {
+            return false;
+        };
+        if map.is_empty() {
+            return true;
+        }
+        let mut roots = Vec::new();
+        let mut addresses = Vec::new();
+        for (_, value) in map.iter() {
+            if let Some(weak) = cycle_weak(value) {
+                roots.push(weak);
+                addresses.push(cycle_node_address(value));
+            }
+        }
+        for (key, value) in map.drain(..) {
+            if !recycled.iter().any(|kept| kept == &key) {
+                recycled.push(key);
+            }
+            drop(value);
+        }
+        for weak in roots {
+            if let Some(node) = weak.upgrade() {
+                buffer_purple_root(&node);
+            }
+        }
+        for address in addresses {
+            mark_cycle_candidate_at(Some(address));
+        }
+        true
     }
 }
 
@@ -216,7 +310,10 @@ pub(crate) struct WeakCapturedScope {
 impl WeakCapturedScope {
     /// Rebuilds a scope handle if the bindings it names are still live.
     pub(crate) fn upgrade(&self) -> Option<CapturedScope> {
-        self.map.upgrade().map(|map| CapturedScope { map })
+        self.map.upgrade().map(|map| CapturedScope {
+            map,
+            recycled: Vec::new(),
+        })
     }
 
     /// Whether the scope this handle names is still alive.
@@ -259,7 +356,10 @@ impl std::ops::DerefMut for CapturedScope {
 
 impl From<IndexMap<String, Value>> for CapturedScope {
     fn from(map: IndexMap<String, Value>) -> Self {
-        Self { map: Arc::new(map) }
+        Self {
+            map: Arc::new(map),
+            recycled: Vec::new(),
+        }
     }
 }
 
@@ -273,6 +373,7 @@ impl FromIterator<(String, Value)> for CapturedScope {
     fn from_iter<I: IntoIterator<Item = (String, Value)>>(iter: I) -> Self {
         Self {
             map: Arc::new(iter.into_iter().collect()),
+            recycled: Vec::new(),
         }
     }
 }
@@ -6283,6 +6384,37 @@ mod module_scope_tests {
             assert!(
                 leaf_has_scope(&attached, layers),
                 "a function {layers} container layers deep must still receive the module scope"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_clear_for_reuse_refuses_scope_with_weak_handle() {
+        for empty in [false, true] {
+            let mut scope = CapturedScope::new();
+            if !empty {
+                scope.insert("x".to_string(), Value::Number(1.0));
+            }
+            let weak = scope.downgrade();
+            assert!(weak.is_live(), "the weak handle should see the live scope");
+            assert!(
+                !scope.clear_for_reuse(),
+                "a scope with a live weak handle must not be cleared or pooled (empty={empty})"
+            );
+            if !empty {
+                assert!(
+                    scope.contains_key("x"),
+                    "a refused clear must leave the scope's bindings untouched"
+                );
+            }
+            drop(scope);
+            assert!(
+                !weak.is_live(),
+                "once the last strong handle drops, the weak handle must be dead (empty={empty})"
+            );
+            assert!(
+                weak.upgrade().is_none(),
+                "a dead weak handle must not upgrade to a later scope's map (empty={empty})"
             );
         }
     }

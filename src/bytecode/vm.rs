@@ -963,6 +963,10 @@ struct PendingStore {
     previous_explicit_nothing: bool,
 }
 
+/// The most store-name strings kept for reuse. The pool stays small no matter
+/// how many names a wide multiple assignment or a long session has released.
+const MAX_RECYCLED_STORE_NAMES: usize = 16;
+
 /// One table write an `import` made, with what the table held before it.
 ///
 /// Restoring an import replays these in reverse. That records only the keys the
@@ -1304,6 +1308,9 @@ pub struct BytecodeVm {
     /// first. Cleared when the run ends or rolled back when a later store in
     /// the run refuses. See [`PendingStore`].
     pending_stores: Vec<PendingStore>,
+    /// Names released when a multiple-assignment run ended, kept so the next
+    /// single `STORE` does not allocate a fresh key string on every loop turn.
+    recycled_store_names: Vec<String>,
     /// The writes an import in progress has made, oldest first. See
     /// [`ImportUndo`].
     import_undo_log: Vec<ImportUndo>,
@@ -1656,6 +1663,7 @@ impl BytecodeVm {
             deferred_bindings: Vec::new(),
             deferred_scopes: Vec::new(),
             pending_stores: Vec::new(),
+            recycled_store_names: Vec::new(),
             import_undo_log: Vec::new(),
             import_marks: Vec::new(),
             property_caches: vec![None; INLINE_CACHE_SLOTS],
@@ -2708,7 +2716,22 @@ impl BytecodeVm {
 
     fn set_global(&mut self, name: String, value: Value) {
         self.record_global(&name);
-        crate::value::note_released_optional(self.globals.insert(name, value));
+        if let Some(slot) = self.globals.get_mut(&name) {
+            crate::value::note_released_optional(Some(std::mem::replace(slot, value)));
+        } else {
+            crate::value::note_released_optional(self.globals.insert(name, value));
+        }
+    }
+
+    /// Updates an existing global in place without allocating a new key string,
+    /// which is the hot path of a loop that assigns a top-level name each turn.
+    fn set_global_str(&mut self, name: &str, value: Value) {
+        self.record_global(name);
+        if let Some(slot) = self.globals.get_mut(name) {
+            crate::value::note_released_optional(Some(std::mem::replace(slot, value)));
+        } else {
+            crate::value::note_released_optional(self.globals.insert(name.to_string(), value));
+        }
     }
 
     fn record_constant(&mut self, name: &str) {
@@ -2885,8 +2908,10 @@ impl BytecodeVm {
     /// through them must mark a candidate before the map is emptied.
     fn clear_local_scope(&mut self, index: usize) {
         if let Some(scope) = self.locals.get_mut(index) {
-            let released = std::mem::take(scope);
-            crate::value::note_released_scope(released);
+            if !scope.clear_for_reuse() {
+                let released = std::mem::take(scope);
+                crate::value::note_released_scope(released);
+            }
         }
     }
 
@@ -2898,7 +2923,7 @@ impl BytecodeVm {
     /// cycle collector exactly as popping a whole scope does.
     fn drop_binding(&mut self, name: &str) {
         for scope in self.locals.iter_mut().rev() {
-            if let Some(value) = scope.shift_remove(name) {
+            if let Some(value) = scope.remove_reusing(name) {
                 crate::value::note_released_optional(Some(value));
                 return;
             }
@@ -2989,6 +3014,39 @@ impl BytecodeVm {
             Constant::Text(text) => Ok(text.clone()),
             other => Err(Error::Runtime(
                 format!("bytecode expects a name at constant {index}, found {other}"),
+                self.span(),
+            )),
+        }
+    }
+
+    /// Runs `f` with the text constant at `index` borrowed straight from the
+    /// frame's chunk instead of cloning a `String` for every instruction that
+    /// names a variable. The chunk is an `Arc` handle, so the borrow belongs to
+    /// the local handle and `f` can still mutate the VM freely.
+    fn with_constant_text<R>(
+        &mut self,
+        frame: usize,
+        index: u32,
+        f: impl FnOnce(&mut Self, &str) -> Result<R>,
+    ) -> Result<R> {
+        let chunk = self
+            .frames
+            .get(frame)
+            .map(|entry| entry.chunk.clone())
+            .ok_or_else(|| {
+                Error::Runtime("bytecode left no frame to run".to_string(), self.span())
+            })?;
+        match chunk.constants.get(index as usize) {
+            Some(Constant::Text(text)) => f(self, text),
+            Some(other) => Err(Error::Runtime(
+                format!("bytecode expects a name at constant {index}, found {other}"),
+                self.span(),
+            )),
+            None => Err(Error::Runtime(
+                format!(
+                    "bytecode names constant {index}, and the pool holds {}",
+                    chunk.constants.len()
+                ),
                 self.span(),
             )),
         }
@@ -3788,7 +3846,7 @@ impl BytecodeVm {
             }
             StoreTarget::Local(index) => {
                 if let Some(scope) = self.locals.get_mut(index) {
-                    crate::value::note_released_optional(scope.insert(name.to_string(), record));
+                    crate::value::note_released_optional(scope.insert_reusing(name, record));
                 }
             }
             StoreTarget::None => {}
@@ -3801,7 +3859,7 @@ impl BytecodeVm {
         // instruction after the run is not a `STORE`, so it ends the run and
         // keeps the bindings it wrote.
         if opcode != Opcode::Store {
-            self.pending_stores.clear();
+            self.clear_pending_stores();
             self.pending_import_placeholder = None;
         }
         if let Some(action) = self.sra_action(frame) {
@@ -3882,17 +3940,15 @@ impl BytecodeVm {
                 self.advance(frame);
                 Ok(())
             }
-            Opcode::Load => {
-                let name = self.constant_text(instruction.arg)?;
-                self.load_variable(&name, frame, instruction.aux)
-            }
+            Opcode::Load => self.with_constant_text(frame, instruction.arg, |vm, name| {
+                vm.load_variable(name, frame, instruction.aux)
+            }),
             Opcode::Store => self.store(instruction, frame),
-            Opcode::Drop => {
-                let name = self.constant_text(instruction.arg)?;
-                self.drop_binding(&name);
-                self.advance(frame);
+            Opcode::Drop => self.with_constant_text(frame, instruction.arg, |vm, name| {
+                vm.drop_binding(name);
+                vm.advance(frame);
                 Ok(())
-            }
+            }),
             Opcode::DeclareConst => {
                 let name = self.constant_text(instruction.arg)?;
                 let value = self.pop()?;
@@ -5030,41 +5086,54 @@ impl BytecodeVm {
     /// first. Called when a later store in the same run refuses.
     fn rollback_pending_stores(&mut self) {
         while let Some(pending) = self.pending_stores.pop() {
-            match pending.target {
+            let PendingStore {
+                target,
+                name,
+                previous,
+                previous_explicit_nothing,
+            } = pending;
+            match target {
                 StoreTarget::Global => {
-                    match pending.previous {
+                    match previous {
                         Some(value) => {
                             crate::value::note_released_optional(
-                                self.globals.insert(pending.name.clone(), value),
+                                self.globals.insert(name.clone(), value),
                             );
                         }
                         None => {
-                            crate::value::note_released_optional(
-                                self.globals.remove(&pending.name),
-                            );
+                            crate::value::note_released_optional(self.globals.remove(&name));
                         }
                     }
-                    if pending.previous_explicit_nothing {
-                        self.explicit_nothing_bindings.insert(pending.name);
+                    if previous_explicit_nothing {
+                        self.explicit_nothing_bindings.insert(name.clone());
                     } else {
-                        self.explicit_nothing_bindings.remove(&pending.name);
+                        self.explicit_nothing_bindings.remove(&name);
                     }
                 }
                 StoreTarget::Local(index) => {
-                    let Some(scope) = self.locals.get_mut(index) else {
-                        continue;
-                    };
-                    match pending.previous {
-                        Some(value) => {
-                            crate::value::note_released_optional(scope.insert(pending.name, value));
-                        }
-                        None => {
-                            crate::value::note_released_optional(scope.shift_remove(&pending.name));
+                    if let Some(scope) = self.locals.get_mut(index) {
+                        match previous {
+                            Some(value) => {
+                                crate::value::note_released_optional(
+                                    scope.insert_reusing(&name, value),
+                                );
+                            }
+                            None => {
+                                crate::value::note_released_optional(scope.shift_remove(&name));
+                            }
                         }
                     }
                 }
                 StoreTarget::None => {}
             }
+            self.recycle_store_name(name);
+        }
+    }
+
+    /// Keeps a released store name for reuse when the pool still has room.
+    fn recycle_store_name(&mut self, name: String) {
+        if self.recycled_store_names.len() < MAX_RECYCLED_STORE_NAMES {
+            self.recycled_store_names.push(name);
         }
     }
 
@@ -5121,14 +5190,29 @@ impl BytecodeVm {
         if is_import_placeholder {
             self.clear_explicit_nothing(name);
         }
+        let store_name = match self.recycled_store_names.pop() {
+            Some(mut recycled) => {
+                recycled.clear();
+                recycled.push_str(name);
+                recycled
+            }
+            None => name.to_string(),
+        };
         self.pending_stores.push(PendingStore {
             target,
-            name: name.to_string(),
+            name: store_name,
             previous,
             previous_explicit_nothing,
         });
         self.advance(frame);
         Ok(())
+    }
+
+    /// Ends a run of consecutive `STORE`s, keeping the recorded names for reuse.
+    fn clear_pending_stores(&mut self) {
+        while let Some(pending) = self.pending_stores.pop() {
+            self.recycle_store_name(pending.name);
+        }
     }
 
     /// `STORE`, which is either a plain binding or a loop's variable.
@@ -5145,14 +5229,20 @@ impl BytecodeVm {
     /// `for each X in [1, 2]` reads 1 and 2 inside the loop and 1 after it.
     fn store(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
         let ip = self.frames[frame].ip as u32;
-        let name = self.constant_text(instruction.arg)?;
+        self.with_constant_text(frame, instruction.arg, |vm, name| {
+            vm.store_named(frame, ip, name)
+        })
+    }
+
+    /// [`BytecodeVm::store`] with the bound name already borrowed.
+    fn store_named(&mut self, frame: usize, ip: u32, name: &str) -> Result<()> {
         let Some(site) = self.frames[frame]
             .sites
             .iter()
             .find(|site| site.iterator && site.top == ip)
             .copied()
         else {
-            let result = self.store_plain(&name, frame);
+            let result = self.store_plain(name, frame);
             if result.is_err() {
                 self.rollback_pending_stores();
             }
@@ -5161,7 +5251,7 @@ impl BytecodeVm {
 
         // A loop variable is not part of a multiple assignment's run, even if a
         // malformed file placed it next to one.
-        self.pending_stores.clear();
+        self.clear_pending_stores();
         self.pending_import_placeholder = None;
         let index = self.loop_entry(frame, site);
         // The value for this turn is taken before the turn is charged, so a loop
@@ -5202,17 +5292,17 @@ impl BytecodeVm {
                     self.truncate_locals(base + 1);
                     self.clear_local_scope(base);
                     let scope = &mut self.locals[base];
-                    scope.insert(name.clone(), value);
+                    scope.insert_reusing(name, value);
                 }
                 _ => {
                     let base = self.locals.len();
                     self.locals.push(CapturedScope::new());
-                    self.locals[base].insert(name.clone(), value);
+                    self.locals[base].insert_reusing(name, value);
                     self.loops[index].iteration_scope = Some(base);
                 }
             }
         } else {
-            self.bind(frame, &name, value);
+            self.bind(frame, name, value);
         }
         self.advance(frame);
         Ok(())
@@ -5222,11 +5312,11 @@ impl BytecodeVm {
         match self.store_target(frame, name) {
             StoreTarget::Global => {
                 self.note_explicit_global_value(name, &value);
-                self.set_global(name.to_string(), value);
+                self.set_global_str(name, value);
             }
             StoreTarget::Local(index) => {
                 if let Some(scope) = self.locals.get_mut(index) {
-                    crate::value::note_released_optional(scope.insert(name.to_string(), value));
+                    crate::value::note_released_optional(scope.insert_reusing(name, value));
                 }
             }
             StoreTarget::None => {}
@@ -11034,6 +11124,83 @@ end
         assert_eq!(
             parallel.steps, sequential.steps,
             "both bytecode reduce merge paths must charge the same steps through the cancelled item"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scope_reuse_tests {
+    use super::*;
+
+    #[test]
+    fn edge_clearing_local_scope_with_live_weak_cache_handle_detaches_instead() {
+        let mut vm = BytecodeVm::new();
+        let mut scope = CapturedScope::new();
+        scope.insert("secret".to_string(), Value::Number(9.0));
+        let raw = Arc::new(scope);
+        let key = Arc::as_ptr(&raw) as *const () as usize;
+        let expanded = vm.module_runtime_scope(&raw);
+        let index = vm.locals.len();
+        vm.locals.push(expanded);
+        vm.clear_local_scope(index);
+        let (_, weak_expanded) = vm
+            .module_runtime_scopes
+            .get(&key)
+            .expect("the expanded module scope should be cached");
+        assert!(
+            !weak_expanded.is_live(),
+            "clearing a scope named by a cached weak handle must drop its map, not clear it in place"
+        );
+        assert!(
+            !vm.locals[index].contains_key("secret"),
+            "the cleared local slot must hold a fresh empty scope"
+        );
+    }
+
+    #[test]
+    fn edge_rollback_pending_stores_recycles_names_and_bounds_pool() {
+        let mut vm = BytecodeVm::new();
+        vm.locals.push(CapturedScope::new());
+        vm.locals[0].insert("x".to_string(), Value::Number(2.0));
+        vm.pending_stores.push(PendingStore {
+            target: StoreTarget::Local(0),
+            name: "x".to_string(),
+            previous: Some(Value::Number(1.0)),
+            previous_explicit_nothing: false,
+        });
+        vm.pending_stores.push(PendingStore {
+            target: StoreTarget::None,
+            name: "rolled_back".to_string(),
+            previous: None,
+            previous_explicit_nothing: false,
+        });
+        vm.rollback_pending_stores();
+        assert_eq!(
+            vm.locals[0].get("x"),
+            Some(&Value::Number(1.0)),
+            "rollback must restore the previous local binding"
+        );
+        assert_eq!(
+            vm.recycled_store_names,
+            vec!["rolled_back".to_string(), "x".to_string()],
+            "rollback must return each pending store name to the recycled pool"
+        );
+
+        vm.pending_stores.clear();
+        for index in 0..(MAX_RECYCLED_STORE_NAMES + 32) {
+            vm.pending_stores.push(PendingStore {
+                target: StoreTarget::None,
+                name: format!("name{index}"),
+                previous: None,
+                previous_explicit_nothing: false,
+            });
+        }
+        vm.clear_pending_stores();
+        assert!(vm.pending_stores.is_empty());
+        assert_eq!(
+            vm.recycled_store_names.len(),
+            MAX_RECYCLED_STORE_NAMES,
+            "the recycled store-name pool must stay capped"
         );
     }
 }

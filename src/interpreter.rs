@@ -689,6 +689,11 @@ enum ImportUndo {
     },
 }
 
+/// The most cleared scopes kept for reuse. Scopes beyond this cap are released
+/// normally, so a once-deep recursion or a long REPL session cannot pin every
+/// scope allocation it ever nested through.
+const MAX_RECYCLED_SCOPES: usize = 8;
+
 pub struct Vm {
     /// The standard library this VM binds and resolves calls into.
     ///
@@ -705,6 +710,9 @@ pub struct Vm {
     /// innermost scope, and a function value that closed over scopes pushes
     /// them above its caller's frames — see [`Vm::call_user_function`].
     locals: Vec<CapturedScope>,
+    /// Cleared loop-turn and frame scopes kept for reuse, so a non-capturing
+    /// loop or repeated call does not allocate a fresh scope map per turn.
+    recycled_locals: Vec<CapturedScope>,
     /// Expanded module runtime views, keyed by the raw module scope address and
     /// holding weak handles to both the raw scope and the expanded view.
     ///
@@ -1511,6 +1519,7 @@ impl Vm {
             globals,
             constants: HashSet::new(),
             locals: vec![CapturedScope::new()],
+            recycled_locals: Vec::new(),
             module_runtime_scopes: HashMap::new(),
             output: Vec::new(),
             output_bytes: 0,
@@ -2923,7 +2932,11 @@ impl Vm {
     }
 
     fn push_scope(&mut self) {
-        self.locals.push(CapturedScope::new());
+        if let Some(scope) = self.recycled_locals.pop() {
+            self.locals.push(scope);
+        } else {
+            self.locals.push(CapturedScope::new());
+        }
     }
 
     /// Drops the innermost local scope, noting each value it held.
@@ -2934,9 +2947,20 @@ impl Vm {
     /// [`crate::value::note_released_scope`]; otherwise the end-of-run pass
     /// would see no candidate and skip exactly the graph this scope just made
     /// unreachable.
+    ///
+    /// An unshared scope is cleared in place and kept for the next turn or
+    /// frame, which is the common non-capturing loop case. A scope shared with
+    /// a closure snapshot is dropped intact through the release note instead,
+    /// so the closure keeps exactly the bindings it captured.
     fn pop_scope(&mut self) {
-        if let Some(scope) = self.locals.pop() {
-            crate::value::note_released_scope(scope);
+        if let Some(mut scope) = self.locals.pop() {
+            if self.recycled_locals.len() >= MAX_RECYCLED_SCOPES {
+                crate::value::note_released_scope(scope);
+            } else if scope.clear_for_reuse() {
+                self.recycled_locals.push(scope);
+            } else {
+                crate::value::note_released_scope(scope);
+            }
         }
     }
 
@@ -3210,7 +3234,22 @@ impl Vm {
 
     fn set_global(&mut self, name: String, value: Value) {
         self.record_global(&name);
-        crate::value::note_released_optional(self.globals.insert(name, value));
+        if let Some(slot) = self.globals.get_mut(&name) {
+            crate::value::note_released_optional(Some(std::mem::replace(slot, value)));
+        } else {
+            crate::value::note_released_optional(self.globals.insert(name, value));
+        }
+    }
+
+    /// Updates an existing global in place without allocating a new key string,
+    /// which is the hot path of a loop that assigns a top-level name each turn.
+    fn set_global_str(&mut self, name: &str, value: Value) {
+        self.record_global(name);
+        if let Some(slot) = self.globals.get_mut(name) {
+            crate::value::note_released_optional(Some(std::mem::replace(slot, value)));
+        } else {
+            crate::value::note_released_optional(self.globals.insert(name.to_string(), value));
+        }
     }
 
     fn record_module(&mut self, name: &str) {
@@ -3353,7 +3392,7 @@ impl Vm {
     /// its functions capture it and the importing program never reads it.
     fn bind_module_local(&mut self, name: &str, value: Value) {
         if let Some(scope) = self.locals.last_mut() {
-            crate::value::note_released_optional(scope.insert(name.to_string(), value));
+            crate::value::note_released_optional(scope.insert_reusing(name, value));
         }
     }
 
@@ -3413,7 +3452,7 @@ impl Vm {
                 // A local rebind can release the last handle to a cycle just as
                 // a global rebind can, so the displaced value is noted before
                 // it drops.
-                crate::value::note_released_optional(scope.insert(name.to_string(), value));
+                crate::value::note_released_optional(scope.insert_reusing(name, value));
                 return Ok(());
             }
         }
@@ -3429,7 +3468,7 @@ impl Vm {
             if let Some(index) = self.iteration_scope {
                 if index > self.module_scope_base {
                     if let Some(scope) = self.locals.get_mut(index) {
-                        crate::value::note_released_optional(scope.insert(name.to_string(), value));
+                        crate::value::note_released_optional(scope.insert_reusing(name, value));
                         return Ok(());
                     }
                 }
@@ -3450,9 +3489,9 @@ impl Vm {
             // the write is never silently dropped.
             let durable_scope = self.module_scope_base.max(self.frame_scope_base);
             if let Some(scope) = self.locals.get_mut(durable_scope) {
-                crate::value::note_released_optional(scope.insert(name.to_string(), value));
+                crate::value::note_released_optional(scope.insert_reusing(name, value));
             } else if let Some(scope) = self.locals.last_mut() {
-                crate::value::note_released_optional(scope.insert(name.to_string(), value));
+                crate::value::note_released_optional(scope.insert_reusing(name, value));
             }
             return Ok(());
         }
@@ -3469,7 +3508,7 @@ impl Vm {
         if !self.globals.contains_key(name) {
             if let Some(index) = self.iteration_scope {
                 if let Some(scope) = self.locals.get_mut(index) {
-                    crate::value::note_released_optional(scope.insert(name.to_string(), value));
+                    crate::value::note_released_optional(scope.insert_reusing(name, value));
                     return Ok(());
                 }
             }
@@ -3483,7 +3522,7 @@ impl Vm {
             writes.insert(name.to_string());
         }
         self.note_explicit_global_value(name, &value);
-        self.set_global(name.to_string(), value);
+        self.set_global_str(name, value);
         Ok(())
     }
 
@@ -3492,7 +3531,7 @@ impl Vm {
             // A declaration that names something already bound in the scope
             // replaces that binding with `nothing`; note what it displaced so a
             // cycle reachable only through it still marks a candidate.
-            crate::value::note_released_optional(scope.insert(name.to_string(), Value::Nothing()));
+            crate::value::note_released_optional(scope.insert_reusing(name, Value::Nothing()));
         }
     }
 
@@ -8173,6 +8212,47 @@ end
             "a cache miss must prune dead entries instead of retaining them"
         );
         drop(fresh_expanded);
+    }
+
+    #[test]
+    fn edge_popped_module_runtime_scope_with_live_weak_cache_handle_is_not_recycled() {
+        let mut vm = Vm::new();
+        let mut scope = CapturedScope::new();
+        scope.insert("secret".to_string(), Value::Number(9.0));
+        let raw = Arc::new(scope);
+        let key = Arc::as_ptr(&raw) as *const () as usize;
+        let expanded = vm.module_runtime_scope(&raw);
+        vm.locals.push(expanded);
+        vm.pop_scope();
+        let (_, weak_expanded) = vm
+            .module_runtime_scopes
+            .get(&key)
+            .expect("the expanded module scope should be cached");
+        assert!(
+            !weak_expanded.is_live(),
+            "popping a scope named by a cached weak handle must drop its map, not reuse it for a later turn"
+        );
+        assert!(
+            vm.recycled_locals.is_empty(),
+            "a scope with a live weak cache handle must not enter the reuse pool"
+        );
+    }
+
+    #[test]
+    fn edge_recycled_locals_pool_is_bounded() {
+        let mut vm = Vm::new();
+        let depth = MAX_RECYCLED_SCOPES + 32;
+        for _ in 0..depth {
+            vm.push_scope();
+        }
+        for _ in 0..depth {
+            vm.pop_scope();
+        }
+        assert_eq!(
+            vm.recycled_locals.len(),
+            MAX_RECYCLED_SCOPES,
+            "the recycled scope pool must stay capped instead of retaining peak nesting depth"
+        );
     }
 
     #[test]
