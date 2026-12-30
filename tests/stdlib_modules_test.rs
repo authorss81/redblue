@@ -1306,7 +1306,7 @@ path"#,
     let ValueKind::Record(fields) = (declared).kind() else {
         panic!("an object declaration must answer a record");
     };
-    let forged = Value::object("path".to_string(), (**fields).clone());
+    let forged = Value::object("path".to_string(), (*fields).clone());
     let real = answered(r#"path.join("x")"#);
     let same_text = Value::Text("x".to_string());
 

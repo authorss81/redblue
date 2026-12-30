@@ -245,7 +245,7 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
         }
 
         let kind = match (fields.get("type")).kind() {
-            Some(ValueKind::Text(kind)) => parse_kind(kind).ok_or_else(|| {
+            Some(ValueKind::Text(kind)) => parse_kind(&kind).ok_or_else(|| {
                 Error::Runtime(
                     format!(
                         "Flag '--{name}' has unknown type '{kind}'; expected text, number, yes/no or path"
@@ -271,7 +271,7 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
         };
 
         let takes_value = match (fields.get("takes_value")).kind() {
-            Some(ValueKind::YesNo(takes)) => *takes,
+            Some(ValueKind::YesNo(takes)) => takes,
             Some(other) => {
                 return Err(Error::Runtime(
                     format!(
@@ -294,7 +294,7 @@ fn read_declaration(declaration: &Value, span: Span) -> Result<Vec<Flag>> {
         }
 
         let required = match (fields.get("required")).kind() {
-            Some(ValueKind::YesNo(required)) => *required,
+            Some(ValueKind::YesNo(required)) => required,
             Some(other) => {
                 return Err(Error::Runtime(
                     format!(
@@ -439,11 +439,11 @@ fn from_default(name: &str, kind: Kind, value: &Value, span: Span) -> Result<Val
             _ => return Err(default_error(name, kind, value, span)),
         },
         Kind::Number => match (value).kind() {
-            ValueKind::Number(number) => Value::Number(*number),
+            ValueKind::Number(number) => Value::Number(number),
             _ => return Err(default_error(name, kind, value, span)),
         },
         Kind::YesNo => match (value).kind() {
-            ValueKind::YesNo(answer) => Value::YesNo(*answer),
+            ValueKind::YesNo(answer) => Value::YesNo(answer),
             _ => return Err(default_error(name, kind, value, span)),
         },
         Kind::Path => match crate::path::text_of(value) {

@@ -44,7 +44,7 @@ fn matrix_rows(value: &Value) -> Vec<Vec<f64>> {
             items
                 .iter()
                 .map(|item| match item.kind() {
-                    ValueKind::Number(number) => *number,
+                    ValueKind::Number(number) => number,
                     other => panic!("a matrix row item must be a number, got {other:?}"),
                 })
                 .collect()

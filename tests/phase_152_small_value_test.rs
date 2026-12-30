@@ -93,26 +93,19 @@ fn edge_inline_list_identity_is_keyed_on_the_owning_value_kind() {
     // allocation alive, so both handles must report the same identity.
     let first = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
     let shared = first.clone();
-    let ValueKind::List(first_items) = first.kind() else {
-        panic!("Value::list builds a list");
-    };
-    let ValueKind::List(shared_items) = shared.kind() else {
-        panic!("a cloned Value still holds a list");
-    };
     assert_eq!(
-        first_items.identity(first.kind()),
-        shared_items.identity(shared.kind())
+        first.heap_identity(),
+        shared.heap_identity(),
+        "cloning a Value keeps the same owning node"
     );
 
     // A separate value with the same items is a different allocation and must
     // not collide, or cycle detection would skip an unrelated list.
     let other = Value::list(vec![Value::Number(1.0), Value::Number(2.0)]);
-    let ValueKind::List(other_items) = other.kind() else {
-        panic!("Value::list builds a list");
-    };
     assert_ne!(
-        first_items.identity(first.kind()),
-        other_items.identity(other.kind())
+        first.heap_identity(),
+        other.heap_identity(),
+        "two separately built lists must have distinct identities"
     );
 }
 

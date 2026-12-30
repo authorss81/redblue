@@ -28,7 +28,7 @@ const MAX_LARGEST_BINDINGS: usize = 10;
 /// for a value a program built a million levels deep instead of overflowing
 /// before it can print a single byte count.
 enum Pending<'a> {
-    Value(&'a ValueKind),
+    Value(&'a Value),
     Fields(&'a Shared<crate::value::Fields>),
     Statement(&'a Stmt),
     Expression(&'a Expr),
@@ -44,74 +44,72 @@ enum Pending<'a> {
 /// stack instead.
 pub fn value_bytes(value: &Value) -> usize {
     let mut seen = HashSet::new();
-    let mut pending = vec![Pending::Value(value.kind())];
+    let mut pending = vec![Pending::Value(value)];
     let mut bytes = 0;
 
     while let Some(item) = pending.pop() {
         match item {
-            Pending::Value(ValueKind::Nothing | ValueKind::Number(_) | ValueKind::YesNo(_)) => {}
-            Pending::Value(ValueKind::Date(_)) => {
-                bytes += std::mem::size_of::<chrono::NaiveDateTime>()
-            }
-            Pending::Value(ValueKind::Duration(_)) => {
-                bytes += std::mem::size_of::<chrono::TimeDelta>()
-            }
-            Pending::Value(ValueKind::Decimal(_)) => {
-                bytes += std::mem::size_of::<crate::decimal::Decimal>()
-            }
-            Pending::Value(ValueKind::BigInt(bigint)) => {
-                bytes += std::mem::size_of::<crate::bigint::BigInt>() + bigint.to_string().len()
-            }
-            Pending::Value(ValueKind::Text(text)) => bytes += text.len(),
-            Pending::Value(ValueKind::Builtin(name)) => bytes += name.len(),
-            Pending::Value(kind @ ValueKind::List(items)) => {
-                let address = items.identity(kind);
-                if seen.insert(address) {
-                    pending.extend(items.iter().map(|value| Pending::Value(value.kind())));
+            Pending::Value(value) => match value.kind_ref() {
+                None | Some(ValueKind::Nothing | ValueKind::Number(_) | ValueKind::YesNo(_)) => {}
+                Some(ValueKind::Date(_)) => bytes += std::mem::size_of::<chrono::NaiveDateTime>(),
+                Some(ValueKind::Duration(_)) => bytes += std::mem::size_of::<chrono::TimeDelta>(),
+                Some(ValueKind::Decimal(_)) => {
+                    bytes += std::mem::size_of::<crate::decimal::Decimal>()
                 }
-            }
-            Pending::Value(ValueKind::Record(fields)) => pending.push(Pending::Fields(fields)),
-            Pending::Value(ValueKind::Object(object)) => {
-                bytes += object.name.len();
-                pending.push(Pending::Fields(&object.fields));
-            }
-            Pending::Value(ValueKind::Function(function)) => {
-                bytes +=
-                    function.name.len() + function.params.iter().map(String::len).sum::<usize>();
-                match &function.body {
-                    FunctionBody::Statements(body) => {
-                        let address = std::sync::Arc::as_ptr(body) as *const () as usize;
-                        if seen.insert(address) {
-                            pending.extend(body.iter().map(Pending::Statement));
-                        }
-                    }
-                    FunctionBody::Block { chunk, path } => {
-                        bytes += path.len() * std::mem::size_of::<u32>();
-                        let address = std::sync::Arc::as_ptr(chunk) as *const () as usize;
-                        if seen.insert(address) {
-                            bytes += chunk.encode().len();
-                        }
-                    }
+                Some(ValueKind::BigInt(bigint)) => {
+                    bytes += std::mem::size_of::<crate::bigint::BigInt>() + bigint.to_string().len()
                 }
-                let address = std::sync::Arc::as_ptr(&function.captured) as *const () as usize;
-                if seen.insert(address) {
-                    for scope in function.captured.iter() {
-                        for (name, value) in scope.iter() {
-                            bytes += name.len();
-                            pending.push(Pending::Value(value.kind()));
-                        }
-                    }
-                }
-                if let Some(scope) = function.module_scope() {
-                    let address = std::sync::Arc::as_ptr(scope) as *const () as usize;
+                Some(ValueKind::Text(text)) => bytes += text.len(),
+                Some(ValueKind::Builtin(name)) => bytes += name.len(),
+                Some(kind @ ValueKind::List(items)) => {
+                    let address = items.identity(kind);
                     if seen.insert(address) {
-                        for (name, value) in scope.iter() {
-                            bytes += name.len();
-                            pending.push(Pending::Value(value.kind()));
+                        pending.extend(items.iter().map(Pending::Value));
+                    }
+                }
+                Some(ValueKind::Record(fields)) => pending.push(Pending::Fields(fields)),
+                Some(ValueKind::Object(object)) => {
+                    bytes += object.name.len();
+                    pending.push(Pending::Fields(&object.fields));
+                }
+                Some(ValueKind::Function(function)) => {
+                    bytes += function.name.len()
+                        + function.params.iter().map(String::len).sum::<usize>();
+                    match &function.body {
+                        FunctionBody::Statements(body) => {
+                            let address = std::sync::Arc::as_ptr(body) as *const () as usize;
+                            if seen.insert(address) {
+                                pending.extend(body.iter().map(Pending::Statement));
+                            }
+                        }
+                        FunctionBody::Block { chunk, path } => {
+                            bytes += path.len() * std::mem::size_of::<u32>();
+                            let address = std::sync::Arc::as_ptr(chunk) as *const () as usize;
+                            if seen.insert(address) {
+                                bytes += chunk.encode().len();
+                            }
+                        }
+                    }
+                    let address = std::sync::Arc::as_ptr(&function.captured) as *const () as usize;
+                    if seen.insert(address) {
+                        for scope in function.captured.iter() {
+                            for (name, value) in scope.iter() {
+                                bytes += name.len();
+                                pending.push(Pending::Value(value));
+                            }
+                        }
+                    }
+                    if let Some(scope) = function.module_scope() {
+                        let address = std::sync::Arc::as_ptr(scope) as *const () as usize;
+                        if seen.insert(address) {
+                            for (name, value) in scope.iter() {
+                                bytes += name.len();
+                                pending.push(Pending::Value(value));
+                            }
                         }
                     }
                 }
-            }
+            },
             Pending::Statement(statement) => {
                 bytes += std::mem::size_of::<Stmt>();
                 match &statement.statement {
@@ -358,7 +356,7 @@ pub fn value_bytes(value: &Value) -> usize {
                 if seen.insert(address) {
                     for (name, value) in fields.iter() {
                         bytes += name.len();
-                        pending.push(Pending::Value(value.kind()));
+                        pending.push(Pending::Value(value));
                     }
                 }
             }
@@ -612,9 +610,9 @@ mod tests {
     }
 
     fn insert_raw_field(record: &Value, name: &str, value: Value) {
-        let fields = match record.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected record, got {other:?}"),
+        let fields = match record.kind_ref() {
+            Some(ValueKind::Record(fields)) => fields,
+            _ => panic!("expected record, got {:?}", record.kind()),
         };
         let pointer = crate::value::Shared::as_ptr(fields) as *mut crate::value::Fields;
         // SAFETY: the test is the only thread touching the record and the map

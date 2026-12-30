@@ -216,14 +216,14 @@ fn text_argument<'a>(
     span: Span,
 ) -> Result<&'a str> {
     match args.get(index) {
-        Some(value) => match value.kind() {
-            ValueKind::Text(text) => Ok(text),
-            other => Err(runtime(
+        Some(value) => match value.kind_ref() {
+            Some(ValueKind::Text(text)) => Ok(text.as_str()),
+            _ => Err(runtime(
                 span,
                 format!(
                     "{call} requires {what} as text at argument {}, not a {}",
                     index + 1,
-                    other.type_name()
+                    value.type_name()
                 ),
             )),
         },
@@ -249,7 +249,7 @@ fn whole_number_argument(
         )
     })?;
     let number = match value.kind() {
-        ValueKind::Number(number) => *number,
+        ValueKind::Number(number) => number,
         other => {
             return Err(runtime(
                 span,
@@ -351,14 +351,14 @@ fn list_argument<'a>(
     span: Span,
 ) -> Result<&'a [Value]> {
     match args.get(index) {
-        Some(value) => match value.kind() {
-            ValueKind::List(items) => Ok(items.as_slice()),
-            other => Err(runtime(
+        Some(value) => match value.kind_ref() {
+            Some(ValueKind::List(items)) => Ok(items.as_slice()),
+            _ => Err(runtime(
                 span,
                 format!(
                     "{call} requires {what} as a list at argument {}, not a {}",
                     index + 1,
-                    other.type_name()
+                    value.type_name()
                 ),
             )),
         },
@@ -373,12 +373,9 @@ fn list_argument<'a>(
 fn rgba_byte(call: &str, value: &Value, position: usize, list: &str, span: Span) -> Result<u8> {
     match value.kind() {
         ValueKind::Number(number)
-            if number.is_finite()
-                && number.fract() == 0.0
-                && *number >= 0.0
-                && *number <= 255.0 =>
+            if number.is_finite() && number.fract() == 0.0 && (0.0..=255.0).contains(&number) =>
         {
-            Ok(*number as u8)
+            Ok(number as u8)
         }
         other => Err(runtime(
             span,
@@ -412,8 +409,8 @@ fn handle_index(registry: &Registry, call: &str, handle: &Value, span: Span) -> 
         }
     }
     let id = match fields.get(ID_FIELD).map(Value::kind) {
-        Some(ValueKind::Number(id)) if id.is_finite() && id.fract() == 0.0 && *id >= 0.0 => {
-            *id as u64
+        Some(ValueKind::Number(id)) if id.is_finite() && id.fract() == 0.0 && id >= 0.0 => {
+            id as u64
         }
         _ => {
             return Err(runtime(
@@ -663,11 +660,11 @@ fn pointer_coordinate(call: &str, fields: &Fields, name: &str, span: Span) -> Re
             ),
         ));
     }
-    Ok(Value::Number(*number))
+    Ok(Value::Number(number))
 }
 
 fn normalize_event(call: &str, event: &Value, span: Span) -> Result<NormalizedEvent> {
-    let ValueKind::Record(fields) = event.kind() else {
+    let Some(ValueKind::Record(fields)) = event.kind_ref() else {
         return Err(runtime(
             span,
             format!(
@@ -676,7 +673,7 @@ fn normalize_event(call: &str, event: &Value, span: Span) -> Result<NormalizedEv
             ),
         ));
     };
-    let kind = match fields.get("kind").map(Value::kind) {
+    let kind = match fields.get("kind").and_then(Value::kind_ref) {
         Some(ValueKind::Text(kind)) => kind.as_str(),
         Some(other) => {
             return Err(runtime(
@@ -700,7 +697,7 @@ fn normalize_event(call: &str, event: &Value, span: Span) -> Result<NormalizedEv
 
     match kind {
         "key_down" | "key_up" => {
-            let key = match fields.get("key").map(Value::kind) {
+            let key = match fields.get("key").and_then(Value::kind_ref) {
                 Some(ValueKind::Text(key)) => key.as_str(),
                 Some(other) => {
                     return Err(runtime(
@@ -746,7 +743,7 @@ fn normalize_event(call: &str, event: &Value, span: Span) -> Result<NormalizedEv
             normalized.insert("x".to_string(), x);
             normalized.insert("y".to_string(), y);
             if kind != "pointer_move" {
-                let button = match fields.get("button").map(Value::kind) {
+                let button = match fields.get("button").and_then(Value::kind_ref) {
                     Some(ValueKind::Text(button)) => button.as_str(),
                     Some(other) => {
                         return Err(runtime(
@@ -832,19 +829,19 @@ fn field_dimension(call: &str, fields: &Fields, name: &str, span: Span) -> Resul
             format!("{call}: resize field `{name}` must be a whole number"),
         ));
     }
-    if *number < 1.0 {
+    if number < 1.0 {
         return Err(runtime(
             span,
             format!("{call}: resize field `{name}` must be at least 1"),
         ));
     }
-    if *number > MAX_DIMENSION as f64 {
+    if number > MAX_DIMENSION as f64 {
         return Err(runtime(
             span,
             format!("{call}: resize field `{name}` must be no greater than {MAX_DIMENSION}"),
         ));
     }
-    Ok(*number as usize)
+    Ok(number as usize)
 }
 
 /// `window.push_event(handle, event)` — queues one input event on a window.

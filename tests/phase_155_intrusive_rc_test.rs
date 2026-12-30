@@ -159,8 +159,77 @@ fn edge_records_and_lists_report_distinct_type_ids() {
         panic!("expected a list");
     };
 
+    // `kind()` returns an owned snapshot that holds its own handle to the
+    // record storage; dropping the value leaves just that single snapshot
+    // owner, so the allocation's header must report one owner.
+    drop(record);
     assert_eq!(fields.header().type_id(), TYPE_RECORD);
     assert_eq!(fields.header().ref_count(), 1);
+}
+
+#[test]
+fn edge_kind_snapshot_owns_one_container_handle_until_dropped() {
+    let record = Value::record(Fields::new());
+    let ValueKind::Record(fields) = record.kind() else {
+        panic!("expected a record");
+    };
+
+    assert_eq!(fields.header().type_id(), TYPE_RECORD);
+    assert_eq!(
+        fields.header().ref_count(),
+        2,
+        "the value and its kind snapshot are two handles"
+    );
+    drop(record);
+    assert_eq!(
+        fields.header().ref_count(),
+        1,
+        "dropping the value leaves the snapshot as the sole owner"
+    );
+    drop(fields);
+}
+
+#[test]
+fn edge_multiple_kind_snapshots_count_each_owner_exactly() {
+    let record = Value::record(Fields::new());
+    let first = record.kind();
+    let second = record.kind();
+
+    let ValueKind::Record(first_fields) = first else {
+        panic!("expected a record");
+    };
+    let ValueKind::Record(second_fields) = second else {
+        panic!("expected a record");
+    };
+
+    assert_eq!(first_fields.header().ref_count(), 3);
+    drop(record);
+    assert_eq!(first_fields.header().ref_count(), 2);
+    drop(second_fields);
+    assert_eq!(first_fields.header().ref_count(), 1);
+    drop(first_fields);
+}
+
+#[test]
+fn failure_shared_record_refuses_mutation_while_kind_snapshot_lives() {
+    let mut shared = Shared::new_typed(Fields::new(), TYPE_RECORD);
+    let snapshot = shared.clone();
+
+    let refused = Shared::try_get_mut(&mut shared);
+    assert!(
+        refused.is_err(),
+        "a live snapshot owner must prevent unique mutable access"
+    );
+    assert!(
+        refused.unwrap_err().to_string().contains("shared"),
+        "the error names the shared-ownership reason"
+    );
+
+    drop(snapshot);
+    assert!(
+        Shared::try_get_mut(&mut shared).is_ok(),
+        "releasing the snapshot restores unique access"
+    );
 }
 
 #[test]

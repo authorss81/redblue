@@ -461,24 +461,24 @@ fn edge_namedtuple_refuses_mismatched_names_values_and_duplicates() {
 /// depth logarithmic, which is asserted on the value's shape rather than on a
 /// wall-clock measurement.
 fn value_depth(root: &Value) -> usize {
-    let mut pending = vec![(root, 1usize)];
+    let mut pending = vec![(root.clone(), 1usize)];
     let mut deepest = 0;
     while let Some((value, depth)) = pending.pop() {
         deepest = deepest.max(depth);
-        match (value).kind() {
+        match value.kind() {
             ValueKind::List(items) => {
                 for item in items.iter() {
-                    pending.push((item, depth + 1));
+                    pending.push((item.clone(), depth + 1));
                 }
             }
             ValueKind::Record(fields) => {
                 for field in fields.values() {
-                    pending.push((field, depth + 1));
+                    pending.push((field.clone(), depth + 1));
                 }
             }
             ValueKind::Object(object) => {
                 for field in object.fields.values() {
-                    pending.push((field, depth + 1));
+                    pending.push((field.clone(), depth + 1));
                 }
             }
             _ => {}
@@ -605,13 +605,15 @@ fn forged_deque_at_cap() -> Value {
 /// One field of a record value.
 #[track_caller]
 fn record_field<'a>(value: &'a Value, name: &str) -> &'a Value {
-    let fields = match (value).kind() {
+    let fields = match value.kind() {
         ValueKind::Record(fields) => fields,
-        ValueKind::Object(object) => &object.fields,
+        ValueKind::Object(object) => object.fields,
         other => panic!("expected a record or object, got {other:?}"),
     };
-    fields
-        .get(name)
+    // The shared handle points into storage that `value` keeps alive while the
+    // returned borrow is used; tests do not mutate the record in that window.
+    let map: &redblue::Fields = unsafe { &*Shared::as_ptr(&fields) };
+    map.get(name)
         .unwrap_or_else(|| panic!("value has no field '{name}': {value:?}"))
 }
 
@@ -626,21 +628,21 @@ fn deque_node_ids(deque: &Value) -> Vec<usize> {
 /// The identity of every tree node in a deque stack.
 #[track_caller]
 fn stack_node_ids(stack: &Value) -> Vec<usize> {
-    let ValueKind::List(trees) = (stack).kind() else {
+    let ValueKind::List(trees) = stack.kind() else {
         panic!("a stack is a list of trees, got {stack:?}");
     };
     let mut ids = Vec::new();
-    let mut pending = trees.iter().collect::<Vec<_>>();
+    let mut pending = trees.iter().cloned().collect::<Vec<_>>();
     while let Some(node) = pending.pop() {
-        let ValueKind::Record(fields) = (node).kind() else {
+        let ValueKind::Record(fields) = node.kind() else {
             panic!("a stack tree node is a record, got {node:?}");
         };
-        ids.push(Shared::as_ptr(fields) as usize);
+        ids.push(Shared::as_ptr(&fields) as usize);
         if let Some(left) = fields.get("left") {
-            pending.push(left);
+            pending.push(left.clone());
         }
         if let Some(right) = fields.get("right") {
-            pending.push(right);
+            pending.push(right.clone());
         }
     }
     ids
@@ -810,14 +812,16 @@ fn edge_a_deque_beats_a_list_work_queue_at_the_front() {
             .collect(),
     );
     let skipped = builtin_value("skip", &[list.clone(), Value::Number(1.0)]);
-    let ValueKind::List(original) = list.kind() else {
+    let list_kind = list.kind();
+    let ValueKind::List(original) = &list_kind else {
         unreachable!("Value::list builds a list")
     };
-    let ValueKind::List(new_storage) = skipped.kind() else {
+    let skipped_kind = skipped.kind();
+    let ValueKind::List(new_storage) = &skipped_kind else {
         panic!("skip must answer a list, got {skipped:?}");
     };
     assert!(
-        original.identity(list.kind()) != new_storage.identity(skipped.kind()),
+        original.identity(&list_kind) != new_storage.identity(&skipped_kind),
         "skip(xs, 1) must build a new list over the remaining items, which is \
          the copy the deque's shared tree nodes avoid"
     );
@@ -1045,7 +1049,7 @@ fn edge_an_object_named_deque_still_needs_the_kind_marker() {
         let ValueKind::Record(fields) = (fields).kind() else {
             panic!("named_record builds a record")
         };
-        let forged = Value::object("deque".to_string(), (**fields).clone());
+        let forged = Value::object("deque".to_string(), (*fields).clone());
         let error = redblue::stdlib::builtin(Span::new(1, 1), "collections_pop_left", &[forged])
             .expect_err("an object named deque must still carry the kind marker");
         assert!(

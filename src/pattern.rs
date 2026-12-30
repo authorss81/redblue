@@ -34,7 +34,7 @@ pub fn match_pattern(
             // Bit-for-bit equality would refuse a `-0` a program wrote as `0`,
             // and `NaN` is never a value a pattern can name. Numbers are the
             // language's `f64`, so this is the same equality `is` uses.
-            ValueKind::Number(found) => *found == *expected,
+            ValueKind::Number(found) => found == *expected,
             _ => false,
         },
         Pattern::Text(expected) => match value.kind() {
@@ -42,7 +42,7 @@ pub fn match_pattern(
             _ => false,
         },
         Pattern::YesNo(expected) => match value.kind() {
-            ValueKind::YesNo(found) => found == expected,
+            ValueKind::YesNo(found) => found == *expected,
             _ => false,
         },
         Pattern::Nothing => matches!(value.kind(), ValueKind::Nothing),

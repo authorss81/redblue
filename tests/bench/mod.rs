@@ -75,7 +75,7 @@ pub enum Expected {
 impl Expected {
     fn matches(&self, value: &Value) -> bool {
         match (self, value.kind()) {
-            (Expected::Number(want), ValueKind::Number(got)) => want == got,
+            (Expected::Number(want), ValueKind::Number(got)) => *want == got,
             (Expected::Text(want), ValueKind::Text(got)) => want.as_str() == got.as_str(),
             _ => false,
         }
