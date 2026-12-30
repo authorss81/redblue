@@ -75,6 +75,58 @@ fn assert_both_yield(source: &str, expected: &str) {
     assert_eq!(bytecode.to_string(), expected, "\nprogram:\n{source}");
 }
 
+/// [`assert_both_yield`] through the parser alone, for programs whose runtime
+/// reachability is what the test pins rather than the analyzer's view.
+#[track_caller]
+fn assert_both_yield_parsed(source: &str, expected: &str) {
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    let (_vm, tree) = redblue::run_isolated(&ast);
+    let tree = tree.unwrap_or_else(|error| panic!("tree-walker failed with {error:?}\n{source}"));
+    assert_eq!(
+        tree.to_string(),
+        expected,
+        "tree-walker\nprogram:\n{source}"
+    );
+
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    vm.set_echo(false);
+    let bytecode = vm
+        .run(&chunk)
+        .unwrap_or_else(|error| panic!("bytecode failed with {error:?}\n{source}"));
+    assert_eq!(
+        bytecode.to_string(),
+        expected,
+        "bytecode VM\nprogram:\n{source}"
+    );
+}
+
+/// Runs `source` through both engines and asserts each reports an error
+/// containing `expected`.
+#[track_caller]
+fn assert_both_error_containing(source: &str, expected: &str) {
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    let (_vm, tree) = redblue::run_isolated(&ast);
+    let tree = tree.expect_err("the tree-walker should have failed");
+    assert!(
+        tree.to_string().contains(expected),
+        "tree-walker error {tree:?} should contain {expected:?}\n{source}"
+    );
+
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    vm.set_echo(false);
+    let bytecode = vm
+        .run(&chunk)
+        .expect_err("the bytecode VM should have failed");
+    assert!(
+        bytecode.to_string().contains(expected),
+        "bytecode error {bytecode:?} should contain {expected:?}\n{source}"
+    );
+}
+
 /// A caller's own bindings must not leak into a closure's body.
 ///
 /// This is the case that pins the order of the scope stack: `x` is live in the
@@ -797,10 +849,9 @@ fn edge_a_loop_variable_is_not_visible_after_the_loop() {
     );
 }
 
-/// A name first assigned inside a loop body is not the loop's variable. Both
-/// engines write it where it already lives — the enclosing or global scope —
-/// so a closure over it reads the last write rather than a per-turn copy. The
-/// per-turn scope holds only the variable the loop statement binds.
+/// A name first assigned inside a loop body belongs to that turn, so a closure
+/// declared in the turn captures that turn's binding rather than the value
+/// written later outside the loop. Both engines agree on the per-turn result.
 #[test]
 fn edge_a_body_local_set_is_read_live_by_both_engines() {
     assert_both_yield(
@@ -815,7 +866,717 @@ fn edge_a_body_local_set_is_read_live_by_both_engines() {
         set body_only to 99
         give back f()
         ",
-        "99",
+        "1",
+    );
+}
+
+/// The reproduction from the finding: a body-local `set` in a `for each` loop
+/// gets its own binding for each turn, so every closure captures its own value.
+#[test]
+fn edge_body_local_for_each_closures_capture_each_turn() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [0, 1, 2]
+            set x to i * 10
+            set fs to push(fs, to () give back x end)
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[0, 10, 20]",
+    );
+}
+
+/// The same per-turn capture applies to `for ... from` turns.
+#[test]
+fn edge_body_local_for_range_closures_capture_each_turn() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i from 1 to 3
+            set x to i * 10
+            set fs to push(fs, to () give back x end)
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[10, 20, 30]",
+    );
+}
+
+/// A body-local name is gone when the loop leaves: reading it afterwards is an
+/// `Unknown variable` error on both engines.
+#[test]
+fn edge_body_local_set_is_not_visible_after_the_loop() {
+    let source = "
+        for each i in [1, 2]
+            set body_only to i
+        end
+        give back body_only
+    ";
+    let tree_walker = eval_err(source);
+    assert!(
+        tree_walker
+            .to_string()
+            .contains("Unknown variable 'body_only'"),
+        "tree-walker: {tree_walker}"
+    );
+    let bytecode = eval_bytecode(source).expect_err("the bytecode VM should not know 'body_only'");
+    assert!(
+        bytecode
+            .to_string()
+            .contains("Unknown variable 'body_only'"),
+        "bytecode: {bytecode}"
+    );
+}
+
+/// A name already bound before the loop is still that outer binding: assigning
+/// it inside the body updates it, and the final value is read after the loop.
+#[test]
+fn edge_body_local_set_updates_an_enclosing_binding() {
+    assert_both_yield(
+        "
+        set total to 0
+        for each i in [1, 2, 3]
+            set total to total + i
+        end
+        give back total
+        ",
+        "6",
+    );
+}
+
+/// An empty iterable runs no turn at all, so its body-local name is never born.
+#[test]
+fn edge_body_local_empty_iterable_runs_no_turn() {
+    assert_both_yield(
+        "
+        set seen to []
+        for each i in []
+            set body_only to i
+            set seen to push(seen, body_only)
+        end
+        give back seen
+        ",
+        "[]",
+    );
+}
+
+/// One turn still gets its own body-local binding that its closure captures.
+#[test]
+fn edge_body_local_singleton_turn_captures_its_closure() {
+    assert_both_yield(
+        "
+        set f to nothing
+        for each i in [42]
+            set x to i + 1
+            set f to to () give back x end
+        end
+        give back f()
+        ",
+        "43",
+    );
+}
+
+/// `skip` and `break` end their turns cleanly: each closure keeps the body-local
+/// value of the turn that declared it.
+#[test]
+fn edge_body_local_skip_and_break_turns_capture_their_own_value() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [1, 2, 3, 4]
+            set x to i * 10
+            set fs to push(fs, to () give back x end)
+            if i is 2 then skip end
+            if i is 3 then break end
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[10, 20, 30]",
+    );
+}
+
+/// A nested loop gives each inner turn its own binding while the outer turn's
+/// body-local binding stays visible to the closures the inner turns declare.
+#[test]
+fn edge_body_local_nested_loops_capture_their_own_turns() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [1, 2]
+            set x to i * 10
+            for each j in [1, 2]
+                set y to x + j
+                set fs to push(fs, to () give back y end)
+            end
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[11, 12, 21, 22]",
+    );
+}
+
+/// A closure over a turn-local body name reads and assigns its own captured copy,
+/// so a call never changes another call's or another turn's binding.
+#[test]
+fn edge_body_local_closure_reads_and_assigns_its_turn_copy() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [1, 2]
+            set counter to i * 10
+            set fs to push(fs, to (step)
+                set counter to counter + step
+                give back counter
+            end)
+        end
+        set first to fs[0]
+        set second to fs[1]
+        give back [first(1), first(1), second(5), second(5)]
+        ",
+        "[11, 11, 25, 25]",
+    );
+}
+
+/// A `while` written inside a `for each` does not open its own turn scope, so
+/// its body-local `set` lands in the enclosing sequence turn and a closure
+/// declared after the `while` sees that turn's last written value.
+#[test]
+fn edge_body_local_while_inside_for_each_closures_share_the_turn_scope() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [1, 2]
+            set n to 0
+            while n < 2
+                set scratch to i * 10 + n
+                set n to n + 1
+            end
+            set fs to push(fs, to () give back scratch end)
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[11, 21]",
+    );
+}
+
+/// A `repeat ... times` written inside a `for each` does not open its own turn
+/// scope: its body-local `set` shares the enclosing sequence turn, so a closure
+/// declared after the `repeat` reads that turn's value on both engines.
+#[test]
+fn edge_body_local_repeat_times_inside_for_each_shares_turn_scope() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [1, 2]
+            set n to 0
+            repeat 2 times
+                set scratch to i * 10 + n
+                set n to n + 1
+            end
+            set fs to push(fs, to () give back scratch end)
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[11, 21]",
+    );
+}
+
+/// A `repeat ... until` written inside a `for each` shares the enclosing turn
+/// scope exactly as `repeat ... times` and `while` do, on both engines.
+#[test]
+fn edge_body_local_repeat_until_inside_for_each_shares_turn_scope() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [1, 2]
+            set n to 0
+            repeat
+                set scratch to i * 10 + n
+                set n to n + 1
+            until n is 2
+            set fs to push(fs, to () give back scratch end)
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[11, 21]",
+    );
+}
+
+/// With no enclosing sequence loop, a `repeat` body-local `set` belongs to the
+/// enclosing scope (a global at top level), so it stays visible after the loop.
+#[test]
+fn edge_body_local_top_level_repeat_keeps_body_local_in_enclosing_scope() {
+    assert_both_yield(
+        "
+        set total to 0
+        repeat 2 times
+            set last to total + 1
+            set total to total + 1
+        end
+        set after_times to last
+        repeat
+            set until_last to after_times * 10
+            set total to total + 1
+        until total is 3
+        give back [after_times, until_last, total]
+        ",
+        "[2, 20, 3]",
+    );
+}
+
+/// A `repeat` body-local name inside a `for each` belongs to that turn, not to
+/// the program: reading it after the outer loop is an `Unknown variable` error
+/// on both engines.
+#[test]
+fn edge_body_local_repeat_inside_for_each_is_gone_after_outer_loop() {
+    for source in [
+        "
+        for each i in [1]
+            repeat 1 times
+                set repeat_times_only to i
+            end
+        end
+        give back repeat_times_only
+        ",
+        "
+        for each i in [1]
+            repeat
+                set repeat_until_only to i
+            until yes is yes
+        end
+        give back repeat_until_only
+        ",
+    ] {
+        let name = if source.contains("repeat_times_only") {
+            "repeat_times_only"
+        } else {
+            "repeat_until_only"
+        };
+        assert_both_error_containing(source, &format!("Unknown variable '{name}'"));
+    }
+}
+
+/// A `try`/`catch`/`finally` written inside a `for each` runs in child frames
+/// but is lexically inside the turn, so names first bound by `set` in its
+/// handler bodies join the enclosing turn scope on both engines.
+#[test]
+fn edge_body_local_try_catch_finally_inside_for_each_shares_turn_scope() {
+    assert_both_yield(
+        "
+        set fs to []
+        for each i in [1, 2]
+            set caught to 0
+            try
+                set bad to 1 + \"one\"
+            catch error
+                set from_catch to i * 10
+                set caught to from_catch
+            finally
+                set from_finally to i * 10 + 1
+            end
+            set after to caught + from_finally
+            set fs to push(fs, to () give back [caught, from_finally, after] end)
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[[10, 11, 21], [20, 21, 41]]",
+    );
+}
+
+/// Handler-body locals belong to the turn, not the program: reading a name
+/// first set in `catch` or `finally` after the outer loop is an
+/// `Unknown variable` error on both engines.
+#[test]
+fn edge_body_local_try_handler_name_is_gone_after_outer_loop() {
+    for source in [
+        "
+        for each i in [1]
+            try
+                set bad to 1 + \"one\"
+            catch error
+                set catch_only to i
+            end
+        end
+        give back catch_only
+        ",
+        "
+        for each i in [1]
+            try
+                set bad to 1 + \"one\"
+            catch error
+                set caught to i
+            finally
+                set finally_only to i + 1
+            end
+        end
+        give back finally_only
+        ",
+    ] {
+        let name = if source.contains("catch_only") {
+            "catch_only"
+        } else {
+            "finally_only"
+        };
+        assert_both_error_containing(source, &format!("Unknown variable '{name}'"));
+    }
+}
+
+/// A function call is not lexically inside the caller's loop: the callee's
+/// `set` must not land in the caller's turn scope, and the caller's turn scope
+/// must be restored after the call so names set afterwards still capture per
+/// turn. The callee's new name keeps normal function semantics (a global) and
+/// is read live by the caller's closure, not captured into the turn.
+#[test]
+fn edge_body_local_function_call_inside_for_each_clears_and_restores_turn_scope() {
+    assert_both_yield(
+        "
+        to make_inner()
+            set inner to 7
+            give back inner
+        end
+        set fs to []
+        for each i in [1, 2]
+            set turn_copy to i * 10
+            set got to make_inner()
+            set after to i * 100
+            set fs to push(fs, to () give back [got, turn_copy, after, inner] end)
+        end
+        set inner to 99
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[[7, 10, 100, 99], [7, 20, 200, 99]]",
+    );
+}
+
+/// A `for each` written inside a `while` still opens its own per-turn scope, so
+/// each inner turn captures its own body-local binding.
+#[test]
+fn edge_body_local_for_each_inside_while_captures_each_turn() {
+    assert_both_yield(
+        "
+        set fs to []
+        set n to 0
+        while n < 2
+            for each i in [1, 2]
+                set x to n * 10 + i
+                set fs to push(fs, to () give back x end)
+            end
+            set n to n + 1
+        end
+        set out to []
+        for each f in fs
+            set out to push(out, f())
+        end
+        give back out
+        ",
+        "[1, 2, 11, 12]",
+    );
+}
+
+/// A declared module's body inside a loop keeps its own module boundary: a
+/// body-local `set` does not land in the enclosing loop turn scope, and the
+/// module's exported function still reads its own hidden binding.
+#[test]
+fn edge_body_local_module_declared_inside_a_loop_keeps_its_boundary() {
+    assert_both_yield_parsed(
+        "
+        set out to []
+        for each i in [1, 2]
+            module Reader
+                set hidden to i * 10
+                to read_hidden()
+                    give back hidden
+                end
+                export read_hidden
+            end
+            set leaked to \"no\"
+            try
+                set probe to hidden
+                set leaked to \"yes\"
+            catch error
+                set leaked to \"no\"
+            end
+            set out to push(out, [Reader.read_hidden(), leaked])
+            break
+        end
+        give back out
+        ",
+        "[[10, no]]",
+    );
+}
+
+/// A `for each` loop inside a declared module's body gives each turn its own
+/// body-local binding; the exported function called through an `import` reads
+/// each turn's captured value and the body-local name never leaks to globals.
+#[test]
+fn edge_body_local_loop_in_a_declared_module_stays_per_turn() {
+    let source = "
+        module Counter
+            set fs to []
+            for each i in [1, 2, 3]
+                set x to i * 10
+                set fs to push(fs, to () give back x end)
+            end
+            to values()
+                set out to []
+                for each f in fs
+                    set out to push(out, f())
+                end
+                give back out
+            end
+            export values
+        end
+        import Counter
+        Counter.values()
+    ";
+    assert_both_yield_parsed(source, "[10, 20, 30]");
+    assert_both_error_containing(
+        "
+        module Counter
+            set fs to []
+            for each i in [1, 2, 3]
+                set x to i * 10
+                set fs to push(fs, to () give back x end)
+            end
+            to values()
+                set out to []
+                for each f in fs
+                    set out to push(out, f())
+                end
+                give back out
+            end
+            export values
+        end
+        import Counter
+        set values_seen to Counter.values()
+        give back x
+        ",
+        "Unknown variable 'x'",
+    );
+}
+
+/// A file module imported from its own directory gives each `for each` turn in
+/// its exported function a fresh body-local binding. The importer calls the
+/// closures the module returns, and the body-local name never leaks into the
+/// importing program's globals.
+#[test]
+fn edge_body_local_loop_in_an_imported_module_file_captures_each_turn() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp/closure-capture-test")
+        .join("body-local-module-file");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("modules")).expect("modules dir should be creatable");
+    fs::write(
+        dir.join("modules/Turns.rb"),
+        "module Turns\n\
+         \x20   to closures()\n\
+         \x20       set fs to []\n\
+         \x20       for each i in [1, 2, 3]\n\
+         \x20           set x to i * 10\n\
+         \x20           set fs to push(fs, to () give back x end)\n\
+         \x20       end\n\
+         \x20       give back fs\n\
+         \x20   end\n\
+         \x20   export closures\n\
+         end\n",
+    )
+    .expect("module file should be writable");
+
+    let source = "import Turns as T\n\
+                  set fs to T.closures()\n\
+                  set out to []\n\
+                  for each f in fs\n\
+                      set out to push(out, f())\n\
+                  end\n\
+                  give back out\n";
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    let (_vm, tree) = redblue::run_isolated_in(&ast, &dir);
+    let tree = tree.expect("the tree-walking VM should run the imported module");
+    assert_eq!(tree.to_string(), "[10, 20, 30]", "tree-walker module file");
+
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(&dir);
+    vm.set_echo(false);
+    let bytecode = vm
+        .run(&chunk)
+        .expect("the bytecode VM should run the imported module");
+    assert_eq!(
+        bytecode.to_string(),
+        "[10, 20, 30]",
+        "bytecode VM module file"
+    );
+
+    let leak = "import Turns as T\nset fs to T.closures()\ngive back x\n";
+    let tokens = redblue::lexer::Lexer::tokenize(leak).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    let (_vm, tree) = redblue::run_isolated_in(&ast, &dir);
+    let tree = tree.expect_err("the tree-walking VM should not see the module's body-local");
+    assert!(
+        tree.to_string().contains("Unknown variable 'x'"),
+        "tree-walker leak read: {tree}"
+    );
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(&dir);
+    vm.set_echo(false);
+    let bytecode = vm
+        .run(&chunk)
+        .expect_err("the bytecode VM should not see the module's body-local");
+    assert!(
+        bytecode.to_string().contains("Unknown variable 'x'"),
+        "bytecode leak read: {bytecode}"
+    );
+}
+
+/// A `while` inside a `for each` inside a declared module body writes its
+/// body-local `set` into the enclosing turn scope, not a transient `while`
+/// scope, so a closure declared after the `while` and a direct read in the same
+/// turn both see the value on both engines.
+#[test]
+fn edge_body_local_while_inside_for_each_in_a_declared_module_stays_per_turn() {
+    assert_both_yield_parsed(
+        "
+        module Together
+            set fs to []
+            for each i in [1, 2]
+                set n to 0
+                while n < 2
+                    set scratch to i * 10 + n
+                    set n to n + 1
+                end
+                set after to scratch
+                set fs to push(fs, to () give back [scratch, after] end)
+            end
+            to values()
+                set out to []
+                for each f in fs
+                    set out to push(out, f())
+                end
+                give back out
+            end
+            export values
+        end
+        import Together
+        Together.values()
+        ",
+        "[[11, 11], [21, 21]]",
+    );
+}
+
+/// The same `while` inside `for each` combination in an imported module file:
+/// the exported function's turn scope keeps the body-local `set` from the
+/// `while`, and the closure declared after the `while` reads it on both engines.
+#[test]
+fn edge_body_local_while_inside_for_each_in_an_imported_module_file_stays_per_turn() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp/closure-capture-test")
+        .join("body-local-module-file-while");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("modules")).expect("modules dir should be creatable");
+    fs::write(
+        dir.join("modules/Together.rb"),
+        "module Together\n\
+         \x20   to values()\n\
+         \x20       set fs to []\n\
+         \x20       for each i in [1, 2]\n\
+         \x20           set n to 0\n\
+         \x20           while n < 2\n\
+         \x20               set scratch to i * 10 + n\n\
+         \x20               set n to n + 1\n\
+         \x20           end\n\
+         \x20           set after to scratch\n\
+         \x20           set fs to push(fs, to () give back [scratch, after] end)\n\
+         \x20       end\n\
+         \x20       set out to []\n\
+         \x20       for each f in fs\n\
+         \x20           set out to push(out, f())\n\
+         \x20       end\n\
+         \x20       give back out\n\
+         \x20   end\n\
+         \x20   export values\n\
+         end\n",
+    )
+    .expect("module file should be writable");
+
+    let source = "import Together as T\nT.values()\n";
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    let (_vm, tree) = redblue::run_isolated_in(&ast, &dir);
+    let tree = tree.expect("the tree-walking VM should run the imported module");
+    assert_eq!(
+        tree.to_string(),
+        "[[11, 11], [21, 21]]",
+        "tree-walker module file"
+    );
+
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(&dir);
+    vm.set_echo(false);
+    let bytecode = vm
+        .run(&chunk)
+        .expect("the bytecode VM should run the imported module");
+    assert_eq!(
+        bytecode.to_string(),
+        "[[11, 11], [21, 21]]",
+        "bytecode VM module file"
+    );
+}
+
+/// A `set` of a constant inside a `for each` body still refuses to rebind it:
+/// the per-turn branch must not shadow the constant with a fresh binding.
+#[test]
+fn edge_body_local_set_of_a_constant_inside_for_each_still_refuses() {
+    assert_both_error_containing(
+        "
+        constant LIMIT to 1
+        for each i in [1, 2]
+            set LIMIT to i
+        end
+        ",
+        "Cannot assign to constant 'LIMIT'",
     );
 }
 

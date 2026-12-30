@@ -4883,8 +4883,53 @@ impl BytecodeVm {
         self.advance(frame);
     }
 
+    /// The active per-turn scopes visible to `frame`, innermost first.
+    ///
+    /// A `catch`, `finally`, `test` or `object` body runs in a child frame of
+    /// the block that entered it, so its instructions are lexically inside the
+    /// loops of the parent frame. Follow [`Frame::loop_owner`] to the loops
+    /// around that entry point, skipping loops without a per-turn scope
+    /// (`while`, `repeat`). A function call frame and a declared `module ... end`
+    /// body are boundaries and never inherit an enclosing loop's turn scope.
+    fn visible_iteration_scopes(&self, frame: usize) -> Vec<usize> {
+        let mut scopes: Vec<usize> = self
+            .loops
+            .iter()
+            .rev()
+            .filter(|entry| entry.frame == frame)
+            .filter_map(|entry| entry.iteration_scope)
+            .collect();
+        let Some(current) = self.frames.get(frame) else {
+            return scopes;
+        };
+        if current.module_body.is_some() || current.is_call {
+            return scopes;
+        }
+        let Some(owner) = current.loop_owner else {
+            return scopes;
+        };
+        if self.frames.iter().enumerate().any(|(index, entry)| {
+            index > owner.frame && index <= frame && (entry.module_body.is_some() || entry.is_call)
+        }) {
+            return scopes;
+        }
+        for entry in self.loops.iter().rev() {
+            if entry.frame == owner.frame
+                && entry.top <= owner.site.top
+                && owner.site.top <= entry.back_edge
+            {
+                if let Some(index) = entry.iteration_scope {
+                    if !scopes.contains(&index) {
+                        scopes.push(index);
+                    }
+                }
+            }
+        }
+        scopes
+    }
+
     /// The index in [`BytecodeVm::locals`] of the live per-turn scope of a loop
-    /// in `frame` that binds `name`, innermost first.
+    /// visible to `frame` that binds `name`, innermost first.
     ///
     /// A file module runs in a `globals_only` frame, where a plain write reaches
     /// the globals — except for a `for each` / `for each from` variable, which
@@ -4892,16 +4937,19 @@ impl BytecodeVm {
     /// to that variable has to land in the same scope or a `set` would change a
     /// global the loop's own reads never see.
     fn iteration_scope_holding(&self, frame: usize, name: &str) -> Option<usize> {
-        self.loops.iter().rev().find_map(|entry| {
-            if entry.frame != frame {
-                return None;
-            }
-            let index = entry.iteration_scope?;
-            self.locals
-                .get(index)
-                .is_some_and(|scope| scope.contains_key(name))
-                .then_some(index)
-        })
+        self.visible_iteration_scopes(frame)
+            .into_iter()
+            .find(|index| {
+                self.locals
+                    .get(*index)
+                    .is_some_and(|scope| scope.contains_key(name))
+            })
+    }
+
+    /// The innermost active per-turn scope visible to `frame`, whether or not it
+    /// already binds a particular name.
+    fn active_iteration_scope(&self, frame: usize) -> Option<usize> {
+        self.visible_iteration_scopes(frame).into_iter().next()
     }
 
     /// Where a plain `STORE` will write, resolved exactly as [`BytecodeVm::bind`]
@@ -4909,10 +4957,16 @@ impl BytecodeVm {
     /// table the write landed in.
     fn store_target(&self, frame: usize, name: &str) -> StoreTarget {
         if self.frames[frame].globals_only {
-            return match self.iteration_scope_holding(frame, name) {
-                Some(index) => StoreTarget::Local(index),
-                None => StoreTarget::Global,
-            };
+            if let Some(index) = self.iteration_scope_holding(frame, name) {
+                return StoreTarget::Local(index);
+            }
+            if self.globals.contains_key(name) {
+                return StoreTarget::Global;
+            }
+            if let Some(index) = self.active_iteration_scope(frame) {
+                return StoreTarget::Local(index);
+            }
+            return StoreTarget::Global;
         }
         for (index, scope) in self.locals.iter().enumerate().rev() {
             if scope.contains_key(name) {
@@ -4920,10 +4974,23 @@ impl BytecodeVm {
             }
         }
         if self.module_depth > 0 {
+            // A loop opened inside the module body keeps its turn scope above
+            // the module's own scope, so its first-bound names land there.
+            if let Some(index) = self.active_iteration_scope(frame) {
+                return StoreTarget::Local(index);
+            }
             return match self.locals.len().checked_sub(1) {
                 Some(index) => StoreTarget::Local(index),
                 None => StoreTarget::None,
             };
+        }
+        if self.globals.contains_key(name) {
+            return StoreTarget::Global;
+        }
+        // A name first bound inside a `for each` / `for ... from` body belongs
+        // to that turn's scope, so a closure declared in the turn captures it.
+        if let Some(index) = self.active_iteration_scope(frame) {
+            return StoreTarget::Local(index);
         }
         StoreTarget::Global
     }
@@ -4999,16 +5066,15 @@ impl BytecodeVm {
     }
 
     /// Whether `name` is bound in the per-turn iteration scope of an active
-    /// `for each` or `for ... from` loop in `frame`.
+    /// `for each` or `for ... from` loop visible to `frame`.
     fn is_iteration_loop_variable(&self, frame: usize, name: &str) -> bool {
-        self.loops.iter().rev().any(|entry| {
-            entry.frame == frame
-                && entry.iteration_scope.is_some_and(|index| {
-                    self.locals
-                        .get(index)
-                        .is_some_and(|scope| scope.contains_key(name))
-                })
-        })
+        self.visible_iteration_scopes(frame)
+            .into_iter()
+            .any(|index| {
+                self.locals
+                    .get(index)
+                    .is_some_and(|scope| scope.contains_key(name))
+            })
     }
 
     /// A plain `STORE`: binds the top of the stack and remembers the binding it
@@ -5134,20 +5200,17 @@ impl BytecodeVm {
     }
 
     fn bind(&mut self, frame: usize, name: &str, value: Value) {
-        if self.frames[frame].globals_only {
-            // A per-turn loop scope is a local even in a module file, so a write
-            // to the loop's own variable has to land there rather than in the
-            // globals a read of the same name would look past.
-            if let Some(index) = self.iteration_scope_holding(frame, name) {
+        match self.store_target(frame, name) {
+            StoreTarget::Global => {
+                self.note_explicit_global_value(name, &value);
+                self.set_global(name.to_string(), value);
+            }
+            StoreTarget::Local(index) => {
                 if let Some(scope) = self.locals.get_mut(index) {
                     crate::value::note_released_optional(scope.insert(name.to_string(), value));
-                    return;
                 }
             }
-            self.note_explicit_global_value(name, &value);
-            self.set_global(name.to_string(), value);
-        } else {
-            self.set_var(name, value);
+            StoreTarget::None => {}
         }
     }
 
@@ -10087,6 +10150,82 @@ mod globals_only_loop_tests {
             vm.globals.get("out"),
             Some(&Value::list(vec![Value::Number(1.0), Value::Number(2.0)])),
             "each turn's closure must keep its own loop variable"
+        );
+    }
+
+    /// A body-local `set` in a `globals_only` loop stays in that turn's scope:
+    /// a closure declared in the turn captures it, and it never leaks into the
+    /// globals the module file writes through to.
+    #[test]
+    fn a_globals_only_body_local_set_stays_in_the_turn_scope() {
+        let chunk = crate::bytecode::compile_source(
+            "set fs to []\n\
+             for each i in [1, 2]\n\
+                 set x to i * 10\n\
+                 set fs to push(fs, to () give back x end)\n\
+             end\n\
+             set out to []\n\
+             for each f in fs\n\
+                 set out to push(out, f())\n\
+             end\n",
+        )
+        .expect("source should compile");
+        let chunk = Arc::new(chunk);
+        let mut vm = BytecodeVm::new();
+        let mut frame = vm.frame_for(&chunk, Vec::new());
+        frame.globals_only = true;
+        vm.frames.push(frame);
+        vm.drive(0).expect("the program should run");
+
+        assert_eq!(
+            vm.globals.get("out"),
+            Some(&Value::list(vec![Value::Number(10.0), Value::Number(20.0)])),
+            "each turn's closure must capture that turn's body-local set"
+        );
+        assert!(
+            !vm.globals.contains_key("x"),
+            "a body-local set must not leak into the module's globals"
+        );
+    }
+
+    /// A failed multiple assignment in a `globals_only` loop rolls its first,
+    /// successful body-local store back out of the turn scope: the later
+    /// constant target refuses the statement as a whole.
+    #[test]
+    fn a_globals_only_multiple_assignment_rolls_back_a_body_local_target() {
+        let chunk = crate::bytecode::compile_source(
+            "constant LIMIT to 1\n\
+             set outcome to \"\"\n\
+             for each i in [1]\n\
+                 try\n\
+                     set LIMIT, x to 2, i * 10\n\
+                 catch error\n\
+                     set outcome to outcome + \"refused;\"\n\
+                 end\n\
+                 try\n\
+                     set peek to x\n\
+                     set outcome to outcome + \"leaked\"\n\
+                 catch error\n\
+                     set outcome to outcome + \"absent\"\n\
+                 end\n\
+             end\n",
+        )
+        .expect("source should compile");
+        let chunk = Arc::new(chunk);
+        let mut vm = BytecodeVm::new();
+        let mut frame = vm.frame_for(&chunk, Vec::new());
+        frame.globals_only = true;
+        vm.frames.push(frame);
+        vm.drive(0).expect("the program should run");
+
+        assert_eq!(
+            vm.globals.get("outcome"),
+            Some(&Value::Text("refused;absent".to_string())),
+            "a failed multiple assignment must roll back its body-local target"
+        );
+        assert!(
+            !vm.globals.contains_key("x"),
+            "the rolled-back body-local must not leak into the module's globals"
         );
     }
 
