@@ -40,7 +40,7 @@ use crate::value::{CapturedScope, Fields, Shared, Value, ValueKind, ValueKindOpt
 ///
 /// The caller keeps the `Program` to remember that the module has already been
 /// loaded, so a second `import` of the same name is a no-op rather than a second
-/// binding of the same names. [`module_bindings`] reads the declarations out of
+/// binding of the same names. [`module_bindings_named`] reads the declarations out of
 /// the same `Program`, so a module is read and parsed once however many names it
 /// contributes.
 ///
@@ -60,10 +60,169 @@ pub fn module_program(path: &str, span: Span) -> Result<Program> {
     crate::parser::Parser::new(tokens).parse()
 }
 
+/// The snake_case spelling of a PascalCase module import name (`TodoCli` ->
+/// `todo_cli`), or `None` when the name has no uppercase letter.
+///
+/// Used only as a fallback when the exact-case module path does not exist, so
+/// an exact-case file always keeps precedence over its snake_case sibling.
+pub(crate) fn snake_case_module_name(name: &str) -> Option<String> {
+    let characters: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    let mut changed = false;
+    for (index, character) in characters.iter().copied().enumerate() {
+        if character.is_uppercase() {
+            changed = true;
+            if index > 0 {
+                let previous = characters[index - 1];
+                let next_is_lower = characters
+                    .get(index + 1)
+                    .is_some_and(|next| next.is_lowercase());
+                let boundary = previous.is_lowercase()
+                    || previous.is_numeric()
+                    || (previous.is_uppercase() && next_is_lower);
+                if boundary {
+                    out.push('_');
+                }
+            }
+            for lower in character.to_lowercase() {
+                out.push(lower);
+            }
+        } else {
+            out.push(character);
+        }
+    }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// The relative paths an `import` of `name` is looked for, in the one order
+/// every engine and the bundler uses.
+///
+/// The manifest's pinned path comes first, then the exact-case candidates under
+/// `modules/` and `src/` for each source extension, then the extensionless
+/// exact-case paths, and only after all of those the snake_case fallback files
+/// for a PascalCase import. Keeping the whole list in one place is what makes
+/// the tree-walker, the bytecode VM and the bundler select the same file when a
+/// root-level exact-case file and a snake_case sibling both exist.
+pub(crate) fn module_search_candidates(pinned: Option<&str>, name: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(pinned) = pinned {
+        paths.push(pinned.to_string());
+    }
+    paths.extend([
+        format!("modules/{name}.rbl"),
+        format!("src/{name}.rbl"),
+        format!("modules/{name}.redblue"),
+        format!("src/{name}.redblue"),
+        format!("modules/{name}.rb"),
+        format!("src/{name}.rb"),
+        format!("./modules/{name}"),
+        name.to_string(),
+    ]);
+    if let Some(snake) = snake_case_module_name(name) {
+        paths.extend([
+            format!("modules/{snake}.rbl"),
+            format!("src/{snake}.rbl"),
+            format!("modules/{snake}.redblue"),
+            format!("src/{snake}.redblue"),
+            format!("modules/{snake}.rb"),
+            format!("src/{snake}.rb"),
+            format!("./modules/{snake}"),
+            snake,
+        ]);
+    }
+    paths
+}
+
+/// Whether a declaration called `declared` answers an import of `name`: the
+/// exact spelling or a snake_case spelling in either direction.
+///
+/// Normalizing both names means a PascalCase import answers a snake_case
+/// declaration (`import TodoCli` -> `module todo_cli`) and a snake_case import
+/// answers a PascalCase declaration (`import todo_cli` -> `module TodoCli`).
+fn module_name_matches(declared: &str, name: &str) -> bool {
+    if declared == name {
+        return true;
+    }
+    let declared_snake = snake_case_module_name(declared);
+    let name_snake = snake_case_module_name(name);
+    let declared_key = declared_snake.as_deref().unwrap_or(declared);
+    let name_key = name_snake.as_deref().unwrap_or(name);
+    declared_key == name_key
+}
+
+/// The declared module name in `program` that answers an import of `name`:
+/// the exact spelling when the file declares it, otherwise a snake_case match.
+///
+/// The exact spelling wins even when a snake_case-matching declaration appears
+/// earlier in the file: the two passes keep declaration order from deciding
+/// between an exact match and a fallback match.
+pub(crate) fn declared_module_name<'a>(program: &'a Program, name: &str) -> Option<&'a str> {
+    let exact = program
+        .statements
+        .iter()
+        .find_map(|stmt| match &stmt.statement {
+            Statement::Module { name: declared, .. } if declared == name => Some(declared.as_str()),
+            _ => None,
+        });
+    if exact.is_some() {
+        return exact;
+    }
+    program
+        .statements
+        .iter()
+        .find_map(|stmt| match &stmt.statement {
+            Statement::Module { name: declared, .. } if module_name_matches(declared, name) => {
+                Some(declared.as_str())
+            }
+            _ => None,
+        })
+}
+
+/// The error for a multi-module file whose declarations none answer an import
+/// of `name`, or `None` when the file declares no module, a single module, or
+/// one that matches.
+///
+/// Shared by both engines and the bundler so a file declaring `module a` and
+/// `module b` is refused consistently when it is imported as `c`. A file with
+/// a single module declaration keeps the historical behavior of loading that
+/// sole declaration regardless of its name, which existing modules rely on.
+pub(crate) fn module_declaration_error(program: &Program, name: &str) -> Option<String> {
+    let mut declarations = program
+        .statements
+        .iter()
+        .filter_map(|stmt| match &stmt.statement {
+            Statement::Module { name: declared, .. } => Some(declared.as_str()),
+            _ => None,
+        });
+    let first_declared = declarations.next()?;
+    let _second = declarations.next()?;
+    if declared_module_name(program, name).is_some() {
+        return None;
+    }
+    Some(format!(
+        "Module file for '{name}' declares module '{first_declared}', so it cannot be imported as '{name}'"
+    ))
+}
+
+/// The body of the module an import of `name` selects from `program`.
+///
+/// A PascalCase import whose file declares the snake_case spelling selects that
+/// declaration, including when the file declares several sibling modules. With
+/// no declaration matching either spelling this falls back to
+/// [`crate::parser::module_body`].
+pub fn module_body_for<'a>(program: &'a Program, name: &str) -> &'a [Stmt] {
+    let declared = declared_module_name(program, name).unwrap_or(name);
+    crate::parser::module_body_named(program, declared)
+}
+
 /// What running a module's declarations does to the importing program.
 ///
 /// Evaluation and binding are separate operations so the caller keeps its own
-/// name resolution: [`module_bindings`] evaluates each declaration and hands
+/// name resolution: [`module_bindings_named`] evaluates each declaration and hands
 /// the result to [`ModuleLoader::bind`], which refuses a second binding of a
 /// constant exactly as the importing program's own `constant` would.
 ///
@@ -79,7 +238,7 @@ pub trait ModuleLoader {
     /// Reports whether this loader would refuse a write of this name, without
     /// writing anything.
     ///
-    /// [`module_bindings`] calls this for every target of a multiple assignment
+    /// [`module_bindings_named`] calls this for every target of a multiple assignment
     /// before it binds any of them. That is what makes the statement atomic for
     /// the loader by itself, not only when its caller happens to snapshot and
     /// roll back the tables around the whole module.
@@ -126,8 +285,18 @@ pub trait ModuleLoader {
 /// [`ModuleLoader::bind_checked`], which cannot fail. A refusal therefore
 /// leaves the loader unchanged, and the loader is atomic by itself rather than
 /// only when its caller rolls the whole module back.
-pub fn module_bindings(program: &Program, loader: &mut impl ModuleLoader) -> Result<()> {
-    for stmt in crate::parser::module_body(program) {
+/// Binds a module file's declarations into `loader`; when the file declares
+/// several modules, `name` selects the declaration matching the imported name.
+pub fn module_bindings_named(
+    program: &Program,
+    name: Option<&str>,
+    loader: &mut impl ModuleLoader,
+) -> Result<()> {
+    let body = match name {
+        Some(name) => module_body_for(program, name),
+        None => crate::parser::module_body(program),
+    };
+    for stmt in body {
         // Each declaration is bound as it is read, not collected and bound at
         // the end: a module may read a name an earlier declaration of the same
         // module bound, exactly as those statements would read it inline, and a
@@ -228,7 +397,7 @@ mod module_binding_order_tests {
             .expect("the module source should parse");
 
         let mut loader = RecordingLoader::default();
-        let error = module_bindings(&program, &mut loader)
+        let error = module_bindings_named(&program, None, &mut loader)
             .expect_err("the loader refuses the constant target `a`");
 
         assert!(matches!(error, Error::Runtime(_, _)));
@@ -260,7 +429,7 @@ mod module_binding_order_tests {
             allow_a: true,
             ..RecordingLoader::default()
         };
-        module_bindings(&program, &mut loader)
+        module_bindings_named(&program, None, &mut loader)
             .expect("checked targets should bind without the fallible `bind`");
 
         assert_eq!(

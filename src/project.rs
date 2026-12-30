@@ -57,14 +57,15 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
 /// The root a test file belongs to.
 ///
 /// Test-file root discovery recognizes the nearest `redblue.manifest` or the
-/// nearest Redblue package root: a directory carrying a regular `rb.toml` with
-/// a top-level `[package]` table beside a `src/` or `tests/` directory, or a
-/// regular `package.json` beside a `src/` or `tests/` directory holding Redblue
-/// `.rbl`/`.redblue` source. Packages published by the registry carry that
-/// marker beside `src/` and `tests/` instead of `redblue.manifest`; walking
-/// past the package root to an enclosing checkout's manifest would make the
-/// test's `import <name>` look under `tests/`. A manifest at the same directory
-/// still takes precedence and is validated by [`check_project_root`].
+/// nearest Redblue package or application root: a directory carrying a regular
+/// `rb.toml` with a top-level `[package]` or `[app]` table beside a `src/` or
+/// `tests/` directory, or a regular `package.json` beside a `src/` or `tests/`
+/// directory holding Redblue `.rbl`/`.redblue` source. Packages and applications
+/// published by the registry carry that marker beside `src/` and `tests/`
+/// instead of `redblue.manifest`; walking past the root to an enclosing
+/// checkout's manifest would make the test's `import <name>` look under
+/// `tests/`. A manifest at the same directory still takes precedence and is
+/// validated by [`check_project_root`].
 pub fn find_test_root(start: &Path) -> Option<PathBuf> {
     walk_up(start, has_test_root_marker)
 }
@@ -121,10 +122,11 @@ fn has_test_root_marker(dir: &Path) -> bool {
 /// package layout (`src/` or `tests/`) and the marker itself identifies a
 /// Redblue package.
 ///
-/// A regular `rb.toml` carrying a top-level `[package]` table is an explicit
-/// Redblue package descriptor, so it qualifies over the `src/`/`tests/` layout
-/// regardless of the source extension — legacy `.rb` modules are valid Redblue
-/// source (the package publishing path itself expects `src/<name>.rb`).
+/// A regular `rb.toml` carrying a top-level `[package]` or `[app]` table is an
+/// explicit Redblue package or application descriptor, so it qualifies over the
+/// `src/`/`tests/` layout regardless of the source extension — legacy `.rb`
+/// modules are valid Redblue source (the package publishing path itself expects
+/// `src/<name>.rb`).
 ///
 /// A bare `package.json` in an unrelated directory — a JavaScript or
 /// TypeScript project with its own `src/`, say — is not a Redblue package and
@@ -151,7 +153,8 @@ fn has_package_layout(dir: &Path) -> bool {
 }
 
 /// Whether `path` is a regular file whose `rb.toml` parses as TOML and carries
-/// a top-level `[package]` table, the schema a Redblue package descriptor uses.
+/// a top-level `[package]` or `[app]` table, the schema a Redblue package or
+/// application descriptor uses.
 fn has_redblue_toml_marker(path: &Path) -> bool {
     if !is_regular_file(path) {
         return false;
@@ -163,10 +166,12 @@ fn has_redblue_toml_marker(path: &Path) -> bool {
         return false;
     };
     match document.kind() {
-        ValueKind::Record(fields) => matches!(
-            fields.get("package").map(Value::kind),
-            Some(ValueKind::Record(_))
-        ),
+        ValueKind::Record(fields) => ["package", "app"].iter().any(|key| {
+            matches!(
+                fields.get(*key).map(Value::kind),
+                Some(ValueKind::Record(_))
+            )
+        }),
         _ => false,
     }
 }

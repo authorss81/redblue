@@ -775,6 +775,28 @@ pub fn module_body(program: &Program) -> &[Stmt] {
     &program.statements
 }
 
+/// The body of the declared module named `name` in a module file, even when
+/// the file holds leading `import` statements or other top-level modules.
+///
+/// A file that declares several modules is still one importable module file:
+/// `import <name>` selects the declaration that owns that name. When no
+/// declaration carries the name, the file keeps the single-module or bare-file
+/// behavior of [`module_body`].
+pub fn module_body_named<'a>(program: &'a Program, name: &str) -> &'a [Stmt] {
+    for stmt in &program.statements {
+        if let Statement::Module {
+            name: declared,
+            body,
+        } = &stmt.statement
+        {
+            if declared == name {
+                return body;
+            }
+        }
+    }
+    module_body(program)
+}
+
 /// The names a module body's top-level statements declare: every `to`
 /// function's, plus every `set`, `constant`, and name a multiple assignment
 /// binds.
