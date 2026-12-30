@@ -164,6 +164,86 @@ fn citations(doc: &str) -> Vec<(String, usize)> {
     found
 }
 
+/// Checks that a `path:line` citation lands on the definition of `name`.
+fn citation_lands_on_definition(
+    source: &str,
+    line_number: usize,
+    name: &str,
+) -> Result<String, String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let index = line_number
+        .checked_sub(1)
+        .ok_or_else(|| "line 0 is not a citation".to_string())?;
+    let cited = lines
+        .get(index)
+        .ok_or_else(|| format!("line {line_number} is past the end ({} lines)", lines.len()))?;
+    let needle = format!("fn {name}");
+    if cited.contains(&needle) {
+        Ok((*cited).to_string())
+    } else {
+        let actual = lines
+            .iter()
+            .position(|line| line.contains(&needle))
+            .map(|i| (i + 1).to_string())
+            .unwrap_or_else(|| "not found".to_string());
+        Err(format!(
+            "line {line_number} reads `{cited}`; it does not contain `{needle}`. \
+             The definition starts at line {actual}."
+        ))
+    }
+}
+
+/// Checks that the regex entry in `doc` cites the definition of
+/// `regex_builtin` in `stdlib_source`, exercising the full citation path from
+/// the survey entry to the cited definition line.
+fn check_regex_citation(doc: &str, stdlib_source: &str) -> Result<String, String> {
+    let regex_entry = top_ten(doc)
+        .into_iter()
+        .find(|entry| entry.body.to_lowercase().contains("regex"))
+        .ok_or_else(|| "SURVEY.md names regular expressions".to_string())?;
+    let citation = citations(&regex_entry.body)
+        .into_iter()
+        .find(|(path, _)| path == "src/stdlib.rs")
+        .ok_or_else(|| "regex entry cites src/stdlib.rs".to_string())?;
+    citation_lands_on_definition(stdlib_source, citation.1, "regex_builtin")
+}
+
+/// The regex entry's citation names the binding that closed the gap, rather
+/// than drifting onto an inner match arm when the implementation moves.
+#[test]
+fn edge_regex_citation_points_to_the_regex_builtin_definition() {
+    let doc = survey();
+    let stdlib_text = std::fs::read_to_string(repo_root().join("src/stdlib.rs")).expect("readable");
+    let cited = check_regex_citation(&doc, &stdlib_text)
+        .unwrap_or_else(|message| panic!("regex citation drifted: {message}"));
+    assert!(
+        cited.contains("fn regex_builtin"),
+        "the regex citation must name the regex binding"
+    );
+}
+
+#[test]
+fn edge_definition_citation_checker_accepts_the_actual_definition_line() {
+    let doc = "## 1. Regular expressions\n- **Evidence**: `src/stdlib.rs:2` — `regex_builtin`\n";
+    let source = "fn other() {}\nfn regex_builtin(\n";
+    let cited = check_regex_citation(doc, source).expect("the definition line is accepted");
+    assert!(cited.contains("fn regex_builtin"));
+}
+
+#[test]
+fn failure_definition_citation_checker_rejects_drifted_or_zero_lines() {
+    let source = "fn regex_builtin(\n    match name {\n        \"regex_is_match\" => {}\n";
+    let drifted_doc = "## 1. Regular expressions\n- **Evidence**: `src/stdlib.rs:3` — drifted\n";
+    let drifted = check_regex_citation(drifted_doc, source);
+    assert!(
+        drifted.is_err(),
+        "a citation onto an inner match arm must be rejected"
+    );
+    let zero_doc = "## 1. Regular expressions\n- **Evidence**: `src/stdlib.rs:0` — zero\n";
+    let zero = check_regex_citation(zero_doc, source);
+    assert!(zero.is_err(), "line 0 is not a valid citation");
+}
+
 /// The registry is what the survey is a survey *of*: every module it names, and
 /// the size of its builtin table, are read out of `src/stdlib.rs` rather than
 /// copied into the document and hoped for.

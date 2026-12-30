@@ -1084,17 +1084,18 @@ pub enum ValueKind {
 /// Constructing a scalar therefore performs no heap allocation and reading one
 /// never dereferences a pointer.
 ///
-/// Every other variant is stored in a [`ValueKind`] inside an `Arc` cell
-/// pointed to by `TAG_HEAP` and the low 48 bits of the node address shifted
-/// past alignment. The encoding requires heap node addresses to be 8-byte
-/// aligned and fit in 51 bits; that is enforced at runtime in release builds
-/// too, and the node type's alignment is checked at compile time, so an
-/// unsupported target fails cleanly instead of corrupting the tag. The shared
-/// pointer makes reads cheap clones and preserves copy-on-write:
-/// [`Value::kind_mut`] installs a fresh node before handing out a write, and
-/// [`Value::append`] only grows the list through that copy. The cell carries
-/// the collector's link so a record/function cycle can be reclaimed without a
-/// tracing collector's root scan.
+/// Every other variant is stored in a [`ValueKind`] inside an `Arc` cell. When
+/// the node address is 8-byte aligned and fits in 51 bits, the word points to
+/// it directly behind `TAG_HEAP` (the low 48 bits of the address shifted past
+/// alignment). A host whose allocator returns a high-mapped address (for
+/// example 52-bit AArch64 or 57-bit LA57 virtual addresses) beyond that range
+/// does not abort: the node is instead stored behind `TAG_HEAP_INDIRECT` as a
+/// 48-bit index into a side table of live nodes. Normal 48-bit hosts never
+/// touch that table. The shared pointer makes reads cheap clones and preserves
+/// copy-on-write: [`Value::kind_mut`] installs a fresh node before handing out
+/// a write, and [`Value::append`] only grows the list through that copy. The
+/// cell carries the collector's link so a record/function cycle can be
+/// reclaimed without a tracing collector's root scan.
 ///
 /// The `PhantomData<Arc<CycleCell>>` field ties `Value`'s auto traits
 /// (`Send`/`Sync`) to the `CycleCell` the raw tagged pointer reconstitutes.
@@ -1124,6 +1125,7 @@ const TAG_MASK: u64 = 0xFFFF_0000_0000_0000;
 const TAG_NOTHING: u64 = 0x7FF9_0000_0000_0000;
 const TAG_YESNO: u64 = 0x7FFA_0000_0000_0000;
 const TAG_HEAP: u64 = 0x7FFB_0000_0000_0000;
+const TAG_HEAP_INDIRECT: u64 = 0x7FFC_0000_0000_0000;
 const PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 const CANONICAL_NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
 
@@ -1140,37 +1142,47 @@ impl Value {
         }
     }
 
-    /// Packs a heap node address behind `TAG_HEAP`.
+    /// Packs an address directly behind `TAG_HEAP` when it fits the payload.
     ///
-    /// Both checks are real runtime assertions, not `debug_assert!`s: losing the
-    /// alignment or range here would overwrite the tag and let `heap_ptr` decode
-    /// the node as an inline `Number`, which is silent type corruption. Failing
-    /// closed with a panic is the only safe answer for an address the payload
-    /// cannot represent.
-    fn encode_heap_address(address: u64) -> u64 {
-        assert_eq!(
-            address & 7,
-            0,
-            "heap node pointer {address:#x} is not 8-byte aligned"
-        );
-        assert!(
-            address >> 51 == 0,
-            "heap node pointer {address:#x} does not fit in the 51-bit NaN-box payload"
-        );
-        TAG_HEAP | (address >> 3)
+    /// A node address that does not fit (a high-mapped host address or an
+    /// unexpected alignment) returns `None` instead of aborting; the caller
+    /// routes it through the indirect side table.
+    fn try_encode_inline_heap_address(address: u64) -> Option<u64> {
+        if address & 7 == 0 && address >> 51 == 0 {
+            Some(TAG_HEAP | (address >> 3))
+        } else {
+            None
+        }
     }
 
     fn encode_heap_ptr(pointer: *const CycleCell) -> u64 {
-        Self::encode_heap_address(pointer as usize as u64)
+        Self::encode_heap_ptr_with_mode(pointer, false)
+    }
+
+    fn encode_heap_ptr_with_mode(pointer: *const CycleCell, force_indirect: bool) -> u64 {
+        let address = pointer as usize as u64;
+        if !force_indirect {
+            if let Some(word) = Self::try_encode_inline_heap_address(address) {
+                return word;
+            }
+        }
+        if force_indirect && Self::try_encode_inline_heap_address(address).is_some() {
+            FORCED_INDIRECT_HEAP_NODE_COUNT.fetch_add(1, Ordering::SeqCst);
+        }
+        register_indirect_heap_node(pointer)
     }
 
     fn encode_heap_arc(handle: Arc<CycleCell>) -> Value {
         Value::from_word(Self::encode_heap_ptr(Arc::into_raw(handle)))
     }
 
+    #[inline]
     fn heap_ptr(&self) -> Option<*const CycleCell> {
-        if (self.0 & TAG_MASK) == TAG_HEAP {
+        let tag = self.0 & TAG_MASK;
+        if tag == TAG_HEAP {
             Some(((self.0 & PAYLOAD_MASK) << 3) as *const CycleCell)
+        } else if tag == TAG_HEAP_INDIRECT {
+            Some(lookup_indirect_heap_node(self.0 & PAYLOAD_MASK))
         } else {
             None
         }
@@ -1186,7 +1198,7 @@ impl Value {
             Some(ValueKind::Nothing)
         } else if tag == TAG_YESNO {
             Some(ValueKind::YesNo((self.0 & 1) != 0))
-        } else if tag == TAG_HEAP {
+        } else if tag == TAG_HEAP || tag == TAG_HEAP_INDIRECT {
             None
         } else {
             Some(ValueKind::Number(f64::from_bits(self.0)))
@@ -1298,10 +1310,11 @@ fn dismantle(handle: Arc<CycleCell>) {
     while let Some(handle) = work.pop() {
         // `None` means another owner remains; consuming the handle released
         // this reference and the other owner will destroy the payload later.
+        let address = Arc::as_ptr(&handle);
         let Some(cell) = Arc::into_inner(handle) else {
             continue;
         };
-        let kind = cell.into_inner();
+        let kind = cell.into_inner(address);
         note_dropped_node_edges(&kind);
         match kind {
             ValueKind::List(mut list) => list.take_items_into(&mut work),
@@ -3237,11 +3250,11 @@ impl Value {
             Ok(kind) => {
                 // Taking the variant out skips the node's own `Drop`, so record
                 // any child edge that will outlive it as a purple root first.
-                let pointer = kind.get();
+                let variant = kind.get();
                 // SAFETY: `kind` is uniquely owned here and stays alive until
                 // `into_inner` moves the variant out below.
-                note_dropped_node_edges(unsafe { &*pointer });
-                kind.into_inner()
+                note_dropped_node_edges(unsafe { &*variant });
+                kind.into_inner(pointer)
             }
             Err(shared) => unsafe { (*shared.get()).clone() },
         }
@@ -3465,9 +3478,120 @@ use std::sync::{MutexGuard, Weak};
 struct CycleCell(UnsafeCell<ValueKind>);
 
 // The tagged heap encoding shifts node addresses right by three bits, so every
-// node the allocator hands out must be 8-byte aligned. Fail at compile time if
-// the cell's layout ever drops below that alignment.
+// node the allocator hands out must be 8-byte aligned for the direct path.
+// Fail at compile time if the cell's layout ever drops below that alignment;
+// any address that still cannot be packed directly falls back to the indirect
+// table instead of panicking.
 const _: () = assert!(std::mem::align_of::<CycleCell>() >= 8);
+
+/// Side table for heap nodes whose address cannot fit in the 48-bit inline
+/// payload (high-mapped 52/57-bit virtual addresses, or any misaligned host
+/// address). Normal 48-bit hosts never create an entry and never lock it.
+struct IndirectHeapNodes {
+    /// Live node addresses indexed by the encoded payload; `None` marks a free
+    /// slot.
+    slots: Vec<Option<usize>>,
+    /// Slots released by a dying node, reused before growing `slots`.
+    free: Vec<u64>,
+    /// Maps a live node address back to its slot so the node's destructor can
+    /// release it without threading the index through `CycleCell`.
+    reverse: HashMap<usize, u64>,
+}
+
+static INDIRECT_HEAP_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Live nodes forced into the side table even though their address fits the
+/// inline payload. Production code never does this; tests use it to exercise
+/// the fallback lifecycle on a 48-bit host.
+static FORCED_INDIRECT_HEAP_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static INDIRECT_HEAP_NODES: OnceLock<Mutex<IndirectHeapNodes>> = OnceLock::new();
+
+fn indirect_heap_nodes() -> &'static Mutex<IndirectHeapNodes> {
+    INDIRECT_HEAP_NODES.get_or_init(|| {
+        Mutex::new(IndirectHeapNodes {
+            slots: Vec::new(),
+            free: Vec::new(),
+            reverse: HashMap::new(),
+        })
+    })
+}
+
+fn register_indirect_heap_node(pointer: *const CycleCell) -> u64 {
+    let address = pointer as usize;
+    let mut table = indirect_heap_nodes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = match table.free.pop() {
+        Some(index) => {
+            table.slots[index as usize] = Some(address);
+            index
+        }
+        None => {
+            let index = table.slots.len() as u64;
+            assert!(
+                index <= PAYLOAD_MASK,
+                "indirect heap node table exhausted its 48-bit index space"
+            );
+            table.slots.push(Some(address));
+            index
+        }
+    };
+    table.reverse.insert(address, index);
+    INDIRECT_HEAP_NODE_COUNT.fetch_add(1, Ordering::SeqCst);
+    TAG_HEAP_INDIRECT | index
+}
+
+fn lookup_indirect_heap_node(index: u64) -> *const CycleCell {
+    let table = indirect_heap_nodes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let address = table
+        .slots
+        .get(index as usize)
+        .and_then(|slot| *slot)
+        .expect("indirect heap node slot is live");
+    address as *const CycleCell
+}
+
+fn unregister_indirect_heap_node(pointer: *const CycleCell) {
+    if INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let address = pointer as usize;
+    // A direct-encoded node has an address that fits the inline payload, and
+    // production code only registers a side-table entry when that fit fails.
+    // Skip the process-wide table lock for the direct path even when a
+    // fallback host has made the table non-empty.
+    if Value::try_encode_inline_heap_address(address as u64).is_some()
+        && FORCED_INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst) == 0
+    {
+        return;
+    }
+    let mut table = indirect_heap_nodes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(index) = table.reverse.remove(&address) {
+        if let Some(slot) = table.slots.get_mut(index as usize) {
+            *slot = None;
+        }
+        table.free.push(index);
+        if Value::try_encode_inline_heap_address(address as u64).is_some() {
+            let _ = FORCED_INDIRECT_HEAP_NODE_COUNT.try_update(
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+                |count| count.checked_sub(1),
+            );
+        }
+        INDIRECT_HEAP_NODE_COUNT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+fn indirect_heap_slot_index(address: usize) -> Option<u64> {
+    let table = indirect_heap_nodes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.reverse.get(&address).copied()
+}
 
 impl CycleCell {
     fn new(value: ValueKind) -> Self {
@@ -3478,7 +3602,8 @@ impl CycleCell {
         self.0.get()
     }
 
-    fn into_inner(self) -> ValueKind {
+    fn into_inner(self, allocated_at: *const CycleCell) -> ValueKind {
+        unregister_indirect_heap_node(allocated_at);
         let this = std::mem::ManuallyDrop::new(self);
         // SAFETY: `this` is owned and its inner value is read exactly once.
         // ManuallyDrop suppresses the node-teardown hook only where the caller
@@ -3489,6 +3614,7 @@ impl CycleCell {
 
 impl Drop for CycleCell {
     fn drop(&mut self) {
+        unregister_indirect_heap_node(self as *const CycleCell);
         // Move the variant out before it drops and leave a scalar behind for
         // the field's automatic drop. Any child that stays shared after this
         // node dies is then already a purple root, so a cycle behind the node
@@ -8020,22 +8146,232 @@ mod representation_invariants_tests {
     fn edge_heap_pointer_encoding_rejects_unaligned_and_oversized_addresses() {
         let valid = 0x0000_1234_5678_9000u64;
         assert_eq!(
-            Value::encode_heap_address(valid),
-            TAG_HEAP | (valid >> 3),
+            Value::try_encode_inline_heap_address(valid),
+            Some(TAG_HEAP | (valid >> 3)),
             "a valid aligned address packs into the tag and shifted payload"
         );
-
-        let unaligned =
-            std::panic::catch_unwind(AssertUnwindSafe(|| Value::encode_heap_address(valid + 4)));
-        assert!(
-            unaligned.is_err(),
-            "an unaligned heap address must be refused in release builds too"
+        assert_eq!(
+            Value::try_encode_inline_heap_address(valid + 4),
+            None,
+            "an unaligned heap address must not be packed directly into the payload"
         );
-        let oversized =
-            std::panic::catch_unwind(AssertUnwindSafe(|| Value::encode_heap_address(1u64 << 51)));
+        assert_eq!(
+            Value::try_encode_inline_heap_address(1u64 << 51),
+            None,
+            "an address above the 51-bit payload must not overwrite the tag"
+        );
+    }
+
+    static INDIRECT_TABLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn indirect_table_test_lock() -> MutexGuard<'static, ()> {
+        INDIRECT_TABLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Releases a fabricated or forced side-table entry even if an assertion
+    /// unwinds, so a failing test cannot leave a bogus address behind for the
+    /// rest of the test binary.
+    struct IndirectRegistration(*const CycleCell);
+
+    impl Drop for IndirectRegistration {
+        fn drop(&mut self) {
+            unregister_indirect_heap_node(self.0);
+        }
+    }
+
+    #[test]
+    fn edge_high_heap_addresses_use_the_indirect_side_table_without_panicking() {
+        if usize::BITS <= 51 {
+            return;
+        }
+        let _serial = indirect_table_test_lock();
+        let before = INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst);
+        let address = (usize::MAX & !7) as u64;
+        assert_eq!(
+            Value::try_encode_inline_heap_address(address),
+            None,
+            "a non-canonical high address cannot fit the inline payload"
+        );
+        let pointer = address as usize as *const CycleCell;
+        let word = Value::encode_heap_ptr_with_mode(pointer, false);
+        let _registration = IndirectRegistration(pointer);
+        assert_eq!(
+            word & TAG_MASK,
+            TAG_HEAP_INDIRECT,
+            "a host address beyond 51 bits must route through the indirect tag"
+        );
+        let index = word & PAYLOAD_MASK;
+        assert_eq!(lookup_indirect_heap_node(index), pointer);
+        assert_eq!(indirect_heap_slot_index(address as usize), Some(index));
+        assert_eq!(
+            INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst),
+            before + 1,
+            "registering an indirect node adds one live entry"
+        );
+        unregister_indirect_heap_node(pointer);
+        assert_eq!(
+            indirect_heap_slot_index(address as usize),
+            None,
+            "unregistering an indirect node releases its slot"
+        );
+        assert_eq!(
+            INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst),
+            before,
+            "unregistering an indirect node removes its live entry"
+        );
+    }
+
+    #[test]
+    fn edge_indirect_heap_slot_reuse_rebinds_the_lookup_to_the_new_node() {
+        if usize::BITS <= 51 {
+            return;
+        }
+        let _serial = indirect_table_test_lock();
+        let before = INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst);
+        let first_address = (usize::MAX & !7) as u64;
+        let second_address = first_address - 8;
+        assert_ne!(first_address, second_address);
+        assert_eq!(Value::try_encode_inline_heap_address(first_address), None);
+        assert_eq!(Value::try_encode_inline_heap_address(second_address), None);
+        let first_pointer = first_address as usize as *const CycleCell;
+        let second_pointer = second_address as usize as *const CycleCell;
+
+        let first_word = Value::encode_heap_ptr_with_mode(first_pointer, false);
+        let _first_registration = IndirectRegistration(first_pointer);
+        let first_index = first_word & PAYLOAD_MASK;
+        assert_eq!(
+            lookup_indirect_heap_node(first_index),
+            first_pointer,
+            "the first registration resolves to the first address"
+        );
+        assert_eq!(
+            indirect_heap_slot_index(first_address as usize),
+            Some(first_index)
+        );
+        assert_eq!(INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst), before + 1);
+        unregister_indirect_heap_node(first_pointer);
+        assert_eq!(indirect_heap_slot_index(first_address as usize), None);
+        assert_eq!(INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst), before);
+
+        let second_word = Value::encode_heap_ptr_with_mode(second_pointer, false);
+        let _second_registration = IndirectRegistration(second_pointer);
+        let second_index = second_word & PAYLOAD_MASK;
+        assert_eq!(
+            second_index, first_index,
+            "the released slot must be reused before the table grows"
+        );
+        assert_eq!(
+            lookup_indirect_heap_node(second_index),
+            second_pointer,
+            "the reused slot must resolve to the new address"
+        );
+        assert_eq!(
+            indirect_heap_slot_index(second_address as usize),
+            Some(second_index)
+        );
+        assert_eq!(
+            indirect_heap_slot_index(first_address as usize),
+            None,
+            "the released address must not remain bound to the reused index"
+        );
+        assert_eq!(
+            INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst),
+            before + 1,
+            "reusing a slot keeps the live entry count balanced"
+        );
+        unregister_indirect_heap_node(second_pointer);
+        assert_eq!(indirect_heap_slot_index(second_address as usize), None);
+        assert_eq!(INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst), before);
+        let released_lookup = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            lookup_indirect_heap_node(second_index);
+        }));
         assert!(
-            oversized.is_err(),
-            "an address above the 51-bit payload must be refused rather than overwrite the tag"
+            released_lookup.is_err(),
+            "a released slot must not resurrect any old address"
+        );
+    }
+
+    #[test]
+    fn edge_indirect_heap_values_round_trip_and_release_their_slot() {
+        let _serial = indirect_table_test_lock();
+        let before = INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst);
+        let handle = Arc::new(CycleCell::new(ValueKind::Text(SmallString::from(
+            "fallback",
+        ))));
+        let address = Arc::as_ptr(&handle) as usize;
+        let value = Value::from_word(Value::encode_heap_ptr_with_mode(
+            Arc::into_raw(handle),
+            true,
+        ));
+        let index = indirect_heap_slot_index(address)
+            .expect("an indirect value occupies a side-table slot");
+        assert_eq!(
+            INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst),
+            before + 1,
+            "registering an indirect value adds one live entry"
+        );
+        assert_eq!(value.heap_address(), Some(address));
+        assert_eq!(value.as_text(), Some("fallback"));
+        let clone = value.clone();
+        assert!(clone.ptr_eq(&value));
+        assert_eq!(clone.type_name(), "text");
+        drop(value);
+        assert_eq!(clone.type_name(), "text");
+        assert_eq!(
+            indirect_heap_slot_index(address),
+            Some(index),
+            "a live clone keeps the side-table slot alive"
+        );
+        assert_eq!(
+            INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst),
+            before + 1,
+            "dropping one of two handles keeps the node registered"
+        );
+        drop(clone);
+        assert_eq!(
+            indirect_heap_slot_index(address),
+            None,
+            "the last drop releases the side-table slot"
+        );
+        assert_eq!(
+            INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst),
+            before,
+            "the last drop removes exactly one live entry"
+        );
+        unregister_indirect_heap_node(address as *const CycleCell);
+        assert_eq!(
+            INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst),
+            before,
+            "releasing an already-released indirect value is a no-op"
+        );
+
+        // The `into_kind` teardown suppresses `CycleCell::drop`, so it must
+        // release the indirect slot itself.
+        let handle = Arc::new(CycleCell::new(ValueKind::Text(SmallString::from(
+            "consume",
+        ))));
+        let address = Arc::as_ptr(&handle) as usize;
+        let value = Value::from_word(Value::encode_heap_ptr_with_mode(
+            Arc::into_raw(handle),
+            true,
+        ));
+        indirect_heap_slot_index(address).expect("the consumed value occupies a slot");
+        assert_eq!(INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst), before + 1);
+        match value.into_kind() {
+            ValueKind::Text(text) => assert_eq!(text.as_str(), "consume"),
+            other => panic!("expected text, got {other:?}"),
+        }
+        assert_eq!(
+            indirect_heap_slot_index(address),
+            None,
+            "into_kind releases the indirect slot"
+        );
+        assert_eq!(
+            INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst),
+            before,
+            "into_kind removes exactly one live entry"
         );
     }
 

@@ -1,10 +1,10 @@
 //! What the inline NaN-boxed value does and does not allocate.
 //!
 //! Phase 219 replaced the one-word heap handle with quiet-NaN-boxed inline
-//! scalars (`pub struct Value(u64)`). A scalar is stored directly in the word,
-//! so both *constructing* and *reading* one that the compiler does not optimise
-//! away are allocation-free. Heap-backed values (text, list, record, object,
-//! function) still allocate their shared node.
+//! scalars (`pub struct Value(u64, PhantomData<Arc<CycleCell>>)`). A scalar is
+//! stored directly in the word, so both *constructing* and *reading* one that
+//! the compiler does not optimise away are allocation-free. Heap-backed values
+//! (text, list, record, object, function) still allocate their shared node.
 //!
 //! These tests pin both the allocation-free construction/read and the heap
 //! allocation of a container, so the documentation cannot drift back to the
