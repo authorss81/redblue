@@ -54,16 +54,23 @@ fn count_allocations<T>(build: impl FnOnce() -> T) -> (T, usize) {
 
 /// The address of a value's list storage, for comparing allocations.
 fn list_identity(value: &Value) -> usize {
-    let ValueKind::List(items) = value.kind() else {
+    let kind = value.kind();
+    let ValueKind::List(items) = &kind else {
         panic!("the value is expected to be a list");
     };
-    items.identity(value.kind())
+    if items.is_inline() {
+        value
+            .heap_identity()
+            .expect("a list value owns a heap node")
+    } else {
+        items.identity(&kind)
+    }
 }
 
 /// The address of a record's field storage, for comparing allocations.
 fn record_identity(value: &Value) -> usize {
     match value.kind() {
-        ValueKind::Record(fields) => Shared::as_ptr(fields) as *const () as usize,
+        ValueKind::Record(fields) => Shared::as_ptr(&fields) as *const () as usize,
         _ => panic!("the value is expected to be a record"),
     }
 }
@@ -76,7 +83,7 @@ fn numbers(value: &Value) -> Vec<i64> {
     items
         .iter()
         .map(|item| match item.kind() {
-            ValueKind::Number(number) => *number as i64,
+            ValueKind::Number(number) => number as i64,
             _ => panic!("the item is expected to be a number"),
         })
         .collect()
@@ -580,7 +587,7 @@ fn edge_a_shared_record_alias_is_untouched_by_a_field_write() {
 /// A number, for comparing a record field written as a number.
 fn numbers_or_single(value: &Value) -> f64 {
     match value.kind() {
-        ValueKind::Number(number) => *number,
+        ValueKind::Number(number) => number,
         _ => panic!("the field is expected to be a number"),
     }
 }
@@ -614,11 +621,10 @@ fn edge_a_singleton_list_reverses_to_the_same_singleton() {
         .expect("reverse should answer")
         .expect("reverse is a builtin");
     assert_eq!(numbers(&reversed), vec![7], "one item is its own reverse");
-    let expected_inline_slot = reversed.kind() as *const _ as usize;
-    assert_eq!(
-        list_identity(&reversed),
-        expected_inline_slot,
-        "the only item keeps its inline slot without heap allocation"
+    let kind = reversed.kind();
+    assert!(
+        matches!(&kind, ValueKind::List(items) if items.is_inline()),
+        "the only item stays inline instead of allocating list storage"
     );
 }
 

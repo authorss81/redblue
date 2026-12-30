@@ -62,7 +62,7 @@ fn count_allocations<T>(measure: impl FnOnce() -> T) -> (T, usize) {
 }
 
 /// The fields storage behind a record value.
-fn fields_of(value: &Value) -> &Shared<Fields> {
+fn fields_of(value: &Value) -> Shared<Fields> {
     match value.kind() {
         ValueKind::Record(fields) => fields,
         _ => panic!("expected a record"),
@@ -91,7 +91,7 @@ fn closure_with_scopes(name: &str, scopes: Vec<CapturedScope>) -> Value {
 /// is the same escape hatch phase 153 uses to build one. The whole test is
 /// single-threaded and no map is borrowed across the call.
 fn force_insert(value: &Value, name: &str, item: Value) {
-    let fields = Shared::as_ptr(fields_of(value)) as *mut Fields;
+    let fields = Shared::as_ptr(&fields_of(value)) as *mut Fields;
     // SAFETY: this test is the only thread touching the record and the map is
     // not borrowed across the call.
     unsafe {
@@ -101,9 +101,9 @@ fn force_insert(value: &Value, name: &str, item: Value) {
 }
 
 /// The fields storage behind an object value.
-fn object_fields_of(value: &Value) -> &Shared<Fields> {
+fn object_fields_of(value: &Value) -> Shared<Fields> {
     match value.kind() {
-        ValueKind::Object(object) => &object.fields,
+        ValueKind::Object(object) => object.fields,
         other => panic!("expected an object, got {other:?}"),
     }
 }
@@ -111,7 +111,7 @@ fn object_fields_of(value: &Value) -> &Shared<Fields> {
 /// Writes a field through the map an object already owns, the object
 /// counterpart of [`force_insert`].
 fn force_insert_object(value: &Value, name: &str, item: Value) {
-    let fields = Shared::as_ptr(object_fields_of(value)) as *mut Fields;
+    let fields = Shared::as_ptr(&object_fields_of(value)) as *mut Fields;
     // SAFETY: single-threaded test; the map is not borrowed across the call.
     unsafe {
         (*fields).insert(name.to_string(), item);

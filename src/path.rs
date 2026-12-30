@@ -21,7 +21,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Error, Result, Span};
-use crate::value::{Fields, Value, ValueKind, ValueKindOption};
+use crate::value::{Fields, Value, ValueKind};
 
 /// The object name a path value carries, so both engines can recognise one.
 pub const OBJECT_NAME: &str = "path";
@@ -47,8 +47,8 @@ pub fn object_text<'a>(name: &str, fields: &'a Fields) -> Option<&'a str> {
     if name != OBJECT_NAME || fields.len() != 1 {
         return None;
     }
-    match (fields.get(TEXT_FIELD)).kind() {
-        Some(ValueKind::Text(text)) => Some(text),
+    match fields.get(TEXT_FIELD).and_then(Value::kind_ref) {
+        Some(ValueKind::Text(text)) => Some(text.as_str()),
         _ => None,
     }
 }
@@ -58,16 +58,16 @@ pub fn object_text<'a>(name: &str, fields: &'a Fields) -> Option<&'a str> {
 /// This is the one conversion every `files.*` call and every `path.*` argument
 /// goes through, so the string form and the value form cannot answer differently.
 pub fn text_of(value: &Value) -> Option<&str> {
-    match (value).kind() {
-        ValueKind::Text(text) => Some(text),
-        ValueKind::Object(object) => object_text(&object.name, &object.fields),
+    match value.kind_ref() {
+        Some(ValueKind::Text(text)) => Some(text.as_str()),
+        Some(ValueKind::Object(object)) => object_text(&object.name, &object.fields),
         _ => None,
     }
 }
 
 /// Whether `value` is a path value rather than a text.
 pub fn is_path(value: &Value) -> bool {
-    matches!((value).kind(), ValueKind::Object(object) if object_text(&object.name, &object.fields).is_some())
+    matches!(value.kind_ref(), Some(ValueKind::Object(object)) if object_text(&object.name, &object.fields).is_some())
 }
 
 /// Joins `parts` with the platform's separator.

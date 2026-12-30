@@ -71,7 +71,7 @@ fn draws_from(preamble: &str, expr: &str, count: usize) -> Vec<f64> {
     items
         .iter()
         .map(|value| match (value).kind() {
-            ValueKind::Number(n) => *n,
+            ValueKind::Number(n) => n,
             other => panic!("every draw should be a number, one is {other:?}"),
         })
         .collect()

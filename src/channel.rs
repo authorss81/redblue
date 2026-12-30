@@ -665,7 +665,7 @@ fn value_bytes(value: &Value) -> usize {
     let mut pending = vec![value.clone()];
     while let Some(current) = pending.pop() {
         let kind = current.kind();
-        if let Some(identity) = crate::value::node_identity(kind) {
+        if let Some(identity) = crate::value::value_node_identity(&current) {
             if !seen.insert(identity) {
                 continue;
             }
@@ -966,7 +966,7 @@ impl ChannelProgram {
         let ValueKind::Record(fields) = value.kind() else {
             return None;
         };
-        if !is_channel_handle_fields(fields) {
+        if !is_channel_handle_fields(&fields) {
             return None;
         }
         let marker = fields.get(HANDLE_FIELD)?;
@@ -1195,7 +1195,6 @@ pub(crate) fn create(program: &ChannelProgram, args: &[Value]) -> Result<Value, 
         None => None,
         Some(value) => match value.kind() {
             ValueKind::Number(number) => {
-                let number = *number;
                 if !number.is_finite()
                     || number < 1.0
                     || number.fract() != 0.0
@@ -1429,8 +1428,8 @@ mod tests {
         );
         let record = Value::record(fields);
         assert!(
-            !is_channel_handle_fields(match record.kind() {
-                ValueKind::Record(fields) => fields,
+            !is_channel_handle_fields(match record.kind_ref() {
+                Some(ValueKind::Record(fields)) => fields,
                 _ => unreachable!(),
             }),
             "a bare hidden field name must not authenticate a channel handle"
@@ -1763,9 +1762,9 @@ mod tests {
     }
 
     fn insert_raw_field(record: &Value, name: &str, value: Value) {
-        let fields = match record.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected record, got {other:?}"),
+        let fields = match record.kind_ref() {
+            Some(ValueKind::Record(fields)) => fields,
+            _ => panic!("expected record, got {:?}", record.kind()),
         };
         let pointer = crate::value::Shared::as_ptr(fields) as *mut Fields;
         // SAFETY: the test is the only thread touching the record and the map
@@ -1900,7 +1899,7 @@ mod tests {
             "{__channel_handle: <object>}",
             "a user-built record spelling a marker name must keep its field on display"
         );
-        let ValueKind::Record(fields) = forged.kind() else {
+        let Some(ValueKind::Record(fields)) = forged.kind_ref() else {
             panic!("expected record");
         };
         assert!(

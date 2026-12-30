@@ -363,8 +363,8 @@ impl Release {
 }
 
 fn record_field<'a>(value: &'a Value, field: &str) -> Option<&'a Value> {
-    match value.kind() {
-        ValueKind::Record(fields) => fields.get(field),
+    match value.kind_ref() {
+        Some(ValueKind::Record(fields)) => fields.get(field),
         _ => None,
     }
 }

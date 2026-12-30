@@ -408,15 +408,15 @@ fn handle_value(kind: HandleKind, id: usize, token: &str, label: String) -> Valu
 
 /// The record's text field `name`, if it has one.
 fn text_field<'a>(fields: &'a Fields, name: &str) -> Option<&'a str> {
-    match fields.get(name).map(Value::kind) {
-        Some(ValueKind::Text(text)) => Some(text),
+    match fields.get(name).and_then(Value::kind_ref) {
+        Some(ValueKind::Text(text)) => Some(text.as_str()),
         _ => None,
     }
 }
 
 /// The handle record's kind, if the value looks like a handle at all.
 fn handle_kind_of(value: &Value) -> Option<HandleKind> {
-    let ValueKind::Record(fields) = value.kind() else {
+    let Some(ValueKind::Record(fields)) = value.kind_ref() else {
         return None;
     };
     if text_field(fields, HANDLE_MARKER)? != "handle" {
@@ -496,7 +496,7 @@ fn validate_in(
             span,
         ));
     };
-    let ValueKind::Record(fields) = value.kind() else {
+    let Some(ValueKind::Record(fields)) = value.kind_ref() else {
         return Err(Error::Runtime(
             format!("{call} requires {wanted}, but was given {}", given(value)),
             span,
@@ -504,9 +504,9 @@ fn validate_in(
     };
     let id = match fields.get(HANDLE_ID).map(Value::kind) {
         Some(ValueKind::Number(number))
-            if number.is_finite() && number.fract() == 0.0 && *number >= 0.0 =>
+            if number.is_finite() && number.fract() == 0.0 && number >= 0.0 =>
         {
-            *number as usize
+            number as usize
         }
         _ => {
             return Err(Error::Runtime(
@@ -802,7 +802,7 @@ fn check_argument(
         )),
         Primitive::Int => match value.kind() {
             ValueKind::Number(number) if number.fract() == 0.0 => {
-                if *number < f64::from(i32::MIN) || *number > f64::from(i32::MAX) {
+                if number < f64::from(i32::MIN) || number > f64::from(i32::MAX) {
                     Err(Error::Runtime(
                         format!(
                             "ffi.call: argument {position} of `{}` must be an int in \
@@ -1130,18 +1130,18 @@ mod tests {
 
     /// The registry id a handle record carries.
     fn handle_id(handle: &Value) -> usize {
-        let ValueKind::Record(fields) = handle.kind() else {
+        let Some(ValueKind::Record(fields)) = handle.kind_ref() else {
             panic!("a handle is a record");
         };
         let Some(ValueKind::Number(id)) = fields.get(HANDLE_ID).map(Value::kind) else {
             panic!("a handle carries an id");
         };
-        *id as usize
+        id as usize
     }
 
     /// The serial a handle record carries.
     fn handle_token(handle: &Value) -> String {
-        let ValueKind::Record(fields) = handle.kind() else {
+        let Some(ValueKind::Record(fields)) = handle.kind_ref() else {
             panic!("a handle is a record");
         };
         let Some(token) = text_field(fields, HANDLE_TOKEN) else {
