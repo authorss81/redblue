@@ -1424,13 +1424,27 @@ fn force_export_all(
         }
     } else {
         let effective = crate::runtime::declared_module_name(program, name);
-        if let Some(module) = program.statements.iter().find(|stmt| {
-            matches!(
-                &stmt.statement,
-                Statement::Module { name: declared, .. }
-                    if effective == Some(declared.as_str())
-            )
-        }) {
+        let selected = effective
+            .and_then(|effective| {
+                program.statements.iter().find(|stmt| {
+                    matches!(
+                        &stmt.statement,
+                        Statement::Module { name: declared, .. }
+                            if declared == effective
+                    )
+                })
+            })
+            .or_else(|| {
+                let mut modules = program
+                    .statements
+                    .iter()
+                    .filter(|stmt| matches!(stmt.statement, Statement::Module { .. }));
+                match (modules.next(), modules.next()) {
+                    (Some(only), None) => Some(only),
+                    _ => None,
+                }
+            });
+        if let Some(module) = selected {
             let line = line_map
                 .get(module.span.end_line.saturating_sub(1))
                 .copied()

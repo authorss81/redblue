@@ -654,6 +654,112 @@ fn edge_single_module_with_different_declared_name_is_still_accepted() {
 }
 
 #[test]
+fn edge_single_module_without_export_imported_under_another_name_bundles_members() {
+    let dir = scratch_dir("single-module-mismatched-name-no-export");
+    write(
+        &dir.join("modules/welcome.rbl"),
+        "module Greeting\n\
+         \x20   to hi()\n\
+         \x20       give back \"hi\"\n\
+         \x20   end\n\
+         end\n",
+    );
+
+    let source = "import welcome\nwelcome.hi()";
+    assert_eq!(
+        analyzed_both_engines(source, &dir),
+        Value::Text("hi".to_string()),
+        "a single declared module without export publishes every declaration when loaded"
+    );
+
+    let entry = dir.join("main.rbl");
+    write(&entry, source);
+    let bundled = redblue::bundle::bundle_source(&entry)
+        .expect("a single module with a different name and no export should bundle");
+    fs::remove_dir_all(dir.join("modules")).expect("source module directory should be removable");
+    assert_eq!(
+        analyzed_both_engines_result(&bundled, &dir)
+            .expect("the bundled single-module file without export should run on both engines"),
+        Value::Text("hi".to_string()),
+        "the bundler must widen a sole mismatched declaration with no export to publish its members"
+    );
+}
+
+#[test]
+fn edge_pascal_case_import_snake_case_fallback_covers_every_candidate_path() {
+    let variants = [
+        "modules/todo_cli.rbl",
+        "src/todo_cli.rbl",
+        "modules/todo_cli.redblue",
+        "src/todo_cli.redblue",
+        "modules/todo_cli.rb",
+        "src/todo_cli.rb",
+        "./modules/todo_cli",
+        "todo_cli",
+    ];
+    let source = "import TodoCli\nTodoCli.answer()";
+    for (index, relative) in variants.iter().enumerate() {
+        let dir = scratch_dir(&format!("snake-candidate-{index}"));
+        write(
+            &dir.join(relative),
+            "module todo_cli\n\
+             \x20   to answer()\n\
+             \x20       give back 42\n\
+             \x20   end\n\
+             \x20   export all\n\
+             end\n",
+        );
+
+        assert_eq!(
+            analyzed_both_engines(source, &dir),
+            number(42.0),
+            "snake_case fallback path `{relative}` must resolve on both engines"
+        );
+
+        let entry = dir.join("main.rbl");
+        write(&entry, source);
+        let bundled = redblue::bundle::bundle_source(&entry)
+            .unwrap_or_else(|error| panic!("bundling via `{relative}` should succeed: {error}"));
+        fs::remove_file(dir.join(relative))
+            .unwrap_or_else(|error| panic!("module at `{relative}` should be removable: {error}"));
+        assert_eq!(
+            analyzed_both_engines_result(&bundled, &dir)
+                .unwrap_or_else(|error| panic!("bundle via `{relative}` should run: {error}")),
+            number(42.0),
+            "the bundler must resolve the same snake_case fallback path `{relative}`"
+        );
+    }
+}
+
+#[test]
+fn edge_bundler_refuses_multi_module_mismatch_without_export() {
+    let dir = scratch_dir("mismatched-multi-module-no-export");
+    write(
+        &dir.join("modules/c.rbl"),
+        "module a\n\
+         \x20   to one()\n\
+         \x20       give back 1\n\
+         \x20   end\n\
+         end\n\
+         \n\
+         module b\n\
+         \x20   to two()\n\
+         \x20       give back 2\n\
+         \x20   end\n\
+         end\n",
+    );
+    let entry = dir.join("main.rbl");
+    write(&entry, "import c\n1");
+
+    let error = redblue::bundle::bundle_source(&entry)
+        .expect_err("a mismatched multi-module file without export must still be refused");
+    assert_eq!(
+        error,
+        "Module file for 'c' declares module 'a', so it cannot be imported as 'c'"
+    );
+}
+
+#[test]
 fn edge_snake_case_import_selects_pascal_case_declaration_in_multi_module_file() {
     let dir = scratch_dir("snake-import-pascal-declaration");
     write(
