@@ -835,15 +835,15 @@ fn exact_i64(value: &Value) -> Option<i64> {
     if !number.is_finite() || number.fract() != 0.0 {
         return None;
     }
-    if *number == 0.0 && number.is_sign_negative() {
+    if number == 0.0 && number.is_sign_negative() {
         return None;
     }
     // -2^63 is exactly representable and is `i64::MIN`; 2^63 is one past
     // `i64::MAX`, so the upper bound is exclusive.
-    if *number < -9_223_372_036_854_775_808.0 || *number >= 9_223_372_036_854_775_808.0 {
+    if number < -9_223_372_036_854_775_808.0 || number >= 9_223_372_036_854_775_808.0 {
         return None;
     }
-    Some(*number as i64)
+    Some(number as i64)
 }
 
 /// The numeric kind an `ADD` site's operands are worth specializing for.
@@ -873,7 +873,7 @@ fn add_num_fast(left: &Value, right: &Value) -> Option<Value> {
     let (ValueKind::Number(left), ValueKind::Number(right)) = (left.kind(), right.kind()) else {
         return None;
     };
-    let sum = *left + *right;
+    let sum = left + right;
     if sum.is_finite() {
         Some(Value::Number(sum))
     } else {
@@ -2828,7 +2828,7 @@ impl BytecodeVm {
         for scope in self.locals.iter().rev() {
             if let Some(value) = scope.get(name) {
                 if let ValueKind::Function(function) = value.kind() {
-                    return Some((**function).clone());
+                    return Some((*function).clone());
                 }
             }
         }
@@ -2846,7 +2846,7 @@ impl BytecodeVm {
     fn global_function(&self, name: &str) -> Option<FunctionValue> {
         if let Some(value) = self.globals.get(name) {
             if let ValueKind::Function(function) = value.kind() {
-                return Some((**function).clone());
+                return Some((*function).clone());
             }
         }
         None
@@ -5811,16 +5811,19 @@ impl BytecodeVm {
     /// function, which is what keeps its exact `Cannot access property on
     /// non-object` failure and the date/duration property set unchanged.
     fn cached_property(&mut self, site: (usize, u32), object: Value, field: &str) -> Result<Value> {
-        let (fields, shape) = match object.kind() {
-            ValueKind::Record(fields) => (fields, fields.shape_id().get() as usize),
-            ValueKind::Object(object_value) => {
+        let (fields, shape) = match object.kind_ref() {
+            Some(ValueKind::Record(fields)) => {
+                let fields = fields.clone();
+                let shape = fields.shape_id().get() as usize;
+                (fields, shape)
+            }
+            Some(ValueKind::Object(object_value)) => {
                 if crate::path::object_text(&object_value.name, &object_value.fields).is_none() {
                     return runtime::property(self.span(), object, field);
                 }
-                (
-                    &object_value.fields,
-                    object_value.fields.shape_id().get() as usize,
-                )
+                let fields = object_value.fields.clone();
+                let shape = fields.shape_id().get() as usize;
+                (fields, shape)
             }
             _ => return runtime::property(self.span(), object, field),
         };
@@ -7413,7 +7416,7 @@ impl BytecodeVm {
             ));
         };
         let function = match first.kind() {
-            ValueKind::Function(function) => (**function).clone(),
+            ValueKind::Function(function) => (*function).clone(),
             _ => {
                 return Err(Error::Runtime(
                     crate::fiber::spawn_requires_function(Some(first)),
@@ -7662,12 +7665,12 @@ impl BytecodeVm {
                     self.span(),
                 ));
             };
-            let bound = self.get_var(target_name);
+            let bound = self.get_var(&target_name);
             let function = self
-                .local_function(target_name)
-                .or_else(|| self.global_function(target_name))
+                .local_function(&target_name)
+                .or_else(|| self.global_function(&target_name))
                 .or_else(|| match bound.as_ref().map(|value| value.kind()) {
-                    Some(ValueKind::Function(function)) => Some((**function).clone()),
+                    Some(ValueKind::Function(function)) => Some((*function).clone()),
                     _ => None,
                 });
             let Some(function) = function else {
@@ -7716,7 +7719,7 @@ impl BytecodeVm {
                 .local_function(&qualified)
                 .or_else(|| self.global_function(&qualified))
                 .or_else(|| match bound.as_ref().map(|value| value.kind()) {
-                    Some(ValueKind::Function(function)) => Some((**function).clone()),
+                    Some(ValueKind::Function(function)) => Some((*function).clone()),
                     _ => None,
                 });
             let Some(function) = function else {
@@ -7759,7 +7762,7 @@ impl BytecodeVm {
             let close = crate::runtime::resource_close(self.span(), resource)?;
             match close.kind() {
                 ValueKind::Function(function) => {
-                    let function = (**function).clone();
+                    let function = (*function).clone();
                     self.call_or_spawn_function("close", &function, &[], None)?;
                     self.advance(frame);
                     return Ok(());
@@ -10309,9 +10312,9 @@ mod cycle_collector_tests {
     /// again: the same leak the tree-walker test builds, in bytecode's terms.
     fn self_cycle_record() -> (Value, crate::intrusive::SharedWeak<Fields>) {
         let record = Value::record(Fields::new());
-        let watch = Shared::downgrade(match record.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected a record, got {other:?}"),
+        let watch = Shared::downgrade(match record.kind_ref() {
+            Some(ValueKind::Record(fields)) => fields,
+            _ => panic!("expected a record, got {:?}", record.kind()),
         });
 
         let mut captured = CapturedScope::new();
@@ -10323,9 +10326,9 @@ mod cycle_collector_tests {
             FunctionBody::Statements(body),
             Arc::new(vec![captured]),
         )));
-        let fields = match record.kind() {
-            ValueKind::Record(fields) => Shared::as_ptr(fields) as *mut Fields,
-            other => panic!("expected a record, got {other:?}"),
+        let fields = match record.kind_ref() {
+            Some(ValueKind::Record(fields)) => Shared::as_ptr(fields) as *mut Fields,
+            _ => panic!("expected a record, got {:?}", record.kind()),
         };
         // SAFETY: the test is single-threaded and the map is not borrowed across
         // the call. Writing through the owned map closes the cycle on the node

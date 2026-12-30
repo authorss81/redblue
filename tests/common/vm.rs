@@ -42,9 +42,9 @@ impl Typed {
     pub fn of(value: &Value) -> Typed {
         match (value).kind() {
             ValueKind::Nothing => Typed::Nothing,
-            ValueKind::Number(n) => Typed::Number(*n),
+            ValueKind::Number(n) => Typed::Number(n),
             ValueKind::Text(s) => Typed::Text(s.to_string()),
-            ValueKind::YesNo(b) => Typed::YesNo(*b),
+            ValueKind::YesNo(b) => Typed::YesNo(b),
             ValueKind::List(items) => Typed::List(items.iter().map(Typed::of).collect()),
             ValueKind::Record(fields) => {
                 let mut entries: Vec<(String, Typed)> = fields

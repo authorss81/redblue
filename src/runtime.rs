@@ -363,7 +363,6 @@ pub fn index(span: Span, list: Value, index_value: Value) -> Result<Value> {
     let ValueKind::Number(n) = (index_value).kind() else {
         return Err(Error::Runtime("Index must be a number".to_string(), span));
     };
-    let n = *n;
     // A fractional index names no element, so it is rejected rather than
     // truncated: `items[0.5]` must not quietly answer `items[0]`.
     if n.fract() != 0.0 {
@@ -1043,15 +1042,15 @@ fn find_mixed_kinds<'a>(
             return Ok(Some(found));
         }
         if let (Some(left_node), Some(right_node)) = (
-            crate::value::node_identity(left.kind()),
-            crate::value::node_identity(right.kind()),
+            crate::value::value_node_identity(left),
+            crate::value::value_node_identity(right),
         ) {
             if !seen.insert((left_node, right_node)) {
                 continue;
             }
         }
-        match (left.kind(), right.kind()) {
-            (ValueKind::List(a), ValueKind::List(b)) => {
+        match (left.kind_ref(), right.kind_ref()) {
+            (Some(ValueKind::List(a)), Some(ValueKind::List(b))) => {
                 // A plain zip stops at the shorter list, so `[1, decimal] is
                 // [1]` compared only the first elements and answered `no` even
                 // though the decimal was mixed with the number on the other
@@ -1072,14 +1071,14 @@ fn find_mixed_kinds<'a>(
                     queue_unpaired(b, common, a, false, &mut work, &mut budget)?;
                 }
             }
-            (ValueKind::Record(a), ValueKind::Record(b)) => {
+            (Some(ValueKind::Record(a)), Some(ValueKind::Record(b))) => {
                 for (name, value) in a.iter().rev() {
                     if let Some(other) = b.get(name) {
                         work.push((value, other));
                     }
                 }
             }
-            (ValueKind::Object(a), ValueKind::Object(b)) if a.name == b.name => {
+            (Some(ValueKind::Object(a)), Some(ValueKind::Object(b))) if a.name == b.name => {
                 for (name, value) in a.fields.iter().rev() {
                     if let Some(other) = b.fields.get(name) {
                         work.push((value, other));
@@ -1101,18 +1100,18 @@ fn compare(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result<Value
     use std::cmp::Ordering;
 
     let ordering = match (left.kind(), right.kind()) {
-        (ValueKind::Number(a), ValueKind::Number(b)) => a.partial_cmp(b),
-        (ValueKind::BigInt(a), ValueKind::BigInt(b)) => Some(a.cmp(b)),
-        (ValueKind::BigInt(a), ValueKind::Number(b)) => compare_bigint_number(a, *b),
+        (ValueKind::Number(a), ValueKind::Number(b)) => a.partial_cmp(&b),
+        (ValueKind::BigInt(a), ValueKind::BigInt(b)) => Some(a.cmp(&b)),
+        (ValueKind::BigInt(a), ValueKind::Number(b)) => compare_bigint_number(&a, b),
         (ValueKind::Number(a), ValueKind::BigInt(b)) => {
-            compare_bigint_number(b, *a).map(std::cmp::Ordering::reverse)
+            compare_bigint_number(&b, a).map(std::cmp::Ordering::reverse)
         }
         (ValueKind::Decimal(a), ValueKind::Decimal(b)) => Some(
-            a.compare(**b)
+            a.compare(*b)
                 .map_err(|message| Error::Runtime(message, span))?,
         ),
-        (ValueKind::Date(a), ValueKind::Date(b)) => Some(a.cmp(b)),
-        (ValueKind::Duration(a), ValueKind::Duration(b)) => Some(a.cmp(b)),
+        (ValueKind::Date(a), ValueKind::Date(b)) => Some(a.cmp(&b)),
+        (ValueKind::Duration(a), ValueKind::Duration(b)) => Some(a.cmp(&b)),
         (ValueKind::Date(_), other) => {
             return Err(Error::Runtime(
                 format!("Cannot compare a date with a {}", other.type_name()),
@@ -1240,8 +1239,8 @@ pub fn append_through(
 
 /// The name `append` grows, and the refusal for a call that did not give one.
 pub fn append_target(span: Span, args: &[Value]) -> Result<&str> {
-    match ((args.first()).kind(), args.len()) {
-        (Some(ValueKind::Text(name)), 2) => Ok(name),
+    match (args.first().and_then(Value::kind_ref), args.len()) {
+        (Some(ValueKind::Text(name)), 2) => Ok(name.as_str()),
         _ => Err(Error::Runtime(
             "append requires a name and a value, as in append(\"xs\", 1)".to_string(),
             span,
@@ -1984,13 +1983,13 @@ fn whole_argument(
             span,
         ));
     }
-    if *n < i64::MIN as f64 || *n > i64::MAX as f64 {
+    if n < i64::MIN as f64 || n > i64::MAX as f64 {
         return Err(Error::Runtime(
             format!("{builtin} cannot represent {n} as {component}"),
             span,
         ));
     }
-    Ok(*n as i64)
+    Ok(n as i64)
 }
 
 /// `time.date` and `time.datetime`: six components, or three, as a naive date.
@@ -2045,7 +2044,7 @@ fn date_from_arguments(
 /// The date a date-arithmetic builtin was given, refusing any other kind.
 fn expect_date(value: Option<&Value>, builtin: &str, span: Span) -> Result<NaiveDateTime> {
     match (value).kind() {
-        Some(ValueKind::Date(date)) => Ok(**date),
+        Some(ValueKind::Date(date)) => Ok(*date),
         Some(other) => Err(Error::Runtime(
             format!(
                 "{builtin} requires a date, but was given a {}",
@@ -2297,8 +2296,8 @@ fn random_float(span: Span, min: f64, max: f64) -> Result<Value> {
 fn random_range(span: Span, name: &str, args: &[Value], default_max: f64) -> Result<(f64, f64)> {
     match ((args.first()).kind(), (args.get(1)).kind()) {
         (None, None) => Ok((0.0, default_max)),
-        (Some(ValueKind::Number(min)), Some(ValueKind::Number(max))) => Ok((*min, *max)),
-        (Some(ValueKind::Number(max)), None) => Ok((0.0, *max)),
+        (Some(ValueKind::Number(min)), Some(ValueKind::Number(max))) => Ok((min, max)),
+        (Some(ValueKind::Number(max)), None) => Ok((0.0, max)),
         _ => Err(Error::Runtime(
             format!("{name} requires numbers, as in {name}(1, 6)"),
             span,
@@ -2321,7 +2320,7 @@ fn random_range(span: Span, name: &str, args: &[Value], default_max: f64) -> Res
 #[cfg(not(target_arch = "wasm32"))]
 fn read_line(args: &[Value], span: Span) -> Result<String> {
     if let Some(ValueKind::Text(prompt)) = (args.first()).kind() {
-        crate::wasm::emit(prompt);
+        crate::wasm::emit(&prompt);
     }
     let mut input = String::new();
     std::io::stdin()
@@ -2997,7 +2996,7 @@ fn cache_key_eq(left: &[Value], right: &[Value]) -> bool {
 fn cache_value_eq(left: &Value, right: &Value) -> bool {
     match ((left).kind(), (right).kind()) {
         (ValueKind::Function(a), ValueKind::Function(b)) => a.id == b.id,
-        (ValueKind::List(a), ValueKind::List(b)) => cache_key_eq(a, b),
+        (ValueKind::List(a), ValueKind::List(b)) => cache_key_eq(&a, &b),
         (ValueKind::Record(a), ValueKind::Record(b)) => {
             a.len() == b.len()
                 && a.iter().all(|(name, value)| {
@@ -3060,7 +3059,7 @@ fn sort_key(span: Span, value: &Value, field: Option<&str>) -> Result<Value> {
     };
     let fields = match (value).kind() {
         ValueKind::Record(fields) => fields,
-        ValueKind::Object(object) => &object.fields,
+        ValueKind::Object(object) => object.fields,
         _ => {
             return Err(Error::Runtime(
                 format!(
@@ -3101,16 +3100,16 @@ fn sortable_kind(value: &Value) -> bool {
 /// treated as equal so a future value cannot sort by accident.
 fn sort_order(span: Span, left: &Value, right: &Value) -> Result<std::cmp::Ordering> {
     let ordering = match ((left).kind(), (right).kind()) {
-        (ValueKind::Number(a), ValueKind::Number(b)) => a.partial_cmp(b),
-        (ValueKind::Text(a), ValueKind::Text(b)) => Some(a.cmp(b)),
-        (ValueKind::YesNo(a), ValueKind::YesNo(b)) => Some(a.cmp(b)),
+        (ValueKind::Number(a), ValueKind::Number(b)) => a.partial_cmp(&b),
+        (ValueKind::Text(a), ValueKind::Text(b)) => Some(a.cmp(&b)),
+        (ValueKind::YesNo(a), ValueKind::YesNo(b)) => Some(a.cmp(&b)),
         (ValueKind::Decimal(a), ValueKind::Decimal(b)) => Some(
-            a.compare(**b)
+            a.compare(*b)
                 .map_err(|message| Error::Runtime(message, span))?,
         ),
-        (ValueKind::BigInt(a), ValueKind::BigInt(b)) => Some(a.cmp(b)),
-        (ValueKind::Date(a), ValueKind::Date(b)) => Some(a.cmp(b)),
-        (ValueKind::Duration(a), ValueKind::Duration(b)) => Some(a.cmp(b)),
+        (ValueKind::BigInt(a), ValueKind::BigInt(b)) => Some(a.cmp(&b)),
+        (ValueKind::Date(a), ValueKind::Date(b)) => Some(a.cmp(&b)),
+        (ValueKind::Duration(a), ValueKind::Duration(b)) => Some(a.cmp(&b)),
         _ => {
             return Err(Error::Runtime(
                 format!("sort cannot order a {}", left.type_name()),
@@ -3296,7 +3295,7 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
             }
             HashTask::Visit(value) => {
                 let kind = (value).kind();
-                if let Some(identity) = crate::value::node_identity(kind) {
+                if let Some(identity) = crate::value::value_node_identity(&value) {
                     if !active.insert(identity) {
                         return Err(HASH_CYCLE_LIMIT);
                     }
@@ -3305,7 +3304,7 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
                 match kind {
                     ValueKind::Nothing => results.push(hash_tagged_u64(HASH_NOTHING, 0)),
                     ValueKind::Number(number) => {
-                        let bits = if *number == 0.0 {
+                        let bits = if number == 0.0 {
                             0.0f64.to_bits()
                         } else {
                             number.to_bits()
@@ -3316,7 +3315,7 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
                         results.push(hash_tagged_bytes(HASH_TEXT, text.as_bytes()));
                     }
                     ValueKind::YesNo(flag) => {
-                        results.push(hash_tagged_u64(HASH_YES_NO, u64::from(*flag)));
+                        results.push(hash_tagged_u64(HASH_YES_NO, u64::from(flag)));
                     }
                     ValueKind::List(items) => {
                         tasks.push(HashTask::FinishList { len: items.len() });
@@ -3329,7 +3328,7 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
                             tag: HASH_RECORD,
                             len: fields.len(),
                         });
-                        queue_hash_field_tasks(fields, &mut tasks);
+                        queue_hash_field_tasks(&fields, &mut tasks);
                     }
                     ValueKind::Object(object) => {
                         if let Some(text) = crate::path::object_text(&object.name, &object.fields) {
@@ -3422,7 +3421,7 @@ fn group_value_hash(value: &Value) -> std::result::Result<u64, &'static str> {
                         // harmless.
                         let number = bigint.to_f64();
                         if number.is_finite()
-                            && compare_bigint_number(bigint, number)
+                            && compare_bigint_number(&bigint, number)
                                 == Some(std::cmp::Ordering::Equal)
                         {
                             let bits = if number == 0.0 {
@@ -3614,9 +3613,9 @@ fn counter_parts(span: Span, counter: &Value) -> Result<(Vec<(Value, Value)>, Va
 fn counter_number(span: Span, value: &Value) -> Result<f64> {
     match (value).kind() {
         ValueKind::Number(number)
-            if number.is_finite() && *number >= 0.0 && number.fract() == 0.0 =>
+            if number.is_finite() && number >= 0.0 && number.fract() == 0.0 =>
         {
-            Ok(*number)
+            Ok(number)
         }
         _ => Err(Error::Runtime(
             "a counter's count must be a non-negative integer".to_string(),
@@ -3718,15 +3717,19 @@ fn deque_value(front: Value, back: Value) -> Value {
 /// `size` fields may disagree with its children, and walking every node is what
 /// refuses it rather than trusting a `kind` a program can write.
 fn deque_parts(span: Span, deque: &Value) -> Result<(Value, Value)> {
-    let (front, back, trusted) = match (deque).kind() {
-        ValueKind::Object(object) if object.name == "deque" => {
-            let Some(ValueKind::Text(kind)) = (object.fields.get("kind")).kind() else {
+    let (front, back, trusted) = match deque.kind_ref() {
+        Some(ValueKind::Object(object)) if object.name == "deque" => {
+            let Some(ValueKind::Text(kind)) = object.fields.get("kind").and_then(Value::kind_ref)
+            else {
                 return Err(deque_error(span));
             };
             if kind.as_str() != "deque" {
                 return Err(deque_error(span));
             }
-            let Some(ValueKind::Object(marker)) = (object.fields.get(DEQUE_MARKER_FIELD)).kind()
+            let Some(ValueKind::Object(marker)) = object
+                .fields
+                .get(DEQUE_MARKER_FIELD)
+                .and_then(Value::kind_ref)
             else {
                 return Err(deque_error(span));
             };
@@ -3741,8 +3744,8 @@ fn deque_parts(span: Span, deque: &Value) -> Result<(Value, Value)> {
             };
             (front, back, true)
         }
-        ValueKind::Record(fields) => {
-            let Some(ValueKind::Text(kind)) = (fields.get("kind")).kind() else {
+        Some(ValueKind::Record(fields)) => {
+            let Some(ValueKind::Text(kind)) = fields.get("kind").and_then(Value::kind_ref) else {
                 return Err(deque_error(span));
             };
             if kind.as_str() != "deque" {
@@ -3758,13 +3761,12 @@ fn deque_parts(span: Span, deque: &Value) -> Result<(Value, Value)> {
         }
         _ => return Err(deque_error(span)),
     };
-    if !matches!((front).kind(), ValueKind::List(_)) || !matches!((back).kind(), ValueKind::List(_))
-    {
+    if !matches!(front.kind(), ValueKind::List(_)) || !matches!(back.kind(), ValueKind::List(_)) {
         return Err(deque_error(span));
     }
     let mut total = 0usize;
     for stack in [front, back] {
-        let ValueKind::List(trees) = (stack).kind() else {
+        let Some(ValueKind::List(trees)) = stack.kind_ref() else {
             return Err(deque_error(span));
         };
         for tree in trees.iter() {
@@ -3944,10 +3946,10 @@ fn stack_tree_size(span: Span, tree: &Value) -> Result<usize> {
     let Some(ValueKind::Number(size)) = (fields.get("size")).kind() else {
         return Err(deque_error(span));
     };
-    if !size.is_finite() || *size < 1.0 || size.fract() != 0.0 || *size > usize::MAX as f64 {
+    if !size.is_finite() || size < 1.0 || size.fract() != 0.0 || size > usize::MAX as f64 {
         return Err(deque_error(span));
     }
-    Ok(*size as usize)
+    Ok(size as usize)
 }
 
 /// A leaf stack node holding `value`.
@@ -4031,7 +4033,7 @@ fn validate_stack_tree(span: Span, tree: &Value) -> Result<()> {
     let mut seen = HashSet::new();
     let mut pending = vec![tree];
     while let Some(tree) = pending.pop() {
-        let ValueKind::Record(fields) = (tree).kind() else {
+        let Some(ValueKind::Record(fields)) = tree.kind_ref() else {
             return Err(deque_error(span));
         };
         if !seen.insert(Shared::as_ptr(fields) as usize) {
@@ -4304,7 +4306,7 @@ fn bytes_argument(span: Span, name: &str, value: Option<&Value>) -> Result<Vec<u
                         span,
                     ));
                 };
-                if !value.is_finite() || value.fract() != 0.0 || *value < 0.0 || *value > 255.0 {
+                if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > 255.0 {
                     return Err(Error::Runtime(
                         format!(
                             "{name} was given {value} at item {}, which is not a byte (0 to 255)",
@@ -4313,7 +4315,7 @@ fn bytes_argument(span: Span, name: &str, value: Option<&Value>) -> Result<Vec<u
                         span,
                     ));
                 }
-                out.push(*value as u8);
+                out.push(value as u8);
             }
             Ok(out)
         }
@@ -4482,7 +4484,7 @@ fn bigint_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value
                     ))
                 }
             };
-            crate::bigint::BigInt::parse(text)
+            crate::bigint::BigInt::parse(&text)
                 .map(|value| Value::BigInt(Box::new(value)))
                 .map_err(|message| {
                     if message == crate::bigint::TOO_LARGE {
@@ -4494,7 +4496,7 @@ fn bigint_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value
         }
         "bigint_from_number" => {
             let number = match (args.first()).kind() {
-                Some(ValueKind::Number(number)) => *number,
+                Some(ValueKind::Number(number)) => number,
                 Some(other) => {
                     return Err(Error::Runtime(
                         format!(
@@ -4534,7 +4536,7 @@ fn bigint_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value
 
 fn bigint_argument(span: Span, name: &str, args: &[Value]) -> Result<crate::bigint::BigInt> {
     match (args.first()).kind() {
-        Some(ValueKind::BigInt(bigint)) => Ok((**bigint).clone()),
+        Some(ValueKind::BigInt(bigint)) => Ok((*bigint).clone()),
         Some(other) => Err(Error::Runtime(
             format!(
                 "{name} requires a bigint, but was given {}",
@@ -4575,13 +4577,13 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
                     ))
                 }
             };
-            crate::decimal::Decimal::parse(text)
+            crate::decimal::Decimal::parse(&text)
                 .map(|d| Value::Decimal(Box::new(d)))
                 .map_err(|message| Error::Runtime(message, span))?
         }
         "decimal_from_number" => {
             let number = match (args.first()).kind() {
-                Some(ValueKind::Number(number)) => *number,
+                Some(ValueKind::Number(number)) => number,
                 Some(other) => {
                     return Err(Error::Runtime(
                         format!(
@@ -4640,7 +4642,7 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
                         span,
                     ));
                 };
-                decimals.push(**decimal);
+                decimals.push(*decimal);
             }
             let total = crate::decimal::Decimal::sum_all(&decimals)
                 .map_err(|message| Error::Runtime(message, span))?;
@@ -4653,7 +4655,7 @@ fn decimal_builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Valu
 
 fn decimal_argument(span: Span, name: &str, args: &[Value]) -> Result<crate::decimal::Decimal> {
     match (args.first()).kind() {
-        Some(ValueKind::Decimal(decimal)) => Ok(**decimal),
+        Some(ValueKind::Decimal(decimal)) => Ok(*decimal),
         Some(other) => Err(Error::Runtime(
             format!(
                 "{name} requires a decimal, but was given {}",
@@ -4726,13 +4728,13 @@ fn bytes_byte(span: Span, call: &str, item: &Value) -> Result<u8> {
             span,
         ));
     };
-    if !number.is_finite() || number.fract() != 0.0 || *number < 0.0 || *number > 255.0 {
+    if !number.is_finite() || number.fract() != 0.0 || number < 0.0 || number > 255.0 {
         return Err(Error::Runtime(
             format!("{call} was given {number}, which is not a byte (0 to 255)"),
             span,
         ));
     }
-    Ok(*number as u8)
+    Ok(number as u8)
 }
 
 /// The byte list a `bytes` call was handed, refused by name when it is not one.
@@ -4747,10 +4749,10 @@ fn bytes_byte(span: Span, call: &str, item: &Value) -> Result<u8> {
 /// or a 999 in it is not a buffer whatever offset the call asks for, but the
 /// validation only borrows.
 fn bytes_buffer<'a>(span: Span, call: &str, value: Option<&'a Value>) -> Result<&'a [Value]> {
-    let Some(ValueKind::List(items)) = value.map(Value::kind) else {
+    let Some(ValueKind::List(items)) = value.and_then(Value::kind_ref) else {
         return Err(Error::Runtime(format!("{call} requires a byte list"), span));
     };
-    for item in items {
+    for item in items.iter() {
         bytes_byte(span, call, item)?;
     }
     Ok(items.as_slice())
@@ -4762,9 +4764,9 @@ fn bytes_buffer<'a>(span: Span, call: &str, value: Option<&'a Value>) -> Result<
 fn bytes_offset(span: Span, call: &str, value: Option<&Value>) -> Result<usize> {
     match value.map(Value::kind) {
         Some(ValueKind::Number(number))
-            if number.is_finite() && number.fract() == 0.0 && *number >= 0.0 =>
+            if number.is_finite() && number.fract() == 0.0 && number >= 0.0 =>
         {
-            Ok(*number as usize)
+            Ok(number as usize)
         }
         Some(ValueKind::Number(number)) => Err(Error::Runtime(
             format!("{call} needs a whole number offset of 0 or more, and was given {number}"),
@@ -4811,7 +4813,7 @@ fn bytes_write_value(span: Span, call: &str, width: usize, value: Option<&Value>
             span,
         ));
     };
-    if !number.is_finite() || number.fract() != 0.0 || *number < 0.0 || *number >= limit {
+    if !number.is_finite() || number.fract() != 0.0 || number < 0.0 || number >= limit {
         return Err(Error::Runtime(
             format!("{call} takes a whole number from 0 to {named}, and {number} is not one"),
             span,
@@ -4819,7 +4821,7 @@ fn bytes_write_value(span: Span, call: &str, width: usize, value: Option<&Value>
     }
     // Exact for every whole `f64` below `2^64`: the conversion cannot round a
     // value the check above has already admitted.
-    Ok(*number as u64)
+    Ok(number as u64)
 }
 
 /// `bytes.create`, answering a zero-filled byte list after the size check.
@@ -4840,10 +4842,10 @@ fn bytes_create(span: Span, args: &[Value]) -> Result<Value> {
         ValueKind::Number(number)
             if number.is_finite()
                 && number.fract() == 0.0
-                && *number >= 0.0
-                && *number <= BYTES_MAX_BUFFER as f64 =>
+                && number >= 0.0
+                && number <= BYTES_MAX_BUFFER as f64 =>
         {
-            *number as usize
+            number as usize
         }
         ValueKind::Number(number) => {
             return Err(Error::Runtime(
@@ -5035,11 +5037,23 @@ pub fn builtin_owned(span: Span, name: &str, args: &mut Vec<Value>) -> Result<Op
             }
         }
         _ => {
-            if let [ValueKind::List(_), ValueKind::Number(count)] = Value::kinds(args).as_slice() {
+            // Read the two arguments without retaining cloned kinds: a cloned
+            // list kind keeps a strong handle to the buffer alive, which would
+            // force `make_mut` to copy instead of reusing a unique buffer.
+            let count = match (args.first(), args.get(1)) {
+                (Some(first), Some(second)) if matches!(first.kind(), ValueKind::List(_)) => {
+                    match second.kind() {
+                        ValueKind::Number(count) => Some(count),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(count) = count {
                 // The count is validated before the list is taken, so a refused
                 // count leaves the arguments as they were for the refusal
                 // [`builtin_dispatched`] gives below.
-                let count = iteration_count(name, *count, span)?;
+                let count = iteration_count(name, count, span)?;
                 let list = args.remove(0);
                 let items = list
                     .into_list()
@@ -5193,8 +5207,8 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
         "zip" => {
             let mut lists: Vec<&[Value]> = Vec::with_capacity(args.len());
             for arg in args {
-                match (arg).kind() {
-                    ValueKind::List(items) => lists.push(items),
+                match arg.kind_ref() {
+                    Some(ValueKind::List(items)) => lists.push(items.as_slice()),
                     _ => return Err(Error::Runtime("zip requires lists".to_string(), span)),
                 }
             }
@@ -5723,7 +5737,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            crate::vfs::append(path, content)
+            crate::vfs::append(path, &content)
                 .map_err(|e| Error::Io(format!("Failed to append to '{}': {}", path, e)))?;
             Ok(Some(Value::Nothing()))
         }
@@ -5822,15 +5836,17 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            let content = match (args.get(1)).kind() {
+            let content = match args.get(1) {
                 None => "",
-                Some(ValueKind::Text(text)) => text.as_str(),
-                Some(_) => {
-                    return Err(Error::Runtime(
-                        "files.create_exclusive content must be text".to_string(),
-                        span,
-                    ))
-                }
+                Some(value) => match value.kind_ref() {
+                    Some(ValueKind::Text(text)) => text.as_str(),
+                    _ => {
+                        return Err(Error::Runtime(
+                            "files.create_exclusive content must be text".to_string(),
+                            span,
+                        ))
+                    }
+                },
             };
             crate::vfs::create_exclusive(path, content.as_bytes())
                 .map(|created| Some(Value::YesNo(created)))
@@ -5860,10 +5876,10 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                 Some(ValueKind::Number(number))
                     if number.is_finite()
                         && number.fract() == 0.0
-                        && *number >= i32::MIN as f64
-                        && *number <= i32::MAX as f64 =>
+                        && number >= i32::MIN as f64
+                        && number <= i32::MAX as f64 =>
                 {
-                    *number as i32
+                    number as i32
                 }
                 _ => {
                     return Err(Error::Runtime(
@@ -5893,7 +5909,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
         }
         "time_sleep" => {
             let seconds = match (args.first()).kind() {
-                Some(ValueKind::Number(n)) => *n,
+                Some(ValueKind::Number(n)) => n,
                 _ => {
                     return Err(Error::Runtime(
                         "time.sleep requires a number".to_string(),
@@ -5917,7 +5933,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
             };
             match (args.first()).kind() {
                 Some(ValueKind::Number(timestamp)) => {
-                    let secs = seconds_for_format(*timestamp, span)?;
+                    let secs = seconds_for_format(timestamp, span)?;
                     let tm = chrono::DateTime::from_timestamp(secs, 0).ok_or_else(|| {
                         Error::Runtime(
                             format!(
@@ -5940,15 +5956,15 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
         }
         "time_unix" => {
             let date = match (args.first()).kind() {
-                Some(ValueKind::Text(text)) => match parse_iso8601(text, "time.unix", span) {
+                Some(ValueKind::Text(text)) => match parse_iso8601(&text, "time.unix", span) {
                     Ok(date) => date,
                     // The old layout was chrono's `%Y-%m-%d %H:%M:%S`, which
                     // read unpadded fields and a leap second. Falling back to
                     // it keeps those callers' answers without widening the ISO
                     // surface `time.parse` documents.
-                    Err(error) => parse_legacy_unix_text(text).ok_or(error)?,
+                    Err(error) => parse_legacy_unix_text(&text).ok_or(error)?,
                 },
-                Some(ValueKind::Date(date)) => **date,
+                Some(ValueKind::Date(date)) => *date,
                 _ => {
                     return Err(Error::Runtime(
                         "time.unix requires a text timestamp or a date".to_string(),
@@ -6000,9 +6016,9 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                 ));
             }
             let date = match (args.get(1)).kind() {
-                None => parse_iso8601(text, "time.parse", span)?,
+                None => parse_iso8601(&text, "time.parse", span)?,
                 Some(ValueKind::Text(format)) => {
-                    parse_with_layout(text, format, "time.parse", span)?
+                    parse_with_layout(&text, &format, "time.parse", span)?
                 }
                 Some(_) => {
                     return Err(Error::Runtime(
@@ -6021,7 +6037,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     span,
                 ));
             };
-            let seconds = seconds_for_instant(*timestamp, "time.from_unix", span)?;
+            let seconds = seconds_for_instant(timestamp, "time.from_unix", span)?;
             let instant = chrono::DateTime::from_timestamp(seconds, 0).ok_or_else(|| {
                 Error::Runtime(
                     format!(
@@ -6116,7 +6132,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                 Some(ValueKind::Text(s)) => s,
                 _ => return Err(Error::Runtime("json.parse requires text".to_string(), span)),
             };
-            parse_json(text, span)
+            parse_json(&text, span)
                 .map(Some)
                 .map_err(|e| Error::Runtime(e.to_string(), span))
         }
@@ -6138,7 +6154,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                 Some(ValueKind::Text(s)) => s,
                 _ => return Err(Error::Runtime("csv.parse requires text".to_string(), span)),
             };
-            parse_csv(text, span).map(Some)
+            parse_csv(&text, span).map(Some)
         }
         "csv_stringify" => {
             let value = args
@@ -6158,7 +6174,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            crate::formats::json_parse_lines(text, |line| {
+            crate::formats::json_parse_lines(&text, |line| {
                 parse_json(line, span).map_err(|error| error.message().to_string())
             })
             .map(Some)
@@ -6178,7 +6194,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                 Some(ValueKind::Text(s)) => s,
                 _ => return Err(Error::Runtime("toml.parse requires text".to_string(), span)),
             };
-            crate::formats::toml_parse(text)
+            crate::formats::toml_parse(&text)
                 .map(Some)
                 .map_err(|message| Error::Runtime(message, span))
         }
@@ -6294,7 +6310,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            network_get(url, span).map(Some)
+            network_get(&url, span).map(Some)
         }
         "network_post" => {
             let (url, data) = match ((args.first()).kind(), (args.get(1)).kind()) {
@@ -6306,7 +6322,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            network_post(url, data, span).map(Some)
+            network_post(&url, &data, span).map(Some)
         }
         // Testing module
         "expect" | "assert" => {
@@ -6380,7 +6396,8 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
             Ok(Some(Value::Nothing()))
         }
         "logging_set_level" => {
-            let level = match Value::kinds(args).as_slice() {
+            let kinds = Value::kinds(args);
+            let level = match kinds.as_slice() {
                 [ValueKind::Text(level)] => level,
                 _ => {
                     return Err(Error::Runtime(
@@ -6415,7 +6432,8 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
             Ok(Some(Value::Nothing()))
         }
         "logging_set_destination" => {
-            let destination = match Value::kinds(args).as_slice() {
+            let kinds = Value::kinds(args);
+            let destination = match kinds.as_slice() {
                 [ValueKind::Text(destination)] => destination,
                 _ => {
                     return Err(Error::Runtime(
@@ -6589,13 +6607,13 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                 // A byte is 0..=255, and the check is on the value rather than
                 // on a cast, so `bytes.write("f", [256])` is a refusal with a
                 // message instead of a file holding a wrapped zero.
-                if !value.is_finite() || value.fract() != 0.0 || *value < 0.0 || *value > 255.0 {
+                if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > 255.0 {
                     return Err(Error::Runtime(
                         format!("bytes.write was given {value}, which is not a byte (0 to 255)"),
                         span,
                     ));
                 }
-                out.push(*value as u8);
+                out.push(value as u8);
             }
             // Through the filesystem shim, like `files.write`: `std::fs` here
             // would compile for `wasm32-unknown-unknown`, pass every native test
@@ -6630,13 +6648,13 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                         span,
                     ));
                 };
-                if !value.is_finite() || value.fract() != 0.0 || *value < 0.0 || *value > 255.0 {
+                if !value.is_finite() || value.fract() != 0.0 || value < 0.0 || value > 255.0 {
                     return Err(Error::Runtime(
                         format!("bytes.text was given {value}, which is not a byte (0 to 255)"),
                         span,
                     ));
                 }
-                out.push(*value as u8);
+                out.push(value as u8);
             }
             // Not every byte list is text, and the failure names the byte
             // rather than reporting a replacement character three files later.
@@ -6721,7 +6739,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                 }
             };
             Ok(Some(Value::list(
-                decode_hex(span, text)?
+                decode_hex(span, &text)?
                     .into_iter()
                     .map(|byte| Value::Number(byte as f64))
                     .collect(),
@@ -6742,7 +6760,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                 }
             };
             Ok(Some(Value::list(
-                decode_base64(span, text)?
+                decode_base64(span, &text)?
                     .into_iter()
                     .map(|byte| Value::Number(byte as f64))
                     .collect(),
@@ -6780,7 +6798,7 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            match uuid::Uuid::parse_str(text) {
+            match uuid::Uuid::parse_str(&text) {
                 Ok(id) => Ok(Some(Value::Text(id.hyphenated().to_string()))),
                 Err(_) => Err(Error::Runtime(
                     format!("uuid.parse: '{text}' is not a UUID"),
@@ -7699,7 +7717,7 @@ pub(crate) fn json_stringify(value: &Value) -> std::result::Result<String, Strin
     match (value).kind() {
         ValueKind::Nothing => Ok("null".to_string()),
         ValueKind::YesNo(b) => {
-            if *b {
+            if b {
                 Ok("true".to_string())
             } else {
                 Ok("false".to_string())
@@ -7712,12 +7730,12 @@ pub(crate) fn json_stringify(value: &Value) -> std::result::Result<String, Strin
             if !n.is_finite() {
                 Ok("null".to_string())
             } else if n.fract() == 0.0 && n.abs() < 1e15 {
-                Ok(format!("{}", *n as i64))
+                Ok(format!("{}", n as i64))
             } else {
                 Ok(format!("{}", n))
             }
         }
-        ValueKind::Text(s) => Ok(json_escape_text(s)),
+        ValueKind::Text(s) => Ok(json_escape_text(&s)),
         ValueKind::List(items) => {
             let elements = items
                 .iter()
@@ -7747,7 +7765,7 @@ pub(crate) fn json_stringify(value: &Value) -> std::result::Result<String, Strin
             Some(text) => Ok(json_escape_text(text)),
             None => Ok("null".to_string()),
         },
-        ValueKind::Date(date) => Ok(json_escape_text(&crate::value::date_text(**date))),
+        ValueKind::Date(date) => Ok(json_escape_text(&crate::value::date_text(*date))),
         ValueKind::Duration(duration) => Ok(format!("{}", duration.as_seconds_f64())),
         // A decimal is written as an unquoted JSON number, using its exact
         // base-10 text. JSON numbers have no fixed precision, so nothing is
@@ -8417,9 +8435,9 @@ mod tests {
     /// have found it at the top level and never tested the cycle guard at all.
     fn cyclic_record_holding(value: Value) -> Value {
         let record = Value::record(crate::value::Fields::new());
-        let fields = match record.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected a record, got {other:?}"),
+        let fields = match record.kind_ref() {
+            Some(ValueKind::Record(fields)) => fields,
+            _ => panic!("expected a record, got {:?}", record.kind()),
         };
         let raw = Shared::as_ptr(fields) as *mut crate::value::Fields;
         // SAFETY: this test is the only thread touching the record and the map
@@ -8437,9 +8455,9 @@ mod tests {
     /// helper above.
     fn cyclic_object_holding(value: Value) -> Value {
         let object = Value::object("Node".to_string(), crate::value::Fields::new());
-        let fields = match object.kind() {
-            ValueKind::Object(inner) => &inner.fields,
-            other => panic!("expected an object, got {other:?}"),
+        let fields = match object.kind_ref() {
+            Some(ValueKind::Object(inner)) => &inner.fields,
+            _ => panic!("expected an object, got {:?}", object.kind()),
         };
         let raw = Shared::as_ptr(fields) as *mut crate::value::Fields;
         // SAFETY: single-threaded test; the shared map is unborrowed here.

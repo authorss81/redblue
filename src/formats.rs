@@ -872,12 +872,12 @@ fn archive_entries(value: &Value) -> Result<Vec<(String, Vec<u8>)>, String> {
                                 "archive entry '{name}' has a list member that is not a byte"
                             ));
                         };
-                        if number.fract() != 0.0 || !(0.0..=255.0).contains(number) {
+                        if number.fract() != 0.0 || !(0.0..=255.0).contains(&number) {
                             return Err(format!(
                                 "archive entry '{name}' has '{number}', which is not a byte"
                             ));
                         }
-                        bytes.push(*number as u8);
+                        bytes.push(number as u8);
                     }
                     bytes
                 }

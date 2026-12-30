@@ -37,7 +37,7 @@ use crate::lexer::{Lexer, TokenKind};
 use crate::parser::{open_block_depth, Expr, Parser, Program, Stmt};
 use crate::repl::style::{strip_escapes, Paint, Style, Theme};
 use crate::stdlib;
-use crate::value::{CapturedScope, FunctionBody, Value, ValueKind, ValueKindOption};
+use crate::value::{CapturedScope, FunctionBody, Value, ValueKind};
 
 /// How many lines a session keeps before the oldest is dropped. A terminal
 /// scrollback holds far more, so a session that outgrows this has already lost
@@ -972,8 +972,8 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
     // overflow looking at it.
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
-        match (value).kind() {
-            ValueKind::Record(fields) => {
+        match value.kind_ref() {
+            Some(ValueKind::Record(fields)) => {
                 let label = format!(
                     "record {{{}}}",
                     fields
@@ -984,7 +984,7 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
                 );
                 shapes.entry(label.clone()).or_insert(label);
             }
-            ValueKind::Object(object)
+            Some(ValueKind::Object(object))
                 if crate::fiber::is_handle_marker_name(&object.name)
                     || crate::channel::is_channel_marker_value(value) =>
             {
@@ -992,7 +992,7 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
                 // machinery: its opaque allocation tag is not a session shape
                 // to list.
             }
-            ValueKind::Object(object) => {
+            Some(ValueKind::Object(object)) => {
                 let label = format!(
                     "object {} {{{}}}",
                     object.name,
@@ -1014,7 +1014,7 @@ fn collect_shape_labels(value: &Value, vm: &Vm, shapes: &mut BTreeMap<String, St
                 };
                 shapes.entry(rendered.clone()).or_insert(rendered);
             }
-            ValueKind::List(items) => pending.extend(items.iter()),
+            Some(ValueKind::List(items)) => pending.extend(items.iter()),
             _ => {}
         }
     }
@@ -3844,8 +3844,8 @@ impl Repl {
         }
         lines.push(format!("value: {}", value));
 
-        let (fields, methods) = match value.kind() {
-            ValueKind::Record(fields) => (
+        let (fields, methods) = match value.kind_ref() {
+            Some(ValueKind::Record(fields)) => (
                 Some(fields.clone()),
                 object_type
                     .as_deref()
@@ -3853,7 +3853,7 @@ impl Repl {
                     .map(|(_, methods)| methods)
                     .unwrap_or_default(),
             ),
-            ValueKind::Object(object) => {
+            Some(ValueKind::Object(object)) => {
                 let methods = self
                     .vm
                     .object_type_members(&object.name)
@@ -4067,10 +4067,10 @@ impl Repl {
                 .to_string()
         })?;
         let owned: String;
-        let input = match (value).kind() {
-            ValueKind::Text(text) => text.as_str(),
-            other => {
-                owned = other.to_string();
+        let input = match value.kind_ref() {
+            Some(ValueKind::Text(text)) => text.as_str(),
+            _ => {
+                owned = value.to_string();
                 owned.as_str()
             }
         };
@@ -4767,7 +4767,11 @@ impl Repl {
     fn callee_body(&self, call: &introspect::Call, module: Option<&str>) -> Option<&[Stmt]> {
         let declared = match (module, &call.receiver) {
             (Some(_), Some(receiver)) => {
-                match (self.vm.object_method(receiver, &call.member)).kind() {
+                match self
+                    .vm
+                    .object_method(receiver, &call.member)
+                    .and_then(Value::kind_ref)
+                {
                     Some(ValueKind::Function(function)) => Some(&function.body),
                     _ => None,
                 }

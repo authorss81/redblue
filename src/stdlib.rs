@@ -517,10 +517,12 @@ pub fn dotted_call_reaches(
 /// argument side alone, and a receiver that is not a list is refused by the
 /// receiver path rather than here.
 pub fn map_function(args: &[Value]) -> Result<&FunctionValue, String> {
-    match Value::kinds(args).as_slice() {
-        [ValueKind::Function(function)] => Ok(function),
+    match args {
         [] => Err("map requires a function, but no argument was given".to_string()),
-        [one] => Err(format!("map requires a function, but was given {one}")),
+        [one] => match one.kind_ref() {
+            Some(ValueKind::Function(function)) => Ok(function.as_ref()),
+            _ => Err(format!("map requires a function, but was given {one}")),
+        },
         many => Err(format!(
             "map requires a function, but was given {} arguments",
             many.len()
@@ -535,14 +537,16 @@ pub fn map_function(args: &[Value]) -> Result<&FunctionValue, String> {
 /// message is what lets a caller tell which call was wrong when a program has
 /// several of them.
 pub fn list_function<'a>(operation: &str, args: &'a [Value]) -> Result<&'a FunctionValue, String> {
-    match Value::kinds(args).as_slice() {
-        [ValueKind::Function(function)] => Ok(function),
+    match args {
         [] => Err(format!(
             "{operation} requires a function, but no argument was given"
         )),
-        [one] => Err(format!(
-            "{operation} requires a function, but was given {one}"
-        )),
+        [one] => match one.kind_ref() {
+            Some(ValueKind::Function(function)) => Ok(function.as_ref()),
+            _ => Err(format!(
+                "{operation} requires a function, but was given {one}"
+            )),
+        },
         many => Err(format!(
             "{operation} requires a function, but was given {} arguments",
             many.len()
@@ -560,15 +564,27 @@ pub fn list_function<'a>(operation: &str, args: &'a [Value]) -> Result<&'a Funct
 /// and the second is the start value. That keeps `reduce(xs, f, start)`
 /// answering for every kind of start value, including a function seed.
 pub fn reduce_parts(args: &[Value]) -> Result<(&FunctionValue, Option<&Value>), String> {
-    match Value::kinds(args).as_slice() {
-        [ValueKind::Function(function)] => Ok((function, None)),
+    match args {
+        [] => Err("reduce requires a function, but no argument was given".to_string()),
+        [one] => match one.kind_ref() {
+            Some(ValueKind::Function(function)) => Ok((function.as_ref(), None)),
+            _ => Err(format!("reduce requires a function, but was given {one}")),
+        },
         // This arm also matches two functions. The documented `reduce(xs, f,
         // start)` order takes precedence there, so a function-valued start is
         // read as the accumulator rather than refused.
-        [ValueKind::Function(function), _] => Ok((function, args.get(1))),
-        [_, ValueKind::Function(function)] => Ok((function, args.first())),
-        [] => Err("reduce requires a function, but no argument was given".to_string()),
-        [one] => Err(format!("reduce requires a function, but was given {one}")),
+        [first, second] if matches!(first.kind_ref(), Some(ValueKind::Function(_))) => {
+            let Some(ValueKind::Function(function)) = first.kind_ref() else {
+                unreachable!("the guard checked the first argument is a function");
+            };
+            Ok((function.as_ref(), Some(second)))
+        }
+        [first, second] if matches!(second.kind_ref(), Some(ValueKind::Function(_))) => {
+            let Some(ValueKind::Function(function)) = second.kind_ref() else {
+                unreachable!("the guard checked the second argument is a function");
+            };
+            Ok((function.as_ref(), Some(first)))
+        }
         many => Err(format!(
             "reduce requires a function and an optional start value, but was given {} arguments",
             many.len()
@@ -1285,7 +1301,7 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         },
         "pow" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
             (ValueKind::Number(base), ValueKind::Number(exponent)) => {
-                let result = base.powf(*exponent);
+                let result = base.powf(exponent);
                 // A negative base with a fractional exponent has no real answer,
                 // and an overflow has none that is finite. Both are refused the
                 // same way `sqrt` refuses a negative, rather than becoming a
@@ -1302,7 +1318,7 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         "cos" => Some(args.first()?.unary("cos")),
         "tan" => Some(args.first()?.unary("tan")),
         "log" => match (args.first()?).kind() {
-            ValueKind::Number(n) if *n > 0.0 => Some(Value::Number(n.ln())),
+            ValueKind::Number(n) if n > 0.0 => Some(Value::Number(n.ln())),
             _ => Some(Value::Nothing()),
         },
         "exp" => match (args.first()?).kind() {
@@ -1361,7 +1377,7 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<String>>()
-                    .join(by),
+                    .join(&by),
             )),
             _ => None,
         },
@@ -1913,16 +1929,16 @@ fn text_index(
 ) -> crate::error::Result<usize> {
     match (value).kind() {
         ValueKind::Number(number)
-            if number.is_finite() && number.fract() == 0.0 && *number >= 0.0 =>
+            if number.is_finite() && number.fract() == 0.0 && number >= 0.0 =>
         {
-            if *number > usize::MAX as f64 {
+            if number > usize::MAX as f64 {
                 return Err(text_utility_error(
                     span,
                     name,
                     &format!("the {argument} is too large"),
                 ));
             }
-            Ok(*number as usize)
+            Ok(number as usize)
         }
         ValueKind::Number(_) => Err(text_utility_error(
             span,
@@ -1978,10 +1994,10 @@ fn text_utility_width(
         ValueKind::Number(number)
             if number.is_finite()
                 && number.fract() == 0.0
-                && *number >= 1.0
-                && *number <= MAX_TEXT_UTILITY_WIDTH as f64 =>
+                && number >= 1.0
+                && number <= MAX_TEXT_UTILITY_WIDTH as f64 =>
         {
-            Ok(*number as usize)
+            Ok(number as usize)
         }
         ValueKind::Number(_) => Err(text_utility_error(
             span,
@@ -2479,7 +2495,8 @@ fn regex_builtin(
             Ok(Value::YesNo(expression.is_match(text)))
         }
         "regex_capture" => {
-            let (text, pattern, group) = match Value::kinds(args).as_slice() {
+            let kinds = Value::kinds(args);
+            let (text, pattern, group) = match kinds.as_slice() {
                 [ValueKind::Text(text), ValueKind::Text(pattern), ValueKind::Number(group)] => {
                     (text, pattern, *group)
                 }
@@ -2522,7 +2539,8 @@ fn regex_builtin(
             }
         }
         "regex_replace" => {
-            let (text, pattern, replacement) = match Value::kinds(args).as_slice() {
+            let kinds = Value::kinds(args);
+            let (text, pattern, replacement) = match kinds.as_slice() {
                 [ValueKind::Text(text), ValueKind::Text(pattern), ValueKind::Text(replacement)] => {
                     (text, pattern, replacement)
                 }
@@ -2569,8 +2587,13 @@ fn regex_text_and_pattern<'a>(
     name: &str,
     args: &'a [Value],
 ) -> crate::error::Result<(&'a str, &'a str)> {
-    match Value::kinds(args).as_slice() {
-        [ValueKind::Text(text), ValueKind::Text(pattern)] => Ok((text, pattern)),
+    match args {
+        [text, pattern] => match (text.kind_ref(), pattern.kind_ref()) {
+            (Some(ValueKind::Text(text)), Some(ValueKind::Text(pattern))) => {
+                Ok((text.as_str(), pattern.as_str()))
+            }
+            _ => Err(regex_argument_error(span, name, "text and a pattern")),
+        },
         _ => Err(regex_argument_error(span, name, "text and a pattern")),
     }
 }

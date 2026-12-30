@@ -1146,3 +1146,59 @@ When executing any optimization phase, the agent must adhere to the following pr
   cargo test --test phase_216_fast_path_integration_test
   ```
 
+
+### Phase 219: Inline Quiet-NaN-Boxed Scalar `Value`
+* **Representation Mechanism**:
+  * `src/value.rs` replaces the one-word `Value(Arc<ValueKind>)` handle with an
+    inline quiet-NaN-boxed `pub struct Value(u64)`. `Number`, `YesNo` and
+    `Nothing` live entirely in the eight-byte word; `Nothing` and `YesNo` use
+    reserved top-16-bit quiet-NaN tags, all NaN payloads canonicalize to
+    `0x7FF8_0000_0000_0000`, and other floats keep their exact IEEE-754 bits
+    (including `-0.0`, ±Infinity, subnormals and 53-bit integer boundaries).
+  * Constructing, cloning, reading and comparing a scalar touches the heap zero
+    times (formerly each scalar allocated an `Arc<ValueKind>`). Heap-backed
+    containers still use a shared `CycleCell` node behind the tagged heap
+    pointer, preserving shared reads, copy-on-write writes, iterative drop and
+    the existing cycle collector.
+  * `Value::kind()` returns an owned `ValueKind` snapshot so inline scalars can
+    be inspected through the existing enum API; borrow-sensitive hot paths use
+    the internal borrowed accessors.
+* **Hardware**: Intel(R) Xeon(R) 6973P-C (4 vCPU visible), Linux
+  7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`, debug build
+  (`cargo build --bin rb`), same machine back-to-back. Baseline binary built
+  from commit `12b29c0`; phase-219 binary built from the working tree.
+* **Allocation / size result**: `size_of::<Value>() == 8` inside and outside the
+  baseline. Scalar construction allocations per value: **1 → 0** for `Number`,
+  `YesNo` and `Nothing` (`tests/phase_219_nan_boxing_test.rs` and updated
+  `tests/phase_149_allocation_test.rs` pin zero allocations; heap container
+  construction still allocates as expected).
+* **Measured Timings (`scripts/bench_vs_rust.py --runs 3`, medians)**:
+
+  | Benchmark | `rb run` before | `rb run` after | `--interpreter` before | `--interpreter` after | Interpreter speedup | AOT before | AOT after |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | `tight_int_loop` | 0.0123 s | 0.0113 s | 2.5791 s | 2.1469 s | **1.20×** | 0.0272 s | 0.0261 s |
+  | `call_loop_500k` | 0.0074 s | 0.0070 s | 3.1999 s | 2.9260 s | **1.09×** | 0.0230 s | 0.0223 s |
+  | `fib_24` | 0.0038 s | 0.0042 s | 0.6906 s | 0.6283 s | **1.10×** | 0.0185 s | 0.0191 s |
+  | `list_sum_50k` | 0.7740 s | 0.7474 s | 0.3884 s | 0.3544 s | **1.10×** | 0.7239 s | 0.7179 s |
+
+  The tree-walking engine improved across all four workloads (1.09×–1.20×)
+  because scalar construction in hot paths became allocation-free. JIT/AOT
+  timings were mostly modest gains, with `fib_24` JIT/AOT within run noise
+  (0.90×/0.97×); `list_sum_50k` remains on the documented bytecode fallback.
+* **Bytecode fixed point and semantic parity**: `rb compile` of a representative
+  program from the baseline and phase-219 binaries produces byte-identical
+  `.rbc` files (`cmp` exit 0), and both binaries print the same answers
+  (`45`, `9007199254740992`, `yes`) for exact integers, zero comparison and
+  a loop. `tests/phase_219_nan_boxing_test.rs` (6 tests) pins size, zero scalar
+  allocations, canonical NaN non-equality, exact `-0.0`/±Infinity/53-bit bits,
+  guarded non-finite refusal and both-engine parity; the full library suite
+  (`cargo test --lib`) is green with 1149 passed.
+* **Reproduction**:
+  ```bash
+  cargo build --bin rb
+  TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
+    --rb target/debug/rb --runs 3 \
+    --md-out target/tmp/phase219_after.md --json-out target/tmp/phase219_after.json
+  cargo test --test phase_219_nan_boxing_test \
+    --test phase_149_allocation_test --test phase_149_value_size_test
+  ```

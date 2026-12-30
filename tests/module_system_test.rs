@@ -2387,11 +2387,13 @@ mod cli_flags {
 
     #[track_caller]
     fn cli_field<'a>(record: &'a Value, name: &str) -> &'a Value {
-        let ValueKind::Record(fields) = (record).kind() else {
+        let ValueKind::Record(fields) = record.kind() else {
             panic!("expected a record, got {}", record.type_name());
         };
-        fields
-            .get(name)
+        // The cloned handle only borrows the map storage that `record` owns;
+        // the test never mutates the record while the borrow is live.
+        let map: &redblue::Fields = unsafe { &*redblue::intrusive::Shared::as_ptr(&fields) };
+        map.get(name)
             .unwrap_or_else(|| panic!("the record should have a `{name}` field"))
     }
 
