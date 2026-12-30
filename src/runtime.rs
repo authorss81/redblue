@@ -2346,17 +2346,17 @@ fn random_float(span: Span, min: f64, max: f64) -> Result<Value> {
 /// answer a draw out of `[0, 1)` because the argument was ignored, which is a
 /// working call that means nothing.
 fn random_range(span: Span, name: &str, args: &[Value], default_max: f64) -> Result<(f64, f64)> {
-    match (
-        args.first().and_then(Value::as_number),
-        args.get(1).and_then(Value::as_number),
-    ) {
-        (None, None) => Ok((0.0, default_max)),
-        (Some(min), Some(max)) => Ok((min, max)),
-        (Some(max), None) => Ok((0.0, max)),
-        _ => Err(Error::Runtime(
-            format!("{name} requires numbers, as in {name}(1, 6)"),
-            span,
-        )),
+    let refusal = || Error::Runtime(format!("{name} requires numbers, as in {name}(1, 6)"), span);
+    match args {
+        [] => Ok((0.0, default_max)),
+        [max] => match max.as_number() {
+            Some(max) => Ok((0.0, max)),
+            None => Err(refusal()),
+        },
+        [min, max, ..] => match (min.as_number(), max.as_number()) {
+            (Some(min), Some(max)) => Ok((min, max)),
+            _ => Err(refusal()),
+        },
     }
 }
 

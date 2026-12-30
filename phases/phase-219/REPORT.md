@@ -4,7 +4,7 @@
 | File | Lines | What |
 |---|---|---|
 | `src/value.rs` | extensive | Replaced `Value(Arc<ValueKind>)` with an 8-byte inline quiet-NaN-boxed `Value(u64, PhantomData<Arc<CycleCell>>)`: `Nothing`/`YesNo` reserved quiet-NaN tags, canonicalized NaN, raw non-NaN IEEE-754 floats, tagged heap pointer for `ValueKind` in `Arc<CycleCell>`. Added inline encoding/decoding fast paths, `heap_identity`, borrowed `kind_ref` for hot/borrow-sensitive paths, and adapted cycle collection, drop, equality, hashing, display and cfg(test) cycle tests to the tagged word. Also updated stale representation docs and stabilized the process-wide purple-buffer cycle tests against parallel-test root pollution. Review hardening: heap-address packing now fails closed with release-active alignment/51-bit range assertions plus a compile-time `CycleCell` alignment check; the zero-sized `PhantomData<Arc<CycleCell>>` marker ties `Value`'s auto traits to the cell; `KindMut` keeps inline scalars in an inline scratch variant instead of re-encoding them as heap tags; `value_identity` is heap-only and panics clearly on inline scalars; `step_eq` compares borrowed kinds without cloning owned snapshots. Review hardening: `type_name`, `is_truthy`, `Debug`/`Display` and hot interpreter/VM/channel/runtime/stdlib paths borrow kinds via `kind_ref`/`with_kind`/`as_*` accessors instead of cloning owned `ValueKind` snapshots (including heap-text introspection, equality mixed-kind scans, indexing, sorting, hashing, JSON and text builtins). |
-| `src/runtime.rs` | +− | Adapted owned list transformations to the new scalar/heap representation; `take`/`skip` inspect argument kinds without retaining cloned list handles, preserving in-place buffer reuse. Fixed `files.create_exclusive` optional content check so a present inline-scalar argument (e.g. `5`) is refused as non-text instead of being mistaken for a missing argument and treated as empty content. |
+| `src/runtime.rs` | +− | Adapted owned list transformations to the new scalar/heap representation; `take`/`skip` inspect argument kinds without retaining cloned list handles, preserving in-place buffer reuse. Fixed `files.create_exclusive` optional content check so a present inline-scalar argument (e.g. `5`) is refused as non-text instead of being mistaken for a missing argument and treated as empty content. Fixed `random_range` arity dispatch so a present non-number bound is refused instead of being conflated with a missing argument by the `as_number()` conversion. |
 | `src/window.rs` | +− | Adapted `window.rs` to `kind_ref()` and fixed malformed-event validation so a present inline-scalar field (`kind`, `key`, `button`) is refused as the wrong type with its type name instead of being mistaken for a missing field. |
 | `src/bytecode/vm.rs`, `src/interpreter.rs`, `src/channel.rs`, `src/ffi.rs`, `src/path.rs`, `src/parallel.rs`, `src/registry.rs`, `src/repl/mod.rs`, `src/repl/weight.rs`, `src/statistics.rs`, `src/stream.rs`, `src/tui.rs`, `src/upgrade.rs`, `src/window.rs`, `src/cli.rs`, `src/formats.rs`, `src/matrix.rs`, `src/package.rs`, `src/pattern.rs`, `src/stdlib.rs`, `src/repl/render.rs`, `src/bytecode/jit.rs` | +− | Adapted for owned `Value::kind()` snapshots and internal `kind_ref()` borrows, scalar inline values and heap-node identities without changing language semantics. |
 | `src/value.rs` cfg(test) | +− | Serialized cycle tests against parallel incidental purple-root buffering and updated test helpers for the new heap-node/scalar split. |
@@ -39,6 +39,9 @@
 | `edge_value_identity_requires_a_heap_allocation` | Failure assertion: `value_identity` panics for `Number`/`YesNo`/`Nothing` inline scalars; shared clones share an identity while independent heap values differ. |
 | `edge_heap_value_crosses_threads_with_shared_node` | Auto-trait check: `Value: Send + Sync` and a shared record moves across a thread boundary while the original remains usable. |
 | `edge_kind_mut_and_append_keep_inline_scalars_inline` | Edge/boundary: inline scalar `kind_mut` reads/writes and refused `append`/`set_field` allocate zero nodes and keep `heap_identity() == None`; mutating a scalar to a heap kind promotes it cleanly. |
+| `edge_random_range_refuses_wrong_typed_bounds_in_either_position` | Type mismatch: a wrong-typed bound in first, second or single position is refused as a Runtime error rather than read as a missing argument. |
+| `edge_random_range_keeps_its_default_and_partial_argument_forms` | Empty/singleton/boundary: no-argument default, one-argument upper bound and equal two-argument range remain unchanged. |
+| `failure_random_range_names_the_builtin_for_a_wrong_typed_bound` | Failure assertion: refused bounds produce a named Runtime error containing the builtin name and "requires numbers". |
 
 ## Gates
 | Gate | Result |
@@ -47,7 +50,8 @@
 | `cargo clippy --all-targets -- -D warnings` | pass |
 | `cargo check --lib` | pass |
 | `cargo test` | Not run locally (full suite is CI-only per local execution discipline; CI is the authority) |
-| library unit suite (`--lib`) | pass (1,157 tests, 0 failed, 0 ignored) |
+| library unit suite (`--lib`) | pass (1,158 tests, 0 failed, 0 ignored) |
+| `cargo test --test random_builtin_test` | pass (25 tests, 0 failed, 0 ignored) |
 | `cargo test --test phase_212_window_test` | pass (27 tests, 0 failed, 0 ignored) |
 | `cargo test --test phase_155_intrusive_rc_test` | pass (16 tests, 0 failed, 0 ignored) |
 | `cargo test --test phase_203_sysmon_core_test` | pass (6 tests, 0 failed, 0 ignored) |
