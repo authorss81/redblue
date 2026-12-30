@@ -43,7 +43,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         "percentile" => {
             let numbers = one_list(span, name, args)?;
             let rank = match (args.get(1)).kind() {
-                Some(ValueKind::Number(rank)) => *rank,
+                Some(ValueKind::Number(rank)) => rank,
                 Some(other) => {
                     return Err(Error::Runtime(
                         format!(
@@ -73,7 +73,7 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
 
 fn one_list(span: Span, name: &str, args: &[Value]) -> Result<Vec<f64>> {
     match (args.first()).kind() {
-        Some(ValueKind::List(items)) => numbers_from(span, name, items),
+        Some(ValueKind::List(items)) => numbers_from(span, name, &items),
         Some(other) => Err(Error::Runtime(
             format!(
                 "{name} requires a list of numbers, but was given {}",
@@ -91,7 +91,7 @@ fn one_list(span: Span, name: &str, args: &[Value]) -> Result<Vec<f64>> {
 fn two_lists(span: Span, name: &str, args: &[Value]) -> Result<(Vec<f64>, Vec<f64>)> {
     let left = one_list(span, name, args)?;
     let right = match (args.get(1)).kind() {
-        Some(ValueKind::List(items)) => numbers_from(span, name, items)?,
+        Some(ValueKind::List(items)) => numbers_from(span, name, &items)?,
         Some(other) => {
             return Err(Error::Runtime(
                 format!(
@@ -116,7 +116,7 @@ fn numbers_from(span: Span, name: &str, items: &[Value]) -> Result<Vec<f64>> {
         .iter()
         .enumerate()
         .map(|(index, item)| match (item).kind() {
-            ValueKind::Number(number) => finite_number(*number, span),
+            ValueKind::Number(number) => finite_number(number, span),
             other => Err(Error::Runtime(
                 format!(
                     "{name} requires a list of numbers, but item {index} is {}",
@@ -474,7 +474,7 @@ mod tests {
         let ValueKind::Number(midpoint) = midpoint.kind() else {
             panic!("median should answer a number, got {midpoint:?}");
         };
-        assert_eq!(*midpoint, 0.0);
+        assert_eq!(midpoint, 0.0);
         assert!(
             midpoint.is_sign_positive(),
             "the midpoint of opposite-sign subnormals should be +0.0, got {midpoint:?}"
@@ -530,7 +530,7 @@ mod tests {
         assert!(quarter.is_finite(), "the quarter rank was {quarter}");
         // The exact quarter rank is -MAX/2; the literal is the reference value
         // independent of how the interpolation is written.
-        assert_eq!(*quarter, -8.988465674311579e307);
+        assert_eq!(quarter, -8.988465674311579e307);
     }
 
     #[test]
@@ -622,13 +622,13 @@ mod tests {
         let x = numbers(&["1", "2", "3"]);
         let y = numbers(&["2", "4", "6"]);
         let rising = match run("correlation", &[list(&x), list(&y)]).unwrap().kind() {
-            ValueKind::Number(number) => *number,
+            ValueKind::Number(number) => number,
             other => panic!("correlation should answer a number, got {other:?}"),
         };
         assert!((rising - 1.0).abs() < 1e-12, "the rising line was {rising}");
         let z = numbers(&["6", "4", "2"]);
         let falling = match run("correlation", &[list(&x), list(&z)]).unwrap().kind() {
-            ValueKind::Number(number) => *number,
+            ValueKind::Number(number) => number,
             other => panic!("correlation should answer a number, got {other:?}"),
         };
         assert!(
@@ -650,7 +650,6 @@ mod tests {
         let ValueKind::Number(answer) = answer.kind() else {
             panic!("correlation should answer a number, got {answer:?}");
         };
-        let answer = *answer;
         assert!(
             (answer + 1.0).abs() < 1e-12,
             "the extreme falling line was {answer}"

@@ -228,7 +228,7 @@ impl TrustedKeys {
                     }
                 }
                 for key in ["public_key", "publicKey", "key"] {
-                    if let Some(text) = text_field(fields, key) {
+                    if let Some(text) = text_field(&fields, key) {
                         return self.add_key(&text);
                     }
                 }
@@ -1034,7 +1034,7 @@ fn index_declared_name(text: &str) -> Option<String> {
     let ValueKind::Record(fields) = document.kind() else {
         return None;
     };
-    let name = text_field(fields, "name")?;
+    let name = text_field(&fields, "name")?;
     let trimmed = name.trim();
     crate::manifest::is_module_name(trimmed).then(|| trimmed.to_string())
 }
@@ -1149,7 +1149,7 @@ fn parse_entry(
             Span::unknown(),
         ));
     };
-    let version_text = text_field(fields, "version")
+    let version_text = text_field(&fields, "version")
         .or_else(|| default_version.map(str::to_string))
         .ok_or_else(|| {
             Error::Runtime(
@@ -1166,9 +1166,9 @@ fn parse_entry(
             Span::unknown(),
         )
     })?;
-    let url = text_field(fields, "url")
-        .or_else(|| text_field(fields, "download"))
-        .or_else(|| text_field(fields, "download_url"))
+    let url = text_field(&fields, "url")
+        .or_else(|| text_field(&fields, "download"))
+        .or_else(|| text_field(&fields, "download_url"))
         .filter(|url| !url.trim().is_empty())
         .ok_or_else(|| {
             Error::Runtime(
@@ -1176,9 +1176,9 @@ fn parse_entry(
                 Span::unknown(),
             )
         })?;
-    let digest_text = text_field(fields, "sha256")
-        .or_else(|| text_field(fields, "checksum"))
-        .or_else(|| text_field(fields, "digest"))
+    let digest_text = text_field(&fields, "sha256")
+        .or_else(|| text_field(&fields, "checksum"))
+        .or_else(|| text_field(&fields, "digest"))
         .ok_or_else(|| {
             Error::Runtime(
                 format!("Registry index for '{name}' version {version} has no SHA-256 checksum"),
@@ -1186,9 +1186,9 @@ fn parse_entry(
             )
         })?;
     let sha256 = normalize_sha256(name, &version, &digest_text)?;
-    let manifest = text_field(fields, "manifest").filter(|text| !text.trim().is_empty());
-    let manifest_url = text_field(fields, "manifest_url").filter(|text| !text.trim().is_empty());
-    let manifest_sha256 = match text_field(fields, "manifest_sha256") {
+    let manifest = text_field(&fields, "manifest").filter(|text| !text.trim().is_empty());
+    let manifest_url = text_field(&fields, "manifest_url").filter(|text| !text.trim().is_empty());
+    let manifest_sha256 = match text_field(&fields, "manifest_sha256") {
         Some(text) if !text.trim().is_empty() => Some(normalize_sha256(name, &version, &text)?),
         Some(_) => {
             return Err(Error::Runtime(
@@ -1231,8 +1231,8 @@ fn parse_entry(
             ));
         }
     }
-    let provenance = parse_provenance(name, &version, fields)?;
-    let path = match text_field(fields, "path") {
+    let provenance = parse_provenance(name, &version, &fields)?;
+    let path = match text_field(&fields, "path") {
         Some(path) => Some(check_relative_path(name, &version, &path)?),
         None => None,
     };
@@ -1280,8 +1280,8 @@ fn parse_provenance(
 ) -> Result<Provenance> {
     let mut object = fields;
     if let Some(value) = fields.get("provenance") {
-        match value.kind() {
-            ValueKind::Record(inner) => object = inner,
+        match value.kind_ref() {
+            Some(ValueKind::Record(inner)) => object = inner,
             _ => {
                 return Err(provenance_error(
                     name,
@@ -1317,8 +1317,8 @@ fn parse_provenance(
     let mut signature_record = None;
     if signature.is_none() {
         if let Some(value) = object.get("signature") {
-            if let ValueKind::Record(nested) = value.kind() {
-                signature_record = Some(nested);
+            if let Some(ValueKind::Record(nested)) = value.kind_ref() {
+                signature_record = Some(nested.clone());
                 signature = provenance_text(nested, &["signature", "sig", "value"]);
                 if public_key.is_none() {
                     public_key = provenance_text(
@@ -1350,7 +1350,7 @@ fn parse_provenance(
         },
     )
     .or_else(|| {
-        signature_record.and_then(|nested| provenance_text(nested, &["algorithm", "alg", "type"]))
+        signature_record.and_then(|nested| provenance_text(&nested, &["algorithm", "alg", "type"]))
     });
     if let Some(algorithm) = algorithm {
         let normalized = algorithm.to_ascii_lowercase();

@@ -586,9 +586,9 @@ impl ChunkOutputGate {
 /// Reads the child functions of a `parallel.run` call.
 pub(crate) fn parse_tasks(args: &[Value]) -> Result<Vec<FunctionValue>, ParallelFailure> {
     let values: Vec<&Value> = if args.len() == 1 {
-        match args[0].kind() {
-            ValueKind::List(items) => items.iter().collect(),
-            ValueKind::Function(_) => vec![&args[0]],
+        match args[0].kind_ref() {
+            Some(ValueKind::List(items)) => items.iter().collect(),
+            Some(ValueKind::Function(_)) => vec![&args[0]],
             _ => {
                 return Err(runtime(format!(
                     "parallel.run expects a list of functions or function arguments, got {}",
@@ -607,8 +607,8 @@ pub(crate) fn parse_tasks(args: &[Value]) -> Result<Vec<FunctionValue>, Parallel
     }
     let mut functions = Vec::with_capacity(values.len());
     for value in values {
-        match value.kind() {
-            ValueKind::Function(function) => {
+        match value.kind_ref() {
+            Some(ValueKind::Function(function)) => {
                 if !function.params.is_empty() {
                     return Err(runtime(format!(
                         "parallel.run expects zero-argument functions, got '{}' which expects {} parameter(s)",
@@ -664,7 +664,7 @@ pub(crate) fn parse_collection_call(
         }
     };
     let function = match args[1].kind() {
-        ValueKind::Function(function) => (**function).clone(),
+        ValueKind::Function(function) => (*function).clone(),
         other => {
             return Err(runtime(format!(
                 "parallel.{method} expects a function as its second argument, got {}",

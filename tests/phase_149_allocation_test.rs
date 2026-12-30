@@ -1,14 +1,14 @@
-//! What the one-word handle does and does not allocate.
+//! What the inline NaN-boxed value does and does not allocate.
 //!
-//! Phase 149 was re-scoped to a one-word *handle* rather than IEEE-754
-//! NaN-boxing (see `phases/phase-149/ACCEPTANCE_STATUS.md`). In that design a
-//! scalar is still stored in an `Arc<ValueKind>`, so *constructing* one
-//! allocates. What the handle does give is an allocation-free *read*: cloning a
-//! binding is a refcount increment, and `type_name`/`is_truthy`/equality walk
-//! the shared variant without touching the allocator.
+//! Phase 219 replaced the one-word heap handle with quiet-NaN-boxed inline
+//! scalars (`pub struct Value(u64)`). A scalar is stored directly in the word,
+//! so both *constructing* and *reading* one that the compiler does not optimise
+//! away are allocation-free. Heap-backed values (text, list, record, object,
+//! function) still allocate their shared node.
 //!
-//! These two tests pin both halves of that statement, so the documentation
-//! cannot drift back into claiming inline primitives that were never shipped.
+//! These tests pin both the allocation-free construction/read and the heap
+//! allocation of a container, so the documentation cannot drift back to the
+//! superseded pointer-handle behaviour.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -53,7 +53,7 @@ fn edge_reading_a_scalar_does_not_allocate() {
     let _guard = SERIAL
         .lock()
         .expect("the allocation tests share one counter");
-    // Build the handles before the measurement: this design allocates them.
+    // Build the scalars before the measurement.
     let number = Value::Number(42.0);
     let same = Value::Number(42.0);
     let flag = Value::YesNo(true);
@@ -97,23 +97,46 @@ fn edge_reading_a_scalar_does_not_allocate() {
     assert_eq!(nothing_clone, nothing);
 }
 
-/// The honest other half: constructing a scalar still allocates its
-/// `Arc<ValueKind>` in the one-word-handle design. NaN boxing, which would
-/// remove this allocation, is deferred rather than claimed.
+/// Constructing a scalar stores it inline in the eight-byte word, so it must
+/// not allocate. A heap container does allocate its shared node, which proves
+/// the counter is armed inside the same measurement window.
 #[test]
-fn edge_constructing_a_scalar_still_allocates_the_handle() {
+fn edge_constructing_a_scalar_does_not_allocate_the_handle() {
     let _guard = SERIAL
         .lock()
         .expect("the allocation tests share one counter");
     TRACK_THIS_THREAD.with(|flag| flag.set(true));
     let before = ALLOCATIONS.load(Ordering::SeqCst);
     let number = Value::Number(1.0);
+    let flag = Value::YesNo(true);
+    let nothing = Value::Nothing();
     let after = ALLOCATIONS.load(Ordering::SeqCst);
     TRACK_THIS_THREAD.with(|flag| flag.set(false));
 
-    assert!(
-        after > before,
-        "the one-word handle allocates on construction; inline NaN-boxed scalars are deferred"
+    assert_eq!(
+        after, before,
+        "inline NaN-boxed scalars must not allocate on construction"
     );
     assert_eq!(number.type_name(), "number");
+    assert!(flag.is_truthy());
+    assert_eq!(nothing.type_name(), "nothing");
+
+    // `Vec::new()` performs no allocation, so the only allocation in this
+    // window is the list value's shared `CycleCell` node. That pins the node
+    // allocation itself instead of accidentally counting the `vec!` buffer.
+    TRACK_THIS_THREAD.with(|flag| flag.set(true));
+    let before_container = ALLOCATIONS.load(Ordering::SeqCst);
+    let list = Value::list(Vec::new());
+    let after_container = ALLOCATIONS.load(Ordering::SeqCst);
+    TRACK_THIS_THREAD.with(|flag| flag.set(false));
+    assert_eq!(
+        after_container - before_container,
+        1,
+        "a heap-backed list allocates exactly its shared node (no input allocation confounds it)"
+    );
+    assert_eq!(list.type_name(), "list");
+    assert!(
+        list.heap_identity().is_some(),
+        "a list value is backed by a heap node"
+    );
 }

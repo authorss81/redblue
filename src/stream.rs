@@ -307,10 +307,10 @@ fn named(registry: &Registry, call: &str, handle: &Value, span: Span) -> Result<
     let Some(ValueKind::Number(number)) = fields.get(ID_FIELD).map(Value::kind) else {
         return refuse(" whose id is not a reader's".to_string());
     };
-    if !number.is_finite() || number.fract() != 0.0 || *number < 0.0 {
+    if !number.is_finite() || number.fract() != 0.0 || number < 0.0 {
         return refuse(" whose id is not a reader's".to_string());
     }
-    let id = *number as u64;
+    let id = number as u64;
     let Some(ValueKind::Text(token)) = fields.get(TOKEN_FIELD).map(Value::kind) else {
         return refuse(" with no serial".to_string());
     };
@@ -523,7 +523,7 @@ mod tests {
             let Some(ValueKind::Number(id)) = fields.get(ID_FIELD).map(Value::kind) else {
                 panic!("a reader handle carries an id, got {handle}");
             };
-            *id
+            id
         };
         assert_eq!(id_of(&a), 1.0, "the first registry's first reader is id 1");
         assert_eq!(

@@ -44,7 +44,7 @@ fn settle() {
 }
 
 /// The fields storage behind a record value.
-fn fields_of(value: &Value) -> &Shared<Fields> {
+fn fields_of(value: &Value) -> Shared<Fields> {
     match value.kind() {
         ValueKind::Record(fields) => fields,
         other => panic!("expected a record, got {other:?}"),
@@ -70,7 +70,7 @@ fn closure_capturing(name: &str, captured: CapturedScope) -> Value {
 /// node a captured clone still points at; it registers the node it wrote
 /// through, exactly as a runtime write does.
 fn force_insert(value: &Value, name: &str, item: Value) {
-    let fields = Shared::as_ptr(fields_of(value)) as *mut Fields;
+    let fields = Shared::as_ptr(&fields_of(value)) as *mut Fields;
     // SAFETY: the test is the only thread touching the record, and the map is
     // not borrowed across the call.
     unsafe {
@@ -82,7 +82,7 @@ fn force_insert(value: &Value, name: &str, item: Value) {
 /// Removes a field through the map a record already owns, so a test can free a
 /// cycle's storage before a sweep runs.
 fn force_remove(value: &Value, name: &str) {
-    let fields = Shared::as_ptr(fields_of(value)) as *mut Fields;
+    let fields = Shared::as_ptr(&fields_of(value)) as *mut Fields;
     // SAFETY: the same single-threaded, unborrowed-map argument as
     // [`force_insert`].
     unsafe {
@@ -94,7 +94,7 @@ fn force_remove(value: &Value, name: &str) {
 /// plus the weak handle that observes whether its field storage was freed.
 fn self_cycle() -> (Value, SharedWeak<Fields>) {
     let record = Value::record(Fields::new());
-    let watch = Shared::downgrade(fields_of(&record));
+    let watch = Shared::downgrade(&fields_of(&record));
 
     let mut captured = CapturedScope::new();
     captured.insert("record".to_string(), record.clone());
@@ -108,7 +108,7 @@ fn self_cycle() -> (Value, SharedWeak<Fields>) {
 /// giving a genuine cycle the sweep has to break.
 fn deep_cycle(depth: usize) -> (Value, SharedWeak<Fields>) {
     let mut root = Value::record(Fields::new());
-    let bottom_watch = Shared::downgrade(fields_of(&root));
+    let bottom_watch = Shared::downgrade(&fields_of(&root));
     let bottom = root.clone();
 
     for _ in 0..depth {
