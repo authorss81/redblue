@@ -282,3 +282,75 @@ fn failure_guarded_number_refuses_non_finite() {
         "the 53-bit exact integer boundary must stay allowed"
     );
 }
+
+/// Every inline scalar is a present second argument, so `create_exclusive`
+/// must refuse it rather than mistaking the `kind_ref() == None` inline word
+/// for an omitted argument and silently creating an empty file.
+#[test]
+fn edge_create_exclusive_rejects_inline_scalar_content_on_both_engines() {
+    let path = "target/tmp/phase219/create_exclusive_inline_scalar.lock";
+    let _ = std::fs::remove_file(path);
+    std::fs::create_dir_all(Path::new(path).parent().expect("scratch parent"))
+        .expect("scratch directory");
+
+    for literal in ["5", "yes", "nothing"] {
+        let source = format!(r#"say files.create_exclusive("{path}", {literal})"#);
+        let error = both_engines(&source)
+            .expect_err("inline scalar content must be refused on both engines");
+        assert!(
+            error.to_string().contains("content must be text"),
+            "{literal}: {error}"
+        );
+        assert!(
+            !Path::new(path).exists(),
+            "{literal}: refused creation must not leave a file behind"
+        );
+    }
+}
+
+/// A refusal is a clean `Runtime` error, not a silent `no`, and the file is
+/// never created.
+#[test]
+fn failure_create_exclusive_refuses_numeric_content_without_creating_file() {
+    let path = "target/tmp/phase219/create_exclusive_refusal.lock";
+    let _ = std::fs::remove_file(path);
+    std::fs::create_dir_all(Path::new(path).parent().expect("scratch parent"))
+        .expect("scratch directory");
+
+    let error = both_engines(&format!(r#"say files.create_exclusive("{path}", 5)"#))
+        .expect_err("numeric content must fail");
+    assert!(matches!(error, Error::Runtime(..)), "{error:?}");
+    assert!(
+        error.to_string().contains("content must be text"),
+        "{error}"
+    );
+    assert!(
+        !Path::new(path).exists(),
+        "a refused create_exclusive must not touch the filesystem"
+    );
+}
+
+/// Missing content and text content still create on both engines.
+#[test]
+fn edge_create_exclusive_accepts_missing_and_text_content_on_both_engines() {
+    let dir = "target/tmp/phase219";
+    std::fs::create_dir_all(dir).expect("scratch directory");
+    for (name, argument) in [
+        ("missing.lock", ""),
+        ("empty.lock", r#", """#),
+        ("owner.lock", r#", "owner""#),
+    ] {
+        let path = format!("{dir}/{name}");
+        let _ = std::fs::remove_file(&path);
+        let source = format!(
+            "if files.exists(\"{path}\") then\n    files.delete(\"{path}\")\nend\nfiles.create_exclusive(\"{path}\"{argument})"
+        );
+        let result = both_engines(&source).expect("missing or text content is valid");
+        assert_eq!(
+            result,
+            Value::YesNo(true),
+            "{name}: both engines must report creation"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+}

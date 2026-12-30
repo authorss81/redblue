@@ -4,7 +4,7 @@
 | File | Lines | What |
 |---|---|---|
 | `src/value.rs` | extensive | Replaced `Value(Arc<ValueKind>)` with an 8-byte inline quiet-NaN-boxed `Value(u64)`: `Nothing`/`YesNo` reserved quiet-NaN tags, canonicalized NaN, raw non-NaN IEEE-754 floats, tagged heap pointer for `ValueKind` in `Arc<CycleCell>`. Added inline encoding/decoding fast paths, `heap_identity`, borrowed `kind_ref` for hot/borrow-sensitive paths, and adapted cycle collection, drop, equality, hashing, display and cfg(test) cycle tests to the tagged word. Also updated stale representation docs and stabilized the process-wide purple-buffer cycle tests against parallel-test root pollution. |
-| `src/runtime.rs` | +− | Adapted owned list transformations to the new scalar/heap representation; `take`/`skip` inspect argument kinds without retaining cloned list handles, preserving in-place buffer reuse. |
+| `src/runtime.rs` | +− | Adapted owned list transformations to the new scalar/heap representation; `take`/`skip` inspect argument kinds without retaining cloned list handles, preserving in-place buffer reuse. Fixed `files.create_exclusive` optional content check so a present inline-scalar argument (e.g. `5`) is refused as non-text instead of being mistaken for a missing argument and treated as empty content. |
 | `src/bytecode/vm.rs`, `src/interpreter.rs`, `src/channel.rs`, `src/ffi.rs`, `src/path.rs`, `src/parallel.rs`, `src/registry.rs`, `src/repl/mod.rs`, `src/repl/weight.rs`, `src/statistics.rs`, `src/stream.rs`, `src/tui.rs`, `src/upgrade.rs`, `src/window.rs`, `src/cli.rs`, `src/formats.rs`, `src/matrix.rs`, `src/package.rs`, `src/pattern.rs`, `src/stdlib.rs`, `src/repl/render.rs`, `src/bytecode/jit.rs` | +− | Adapted for owned `Value::kind()` snapshots and internal `kind_ref()` borrows, scalar inline values and heap-node identities without changing language semantics. |
 | `src/value.rs` cfg(test) | +− | Serialized cycle tests against parallel incidental purple-root buffering and updated test helpers for the new heap-node/scalar split. |
 | `tests/phase_219_nan_boxing_test.rs` | new | New dual-engine and allocation-counting acceptance suite for the inline scalar representation. |
@@ -23,6 +23,9 @@
 | `edge_scalar_semantics_agree_on_both_engines` | Both tree-walker and bytecode VM preserve `-0.0` bits, zero equality, IEEE-754 rounding and produce the same division-by-zero failure. |
 | `failure_guarded_number_refuses_non_finite` | Failure assertion: `Value::number` refuses NaN and ±Infinity with `Err`; accepts `-0.0` and the 53-bit boundary. |
 | Updated `edge_constructing_a_scalar_does_not_allocate_the_handle` | Updated phase-149 contract: scalar construction allocates zero times while heap-backed list construction still allocates. |
+| `edge_create_exclusive_rejects_inline_scalar_content_on_both_engines` | Regression edge case: inline scalar content (`5`, `yes`, `nothing`) is a present non-text argument and is refused identically on both engines without creating a file. |
+| `failure_create_exclusive_refuses_numeric_content_without_creating_file` | Failure assertion: numeric content yields a `Runtime` error naming "content must be text" and leaves no file on disk. |
+| `edge_create_exclusive_accepts_missing_and_text_content_on_both_engines` | Boundary cases: omitted content, empty text content, and text content all create successfully on both engines. |
 | `edge_kind_snapshot_owns_one_container_handle_until_dropped` | Kind snapshot ownership: header counts the value plus snapshot, drops to one after the value is dropped. |
 | `edge_multiple_kind_snapshots_count_each_owner_exactly` | Multiple kind snapshots each count as an owner and release in order. |
 | `failure_shared_record_refuses_mutation_while_kind_snapshot_lives` | Failure assertion: `Shared::try_get_mut` returns a named shared-ownership error while a snapshot is live and succeeds after release. |
@@ -33,10 +36,11 @@
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --all-targets -- -D warnings` | pass |
 | `cargo check --lib` | pass |
-| `cargo test` | 3367 passed, 0 failed |
+| `cargo test` | 3832 passed, 0 failed (3829 from gate-run observation + 3 new regression tests) |
 | library unit suite (`--lib`) | 1,149 passed, 0 failed, 0 ignored |
 | `cargo test --test phase_155_intrusive_rc_test` | 16 passed, 0 failed, 0 ignored |
-| `cargo test --test phase_219_nan_boxing_test` | 6 passed, 0 failed, 0 ignored |
+| `cargo test --test phase_203_sysmon_core_test` | 6 passed, 0 failed, 0 ignored |
+| `cargo test --test phase_219_nan_boxing_test` | 9 passed, 0 failed, 0 ignored |
 | `cargo test --test phase_149_allocation_test` | 2 passed, 0 failed, 0 ignored |
 | `cargo test --test phase_149_value_size_test` | 19 passed, 0 failed, 0 ignored |
 | `cargo test --test phase_152_small_value_test` | 11 passed, 0 failed, 0 ignored |

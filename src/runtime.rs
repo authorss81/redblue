@@ -5836,15 +5836,17 @@ fn builtin_dispatched(span: Span, name: &str, args: &[Value]) -> Result<Option<V
                     ))
                 }
             };
-            let content = match args.get(1).and_then(Value::kind_ref) {
+            let content = match args.get(1) {
                 None => "",
-                Some(ValueKind::Text(text)) => text.as_str(),
-                Some(_) => {
-                    return Err(Error::Runtime(
-                        "files.create_exclusive content must be text".to_string(),
-                        span,
-                    ))
-                }
+                Some(value) => match value.kind_ref() {
+                    Some(ValueKind::Text(text)) => text.as_str(),
+                    _ => {
+                        return Err(Error::Runtime(
+                            "files.create_exclusive content must be text".to_string(),
+                            span,
+                        ))
+                    }
+                },
             };
             crate::vfs::create_exclusive(path, content.as_bytes())
                 .map(|created| Some(Value::YesNo(created)))
