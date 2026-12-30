@@ -656,6 +656,23 @@ repeat
 until x > 10
 ```
 
+### Loop Body Bindings and Closures
+
+`for each` over a list and `for each ... from` open a fresh scope for every
+turn. The loop variable and any name first bound by `set` inside the body belong
+to that turn: a function declared in the turn captures the value that turn gave
+it, and the name is not visible after the loop. Assigning a name that already
+exists outside the loop updates that outer binding instead.
+
+`while`, `repeat ... times`, and `repeat ... until` do not open a per-turn scope
+of their own. A name first bound by `set` inside one of them belongs to the
+innermost enclosing `for each` / `for ... from` turn when it is written inside
+one, so it lives for the rest of that outer turn and its `while` iterations
+share the binding; with no enclosing sequence loop it belongs to the enclosing
+scope (a global at top level). In particular, a `while` inside a `for each`
+writes its body-local `set` into that enclosing turn scope, while a `for each`
+inside a `while` opens its own fresh per-turn scope for each inner turn.
+
 ### Break and Skip
 
 ```redblue

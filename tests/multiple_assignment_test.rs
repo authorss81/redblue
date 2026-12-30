@@ -800,6 +800,7 @@ give back result * 100 + X
 fn edge_a_loop_variable_shadowing_a_constant_is_a_local_target_on_both_vms() {
     let source = "\
 constant X to 1
+set y to 0
 for each X in [5]
     set X, y to X + 1, 2
 end
@@ -818,5 +819,92 @@ give back X * 100 + y
         result,
         number("102"),
         "the bytecode VM should write the loop variable and leave the constant alone"
+    );
+}
+
+/// A name first bound by a multiple assignment inside a loop body belongs to
+/// that turn, so closures capture each turn's own values on both engines.
+#[test]
+fn edge_multiple_assignment_body_locals_capture_each_turn_on_both_vms() {
+    let source = "\
+set fs to []
+for each i in [1, 2, 3]
+    set a, b to i, i * 10
+    set fs to push(fs, to () give back a + b end)
+end
+set total to 0
+for each f in fs
+    set total to total + f()
+end
+give back total
+";
+    assert_eq!(
+        eval(source),
+        number("66"),
+        "the tree VM should capture each turn's multiple-assignment bindings"
+    );
+
+    let chunk = redblue::bytecode::compile_source(source).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    let result = vm.run(&chunk).expect("compiled source should run");
+    assert_eq!(
+        result,
+        number("66"),
+        "the bytecode VM should capture each turn's multiple-assignment bindings"
+    );
+}
+
+/// A multiple-assignment body-local name is gone after the loop on both
+/// engines, producing a clean `Unknown variable` error.
+#[test]
+fn edge_multiple_assignment_body_local_is_gone_after_the_loop_on_both_vms() {
+    let source = "\
+for each i in [1]
+    set body_a, body_b to i, i
+end
+give back body_a
+";
+    let tree = redblue::run_source_value(source)
+        .expect_err("the tree VM should not know the body-local name after the loop");
+    assert!(
+        tree.to_string().contains("Unknown variable 'body_a'"),
+        "tree VM error: {tree}"
+    );
+
+    let chunk = redblue::bytecode::compile_source(source).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    let bytecode = vm
+        .run(&chunk)
+        .expect_err("the bytecode VM should not know the body-local name after the loop");
+    assert!(
+        bytecode.to_string().contains("Unknown variable 'body_a'"),
+        "bytecode VM error: {bytecode}"
+    );
+}
+
+/// A name already bound before the loop still receives a multiple assignment
+/// from inside the body, while a sibling new name stays per-turn.
+#[test]
+fn edge_multiple_assignment_body_updates_an_outer_binding_on_both_vms() {
+    let source = "\
+set total to 0
+for each i in [1, 2, 3]
+    set total, skip_me to total + i, i
+end
+give back total
+";
+    assert_eq!(
+        eval(source),
+        number("6"),
+        "the tree VM should update the outer binding"
+    );
+
+    let chunk = redblue::bytecode::compile_source(source).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    let result = vm.run(&chunk).expect("compiled source should run");
+    assert_eq!(
+        result,
+        number("6"),
+        "the bytecode VM should update the outer binding"
     );
 }
