@@ -145,6 +145,43 @@ fn binds_iteration_scope(kind: &str) -> bool {
     matches!(kind, "for each" | "for each from")
 }
 
+/// Active per-turn scopes visible to a frame, innermost first.
+///
+/// Borrows the loop stack instead of collecting indices into a `Vec`, because
+/// [`BytecodeVm::store_target`] asks for this on every plain `STORE`. The
+/// `owner` pair is the block's enclosing loop frame and instruction offset when
+/// the frame is a child block (`catch`, `finally`, `test`, `object`) lexically
+/// inside a loop; only those entries matching that loop's range are included.
+struct VisibleIterationScopes<'a> {
+    loops: std::iter::Rev<std::slice::Iter<'a, Loop>>,
+    frame: usize,
+    owner: Option<(usize, u32)>,
+}
+
+impl Iterator for VisibleIterationScopes<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for entry in self.loops.by_ref() {
+            let Some(index) = entry.iteration_scope else {
+                continue;
+            };
+            if entry.frame == self.frame {
+                return Some(index);
+            }
+            if let Some((owner_frame, owner_top)) = self.owner {
+                if entry.frame == owner_frame
+                    && entry.top <= owner_top
+                    && owner_top <= entry.back_edge
+                {
+                    return Some(index);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// The name a loop binds, and what it was bound to before.
 struct LoopVariable {
     /// The name the loop's `STORE` writes.
@@ -563,6 +600,12 @@ struct Frame {
     /// bindings are the importing program's globals, exactly as they are for the
     /// tree-walking VM.
     globals_only: bool,
+    /// The local scope a fresh `set` inside a module body belongs to: the
+    /// module's own scope for the frame running that body, or a call's own
+    /// scope for a function frame entered from it. A handler or pattern scope
+    /// opened inside that body is transient and inherits the enclosing durable
+    /// scope, matching the tree-walking VM's `durable_scope`.
+    durable_scope: Option<usize>,
     /// The loops in this block, found once when the frame was pushed.
     sites: Vec<LoopSite>,
     /// The block's slot in [`BytecodeVm::numeric_blocks`], resolved on the
@@ -2256,6 +2299,7 @@ impl BytecodeVm {
             is_call: false,
             loop_owner: None,
             globals_only: false,
+            durable_scope: None,
             sites,
             numeric_block: None,
             entered: false,
@@ -2877,23 +2921,6 @@ impl BytecodeVm {
                 return;
             }
         }
-    }
-
-    fn set_var(&mut self, name: &str, value: Value) {
-        for scope in self.locals.iter_mut().rev() {
-            if scope.contains_key(name) {
-                crate::value::note_released_optional(scope.insert(name.to_string(), value));
-                return;
-            }
-        }
-        if self.module_depth > 0 {
-            if let Some(scope) = self.locals.last_mut() {
-                crate::value::note_released_optional(scope.insert(name.to_string(), value));
-            }
-            return;
-        }
-        self.note_explicit_global_value(name, &value);
-        self.set_global(name.to_string(), value);
     }
 
     /// Tracks whether a global write that reached the program's own bindings
@@ -4891,41 +4918,51 @@ impl BytecodeVm {
     /// around that entry point, skipping loops without a per-turn scope
     /// (`while`, `repeat`). A function call frame and a declared `module ... end`
     /// body are boundaries and never inherit an enclosing loop's turn scope.
-    fn visible_iteration_scopes(&self, frame: usize) -> Vec<usize> {
-        let mut scopes: Vec<usize> = self
-            .loops
-            .iter()
-            .rev()
-            .filter(|entry| entry.frame == frame)
-            .filter_map(|entry| entry.iteration_scope)
-            .collect();
-        let Some(current) = self.frames.get(frame) else {
-            return scopes;
+    fn visible_iteration_scopes(&self, frame: usize) -> VisibleIterationScopes<'_> {
+        let owner = if self.loops.is_empty() {
+            None
+        } else {
+            self.iteration_scope_owner(frame)
         };
-        if current.module_body.is_some() || current.is_call {
-            return scopes;
+        VisibleIterationScopes {
+            loops: self.loops.iter().rev(),
+            frame,
+            owner,
         }
-        let Some(owner) = current.loop_owner else {
-            return scopes;
-        };
+    }
+
+    /// The loop-owning frame and instruction offset whose turn scopes a child
+    /// block inherits, or `None` when `frame` is a module/call boundary or not
+    /// lexically inside a loop.
+    fn iteration_scope_owner(&self, frame: usize) -> Option<(usize, u32)> {
+        let current = self.frames.get(frame)?;
+        if current.module_body.is_some() || current.is_call {
+            return None;
+        }
+        let owner = current.loop_owner?;
         if self.frames.iter().enumerate().any(|(index, entry)| {
             index > owner.frame && index <= frame && (entry.module_body.is_some() || entry.is_call)
         }) {
-            return scopes;
+            return None;
         }
-        for entry in self.loops.iter().rev() {
-            if entry.frame == owner.frame
-                && entry.top <= owner.site.top
-                && owner.site.top <= entry.back_edge
-            {
-                if let Some(index) = entry.iteration_scope {
-                    if !scopes.contains(&index) {
-                        scopes.push(index);
-                    }
-                }
-            }
-        }
-        scopes
+        Some((owner.frame, owner.site.top))
+    }
+
+    /// The local scope a fresh `set` in a module body belongs to while `frame`
+    /// runs, taken from the innermost live module or call frame that owns one.
+    ///
+    /// A `catch`, `finally`, `test` or `object` frame is a child block of the
+    /// scope that entered it and carries no durable scope of its own, so a
+    /// fresh binding it makes goes to that enclosing module or call scope
+    /// rather than to the transient handler scope about to be truncated —
+    /// matching the tree-walking VM's `max(module_scope_base, frame_scope_base)`.
+    fn module_durable_scope(&self, frame: usize) -> Option<usize> {
+        self.frames
+            .iter()
+            .take(frame + 1)
+            .rev()
+            .find_map(|entry| entry.durable_scope)
+            .filter(|index| *index < self.locals.len())
     }
 
     /// The index in [`BytecodeVm::locals`] of the live per-turn scope of a loop
@@ -4937,19 +4974,17 @@ impl BytecodeVm {
     /// to that variable has to land in the same scope or a `set` would change a
     /// global the loop's own reads never see.
     fn iteration_scope_holding(&self, frame: usize, name: &str) -> Option<usize> {
-        self.visible_iteration_scopes(frame)
-            .into_iter()
-            .find(|index| {
-                self.locals
-                    .get(*index)
-                    .is_some_and(|scope| scope.contains_key(name))
-            })
+        self.visible_iteration_scopes(frame).find(|index| {
+            self.locals
+                .get(*index)
+                .is_some_and(|scope| scope.contains_key(name))
+        })
     }
 
     /// The innermost active per-turn scope visible to `frame`, whether or not it
     /// already binds a particular name.
     fn active_iteration_scope(&self, frame: usize) -> Option<usize> {
-        self.visible_iteration_scopes(frame).into_iter().next()
+        self.visible_iteration_scopes(frame).next()
     }
 
     /// Where a plain `STORE` will write, resolved exactly as [`BytecodeVm::bind`]
@@ -4957,6 +4992,9 @@ impl BytecodeVm {
     /// table the write landed in.
     fn store_target(&self, frame: usize, name: &str) -> StoreTarget {
         if self.frames[frame].globals_only {
+            if self.loops.is_empty() {
+                return StoreTarget::Global;
+            }
             if let Some(index) = self.iteration_scope_holding(frame, name) {
                 return StoreTarget::Local(index);
             }
@@ -4979,9 +5017,12 @@ impl BytecodeVm {
             if let Some(index) = self.active_iteration_scope(frame) {
                 return StoreTarget::Local(index);
             }
-            return match self.locals.len().checked_sub(1) {
+            return match self.module_durable_scope(frame) {
                 Some(index) => StoreTarget::Local(index),
-                None => StoreTarget::None,
+                None => match self.locals.len().checked_sub(1) {
+                    Some(index) => StoreTarget::Local(index),
+                    None => StoreTarget::None,
+                },
             };
         }
         if self.globals.contains_key(name) {
@@ -5068,13 +5109,11 @@ impl BytecodeVm {
     /// Whether `name` is bound in the per-turn iteration scope of an active
     /// `for each` or `for ... from` loop visible to `frame`.
     fn is_iteration_loop_variable(&self, frame: usize, name: &str) -> bool {
-        self.visible_iteration_scopes(frame)
-            .into_iter()
-            .any(|index| {
-                self.locals
-                    .get(index)
-                    .is_some_and(|scope| scope.contains_key(name))
-            })
+        self.visible_iteration_scopes(frame).any(|index| {
+            self.locals
+                .get(index)
+                .is_some_and(|scope| scope.contains_key(name))
+        })
     }
 
     /// A plain `STORE`: binds the top of the stack and remembers the binding it
@@ -5083,8 +5122,10 @@ impl BytecodeVm {
         // A write that lands in a scope is not a write to a constant: the
         // tree-walking VM writes a local of the same name rather than refusing
         // it, so this refuses only a write that reaches the globals above the
-        // module boundary. A loop's variable is that kind of shadow even though
-        // it is stored over the name it displaced rather than in a local scope.
+        // module boundary (a declared module's own scope is a local shadow,
+        // pinned by `edge_a_set_inside_a_module_does_not_rebind_a_constant_of_the_program`).
+        // A loop's variable is that kind of shadow even though it is stored
+        // over the name it displaced rather than in a local scope.
         let target = self.store_target(frame, name);
         if self.module_depth == 0
             && matches!(&target, StoreTarget::Global)
@@ -8628,6 +8669,7 @@ impl BytecodeVm {
         new_frame.locals_base = locals_base;
         new_frame.stack_base = self.stack.len();
         new_frame.is_call = true;
+        new_frame.durable_scope = Some(self.locals.len() - 1);
         // The package scope travels with the frame: a call only pushes a frame
         // here and the body runs later in `drive`, so a guard held in a local
         // would be dropped before the first instruction of the body.
@@ -8667,10 +8709,10 @@ impl BytecodeVm {
         let closure = self.make_function(&chunk, &path, &block);
         // Bind the name in the current scope before the `STORE`, exactly as the
         // tree-walker's `declare` does. Without this a declaration inside a call
-        // fell through `set_var` to the global scope, where a sibling call's
-        // same-named declaration replaced it and took the earlier closure's
-        // cache with it. A module's `globals_only` frame still binds globally,
-        // because that is how its members are published.
+        // fell through to the global scope, where a sibling call's same-named
+        // declaration replaced it and took the earlier closure's cache with it.
+        // A module's `globals_only` frame still binds globally, because that is
+        // how its members are published.
         if !self.frames[frame].globals_only {
             if let Some(scope) = self.locals.last_mut() {
                 crate::value::note_released_optional(
@@ -8694,7 +8736,12 @@ impl BytecodeVm {
         if let Some(pending) = self.pending_objects.last_mut() {
             pending.methods.insert(name, method);
         } else {
-            self.set_var(&name, method);
+            // Outside an object body a method declaration binds like any other
+            // fresh `set`, through the same target resolution `STORE` uses, so
+            // a handler or loop turn inside a declared module writes the
+            // module's durable scope rather than a transient scope that is
+            // truncated when the block ends.
+            self.bind(frame, &name, method);
         }
         self.advance(frame);
         Ok(())
@@ -9736,6 +9783,7 @@ impl BytecodeVm {
         // module's scope away is — the same arrangement a `catch` body's bound
         // name uses.
         module_frame.locals_base -= 1;
+        module_frame.durable_scope = Some(self.locals.len() - 1);
         module_frame.module_body = Some(name.clone());
         module_frame.module_exports = exports;
         if let Some(package) = module_package {

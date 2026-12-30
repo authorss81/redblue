@@ -813,7 +813,9 @@ pub struct Vm {
     /// body's own scope, while `module_depth` is above zero. A loop opened
     /// inside that body has an iteration scope above this index; a loop opened
     /// outside the module sits below it and must not capture the module's
-    /// writes.
+    /// writes. A function called from that body pushes its own frame scope
+    /// above this index, and a fresh `set` in the call belongs to that frame,
+    /// so `set_var` chooses the innermost of this and `frame_scope_base`.
     module_scope_base: usize,
     /// The names every VM is born holding: the builtins
     /// [`stdlib::builtins`] provides, by name.
@@ -1661,6 +1663,7 @@ impl Vm {
         // stale it would index the wrong scopes, and `DebugEvent::scope_base`
         // would hand the watcher the caller's bindings as the frame's own.
         self.frame_scope_base = 0;
+        self.module_scope_base = 0;
         self.loop_depth = 0;
         self.iteration_scope = None;
         self.loop_control = None;
@@ -3321,20 +3324,6 @@ impl Vm {
         Ok(())
     }
 
-    /// Binds `name` in the innermost live scope that already has it, and in a
-    /// global when no local scope does.
-    ///
-    /// This resolves a name exactly as [`Vm::get_var`] does, so a read and a
-    /// write of one name agree. It used to write only into the innermost scope
-    /// and fall straight through to a global otherwise, which meant that
-    /// assigning to a variable of an enclosing scope — a parameter from inside
-    /// a loop body, or a captured name from inside a function that closed over
-    /// it — silently created a global of that name instead.
-    ///
-    /// A write that would land on a global is refused when that global is a
-    /// constant, which is what makes `constant` a constant. A name a live local
-    /// scope already holds is that local's, so it is written there and a
-    /// constant is shadowed rather than overwritten.
     /// The refusal every write onto a constant shares: `Cannot assign to
     /// constant 'NAME'`.
     ///
@@ -3396,6 +3385,20 @@ impl Vm {
         self.set_global(name.to_string(), value);
     }
 
+    /// Binds `name` in the innermost live scope that already has it, and in a
+    /// global when no local scope does.
+    ///
+    /// This resolves a name exactly as [`Vm::get_var`] does, so a read and a
+    /// write of one name agree. It used to write only into the innermost scope
+    /// and fall straight through to a global otherwise, which meant that
+    /// assigning to a variable of an enclosing scope — a parameter from inside
+    /// a loop body, or a captured name from inside a function that closed over
+    /// it — silently created a global of that name instead.
+    ///
+    /// A write that would land on a global is refused when that global is a
+    /// constant, which is what makes `constant` a constant. A name a live local
+    /// scope already holds is that local's, so it is written there and a
+    /// constant is shadowed rather than overwritten.
     fn set_var(&mut self, name: &str, value: Value) -> Result<()> {
         for scope in self.locals.iter_mut().rev() {
             if scope.contains_key(name) {
@@ -3423,13 +3426,34 @@ impl Vm {
                     }
                 }
             }
-            if let Some(scope) = self.locals.last_mut() {
+            // A `while` or `repeat` pushes a transient scope for the turn and
+            // discards it when the turn ends, but neither loop opens a
+            // per-turn scope of its own (SPEC.md "Loop Body Bindings and
+            // Closures"). A body-local write with no enclosing sequence-loop
+            // turn scope belongs to the module's own scope, matching the
+            // bytecode VM's durable module/call scope rather than the transient
+            // turn scope that is about to be truncated. A function called from
+            // the module body runs in a frame above the module scope: its fresh
+            // writes belong to that frame, not to the module, and disappear
+            // when the call returns exactly as the bytecode VM's do. The
+            // innermost of those two durable scopes is therefore the target; if
+            // locals have been truncated below both bases, fall back to the
+            // innermost live scope as the bytecode VM's `checked_sub` does, so
+            // the write is never silently dropped.
+            let durable_scope = self.module_scope_base.max(self.frame_scope_base);
+            if let Some(scope) = self.locals.get_mut(durable_scope) {
+                crate::value::note_released_optional(scope.insert(name.to_string(), value));
+            } else if let Some(scope) = self.locals.last_mut() {
                 crate::value::note_released_optional(scope.insert(name.to_string(), value));
             }
             return Ok(());
         }
-        // A constant must be refused wherever it lives, before a fresh per-turn
-        // binding could shadow it.
+        // A constant must be refused when the write would reach the program's
+        // globals, before a fresh per-turn binding could shadow it. A write
+        // inside a declared module body that falls past the locals scan stays
+        // in the module's own scope, so it shadows a program constant rather
+        // than rebinding it — the same rule the bytecode VM's `store_plain`
+        // applies by refusing only a global target.
         self.refuse_constant_rebind(name)?;
         // A name first bound inside a for-each/range turn belongs to that turn,
         // unless an outer binding (a global, including a constant or builtin)
@@ -6602,6 +6626,7 @@ impl Vm {
         vm.call_depth = 0;
         vm.call_stack.clear();
         vm.frame_scope_base = 0;
+        vm.module_scope_base = 0;
         vm.frame_writes.clear();
         vm.loop_depth = 0;
         vm.iteration_scope = None;

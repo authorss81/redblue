@@ -1565,6 +1565,318 @@ fn edge_body_local_while_inside_for_each_in_an_imported_module_file_stays_per_tu
     );
 }
 
+/// With no enclosing sequence loop, a `while` / `repeat` inside a declared
+/// module body writes its body-local name into the module's own scope rather
+/// than a transient per-turn scope that is discarded when the turn ends. A
+/// closure declared after the loop reads every body-local value, matching the
+/// bytecode VM's module-local store target, and the name never leaks into the
+/// importing program's globals.
+#[test]
+fn edge_body_local_while_in_a_declared_module_keeps_body_local_in_module_scope() {
+    assert_both_yield_parsed(
+        "
+        module LoopScope
+            set n to 0
+            while n < 2
+                set last to n
+                set n to n + 1
+            end
+            repeat 2 times
+                set repeat_last to n
+                set n to n + 1
+            end
+            repeat
+                set until_last to n
+                set n to n + 1
+            until n > 5
+            to snapshot()
+                give back [last, repeat_last, until_last]
+            end
+            export snapshot
+        end
+        import LoopScope
+        LoopScope.snapshot()
+        ",
+        "[1, 3, 5]",
+    );
+    assert_both_error_containing(
+        "
+        module LoopScope
+            set n to 0
+            while n < 2
+                set module_only to n
+                set n to n + 1
+            end
+        end
+        import LoopScope
+        give back module_only
+        ",
+        "Unknown variable 'module_only'",
+    );
+}
+
+/// A function called from a declared module body writes its fresh `set` names
+/// into its own call frame, not into the module's scope: the helper still
+/// returns its value, but the name is gone when the call returns, so another
+/// module function reading it fails on both engines.
+#[test]
+fn edge_body_local_function_called_from_declared_module_keeps_fresh_set_in_its_frame() {
+    assert_both_yield_parsed(
+        "
+        module HelperResult
+            to helper()
+                set leak to 41
+                give back leak + 1
+            end
+            set seen to helper()
+            to result()
+                give back seen
+            end
+            export result
+        end
+        import HelperResult
+        HelperResult.result()
+        ",
+        "42",
+    );
+    assert_both_error_containing(
+        "
+        module HelperLeak
+            to helper()
+                set leak to 41
+                give back 1
+            end
+            helper()
+            to peek()
+                give back leak
+            end
+            export peek
+        end
+        import HelperLeak
+        HelperLeak.peek()
+        ",
+        "Unknown variable 'leak'",
+    );
+    assert_both_error_containing(
+        "
+        module HelperLoopLeak
+            to helper()
+                set n to 0
+                while n < 2
+                    set scratch to n
+                    set n to n + 1
+                end
+                give back scratch
+            end
+            helper()
+            to peek()
+                give back scratch
+            end
+            export peek
+        end
+        import HelperLoopLeak
+        HelperLoopLeak.peek()
+        ",
+        "Unknown variable 'scratch'",
+    );
+}
+
+/// `repeat ... times` and `repeat ... until` directly in a declared module body
+/// with no enclosing sequence loop keep their body-local names in the module
+/// scope on both engines; a direct failure assertion pins that the name never
+/// reaches the importing program's globals.
+#[test]
+fn edge_body_local_repeat_in_a_declared_module_keeps_body_local_in_module_scope() {
+    assert_both_yield_parsed(
+        "
+        module RepeatScope
+            set n to 0
+            repeat 2 times
+                set last to n
+                set n to n + 1
+            end
+            repeat
+                set until_last to n
+                set n to n + 1
+            until n > 4
+            to snapshot()
+                give back [last, until_last]
+            end
+            export snapshot
+        end
+        import RepeatScope
+        RepeatScope.snapshot()
+        ",
+        "[1, 4]",
+    );
+
+    let source = "
+        module RepeatScope
+            set n to 0
+            repeat 2 times
+                set repeat_only to n
+                set n to n + 1
+            end
+        end
+        import RepeatScope
+        give back repeat_only
+    ";
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    let (_vm, tree) = redblue::run_isolated(&ast);
+    let tree_error = tree.expect_err("a module body-local repeat name must not reach globals");
+    assert!(
+        tree_error
+            .to_string()
+            .contains("Unknown variable 'repeat_only'"),
+        "tree-walker error: {tree_error}"
+    );
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new();
+    vm.set_echo(false);
+    let result = vm.run(&chunk);
+    assert!(
+        result.is_err(),
+        "bytecode VM must reject the leaked repeat name: {result:?}"
+    );
+}
+
+/// A `try`/`catch`/`finally` inside a declared module body runs handler child
+/// frames, but a fresh `set` in either handler belongs to the module's own
+/// scope rather than the transient handler scope, so it survives the handler
+/// and is readable later in the module body on both engines.
+#[test]
+fn edge_body_local_try_catch_in_a_declared_module_keeps_handler_set_in_module_scope() {
+    assert_both_yield_parsed(
+        "
+        module HandlerScope
+            try
+                set bad to 1 + \"one\"
+            catch error problem
+                set from_catch to 40
+                set from_catch to from_catch + 1
+            finally
+                set from_finally to 1
+            end
+            to snapshot()
+                give back [from_catch, from_finally]
+            end
+            export snapshot
+        end
+        import HandlerScope
+        HandlerScope.snapshot()
+        ",
+        "[41, 1]",
+    );
+    assert_both_error_containing(
+        "
+        module HandlerLeak
+            try
+                set bad to 1 + \"one\"
+            catch error
+                set handler_only to 1
+            end
+        end
+        import HandlerLeak
+        give back handler_only
+        ",
+        "Unknown variable 'handler_only'",
+    );
+}
+
+/// The same handler-body rule when the declared module sits inside a `for each`
+/// turn: the module's own scope is the durable target above the outer turn
+/// scope, so the catch binding survives the handler and stays inside the module
+/// on both engines.
+#[test]
+fn edge_body_local_try_catch_in_a_module_declared_inside_for_each_keeps_handler_set_in_module_scope(
+) {
+    assert_both_yield_parsed(
+        "
+        set observed to nothing
+        for each i in [1, 2]
+            module LoopHandlerScope
+                try
+                    set bad to 1 + \"one\"
+                catch error
+                    set handled to i * 10
+                end
+                set after to handled + 1
+                to snapshot()
+                    give back [handled, after]
+                end
+                export snapshot
+            end
+            set observed to LoopHandlerScope.snapshot()
+            break
+        end
+        give back observed
+        ",
+        "[10, 11]",
+    );
+}
+
+/// The imported module file variant: a `while` / `repeat` directly in an
+/// exported function of a module file has no enclosing sequence loop, so each
+/// body-local `set` survives the loop in its enclosing scope on both engines.
+#[test]
+fn edge_body_local_while_in_an_imported_module_file_keeps_body_local_in_enclosing_scope() {
+    use std::fs;
+    use std::path::PathBuf;
+
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/tmp/closure-capture-test")
+        .join("body-local-module-file-while-no-outer");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("modules")).expect("modules dir should be creatable");
+    fs::write(
+        dir.join("modules/LoopScopeFile.rb"),
+        "module LoopScopeFile\n\
+         \x20   to snapshot()\n\
+         \x20       set n to 0\n\
+         \x20       while n < 2\n\
+         \x20           set last to n\n\
+         \x20           set n to n + 1\n\
+         \x20       end\n\
+         \x20       repeat 2 times\n\
+         \x20           set repeat_last to n\n\
+         \x20           set n to n + 1\n\
+         \x20       end\n\
+         \x20       repeat\n\
+         \x20           set until_last to n\n\
+         \x20           set n to n + 1\n\
+         \x20       until n > 5\n\
+         \x20       give back [last, repeat_last, until_last]\n\
+         \x20   end\n\
+         \x20   export snapshot\n\
+         end\n",
+    )
+    .expect("module file should be writable");
+
+    let source = "import LoopScopeFile as L\nL.snapshot()\n";
+    let tokens = redblue::lexer::Lexer::tokenize(source).expect("source should lex");
+    let ast = redblue::parser::parse(tokens).expect("source should parse");
+    let (_vm, tree) = redblue::run_isolated_in(&ast, &dir);
+    let tree = tree.expect("the tree-walking VM should run the imported module");
+    assert_eq!(
+        tree.to_string(),
+        "[1, 3, 5]",
+        "tree-walker module file while/repeat"
+    );
+
+    let chunk = redblue::bytecode::compile_program(&ast).expect("source should compile");
+    let mut vm = redblue::bytecode::vm::BytecodeVm::new_in(&dir);
+    vm.set_echo(false);
+    let bytecode = vm
+        .run(&chunk)
+        .expect("the bytecode VM should run the imported module");
+    assert_eq!(
+        bytecode.to_string(),
+        "[1, 3, 5]",
+        "bytecode VM module file while/repeat"
+    );
+}
+
 /// A `set` of a constant inside a `for each` body still refuses to rebind it:
 /// the per-turn branch must not shadow the constant with a fresh binding.
 #[test]
@@ -1577,6 +1889,69 @@ fn edge_body_local_set_of_a_constant_inside_for_each_still_refuses() {
         end
         ",
         "Cannot assign to constant 'LIMIT'",
+    );
+}
+
+/// A fresh `set` inside a declared module body shadows a constant in the
+/// module's own scope rather than rebinding the program global, and both
+/// engines agree on that rule whether the constant was declared by the program
+/// or by the module body itself.
+#[test]
+fn edge_body_local_set_in_a_declared_module_shadows_a_constant_consistently() {
+    assert_both_yield_parsed(
+        "
+        constant OUTER to 1
+        module Shadow
+            set OUTER to 2
+            constant LOCAL to 3
+            set LOCAL to 4
+            to snapshot
+                return [OUTER, LOCAL]
+            end
+            export snapshot
+        end
+        [Shadow.snapshot(), OUTER, LOCAL]
+        ",
+        "[[2, 4], 1, 3]",
+    );
+}
+
+/// A method declaration written outside an object body binds through the same
+/// durable scope resolution as a plain `set`. Inside a declared module's
+/// `catch`/`finally` or a `while` turn, its name must survive the transient
+/// scope that is truncated when the block ends, on both engines.
+#[test]
+fn edge_method_declaration_inside_a_module_handler_keeps_its_durable_binding() {
+    assert_both_yield_parsed(
+        "
+        module MethodInHandler
+            try
+                set bad to 1 + \"one\"
+            catch error
+                lru_cache to can kept()
+                    give back 7
+                end
+            finally
+                lru_cache to can final_kept()
+                    give back 8
+                end
+            end
+            set n to 0
+            while n < 1
+                lru_cache to can loop_kept()
+                    give back 9
+                end
+                set n to n + 1
+            end
+            to snapshot()
+                give back [kept(), final_kept(), loop_kept()]
+            end
+            export snapshot
+        end
+        import MethodInHandler
+        MethodInHandler.snapshot()
+        ",
+        "[7, 8, 9]",
     );
 }
 
