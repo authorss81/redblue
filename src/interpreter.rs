@@ -1737,7 +1737,7 @@ impl Vm {
     /// a function: a builtin has no body to read, and a caller that reached a
     /// builtin reads [`stdlib::EFFECTFUL_BUILTINS`] instead.
     pub fn function_body(&self, name: &str) -> Option<&FunctionBody> {
-        match (self.get_var_ref(name)).kind() {
+        match self.get_var_ref(name).and_then(Value::kind_ref) {
             Some(ValueKind::Function(function)) => Some(&function.body),
             _ => None,
         }
@@ -3032,7 +3032,7 @@ impl Vm {
         for scope in self.locals.iter().rev() {
             if let Some(value) = scope.get(name) {
                 if let ValueKind::Function(function) = value.kind() {
-                    return Some((**function).clone());
+                    return Some((*function).clone());
                 }
             }
         }
@@ -3050,7 +3050,7 @@ impl Vm {
     fn global_function(&self, name: &str) -> Option<FunctionValue> {
         if let Some(value) = self.globals.get(name) {
             if let ValueKind::Function(function) = value.kind() {
-                return Some((**function).clone());
+                return Some((*function).clone());
             }
         }
         None
@@ -4980,7 +4980,7 @@ impl Vm {
                 self.span(),
             ));
         };
-        let ValueKind::List(items) = first.kind() else {
+        let Some(ValueKind::List(items)) = first.kind_ref() else {
             return Err(Error::Runtime(
                 "map requires a list and a function".to_string(),
                 self.span(),
@@ -4990,7 +4990,7 @@ impl Vm {
         let function =
             stdlib::map_function(rest).map_err(|message| Error::Runtime(message, self.span()))?;
 
-        self.apply_map(items, function)
+        self.apply_map(items.as_slice(), function)
     }
 
     /// Applies `function` to every element of `items`, in order.
@@ -5124,11 +5124,12 @@ impl Vm {
                 // and a list is the one receiver that is not an object and still
                 // has a method. Every other receiver is still the error below.
                 if method == "map" {
-                    if let ValueKind::List(items) = this.kind() {
+                    if let Some(ValueKind::List(items)) = this.kind_ref() {
                         let function = stdlib::map_function(&args)
                             .map_err(|message| Error::Runtime(message, self.span()))?;
-                        return self
-                            .profile_builtin_scope("map", |vm| vm.apply_map(items, function));
+                        return self.profile_builtin_scope("map", |vm| {
+                            vm.apply_map(items.as_slice(), function)
+                        });
                     }
                 }
                 return Err(Error::Runtime(
@@ -5227,11 +5228,15 @@ impl Vm {
                     // bound to a list and called as `list.map(f)` is `list_map`
                     // with one argument, and stays the refusal that says so.
                     if method == "map" {
-                        if let Some(ValueKind::List(items)) = (self.get_var(&name)).kind() {
+                        let receiver = self.get_var(&name);
+                        if let Some(ValueKind::List(items)) =
+                            receiver.as_ref().and_then(Value::kind_ref)
+                        {
                             let function = stdlib::map_function(&args)
                                 .map_err(|message| Error::Runtime(message, self.span()))?;
-                            return self
-                                .profile_builtin_scope("map", |vm| vm.apply_map(&items, function));
+                            return self.profile_builtin_scope("map", |vm| {
+                                vm.apply_map(items.as_slice(), function)
+                            });
                         }
                     }
                     return Err(Error::Runtime(
@@ -6757,7 +6762,7 @@ impl Vm {
             ));
         };
         let function = match first.kind() {
-            ValueKind::Function(function) => (**function).clone(),
+            ValueKind::Function(function) => (*function).clone(),
             _ => {
                 return Err(Error::Runtime(
                     crate::fiber::spawn_requires_function(Some(first)),
@@ -7592,7 +7597,7 @@ classify({})
         )
         .expect("the nested-loop program runs");
         assert!(
-            matches!(value.kind(), ValueKind::Number(answer) if *answer == 3.0),
+            matches!(value.kind(), ValueKind::Number(answer) if answer == 3.0),
             "the return should leave both loops with 1 + 2, not {value:?}"
         );
     }
@@ -7627,7 +7632,7 @@ classify({})
         )
         .expect("the nested-function program runs");
         assert!(
-            matches!(value.kind(), ValueKind::Number(answer) if *answer == 1.0),
+            matches!(value.kind(), ValueKind::Number(answer) if answer == 1.0),
             "the inner function's return must stay inside the finally, not replace the outer answer: {value:?}"
         );
     }
@@ -7676,9 +7681,9 @@ classify({})
     /// a test can tell whether the cycle was actually freed.
     fn self_cycle_record() -> (Value, crate::intrusive::SharedWeak<Fields>) {
         let record = Value::record(Fields::new());
-        let watch = crate::value::Shared::downgrade(match record.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected a record, got {other:?}"),
+        let watch = crate::value::Shared::downgrade(match record.kind_ref() {
+            Some(ValueKind::Record(fields)) => fields,
+            _ => panic!("expected a record, got {:?}", record.kind()),
         });
         let mut captured = CapturedScope::new();
         captured.insert("record".to_string(), record.clone());
@@ -7688,9 +7693,9 @@ classify({})
             FunctionBody::Statements(Arc::new(Vec::<Stmt>::new())),
             Arc::new(vec![captured]),
         )));
-        let fields = crate::value::Shared::as_ptr(match record.kind() {
-            ValueKind::Record(fields) => fields,
-            other => panic!("expected a record, got {other:?}"),
+        let fields = crate::value::Shared::as_ptr(match record.kind_ref() {
+            Some(ValueKind::Record(fields)) => fields,
+            _ => panic!("expected a record, got {:?}", record.kind()),
         }) as *mut Fields;
         // SAFETY: the test is single-threaded and the map is not borrowed across
         // the call. Writing through the owned map closes the cycle on the node

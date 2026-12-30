@@ -242,7 +242,7 @@ pub fn table(value: &Value) -> Result<String, String> {
         }
     }
 
-    let keys = keys_of(items);
+    let keys = keys_of(&items);
     // The header row is spelled the way the cells are: a key may hold a line
     // break, and a header row that broke in two would be a header row the
     // reader could not read.
