@@ -673,17 +673,28 @@ fn normalize_event(call: &str, event: &Value, span: Span) -> Result<NormalizedEv
             ),
         ));
     };
-    let kind = match fields.get("kind").and_then(Value::kind_ref) {
-        Some(ValueKind::Text(kind)) => kind.as_str(),
-        Some(other) => {
-            return Err(runtime(
-                span,
-                format!(
-                    "{call}: an event's `kind` field must be text, not a {}",
-                    other.type_name()
-                ),
-            ))
-        }
+    let kind = match fields.get("kind") {
+        Some(value) => match value.kind_ref() {
+            Some(ValueKind::Text(kind)) => kind.as_str(),
+            Some(other) => {
+                return Err(runtime(
+                    span,
+                    format!(
+                        "{call}: an event's `kind` field must be text, not a {}",
+                        other.type_name()
+                    ),
+                ))
+            }
+            None => {
+                return Err(runtime(
+                    span,
+                    format!(
+                        "{call}: an event's `kind` field must be text, not a {}",
+                        value.type_name()
+                    ),
+                ))
+            }
+        },
         None => {
             return Err(runtime(
                 span,
@@ -697,17 +708,28 @@ fn normalize_event(call: &str, event: &Value, span: Span) -> Result<NormalizedEv
 
     match kind {
         "key_down" | "key_up" => {
-            let key = match fields.get("key").and_then(Value::kind_ref) {
-                Some(ValueKind::Text(key)) => key.as_str(),
-                Some(other) => {
-                    return Err(runtime(
-                        span,
-                        format!(
-                            "{call}: a `{kind}` event's `key` field must be text, not a {}",
-                            other.type_name()
-                        ),
-                    ))
-                }
+            let key = match fields.get("key") {
+                Some(value) => match value.kind_ref() {
+                    Some(ValueKind::Text(key)) => key.as_str(),
+                    Some(other) => {
+                        return Err(runtime(
+                            span,
+                            format!(
+                                "{call}: a `{kind}` event's `key` field must be text, not a {}",
+                                other.type_name()
+                            ),
+                        ))
+                    }
+                    None => {
+                        return Err(runtime(
+                            span,
+                            format!(
+                                "{call}: a `{kind}` event's `key` field must be text, not a {}",
+                                value.type_name()
+                            ),
+                        ))
+                    }
+                },
                 None => {
                     return Err(runtime(
                         span,
@@ -743,18 +765,30 @@ fn normalize_event(call: &str, event: &Value, span: Span) -> Result<NormalizedEv
             normalized.insert("x".to_string(), x);
             normalized.insert("y".to_string(), y);
             if kind != "pointer_move" {
-                let button = match fields.get("button").and_then(Value::kind_ref) {
-                    Some(ValueKind::Text(button)) => button.as_str(),
-                    Some(other) => {
-                        return Err(runtime(
-                            span,
-                            format!(
-                                "{call}: a `{kind}` event's `button` field must be text, \
-                                 not a {}",
-                                other.type_name()
-                            ),
-                        ))
-                    }
+                let button = match fields.get("button") {
+                    Some(value) => match value.kind_ref() {
+                        Some(ValueKind::Text(button)) => button.as_str(),
+                        Some(other) => {
+                            return Err(runtime(
+                                span,
+                                format!(
+                                    "{call}: a `{kind}` event's `button` field must be text, \
+                                     not a {}",
+                                    other.type_name()
+                                ),
+                            ))
+                        }
+                        None => {
+                            return Err(runtime(
+                                span,
+                                format!(
+                                    "{call}: a `{kind}` event's `button` field must be text, \
+                                     not a {}",
+                                    value.type_name()
+                                ),
+                            ))
+                        }
+                    },
                     None => {
                         return Err(runtime(
                             span,
@@ -967,4 +1001,115 @@ pub fn builtin(span: Span, name: &str, args: &[Value]) -> Result<Option<Value>> 
         _ => return Ok(None),
     };
     Ok(Some(value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(pairs: &[(&str, Value)]) -> Value {
+        let mut fields = Fields::new();
+        for (name, value) in pairs {
+            fields.insert((*name).to_string(), value.clone());
+        }
+        Value::record(fields)
+    }
+
+    fn refusal(result: Result<NormalizedEvent>) -> String {
+        match result {
+            Ok(_) => panic!("the malformed event should have been refused"),
+            Err(error) => error.to_string(),
+        }
+    }
+
+    #[test]
+    fn edge_normalize_event_rejects_inline_scalar_text_fields_by_type_name() {
+        let span = Span::new(1, 1);
+        for (value, type_name) in [
+            (Value::Number(1.0), "number"),
+            (Value::YesNo(true), "yes/no"),
+            (Value::Nothing(), "nothing"),
+        ] {
+            let event = event(&[("kind", value)]);
+            let message = refusal(normalize_event("window.push_event", &event, span));
+            assert!(
+                message.contains(&format!("`kind` field must be text, not a {type_name}")),
+                "{message}"
+            );
+            assert!(!message.contains("requires a text"), "{message}");
+        }
+
+        let key_event = event(&[
+            ("kind", Value::Text("key_down".to_string())),
+            ("key", Value::Number(1.0)),
+        ]);
+        let error = refusal(normalize_event("window.push_event", &key_event, span));
+        assert!(
+            error.contains("`key` field must be text, not a number"),
+            "{error}"
+        );
+
+        let button_event = event(&[
+            ("kind", Value::Text("pointer_down".to_string())),
+            ("x", Value::Number(0.0)),
+            ("y", Value::Number(0.0)),
+            ("button", Value::YesNo(false)),
+        ]);
+        let error = refusal(normalize_event("window.push_event", &button_event, span));
+        assert!(
+            error.contains("`button` field must be text, not a yes/no"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn failure_missing_event_field_differs_from_present_inline_scalar() {
+        let span = Span::new(1, 1);
+        let missing = normalize_event("window.push_event", &Value::record(Fields::new()), span);
+        assert!(missing.is_err(), "an event without kind must be refused");
+        let message = refusal(missing);
+        assert!(
+            message.contains("requires a text `kind` field"),
+            "{message}"
+        );
+
+        let present = event(&[("kind", Value::Number(1.0))]);
+        let error = normalize_event("window.push_event", &present, span);
+        assert!(error.is_err(), "a numeric kind must be refused");
+        let message = refusal(error);
+        assert!(
+            message.contains("`kind` field must be text, not a number"),
+            "{message}"
+        );
+        assert!(!message.contains("requires a text"), "{message}");
+    }
+
+    #[test]
+    fn edge_normalize_event_accepts_text_fields_with_inline_scalar_coordinates() {
+        let span = Span::new(1, 1);
+        let event = event(&[
+            ("kind", Value::Text("pointer_down".to_string())),
+            ("x", Value::Number(-2.0)),
+            ("y", Value::Number(1_000_000.0)),
+            ("button", Value::Text("left".to_string())),
+        ]);
+        let normalized = normalize_event("window.push_event", &event, span)
+            .expect("valid pointer event with inline scalars");
+        assert!(matches!(
+            normalized.fields.get("kind").map(Value::kind),
+            Some(ValueKind::Text(kind)) if kind == "pointer_down"
+        ));
+        assert!(matches!(
+            normalized.fields.get("button").map(Value::kind),
+            Some(ValueKind::Text(button)) if button == "left"
+        ));
+        assert!(matches!(
+            normalized.fields.get("x").map(Value::kind),
+            Some(ValueKind::Number(x)) if x == -2.0
+        ));
+        assert!(matches!(
+            normalized.fields.get("y").map(Value::kind),
+            Some(ValueKind::Number(y)) if y == 1_000_000.0
+        ));
+    }
 }
