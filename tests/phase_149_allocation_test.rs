@@ -121,14 +121,22 @@ fn edge_constructing_a_scalar_does_not_allocate_the_handle() {
     assert!(flag.is_truthy());
     assert_eq!(nothing.type_name(), "nothing");
 
+    // `Vec::new()` performs no allocation, so the only allocation in this
+    // window is the list value's shared `CycleCell` node. That pins the node
+    // allocation itself instead of accidentally counting the `vec!` buffer.
     TRACK_THIS_THREAD.with(|flag| flag.set(true));
     let before_container = ALLOCATIONS.load(Ordering::SeqCst);
-    let list = Value::list(vec![Value::Number(1.0)]);
+    let list = Value::list(Vec::new());
     let after_container = ALLOCATIONS.load(Ordering::SeqCst);
     TRACK_THIS_THREAD.with(|flag| flag.set(false));
-    assert!(
-        after_container > before_container,
-        "a heap-backed list still allocates its shared node"
+    assert_eq!(
+        after_container - before_container,
+        1,
+        "a heap-backed list allocates exactly its shared node (no input allocation confounds it)"
     );
     assert_eq!(list.type_name(), "list");
+    assert!(
+        list.heap_identity().is_some(),
+        "a list value is backed by a heap node"
+    );
 }

@@ -80,7 +80,7 @@ fn unregister_marker(identity: usize) {
 /// channel handle. A forged object with a matching marker-shaped name has a
 /// different allocation identity and is not authenticated.
 pub(crate) fn is_channel_marker_value(value: &Value) -> bool {
-    let ValueKind::Object(marker) = value.kind() else {
+    let Some(ValueKind::Object(marker)) = value.kind_ref() else {
         return false;
     };
     if !marker.fields.is_empty() || !is_handle_marker_name(&marker.name) {
@@ -664,14 +664,13 @@ fn value_bytes(value: &Value) -> usize {
     let mut seen = HashSet::new();
     let mut pending = vec![value.clone()];
     while let Some(current) = pending.pop() {
-        let kind = current.kind();
         if let Some(identity) = crate::value::value_node_identity(&current) {
             if !seen.insert(identity) {
                 continue;
             }
         }
         total = total.saturating_add(VALUE_NODE_BYTES);
-        match kind {
+        current.with_kind(|kind| match kind {
             ValueKind::Nothing | ValueKind::Number(_) | ValueKind::YesNo(_) => {}
             ValueKind::Date(_)
             | ValueKind::Duration(_)
@@ -743,7 +742,7 @@ fn value_bytes(value: &Value) -> usize {
             ValueKind::Builtin(name) => {
                 total = total.saturating_add(name.len());
             }
-        }
+        });
         if total > MAX_CHANNEL_BUFFER_BYTES {
             return total;
         }
@@ -963,10 +962,10 @@ impl ChannelProgram {
     /// ordinary record, a forged marker or a handle from another program. The
     /// marker is authenticated by its allocation identity, not by its name.
     pub(crate) fn handle_state(&self, value: &Value) -> Option<Arc<ChannelState>> {
-        let ValueKind::Record(fields) = value.kind() else {
+        let Some(ValueKind::Record(fields)) = value.kind_ref() else {
             return None;
         };
-        if !is_channel_handle_fields(&fields) {
+        if !is_channel_handle_fields(fields) {
             return None;
         }
         let marker = fields.get(HANDLE_FIELD)?;
@@ -1193,8 +1192,8 @@ pub(crate) fn create(program: &ChannelProgram, args: &[Value]) -> Result<Value, 
     }
     let capacity = match args.first() {
         None => None,
-        Some(value) => match value.kind() {
-            ValueKind::Number(number) => {
+        Some(value) => match value.as_number() {
+            Some(number) => {
                 if !number.is_finite()
                     || number < 1.0
                     || number.fract() != 0.0
@@ -1206,7 +1205,7 @@ pub(crate) fn create(program: &ChannelProgram, args: &[Value]) -> Result<Value, 
                 }
                 Some(number as usize)
             }
-            _ => {
+            None => {
                 return Err(runtime(format!(
                     "channel.create expects a whole capacity, got {value}"
                 )))
@@ -1302,9 +1301,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn text(value: &Value) -> String {
-        match value.kind() {
-            ValueKind::Text(text) => text.to_string(),
-            other => panic!("expected text, got {other:?}"),
+        match value.as_text() {
+            Some(text) => text.to_string(),
+            None => panic!("expected text, got {value:?}"),
         }
     }
 
@@ -1391,12 +1390,14 @@ mod tests {
         numeric.insert(HANDLE_FIELD.to_string(), Value::Number(0.0));
         assert!(first.handle_state(&Value::record(numeric)).is_none());
 
-        let real_marker_name = match handle.kind() {
-            ValueKind::Record(fields) => match fields.get(HANDLE_FIELD).expect("marker").kind() {
-                ValueKind::Object(marker) => marker.name.clone(),
-                other => panic!("expected marker object, got {other:?}"),
-            },
-            other => panic!("expected handle record, got {other:?}"),
+        let real_marker_name = match handle.kind_ref() {
+            Some(ValueKind::Record(fields)) => {
+                match fields.get(HANDLE_FIELD).expect("marker").kind_ref() {
+                    Some(ValueKind::Object(marker)) => marker.name.clone(),
+                    _ => panic!("expected marker object"),
+                }
+            }
+            _ => panic!("expected handle record"),
         };
         let mut forged = Fields::new();
         forged.insert(

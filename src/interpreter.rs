@@ -18,7 +18,7 @@ use crate::testing::coverage::Coverage;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
     reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, Value, ValueKind,
-    ValueKindOption, WeakCapturedScope, THIS_TYPE_NAME,
+    WeakCapturedScope, THIS_TYPE_NAME,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -2361,7 +2361,7 @@ impl Vm {
     /// shape when the expression names one of them; without a matching hint an
     /// ambiguous shape is a plain record rather than a guess.
     pub fn object_type_of_value(&self, value: &Value, hint: Option<&str>) -> Option<String> {
-        match (value).kind() {
+        value.with_kind(|kind| match kind {
             ValueKind::Object(object) => {
                 if crate::fiber::is_handle_marker_name(&object.name)
                     || crate::channel::is_channel_marker_value(value)
@@ -2392,7 +2392,7 @@ impl Vm {
                 }
             }
             _ => None,
-        }
+        })
     }
 
     /// Every object type the program declared, as `(name, fields, methods)`,
@@ -2442,7 +2442,11 @@ impl Vm {
     pub fn user_functions(&self) -> Vec<String> {
         self.user_names()
             .into_iter()
-            .filter(|name| matches!((self.user_value(name)).kind(), Some(ValueKind::Function(_))))
+            .filter(|name| {
+                self.user_value(name).is_some_and(|value| {
+                    value.with_kind(|kind| matches!(kind, ValueKind::Function(_)))
+                })
+            })
             .collect()
     }
 
@@ -2616,8 +2620,8 @@ impl Vm {
             return None;
         }
         if let Some(value) = self.globals.get(receiver) {
-            let placeholder = matches!(value.kind(), ValueKind::Nothing)
-                && !self.context.explicit_nothing_bindings.contains(receiver);
+            let placeholder =
+                value.is_nothing() && !self.context.explicit_nothing_bindings.contains(receiver);
             if !placeholder {
                 return None;
             }
@@ -3002,7 +3006,7 @@ impl Vm {
     pub(crate) fn set_global_binding(&mut self, name: &str, value: Option<Value>) {
         match value {
             Some(value) => {
-                if matches!(value.kind(), ValueKind::Nothing) {
+                if value.is_nothing() {
                     self.context
                         .explicit_nothing_bindings
                         .insert(name.to_string());
@@ -3031,8 +3035,8 @@ impl Vm {
     fn local_function(&self, name: &str) -> Option<FunctionValue> {
         for scope in self.locals.iter().rev() {
             if let Some(value) = scope.get(name) {
-                if let ValueKind::Function(function) = value.kind() {
-                    return Some((*function).clone());
+                if let Some(ValueKind::Function(function)) = value.kind_ref() {
+                    return Some(function.as_ref().clone());
                 }
             }
         }
@@ -3049,8 +3053,8 @@ impl Vm {
     /// argument expression shadows the builtin on both engines.
     fn global_function(&self, name: &str) -> Option<FunctionValue> {
         if let Some(value) = self.globals.get(name) {
-            if let ValueKind::Function(function) = value.kind() {
-                return Some((*function).clone());
+            if let Some(ValueKind::Function(function)) = value.kind_ref() {
+                return Some(function.as_ref().clone());
             }
         }
         None
@@ -3292,7 +3296,7 @@ impl Vm {
     /// Tracks whether a global write put an explicit `nothing` there, recording
     /// the previous mark so a failed import restores it.
     fn note_explicit_global_value(&mut self, name: &str, value: &Value) {
-        let explicit = matches!(value.kind(), ValueKind::Nothing);
+        let explicit = value.is_nothing();
         let was_explicit = self.context.explicit_nothing_bindings.contains(name);
         if explicit == was_explicit {
             return;
@@ -3761,7 +3765,7 @@ impl Vm {
         let Some(before) = self.get_var_ref(target).cloned() else {
             return Ok(false);
         };
-        if !matches!(before.kind(), ValueKind::List(_)) {
+        if before.as_list().is_none() {
             return Ok(false);
         }
         // Evaluate the argument the ordinary path would evaluate second, after
@@ -3782,8 +3786,8 @@ impl Vm {
         let push_is_shadowed = self.local_function("push").is_some()
             || self.get_var_ref("push").is_some_and(|bound| {
                 !matches!(
-                    bound.kind(),
-                    ValueKind::Builtin(name) if name.as_str() == "push"
+                    bound.kind_ref(),
+                    Some(ValueKind::Builtin(name)) if name.as_str() == "push"
                 )
             });
         let must_fall_back = push_is_shadowed
@@ -4586,12 +4590,12 @@ impl Vm {
     /// the bytecode compiler reads in its generated cleanup block.
     fn call_resource_close(&mut self, resource: &Value) -> Result<Value> {
         let close = crate::runtime::resource_close(self.span(), resource)?;
-        match close.kind() {
-            ValueKind::Function(function) => {
-                let function = function.clone();
+        match close.kind_ref() {
+            Some(ValueKind::Function(function)) => {
+                let function = function.as_ref().clone();
                 self.call_user_function("close", &function, &[])
             }
-            ValueKind::Builtin(name) => {
+            Some(ValueKind::Builtin(name)) => {
                 let name = name.clone();
                 self.call(&name, Vec::new(), false)
             }
@@ -4861,7 +4865,13 @@ impl Vm {
             // spelling — these are ordinary identifiers. The declaration wins,
             // as it did before the utilities were stored under this name; only a
             // call with nothing declared behind it is refused.
-            if let Some(ValueKind::Function(function)) = (self.get_var(name)).kind() {
+            let declared = self
+                .get_var_ref(name)
+                .and_then(|value| match value.kind_ref() {
+                    Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+                    _ => None,
+                });
+            if let Some(function) = declared {
                 return self.call_user_function(name, &function, &args);
             }
             return Err(Error::Runtime(
@@ -4945,9 +4955,15 @@ impl Vm {
             self.profile_builtin(stdlib::resolve(name));
             return Ok(value);
         }
-        match (self.get_var(name)).kind() {
-            Some(ValueKind::Function(function)) => self.call_user_function(name, &function, &args),
-            _ => Err(Error::Runtime(
+        let function = self
+            .get_var_ref(name)
+            .and_then(|value| match value.kind_ref() {
+                Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+                _ => None,
+            });
+        match function {
+            Some(function) => self.call_user_function(name, &function, &args),
+            None => Err(Error::Runtime(
                 format!("Unknown function '{}'", name),
                 self.span(),
             )),
@@ -5028,7 +5044,7 @@ impl Vm {
                 self.span(),
             ));
         };
-        let ValueKind::List(items) = first.kind() else {
+        let Some(items) = first.as_list() else {
             return Err(Error::Runtime(
                 "filter requires a list and a function".to_string(),
                 self.span(),
@@ -5064,7 +5080,7 @@ impl Vm {
                 self.span(),
             ));
         };
-        let ValueKind::List(items) = first.kind() else {
+        let Some(items) = first.as_list() else {
             return Err(Error::Runtime(
                 "reduce requires a list and a function".to_string(),
                 self.span(),
@@ -5111,12 +5127,11 @@ impl Vm {
         let args = arg_values?;
 
         let name = match receiver {
-            Expr::Variable(name, _) if name == "this" => {
-                match (self.get_var(THIS_TYPE_NAME)).kind() {
-                    Some(ValueKind::Text(type_name)) => type_name.to_string(),
-                    _ => name.clone(),
-                }
-            }
+            Expr::Variable(name, _) if name == "this" => self
+                .get_var_ref(THIS_TYPE_NAME)
+                .and_then(Value::as_text)
+                .map(str::to_string)
+                .unwrap_or_else(|| name.clone()),
             Expr::Variable(name, _) => name.clone(),
             _ => {
                 let this = self.evaluate(receiver)?;
@@ -5248,9 +5263,13 @@ impl Vm {
             }
         };
 
-        let function = match (object.methods.get(method)).kind() {
-            Some(ValueKind::Function(function)) => function.clone(),
-            Some(_) | None => {
+        let function = match object
+            .methods
+            .get(method)
+            .and_then(|value| value.kind_ref())
+        {
+            Some(ValueKind::Function(function)) => function.as_ref().clone(),
+            _ => {
                 return Err(Error::Runtime(
                     format!("Object '{name}' has no method '{method}'"),
                     self.span(),
@@ -6761,8 +6780,8 @@ impl Vm {
                 self.span(),
             ));
         };
-        let function = match first.kind() {
-            ValueKind::Function(function) => (*function).clone(),
+        let function = match first.kind_ref() {
+            Some(ValueKind::Function(function)) => function.as_ref().clone(),
             _ => {
                 return Err(Error::Runtime(
                     crate::fiber::spawn_requires_function(Some(first)),
@@ -6853,9 +6872,11 @@ impl Vm {
                 let function = self
                     .local_function(name)
                     .or_else(|| self.global_function(name))
-                    .or_else(|| match bound.as_ref().map(|value| value.kind()) {
-                        Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
-                        _ => None,
+                    .or_else(|| {
+                        bound.as_ref().and_then(|value| match value.kind_ref() {
+                            Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+                            _ => None,
+                        })
                     });
                 let Some(function) = function else {
                     let message = match &bound {
@@ -6891,9 +6912,11 @@ impl Vm {
                 let function = self
                     .local_function(&qualified)
                     .or_else(|| self.global_function(&qualified))
-                    .or_else(|| match bound.as_ref().map(|value| value.kind()) {
-                        Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
-                        _ => None,
+                    .or_else(|| {
+                        bound.as_ref().and_then(|value| match value.kind_ref() {
+                            Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+                            _ => None,
+                        })
                     });
                 let Some(function) = function else {
                     let message = match &bound {

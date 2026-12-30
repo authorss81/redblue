@@ -1150,7 +1150,9 @@ When executing any optimization phase, the agent must adhere to the following pr
 ### Phase 219: Inline Quiet-NaN-Boxed Scalar `Value`
 * **Representation Mechanism**:
   * `src/value.rs` replaces the one-word `Value(Arc<ValueKind>)` handle with an
-    inline quiet-NaN-boxed `pub struct Value(u64)`. `Number`, `YesNo` and
+    inline quiet-NaN-boxed `pub struct Value(u64, PhantomData<Arc<CycleCell>>)`
+    (still one machine word; the `PhantomData` is zero-sized and ties auto traits
+    to the cell). `Number`, `YesNo` and
     `Nothing` live entirely in the eight-byte word; `Nothing` and `YesNo` use
     reserved top-16-bit quiet-NaN tags, all NaN payloads canonicalize to
     `0x7FF8_0000_0000_0000`, and other floats keep their exact IEEE-754 bits
@@ -1189,10 +1191,14 @@ When executing any optimization phase, the agent must adhere to the following pr
   program from the baseline and phase-219 binaries produces byte-identical
   `.rbc` files (`cmp` exit 0), and both binaries print the same answers
   (`45`, `9007199254740992`, `yes`) for exact integers, zero comparison and
-  a loop. `tests/phase_219_nan_boxing_test.rs` (6 tests) pins size, zero scalar
-  allocations, canonical NaN non-equality, exact `-0.0`/±Infinity/53-bit bits,
-  guarded non-finite refusal and both-engine parity; the full library suite
-  (`cargo test --lib`) is green with 1149 passed.
+  a loop. `tests/phase_219_nan_boxing_test.rs` (11 tests) pins size, zero scalar
+  allocations, allocation-free heap-text introspection, canonical NaN
+  non-equality, exact `-0.0`/±Infinity/53-bit bits, guarded non-finite refusal,
+  both-engine parity, `files.create_exclusive` inline-scalar argument handling
+  and allocation-free inline `kind_mut`. The three representation-invariant
+  tests for heap-address validation, heap-only identity and Send/Sync sharing
+  live in the `representation_invariants_tests` unit module in `src/value.rs`;
+  the library suite (`cargo test --lib`) is green with 1157 passed.
 * **Reproduction**:
   ```bash
   cargo build --bin rb

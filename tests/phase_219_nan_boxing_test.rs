@@ -117,6 +117,35 @@ fn edge_scalar_construction_is_allocation_free() {
     assert_eq!(number_bits(&big), ((1u64 << 53) as f64).to_bits());
 }
 
+/// Reading a heap-backed text's type name or truthiness must borrow the
+/// stored variant rather than cloning its bytes into an owned `ValueKind`
+/// snapshot. A long text (past the 24-byte inline capacity) previously
+/// allocated a copy of the whole string on every `type_of`/`if <text>`.
+#[test]
+fn edge_heap_text_introspection_is_allocation_free() {
+    let _guard = SERIAL.lock().expect("allocation tests share one counter");
+    let long = Value::Text("a".repeat(4096));
+    let empty = Value::Text(String::new());
+    assert!(long.heap_identity().is_some(), "a long text is heap-backed");
+    TRACK_THIS_THREAD.with(|flag| flag.set(true));
+    let before = ALLOCATIONS.load(Ordering::SeqCst);
+    let long_name = long.type_name();
+    let long_truthy = long.is_truthy();
+    let empty_name = empty.type_name();
+    let empty_truthy = empty.is_truthy();
+    let after = ALLOCATIONS.load(Ordering::SeqCst);
+    TRACK_THIS_THREAD.with(|flag| flag.set(false));
+
+    assert_eq!(long_name, "text");
+    assert!(long_truthy);
+    assert_eq!(empty_name, "text");
+    assert!(!empty_truthy);
+    assert_eq!(
+        after, before,
+        "type_name and is_truthy must borrow heap text without cloning its payload"
+    );
+}
+
 #[test]
 fn edge_nan_is_canonicalized_and_never_equal_to_itself() {
     let quiet = f64::from_bits(0x7FF8_0000_0000_0000);
@@ -353,4 +382,67 @@ fn edge_create_exclusive_accepts_missing_and_text_content_on_both_engines() {
         );
         let _ = std::fs::remove_file(&path);
     }
+}
+
+/// A scalar only stays inline while `kind_mut` keeps it inline. The guard must
+/// write a scalar scratch variant back into the same word without allocating a
+/// `CycleCell`, and failed `append`/`set_field` attempts must not promote the
+/// receiver into a heap node either. A scalar actually changed to a heap kind
+/// still becomes a normal heap-backed value on guard drop.
+#[test]
+fn edge_kind_mut_and_append_keep_inline_scalars_inline() {
+    let _guard = SERIAL.lock().expect("allocation tests share one counter");
+    let mut number = Value::Number(1.5);
+    let mut flag = Value::YesNo(true);
+    let mut nothing = Value::Nothing();
+    assert_eq!(number.heap_identity(), None);
+    assert_eq!(flag.heap_identity(), None);
+    assert_eq!(nothing.heap_identity(), None);
+
+    TRACK_THIS_THREAD.with(|flag| flag.set(true));
+    let before = ALLOCATIONS.load(Ordering::SeqCst);
+    match &mut *number.kind_mut() {
+        ValueKind::Number(value) => *value += 1.0,
+        other => panic!("expected a number, got {other:?}"),
+    }
+    match &mut *flag.kind_mut() {
+        ValueKind::YesNo(value) => *value = false,
+        other => panic!("expected a yes/no, got {other:?}"),
+    }
+    {
+        let kind = nothing.kind_mut();
+        assert!(matches!(&*kind, ValueKind::Nothing));
+    }
+    assert!(
+        !number.append(Value::Number(9.0)),
+        "append on a non-list scalar must report refusal"
+    );
+    assert!(
+        !flag.set_field("field", Value::Number(9.0)),
+        "set_field on a scalar must report refusal"
+    );
+    let after = ALLOCATIONS.load(Ordering::SeqCst);
+    TRACK_THIS_THREAD.with(|flag| flag.set(false));
+
+    assert_eq!(
+        after, before,
+        "inline scalar kind_mut and refused writes must not allocate a heap node"
+    );
+    assert_eq!(number.heap_identity(), None);
+    assert_eq!(flag.heap_identity(), None);
+    assert_eq!(nothing.heap_identity(), None);
+    assert_eq!(number, Value::Number(2.5));
+    assert_eq!(flag, Value::YesNo(false));
+    assert_eq!(nothing, Value::Nothing());
+
+    let mut promoted = Value::Number(1.0);
+    {
+        let mut write = promoted.kind_mut();
+        *write = ValueKind::Text("promoted".to_string().into());
+    }
+    assert!(
+        promoted.heap_identity().is_some(),
+        "a scalar changed to a heap kind must become a heap-backed value"
+    );
+    assert_eq!(promoted, Value::Text("promoted".to_string()));
 }

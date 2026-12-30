@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::fmt;
+use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -840,7 +841,7 @@ pub fn reset_caches(value: &Value) {
 }
 
 fn reset_caches_in(value: &Value, seen: &mut std::collections::HashSet<usize>) {
-    match value.kind() {
+    value.with_kind(|kind| match kind {
         ValueKind::Function(function) => {
             if !seen.insert(function.id) {
                 return;
@@ -876,7 +877,7 @@ fn reset_caches_in(value: &Value, seen: &mut std::collections::HashSet<usize>) {
             }
         }
         _ => {}
-    }
+    });
 }
 
 /// `2^53`, the largest magnitude at which every whole number is still held
@@ -945,13 +946,13 @@ pub fn finite_number(n: f64, span: Span) -> Result<f64> {
 /// are named in the failure. Silently skipping a loop whose bounds are text
 /// would leave the reader with a program that runs and does nothing.
 pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<f64> {
-    match value.kind() {
-        ValueKind::Number(n) => Ok(n),
-        other => Err(Error::Runtime(
+    match value.as_number() {
+        Some(number) => Ok(number),
+        None => Err(Error::Runtime(
             format!(
                 "The '{}' value of a range loop must be a number, but it is {}",
                 argument,
-                other.type_name()
+                value.type_name()
             ),
             span,
         )),
@@ -966,12 +967,12 @@ pub fn expect_range_number(value: &Value, argument: &str, span: Span) -> Result<
 /// Both VMs call this, so a non-list iterable is the same clean `Runtime` error
 /// on either engine rather than zero silent turns.
 pub fn expect_for_each_list(value: Value, span: Span) -> Result<SmallList> {
-    match value.kind() {
-        ValueKind::List(items) => Ok(items.clone()),
-        other => Err(Error::Runtime(
+    match value.as_list() {
+        Some(items) => Ok(items.clone()),
+        None => Err(Error::Runtime(
             format!(
                 "The 'for each' loop needs a list to draw its values from, but it was given {}",
-                other.type_name()
+                value.type_name()
             ),
             span,
         )),
@@ -1004,9 +1005,8 @@ pub fn expect_for_each_list(value: Value, span: Span) -> Result<SmallList> {
 ///
 /// Both VMs call this, so a count cannot be read two ways.
 pub fn expect_repeat_count(value: &Value, span: Span) -> Result<i64> {
-    let count = match value.kind() {
-        ValueKind::Number(n) => n,
-        _ => return Ok(0),
+    let Some(count) = value.as_number() else {
+        return Ok(0);
     };
     let count = finite_number(count, span)?;
     // `trunc` towards zero is what leaves `-5` at zero rather than at a negative
@@ -1086,11 +1086,21 @@ pub enum ValueKind {
 ///
 /// Every other variant is stored in a [`ValueKind`] inside an `Arc` cell
 /// pointed to by `TAG_HEAP` and the low 48 bits of the node address shifted
-/// past alignment. The shared pointer makes reads cheap clones and preserves
-/// copy-on-write: [`Value::kind_mut`] installs a fresh node before handing out a
-/// write, and [`Value::append`] only grows the list through that copy. The cell
-/// carries the collector's link so a record/function cycle can be reclaimed
-/// without a tracing collector's root scan.
+/// past alignment. The encoding requires heap node addresses to be 8-byte
+/// aligned and fit in 51 bits; that is enforced at runtime in release builds
+/// too, and the node type's alignment is checked at compile time, so an
+/// unsupported target fails cleanly instead of corrupting the tag. The shared
+/// pointer makes reads cheap clones and preserves copy-on-write:
+/// [`Value::kind_mut`] installs a fresh node before handing out a write, and
+/// [`Value::append`] only grows the list through that copy. The cell carries
+/// the collector's link so a record/function cycle can be reclaimed without a
+/// tracing collector's root scan.
+///
+/// The `PhantomData<Arc<CycleCell>>` field ties `Value`'s auto traits
+/// (`Send`/`Sync`) to the `CycleCell` the raw tagged pointer reconstitutes.
+/// It is zero-sized, so it changes neither the eight-byte layout nor any
+/// encoding. The pointer is stored as `u64` and reconstituted to `Arc` only
+/// while the handle owns a live strong count.
 ///
 /// Every constructor below is named after the variant it builds, so
 /// `Value::Number(1.0)` and `Value::Text(..)` read exactly as they did when
@@ -1100,7 +1110,9 @@ pub enum ValueKind {
 /// non-finite value with a clean error. The custom [`Drop`] dismantles a deeply
 /// nested heap graph iteratively without recursing through the call stack; an
 /// inline scalar's drop is a no-op.
-pub struct Value(u64);
+pub struct Value(u64, PhantomData<Arc<CycleCell>>);
+
+const _: () = assert!(std::mem::size_of::<Value>() == 8);
 
 /// Tag bits reserved in the quiet-NaN space for inline scalar payloads.
 ///
@@ -1116,6 +1128,10 @@ const PAYLOAD_MASK: u64 = 0x0000_FFFF_FFFF_FFFF;
 const CANONICAL_NAN_BITS: u64 = 0x7FF8_0000_0000_0000;
 
 impl Value {
+    const fn from_word(word: u64) -> Value {
+        Value(word, PhantomData)
+    }
+
     fn encode_number(number: f64) -> u64 {
         if number.is_nan() {
             CANONICAL_NAN_BITS
@@ -1124,15 +1140,32 @@ impl Value {
         }
     }
 
-    fn encode_heap_ptr(pointer: *const CycleCell) -> u64 {
-        let address = pointer as u64;
-        debug_assert_eq!(address & 7, 0, "heap node pointers are aligned");
-        debug_assert!(address >> 51 == 0, "heap node pointer fits in 51 bits");
+    /// Packs a heap node address behind `TAG_HEAP`.
+    ///
+    /// Both checks are real runtime assertions, not `debug_assert!`s: losing the
+    /// alignment or range here would overwrite the tag and let `heap_ptr` decode
+    /// the node as an inline `Number`, which is silent type corruption. Failing
+    /// closed with a panic is the only safe answer for an address the payload
+    /// cannot represent.
+    fn encode_heap_address(address: u64) -> u64 {
+        assert_eq!(
+            address & 7,
+            0,
+            "heap node pointer {address:#x} is not 8-byte aligned"
+        );
+        assert!(
+            address >> 51 == 0,
+            "heap node pointer {address:#x} does not fit in the 51-bit NaN-box payload"
+        );
         TAG_HEAP | (address >> 3)
     }
 
+    fn encode_heap_ptr(pointer: *const CycleCell) -> u64 {
+        Self::encode_heap_address(pointer as usize as u64)
+    }
+
     fn encode_heap_arc(handle: Arc<CycleCell>) -> Value {
-        Value(Self::encode_heap_ptr(Arc::into_raw(handle)))
+        Value::from_word(Self::encode_heap_ptr(Arc::into_raw(handle)))
     }
 
     fn heap_ptr(&self) -> Option<*const CycleCell> {
@@ -1160,7 +1193,8 @@ impl Value {
         }
     }
 
-    fn with_kind<R>(&self, visit: impl FnOnce(&ValueKind) -> R) -> R {
+    #[inline]
+    pub(crate) fn with_kind<R>(&self, visit: impl FnOnce(&ValueKind) -> R) -> R {
         if let Some(pointer) = self.heap_ptr() {
             // SAFETY: this handle keeps the cell alive for the borrow, and the
             // collector never writes a reachable node.
@@ -1207,7 +1241,7 @@ impl Clone for Value {
             // a valid clone of the shared node.
             unsafe { Arc::increment_strong_count(pointer) };
         }
-        Value(self.0)
+        Value::from_word(self.0)
     }
 }
 
@@ -1544,103 +1578,108 @@ fn step_eq(
 ) -> bool {
     let left_identity = value_node_identity(left);
     let right_identity = value_node_identity(right);
-    let left_kind = left.kind();
-    let right_kind = right.kind();
     let (left_value, right_value) = (left, right);
-    match (left_kind, right_kind) {
-        (ValueKind::Nothing, ValueKind::Nothing) => true,
-        (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
-        (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
-        (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
-        (ValueKind::List(left), ValueKind::List(right)) => {
-            // One storage allocation means one list: no walk or visited entry
-            // is needed.
-            if left_identity.is_some() && left_identity == right_identity {
-                return true;
-            }
-            if left.len() != right.len() {
-                return false;
-            }
-            if !enter_pair(left_identity, right_identity, work, active) {
-                return true;
-            }
-            work.extend(
-                left.iter()
-                    .cloned()
-                    .zip(right.iter().cloned())
-                    .map(|(left, right)| EqTask::Compare(left, right)),
-            );
-            true
-        }
-        (ValueKind::Record(left), ValueKind::Record(right)) => {
-            if Shared::ptr_eq(&left, &right) {
-                return true;
-            }
-            if left.len() != right.len() {
-                return false;
-            }
-            if !enter_pair(left_identity, right_identity, work, active) {
-                return true;
-            }
-            queue_scope(&left, &right, work)
-        }
-        (ValueKind::Object(object), ValueKind::Text(text)) => {
-            crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
-        }
-        (ValueKind::Text(text), ValueKind::Object(object)) => {
-            crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
-        }
-        (ValueKind::Object(left), ValueKind::Object(right)) => {
-            if left.name == right.name && Shared::ptr_eq(&left.fields, &right.fields) {
-                return true;
-            }
-            if left.name == "deque" && right.name == "deque" {
-                if let Some(equal) = crate::runtime::deques_equal(left_value, right_value) {
-                    return equal;
+    // Borrow both variants for the comparison: cloning each kind into an owned
+    // snapshot would atomically bump and drop every container handle on every
+    // step, defeating uniqueness fast paths for no benefit.
+    left.with_kind(|left_kind| {
+        right.with_kind(|right_kind| match (left_kind, right_kind) {
+            (ValueKind::Nothing, ValueKind::Nothing) => true,
+            (ValueKind::Number(left), ValueKind::Number(right)) => left == right,
+            (ValueKind::Text(left), ValueKind::Text(right)) => left == right,
+            (ValueKind::YesNo(left), ValueKind::YesNo(right)) => left == right,
+            (ValueKind::List(left), ValueKind::List(right)) => {
+                // One storage allocation means one list: no walk or visited entry
+                // is needed.
+                if left_identity.is_some() && left_identity == right_identity {
+                    return true;
                 }
+                if left.len() != right.len() {
+                    return false;
+                }
+                if !enter_pair(left_identity, right_identity, work, active) {
+                    return true;
+                }
+                work.extend(
+                    left.iter()
+                        .cloned()
+                        .zip(right.iter().cloned())
+                        .map(|(left, right)| EqTask::Compare(left, right)),
+                );
+                true
             }
-            if left.name != right.name || left.fields.len() != right.fields.len() {
-                return false;
+            (ValueKind::Record(left), ValueKind::Record(right)) => {
+                if Shared::ptr_eq(left, right) {
+                    return true;
+                }
+                if left.len() != right.len() {
+                    return false;
+                }
+                if !enter_pair(left_identity, right_identity, work, active) {
+                    return true;
+                }
+                queue_scope(left, right, work)
             }
-            if !enter_pair(left_identity, right_identity, work, active) {
-                return true;
+            (ValueKind::Object(object), ValueKind::Text(text)) => {
+                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
             }
-            queue_scope(&left.fields, &right.fields, work)
-        }
-        (ValueKind::Function(left), ValueKind::Function(right)) => {
-            if left.name != right.name
-                || left.params != right.params
-                || left.captured.len() != right.captured.len()
-            {
-                return false;
+            (ValueKind::Text(text), ValueKind::Object(object)) => {
+                crate::path::object_text(&object.name, &object.fields) == Some(text.as_str())
             }
-            if !same_module_scope(&left.module_scope, &right.module_scope) {
-                return false;
+            (ValueKind::Object(left), ValueKind::Object(right)) => {
+                if left.name == right.name && Shared::ptr_eq(&left.fields, &right.fields) {
+                    return true;
+                }
+                if left.name == "deque" && right.name == "deque" {
+                    if let Some(equal) = crate::runtime::deques_equal(left_value, right_value) {
+                        return equal;
+                    }
+                }
+                if left.name != right.name || left.fields.len() != right.fields.len() {
+                    return false;
+                }
+                if !enter_pair(left_identity, right_identity, work, active) {
+                    return true;
+                }
+                queue_scope(&left.fields, &right.fields, work)
             }
-            if Arc::ptr_eq(&left.captured, &right.captured) {
-                return true;
+            (ValueKind::Function(left), ValueKind::Function(right)) => {
+                if left.name != right.name
+                    || left.params != right.params
+                    || left.captured.len() != right.captured.len()
+                {
+                    return false;
+                }
+                if !same_module_scope(&left.module_scope, &right.module_scope) {
+                    return false;
+                }
+                if Arc::ptr_eq(&left.captured, &right.captured) {
+                    return true;
+                }
+                if !enter_pair(left_identity, right_identity, work, active) {
+                    return true;
+                }
+                left.captured
+                    .iter()
+                    .zip(right.captured.iter())
+                    .all(|(left, right)| queue_scope(left, right, work))
             }
-            if !enter_pair(left_identity, right_identity, work, active) {
-                return true;
+            (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
+            (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
+            (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
+            (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
+            (ValueKind::BigInt(left), ValueKind::BigInt(right)) => left == right,
+            (ValueKind::BigInt(left), ValueKind::Number(right)) => {
+                crate::runtime::compare_bigint_number(left, *right)
+                    == Some(std::cmp::Ordering::Equal)
             }
-            left.captured
-                .iter()
-                .zip(right.captured.iter())
-                .all(|(left, right)| queue_scope(left, right, work))
-        }
-        (ValueKind::Builtin(left), ValueKind::Builtin(right)) => left == right,
-        (ValueKind::Date(left), ValueKind::Date(right)) => left == right,
-        (ValueKind::Duration(left), ValueKind::Duration(right)) => left == right,
-        (ValueKind::Decimal(left), ValueKind::Decimal(right)) => left == right,
-        (ValueKind::BigInt(left), ValueKind::BigInt(right)) => left == right,
-        (ValueKind::BigInt(left), ValueKind::Number(right)) => {
-            crate::runtime::compare_bigint_number(&left, right) == Some(std::cmp::Ordering::Equal)
-        }
-        (ValueKind::Number(right), ValueKind::BigInt(left)) => {
-            crate::runtime::compare_bigint_number(&left, right) == Some(std::cmp::Ordering::Equal)
-        }
-        _ => false,
-    }
+            (ValueKind::Number(right), ValueKind::BigInt(left)) => {
+                crate::runtime::compare_bigint_number(left, *right)
+                    == Some(std::cmp::Ordering::Equal)
+            }
+            _ => false,
+        })
+    })
 }
 
 /// Marks a pair of containers as being compared, answering `false` when the
@@ -1700,13 +1739,19 @@ fn queue_scope(
     true
 }
 
-/// The process-unique identity of one [`Value`] allocation.
+/// The process-unique identity of one heap-backed [`Value`] allocation.
 ///
 /// Cloning a `Value` shares its underlying `CycleCell`, so every copy of a
 /// handle token keeps the same identity while a separately constructed value
-/// with the same shape never can.
+/// with the same shape never can. Inline scalars own no allocation and have no
+/// process-unique identity; callers pass heap-backed values (the channel
+/// markers and window tokens this authenticates are objects) and this panics
+/// with a clear message if handed a scalar instead of inventing an identity
+/// from its inline bits.
 pub(crate) fn value_identity(value: &Value) -> usize {
-    value.heap_address().unwrap_or(value.0 as usize)
+    value
+        .heap_address()
+        .expect("value_identity requires a heap-backed value, not an inline scalar")
 }
 
 /// A process-unique address for a container value, or `None` for a scalar.
@@ -2239,17 +2284,12 @@ impl NumericList {
     fn from_values(values: &[Value]) -> Option<Self> {
         // Check homogeneity before allocating the numeric buffer, so building a
         // mixed or non-numeric list does not pay for a rejected `Vec<i64>`.
-        if !values
-            .iter()
-            .all(|value| matches!(value.kind(), ValueKind::Number(_)))
-        {
+        if !values.iter().all(|value| value.as_number().is_some()) {
             return None;
         }
         let mut data = NumericData::Ints(Vec::with_capacity(values.len()));
         for value in values {
-            let ValueKind::Number(number) = value.kind() else {
-                return None;
-            };
+            let number = value.as_number()?;
             data.push_number(number);
         }
         Some(Self {
@@ -2412,26 +2452,25 @@ impl SmallList {
             (Some(first), Some(second), Some(third)) => {
                 let capacity = 3 + values.size_hint().0;
                 let staged = [first, second, third];
-                if staged
-                    .iter()
-                    .all(|value| matches!(value.kind(), ValueKind::Number(_)))
-                {
+                if staged.iter().all(|value| value.as_number().is_some()) {
                     let mut numeric = NumericList {
                         data: NumericData::Ints(Vec::with_capacity(capacity)),
                         materialized: OnceLock::new(),
                     };
                     for value in staged {
-                        if let ValueKind::Number(number) = value.kind() {
+                        if let Some(number) = value.as_number() {
                             numeric.data.push_number(number);
                         }
                     }
                     let mut overflow: Option<Vec<Value>> = None;
                     for value in values {
-                        if overflow.is_none() && matches!(value.kind(), ValueKind::Number(_)) {
-                            if let ValueKind::Number(number) = value.kind() {
+                        if overflow.is_none() {
+                            if let Some(number) = value.as_number() {
                                 numeric.data.push_number(number);
+                                continue;
                             }
-                        } else {
+                        }
+                        {
                             let items = overflow.get_or_insert_with(|| {
                                 let mut items = Vec::with_capacity(capacity);
                                 items.extend(numeric.data.to_values());
@@ -2469,7 +2508,7 @@ impl SmallList {
                 vec.push(value);
                 continue;
             }
-            if let ValueKind::Number(number) = value.kind() {
+            if let Some(number) = value.as_number() {
                 let numeric = numeric.get_or_insert_with(|| {
                     let data = if exact_i64(number).is_some() {
                         NumericData::Ints(Vec::with_capacity(capacity))
@@ -2747,11 +2786,7 @@ impl SmallList {
     /// list grows its contiguous unboxed `i64`/`f64` buffer instead.
     pub fn push(&mut self, value: Value) {
         if self.is_numeric() {
-            let numeric_value = match value.kind() {
-                ValueKind::Number(number) => Some(number),
-                _ => None,
-            };
-            if let Some(number) = numeric_value {
+            if let Some(number) = value.as_number() {
                 let items: &mut Shared<NumericList> = unsafe { &mut self.repr.numeric };
                 Shared::make_mut(items).push_number(number);
                 return;
@@ -2788,17 +2823,17 @@ impl SmallList {
             let inline = unsafe { &self.repr.inline };
             let used = inline.len as usize;
             for (index, slot) in inline.items.iter().take(used).enumerate() {
-                match unsafe { slot.assume_init_ref() }.kind() {
-                    ValueKind::Number(number) => numbers[index] = number,
-                    _ => {
+                match unsafe { slot.assume_init_ref() }.as_number() {
+                    Some(number) => numbers[index] = number,
+                    None => {
                         all_numbers = false;
                         break;
                     }
                 }
             }
-            match value.kind() {
-                ValueKind::Number(number) => numbers[used] = number,
-                _ => all_numbers = false,
+            match value.as_number() {
+                Some(number) => numbers[used] = number,
+                None => all_numbers = false,
             }
             if all_numbers {
                 let numeric = NumericList::from_numbers(&numbers[..=used]);
@@ -3065,21 +3100,72 @@ impl Value {
         Some(unsafe { &*(*pointer).get() })
     }
 
+    /// The number this value holds, copied out without cloning a heap payload.
+    #[inline]
+    pub(crate) fn as_number(&self) -> Option<f64> {
+        self.with_kind(|kind| match kind {
+            ValueKind::Number(number) => Some(*number),
+            _ => None,
+        })
+    }
+
+    /// The text this value holds, borrowed without cloning its bytes.
+    #[inline]
+    pub(crate) fn as_text(&self) -> Option<&str> {
+        match self.kind_ref()? {
+            ValueKind::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The list this value holds, borrowed without cloning its items.
+    #[inline]
+    pub(crate) fn as_list(&self) -> Option<&SmallList> {
+        match self.kind_ref()? {
+            ValueKind::List(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    /// Whether this value is the inline `Nothing` scalar.
+    #[inline]
+    pub(crate) fn is_nothing(&self) -> bool {
+        self.with_kind(|kind| matches!(kind, ValueKind::Nothing))
+    }
+
     /// The variant this value holds, mutably.
     ///
-    /// The handle is shared, and the collector may hold a weak handle to any
-    /// cycle-capable node, so this always copies the variant into a fresh node
-    /// before handing out the write. The fresh node is not registered until the
-    /// returned `KindMut` is dropped, so no collector can reach it while the
-    /// caller still holds the `&mut`. That is what keeps a write through one
-    /// binding from reaching a clone, and it is why the only writer goes through
-    /// [`Value::append`] rather than holding onto a `&mut` across a read.
+    /// For a heap-backed value the handle is shared, and the collector may hold
+    /// a weak handle to any cycle-capable node, so this always copies the
+    /// variant into a fresh node before handing out the write. The fresh node is
+    /// not registered until the returned `KindMut` is dropped, so no collector
+    /// can reach it while the caller still holds the `&mut`. That is what keeps
+    /// a write through one binding from reaching a clone, and it is why the
+    /// only writer goes through [`Value::append`] rather than holding onto a
+    /// `&mut` across a read.
+    ///
+    /// An inline scalar has no node to copy: the guard holds the scalar variant
+    /// in a scratch value and writes it back into the same word on drop, so
+    /// reading or writing a scalar through `kind_mut` keeps it inline and
+    /// allocation-free unless the caller actually changes it to a heap kind.
     pub fn kind_mut(&mut self) -> KindMut<'_> {
-        let kind = self.kind();
-        let previous = self.take_heap_handle();
-        self.0 = Value::encode_heap_ptr(Arc::into_raw(Arc::new(CycleCell::new(kind))));
-        drop(previous);
-        KindMut { value: self }
+        if self.heap_ptr().is_some() {
+            let kind = self.kind();
+            let previous = self.take_heap_handle();
+            self.0 = Value::encode_heap_ptr(Arc::into_raw(Arc::new(CycleCell::new(kind))));
+            drop(previous);
+            return KindMut {
+                value: self,
+                inline: None,
+            };
+        }
+        let kind = self
+            .inline_kind()
+            .expect("a non-heap value has an inline kind");
+        KindMut {
+            value: self,
+            inline: Some(kind),
+        }
     }
 
     /// The variants a slice of values holds, borrowed in order.
@@ -3105,19 +3191,28 @@ impl Value {
     /// when it is constructed. Functions are rare next to records and lists, so
     /// the hot path stays clean.
     pub fn from_kind(kind: ValueKind) -> Value {
+        let register = matches!(&kind, ValueKind::Function(_));
+        let value = Value::encode_kind_unregistered(kind);
+        if register {
+            let _ = value.with_heap_arc(register_cycle_node);
+        }
+        value
+    }
+
+    /// Encodes `kind` into a [`Value`] without the function-registration side
+    /// effect [`Value::from_kind`] applies.
+    ///
+    /// [`KindMut::drop`] uses this to write a scalar's scratch variant back into
+    /// its word and then registers the resulting heap node exactly once, just
+    /// as it does for a copied container node. Keeping the registration in one
+    /// place there avoids double-registering a scalar promoted to a function.
+    fn encode_kind_unregistered(kind: ValueKind) -> Value {
         match kind {
-            ValueKind::Nothing => Value(TAG_NOTHING),
-            ValueKind::Number(number) => Value(Value::encode_number(number)),
-            ValueKind::YesNo(flag) => Value(TAG_YESNO | u64::from(flag)),
+            ValueKind::Nothing => Value::from_word(TAG_NOTHING),
+            ValueKind::Number(number) => Value::from_word(Value::encode_number(number)),
+            ValueKind::YesNo(flag) => Value::from_word(TAG_YESNO | u64::from(flag)),
             other => {
                 let handle = Arc::new(CycleCell::new(other));
-                if matches!(
-                    // SAFETY: this handle keeps the freshly built cell alive.
-                    unsafe { &*handle.get() },
-                    ValueKind::Function(_)
-                ) {
-                    register_cycle_node(&handle);
-                }
                 Value::encode_heap_arc(handle)
             }
         }
@@ -3166,7 +3261,7 @@ impl Value {
 
     /// The `nothing` value.
     pub fn Nothing() -> Value {
-        Value(TAG_NOTHING)
+        Value::from_word(TAG_NOTHING)
     }
 
     /// Whether two handles refer to the same value node.
@@ -3175,17 +3270,21 @@ impl Value {
     /// binding still holds the same list it read before evaluating the
     /// appended value; a different handle means the value changed underneath
     /// and the normal copy-on-write call path must run.
+    ///
+    /// Inline scalars have no shared node: independently constructed scalars
+    /// are distinct values even when their bits match (and canonical `NaN`
+    /// must never compare equal to itself), so they never report node identity
+    /// and callers fall through to structural comparison.
     pub(crate) fn ptr_eq(&self, other: &Value) -> bool {
         match (self.heap_ptr(), other.heap_ptr()) {
             (Some(left), Some(right)) => std::ptr::eq(left, right),
-            (None, None) => self.0 == other.0,
             _ => false,
         }
     }
 
     /// A number, as a `f64`.
     pub fn Number(number: f64) -> Value {
-        Value(Value::encode_number(number))
+        Value::from_word(Value::encode_number(number))
     }
 
     /// A text value.
@@ -3198,7 +3297,7 @@ impl Value {
 
     /// A `yes`/`no` value.
     pub fn YesNo(flag: bool) -> Value {
-        Value(TAG_YESNO | u64::from(flag))
+        Value::from_word(TAG_YESNO | u64::from(flag))
     }
 
     /// A list backed by the given storage, inlined when it is short enough.
@@ -3365,6 +3464,11 @@ use std::sync::{MutexGuard, Weak};
 /// re-checks the count immediately before a write as a second line of defence.
 struct CycleCell(UnsafeCell<ValueKind>);
 
+// The tagged heap encoding shifts node addresses right by three bits, so every
+// node the allocator hands out must be 8-byte aligned. Fail at compile time if
+// the cell's layout ever drops below that alignment.
+const _: () = assert!(std::mem::align_of::<CycleCell>() >= 8);
+
 impl CycleCell {
     fn new(value: ValueKind) -> Self {
         Self(UnsafeCell::new(value))
@@ -3398,28 +3502,37 @@ impl Drop for CycleCell {
 /// A mutable borrow of a [`Value`]'s variant that registers the new node for
 /// cycle collection when the borrow ends.
 ///
-/// [`Value::kind_mut`] always copies the variant into a fresh, unregistered
+/// [`Value::kind_mut`] copies a heap-backed variant into a fresh, unregistered
 /// node, so while this guard is alive no collector can see the node being
-/// written. Dropping the guard is what publishes it to a later collection, and
-/// a guard that published a cycle-capable node also arms the next end-of-run
-/// pass. A write can close a cycle on the node it just installed, and that
-/// cycle may then lose its last outside binding through a path that never notes
-/// the release (a whole scope or global map dropped at once, or a non-binding
-/// handle dropped). Marking the candidate here, on the same write
-/// that could close the cycle, means those paths cannot hide a cycle behind the
-/// allocation-free staging slot.
+/// written; an inline scalar stays inline in the value's word and is held in
+/// the guard's scratch variant instead. Dropping the guard writes the scratch
+/// scalar back (encoding a heap node only if the variant actually changed to a
+/// heap kind) and publishes any heap node to a later collection. A guard that
+/// published a cycle-capable node also arms the next end-of-run pass. A write
+/// can close a cycle on the node it just installed, and that cycle may then
+/// lose its last outside binding through a path that never notes the release
+/// (a whole scope or global map dropped at once, or a non-binding handle
+/// dropped). Marking the candidate here, on the same write that could close the
+/// cycle, means those paths cannot hide a cycle behind the allocation-free
+/// staging slot.
 pub struct KindMut<'a> {
     value: &'a mut Value,
+    /// The variant of an inline scalar, mutated in place and written back on
+    /// drop. `None` means `value` itself holds the fresh heap node.
+    inline: Option<ValueKind>,
 }
 
 impl std::ops::Deref for KindMut<'_> {
     type Target = ValueKind;
 
     fn deref(&self) -> &ValueKind {
+        if let Some(kind) = &self.inline {
+            return kind;
+        }
         let pointer = self
             .value
             .heap_ptr()
-            .expect("kind_mut installs a heap node even for a scalar");
+            .expect("kind_mut installs a heap node for a heap-backed value");
         // SAFETY: the fresh node is owned by this value and is not published
         // to the collector until this guard drops.
         unsafe { &*(*pointer).get() }
@@ -3428,10 +3541,13 @@ impl std::ops::Deref for KindMut<'_> {
 
 impl std::ops::DerefMut for KindMut<'_> {
     fn deref_mut(&mut self) -> &mut ValueKind {
+        if let Some(kind) = &mut self.inline {
+            return kind;
+        }
         let pointer = self
             .value
             .heap_ptr()
-            .expect("kind_mut installs a heap node even for a scalar");
+            .expect("kind_mut installs a heap node for a heap-backed value");
         // SAFETY: `kind_mut` installed an unregistered node behind `value`,
         // and this guard is the only handle to it; no collector can upgrade a
         // weak handle that does not exist yet.
@@ -3441,6 +3557,9 @@ impl std::ops::DerefMut for KindMut<'_> {
 
 impl Drop for KindMut<'_> {
     fn drop(&mut self) {
+        if let Some(kind) = self.inline.take() {
+            *self.value = Value::encode_kind_unregistered(kind);
+        }
         let cycle_capable = self.value.with_kind(is_cycle_node);
         let address = self.value.heap_address();
         let _ = self.value.with_heap_arc(register_cycle_node);
@@ -3463,12 +3582,15 @@ impl Drop for KindMut<'_> {
 unsafe impl Send for CycleCell {}
 unsafe impl Sync for CycleCell {}
 
-// The `Sync` bound above only makes `Value` soundly `Sync` if the variant it
-// shares (`ValueKind`) is itself `Sync`. Anchor that here so the auto-trait is
-// a checked fact rather than an assumption: if a future payload stops being
-// `Sync`, this fails to compile instead of silently making `Value` unsound.
+// `Value` carries `PhantomData<Arc<CycleCell>>`, so its derived `Send`/`Sync`
+// bounds are whatever `CycleCell` and `ValueKind` allow. Anchor those facts
+// here as compile-time checks: if a future payload stops being `Send`/`Sync`,
+// or `CycleCell` loses its justified manual impls, this fails to compile
+// instead of leaving `Value` silently auto-trait through its raw `u64` word.
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CycleCell>();
+    assert_send_sync::<Arc<CycleCell>>();
     assert_send_sync::<ValueKind>();
     assert_send_sync::<Value>();
 };
@@ -5813,13 +5935,13 @@ pub(crate) fn date_text(date: NaiveDateTime) -> String {
 /// renders a `Value` with `{:?}`.
 impl fmt::Debug for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.kind(), f)
+        self.with_kind(|kind| fmt::Debug::fmt(kind, f))
     }
 }
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.kind().fmt(f)
+        self.with_kind(|kind| kind.fmt(f))
     }
 }
 
@@ -5932,11 +6054,11 @@ impl Value {
     /// The name `type_of` reports, and the name a `Runtime` error quotes when
     /// it has to say what it was handed instead of the type it wanted.
     pub fn type_name(&self) -> &'static str {
-        self.kind().type_name()
+        self.with_kind(ValueKind::type_name)
     }
 
     pub fn is_truthy(&self) -> bool {
-        self.kind().is_truthy()
+        self.with_kind(ValueKind::is_truthy)
     }
 }
 
@@ -7886,5 +8008,95 @@ mod cycle_registry_tests {
             0,
             "the end-of-run drain must empty the purple buffer"
         );
+    }
+}
+
+#[cfg(test)]
+mod representation_invariants_tests {
+    use super::*;
+    use std::panic::AssertUnwindSafe;
+
+    #[test]
+    fn edge_heap_pointer_encoding_rejects_unaligned_and_oversized_addresses() {
+        let valid = 0x0000_1234_5678_9000u64;
+        assert_eq!(
+            Value::encode_heap_address(valid),
+            TAG_HEAP | (valid >> 3),
+            "a valid aligned address packs into the tag and shifted payload"
+        );
+
+        let unaligned =
+            std::panic::catch_unwind(AssertUnwindSafe(|| Value::encode_heap_address(valid + 4)));
+        assert!(
+            unaligned.is_err(),
+            "an unaligned heap address must be refused in release builds too"
+        );
+        let oversized =
+            std::panic::catch_unwind(AssertUnwindSafe(|| Value::encode_heap_address(1u64 << 51)));
+        assert!(
+            oversized.is_err(),
+            "an address above the 51-bit payload must be refused rather than overwrite the tag"
+        );
+    }
+
+    #[test]
+    fn edge_value_identity_requires_a_heap_allocation() {
+        for scalar in [Value::Number(42.0), Value::YesNo(true), Value::Nothing()] {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| value_identity(&scalar)));
+            assert!(
+                result.is_err(),
+                "an inline scalar has no process-unique allocation identity"
+            );
+        }
+
+        let list = Value::list(vec![Value::Number(1.0)]);
+        let shared = list.clone();
+        assert_eq!(
+            value_identity(&list),
+            value_identity(&shared),
+            "clones of one heap value share its allocation identity"
+        );
+        let other = Value::list(vec![Value::Number(1.0)]);
+        assert_ne!(
+            value_identity(&list),
+            value_identity(&other),
+            "separately allocated values never share an identity"
+        );
+    }
+
+    #[test]
+    fn edge_heap_value_crosses_threads_with_shared_node() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Value>();
+
+        let record = Value::record(Fields::new());
+        let shared = record.clone();
+        let type_name = std::thread::spawn(move || shared.type_name())
+            .join()
+            .expect("a heap value should cross a thread boundary");
+        assert_eq!(type_name, "record");
+        assert_eq!(record.type_name(), "record");
+    }
+
+    #[test]
+    fn edge_inline_scalars_have_no_node_identity() {
+        assert!(!Value::Number(1.0).ptr_eq(&Value::Number(1.0)));
+        assert!(!Value::YesNo(true).ptr_eq(&Value::YesNo(true)));
+        assert!(!Value::Nothing().ptr_eq(&Value::Nothing()));
+
+        let nan = Value::Number(f64::NAN);
+        assert!(
+            !nan.ptr_eq(&nan.clone()),
+            "canonical NaN must not gain node identity through inlining"
+        );
+
+        let list = Value::list(vec![Value::Number(1.0)]);
+        assert!(
+            list.ptr_eq(&list.clone()),
+            "clones of one heap node still share its identity"
+        );
+        let other = Value::list(vec![Value::Number(1.0)]);
+        assert!(!list.ptr_eq(&other));
+        assert!(!Value::Number(1.0).ptr_eq(&list));
     }
 }

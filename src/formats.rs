@@ -21,13 +21,13 @@ use crate::value::{Fields, Value, ValueKind};
 /// rows, so an empty or space-padded field has to be quoted for the reader to
 /// get the value back unchanged.
 pub(crate) fn csv_stringify(value: &Value) -> Result<String, String> {
-    let ValueKind::List(rows) = (value).kind() else {
+    let Some(rows) = value.as_list() else {
         return Err("csv.stringify requires a list of rows".to_string());
     };
 
     let mut document = String::new();
     for (row_index, row) in rows.iter().enumerate() {
-        let ValueKind::List(cells) = (row).kind() else {
+        let Some(cells) = row.as_list() else {
             return Err("csv.stringify requires each row to be a list of cells".to_string());
         };
         if cells.is_empty() {
@@ -73,7 +73,7 @@ fn write_csv_cell(out: &mut String, cell: &str) {
 /// Writes one JSON value per line. The JSON writer already escapes a newline
 /// inside a value, so a value cannot break the line structure.
 pub(crate) fn json_stringify_lines(value: &Value) -> Result<String, String> {
-    let ValueKind::List(items) = (value).kind() else {
+    let Some(items) = value.as_list() else {
         return Err("json.stringify_lines requires a list".to_string());
     };
     let lines = items

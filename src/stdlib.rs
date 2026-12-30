@@ -1,4 +1,4 @@
-use crate::value::{Fields, FunctionValue, Value, ValueKind, ValueKindOption};
+use crate::value::{Fields, FunctionValue, Value, ValueKind};
 use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -1288,153 +1288,138 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         // `NaN` would be a `Value::Number` no comparison and no display can be
         // trusted on. It is *not* an error — the caller asked a well-formed
         // question and the answer is that there is no such number.
-        "sqrt" => match (args.first()?).kind() {
-            ValueKind::Number(n) => {
-                let root = n.sqrt();
-                if root.is_finite() {
-                    Some(Value::Number(root))
-                } else {
-                    Some(Value::Nothing())
-                }
+        "sqrt" => {
+            let n = args.first()?.as_number()?;
+            let root = n.sqrt();
+            if root.is_finite() {
+                Some(Value::Number(root))
+            } else {
+                Some(Value::Nothing())
             }
-            _ => None,
-        },
-        "pow" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
-            (ValueKind::Number(base), ValueKind::Number(exponent)) => {
-                let result = base.powf(exponent);
-                // A negative base with a fractional exponent has no real answer,
-                // and an overflow has none that is finite. Both are refused the
-                // same way `sqrt` refuses a negative, rather than becoming a
-                // non-finite number no comparison can be trusted on.
-                if result.is_finite() {
-                    Some(Value::Number(result))
-                } else {
-                    Some(Value::Nothing())
-                }
+        }
+        "pow" => {
+            let base = args.first()?.as_number()?;
+            let exponent = args.get(1)?.as_number()?;
+            let result = base.powf(exponent);
+            // A negative base with a fractional exponent has no real answer,
+            // and an overflow has none that is finite. Both are refused the
+            // same way `sqrt` refuses a negative, rather than becoming a
+            // non-finite number no comparison can be trusted on.
+            if result.is_finite() {
+                Some(Value::Number(result))
+            } else {
+                Some(Value::Nothing())
             }
-            _ => None,
-        },
+        }
         "sin" => Some(args.first()?.unary("sin")),
         "cos" => Some(args.first()?.unary("cos")),
         "tan" => Some(args.first()?.unary("tan")),
-        "log" => match (args.first()?).kind() {
-            ValueKind::Number(n) if n > 0.0 => Some(Value::Number(n.ln())),
+        "log" => match args.first()?.as_number() {
+            Some(n) if n > 0.0 => Some(Value::Number(n.ln())),
             _ => Some(Value::Nothing()),
         },
-        "exp" => match (args.first()?).kind() {
-            ValueKind::Number(n) => {
-                let result = n.exp();
-                if result.is_finite() {
-                    Some(Value::Number(result))
-                } else {
-                    Some(Value::Nothing())
-                }
+        "exp" => {
+            let n = args.first()?.as_number()?;
+            let result = n.exp();
+            if result.is_finite() {
+                Some(Value::Number(result))
+            } else {
+                Some(Value::Nothing())
             }
-            _ => None,
-        },
+        }
 
         // Text functions
         "uppercase" => {
-            if let ValueKind::Text(s) = (args.first()?).kind() {
-                Some(Value::Text(s.to_uppercase()))
-            } else {
-                None
-            }
+            let s = args.first()?.as_text()?;
+            Some(Value::Text(s.to_uppercase()))
         }
         "lowercase" => {
-            if let ValueKind::Text(s) = (args.first()?).kind() {
-                Some(Value::Text(s.to_lowercase()))
-            } else {
-                None
-            }
+            let s = args.first()?.as_text()?;
+            Some(Value::Text(s.to_lowercase()))
         }
         "trim" => {
-            if let ValueKind::Text(s) = (args.first()?).kind() {
-                Some(Value::Text(s.trim().to_string()))
-            } else {
-                None
-            }
+            let s = args.first()?.as_text()?;
+            Some(Value::Text(s.trim().to_string()))
         }
-        "split" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
-            (ValueKind::Text(text), ValueKind::Text(by)) => Some(Value::list(
-                // An empty separator would make every position a boundary and
-                // never advance, so it is the one input that has no answer here.
-                // This is a literal separator: `regex.split` is the pattern
-                // form, and `text.split` keeps its literal meaning.
-                if by.is_empty() {
-                    return Some(Value::Nothing());
-                } else {
-                    text.split(by.as_str())
-                        .map(|part| Value::Text(part.to_string()))
-                        .collect()
-                },
-            )),
-            _ => None,
-        },
-        "join" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
-            (ValueKind::List(items), ValueKind::Text(by)) => Some(Value::Text(
+        "split" => {
+            let text = args.first()?.as_text()?;
+            let by = args.get(1)?.as_text()?;
+            // An empty separator would make every position a boundary and
+            // never advance, so it is the one input that has no answer here.
+            // This is a literal separator: `regex.split` is the pattern
+            // form, and `text.split` keeps its literal meaning.
+            if by.is_empty() {
+                return Some(Value::Nothing());
+            }
+            Some(Value::list(
+                text.split(by)
+                    .map(|part| Value::Text(part.to_string()))
+                    .collect(),
+            ))
+        }
+        "join" => {
+            let items = args.first()?.as_list()?;
+            let by = args.get(1)?.as_text()?;
+            Some(Value::Text(
                 items
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<String>>()
-                    .join(&by),
-            )),
-            _ => None,
-        },
+                    .join(by),
+            ))
+        }
         // `contains` has two meanings in this language and both are load-bearing.
         // `contains(text, needle)` is the text search; `contains(list, value)` is
         // membership. The self-hosted compiler uses the list form on every
         // `skip_newlines` dispatch, so narrowing this to text broke the fixed point —
         // which is what caught it.
-        "contains" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
-            (ValueKind::Text(text), ValueKind::Text(needle)) => {
-                Some(Value::YesNo(text.contains(needle.as_str())))
+        "contains" => {
+            let first = args.first()?;
+            let second = args.get(1)?;
+            if let Some(text) = first.as_text() {
+                let needle = second.as_text()?;
+                Some(Value::YesNo(text.contains(needle)))
+            } else {
+                first
+                    .as_list()
+                    .map(|items| Value::YesNo(items.contains(second)))
             }
-            (ValueKind::List(items), _) => Some(Value::YesNo(items.contains(args.get(1)?))),
-            _ => None,
-        },
-        "starts_with" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
-            (ValueKind::Text(text), ValueKind::Text(prefix)) => {
-                Some(Value::YesNo(text.starts_with(prefix.as_str())))
+        }
+        "starts_with" => {
+            let text = args.first()?.as_text()?;
+            let prefix = args.get(1)?.as_text()?;
+            Some(Value::YesNo(text.starts_with(prefix)))
+        }
+        "ends_with" => {
+            let text = args.first()?.as_text()?;
+            let suffix = args.get(1)?.as_text()?;
+            Some(Value::YesNo(text.ends_with(suffix)))
+        }
+        "replace" => {
+            let text = args.first()?.as_text()?;
+            let from = args.get(1)?.as_text()?;
+            let to = args.get(2)?.as_text()?;
+            if from.is_empty() {
+                None
+            } else {
+                Some(Value::Text(text.replace(from, to)))
             }
-            _ => None,
-        },
-        "ends_with" => match ((args.first()?).kind(), (args.get(1)?).kind()) {
-            (ValueKind::Text(text), ValueKind::Text(suffix)) => {
-                Some(Value::YesNo(text.ends_with(suffix.as_str())))
-            }
-            _ => None,
-        },
-        "replace" => match (
-            (args.first()?).kind(),
-            (args.get(1)?).kind(),
-            (args.get(2)?).kind(),
-        ) {
-            (ValueKind::Text(text), ValueKind::Text(from), ValueKind::Text(to))
-                if !from.is_empty() =>
-            {
-                Some(Value::Text(text.replace(from.as_str(), to.as_str())))
-            }
-            _ => None,
-        },
+        }
 
         // Type predicates
-        "is_number" => Some(Value::YesNo(matches!(
-            (args.first()?).kind(),
-            ValueKind::Number(_)
-        ))),
-        "is_text" => Some(Value::YesNo(matches!(
-            (args.first()?).kind(),
-            ValueKind::Text(_)
-        ))),
-        "is_list" => Some(Value::YesNo(matches!(
-            (args.first()?).kind(),
-            ValueKind::List(_)
-        ))),
-        "is_record" => Some(Value::YesNo(matches!(
-            (args.first()?).kind(),
-            ValueKind::Record(_)
-        ))),
+        "is_number" => Some(Value::YesNo(
+            args.first()
+                .is_some_and(|value| value.as_number().is_some()),
+        )),
+        "is_text" => Some(Value::YesNo(
+            args.first().is_some_and(|value| value.as_text().is_some()),
+        )),
+        "is_list" => Some(Value::YesNo(
+            args.first().is_some_and(|value| value.as_list().is_some()),
+        )),
+        "is_record" => Some(Value::YesNo(args.first().is_some_and(|value| {
+            matches!(value.kind_ref(), Some(ValueKind::Record(_)))
+        }))),
 
         // `length` has no arm here, and that is the point. It had one, and it
         // was dead: [`crate::runtime::builtin`] matches `"length" | "len"`
@@ -1457,15 +1442,20 @@ pub fn builtin_function(name: &str, args: Vec<Value>) -> Option<Value> {
         // through to the argument refusal, which is also in [`builtin`]. A
         // second arm here would be unreachable, which is exactly how the old
         // duplicate `length` drifted out of agreement.
-        "to_list" => match (args.first()?).kind() {
-            ValueKind::List(_) => Some(args[0].clone()),
-            ValueKind::Text(text) => Some(Value::list(
-                text.split_whitespace()
-                    .map(|word| Value::Text(word.to_string()))
-                    .collect(),
-            )),
-            _ => None,
-        },
+        "to_list" => {
+            let first = args.first()?;
+            if first.as_list().is_some() {
+                Some(args[0].clone())
+            } else {
+                first.as_text().map(|text| {
+                    Value::list(
+                        text.split_whitespace()
+                            .map(|word| Value::Text(word.to_string()))
+                            .collect(),
+                    )
+                })
+            }
+        }
 
         _ => None,
     }
@@ -1645,7 +1635,7 @@ fn resolve_builtin(
     // argument refusal would tell the reader the type was wrong, which is false,
     // so the empty list gets its own message naming the reason.
     if matches!(name, "pop" | "shift") {
-        if let Some(ValueKind::List(items)) = (args.first()).kind() {
+        if let Some(items) = args.first().and_then(Value::as_list) {
             let item = if name == "pop" {
                 items.last()
             } else {
@@ -1660,7 +1650,7 @@ fn resolve_builtin(
             };
         }
     }
-    match (builtin_function(name, args.to_vec())).kind() {
+    match builtin_function(name, args.to_vec()) {
         // `Value::Nothing()` out of `builtin_function` means the builtin ran and
         // has no answer to give — `sqrt` of a negative, `log` of zero, an
         // overflowing `pow`. At the language boundary that is an error naming
@@ -1668,11 +1658,11 @@ fn resolve_builtin(
         // is that a `Value::Number` must never hold a value no comparison can
         // settle, and a program that asked a question the language cannot answer
         // is owed the name of what it asked.
-        Some(ValueKind::Nothing) => Err(crate::error::Error::Runtime(
+        Some(value) if value.is_nothing() => Err(crate::error::Error::Runtime(
             format!("{name} has no answer for these arguments"),
             span,
         )),
-        Some(value) => Ok(Some(Value::from_kind(value))),
+        Some(value) => Ok(Some(value)),
         // The higher-order list calls are registered builtins whose driver lives
         // in the engines, not in `builtin_function`. Handing them back as "no
         // builtin of that name" lets the engine answer them; the argument
@@ -1927,29 +1917,28 @@ fn text_index(
     argument: &str,
     value: &Value,
 ) -> crate::error::Result<usize> {
-    match (value).kind() {
-        ValueKind::Number(number)
-            if number.is_finite() && number.fract() == 0.0 && number >= 0.0 =>
-        {
-            if number > usize::MAX as f64 {
-                return Err(text_utility_error(
-                    span,
-                    name,
-                    &format!("the {argument} is too large"),
-                ));
-            }
-            Ok(number as usize)
-        }
-        ValueKind::Number(_) => Err(text_utility_error(
-            span,
-            name,
-            &format!("the {argument} must be a whole number that is not negative"),
-        )),
-        _ => Err(text_utility_error(
+    let Some(number) = value.as_number() else {
+        return Err(text_utility_error(
             span,
             name,
             &format!("the {argument} must be a number"),
-        )),
+        ));
+    };
+    if number.is_finite() && number.fract() == 0.0 && number >= 0.0 {
+        if number > usize::MAX as f64 {
+            return Err(text_utility_error(
+                span,
+                name,
+                &format!("the {argument} is too large"),
+            ));
+        }
+        Ok(number as usize)
+    } else {
+        Err(text_utility_error(
+            span,
+            name,
+            &format!("the {argument} must be a whole number that is not negative"),
+        ))
     }
 }
 
@@ -1990,21 +1979,21 @@ fn text_utility_width(
     name: &str,
     value: &Value,
 ) -> crate::error::Result<usize> {
-    match (value).kind() {
-        ValueKind::Number(number)
-            if number.is_finite()
-                && number.fract() == 0.0
-                && number >= 1.0
-                && number <= MAX_TEXT_UTILITY_WIDTH as f64 =>
-        {
-            Ok(number as usize)
-        }
-        ValueKind::Number(_) => Err(text_utility_error(
+    let Some(number) = value.as_number() else {
+        return Err(text_utility_error(span, name, "the width must be a number"));
+    };
+    if number.is_finite()
+        && number.fract() == 0.0
+        && number >= 1.0
+        && number <= MAX_TEXT_UTILITY_WIDTH as f64
+    {
+        Ok(number as usize)
+    } else {
+        Err(text_utility_error(
             span,
             name,
             &format!("the width must be a whole number between 1 and {MAX_TEXT_UTILITY_WIDTH}"),
-        )),
-        _ => Err(text_utility_error(span, name, "the width must be a number")),
+        ))
     }
 }
 

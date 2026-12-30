@@ -68,7 +68,7 @@ use crate::stdlib;
 use crate::value::{
     expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
     reset_caches, Captured, CapturedScope, Fields, FunctionBody, FunctionValue, SmallList, Value,
-    ValueKind, ValueKindOption, WeakCapturedScope,
+    ValueKind, WeakCapturedScope,
 };
 
 /// The block at `path` of `chunk`, or `None` when a name a file wrote points past
@@ -829,9 +829,7 @@ fn binary_operator(opcode: Opcode) -> &'static BinaryOp {
 /// take the integer fast path. Negative zero is excluded because adding it
 /// through `i64` would lose the sign bit that IEEE-754 addition preserves.
 fn exact_i64(value: &Value) -> Option<i64> {
-    let ValueKind::Number(number) = value.kind() else {
-        return None;
-    };
+    let number = value.as_number()?;
     if !number.is_finite() || number.fract() != 0.0 {
         return None;
     }
@@ -848,15 +846,14 @@ fn exact_i64(value: &Value) -> Option<i64> {
 
 /// The numeric kind an `ADD` site's operands are worth specializing for.
 fn numeric_kind(left: &Value, right: &Value) -> Option<NumericKind> {
-    match (left.kind(), right.kind()) {
-        (ValueKind::Number(_), ValueKind::Number(_)) => {
-            if exact_i64(left).is_some() && exact_i64(right).is_some() {
-                Some(NumericKind::Int)
-            } else {
-                Some(NumericKind::Float)
-            }
+    if left.as_number().is_some() && right.as_number().is_some() {
+        if exact_i64(left).is_some() && exact_i64(right).is_some() {
+            Some(NumericKind::Int)
+        } else {
+            Some(NumericKind::Float)
         }
-        _ => None,
+    } else {
+        None
     }
 }
 
@@ -870,7 +867,7 @@ fn add_int_fast(left: &Value, right: &Value) -> Option<Value> {
 
 /// The result of `ADD_NUM`, or `None` when the operands need the generic path.
 fn add_num_fast(left: &Value, right: &Value) -> Option<Value> {
-    let (ValueKind::Number(left), ValueKind::Number(right)) = (left.kind(), right.kind()) else {
+    let (Some(left), Some(right)) = (left.as_number(), right.as_number()) else {
         return None;
     };
     let sum = left + right;
@@ -2827,8 +2824,8 @@ impl BytecodeVm {
     fn local_function(&self, name: &str) -> Option<FunctionValue> {
         for scope in self.locals.iter().rev() {
             if let Some(value) = scope.get(name) {
-                if let ValueKind::Function(function) = value.kind() {
-                    return Some((*function).clone());
+                if let Some(ValueKind::Function(function)) = value.kind_ref() {
+                    return Some(function.as_ref().clone());
                 }
             }
         }
@@ -2845,8 +2842,8 @@ impl BytecodeVm {
     /// `lru_cache` branch below.
     fn global_function(&self, name: &str) -> Option<FunctionValue> {
         if let Some(value) = self.globals.get(name) {
-            if let ValueKind::Function(function) = value.kind() {
-                return Some((*function).clone());
+            if let Some(ValueKind::Function(function)) = value.kind_ref() {
+                return Some(function.as_ref().clone());
             }
         }
         None
@@ -2926,7 +2923,7 @@ impl BytecodeVm {
     /// Tracks whether a global write that reached the program's own bindings
     /// put an explicit `nothing` there (as opposed to an import placeholder).
     fn note_explicit_global_value(&mut self, name: &str, value: &Value) {
-        let explicit = matches!(value.kind(), ValueKind::Nothing);
+        let explicit = value.is_nothing();
         let was_explicit = self.explicit_nothing_bindings.contains(name);
         if explicit == was_explicit {
             return;
@@ -3476,10 +3473,7 @@ impl BytecodeVm {
         }
         match self.globals.get(name) {
             None => true,
-            Some(value) => {
-                matches!(value.kind(), ValueKind::Nothing)
-                    && !self.explicit_nothing_bindings.contains(name)
-            }
+            Some(value) => value.is_nothing() && !self.explicit_nothing_bindings.contains(name),
         }
     }
 
@@ -3965,7 +3959,7 @@ impl BytecodeVm {
                 let flat = self.pop_n(instruction.arg.saturating_mul(2))?;
                 let mut fields = Fields::new();
                 for pair in flat.as_chunks::<2>().0 {
-                    let ValueKind::Text(key) = pair[0].kind() else {
+                    let Some(key) = pair[0].as_text() else {
                         return Err(Error::Runtime(
                             "a record key must be text".to_string(),
                             self.span(),
@@ -3990,12 +3984,11 @@ impl BytecodeVm {
                 let base = self.stack.len() - count;
                 let mut text = crate::value::SmallString::new();
                 for part in self.stack.drain(base..) {
-                    match part.kind() {
-                        ValueKind::Text(part) => text.push_str(part.as_str()),
-                        _ => {
-                            let rendered = part.to_string();
-                            text.push_str(&rendered);
-                        }
+                    if let Some(text_part) = part.as_text() {
+                        text.push_str(text_part);
+                    } else {
+                        let rendered = part.to_string();
+                        text.push_str(&rendered);
                     }
                 }
                 self.push(Value::from_kind(ValueKind::Text(text)));
@@ -5137,8 +5130,8 @@ impl BytecodeVm {
         let previous_explicit_nothing = self.explicit_nothing_bindings.contains(name);
         let value = self.pop()?;
         let pending_import_placeholder = self.pending_import_placeholder.take();
-        let is_import_placeholder = pending_import_placeholder.as_deref() == Some(name)
-            && matches!(value.kind(), ValueKind::Nothing);
+        let is_import_placeholder =
+            pending_import_placeholder.as_deref() == Some(name) && value.is_nothing();
         self.bind(frame, name, value);
         if is_import_placeholder {
             self.clear_explicit_nothing(name);
@@ -5783,7 +5776,7 @@ impl BytecodeVm {
     fn load_property(&mut self, instruction: Instruction, frame: usize) -> Result<()> {
         let object = self.pop()?;
         let field = self.constant_text(instruction.arg)?;
-        if let ValueKind::Builtin(name) = object.kind() {
+        if let Some(ValueKind::Builtin(name)) = object.kind_ref() {
             if let Some(receiver) = name.strip_prefix(MODULE_NAMESPACE_PREFIX) {
                 let receiver = receiver.to_string();
                 let module = self
@@ -7415,8 +7408,8 @@ impl BytecodeVm {
                 self.span(),
             ));
         };
-        let function = match first.kind() {
-            ValueKind::Function(function) => (*function).clone(),
+        let function = match first.kind_ref() {
+            Some(ValueKind::Function(function)) => function.as_ref().clone(),
             _ => {
                 return Err(Error::Runtime(
                     crate::fiber::spawn_requires_function(Some(first)),
@@ -7641,7 +7634,14 @@ impl BytecodeVm {
             } else {
                 self.get_var(declared)
             };
-            let Some(ValueKind::Function(function)) = (declared_function).kind() else {
+            let Some(function) =
+                declared_function
+                    .as_ref()
+                    .and_then(|value| match value.kind_ref() {
+                        Some(ValueKind::Function(function)) => Some(function.as_ref()),
+                        _ => None,
+                    })
+            else {
                 return Err(Error::Runtime(
                     format!("async declaration '{declared}' is not a function"),
                     self.span(),
@@ -7659,19 +7659,22 @@ impl BytecodeVm {
                     self.span(),
                 ));
             };
-            let ValueKind::Text(target_name) = target.kind() else {
+            let Some(target_name) = target.as_text() else {
                 return Err(Error::Runtime(
                     crate::fiber::spawn_syntax_requires_function(Some(&target)),
                     self.span(),
                 ));
             };
+            let target_name = target_name.to_string();
             let bound = self.get_var(&target_name);
             let function = self
                 .local_function(&target_name)
                 .or_else(|| self.global_function(&target_name))
-                .or_else(|| match bound.as_ref().map(|value| value.kind()) {
-                    Some(ValueKind::Function(function)) => Some((*function).clone()),
-                    _ => None,
+                .or_else(|| {
+                    bound.as_ref().and_then(|value| match value.kind_ref() {
+                        Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+                        _ => None,
+                    })
                 });
             let Some(function) = function else {
                 let message = match &bound {
@@ -7700,14 +7703,14 @@ impl BytecodeVm {
                     self.span(),
                 ));
             };
-            let (ValueKind::Text(receiver), ValueKind::Text(method)) =
-                (receiver.kind(), method.kind())
-            else {
+            let (Some(receiver), Some(method)) = (receiver.as_text(), method.as_text()) else {
                 return Err(Error::Runtime(
                     "spawn requires a named function call".to_string(),
                     self.span(),
                 ));
             };
+            let receiver = receiver.to_string();
+            let method = method.to_string();
             let module = self
                 .module_aliases
                 .get(receiver.as_str())
@@ -7718,9 +7721,11 @@ impl BytecodeVm {
             let function = self
                 .local_function(&qualified)
                 .or_else(|| self.global_function(&qualified))
-                .or_else(|| match bound.as_ref().map(|value| value.kind()) {
-                    Some(ValueKind::Function(function)) => Some((*function).clone()),
-                    _ => None,
+                .or_else(|| {
+                    bound.as_ref().and_then(|value| match value.kind_ref() {
+                        Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+                        _ => None,
+                    })
                 });
             let Some(function) = function else {
                 let message = match &bound {
@@ -7760,14 +7765,14 @@ impl BytecodeVm {
                 ));
             };
             let close = crate::runtime::resource_close(self.span(), resource)?;
-            match close.kind() {
-                ValueKind::Function(function) => {
-                    let function = (*function).clone();
+            match close.kind_ref() {
+                Some(ValueKind::Function(function)) => {
+                    let function = function.as_ref().clone();
                     self.call_or_spawn_function("close", &function, &[], None)?;
                     self.advance(frame);
                     return Ok(());
                 }
-                ValueKind::Builtin(builtin) => {
+                Some(ValueKind::Builtin(builtin)) => {
                     let builtin = builtin.clone();
                     return self.call_owned(&builtin, Vec::new(), frame, false);
                 }
@@ -7785,7 +7790,12 @@ impl BytecodeVm {
             // spelling — these are ordinary identifiers. The declaration wins,
             // as it did before the utilities were stored under this name; only a
             // call with nothing declared behind it is refused.
-            if let Some(ValueKind::Function(function)) = (self.get_var(name)).kind() {
+            let bound = self.get_var(name);
+            let function = bound.as_ref().and_then(|value| match value.kind_ref() {
+                Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+                _ => None,
+            });
+            if let Some(function) = function {
                 self.call_or_spawn_function(name, &function, &args, None)?;
                 self.advance(frame);
                 return Ok(());
@@ -7850,7 +7860,14 @@ impl BytecodeVm {
             } else {
                 self.get_var(declared)
             };
-            let Some(ValueKind::Function(function)) = (declared_function).kind() else {
+            let Some(function) =
+                declared_function
+                    .as_ref()
+                    .and_then(|value| match value.kind_ref() {
+                        Some(ValueKind::Function(function)) => Some(function.as_ref()),
+                        _ => None,
+                    })
+            else {
                 return Err(Error::Runtime(
                     format!("lru_cache declaration '{declared}' is not a function"),
                     self.span(),
@@ -7900,7 +7917,7 @@ impl BytecodeVm {
             // `&self` on the function, and reading through `Option<&mut Value>`
             // would `Arc::make_mut` the shared handle, cloning the variant just
             // to observe it.
-            let ValueKind::Function(function) = method_value.kind() else {
+            let Some(ValueKind::Function(function)) = method_value.kind_ref() else {
                 return Err(Error::Runtime(
                     format!("lru_cache declaration '{method}' is not a method"),
                     self.span(),
@@ -7924,7 +7941,7 @@ impl BytecodeVm {
                     self.span(),
                 ));
             };
-            let ValueKind::List(items) = first.kind() else {
+            let Some(items) = first.as_list() else {
                 return Err(Error::Runtime(
                     format!("{operation} requires a list and a function"),
                     self.span(),
@@ -7997,10 +8014,15 @@ impl BytecodeVm {
             self.advance(frame);
             return Ok(());
         }
-        match (self.get_var(name)).kind() {
-            Some(ValueKind::Function(function)) => {
+        let bound = self.get_var(name);
+        let function = bound.as_ref().and_then(|value| match value.kind_ref() {
+            Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+            _ => None,
+        });
+        match function {
+            Some(function) => {
                 if function.is_async() {
-                    let handle = self.spawn_function_task(function.as_ref().clone(), args)?;
+                    let handle = self.spawn_function_task(function, args)?;
                     self.push(handle);
                     self.advance(frame);
                     return Ok(());
@@ -8009,7 +8031,7 @@ impl BytecodeVm {
                 self.advance(frame);
                 Ok(())
             }
-            _ => Err(Error::Runtime(
+            None => Err(Error::Runtime(
                 format!("Unknown function '{}'", name),
                 self.span(),
             )),
@@ -8032,7 +8054,7 @@ impl BytecodeVm {
         name: &str,
         args: &mut Vec<Value>,
     ) -> Result<bool> {
-        if name != "push" || args.len() != 2 || !matches!(args[0].kind(), ValueKind::List(_)) {
+        if name != "push" || args.len() != 2 || args[0].as_list().is_none() {
             return Ok(false);
         }
         if self.frames[frame].globals_only || self.module_depth != 0 {
@@ -8078,7 +8100,11 @@ impl BytecodeVm {
         // binding keeps the fast path honest if a profile ever stops binding
         // `push`: it declines to the ordinary `CALL` path, which resolves the
         // same binding through `builtin_for_owned` and reports the refusal.
-        match self.get_var(name).as_ref().map(|bound| bound.kind()) {
+        match self
+            .get_var(name)
+            .as_ref()
+            .and_then(|bound| bound.kind_ref())
+        {
             Some(ValueKind::Builtin(builtin)) if builtin.as_str() == "push" => {}
             _ => return Ok(false),
         }
@@ -8150,7 +8176,7 @@ impl BytecodeVm {
             let receiver = self.pop()?;
             return match dotted.as_str() {
                 "map" => {
-                    let ValueKind::List(items) = (receiver).kind() else {
+                    let Some(items) = receiver.as_list() else {
                         return Err(Error::Runtime(
                             format!(
                                 "Cannot call method '{dotted}' on {receiver}, which is not an object"
@@ -8158,9 +8184,10 @@ impl BytecodeVm {
                             self.span(),
                         ));
                     };
+                    let items = items.clone();
                     let function = crate::stdlib::map_function(&args)
                         .map_err(|message| Error::Runtime(message, self.span()))?;
-                    self.start_map(frame, items.clone(), function.clone())?;
+                    self.start_map(frame, items, function.clone())?;
                     self.advance(frame);
                     Ok(())
                 }
@@ -8202,10 +8229,11 @@ impl BytecodeVm {
         // method call puts beside `this` names that receiver's object type, so
         // the walk below is the same one a direct `Type.method()` takes.
         let object_name = if spelled_object_name == "this" {
-            match (self.get_var(crate::value::THIS_TYPE_NAME)).kind() {
-                Some(ValueKind::Text(type_name)) => type_name.to_string(),
-                _ => spelled_object_name.to_string(),
-            }
+            self.get_var(crate::value::THIS_TYPE_NAME)
+                .as_ref()
+                .and_then(Value::as_text)
+                .map(str::to_string)
+                .unwrap_or_else(|| spelled_object_name.to_string())
         } else {
             spelled_object_name.to_string()
         };
@@ -8306,7 +8334,12 @@ impl BytecodeVm {
                 // VM asks it in the same place; see
                 // [`crate::interpreter::Vm::call_method`].
                 if method == "map" {
-                    if let Some(ValueKind::List(items)) = (self.get_var(receiver_name)).kind() {
+                    let mapped = self
+                        .get_var(receiver_name)
+                        .as_ref()
+                        .and_then(Value::as_list)
+                        .cloned();
+                    if let Some(items) = mapped {
                         let function = crate::stdlib::map_function(&args)
                             .map_err(|message| Error::Runtime(message, self.span()))?;
                         self.start_map(frame, items, function.clone())?;
@@ -8321,7 +8354,13 @@ impl BytecodeVm {
             }
             return self.call_owned(&qualified, args, frame, true);
         };
-        let Some(ValueKind::Function(function)) = (object.methods.get(method).cloned()).kind()
+        let Some(function) = object
+            .methods
+            .get(method)
+            .and_then(|value| match value.kind_ref() {
+                Some(ValueKind::Function(function)) => Some(function.as_ref().clone()),
+                _ => None,
+            })
         else {
             return Err(Error::Runtime(
                 format!("Object '{object_name}' has no method '{method}'"),
@@ -9951,7 +9990,10 @@ impl BytecodeVm {
         // module environment without forming a reference cycle.
         let mut module_scope = private_variables;
         for (member, value, _) in &functions {
-            if matches!(value.kind(), ValueKind::Function(_)) {
+            if value
+                .kind_ref()
+                .is_some_and(|kind| matches!(kind, ValueKind::Function(_)))
+            {
                 module_scope.insert(member.clone(), value.clone());
             }
         }
