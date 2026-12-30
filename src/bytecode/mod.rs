@@ -30,6 +30,7 @@ pub mod ir;
 pub mod jit;
 mod opcode;
 mod sra;
+pub mod typed_ir;
 pub mod vm;
 
 pub use codegen::compile as compile_program;
