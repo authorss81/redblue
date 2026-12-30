@@ -906,22 +906,7 @@ fn unary_operator(opcode: Opcode) -> &'static UnaryOp {
 /// filesystem is a map from path text to bytes, so a `std::fs` probe here would
 /// compile, pass every native test, and find no module there at all.
 fn module_paths(root: &std::path::Path, pinned: Option<&str>, name: &str) -> Vec<String> {
-    let mut paths: Vec<String> = Vec::new();
-    if let Some(pinned) = pinned {
-        paths.push(pinned.to_string());
-    }
-    paths.extend([
-        format!("modules/{name}.rbl"),
-        format!("src/{name}.rbl"),
-        format!("modules/{name}.redblue"),
-        format!("src/{name}.redblue"),
-        format!("modules/{name}.rb"),
-        format!("src/{name}.rb"),
-        format!("./modules/{name}"),
-        name.to_string(),
-    ]);
-
-    paths
+    crate::runtime::module_search_candidates(pinned, name)
         .into_iter()
         .map(|path| crate::vfs::rooted(root, &path))
         .collect()
@@ -9566,12 +9551,13 @@ impl BytecodeVm {
                 let _module_package_guard = crate::capability::enter_package(package_name, allowed);
                 let chunk = Arc::new(compiled);
                 self.record_chunk_invocation(&chunk);
-                let published = parser::module_file_published_names(parser::module_body(&program));
+                let body = crate::runtime::module_body_for(&program, &name);
+                let published = parser::module_file_published_names(body);
                 // A variable the export list leaves out stays inside the
                 // module: its value is captured for the module's functions and
                 // whatever the importer held under that name is put back.
                 let mut private_variables: Vec<(String, Option<Value>, bool, bool)> = Vec::new();
-                for member in parser::module_variable_names(parser::module_body(&program)) {
+                for member in parser::module_variable_names(body) {
                     if published.iter().any(|exported| exported == &member)
                         || private_variables
                             .iter()
@@ -9674,7 +9660,9 @@ impl BytecodeVm {
                     }
                 }
                 let mut published_variables: Vec<(String, Value)> = Vec::new();
-                for member in parser::module_variable_names(parser::module_body(&program)) {
+                for member in
+                    parser::module_variable_names(crate::runtime::module_body_for(&program, &name))
+                {
                     if !published.iter().any(|exported| exported == &member)
                         || functions.iter().any(|(declared, _)| declared == &member)
                         || published_variables
@@ -9766,7 +9754,7 @@ impl BytecodeVm {
         let Some(program) = self.modules.get(module) else {
             return false;
         };
-        crate::parser::module_private_names(crate::parser::module_body(program))
+        crate::parser::module_private_names(crate::runtime::module_body_for(program, module))
             .iter()
             .any(|private| private == member)
     }
@@ -10054,7 +10042,10 @@ impl BytecodeVm {
             .map_err(|e| Error::Io(format!("Cannot load module '{path}': {e}")))?;
         let tokens = Lexer::tokenize(&source)?;
         let ast = parser::parse(tokens)?;
-        let body = parser::module_body(&ast);
+        if let Some(message) = crate::runtime::module_declaration_error(&ast, name) {
+            return Err(Error::Runtime(message, span));
+        }
+        let body = crate::runtime::module_body_for(&ast, name);
         if let Some(message) = parser::module_export_error(name, body) {
             return Err(Error::Runtime(message, span));
         }

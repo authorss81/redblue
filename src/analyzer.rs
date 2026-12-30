@@ -3586,7 +3586,11 @@ fn resolve_module_effects(
             return None;
         }
     };
-    let body = crate::parser::module_body(&ast);
+    if crate::runtime::module_declaration_error(&ast, name).is_some() {
+        visiting.remove(name);
+        return None;
+    }
+    let body = crate::runtime::module_body_for(&ast, name);
     let mut module_declared = HashSet::new();
     let mut module_imports = Vec::new();
     collect_effect_scope(body, &mut module_declared, &mut module_imports);

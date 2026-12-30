@@ -1211,21 +1211,7 @@ pub(crate) struct ObjectType {
 /// which is both the honest reading of "one manifest per program" and the only
 /// way the three agree about a program run from anywhere but its own directory.
 fn module_search_paths(pinned: Option<String>, name: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    if let Some(pinned) = pinned {
-        paths.push(pinned);
-    }
-    paths.extend([
-        format!("modules/{name}.rbl"),
-        format!("src/{name}.rbl"),
-        format!("modules/{name}.redblue"),
-        format!("src/{name}.redblue"),
-        format!("modules/{name}.rb"),
-        format!("src/{name}.rb"),
-        format!("./modules/{name}"),
-        name.to_string(),
-    ]);
-    paths
+    crate::runtime::module_search_candidates(pinned.as_deref(), name)
 }
 
 /// The file the module `name` resolves to under `root`, reading `pinned` first,
@@ -1317,7 +1303,22 @@ pub(crate) fn module_bound_names(
         return Vec::new();
     };
 
-    let body = redblue_parser::module_body(&ast);
+    if crate::runtime::module_declaration_error(&ast, name).is_some() {
+        // The runtime refuses the mismatched multi-module file at the import,
+        // so the analyzer must not turn its declarations into a compile-time
+        // unknown-variable error. Binding every published name from the file's
+        // declarations keeps the refusal a catchable runtime error.
+        let mut names = Vec::new();
+        for stmt in &ast.statements {
+            if let Statement::Module { body, .. } = &stmt.statement {
+                names.extend(redblue_parser::module_file_published_names(body));
+            }
+        }
+        names.sort();
+        names.dedup();
+        return names;
+    }
+    let body = crate::runtime::module_body_for(&ast, name);
     let published = redblue_parser::module_file_published_names(body);
     redblue_parser::module_variable_names(body)
         .into_iter()
@@ -1347,10 +1348,10 @@ pub(crate) fn module_private_names_in(
     let Ok(ast) = redblue_parser::Parser::new(tokens).parse() else {
         return Vec::new();
     };
-    redblue_parser::module_private_names(redblue_parser::module_body(&ast))
+    redblue_parser::module_private_names(crate::runtime::module_body_for(&ast, name))
 }
 
-/// Binds a module's declarations into a [`Vm`] while [`runtime::module_bindings`]
+/// Binds a module's declarations into a [`Vm`] while [`runtime::module_bindings_named`]
 /// reads them.
 ///
 /// It exists so a module's declarations bind through the same refusal as a
@@ -2323,9 +2324,9 @@ impl Vm {
         // rather than under a qualified name, so their ordinary binding is what
         // the import contributes and what `.env` lists under the module.
         if let Some(program) = self.context.modules.get(module) {
-            for member in
-                crate::parser::module_file_published_names(crate::parser::module_body(program))
-            {
+            for member in crate::parser::module_file_published_names(
+                crate::runtime::module_body_for(program, module),
+            ) {
                 let qualified = qualified_member(module, &member);
                 let value = if self.context.qualified_members.contains(&qualified) {
                     self.globals.get(&qualified)
@@ -2493,6 +2494,11 @@ impl Vm {
                 return Err(error);
             }
         };
+        if let Some(message) = runtime::module_declaration_error(&program, name) {
+            self.importing.pop();
+            self.rollback_import();
+            return Err(Error::Runtime(message, span));
+        }
         let module_package = match self.pins.module_package(name) {
             Ok(package) => package,
             Err(error) => {
@@ -2510,15 +2516,13 @@ impl Vm {
             .map(|package| package.package.clone())
             .unwrap_or_else(|| name.to_string());
         let _module_package_guard = crate::capability::enter_package(package_name, allowed);
-        if let Some(message) =
-            crate::parser::module_export_error(name, crate::parser::module_body(&program))
-        {
+        let body = crate::runtime::module_body_for(&program, name);
+        if let Some(message) = crate::parser::module_export_error(name, body) {
             self.importing.pop();
             self.rollback_import();
             return Err(Error::Runtime(message, span));
         }
-        let published =
-            crate::parser::module_file_published_names(crate::parser::module_body(&program));
+        let published = crate::parser::module_file_published_names(body);
         // The module's variables and functions live in a scope of the module's
         // own. A listed variable is also bound into the importing program's
         // globals; one left out of an explicit export list stays here, where the
@@ -2536,7 +2540,7 @@ impl Vm {
                 published: &published,
                 private_constants: HashSet::new(),
             };
-            runtime::module_bindings(&program, &mut loader).err()
+            runtime::module_bindings_named(&program, Some(name), &mut loader).err()
         };
         self.importing.pop();
 
@@ -2602,7 +2606,7 @@ impl Vm {
         let Some(program) = self.context.modules.get(module) else {
             return false;
         };
-        crate::parser::module_private_names(crate::parser::module_body(program))
+        crate::parser::module_private_names(crate::runtime::module_body_for(program, module))
             .iter()
             .any(|private| private == member)
     }

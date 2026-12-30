@@ -261,6 +261,87 @@ fn collect_module_names(statements: &[crate::parser::Stmt], names: &mut Vec<Stri
     }
 }
 
+/// The one top-level module declaration a module file emits for an import of
+/// `name`, or `None` for a bare file with no module declaration.
+///
+/// A file that declares modules but none answers `name` is refused with the
+/// same message both engines report, rather than silently falling back to a
+/// sibling declaration or the whole file. Only the selected declaration is
+/// emitted; its siblings and top-level imports do not leak into the bundle.
+fn selected_module_statement<'a>(
+    program: &'a Program,
+    name: &str,
+) -> Result<Option<&'a crate::parser::Stmt>, String> {
+    let mut modules = program
+        .statements
+        .iter()
+        .filter(|stmt| matches!(stmt.statement, Statement::Module { .. }));
+    let Some(first) = modules.next() else {
+        return Ok(None);
+    };
+    let sole = modules.next().is_none();
+    if let Some(message) = crate::runtime::module_declaration_error(program, name) {
+        return Err(message);
+    }
+    if let Some(effective) = crate::runtime::declared_module_name(program, name) {
+        return program
+            .statements
+            .iter()
+            .find(|stmt| {
+                matches!(
+                    &stmt.statement,
+                    Statement::Module { name: declared, .. }
+                        if declared == effective
+                )
+            })
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "Module file for '{name}' declares no module that can be imported as '{name}'"
+                )
+            });
+    }
+    if sole {
+        return Ok(Some(first));
+    }
+    Err(format!(
+        "Module file for '{name}' declares no module that can be imported as '{name}'"
+    ))
+}
+
+/// The unconditional module declarations a selected module statement
+/// contributes: its own declaration name and any nested modules written
+/// directly in its body.
+fn selected_unconditional_module_names(stmt: &crate::parser::Stmt) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Statement::Module { name, body } = &stmt.statement {
+        names.push(name.clone());
+        collect_unconditional_module_names(body, &mut names);
+    }
+    names
+}
+
+/// The unconditional nested modules inside a selected module body, excluding
+/// the selected module's own declaration name.
+fn selected_nested_unconditional_module_names(stmt: &crate::parser::Stmt) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Statement::Module { body, .. } = &stmt.statement {
+        collect_unconditional_module_names(body, &mut names);
+    }
+    names
+}
+
+/// Every module declaration a selected module statement contributes, including
+/// declarations nested in conditional or deferred blocks.
+fn selected_all_module_names(stmt: &crate::parser::Stmt) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Statement::Module { name, body } = &stmt.statement {
+        names.push(name.clone());
+        collect_module_names(body, &mut names);
+    }
+    names
+}
+
 /// Every identifier spelled in `source`, including names inside string
 /// literals' surroundings but not the text of a literal itself.
 fn identifiers_in(source: &str) -> HashSet<String> {
@@ -477,6 +558,11 @@ impl Bundler<'_> {
         let source = vfs::read_to_string(path)
             .map_err(|error| format!("Cannot load module '{path}': {error}"))?;
         let program = parse(&source, Path::new(path))?;
+        let selected_module = selected_module_statement(&program, name)?;
+        let selected_declared = selected_module.and_then(|stmt| match &stmt.statement {
+            Statement::Module { name, .. } => Some(name.clone()),
+            _ => None,
+        });
 
         // A file emitted on a path that may not run (or beside a declaration
         // that may already own its name) needs the runtime guard. Its own
@@ -496,22 +582,35 @@ impl Bundler<'_> {
         // as a missing file. A declaration in a conditional or deferred body is
         // left out: a file may stand in for it. The same holds for a file that
         // is itself only maybe emitted: its nested declarations may never run.
+        // A multi-module file contributes only its selected declaration; its
+        // sibling declarations are not emitted and must not count as live.
         if definitely_emitted {
-            self.known.extend(unconditional_module_names(&program));
+            match selected_module {
+                Some(stmt) => self.known.extend(selected_unconditional_module_names(stmt)),
+                None => self.known.extend(unconditional_module_names(&program)),
+            }
         }
-        self.seen.extend(all_module_names(&program));
+        match selected_module {
+            Some(stmt) => self.seen.extend(selected_all_module_names(stmt)),
+            None => self.seen.extend(all_module_names(&program)),
+        }
         self.reserved_identifiers.extend(identifiers_in(&source));
-        // Walk the file's own statements in order: a nested declaration that
-        // precedes an import is live when that import runs, so the modules the
-        // import needs are placed at the import inside this file, not before
-        // the whole declaration.
+        // Walk the file's emitted statements in order: a nested declaration
+        // that precedes an import is live when that import runs, so the
+        // modules the import needs are placed at the import inside this file,
+        // not before the whole declaration. A declared-module file emits only
+        // the selected declaration, so its sibling modules and top-level
+        // imports are not walked or bundled either.
         let mut edits = Edits::default();
         let declared_before = self.declared.clone();
         let renamed = emitted_name != name;
         if renamed {
             self.inlining_renamed.push(name.to_string());
         }
-        let walked = self.walk_block(&program.statements, &mut edits);
+        let walked = match selected_module {
+            Some(stmt) => self.walk_statement(stmt, &mut edits),
+            None => self.walk_block(&program.statements, &mut edits),
+        };
         if renamed {
             self.inlining_renamed.pop();
         }
@@ -522,6 +621,11 @@ impl Bundler<'_> {
         // still reach the file instance rather than take this early answer.
         if renamed {
             self.declared.remove(name);
+        }
+        if let Some(declared) = &selected_declared {
+            if declared != emitted_name {
+                self.declared.remove(declared);
+            }
         }
         // Every name this file's statements and its inlined imports declared
         // while being walked. When the file is only maybe emitted, these names
@@ -542,7 +646,10 @@ impl Bundler<'_> {
             // guard rather than trust a declaration that may never have run.
             if definitely_emitted {
                 let mut declared = vec![emitted_name.to_string()];
-                let mut nested = unconditional_module_names(&program);
+                let mut nested = match selected_module {
+                    Some(stmt) => selected_nested_unconditional_module_names(stmt),
+                    None => unconditional_module_names(&program),
+                };
                 if renamed {
                     nested.retain(|declared| declared != name);
                 }
@@ -847,23 +954,12 @@ impl Bundler<'_> {
     fn resolve(&mut self, name: &str) -> Result<Option<String>, String> {
         let pinned = self.pins.module(name).map_err(|error| error.to_string())?;
 
-        let mut relative = Vec::new();
-        if let Some(pinned) = pinned {
-            relative.push(pinned);
-        }
-        relative.push(format!("modules/{name}.rbl"));
-        relative.push(format!("src/{name}.rbl"));
-        relative.push(format!("modules/{name}.redblue"));
-        relative.push(format!("src/{name}.redblue"));
-        relative.push(format!("modules/{name}.rb"));
-        relative.push(format!("src/{name}.rb"));
-        relative.push(format!("./modules/{name}"));
-        relative.push(name.to_string());
-
-        Ok(relative
-            .into_iter()
-            .map(|path| vfs::rooted(self.root, &path))
-            .find(|path| vfs::is_file(path)))
+        Ok(
+            crate::runtime::module_search_candidates(pinned.as_deref(), name)
+                .into_iter()
+                .map(|path| vfs::rooted(self.root, &path))
+                .find(|path| vfs::is_file(path)),
+        )
     }
 }
 
@@ -885,63 +981,129 @@ fn inline_source(
     program: &Program,
     edits: &Edits,
 ) -> Result<String, String> {
-    let (mut rewritten, line_map) = apply_edits(source, edits);
-    let getters = choose_bare_getters(program, &rewritten, emitted_name);
-    let mut inlined = match program.statements.as_slice() {
-        [] => wrap_module(emitted_name, &rewritten, &getters),
-        [stmt] => match &stmt.statement {
-            Statement::Module {
-                name: declared, ..
-            } if declared == name => {
-                if emitted_name != name {
-                    rewritten =
-                        rename_module_declaration(&rewritten, &line_map, stmt.span.line, emitted_name);
-                }
-                let text = force_export_all(&rewritten, program, &line_map)?;
-                if getters.is_empty() {
-                    text
-                } else {
-                    insert_module_getters(&text, &getters)?
-                }
-            }
-            Statement::Module {
-                name: declared, ..
-            } => {
+    let (rewritten, line_map) = apply_edits(source, edits);
+    let getters = choose_bare_getters(program, &rewritten, name, emitted_name);
+    let selected = selected_module_statement(program, name)?;
+    let mut inlined = if let Some(stmt) = selected {
+        if program.statements.iter().any(|stmt| {
+            !matches!(
+                stmt.statement,
+                Statement::Module { .. } | Statement::Import(_)
+            )
+        }) {
+            return Err(format!(
+                "Module file for '{name}' mixes a module declaration with top-level statements, so it cannot be bundled"
+            ));
+        }
+        let declared = match &stmt.statement {
+            Statement::Module { name, .. } => name.clone(),
+            _ => {
                 return Err(format!(
-                    "Module file for '{name}' declares module '{declared}', so it cannot be imported as '{name}'"
+                    "Module file for '{name}' does not contain a module declaration"
                 ))
             }
-            _ => wrap_module(emitted_name, &rewritten, &getters),
-        },
-        _ => {
-            let declares_module = program
-                .statements
-                .iter()
-                .any(|stmt| matches!(stmt.statement, Statement::Module { .. }));
-            if declares_module {
-                return Err(format!(
-                    "Module file for '{name}' mixes a module declaration with top-level statements, so it cannot be bundled"
-                ));
-            }
-            wrap_module(emitted_name, &rewritten, &getters)
+        };
+        let (mut sliced, sliced_map) =
+            slice_to_module_span(&rewritten, &line_map, &stmt.span, name)?;
+        if declared != emitted_name {
+            sliced = rename_module_declaration(&sliced, &sliced_map, stmt.span.line, emitted_name);
         }
+        let text = force_export_all(&sliced, program, &sliced_map, name)?;
+        if getters.is_empty() {
+            text
+        } else {
+            insert_module_getters(&text, &getters, emitted_name)?
+        }
+    } else {
+        wrap_module(emitted_name, &rewritten, &getters)
     };
     inlined.push_str(&bare_module_bindings(&getters, emitted_name));
     Ok(inlined)
+}
+
+/// Cuts `rewritten` down to the source span of one module declaration.
+///
+/// A module file may declare several sibling modules and carry top-level
+/// imports, but only the selected declaration is emitted into the bundle.
+/// Slicing by the original span mapped through `line_map` drops every sibling
+/// declaration and top-level import (and any edits attached to them), leaving
+/// only the declaration the import names. The returned map keeps the original
+/// line lookup working against the sliced lines.
+fn slice_to_module_span(
+    rewritten: &str,
+    line_map: &[usize],
+    span: &crate::Span,
+    name: &str,
+) -> Result<(String, Vec<usize>), String> {
+    let lines = source_lines(rewritten);
+    if span.line == 0 || span.end_line < span.line {
+        return Err(format!(
+            "cannot locate module '{name}' source span in its module file"
+        ));
+    }
+    let start_line = line_map
+        .get(span.line - 1)
+        .copied()
+        .ok_or_else(|| format!("cannot locate module '{name}' start line in its module file"))?;
+    let end_line = line_map
+        .get(span.end_line - 1)
+        .copied()
+        .ok_or_else(|| format!("cannot locate module '{name}' end line in its module file"))?;
+    if start_line == 0 || end_line < start_line || end_line > lines.len() {
+        return Err(format!(
+            "cannot locate module '{name}' source span in its module file"
+        ));
+    }
+    let start_index = start_line - 1;
+    let end_index = end_line - 1;
+    let start_chars: Vec<char> = lines[start_index].chars().collect();
+    let start_column = span.column.saturating_sub(1).min(start_chars.len());
+    let trim_start = start_column > 0
+        && !start_chars[..start_column]
+            .iter()
+            .all(|character| character.is_whitespace());
+    let start_cut = if trim_start { start_column } else { 0 };
+
+    let mut selected_lines: Vec<String> = Vec::new();
+    if start_index == end_index {
+        let end_chars: Vec<char> = lines[end_index].chars().collect();
+        let end_cut = span
+            .end_column
+            .saturating_sub(1)
+            .min(end_chars.len())
+            .max(start_cut);
+        selected_lines.push(end_chars[start_cut..end_cut].iter().collect());
+    } else {
+        selected_lines.push(start_chars[start_cut..].iter().collect::<String>());
+        for line in &lines[(start_index + 1)..end_index] {
+            selected_lines.push((*line).to_string());
+        }
+        let end_chars: Vec<char> = lines[end_index].chars().collect();
+        let end_cut = span.end_column.saturating_sub(1).min(end_chars.len());
+        selected_lines.push(end_chars[..end_cut].iter().collect());
+    }
+    let mut text = selected_lines.join("\n");
+    text.push('\n');
+    let offset = start_line - 1;
+    let map = line_map
+        .iter()
+        .map(|&line| line.saturating_sub(offset).max(1))
+        .collect();
+    Ok((text, map))
 }
 
 /// The `set` and multiple-assignment names a module file binds under their bare
 /// names in the importing program.
 ///
 /// Loading a module file binds those names directly into the importer
-/// ([`crate::runtime::module_bindings`]), while a bundled file is emitted as a
+/// ([`crate::runtime::module_bindings_named`]), while a bundled file is emitted as a
 /// `module ... end` declaration whose body is scoped and publishes only
 /// `Name.member`. A `constant` is not listed: a module body's `constant`
 /// already writes to the program's globals, so it is bound bare whether the
 /// file is loaded or declared.
-fn module_bare_names(program: &Program) -> Vec<String> {
+fn module_bare_names(program: &Program, name: &str) -> Vec<String> {
     let mut names = Vec::new();
-    for stmt in crate::parser::module_body(program) {
+    for stmt in crate::runtime::module_body_for(program, name) {
         match &stmt.statement {
             Statement::Set { name, .. } => names.push(name.clone()),
             Statement::SetMultiple { names: bound, .. } => names.extend(bound.iter().cloned()),
@@ -963,6 +1125,7 @@ fn module_bare_names(program: &Program) -> Vec<String> {
 fn choose_bare_getters(
     program: &Program,
     source: &str,
+    name: &str,
     emitted_name: &str,
 ) -> Vec<(String, String)> {
     let mut used = identifiers_in(source);
@@ -970,7 +1133,7 @@ fn choose_bare_getters(
     let mut seen = HashSet::new();
     let mut getters = Vec::new();
     let mut next = 0usize;
-    for member in module_bare_names(program) {
+    for member in module_bare_names(program, name) {
         if !seen.insert(member.clone()) {
             continue;
         }
@@ -1007,17 +1170,26 @@ fn getter_block(getters: &[(String, String)]) -> String {
 /// one that reads the whole body: either way the getters are members the export
 /// covers. A declaration with no export falls back to just before its closing
 /// `end`, which is the same place the widening put the one it added.
-fn insert_module_getters(text: &str, getters: &[(String, String)]) -> Result<String, String> {
+fn insert_module_getters(
+    text: &str,
+    getters: &[(String, String)],
+    name: &str,
+) -> Result<String, String> {
     let program = parse(text, Path::new("<bundle>"))?;
-    let Some(module) = program
-        .statements
-        .iter()
-        .find(|stmt| matches!(stmt.statement, Statement::Module { .. }))
-    else {
-        return Ok(text.to_string());
+    let effective = crate::runtime::declared_module_name(&program, name);
+    let Some(module) = program.statements.iter().find(|stmt| {
+        matches!(
+            &stmt.statement,
+            Statement::Module { name: declared, .. }
+                if effective == Some(declared.as_str())
+        )
+    }) else {
+        return Err(format!(
+            "cannot locate module '{name}' when inserting bundle getters"
+        ));
     };
     let mut lines: Vec<String> = source_lines(text).into_iter().map(str::to_string).collect();
-    let last_export = crate::parser::module_body(&program)
+    let last_export = crate::runtime::module_body_for(&program, name)
         .iter()
         .rfind(|stmt| matches!(stmt.statement, Statement::Export { .. }));
     if let Some(export) = last_export {
@@ -1225,13 +1397,18 @@ fn wrap_module(name: &str, source: &str, getters: &[(String, String)]) -> String
 /// loading a module file publishes every declaration it holds. Widening the
 /// export is what makes a bundled module answer the same members as the file it
 /// replaces.
-fn force_export_all(source: &str, program: &Program, line_map: &[usize]) -> Result<String, String> {
+fn force_export_all(
+    source: &str,
+    program: &Program,
+    line_map: &[usize],
+    name: &str,
+) -> Result<String, String> {
     let mut lines: Vec<String> = source_lines(source)
         .into_iter()
         .map(str::to_string)
         .collect();
 
-    let last_export = crate::parser::module_body(program)
+    let last_export = crate::runtime::module_body_for(program, name)
         .iter()
         .rfind(|stmt| matches!(stmt.statement, Statement::Export { .. }));
 
@@ -1245,18 +1422,23 @@ fn force_export_all(source: &str, program: &Program, line_map: &[usize]) -> Resu
                 lines[index] = replace_export_with_all(&lines[index], export.span.column)?;
             }
         }
-    } else if let Some(module) = program
-        .statements
-        .iter()
-        .find(|stmt| matches!(stmt.statement, Statement::Module { .. }))
-    {
-        let line = line_map
-            .get(module.span.end_line.saturating_sub(1))
-            .copied()
-            .unwrap_or(module.span.end_line);
-        if let Some(index) = line.checked_sub(1) {
-            if index <= lines.len() {
-                insert_export_all_before_end(&mut lines, index, module.span.end_column)?;
+    } else {
+        let effective = crate::runtime::declared_module_name(program, name);
+        if let Some(module) = program.statements.iter().find(|stmt| {
+            matches!(
+                &stmt.statement,
+                Statement::Module { name: declared, .. }
+                    if effective == Some(declared.as_str())
+            )
+        }) {
+            let line = line_map
+                .get(module.span.end_line.saturating_sub(1))
+                .copied()
+                .unwrap_or(module.span.end_line);
+            if let Some(index) = line.checked_sub(1) {
+                if index <= lines.len() {
+                    insert_export_all_before_end(&mut lines, index, module.span.end_column)?;
+                }
             }
         }
     }
@@ -1665,6 +1847,20 @@ mod tests {
         assert!(
             result.is_ok(),
             "a chain within the depth bound must bundle, got: {result:?}"
+        );
+    }
+
+    /// Inserting getters into text that no longer carries the module must fail
+    /// rather than emit a bundle whose bare bindings call a missing function.
+    #[test]
+    fn edge_insert_module_getters_refuses_a_module_it_cannot_relocate() {
+        let getters = vec![("value".to_string(), "__rb_bundle_value_0".to_string())];
+        let error =
+            insert_module_getters("module other\n    export all\nend\n", &getters, "missing")
+                .expect_err("inserting getters for a missing module must fail");
+        assert!(
+            error.contains("cannot locate module 'missing'"),
+            "the failure must name the module, got: {error}"
         );
     }
 }
