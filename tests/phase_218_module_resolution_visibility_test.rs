@@ -1409,7 +1409,7 @@ fn edge_module_file_container_export_reaches_later_sibling_on_both_engines() {
                   set base to 999\n\
                   set from_list to table[0]\n\
                   set from_record to box.run\n\
-                  from_list(4) * 1000 + from_record(4) + read_base()";
+                  from_list(4) * 1000 + from_record(4) + FileContainers.read_base()";
     assert_eq!(
         both_engines(
             source,
@@ -1420,6 +1420,23 @@ fn edge_module_file_container_export_reaches_later_sibling_on_both_engines() {
         "module-file exported lists and records holding helpers must reach later siblings, hidden variables and exported variables after the module frame is gone"
     );
 
+    // SPEC.md § Modules says an import binds a module's `set` and `constant`
+    // names into the importing program; its `to` functions are reached through
+    // the module name or alias. Pin that refusal explicitly rather than
+    // silently dropping the unqualified spelling.
+    let unqualified = "import FileContainers\nset base to 999\nread_base()";
+    let refused = both_engines(unqualified, &dir)
+        .expect_err("an unqualified module function call must be refused");
+    match refused {
+        Error::Runtime(message, _) => assert_eq!(
+            message, "Unknown function 'read_base'",
+            "the refusal should name the unqualified module function"
+        ),
+        other => panic!(
+            "an unqualified module function call should be a clean runtime refusal, got {other:?}"
+        ),
+    }
+
     write(
         &dir.join("modules/FileLiteral.rbl"),
         "module FileLiteral\n\
@@ -1427,9 +1444,23 @@ fn edge_module_file_container_export_reaches_later_sibling_on_both_engines() {
              export handlers\n\
          end\n",
     );
+    // A direct call on an indexed expression is not part of the call grammar:
+    // `parse_postfix` only accepts a variable or property receiver before `(`.
     let literal = "import FileLiteral\nhandlers[0](5)";
+    let tokens =
+        redblue::lexer::Lexer::tokenize(literal).expect("the indexed-call program should lex");
+    match redblue::parser::parse(tokens) {
+        Err(Error::Parser(message, _)) => assert_eq!(
+            message, "Expected function name",
+            "a direct call on an indexed list element must be refused by the parser"
+        ),
+        other => {
+            panic!("a direct call on an indexed list element must be a parse error, got {other:?}")
+        }
+    }
+    let bound = "import FileLiteral\nset handler to handlers[0]\nhandler(5)";
     assert_eq!(
-        both_engines(literal, &dir)
+        both_engines(bound, &dir)
             .expect("a module-file exported container holding a function literal must keep its scope"),
         number(7.0),
         "a module-file export with no top-level functions must still attach the module scope recursively"
@@ -1793,6 +1824,64 @@ fn edge_import_placeholder_still_resolves_declared_module_property_on_both_engin
         number(14.0),
         "an unbound import alias placeholder must keep resolving the declared module's properties"
     );
+}
+
+#[test]
+fn edge_unbound_import_receiver_property_errors_instead_of_answering_nothing_on_both_engines() {
+    let dir = scratch_dir("unbound-import-receiver-property");
+    let unexecuted_import = "if no then\n    import Missing\nend\nMissing.value";
+    let refused = both_engines(unexecuted_import, &dir)
+        .expect_err("an unbound import receiver must not resolve as a module namespace");
+    match refused {
+        Error::Runtime(message, _) => assert_eq!(
+            message, "Unknown variable 'Missing'",
+            "an unexecuted import must leave its receiver unbound"
+        ),
+        other => {
+            panic!("an unbound module receiver should be a clean runtime error, got {other:?}")
+        }
+    }
+}
+
+#[test]
+fn edge_unbound_existing_module_alias_property_errors_on_both_engines() {
+    let dir = scratch_dir("unbound-existing-module-alias-property");
+    write(
+        &dir.join("modules/Present.rbl"),
+        "module Present\n\
+             set value to 1\n\
+             export all\n\
+         end\n",
+    );
+    let unexecuted_alias = "if no then\n    import Present as P\nend\nP.value";
+    let refused = both_engines(unexecuted_alias, &dir)
+        .expect_err("an unexecuted existing-module alias must stay unbound");
+    match refused {
+        Error::Runtime(message, _) => assert_eq!(
+            message, "Unknown variable 'P'",
+            "an import in a branch that did not run must not bind the file-backed alias"
+        ),
+        other => panic!(
+            "an unbound existing-module alias should be a clean runtime error, got {other:?}"
+        ),
+    }
+}
+
+#[test]
+fn edge_unbound_declared_module_receiver_property_errors_on_both_engines() {
+    let dir = scratch_dir("unbound-declared-module-receiver-property");
+    let unexecuted_module = "if no then\n    module Hidden\n        set value to 1\n        export all\n    end\nend\nHidden.value";
+    let refused = both_engines(unexecuted_module, &dir)
+        .expect_err("an unexecuted declared module must leave its receiver unbound");
+    match refused {
+        Error::Runtime(message, _) => assert_eq!(
+            message, "Unknown variable 'Hidden'",
+            "an unexecuted module declaration must leave its receiver unbound"
+        ),
+        other => panic!(
+            "an unbound declared-module receiver should be a clean runtime error, got {other:?}"
+        ),
+    }
 }
 
 #[test]
@@ -2188,8 +2277,8 @@ fn depth_module_source(depth: usize) -> String {
 }
 
 #[test]
-fn edge_module_scope_depth_boundary_is_128_containers_on_both_engines() {
-    for depth in [127usize, 128] {
+fn edge_module_scope_attaches_beyond_128_containers_on_both_engines() {
+    for depth in [127usize, 128, 129, 512] {
         assert_eq!(
             both_engines(
                 &depth_module_source(depth),
@@ -2199,17 +2288,5 @@ fn edge_module_scope_depth_boundary_is_128_containers_on_both_engines() {
             number(105.0),
             "a helper at container depth {depth} must still receive the module scope"
         );
-    }
-
-    let too_deep = depth_module_source(129);
-    let result = both_engines(&too_deep, &scratch_dir("scope-depth-129"));
-    match result {
-        Err(Error::Runtime(message, _)) => assert!(
-            message.contains("later"),
-            "a helper at depth 129 is left without module scope and must fail on its sibling lookup, got: {message}"
-        ),
-        other => panic!(
-            "a helper at container depth 129 must be left unchanged and fail its sibling lookup, got {other:?}"
-        ),
     }
 }

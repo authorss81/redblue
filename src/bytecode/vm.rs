@@ -3426,7 +3426,10 @@ impl BytecodeVm {
     /// value for a `Module.member` property receiver. A local binding always
     /// shadows the module; a global `nothing` is a module placeholder only when
     /// it was installed by an import rather than by an explicit `set` or
-    /// `constant` assigning `nothing`.
+    /// `constant` assigning `nothing`, and a missing global only qualifies when
+    /// the name is an actual registered import alias or declared module. An
+    /// unbound name that merely appears in the compiler's conservative
+    /// `module_receivers` superset must still fall through to `Unknown variable`.
     fn is_module_placeholder_receiver(&self, name: &str) -> bool {
         if self
             .locals
@@ -3434,6 +3437,14 @@ impl BytecodeVm {
             .rev()
             .any(|scope| scope.contains_key(name))
         {
+            return false;
+        }
+        let module = match self.module_aliases.get(name) {
+            Some(module) => module.as_str(),
+            None if self.declared_modules.contains_key(name) => name,
+            None => return false,
+        };
+        if !self.is_declared_module(module) {
             return false;
         }
         match self.globals.get(name) {

@@ -632,132 +632,178 @@ fn same_module_scope(
     }
 }
 
-/// How deeply [`attach_module_scope`] walks into nested containers before
-/// leaving the rest of a value unchanged.
-///
-/// A module cannot export a container deeper than this in any realistic
-/// program, while the cap keeps a hostile or accidental value graph from
-/// exhausting the Rust stack during export or scope expansion.
-const MAX_MODULE_SCOPE_DEPTH: usize = 128;
-
 /// Attaches `scope` to every function reachable from `value`, including
 /// functions held inside lists, records, and objects.
 ///
 /// A function that already belongs to a nested module keeps its inner scope.
 /// Container cycles are broken with an active-path set, and each container is
-/// transformed at most once per `(shared handle, depth)`, so a DAG with many
-/// distinct paths to one subtree is walked in linear time rather than once per
-/// path while a shallow path still sees the full depth allowance when a deep
-/// path reaches the same container first. Nesting is bounded by
-/// [`MAX_MODULE_SCOPE_DEPTH`]: a container at that depth is left unchanged, so
-/// a leaf function more than `MAX_MODULE_SCOPE_DEPTH` container layers below
-/// the root receives no scope.
+/// memoized by its shared handle so a DAG with many paths to one subtree is
+/// walked once rather than once per path. The walk uses an explicit worklist
+/// rather than Rust recursion, so arbitrarily deep container chains keep the
+/// module scope without bounding the depth or risking a stack overflow.
 pub(crate) fn attach_module_scope(value: Value, scope: &Arc<CapturedScope>) -> Value {
-    let mut active = std::collections::HashSet::new();
-    let mut visited = std::collections::HashMap::new();
-    attach_module_scope_in(value, scope, 0, &mut active, &mut visited)
-}
+    enum Work {
+        Enter(Value),
+        BuildList { original: Value, address: usize },
+        BuildRecord { original: Value, address: usize },
+        BuildObject { original: Value, address: usize },
+    }
 
-fn attach_module_scope_in(
-    value: Value,
-    scope: &Arc<CapturedScope>,
-    depth: usize,
-    active: &mut std::collections::HashSet<usize>,
-    visited: &mut std::collections::HashMap<(usize, usize), Value>,
-) -> Value {
-    match value.kind() {
-        ValueKind::Function(function) => {
-            if function.module_scope.is_some() {
-                value
-            } else {
-                Value::Function(Box::new(
-                    (**function).clone().with_module_scope(Arc::clone(scope)),
-                ))
-            }
-        }
-        ValueKind::List(_) | ValueKind::Record(_) | ValueKind::Object(_) => {
-            if depth >= MAX_MODULE_SCOPE_DEPTH {
-                return value;
-            }
-            let address = Arc::as_ptr(&value.0) as *const () as usize;
-            let memo_key = (address, depth);
-            if let Some(done) = visited.get(&memo_key) {
-                return done.clone();
-            }
-            if !active.insert(address) {
-                return value;
-            }
-            let attached = match value.kind() {
-                ValueKind::List(items) => {
-                    let mut changed = false;
-                    let mut transformed = Vec::with_capacity(items.len());
-                    for item in items.iter() {
-                        let next =
-                            attach_module_scope_in(item.clone(), scope, depth + 1, active, visited);
-                        if !next.ptr_eq(item) {
-                            changed = true;
-                        }
-                        transformed.push(next);
-                    }
-                    if changed {
-                        Some(Value::list(transformed))
+    let fallback = value.clone();
+    let mut work = vec![Work::Enter(value)];
+    let mut results: Vec<Value> = Vec::new();
+    let mut active: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut visited: std::collections::HashMap<usize, Value> = std::collections::HashMap::new();
+
+    while let Some(item) = work.pop() {
+        match item {
+            Work::Enter(value) => match value.kind() {
+                ValueKind::Function(function) => {
+                    if function.module_scope.is_some() {
+                        results.push(value);
                     } else {
-                        None
+                        let scoped = (**function).clone().with_module_scope(Arc::clone(scope));
+                        results.push(Value::Function(Box::new(scoped)));
+                    }
+                }
+                ValueKind::List(items) => {
+                    let address = Arc::as_ptr(&value.0) as *const () as usize;
+                    if let Some(done) = visited.get(&address) {
+                        results.push(done.clone());
+                    } else if !active.insert(address) {
+                        results.push(value);
+                    } else {
+                        let children: Vec<Value> = items.iter().cloned().collect();
+                        work.push(Work::BuildList {
+                            original: value,
+                            address,
+                        });
+                        for child in children.into_iter().rev() {
+                            work.push(Work::Enter(child));
+                        }
                     }
                 }
                 ValueKind::Record(fields) => {
-                    let mut changed = false;
-                    let mut transformed = Fields::new();
-                    for (name, field) in fields.iter() {
-                        let next = attach_module_scope_in(
-                            field.clone(),
-                            scope,
-                            depth + 1,
-                            active,
-                            visited,
-                        );
-                        if !next.ptr_eq(field) {
-                            changed = true;
-                        }
-                        transformed.insert(name.clone(), next);
-                    }
-                    if changed {
-                        Some(Value::record(transformed))
+                    let address = Arc::as_ptr(&value.0) as *const () as usize;
+                    if let Some(done) = visited.get(&address) {
+                        results.push(done.clone());
+                    } else if !active.insert(address) {
+                        results.push(value);
                     } else {
-                        None
+                        let children: Vec<Value> = fields.values().cloned().collect();
+                        work.push(Work::BuildRecord {
+                            original: value,
+                            address,
+                        });
+                        for child in children.into_iter().rev() {
+                            work.push(Work::Enter(child));
+                        }
                     }
                 }
                 ValueKind::Object(object) => {
-                    let mut changed = false;
-                    let mut transformed = Fields::new();
-                    for (name, field) in object.fields.iter() {
-                        let next = attach_module_scope_in(
-                            field.clone(),
-                            scope,
-                            depth + 1,
-                            active,
-                            visited,
-                        );
-                        if !next.ptr_eq(field) {
-                            changed = true;
-                        }
-                        transformed.insert(name.clone(), next);
-                    }
-                    if changed {
-                        Some(Value::object(object.name.clone(), transformed))
+                    let address = Arc::as_ptr(&value.0) as *const () as usize;
+                    if let Some(done) = visited.get(&address) {
+                        results.push(done.clone());
+                    } else if !active.insert(address) {
+                        results.push(value);
                     } else {
-                        None
+                        let children: Vec<Value> = object.fields.values().cloned().collect();
+                        work.push(Work::BuildObject {
+                            original: value,
+                            address,
+                        });
+                        for child in children.into_iter().rev() {
+                            work.push(Work::Enter(child));
+                        }
                     }
                 }
-                _ => None,
-            };
-            active.remove(&address);
-            let result = attached.unwrap_or(value);
-            visited.insert(memo_key, result.clone());
-            result
+                _ => results.push(value),
+            },
+            Work::BuildList { original, address } => {
+                let count = match original.kind() {
+                    ValueKind::List(items) => items.len(),
+                    _ => 0,
+                };
+                let children = results.split_off(results.len() - count);
+                let changed = match original.kind() {
+                    ValueKind::List(items) => items
+                        .iter()
+                        .zip(children.iter())
+                        .any(|(old, new)| !new.ptr_eq(old)),
+                    _ => false,
+                };
+                let result = if changed {
+                    Value::list(children)
+                } else {
+                    original.clone()
+                };
+                active.remove(&address);
+                visited.insert(address, result.clone());
+                results.push(result);
+            }
+            Work::BuildRecord { original, address } => {
+                let count = match original.kind() {
+                    ValueKind::Record(fields) => fields.len(),
+                    _ => 0,
+                };
+                let children = results.split_off(results.len() - count);
+                let changed = match original.kind() {
+                    ValueKind::Record(fields) => fields
+                        .iter()
+                        .zip(children.iter())
+                        .any(|((_, old), new)| !new.ptr_eq(old)),
+                    _ => false,
+                };
+                let result = if changed {
+                    let mut transformed = Fields::new();
+                    if let ValueKind::Record(fields) = original.kind() {
+                        for ((name, _), next) in fields.iter().zip(children) {
+                            transformed.insert(name.clone(), next);
+                        }
+                    }
+                    Value::record(transformed)
+                } else {
+                    original.clone()
+                };
+                active.remove(&address);
+                visited.insert(address, result.clone());
+                results.push(result);
+            }
+            Work::BuildObject { original, address } => {
+                let count = match original.kind() {
+                    ValueKind::Object(object) => object.fields.len(),
+                    _ => 0,
+                };
+                let children = results.split_off(results.len() - count);
+                let changed = match original.kind() {
+                    ValueKind::Object(object) => object
+                        .fields
+                        .iter()
+                        .zip(children.iter())
+                        .any(|((_, old), new)| !new.ptr_eq(old)),
+                    _ => false,
+                };
+                let result = if changed {
+                    let mut transformed = Fields::new();
+                    let mut object_name = String::new();
+                    if let ValueKind::Object(object) = original.kind() {
+                        object_name = object.name.clone();
+                        for ((name, _), next) in object.fields.iter().zip(children) {
+                            transformed.insert(name.clone(), next);
+                        }
+                    }
+                    Value::object(object_name, transformed)
+                } else {
+                    original.clone()
+                };
+                active.remove(&address);
+                visited.insert(address, result.clone());
+                results.push(result);
+            }
         }
-        _ => value,
     }
+
+    results.pop().unwrap_or(fallback)
 }
 
 /// Builds the scope a module function runs with from its shared module map.
@@ -5714,20 +5760,16 @@ mod module_scope_tests {
     }
 
     #[test]
-    fn edge_module_scope_depth_boundary_pins_128_container_limit() {
+    fn edge_module_scope_attaches_beyond_128_containers_without_stack_growth() {
         let scope = Arc::new(CapturedScope::new());
 
-        let at_limit = attach_module_scope(wrapped(leaf(), 128), &scope);
-        assert!(
-            leaf_has_scope(&at_limit, 128),
-            "a function exactly 128 container layers deep must still receive the module scope"
-        );
-
-        let past_limit = attach_module_scope(wrapped(leaf(), 129), &scope);
-        assert!(
-            !leaf_has_scope(&past_limit, 129),
-            "the documented cap leaves a function beyond 128 container layers without module scope"
-        );
+        for layers in [128, 129, 513, 4096] {
+            let attached = attach_module_scope(wrapped(leaf(), layers), &scope);
+            assert!(
+                leaf_has_scope(&attached, layers),
+                "a function {layers} container layers deep must still receive the module scope"
+            );
+        }
     }
 }
 
