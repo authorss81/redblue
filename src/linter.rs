@@ -390,6 +390,7 @@ impl Linter {
                 name,
                 extends,
                 body,
+                ..
             } => {
                 self.declare(name, span);
                 // `object Child extends Parent` reads the parent record when
@@ -399,6 +400,10 @@ impl Linter {
                     self.use_name(parent);
                 }
                 self.analyze_body(body);
+            }
+            Statement::Enum { name, variants, .. } => {
+                self.declare(name, span);
+                let _ = variants;
             }
             Statement::Try {
                 body,
@@ -460,7 +465,7 @@ impl Linter {
             Expr::Unary { expr, .. } => {
                 self.analyze_expr(expr);
             }
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 self.use_name(name);
                 for arg in args {
                     self.analyze_expr(arg);

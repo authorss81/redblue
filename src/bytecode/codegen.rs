@@ -279,7 +279,7 @@ fn collect_receivers_in_statements(statements: &[Stmt], names: &mut HashSet<Stri
                 names.insert(name.clone());
                 collect_receivers_in_statements(body, names);
             }
-            Statement::Export { .. } => {}
+            Statement::Enum { .. } | Statement::Export { .. } => {}
             Statement::Test { body, .. } => collect_receivers_in_statements(body, names),
             Statement::When {
                 value,
@@ -1023,6 +1023,7 @@ impl Compiler {
                             body: body.clone(),
                         },
                     ],
+                    type_args: Vec::new(),
                 };
                 self.expr(&call, code, blocks, depth, line, column)?;
                 if !reads_value {
@@ -1125,6 +1126,7 @@ impl Compiler {
                 needs,
                 guarantees,
                 visibility: _,
+                ..
             } => {
                 if !needs.is_empty() || !guarantees.is_empty() {
                     return Err(Error::Parser(
@@ -1183,6 +1185,7 @@ impl Compiler {
                 needs,
                 guarantees,
                 visibility: _,
+                ..
             } => {
                 if !needs.is_empty() || !guarantees.is_empty() {
                     return Err(Error::Parser(
@@ -1300,6 +1303,7 @@ impl Compiler {
                 name,
                 extends,
                 body,
+                ..
             } => {
                 // An object body compiles as two halves, and the split is the
                 // tree-walking VM's: `has` and `to can` go into the block that
@@ -1517,6 +1521,7 @@ impl Compiler {
             // rather than recording it. Inside one, the names are compiled by
             // `Compiler::module_exports` into the run of `EXPORT`s the module's
             // body block opens with, which is where the `MODULE` reads them.
+            Statement::Enum { .. } => {}
             Statement::Export { .. } => {}
             Statement::Test { name, body } => {
                 let block = self.nested(
@@ -1611,7 +1616,7 @@ impl Compiler {
                     column,
                 );
             }
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 for arg in args {
                     self.expr(arg, code, blocks, depth, line, column)?;
                 }
@@ -1622,6 +1627,7 @@ impl Compiler {
                 receiver,
                 method,
                 args,
+                ..
             } => {
                 // A receiver that is a plain name is not loaded: `CALL_METHOD`
                 // already carries `receiver.method`, and resolves it against the
@@ -1717,7 +1723,7 @@ impl Compiler {
                 emit(code, Opcode::CallMethod, name, 1, line, column);
             }
             Expr::Spawn { call, span } => match call.as_ref() {
-                Expr::Call { name, args } => {
+                Expr::Call { name, args, .. } => {
                     for arg in args {
                         self.expr(arg, code, blocks, depth, line, column)?;
                     }
@@ -1737,6 +1743,7 @@ impl Compiler {
                     receiver,
                     method,
                     args,
+                    ..
                 } => {
                     let Expr::Variable(receiver_name, _) = receiver.as_ref() else {
                         // Unreachable: the parser rejects a non-name receiver

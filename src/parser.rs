@@ -33,16 +33,25 @@ pub enum Expr {
         expr: Box<Expr>,
     },
 
-    // Function call
+    // Function call (`type_args` is non-empty for explicit generic
+    // instantiation such as `identity<number>(5)`).
     Call {
         name: String,
         args: Vec<Expr>,
+        type_args: Vec<TypeExpr>,
     },
 
     // Property access
     Property {
         object: Box<Expr>,
         property: String,
+    },
+
+    // Generic type application used as a receiver: `Box<number>` or
+    // `Box of number` before a dot (`Box<number>.create(1)`).
+    TypeApplication {
+        base: Box<Expr>,
+        type_args: Vec<TypeExpr>,
     },
 
     // receiver.method(args) — a call on a value, as opposed to the bare
@@ -52,6 +61,7 @@ pub enum Expr {
         receiver: Box<Expr>,
         method: String,
         args: Vec<Expr>,
+        type_args: Vec<TypeExpr>,
     },
 
     // Index access
@@ -266,6 +276,8 @@ pub enum Statement {
     // [public | private] to function(args) ... end
     Function {
         name: String,
+        /// Generic type parameters declared as `of T` or `<T>`.
+        type_params: Vec<String>,
         params: Vec<String>,
         body: Vec<Stmt>,
         /// The capacity an `lru_cache(n) to ...` decorator gave this
@@ -284,6 +296,7 @@ pub enum Statement {
     // instead of running its body on the caller's stack.
     AsyncFunction {
         name: String,
+        type_params: Vec<String>,
         params: Vec<String>,
         body: Vec<Stmt>,
         cache: Option<usize>,
@@ -295,6 +308,7 @@ pub enum Statement {
     // to can method(args) ... end, or a bare `to method(...)` inside an object
     Method {
         name: String,
+        type_params: Vec<String>,
         params: Vec<String>,
         body: Vec<Stmt>,
         /// The capacity an `lru_cache(n) to can ...` decorator gave this
@@ -317,8 +331,16 @@ pub enum Statement {
     // object Name ... end
     Object {
         name: String,
+        type_params: Vec<String>,
         extends: Option<String>,
         body: Vec<Stmt>,
+    },
+
+    // enum Name ... end
+    Enum {
+        name: String,
+        type_params: Vec<String>,
+        variants: Vec<EnumVariant>,
     },
 
     // try ... catch ... end
@@ -541,6 +563,15 @@ pub struct ImportItem {
     pub alias: Option<String>,
 }
 
+/// One variant of an `enum` declaration. A variant may carry payload types
+/// (`Some of T` or `Pair of number and text`); at run time a payload variant is
+/// constructed by calling `EnumName.Variant(...)`.
+#[derive(Debug, Clone)]
+pub struct EnumVariant {
+    pub name: String,
+    pub payload: Vec<TypeExpr>,
+}
+
 /// A statement together with the source position it was parsed from.
 #[derive(Debug, Clone)]
 pub struct Stmt {
@@ -579,6 +610,11 @@ pub enum TypeExpr {
     /// type too.
     Anything,
     List(Box<TypeExpr>),
+    /// A generic type parameter named in a declaration header, e.g. `T` in
+    /// `to identity of T(x : T) : T`. It is substituted with the concrete type
+    /// at each instantiation; the analyzer treats an uninstantiated parameter
+    /// as the gradual unknown while checking the generic body itself.
+    Parameter(String),
     /// `stack of number` — a generic instantiation: the type name a program
     /// chose and the argument types it was instantiated with, left to right.
     /// `pair of text and number` carries two arguments.
@@ -617,6 +653,7 @@ impl TypeExpr {
             TypeExpr::Boolean => "yes/no".to_string(),
             TypeExpr::Nothing => "nothing".to_string(),
             TypeExpr::Anything => "anything".to_string(),
+            TypeExpr::Parameter(name) => name.clone(),
             TypeExpr::List(element) => {
                 let child = match context {
                     DescribeContext::Argument => DescribeContext::Argument,
@@ -672,6 +709,96 @@ impl TypeExpr {
         }
     }
 
+    /// Replaces every occurrence of a generic parameter named in `subst`
+    /// with its concrete type. The analyzer uses this to instantiate declared
+    /// signatures and codegen uses it when compiling a monomorphized body.
+    pub fn substitute(&self, subst: &std::collections::HashMap<String, TypeExpr>) -> TypeExpr {
+        match self {
+            TypeExpr::Parameter(name) => subst.get(name).cloned().unwrap_or_else(|| self.clone()),
+            TypeExpr::List(element) => TypeExpr::List(Box::new(element.substitute(subst))),
+            TypeExpr::Generic(name, arguments) => TypeExpr::Generic(
+                name.clone(),
+                arguments
+                    .iter()
+                    .map(|argument| argument.substitute(subst))
+                    .collect(),
+            ),
+            TypeExpr::Union(members) => TypeExpr::Union(
+                members
+                    .iter()
+                    .map(|member| member.substitute(subst))
+                    .collect(),
+            ),
+            _ => self.clone(),
+        }
+    }
+
+    /// Whether this type still mentions a generic parameter.
+    pub fn contains_parameter(&self) -> bool {
+        match self {
+            TypeExpr::Parameter(_) => true,
+            TypeExpr::List(element) => element.contains_parameter(),
+            TypeExpr::Generic(_, arguments) | TypeExpr::Union(arguments) => {
+                arguments.iter().any(TypeExpr::contains_parameter)
+            }
+            _ => false,
+        }
+    }
+
+    /// The generic parameter names this type mentions, in first-seen order.
+    pub fn parameters(&self) -> Vec<String> {
+        fn collect(ty: &TypeExpr, out: &mut Vec<String>) {
+            match ty {
+                TypeExpr::Parameter(name) => {
+                    if !out.iter().any(|existing| existing == name) {
+                        out.push(name.clone());
+                    }
+                }
+                TypeExpr::List(element) => collect(element, out),
+                TypeExpr::Generic(_, arguments) | TypeExpr::Union(arguments) => {
+                    for argument in arguments {
+                        collect(argument, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        collect(self, &mut out);
+        out
+    }
+
+    /// A deterministic ASCII spelling of a type used to mangle specialized
+    /// monomorphized definitions and keys.
+    pub fn mangle(&self) -> String {
+        match self {
+            TypeExpr::Number => "number".to_string(),
+            TypeExpr::Text => "text".to_string(),
+            TypeExpr::Boolean => "yes_no".to_string(),
+            TypeExpr::Nothing => "nothing".to_string(),
+            TypeExpr::Anything => "anything".to_string(),
+            TypeExpr::Parameter(name) => name.clone(),
+            TypeExpr::List(element) => format!("list_of_{}", element.mangle()),
+            TypeExpr::Generic(name, arguments) => {
+                let args: Vec<String> = arguments.iter().map(TypeExpr::mangle).collect();
+                format!("{name}_{}", args.join("_"))
+            }
+            TypeExpr::Union(members) => {
+                let members: Vec<String> = members.iter().map(TypeExpr::mangle).collect();
+                members.join("_or_")
+            }
+        }
+    }
+
+    /// The mangled name of a specialization `base<arg, ...>`.
+    pub fn specialize_name(base: &str, arguments: &[TypeExpr]) -> String {
+        if arguments.is_empty() {
+            return base.to_string();
+        }
+        let args: Vec<String> = arguments.iter().map(TypeExpr::mangle).collect();
+        format!("{base}${}", args.join("$"))
+    }
+
     /// Whether a value of type `self` may be stored where `declared` is asked
     /// for. This is the gradual compatibility relation, not equality: the
     /// unknown type (`Anything`) converts both ways, so an unannotated value
@@ -691,6 +818,7 @@ impl TypeExpr {
     pub fn admits(&self, declared: &TypeExpr) -> bool {
         match (self, declared) {
             (_, TypeExpr::Anything) | (TypeExpr::Anything, _) => true,
+            (_, TypeExpr::Parameter(_)) | (TypeExpr::Parameter(_), _) => true,
             (TypeExpr::Union(values), declared) => {
                 values.iter().all(|value| value.admits(declared))
             }
@@ -1052,6 +1180,7 @@ enum BlockStarter {
     Fn,
     Visibility,
     Object,
+    Enum,
     Try,
     Test,
     Module,
@@ -1061,9 +1190,16 @@ enum BlockStarter {
     AsyncTo,
 }
 
-/// A parsed callable: name, parameters, `needs` clauses, `guarantees`
-/// clauses, and body.
-type ParsedCallable = (String, Vec<String>, Vec<Expr>, Vec<Expr>, Vec<Stmt>);
+/// A parsed callable: name, generic type parameters, parameters, `needs`
+/// clauses, `guarantees` clauses, and body.
+struct ParsedCallable {
+    name: String,
+    type_params: Vec<String>,
+    params: Vec<String>,
+    needs: Vec<Expr>,
+    guarantees: Vec<Expr>,
+    body: Vec<Stmt>,
+}
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -1101,6 +1237,9 @@ pub struct Parser {
     /// function body or other block where the modifier would have no surface
     /// to affect and would be silently ignored.
     visibility_declaration_allowed: bool,
+    /// Type parameters currently in scope while parsing a generic declaration's
+    /// annotations (`T` in `to identity of T(x : T) : T`).
+    active_type_params: Vec<String>,
 }
 
 impl Parser {
@@ -1115,6 +1254,7 @@ impl Parser {
             terse_alias_lines: Vec::new(),
             contract_clause_lines: Vec::new(),
             visibility_declaration_allowed: true,
+            active_type_params: Vec::new(),
         }
     }
 
@@ -1247,6 +1387,9 @@ impl Parser {
         }
         if self.parallel_for_statement_ahead() {
             return Some(BlockStarter::ParallelFor);
+        }
+        if self.enum_declaration_ahead() {
+            return Some(BlockStarter::Enum);
         }
         match self.current().map(|token| &token.kind) {
             Some(TokenKind::If) => Some(BlockStarter::If),
@@ -1415,6 +1558,7 @@ impl Parser {
                 BlockStarter::Fn => self.parse_terse_function()?,
                 BlockStarter::Visibility => self.parse_visibility_declaration(allowed_before)?,
                 BlockStarter::Object => self.parse_object()?,
+                BlockStarter::Enum => Some(self.parse_enum()?),
                 BlockStarter::Try => self.parse_try()?,
                 BlockStarter::Test => self.parse_test()?,
                 BlockStarter::Module => self.parse_module()?,
@@ -3154,9 +3298,17 @@ impl Parser {
         let span = self.span();
         self.advance(); // consume 'to'
 
-        let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
+        let ParsedCallable {
+            name,
+            type_params,
+            params,
+            needs,
+            guarantees,
+            body,
+        } = self.parse_callable(Some(span))?;
         Ok(Some(Statement::Function {
             name,
+            type_params,
             params,
             body,
             cache: None,
@@ -3198,9 +3350,17 @@ impl Parser {
     ) -> Result<Statement> {
         self.advance(); // consume 'async'
         self.advance(); // consume 'to'
-        let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
+        let ParsedCallable {
+            name,
+            type_params,
+            params,
+            needs,
+            guarantees,
+            body,
+        } = self.parse_callable(Some(span))?;
         Ok(Statement::AsyncFunction {
             name,
+            type_params,
             params,
             body,
             cache,
@@ -3225,9 +3385,17 @@ impl Parser {
         }
         self.advance(); // consume 'fn'
 
-        let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
+        let ParsedCallable {
+            name,
+            type_params,
+            params,
+            needs,
+            guarantees,
+            body,
+        } = self.parse_callable(Some(span))?;
         Ok(Some(Statement::Function {
             name,
+            type_params,
             params,
             body,
             cache: None,
@@ -3410,10 +3578,18 @@ impl Parser {
         if is_method {
             self.advance(); // consume 'can'
         }
-        let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
+        let ParsedCallable {
+            name,
+            type_params,
+            params,
+            needs,
+            guarantees,
+            body,
+        } = self.parse_callable(Some(span))?;
         let statement = if is_method {
             Statement::Method {
                 name,
+                type_params,
                 params,
                 body,
                 cache: Some(capacity),
@@ -3424,6 +3600,7 @@ impl Parser {
         } else {
             Statement::Function {
                 name,
+                type_params,
                 params,
                 body,
                 cache: Some(capacity),
@@ -3447,11 +3624,19 @@ impl Parser {
             self.advance();
         }
 
-        let (name, params, needs, guarantees, body) = self.parse_callable(Some(span))?;
+        let ParsedCallable {
+            name,
+            type_params,
+            params,
+            needs,
+            guarantees,
+            body,
+        } = self.parse_callable(Some(span))?;
         Ok(Some(Stmt {
             span,
             statement: Statement::Method {
                 name,
+                type_params,
                 params,
                 body,
                 cache: None,
@@ -3728,26 +3913,149 @@ impl Parser {
             }
         };
 
-        // Parse parameters
-        let params = self.parse_optional_params(owner)?;
+        let type_params = self.parse_type_parameters()?;
+        let saved_params = self.active_type_params.len();
+        self.active_type_params.extend(type_params.iter().cloned());
+        let result = (|| -> Result<(Vec<String>, Vec<Expr>, Vec<Expr>, Vec<Stmt>)> {
+            // Parse parameters
+            let params = self.parse_optional_params(owner)?;
 
-        // A return annotation, written `to f(x : number) : text`.
-        if let Some(statement) = owner {
-            if let Some((ty, span)) = self.parse_optional_annotation()? {
-                self.annotations.push(Annotation {
-                    target: AnnotationTarget::Return { statement },
-                    ty,
-                    span,
-                });
+            // A return annotation, written `to f(x : number) : text`.
+            if let Some(statement) = owner {
+                if let Some((ty, span)) = self.parse_optional_annotation()? {
+                    self.annotations.push(Annotation {
+                        target: AnnotationTarget::Return { statement },
+                        ty,
+                        span,
+                    });
+                }
+            }
+
+            let needs = self.parse_contract_clauses("needs")?;
+            let body = self.parse_contract_body()?;
+            let guarantees = self.parse_contract_clauses("guarantees")?;
+            self.expect(&TokenKind::End)?;
+            Ok((params, needs, guarantees, body))
+        })();
+        self.active_type_params.truncate(saved_params);
+        let (params, needs, guarantees, body) = result?;
+        Ok(ParsedCallable {
+            name,
+            type_params,
+            params,
+            needs,
+            guarantees,
+            body,
+        })
+    }
+
+    /// Reads an optional generic type-parameter list after a declaration name,
+    /// in either the English or the terse spelling:
+    ///
+    /// ```text
+    /// of T            <T>
+    /// of T and U      <T, U>
+    /// ```
+    ///
+    /// `of` stays an ordinary identifier everywhere else, and is only read here
+    /// immediately after the declared name. Angle brackets are only read when
+    /// they close before the parameter list, so an ordinary `<` comparison is
+    /// untouched.
+    fn parse_type_parameters(&mut self) -> Result<Vec<String>> {
+        let mut params = Vec::new();
+        if matches!(self.current().map(|token| &token.kind), Some(TokenKind::Less)) {
+            self.advance();
+            loop {
+                match self.current() {
+                    Some(Token {
+                        kind: TokenKind::Identifier(name),
+                        ..
+                    }) => {
+                        if !is_type_parameter_name(name) {
+                            return Err(Error::Parser(
+                                format!("Expected a type parameter name, found '{}'", name),
+                                self.span(),
+                            ));
+                        }
+                        if params.iter().any(|existing| existing == name) {
+                            return Err(Error::Parser(
+                                format!("Duplicate type parameter '{}'", name),
+                                self.span(),
+                            ));
+                        }
+                        params.push(name.clone());
+                        self.advance();
+                    }
+                    _ => {
+                        return Err(Error::Parser(
+                            expected_name("type parameter name", self.current()),
+                            self.span(),
+                        ))
+                    }
+                }
+                match self.current().map(|token| &token.kind) {
+                    Some(TokenKind::Comma) => {
+                        self.advance();
+                    }
+                    Some(TokenKind::Greater) => {
+                        self.advance();
+                        break;
+                    }
+                    _ => {
+                        return Err(Error::Parser(
+                            "Expected ',' or '>' in type parameter list".to_string(),
+                            self.span(),
+                        ))
+                    }
+                }
+            }
+            return Ok(params);
+        }
+        let english_of = matches!(
+            self.current(),
+            Some(Token {
+                kind: TokenKind::Identifier(word),
+                ..
+            }) if word == "of"
+        );
+        if english_of {
+            self.advance();
+            loop {
+                match self.current() {
+                    Some(Token {
+                        kind: TokenKind::Identifier(name),
+                        ..
+                    }) if is_type_parameter_name(name) => {
+                        if params.iter().any(|existing| existing == name) {
+                            return Err(Error::Parser(
+                                format!("Duplicate type parameter '{}'", name),
+                                self.span(),
+                            ));
+                        }
+                        params.push(name.clone());
+                        self.advance();
+                    }
+                    _ => {
+                        // `of` not followed by a type parameter name belongs to
+                        // something else (an ordinary name in a statement).
+                        return Err(Error::Parser(
+                            expected_name("type parameter name after 'of'", self.current()),
+                            self.span(),
+                        ))
+                    }
+                }
+                match self.current().map(|token| &token.kind) {
+                    Some(TokenKind::Comma) => {
+                        self.advance();
+                    }
+                    Some(TokenKind::And) => {
+                        self.advance();
+                    }
+                    _ => break,
+                }
             }
         }
-
-        let needs = self.parse_contract_clauses("needs")?;
-        let body = self.parse_contract_body()?;
-        let guarantees = self.parse_contract_clauses("guarantees")?;
-        self.expect(&TokenKind::End)?;
-
-        Ok((name, params, needs, guarantees, body))
+        Ok(params)
     }
 
     /// The `(a, b)` of a callable, when it has one: the parameter list is
@@ -3807,14 +4115,22 @@ impl Parser {
     /// of the colon that introduced it. `None` when the next token is anything
     /// else, including when there is no type to read.
     fn parse_optional_annotation(&mut self) -> Result<Option<(TypeExpr, Span)>> {
-        if !matches!(
+        let colon = matches!(
             self.current().map(|token| &token.kind),
             Some(TokenKind::Colon)
-        ) {
+        );
+        let english_of = matches!(
+            self.current(),
+            Some(Token {
+                kind: TokenKind::Identifier(word),
+                ..
+            }) if word == "of"
+        );
+        if !colon && !english_of {
             return Ok(None);
         }
         let span = self.span();
-        self.advance(); // consume ':'
+        self.advance(); // consume ':' or 'of'
         let ty = self.parse_type_expression()?;
         Ok(Some((ty, span)))
     }
@@ -3883,6 +4199,15 @@ impl Parser {
                 Some(TokenKind::Identifier(name)) if name == "anything" => {
                     self.advance();
                     Some(TypeExpr::Anything)
+                }
+                Some(TokenKind::Identifier(name))
+                    if self.active_type_params.iter().any(|parameter| parameter == name)
+                        && !matches!(self.current_at(1), Some(TokenKind::Identifier(word)) if word == "of")
+                        && !matches!(self.current_at(1), Some(TokenKind::Less)) =>
+                {
+                    let name = name.clone();
+                    self.advance();
+                    Some(TypeExpr::Parameter(name))
                 }
                 Some(TokenKind::LeftParen) => {
                     self.advance(); // consume '('
@@ -3955,6 +4280,27 @@ impl Parser {
                     self.leave_nesting(1);
                     Some(TypeExpr::Generic(name, arguments?))
                 }
+                Some(TokenKind::Identifier(name))
+                    if name != "record"
+                        && name != "function"
+                        && matches!(self.current_at(1), Some(TokenKind::Less)) =>
+                {
+                    let name = name.clone();
+                    self.advance(); // the type name
+                    self.advance(); // consume '<'
+                    self.enter_type_nesting()?;
+                    let arguments = self.parse_angle_type_arguments();
+                    self.leave_nesting(1);
+                    let arguments = arguments?;
+                    if !matches!(self.current().map(|token| &token.kind), Some(TokenKind::Greater)) {
+                        return Err(Error::Parser(
+                            "Expected '>' to close a generic type".to_string(),
+                            self.span(),
+                        ));
+                    }
+                    self.advance(); // consume '>'
+                    Some(TypeExpr::Generic(name, arguments))
+                }
                 Some(TokenKind::YesNo(true)) => {
                     self.advance();
                     let slash = matches!(
@@ -4014,6 +4360,21 @@ impl Parser {
         ) {
             self.advance(); // consume 'and'
             arguments.push(self.parse_generic_argument()?);
+        }
+        Ok(arguments)
+    }
+
+    /// The arguments of a terse generic instantiation: `Box<list of number>`
+    /// or `Pair<text, number>`. `and` is accepted as a separator alongside `,`
+    /// so both spellings agree.
+    fn parse_angle_type_arguments(&mut self) -> Result<Vec<TypeExpr>> {
+        let mut arguments = vec![self.parse_type_expression()?];
+        while matches!(
+            self.current().map(|token| &token.kind),
+            Some(TokenKind::Comma) | Some(TokenKind::And)
+        ) {
+            self.advance();
+            arguments.push(self.parse_type_expression()?);
         }
         Ok(arguments)
     }
@@ -4149,60 +4510,189 @@ impl Parser {
             }
         };
 
-        let extends = if let Some(Token {
-            kind: TokenKind::Extends,
-            ..
-        }) = self.current()
-        {
-            self.advance();
-            match self.current() {
-                Some(Token {
-                    kind: TokenKind::Identifier(name),
-                    ..
-                }) => {
-                    let n = name.clone();
-                    self.advance();
-                    Some(n)
-                }
-                _ => {
-                    return Err(Error::Parser(
-                        expected_name("parent object name", self.current()),
-                        self.span(),
-                    ))
-                }
-            }
-        } else {
-            None
-        };
+        let type_params = self.parse_type_parameters()?;
+        let saved_params = self.active_type_params.len();
+        self.active_type_params.extend(type_params.iter().cloned());
 
-        self.skip_newlines();
-
-        let mut body = Vec::new();
-        while self.current().map(|t| &t.kind) != Some(&TokenKind::End)
-            && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
-        {
-            // Inside an object body, `has` and `to can` declare a field and a
-            // method of the object rather than running as statements. SPEC.md
-            // writes the constructor as `to create(name, age)` without the
-            // `can`, so a bare `to` is a method too.
-            let stmt = match self.current().map(|t| &t.kind) {
-                Some(TokenKind::Has) => self.parse_has()?,
-                Some(TokenKind::To) => self.parse_method()?,
-                _ => self.parse_statement()?,
+        let result = (|| -> Result<(Option<String>, Vec<Stmt>)> {
+            let extends = if let Some(Token {
+                kind: TokenKind::Extends,
+                ..
+            }) = self.current()
+            {
+                self.advance();
+                match self.current() {
+                    Some(Token {
+                        kind: TokenKind::Identifier(name),
+                        ..
+                    }) => {
+                        let n = name.clone();
+                        self.advance();
+                        Some(n)
+                    }
+                    _ => {
+                        return Err(Error::Parser(
+                            expected_name("parent object name", self.current()),
+                            self.span(),
+                        ))
+                    }
+                }
+            } else {
+                None
             };
-            if let Some(stmt) = stmt {
-                body.push(stmt);
-            }
-            self.skip_newlines();
-        }
 
-        self.expect(&TokenKind::End)?;
+            self.skip_newlines();
+
+            let mut body = Vec::new();
+            while self.current().map(|t| &t.kind) != Some(&TokenKind::End)
+                && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
+            {
+                // Inside an object body, `has` and `to can` declare a field and a
+                // method of the object rather than running as statements. SPEC.md
+                // writes the constructor as `to create(name, age)` without the
+                // `can`, so a bare `to` is a method too.
+                let stmt = match self.current().map(|t| &t.kind) {
+                    Some(TokenKind::Has) => self.parse_has()?,
+                    Some(TokenKind::To) => self.parse_method()?,
+                    _ => self.parse_statement()?,
+                };
+                if let Some(stmt) = stmt {
+                    body.push(stmt);
+                }
+                self.skip_newlines();
+            }
+
+            self.expect(&TokenKind::End)?;
+            Ok((extends, body))
+        })();
+        self.active_type_params.truncate(saved_params);
+        let (extends, body) = result?;
 
         Ok(Some(Statement::Object {
             name,
+            type_params,
             extends,
             body,
         }))
+    }
+
+    /// Whether the current statement starts a contextual `enum` declaration.
+    /// `enum` is not a reserved word, so it is only a declaration when followed
+    /// on the same line by a name (and optionally type parameters).
+    fn enum_declaration_ahead(&self) -> bool {
+        if !self.is_word_ahead(0, "enum") {
+            return false;
+        }
+        let Some(first) = self.current() else {
+            return false;
+        };
+        match self.tokens.get(self.pos + 1) {
+            Some(Token {
+                kind: TokenKind::Identifier(_),
+                line,
+                ..
+            }) => *line == first.line,
+            _ => false,
+        }
+    }
+
+    fn parse_enum(&mut self) -> Result<Statement> {
+        self.advance(); // consume 'enum'
+        let name = match self.current() {
+            Some(Token {
+                kind: TokenKind::Identifier(name),
+                ..
+            }) => {
+                let n = name.clone();
+                self.advance();
+                n
+            }
+            _ => {
+                return Err(Error::Parser(
+                    expected_name("enum name", self.current()),
+                    self.span(),
+                ))
+            }
+        };
+        let type_params = self.parse_type_parameters()?;
+        let saved_params = self.active_type_params.len();
+        self.active_type_params.extend(type_params.iter().cloned());
+        let result = (|| -> Result<Vec<EnumVariant>> {
+            self.skip_newlines();
+            let mut variants = Vec::new();
+            while self.current().map(|t| &t.kind) != Some(&TokenKind::End)
+                && self.current().map(|t| &t.kind) != Some(&TokenKind::Eof)
+            {
+                let variant = match self.current() {
+                    Some(Token {
+                        kind: TokenKind::Identifier(name),
+                        ..
+                    }) => name.clone(),
+                    _ => {
+                        return Err(Error::Parser(
+                            expected_name("enum variant name", self.current()),
+                            self.span(),
+                        ))
+                    }
+                };
+                self.advance();
+                let payload = if matches!(self.current().map(|t| &t.kind), Some(TokenKind::LeftParen)) {
+                    self.advance();
+                    let mut types = Vec::new();
+                    if !matches!(self.current().map(|t| &t.kind), Some(TokenKind::RightParen)) {
+                        types.push(self.parse_type_expression()?);
+                        while matches!(self.current().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                            self.advance();
+                            types.push(self.parse_type_expression()?);
+                        }
+                    }
+                    self.expect(&TokenKind::RightParen)?;
+                    types
+                } else if matches!(
+                    self.current(),
+                    Some(Token {
+                        kind: TokenKind::Identifier(word),
+                        ..
+                    }) if word == "of" || word == "with"
+                ) {
+                    self.advance();
+                    let mut types = vec![self.parse_type_expression()?];
+                    while matches!(self.current().map(|t| &t.kind), Some(TokenKind::And) | Some(TokenKind::Comma)) {
+                        self.advance();
+                        types.push(self.parse_type_expression()?);
+                    }
+                    types
+                } else {
+                    Vec::new()
+                };
+                variants.push(EnumVariant { name: variant, payload });
+                match self.current().map(|t| &t.kind) {
+                    Some(TokenKind::Comma) => {
+                        self.advance();
+                    }
+                    Some(TokenKind::Newline) => {}
+                    Some(TokenKind::End) | Some(TokenKind::Eof) => break,
+                    _ => {
+                        // Allow newline-separated variants and inline variants
+                        // only when a newline follows; anything else is an error.
+                        return Err(Error::Parser(
+                            "Expected a newline or ',' between enum variants".to_string(),
+                            self.span(),
+                        ));
+                    }
+                }
+                self.skip_newlines();
+            }
+            self.expect(&TokenKind::End)?;
+            Ok(variants)
+        })();
+        self.active_type_params.truncate(saved_params);
+        let variants = result?;
+        Ok(Statement::Enum {
+            name,
+            type_params,
+            variants,
+        })
     }
 
     fn parse_try(&mut self) -> Result<Option<Statement>> {
@@ -5280,9 +5770,80 @@ impl Parser {
         )
     }
 
+    /// Whether the current position starts explicit type arguments for a
+    /// generic call: either `callee<A, B>(...)` or `callee of A and B(...)`.
+    /// The check speculatively parses the arguments and requires `(` after
+    /// them, so an ordinary comparison (`a < b`) is never mistaken for one.
+    fn call_type_args_ahead(&mut self) -> bool {
+        self.generic_suffix_ahead(true)
+    }
+
+    /// Whether explicit type arguments appear here and are followed by `(` (a
+    /// generic call) or, when `dot_allowed`, by `.` (a generic type receiver).
+    fn generic_suffix_ahead(&mut self, dot_allowed: bool) -> bool {
+        let is_angle = matches!(self.current().map(|token| &token.kind), Some(TokenKind::Less));
+        let is_of = matches!(
+            self.current(),
+            Some(Token {
+                kind: TokenKind::Identifier(word),
+                ..
+            }) if word == "of"
+        );
+        if !is_angle && !is_of {
+            return false;
+        }
+        let saved = self.pos;
+        let outcome = self.parse_call_type_args();
+        let ahead = matches!(self.current().map(|token| &token.kind), Some(TokenKind::LeftParen))
+            || (dot_allowed
+                && matches!(self.current().map(|token| &token.kind), Some(TokenKind::Dot)));
+        self.pos = saved;
+        outcome.is_ok() && ahead
+    }
+
+    /// Parses the explicit type arguments of a generic call. Caller must have
+    /// established [`Parser::call_type_args_ahead`] or be prepared for an
+    /// error when the syntax is malformed.
+    fn parse_call_type_args(&mut self) -> Result<Vec<TypeExpr>> {
+        let angle = matches!(self.current().map(|token| &token.kind), Some(TokenKind::Less));
+        let english_of = matches!(
+            self.current(),
+            Some(Token {
+                kind: TokenKind::Identifier(word),
+                ..
+            }) if word == "of"
+        );
+        if !angle && !english_of {
+            return Ok(Vec::new());
+        }
+        self.advance();
+        let mut arguments = vec![self.parse_type_expression()?];
+        loop {
+            match self.current().map(|token| &token.kind) {
+                Some(TokenKind::Comma) | Some(TokenKind::And) => {
+                    self.advance();
+                    arguments.push(self.parse_type_expression()?);
+                }
+                Some(TokenKind::Greater) if angle => {
+                    self.advance();
+                    break;
+                }
+                _ if !angle => break,
+                _ => {
+                    return Err(Error::Parser(
+                        "Expected ',' or '>' in generic call type arguments".to_string(),
+                        self.span(),
+                    ))
+                }
+            }
+        }
+        Ok(arguments)
+    }
+
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
         let mut chained = 0usize;
+        let mut pending_type_args: Vec<TypeExpr> = Vec::new();
 
         loop {
             if let Some(Token {
@@ -5314,6 +5875,22 @@ impl Parser {
                     object: Box::new(expr),
                     property,
                 };
+            } else if matches!(
+                expr,
+                Expr::Variable(_, _) | Expr::Property { .. } | Expr::TypeApplication { .. }
+            ) && self.generic_suffix_ahead(true)
+            {
+                let type_args = self.parse_call_type_args()?;
+                if matches!(self.current().map(|t| &t.kind), Some(TokenKind::Dot)) {
+                    self.enter_nesting()?;
+                    chained += 1;
+                    expr = Expr::TypeApplication {
+                        base: Box::new(expr),
+                        type_args,
+                    };
+                } else {
+                    pending_type_args = type_args;
+                }
             } else if let Some(Token {
                 kind: TokenKind::LeftParen,
                 ..
@@ -5321,6 +5898,7 @@ impl Parser {
             {
                 self.advance();
                 let mut args = Vec::new();
+                let type_args = std::mem::take(&mut pending_type_args);
 
                 // The callee is known before its arguments are read, so whether a
                 // `by` labels the argument that follows is decided by the name
@@ -5386,7 +5964,11 @@ impl Parser {
                     // written, so a span here would only be carried by a field no
                     // failure reads.
                     Expr::Variable(name, _) => {
-                        expr = Expr::Call { name, args };
+                        expr = Expr::Call {
+                            name,
+                            args,
+                            type_args,
+                        };
                     }
                     Expr::Property { object, property } => {
                         // `receiver.method(args)` — the runtime decides whether
@@ -5397,6 +5979,7 @@ impl Parser {
                             receiver: object,
                             method: property,
                             args,
+                            type_args,
                         };
                     }
                     _ => {
@@ -5587,6 +6170,7 @@ impl Parser {
                     return Ok(Expr::Call {
                         name: name.clone(),
                         args: vec![operand],
+                        type_args: Vec::new(),
                     });
                 }
                 self.advance();
@@ -5894,6 +6478,13 @@ impl Parser {
             span,
         )
     }
+}
+
+/// Whether a word can name a generic type parameter. Type parameter names are
+/// ordinary identifiers; this only rules out the builtin type vocabulary and
+/// words that cannot be a type name here.
+fn is_type_parameter_name(name: &str) -> bool {
+    !matches!(name, "number" | "text" | "anything" | "list" | "of" | "yes" | "no")
 }
 
 /// How to name a token the parser had no rule for.
@@ -6422,7 +7013,7 @@ pub fn describe_expr(expr: &Expr) -> String {
             UnaryOp::Neg => format!("-{}", describe_expr(expr)),
             UnaryOp::Not => format!("not {}", describe_expr(expr)),
         },
-        Expr::Call { name, args } => format!("{name}({})", describe_args(args)),
+        Expr::Call { name, args, .. } => format!("{name}({})", describe_args(args)),
         Expr::Property { object, property } => {
             format!("{}.{property}", describe_expr(object))
         }
@@ -6430,6 +7021,7 @@ pub fn describe_expr(expr: &Expr) -> String {
             receiver,
             method,
             args,
+            ..
         } => format!(
             "{}.{method}({})",
             describe_expr(receiver),
