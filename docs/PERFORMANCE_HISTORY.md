@@ -1292,3 +1292,63 @@ When executing any optimization phase, the agent must adhere to the following pr
     --rb "$PWD/target/release/rb" --runs 3 --check \
     --json-out target/tmp/bench_after.json
   ```
+
+### Phase 341: MEM-001 Layer 1 — Inline Scalar Zero-RC Audit & Exit Leak-Verifier Harness
+
+* **Hardware**: AMD EPYC 9V45 96-Core Processor, Linux 7.0.0-1024-azure
+  x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`, debug test profile.
+* **Scalar baseline (counting allocator + opt-in RC-operation counter)**:
+  * Inline `Number` (`42.0`, canonical NaN, `-0.0`, `+0.0`, `+/-Infinity`,
+    `2^53`), `YesNo(true/false)`, `Nothing`, `from_kind` scalar variants,
+    clones, equality/bit comparisons and drops: **0 heap allocations** and
+    **0 heap `Arc` reference-count operations**, with **0 net live `CycleCell`
+    nodes** at exit.
+  * Instrumentation sanity check: cloning a heap-backed record increments the
+    RC-operation counter and dropping both handles increments it again, proving
+    scalar zero-RC results are not a disabled counter.
+* **Exit leak-verifier baseline** (`LeakVerification::start` / `finish`,
+  `leak_verification_snapshot`, CLI `rb run --leak-verify` or
+  `REDBLUE_LEAK_VERIFY=1`):
+  * Clean programs (scalars, lists, records, closures and division-by-zero
+    runtime errors) on both the tree-walker and bytecode VM: **0 net live
+    `CycleCell` nodes**, **0 net `TAG_HEAP_INDIRECT` side-table entries**,
+    **0 detached `RegistrySlot`s**, balanced indirect counter/table.
+  * Intentional leaked self-cycle: verifier fails loudly with **1 net live
+    `CycleCell` node** and exact breakdown **`record=1`**; releasing the held
+    root and collecting reclaims the node.
+  * Value moved from an exited worker thread: verifier reports the retained
+    **detached `RegistrySlot`** (1 slot); dropping the moved value and
+    collecting prunes it back to 0.
+  * Leaked/fabricated indirect side-table entry: verifier reports
+    **1 net `TAG_HEAP_INDIRECT` entry**; a counter/table mismatch sets
+    `unbalanced=true` and fails the clean check.
+* **Default-run overhead control (`scripts/bench_vs_rust.py --runs 5`,
+  release `rb`, same-machine before `f8aa0f9` vs after, medians in seconds)**:
+
+  | Benchmark | `rb run` JIT before | `rb run` JIT after | `--interpreter` before | `--interpreter` after |
+  |---|---:|---:|---:|---:|
+  | `tight_int_loop` | 0.0071 | 0.0072 | 0.1775 | 0.1770 |
+  | `call_loop_500k` | 0.0043 | 0.0042 | 0.2226 | 0.2232 |
+  | `fib_24` | 0.0026 | 0.0025 | 0.0604 | 0.0572 |
+  | `list_sum_50k` | 0.0764 | 0.0728 | 0.0301 | 0.0307 |
+  | `awfy_mandelbrot` | 0.0145 | 0.0146 | 0.1559 | 0.1596 |
+  | `kostya_matmul` | 0.0025 | 0.0023 | 0.0194 | 0.0189 |
+
+  Every default-run and interpreter median stayed within run-to-run noise of
+  the pre-instrumentation baseline (no measurable overhead when the opt-in
+  verifier is disabled). The verifier remains off by default behind a single
+  initial `LEAK_TRACKING_ENABLED` atomic load on heap paths and no load on
+  inline scalars.
+* **Tests**: `tests/phase_341_leak_verifier_test.rs` (15 tests), plus unit
+  coverage for indirect-entry/unbalanced-counter snapshots, identity-replaced
+  entries and CLI flag/environment parsing; all existing NaN-boxing,
+  cycle-collector and library suites remain green.
+* **Reproduction**:
+  ```bash
+  cargo test --test phase_341_leak_verifier_test
+  cargo test --lib edge_leak_
+  cargo test --lib run_options
+  cargo build --release --bin rb
+  TMPDIR="$PWD/target/tmp" python3 scripts/bench_vs_rust.py \
+    --rb "$PWD/target/release/rb" --runs 5
+  ```

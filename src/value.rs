@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::{ManuallyDrop, MaybeUninit};
@@ -1274,6 +1275,7 @@ impl Value {
     }
 
     fn encode_heap_arc(handle: Arc<CycleCell>) -> Value {
+        track_live_heap_node(&handle);
         Value::from_word(Self::encode_heap_ptr(Arc::into_raw(handle)))
     }
 
@@ -1331,6 +1333,7 @@ impl Value {
 
     fn heap_arc(&self) -> Option<Arc<CycleCell>> {
         let pointer = self.heap_ptr()?;
+        record_rc_operation();
         // SAFETY: the handle is live; the explicit increment balances the
         // clone we hand back.
         unsafe {
@@ -1350,6 +1353,7 @@ impl Value {
 impl Clone for Value {
     fn clone(&self) -> Self {
         if let Some(pointer) = self.heap_ptr() {
+            record_rc_operation();
             // SAFETY: the source handle is alive, so incrementing its count is
             // a valid clone of the shared node.
             unsafe { Arc::increment_strong_count(pointer) };
@@ -1381,6 +1385,7 @@ impl Drop for Value {
         let Some(pointer) = self.heap_ptr() else {
             return;
         };
+        record_rc_operation();
         // SAFETY: this value owned one strong handle to the cell.
         let handle = unsafe { Arc::from_raw(pointer) };
         let is_leaf = matches!(
@@ -3266,7 +3271,9 @@ impl Value {
         if self.heap_ptr().is_some() {
             let kind = self.kind();
             let previous = self.take_heap_handle();
-            self.0 = Value::encode_heap_ptr(Arc::into_raw(Arc::new(CycleCell::new(kind))));
+            let fresh = Arc::new(CycleCell::new(kind));
+            track_live_heap_node(&fresh);
+            self.0 = Value::encode_heap_ptr(Arc::into_raw(fresh));
             drop(previous);
             return KindMut {
                 value: self,
@@ -3597,6 +3604,12 @@ struct IndirectHeapNodes {
     /// Maps a live node address back to its slot so the node's destructor can
     /// release it without threading the index through `CycleCell`.
     reverse: HashMap<usize, u64>,
+    /// Unique identity token for each live side-table entry, so a leak report
+    /// can distinguish a newly registered entry from one that merely replaced
+    /// a baseline entry at the same address or slot.
+    entry_ids: HashMap<usize, u64>,
+    /// Next identity token assigned to a side-table entry.
+    next_entry_id: u64,
 }
 
 static INDIRECT_HEAP_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -3612,6 +3625,8 @@ fn indirect_heap_nodes() -> &'static Mutex<IndirectHeapNodes> {
             slots: Vec::new(),
             free: Vec::new(),
             reverse: HashMap::new(),
+            entry_ids: HashMap::new(),
+            next_entry_id: 0,
         })
     })
 }
@@ -3637,6 +3652,9 @@ fn register_indirect_heap_node(pointer: *const CycleCell) -> u64 {
         }
     };
     table.reverse.insert(address, index);
+    table.next_entry_id = table.next_entry_id.wrapping_add(1).max(1);
+    let entry_id = table.next_entry_id;
+    table.entry_ids.insert(address, entry_id);
     INDIRECT_HEAP_NODE_COUNT.fetch_add(1, Ordering::SeqCst);
     TAG_HEAP_INDIRECT | index
 }
@@ -3671,6 +3689,7 @@ fn unregister_indirect_heap_node(pointer: *const CycleCell) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(index) = table.reverse.remove(&address) {
+        table.entry_ids.remove(&address);
         if let Some(slot) = table.slots.get_mut(index as usize) {
             *slot = None;
         }
@@ -3704,6 +3723,7 @@ impl CycleCell {
     }
 
     fn into_inner(self, allocated_at: *const CycleCell) -> ValueKind {
+        untrack_live_heap_node(allocated_at);
         unregister_indirect_heap_node(allocated_at);
         let this = std::mem::ManuallyDrop::new(self);
         // SAFETY: `this` is owned and its inner value is read exactly once.
@@ -3715,6 +3735,7 @@ impl CycleCell {
 
 impl Drop for CycleCell {
     fn drop(&mut self) {
+        untrack_live_heap_node(self as *const CycleCell);
         unregister_indirect_heap_node(self as *const CycleCell);
         // Move the variant out before it drops and leave a scalar behind for
         // the field's automatic drop. Any child that stays shared after this
@@ -3921,13 +3942,22 @@ impl Default for CycleNodes {
 struct RegistrySlot {
     nodes: Mutex<CycleNodes>,
     detached: AtomicBool,
+    id: u64,
 }
+
+/// Unique identity token for a registry slot, so a leak report can tell a
+/// newly detached slot from one that was already detached at the baseline.
+static NEXT_REGISTRY_SLOT_ID: AtomicU64 = AtomicU64::new(0);
 
 impl RegistrySlot {
     fn new(detached: bool) -> Self {
         Self {
             nodes: Mutex::new(CycleNodes::new()),
             detached: AtomicBool::new(detached),
+            id: NEXT_REGISTRY_SLOT_ID
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1)
+                .max(1),
         }
     }
 }
@@ -6140,6 +6170,532 @@ pub(crate) fn collect_then_step<T>(value: T) -> T {
         collect_cycles_step_locked();
     }
     value
+}
+
+/// Whether the opt-in Lobster-style exit leak verifier is currently tracing
+/// heap `CycleCell` nodes.
+static LEAK_TRACKING_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Serializes window ownership changes and records the thread that owns the
+/// currently open [`LeakVerification`] window (if any) and how many nested
+/// windows it has opened. A second thread cannot open a window until the owner
+/// closes all of its windows, so one window's live-node map is never shared
+/// with an unrelated concurrent verifier.
+static LEAK_WINDOW_STATE: Mutex<LeakWindowState> = Mutex::new(LeakWindowState {
+    owner: None,
+    depth: 0,
+});
+
+#[derive(Debug)]
+struct LeakWindowState {
+    owner: Option<std::thread::ThreadId>,
+    depth: usize,
+}
+
+/// Error returned when a [`LeakVerification`] window cannot be opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeakVerificationError {
+    /// Another thread already has a leak-verification window open. Tracking
+    /// state is process-wide for the owner and its worker threads, so windows
+    /// are single-owner (nested windows on the same thread are allowed).
+    ConcurrentWindow,
+}
+
+impl fmt::Display for LeakVerificationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ConcurrentWindow => write!(
+                f,
+                "another thread already owns an active LeakVerification window"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LeakVerificationError {}
+
+/// Counts heap reference-count operations (`Value` heap clone/drop/handle
+/// clone) while leak tracking is enabled, so tests can prove inline scalar
+/// construction, cloning, comparison and dropping perform none.
+static LEAK_RC_OPERATIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// Unique identity token assigned to each tracked live node. Identity, rather
+/// than an address or a signed total, is what lets a report distinguish a
+/// baseline node from a replacement allocated during the window.
+static NEXT_LIVE_NODE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// One live `CycleCell` node tracked while the opt-in leak verifier is active.
+#[derive(Debug)]
+struct LiveHeapNode {
+    id: u64,
+    weak: Weak<CycleCell>,
+}
+
+/// Live `CycleCell` nodes tracked while the opt-in leak verifier is active.
+///
+/// The map holds weak handles keyed by node address. A dying node removes its
+/// entry in `CycleCell::drop` (and `into_inner`, which suppresses that drop),
+/// so the map never keeps an allocation alive. Entries are only inserted while
+/// tracking is enabled, leaving ordinary runs with a single atomic load on the
+/// heap-node construction path and none on inline scalars.
+static LIVE_HEAP_NODES: OnceLock<Mutex<HashMap<usize, LiveHeapNode>>> = OnceLock::new();
+
+fn live_heap_nodes() -> &'static Mutex<HashMap<usize, LiveHeapNode>> {
+    LIVE_HEAP_NODES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn next_live_node_id() -> u64 {
+    NEXT_LIVE_NODE_ID
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1)
+        .max(1)
+}
+
+fn track_live_heap_node(handle: &Arc<CycleCell>) {
+    if !LEAK_TRACKING_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let id = next_live_node_id();
+    let mut live = live_heap_nodes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !LEAK_TRACKING_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    live.insert(
+        Arc::as_ptr(handle) as usize,
+        LiveHeapNode {
+            id,
+            weak: Arc::downgrade(handle),
+        },
+    );
+}
+
+fn untrack_live_heap_node(pointer: *const CycleCell) {
+    if !LEAK_TRACKING_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let mut live = live_heap_nodes()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    live.remove(&(pointer as usize));
+}
+
+fn record_rc_operation() {
+    if LEAK_TRACKING_ENABLED.load(Ordering::Acquire) {
+        LEAK_RC_OPERATIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// The name a leak report uses for a heap node's variant.
+fn leak_node_kind_name(kind: &ValueKind) -> &'static str {
+    match kind {
+        ValueKind::Nothing => "nothing",
+        ValueKind::Number(_) => "number",
+        ValueKind::Text(_) => "text",
+        ValueKind::YesNo(_) => "yes/no",
+        ValueKind::List(_) => "list",
+        ValueKind::Record(_) => "record",
+        ValueKind::Object(_) => "object",
+        ValueKind::Function(_) => "function",
+        ValueKind::Builtin(_) => "builtin",
+        ValueKind::Date(_) => "date",
+        ValueKind::Duration(_) => "duration",
+        ValueKind::Decimal(_) => "decimal",
+        ValueKind::BigInt(_) => "bigint",
+    }
+}
+
+/// A point-in-time snapshot of the memory accounting the leak verifier checks.
+///
+/// `live_nodes`, `nodes_by_kind` and the identity sets are tracked only while
+/// a [`LeakVerification`] window is active. `indirect_entries`,
+/// `indirect_counter`, `indirect_unbalanced` and `detached_registry_slots` are
+/// always live process-wide counts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LeakSnapshot {
+    pub live_nodes: usize,
+    pub nodes_by_kind: BTreeMap<&'static str, usize>,
+    /// Identity tokens of live tracked `CycleCell` nodes.
+    pub live_node_ids: BTreeSet<u64>,
+    /// The variant of each live tracked node, keyed by its identity token.
+    pub live_node_kinds: BTreeMap<u64, &'static str>,
+    /// Identity tokens of live `TAG_HEAP_INDIRECT` side-table entries.
+    pub indirect_entry_ids: BTreeSet<u64>,
+    /// Identity tokens of detached registry slots that still retain live nodes.
+    pub detached_registry_slot_ids: BTreeSet<u64>,
+    pub indirect_entries: usize,
+    pub indirect_counter: usize,
+    pub indirect_unbalanced: bool,
+    pub detached_registry_slots: usize,
+}
+
+/// The result of comparing two [`LeakSnapshot`]s over one execution.
+///
+/// Every `net_*` field is the signed change `current - baseline`: positive
+/// values are accounting that became live during the window, while negative
+/// values are pre-existing accounting that was released. `net_live_nodes` is
+/// the signed difference of the snapshot totals, so it is consistent with
+/// `current.live_nodes` and `baseline.live_nodes` as well as with the sum of
+/// `net_nodes_by_kind` when the per-kind maps account for those totals.
+///
+/// Signed totals alone can mask a leak when a baseline node is released while a
+/// new node of the same kind is leaked during the window (the net change is
+/// zero). The `new_*` fields compare identities instead: a node, side-table
+/// entry or detached slot present in `current` but absent from `baseline` is a
+/// leak regardless of signed totals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeakReport {
+    pub net_live_nodes: i64,
+    pub net_nodes_by_kind: BTreeMap<&'static str, i64>,
+    pub net_indirect_entries: i64,
+    pub net_detached_registry_slots: i64,
+    /// Count of current live nodes whose identity was not live at the baseline.
+    pub new_live_nodes: usize,
+    /// Per-kind breakdown of [`Self::new_live_nodes`].
+    pub new_live_nodes_by_kind: BTreeMap<&'static str, usize>,
+    /// Count of current indirect entries whose identity was not present at baseline.
+    pub new_indirect_entries: usize,
+    /// Count of current detached registry slots whose identity was not present at baseline.
+    pub new_detached_registry_slots: usize,
+    /// Whether the indirect side table became unbalanced during this window.
+    /// A pre-existing imbalance at the baseline is reported in
+    /// [`Self::baseline`] instead of failing every later window.
+    pub indirect_unbalanced: bool,
+    pub baseline: LeakSnapshot,
+    pub current: LeakSnapshot,
+}
+
+impl LeakReport {
+    /// Computes the signed net changes and identity additions from `baseline`
+    /// to `current`.
+    ///
+    /// Only node kinds whose count changed appear in `net_nodes_by_kind`,
+    /// including negative changes for kinds released during the window.
+    pub fn between(baseline: LeakSnapshot, current: LeakSnapshot) -> Self {
+        let mut net_nodes_by_kind = BTreeMap::new();
+        let mut kinds: BTreeSet<&'static str> = baseline.nodes_by_kind.keys().copied().collect();
+        kinds.extend(current.nodes_by_kind.keys().copied());
+        for kind in kinds {
+            let before = baseline.nodes_by_kind.get(kind).copied().unwrap_or(0);
+            let after = current.nodes_by_kind.get(kind).copied().unwrap_or(0);
+            let net = after as i64 - before as i64;
+            if net != 0 {
+                net_nodes_by_kind.insert(kind, net);
+            }
+        }
+        let mut new_live_nodes_by_kind = BTreeMap::new();
+        for (id, kind) in &current.live_node_kinds {
+            if !baseline.live_node_kinds.contains_key(id) {
+                *new_live_nodes_by_kind.entry(*kind).or_insert(0usize) += 1;
+            }
+        }
+        let new_live_node_ids = current
+            .live_node_ids
+            .iter()
+            .filter(|id| !baseline.live_node_ids.contains(id))
+            .count();
+        let new_live_nodes =
+            new_live_node_ids.max(new_live_nodes_by_kind.values().copied().sum::<usize>());
+        let new_indirect_entries = current
+            .indirect_entry_ids
+            .iter()
+            .filter(|id| !baseline.indirect_entry_ids.contains(id))
+            .count();
+        let new_detached_registry_slots = current
+            .detached_registry_slot_ids
+            .iter()
+            .filter(|id| !baseline.detached_registry_slot_ids.contains(id))
+            .count();
+        let net_live_nodes = current.live_nodes as i64 - baseline.live_nodes as i64;
+        let net_indirect_entries =
+            current.indirect_entries as i64 - baseline.indirect_entries as i64;
+        let net_detached_registry_slots =
+            current.detached_registry_slots as i64 - baseline.detached_registry_slots as i64;
+        let indirect_unbalanced = !baseline.indirect_unbalanced && current.indirect_unbalanced;
+        Self {
+            net_live_nodes,
+            net_nodes_by_kind,
+            net_indirect_entries,
+            net_detached_registry_slots,
+            new_live_nodes,
+            new_live_nodes_by_kind,
+            new_indirect_entries,
+            new_detached_registry_slots,
+            indirect_unbalanced,
+            baseline,
+            current,
+        }
+    }
+
+    /// Whether no node identity, indirect side-table entry identity or detached
+    /// registry slot identity was added during the window, no signed counter
+    /// grew, and the indirect side table did not become unbalanced.
+    ///
+    /// A negative signed change is cleanup of accounting that existed at the
+    /// baseline, not a leak. Identity checks ensure that a same-kind release
+    /// plus leak inside the window (a signed net of zero) is still reported.
+    pub fn is_clean(&self) -> bool {
+        self.new_live_nodes == 0
+            && self.new_indirect_entries == 0
+            && self.new_detached_registry_slots == 0
+            && self.net_live_nodes <= 0
+            && self.net_nodes_by_kind.values().all(|net| *net <= 0)
+            && self.net_indirect_entries <= 0
+            && self.net_detached_registry_slots <= 0
+            && !self.indirect_unbalanced
+    }
+
+    /// A multi-line report of the current accounting, including signed
+    /// node-kind deltas when any kind changed.
+    pub fn summary(&self) -> String {
+        let mut text = format!(
+            "leak verifier: net live CycleCell nodes={} [{}], \
+             net TAG_HEAP_INDIRECT entries={} (new={}, counter={}, table={}, unbalanced={}), \
+             net detached RegistrySlots={} (new={}, current={}, baseline={})",
+            self.net_live_nodes,
+            format_kind_counts(&self.net_nodes_by_kind),
+            self.net_indirect_entries,
+            self.new_indirect_entries,
+            self.current.indirect_counter,
+            self.current.indirect_entries,
+            self.indirect_unbalanced,
+            self.net_detached_registry_slots,
+            self.new_detached_registry_slots,
+            self.current.detached_registry_slots,
+            self.baseline.detached_registry_slots,
+        );
+        let mut leaked_kinds: BTreeMap<&'static str, i64> = self
+            .net_nodes_by_kind
+            .iter()
+            .filter(|(_, net)| **net > 0)
+            .map(|(kind, net)| (*kind, *net))
+            .collect();
+        for (kind, count) in &self.new_live_nodes_by_kind {
+            leaked_kinds
+                .entry(*kind)
+                .and_modify(|existing| *existing = (*existing).max(*count as i64))
+                .or_insert(*count as i64);
+        }
+        if !leaked_kinds.is_empty() {
+            text.push_str(&format!(
+                "; leaked node kinds: {}",
+                format_kind_counts(&leaked_kinds)
+            ));
+        }
+        text
+    }
+
+    /// The loud failure message for a non-clean report, or `None` if clean.
+    pub fn failure_message(&self) -> Option<String> {
+        if self.is_clean() {
+            return None;
+        }
+        Some(format!("Memory leak detected at exit: {}", self.summary()))
+    }
+}
+
+fn format_kind_counts(counts: &BTreeMap<&'static str, i64>) -> String {
+    if counts.is_empty() {
+        return "none".to_string();
+    }
+    counts
+        .iter()
+        .map(|(kind, count)| format!("{kind}={count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Snapshots live tracked `CycleCell` nodes, the `TAG_HEAP_INDIRECT` side
+/// table and the cycle registry slots.
+pub fn leak_verification_snapshot() -> LeakSnapshot {
+    // Serialize against the cycle collector: it mutates tracked `CycleCell`
+    // contents (`std::ptr::replace(..., ValueKind::Nothing)` in drop and
+    // `CycleCell::into_inner`) while holding this lock. Reading a cell here
+    // without it would race with a collection triggered by a worker thread.
+    // Taking it before `live_heap_nodes()` also matches the lock order of the
+    // collection/drop paths, which never acquire the collection lock while
+    // holding the live-node map.
+    let _collection = lock_cycle_collection();
+    let mut nodes_by_kind = BTreeMap::new();
+    let mut live_node_ids = BTreeSet::new();
+    let mut live_node_kinds = BTreeMap::new();
+    if LEAK_TRACKING_ENABLED.load(Ordering::Acquire) {
+        // Upgrade under the map lock but drop the map lock before releasing the
+        // upgraded handles: the last handle to a node runs `CycleCell::drop`,
+        // which removes the node from this same map and must not deadlock.
+        let mut upgraded = Vec::new();
+        let mut identities = Vec::new();
+        {
+            let mut live = live_heap_nodes()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.retain(|_, entry| {
+                let Some(node) = entry.weak.upgrade() else {
+                    return false;
+                };
+                upgraded.push(node);
+                identities.push(entry.id);
+                true
+            });
+        }
+        for (node, id) in upgraded.iter().zip(identities) {
+            // SAFETY: the upgraded handle keeps the cell alive for this read.
+            let kind = leak_node_kind_name(unsafe { &*node.get() });
+            live_node_ids.insert(id);
+            live_node_kinds.insert(id, kind);
+            *nodes_by_kind.entry(kind).or_insert(0) += 1;
+        }
+    }
+    let live_nodes = nodes_by_kind.values().sum();
+
+    let (indirect_counter, indirect_entries, indirect_unbalanced, indirect_entry_ids) = {
+        let table = indirect_heap_nodes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Load the counter while holding the table lock: both registration and
+        // unregistration update it under this lock, so the counter and the
+        // table are always observed from the same instant.
+        let indirect_counter = INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst);
+        let occupied = table.slots.iter().filter(|slot| slot.is_some()).count();
+        let entries = occupied.max(table.reverse.len());
+        let unbalanced = indirect_counter != occupied || table.reverse.len() != occupied;
+        let ids: BTreeSet<u64> = table
+            .reverse
+            .keys()
+            .filter_map(|address| table.entry_ids.get(address).copied())
+            .collect();
+        (indirect_counter, entries, unbalanced, ids)
+    };
+
+    let registries: Vec<Arc<RegistrySlot>> = lock_cycle_registries().clone();
+    let detached_registry_slot_ids: BTreeSet<u64> = registries
+        .iter()
+        .filter_map(|slot| {
+            if !slot.detached.load(Ordering::SeqCst) {
+                return None;
+            }
+            let nodes = lock_cycle_registry(&slot.nodes);
+            let has_live = nodes.entries().any(|weak| weak.strong_count() > 0);
+            has_live.then_some(slot.id)
+        })
+        .collect();
+    let detached_registry_slots = detached_registry_slot_ids.len();
+
+    LeakSnapshot {
+        live_nodes,
+        nodes_by_kind,
+        live_node_ids,
+        live_node_kinds,
+        indirect_entry_ids,
+        detached_registry_slot_ids,
+        indirect_entries,
+        indirect_counter,
+        indirect_unbalanced,
+        detached_registry_slots,
+    }
+}
+
+/// An active leak-verification window.
+///
+/// Starting one enables `CycleCell` tracking and records a baseline snapshot;
+/// [`LeakVerification::finish`] compares the current accounting against it and
+/// returns `Err(report)` with the exact kind breakdown on any newly live node,
+/// newly registered indirect entry, newly detached registry slot, positive
+/// counter delta or newly unbalanced indirect side table.
+///
+/// A window owns the process-wide tracking state: nested windows on the same
+/// thread are allowed, while starting a window from another thread while one
+/// is open returns [`LeakVerificationError::ConcurrentWindow`]. The window
+/// disables tracking and clears its map when the last nested window drops, so
+/// ordinary execution is unaffected when no window is active.
+#[derive(Debug)]
+pub struct LeakVerification {
+    baseline: LeakSnapshot,
+    owner: std::thread::ThreadId,
+    _not_send: PhantomData<std::rc::Rc<()>>,
+}
+
+impl LeakVerification {
+    /// Enables tracking and takes the baseline snapshot for one execution.
+    ///
+    /// Returns [`LeakVerificationError::ConcurrentWindow`] when another thread
+    /// already has an active window, because the tracked heap map is shared by
+    /// the owner and its worker threads.
+    pub fn start() -> std::result::Result<Self, LeakVerificationError> {
+        let owner = std::thread::current().id();
+        let mut state = LEAK_WINDOW_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(active_owner) = state.owner {
+            if active_owner != owner {
+                return Err(LeakVerificationError::ConcurrentWindow);
+            }
+        } else {
+            let mut live = live_heap_nodes()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.clear();
+            LEAK_TRACKING_ENABLED.store(true, Ordering::Release);
+            state.owner = Some(owner);
+        }
+        state.depth += 1;
+        let baseline = leak_verification_snapshot();
+        drop(state);
+        Ok(Self {
+            baseline,
+            owner,
+            _not_send: PhantomData,
+        })
+    }
+
+    /// The baseline captured when this window opened.
+    pub fn baseline(&self) -> &LeakSnapshot {
+        &self.baseline
+    }
+
+    /// Takes a snapshot inside this window without closing it.
+    pub fn snapshot(&self) -> LeakSnapshot {
+        leak_verification_snapshot()
+    }
+
+    /// Closes the window and reports a leak as `Err` with exact counts.
+    pub fn finish(self) -> std::result::Result<LeakReport, Box<LeakReport>> {
+        let current = leak_verification_snapshot();
+        let report = LeakReport::between(self.baseline.clone(), current);
+        if report.is_clean() {
+            Ok(report)
+        } else {
+            Err(Box::new(report))
+        }
+    }
+}
+
+impl Drop for LeakVerification {
+    fn drop(&mut self) {
+        let mut state = LEAK_WINDOW_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.owner != Some(self.owner) {
+            return;
+        }
+        state.depth = state.depth.saturating_sub(1);
+        if state.depth != 0 {
+            return;
+        }
+        LEAK_TRACKING_ENABLED.store(false, Ordering::Release);
+        let mut live = live_heap_nodes()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        live.clear();
+        state.owner = None;
+    }
+}
+
+/// Number of heap reference-count operations observed while leak tracking was
+/// active. Inline scalar operations never touch this counter.
+pub fn leak_verification_rc_operations() -> usize {
+    LEAK_RC_OPERATIONS.load(Ordering::Relaxed)
 }
 
 /// The text a date prints as: `YYYY-MM-DD HH:MM:SS`, with the fractional
@@ -8504,6 +9060,158 @@ mod representation_invariants_tests {
             INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst),
             before,
             "into_kind removes exactly one live entry"
+        );
+    }
+
+    #[test]
+    fn edge_leak_snapshot_detects_a_leaked_indirect_side_table_entry() {
+        if usize::BITS <= 51 {
+            return;
+        }
+        let _serial = indirect_table_test_lock();
+        let baseline = leak_verification_snapshot();
+        let address = (usize::MAX & !7) as u64;
+        let pointer = address as usize as *const CycleCell;
+        let _word = Value::encode_heap_ptr_with_mode(pointer, false);
+        let _registration = IndirectRegistration(pointer);
+        let current = leak_verification_snapshot();
+        let report = LeakReport::between(baseline, current);
+
+        assert_eq!(
+            report.net_indirect_entries,
+            1,
+            "one leaked side-table entry must be counted: {}",
+            report.summary()
+        );
+        assert!(!report.is_clean());
+        let message = report
+            .failure_message()
+            .expect("a leaked indirect entry must fail the verifier");
+        assert!(
+            message.contains("TAG_HEAP_INDIRECT") && message.contains("entries=1"),
+            "the failure must identify the unbalanced indirect side table: {message}"
+        );
+    }
+
+    struct IndirectCounterGuard;
+
+    impl Drop for IndirectCounterGuard {
+        fn drop(&mut self) {
+            INDIRECT_HEAP_NODE_COUNT.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn edge_leak_snapshot_detects_replaced_indirect_entry_at_same_address() {
+        if usize::BITS <= 51 {
+            return;
+        }
+        let _serial = indirect_table_test_lock();
+        let address = (usize::MAX & !7) as u64;
+        let pointer = address as usize as *const CycleCell;
+        let baseline = {
+            let _word = Value::encode_heap_ptr_with_mode(pointer, false);
+            let registration = IndirectRegistration(pointer);
+            let snapshot = leak_verification_snapshot();
+            unregister_indirect_heap_node(pointer);
+            drop(registration);
+            snapshot
+        };
+        let _word = Value::encode_heap_ptr_with_mode(pointer, false);
+        let _registration = IndirectRegistration(pointer);
+        let current = leak_verification_snapshot();
+        let report = LeakReport::between(baseline, current);
+
+        assert_eq!(
+            report.net_indirect_entries,
+            0,
+            "replacing one entry at the same address has a zero signed net: {}",
+            report.summary()
+        );
+        assert_eq!(report.new_indirect_entries, 1, "{}", report.summary());
+        assert!(
+            !report.is_clean(),
+            "an entry replaced during the window must still fail even with zero net: {}",
+            report.summary()
+        );
+    }
+
+    #[test]
+    fn edge_leak_snapshot_detects_an_unbalanced_indirect_counter() {
+        let _serial = indirect_table_test_lock();
+        let baseline = leak_verification_snapshot();
+        INDIRECT_HEAP_NODE_COUNT.fetch_add(1, Ordering::SeqCst);
+        let _guard = IndirectCounterGuard;
+        let current = leak_verification_snapshot();
+        assert!(
+            current.indirect_unbalanced,
+            "a counter that disagrees with the side table must be flagged"
+        );
+        assert_ne!(
+            current.indirect_counter, current.indirect_entries,
+            "the mismatching counter and table counts must both be reported"
+        );
+        let report = LeakReport::between(baseline, current);
+        assert!(!report.is_clean());
+        let message = report
+            .failure_message()
+            .expect("an unbalanced counter must fail the verifier");
+        assert!(
+            message.contains("unbalanced=true"),
+            "the failure must say the indirect side table is unbalanced: {message}"
+        );
+    }
+
+    #[test]
+    fn edge_leak_snapshot_stays_balanced_under_concurrent_indirect_updates() {
+        if usize::BITS <= 51 {
+            return;
+        }
+        let _serial = indirect_table_test_lock();
+        let top = (usize::MAX & !0xfff) as u64;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let workers: Vec<_> = (0..4u64)
+            .map(|worker| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for step in 0..1_000u64 {
+                        let address = (top - (worker * 2_000 + step) * 8) as usize;
+                        let pointer = address as *const CycleCell;
+                        register_indirect_heap_node(pointer);
+                        let _registration = IndirectRegistration(pointer);
+                        unregister_indirect_heap_node(pointer);
+                    }
+                })
+            })
+            .collect();
+        barrier.wait();
+
+        let mut snapshots = 0;
+        while !workers.iter().all(|worker| worker.is_finished()) {
+            let snapshot = leak_verification_snapshot();
+            assert!(
+                !snapshot.indirect_unbalanced,
+                "a concurrent registration must never look unbalanced: {}",
+                snapshot.indirect_counter
+            );
+            assert_eq!(
+                snapshot.indirect_counter, snapshot.indirect_entries,
+                "counter and table must be observed from the same instant"
+            );
+            snapshots += 1;
+        }
+        for worker in workers {
+            worker.join().expect("worker thread should finish");
+        }
+        assert!(
+            snapshots > 0,
+            "the snapshot loop must overlap the concurrent updates"
+        );
+        let final_snapshot = leak_verification_snapshot();
+        assert!(
+            !final_snapshot.indirect_unbalanced,
+            "the side table must be balanced after every registration is released"
         );
     }
 

@@ -200,14 +200,31 @@ struct RunOptions {
     file: String,
     arguments: Vec<String>,
     engine: Engine,
+    leak_verify: bool,
+}
+
+/// Environment switch that turns on the exit leak verifier for file runs.
+pub const LEAK_VERIFY_ENV: &str = "REDBLUE_LEAK_VERIFY";
+
+fn leak_verify_env_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn leak_verify_requested_from_env() -> bool {
+    env::var(LEAK_VERIFY_ENV)
+        .map(|value| leak_verify_env_value(&value))
+        .unwrap_or(false)
 }
 
 /// Parses `rb run`'s arguments.
 ///
-/// Recognises `--profile <core|full>`, `--profile=<core|full>`, `--interpreter`
-/// and the six capability flags (`--allow-read`, `--allow-write`, `--allow-net`,
-/// `--allow-env`, `--allow-ffi`, `--allow-window`, the first two optionally
-/// scoped with `=<path>`). Anything
+/// Recognises `--profile <core|full>`, `--profile=<core|full>`, `--interpreter`,
+/// `--leak-verify` and the six capability flags (`--allow-read`, `--allow-write`,
+/// `--allow-net`, `--allow-env`, `--allow-ffi`, `--allow-window`, the first two
+/// optionally scoped with `=<path>`). Anything
 /// else ahead of the file is refused rather than read as a file path. A known
 /// capability spelling written after the file is refused unless the program
 /// arguments are introduced by `--`, so a typo cannot silently grant or drop a
@@ -217,6 +234,7 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
     let mut profile = stdlib::StdlibProfile::Full;
     let mut sandbox = capability::Sandbox::default();
     let mut engine = Engine::Bytecode;
+    let mut leak_verify = false;
     let mut saw_profile = false;
     let mut index = 0;
     while index < tokens.len() {
@@ -242,14 +260,17 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
         } else if token == "--interpreter" {
             engine = Engine::Interpreter;
             index += 1;
+        } else if token == "--leak-verify" {
+            leak_verify = true;
+            index += 1;
         } else if token.starts_with("--allow-") {
             sandbox.grant(token)?;
             index += 1;
         } else {
             return Err(format!(
                 "`{token}` is not a flag `rb run` knows; it accepts --profile, \
-                 --interpreter, --allow-read, --allow-write, --allow-net, \
-                 --allow-env, --allow-ffi and --allow-window"
+                 --interpreter, --leak-verify, --allow-read, --allow-write, \
+                 --allow-net, --allow-env, --allow-ffi and --allow-window"
             ));
         }
     }
@@ -275,6 +296,11 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
                  rb run --interpreter <file> [args...]"
                 .to_string());
         }
+        if argument == "--leak-verify" {
+            return Err("`--leak-verify` must come before the file: \
+                 rb run --leak-verify <file> [args...]"
+                .to_string());
+        }
         if let Some(flag) = capability_spelling(argument) {
             return Err(format!(
                 "`{flag}` must come before the file: rb run {flag} <file> [args...]"
@@ -290,6 +316,7 @@ fn run_options(tokens: &[String]) -> std::result::Result<RunOptions, String> {
         file,
         arguments,
         engine,
+        leak_verify,
     })
 }
 
@@ -546,6 +573,67 @@ mod run_engine_tests {
     }
 
     #[test]
+    fn edge_run_options_accepts_leak_verify_before_file_and_refuses_it_after() {
+        let parsed = run_options(&tokens(&["--leak-verify", "program.rbl"]))
+            .expect("--leak-verify before the file should parse");
+        assert!(
+            parsed.leak_verify,
+            "--leak-verify must opt into the verifier"
+        );
+        let default = run_options(&tokens(&["program.rbl"])).expect("a plain file should parse");
+        assert!(!default.leak_verify, "the verifier must stay opt-in");
+
+        let error = run_options(&tokens(&["program.rbl", "--leak-verify"]))
+            .expect_err("--leak-verify after the file must be refused");
+        assert!(
+            error.contains("--leak-verify") && error.contains("before the file"),
+            "the refusal must name the flag and its position: {error}"
+        );
+        let passed = run_options(&tokens(&["program.rbl", "--", "--leak-verify"]))
+            .expect("a separator must pass the flag to the program");
+        assert_eq!(passed.arguments, vec!["--leak-verify".to_string()]);
+        assert!(!passed.leak_verify);
+    }
+
+    #[test]
+    fn edge_leak_verify_env_value_accepts_only_truthy_spellings() {
+        for truthy in ["1", "true", "TRUE", " yes ", "on"] {
+            assert!(leak_verify_env_value(truthy), "{truthy:?} must enable");
+        }
+        for falsey in ["", "0", "false", "no", "off", "maybe"] {
+            assert!(!leak_verify_env_value(falsey), "{falsey:?} must not enable");
+        }
+    }
+
+    #[test]
+    fn edge_file_run_propagates_concurrent_leak_verifier_refusal() {
+        let dir = std::path::Path::new("target/tmp/phase341");
+        std::fs::create_dir_all(dir).expect("scratch directory");
+        let path = dir.join("concurrent_leak_window.rbl");
+        std::fs::write(&path, "say 1\n").expect("write scratch program");
+        let path = path.to_string_lossy().into_owned();
+
+        let owner = value::LeakVerification::start().expect("owner window should open");
+        let outcome = std::thread::spawn(move || {
+            run_file_with_diagnostic_and_profile_with_leak(
+                &path,
+                stdlib::StdlibProfile::Full,
+                Engine::Interpreter,
+                true,
+            )
+        })
+        .join()
+        .expect("runner thread should finish");
+        drop(owner);
+
+        let error = outcome.expect_err("a concurrent verifier window must be refused");
+        assert!(
+            error.contains("leak verifier:") && error.contains("LeakVerification window"),
+            "the concurrent-window refusal must be surfaced by the file-run helper: {error}"
+        );
+    }
+
+    #[test]
     fn edge_test_options_default_to_bytecode_and_parse_coverage_and_interpreter() {
         let default = test_options(&tokens(&[])).expect("bare rb test options should parse");
         assert_eq!(default.engine, Engine::Bytecode);
@@ -752,13 +840,56 @@ fn run_file_with_diagnostic_and_profile(
     profile: stdlib::StdlibProfile,
     engine: Engine,
 ) -> std::result::Result<(), String> {
+    run_file_with_diagnostic_and_profile_with_leak(
+        path,
+        profile,
+        engine,
+        leak_verify_requested_from_env(),
+    )
+}
+
+fn run_file_with_diagnostic_and_profile_with_leak(
+    path: &str,
+    profile: stdlib::StdlibProfile,
+    engine: Engine,
+    leak_verify: bool,
+) -> std::result::Result<(), String> {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(e) => return Err(Error::Io(e.to_string()).to_string()),
     };
 
-    run_source_in_with_profile_engine(&source, root_of(path), profile, engine)
-        .map_err(|e| e.render(&source, Some(path)))
+    if !leak_verify {
+        return run_source_in_with_profile_engine(&source, root_of(path), profile, engine)
+            .map_err(|e| e.render(&source, Some(path)));
+    }
+    let verification = match value::LeakVerification::start() {
+        Ok(verification) => verification,
+        Err(error) => return Err(format!("leak verifier: {error}")),
+    };
+    let outcome = run_source_in_with_profile_engine(&source, root_of(path), profile, engine)
+        .map_err(|e| e.render(&source, Some(path)));
+    value::collect_cycles();
+    let report = verification.finish();
+    match (outcome, report) {
+        (Ok(()), Ok(_)) => Ok(()),
+        (Ok(()), Err(report)) => {
+            // A detected leak is a verifier failure, so it must not be
+            // swallowed even if the program asked for a clean exit status.
+            runtime::take_requested_exit();
+            Err(report
+                .failure_message()
+                .unwrap_or_else(|| "Memory leak detected at exit".to_string()))
+        }
+        (Err(rendered), Ok(_)) => Err(rendered),
+        (Err(rendered), Err(report)) => {
+            runtime::take_requested_exit();
+            let leak = report
+                .failure_message()
+                .unwrap_or_else(|| "Memory leak detected at exit".to_string());
+            Err(format!("{rendered}\n{leak}"))
+        }
+    }
 }
 
 fn report(rendered: &str) -> ! {
@@ -1534,10 +1665,11 @@ pub fn run_cli() {
                 if !options.sandbox.is_empty() {
                     capability::install(options.sandbox);
                 }
-                let outcome = run_file_with_diagnostic_and_profile(
+                let outcome = run_file_with_diagnostic_and_profile_with_leak(
                     &options.file,
                     options.profile,
                     options.engine,
+                    options.leak_verify || leak_verify_requested_from_env(),
                 );
                 capability::restore(previous);
                 if let Err(rendered) = outcome {
@@ -2029,6 +2161,9 @@ fn print_help() {
         "  rb run [--profile <core|full>] [--interpreter] <file> [args...]  Run with a profile or tree-walking fallback (--interpreter selects the tree-walking engine)"
     );
     println!(
+        "  rb run [--leak-verify] <file> [args...]  Verify no CycleCell, indirect side-table or detached registry leaks at exit (or set REDBLUE_LEAK_VERIFY=1)"
+    );
+    println!(
         "  rb profile [--folded|--flamegraph] [--allow-*] <file> [args...]  Profile function calls (report on stderr)"
     );
     println!("  rb new <name>  Create a project with src/, tests/ and a manifest");
@@ -2101,8 +2236,10 @@ fn print_version() {
 }
 
 pub use value::{
-    collect_cycles, collect_cycles_step, purple_roots_buffered, try_collect_cycles_step,
-    CycleSweepError, PurpleSweepReport, PURPLE_SWEEP_BUDGET, PURPLE_SWEEP_NODE_BUDGET,
+    collect_cycles, collect_cycles_step, leak_verification_rc_operations,
+    leak_verification_snapshot, purple_roots_buffered, try_collect_cycles_step, CycleSweepError,
+    LeakReport, LeakSnapshot, LeakVerification, LeakVerificationError, PurpleSweepReport,
+    PURPLE_SWEEP_BUDGET, PURPLE_SWEEP_NODE_BUDGET,
 };
 
 #[cfg(test)]
