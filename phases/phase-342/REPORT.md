@@ -43,7 +43,7 @@
 |---|---|
 | cargo fmt --all -- --check | pass |
 | cargo clippy --all-targets -- -D warnings | pass (0 warnings) |
-| cargo test --lib | 1177 passed, 0 failed |
+| cargo test --all-targets (fast suites) | 3317 passed, 0 failed |
 | cargo test --test phase_342_memory_layer2_test | 9 passed, 0 failed |
 | RBOPS_PREFLIGHT=1 ../rbops/verify.sh "phase-342" | PREFLIGHT CLEAN |
 

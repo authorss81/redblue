@@ -1030,8 +1030,12 @@ fn edge_language_map_and_filter_reuse_consuming_transform_on_both_engines() {
     ];
     for engine in ["walker", "bytecode"] {
         for (label, source) in sources {
-            run_engine(source, engine)
-                .unwrap_or_else(|error| panic!("{engine} failed {label}: {error}"));
+            let outcome = run_engine(source, engine).map_err(|error| error.to_string());
+            assert_eq!(
+                outcome,
+                Ok(()),
+                "{engine} failed {label}: expectations in the fixture must hold"
+            );
         }
     }
 }
