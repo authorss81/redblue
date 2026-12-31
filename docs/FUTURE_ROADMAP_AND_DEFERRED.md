@@ -2349,3 +2349,15 @@ flowchart TD
   - **Slice 1: Protocol & Core Engine**: Headless protocol parser, state machine, and in-memory data model.
   - **Slice 2: Network & Concurrent I/O**: Multi-client socket handling, fiber scheduling, and non-blocking I/O.
   - **Slice 3: CLI, Configuration & Verification**: Configuration loading (`rb.toml`), signal handling, and end-to-end integration test suite.
+
+---
+
+## Hybrid 4-Layer Memory Architecture (`MEM-001` — Top Priority)
+
+Authoritative spec: [`docs/MEMORY_ARCHITECTURE.md`](MEMORY_ARCHITECTURE.md) (`MEM-001` in [`docs/OUT_OF_SCOPE_FINDINGS_LEDGER.md`](OUT_OF_SCOPE_FINDINGS_LEDGER.md)).
+Prioritized in `authorss81/rbops` at Tier `0` (`out_of_scope`, behind only nightly regressions):
+
+1. **Layer 1 (`phase-341`)**: Inline `Value(u64)` scalar audit (building on `phase-219`) + CI/test-mode Lobster-style exit leak-verifier harness + `TAG_HEAP_INDIRECT` balance verification.
+2. **Layer 2 (`phase-342`)**: Thread-local non-atomic `Rc` + Nim-ORC/Swift-6 send-boundary isolation + Perceus reuse tokens (FBIP `rc == 1` in-place mutation).
+3. **Layer 3 (`phase-343`)**: Per-thread purple-root trial-deletion cycle collector (eliminating global `CYCLE_REGISTRIES` mutex) + first-class `Weak` references + deterministic drop verifier.
+4. **Layer 4 (`phase-344`)**: Static RC elision & borrow inference (Lobster/Swift style) + scoped per-request/per-frame arenas + explicit unboxed typed collections (`List<Int>`, `List<Float>`, `ByteArray`).

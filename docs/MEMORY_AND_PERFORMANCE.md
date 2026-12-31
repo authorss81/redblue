@@ -6,11 +6,18 @@ This document specifies how Redblue manages memory safety today, evaluates perfo
 
 ---
 
-## 2. Current Memory Safety Architecture
+## 2. Current Memory Safety Architecture (`v0.59.1`)
+
+> **Authoritative Evolution Blueprint:** See [`MEMORY_ARCHITECTURE.md`](MEMORY_ARCHITECTURE.md) (**`MEM-001`** in [`OUT_OF_SCOPE_FINDINGS_LEDGER.md`](OUT_OF_SCOPE_FINDINGS_LEDGER.md)) for the approved **Hybrid 4-Layer Architecture (Nim ORC + Perceus/FBIP + Opt-in Ownership + Scoped Arenas)**.
 
 Redblue is implemented in Rust and guarantees **100% host-level memory safety** (no undefined behaviour, no buffer overruns, no use-after-free, no data races).
 
-### 2.1 Pure Value Semantics (No Aliasing)
+### 2.1 Inline Quiet-NaN-Boxed Values (`phase-219`)
+As of `v0.59.1` (`src/value.rs:1215`), `Value` is an 8-byte quiet-NaN-boxed word (`pub struct Value(u64, PhantomData<Arc<CycleCell>>)`):
+- Scalars (`Number`, `YesNo`, `Nothing`) live **inline** with **zero heap allocations and zero RC traffic**.
+- Heap variants (`Text`, `List`, `Record`, `Object`, `Function`, etc.) still sit behind `Arc<CycleCell>` (targeted for migration to thread-local non-atomic `Rc` + send-boundary isolation + Perceus reuse/FBIP in `MEM-001` Layer 2).
+
+### 2.2 Pure Value Semantics (No Aliasing)
 - **Assignment Copies**: In Redblue, `set a to b` creates a copy rather than an alias. Mutating `a` cannot mutate `b`.
 - **No Raw Pointers**: The language syntax provides no pointer, reference, or address-of operators, making accidental aliasing or pointer corruption structurally impossible.
 
