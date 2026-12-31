@@ -16,13 +16,16 @@
 
 use std::alloc::{self, Layout};
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{fence, AtomicU32, AtomicU8, Ordering as AtomicOrdering};
+use std::sync::atomic::{
+    fence, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering as AtomicOrdering,
+};
 
 /// The type identity recorded for a record's field storage.
 pub const TYPE_RECORD: u16 = 1;
@@ -30,6 +33,106 @@ pub const TYPE_RECORD: u16 = 1;
 pub const TYPE_LIST: u16 = 2;
 /// A type identity for a host allocation that does not name a language type.
 pub const TYPE_HOST: u16 = 0;
+/// The identity recorded for a language heap value (`CycleCell`).
+pub const TYPE_CYCLE: u16 = 3;
+
+/// The low bit of the owner word's high bit marks a promoted (shared) header.
+/// The remaining bits hold the token of the thread that created the allocation
+/// while it is still in local mode.
+const OWNER_SHARED_BIT: u64 = 1 << 63;
+
+/// Set in the strong count while one thread holds an exclusive in-place write
+/// borrow of the payload. The low 31 bits are the reference count.
+const WRITER_BIT: u32 = 1 << 31;
+const COUNT_MASK: u32 = !WRITER_BIT;
+
+/// How many tight spin iterations run before a waiting operation yields the
+/// CPU. Waiting for promotion or an in-place writer is normally nanoseconds,
+/// but a preempted holder must not turn a waiter into an unbounded busy loop.
+const SPIN_YIELD_THRESHOLD: u32 = 64;
+
+thread_local! {
+    static THREAD_TOKEN: u64 = NEXT_THREAD_TOKEN.fetch_add(1, AtomicOrdering::Relaxed);
+    /// Number of reference-count fast-path operations performed on this thread
+    /// while the allocation was still in local mode.
+    static LOCAL_FAST_OPS: Cell<usize> = const { Cell::new(0) };
+}
+
+static NEXT_THREAD_TOKEN: AtomicU64 = AtomicU64::new(1);
+/// Number of shared-mode reference-count read-modify-write operations observed
+/// process-wide. Local-mode count updates do not touch this counter; the local
+/// fast path still performs its promotion-handshake ordering store, which is a
+/// separate cost from a shared-mode count RMW.
+static SHARED_RMW_OPS: AtomicUsize = AtomicUsize::new(0);
+/// Number of local-to-shared promotions performed.
+static PROMOTION_OPS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn current_thread_token() -> u64 {
+    THREAD_TOKEN.with(|token| *token)
+}
+
+/// One tight spin or yield step while waiting for another thread's header
+/// operation to finish.
+#[inline]
+fn spin_wait(spins: &mut u32) {
+    if *spins < SPIN_YIELD_THRESHOLD {
+        *spins += 1;
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
+}
+
+/// Local-mode reference-count operations observed on this thread.
+pub fn local_rc_fast_path_operations() -> usize {
+    LOCAL_FAST_OPS.with(Cell::get)
+}
+
+/// Resets this thread's local fast-path operation counter.
+pub fn reset_local_rc_fast_path_operations() {
+    LOCAL_FAST_OPS.with(|ops| ops.set(0));
+}
+
+/// Shared-mode reference-count atomic read-modify-write operations observed
+/// process-wide.
+///
+/// This counter only records the count updates taken by promoted headers (the
+/// shared branch). The local fast path avoids those shared count RMWs, though
+/// it still performs its promotion-handshake ordering store; see
+/// `RcHeader::enter_local`.
+pub fn shared_rc_atomic_operations() -> usize {
+    SHARED_RMW_OPS.load(AtomicOrdering::Relaxed)
+}
+
+/// Local-to-shared promotions observed process-wide.
+pub fn rc_promotion_operations() -> usize {
+    PROMOTION_OPS.load(AtomicOrdering::Relaxed)
+}
+
+#[inline]
+fn record_local_op() {
+    LOCAL_FAST_OPS.with(|ops| ops.set(ops.get() + 1));
+}
+
+#[inline]
+fn record_shared_op() {
+    let previous = SHARED_RMW_OPS.fetch_add(1, AtomicOrdering::Relaxed);
+    if std::env::var_os("RB_TRACE_SHARED").is_some() {
+        let name = std::thread::current().name().map(|n| n.to_string());
+        eprintln!(
+            "SHARED_OP {} thread={:?} token={}",
+            previous + 1,
+            name,
+            current_thread_token()
+        );
+        if name.as_deref()
+            == Some("edge_local_heap_clone_and_drop_perform_zero_shared_atomic_operations")
+        {
+            eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        }
+    }
+}
 
 /// The intrusive header stored immediately before every shared payload.
 ///
@@ -43,6 +146,29 @@ pub struct RcHeader {
     type_id: u16,
     flags: AtomicU8,
     mark: AtomicU8,
+    /// Set while the owning thread is performing a plain-load/store count
+    /// update in local mode. A promoting thread waits for zero before it
+    /// starts atomic count operations, and a local operation re-checks the
+    /// owner word after raising it so promotion cannot race a count update.
+    local_inflight: AtomicU32,
+    /// The owning thread token while local; the high bit marks promotion to
+    /// shared atomic counting. Packing mode and owner into one word removes one
+    /// load from the local fast path.
+    owner: AtomicU64,
+}
+
+/// Guard that clears the local `inflight` flag on every exit path, including a
+/// panic while a count is being updated. Without it a panicking local
+/// operation would leave the flag set forever and wedge any promoter.
+struct LocalSection<'a> {
+    header: &'a RcHeader,
+}
+
+impl Drop for LocalSection<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.header.local_inflight.store(0, AtomicOrdering::Release);
+    }
 }
 
 impl RcHeader {
@@ -54,12 +180,335 @@ impl RcHeader {
             type_id,
             flags: AtomicU8::new(0),
             mark: AtomicU8::new(0),
+            local_inflight: AtomicU32::new(0),
+            owner: AtomicU64::new(0),
+        }
+    }
+
+    /// Binds a freshly created header to the current thread's local fast path.
+    #[inline]
+    fn bind_current_thread(&self) {
+        self.owner
+            .store(current_thread_token(), AtomicOrdering::Relaxed);
+    }
+
+    /// Promotes a local header to shared atomic counting.
+    ///
+    /// Promotion is idempotent and is performed at explicit Send boundaries
+    /// (channel and parallel transfer) or the first time another thread touches
+    /// the handle. After promotion every count operation is an atomic RMW.
+    ///
+    /// The promotion CAS is `SeqCst`, paired with the local fast path's
+    /// `SeqCst` inflight store and owner re-check, so either the local operation
+    /// observes promotion and falls back to the atomic path or promotion
+    /// observes the inflight flag and waits until the local count update has
+    /// finished. Waiting yields after a short spin so a descheduled holder
+    /// cannot pin a core.
+    #[inline]
+    pub fn promote(&self) {
+        let mut current = self.owner.load(AtomicOrdering::Acquire);
+        while current & OWNER_SHARED_BIT == 0 {
+            match self.owner.compare_exchange_weak(
+                current,
+                current | OWNER_SHARED_BIT,
+                AtomicOrdering::SeqCst,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => {
+                    PROMOTION_OPS.fetch_add(1, AtomicOrdering::Relaxed);
+                    break;
+                }
+                Err(observed) => current = observed,
+            }
+        }
+        let mut spins = 0u32;
+        while self.local_inflight.load(AtomicOrdering::SeqCst) != 0 {
+            spin_wait(&mut spins);
+        }
+    }
+
+    /// Enters the local fast path when this thread owns a still-local header.
+    ///
+    /// The inflight flag is raised before the owner word is re-checked, so a
+    /// concurrent promotion either observes the flag and waits, or wins first
+    /// and makes this operation fall back to the atomic path without touching a
+    /// count. The store and re-check are `SeqCst` to close the store-buffering
+    /// window against the promoter's `SeqCst` CAS on the same owner word; the
+    /// exit store only needs `Release` because it publishes the finished count
+    /// update to the promoter's `SeqCst` load of the inflight flag.
+    #[inline]
+    fn enter_local(&self) -> Option<LocalSection<'_>> {
+        let token = current_thread_token();
+        let state = self.owner.load(AtomicOrdering::Acquire);
+        if state & OWNER_SHARED_BIT != 0 || state != token {
+            return None;
+        }
+        self.local_inflight.store(1, AtomicOrdering::SeqCst);
+        if self.owner.load(AtomicOrdering::SeqCst) & OWNER_SHARED_BIT == 0 {
+            return Some(LocalSection { header: self });
+        }
+        self.local_inflight.store(0, AtomicOrdering::Release);
+        None
+    }
+
+    /// Promotes if needed and waits for an in-place writer to finish.
+    #[inline]
+    fn wait_shared_count(&self) -> u32 {
+        self.promote();
+        let mut spins = 0u32;
+        loop {
+            let raw = self.ref_count.load(AtomicOrdering::Acquire);
+            if raw & WRITER_BIT == 0 {
+                return raw;
+            }
+            spin_wait(&mut spins);
+        }
+    }
+
+    #[inline]
+    fn add_ref(&self) {
+        if let Some(_local) = self.enter_local() {
+            record_local_op();
+            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
+            let next = (raw & COUNT_MASK) + 1;
+            if next > u32::MAX / 2 {
+                std::process::abort();
+            }
+            self.ref_count
+                .store((raw & WRITER_BIT) | next, AtomicOrdering::Relaxed);
+        } else {
+            self.promote();
+            let mut spins = 0u32;
+            loop {
+                let raw = self.ref_count.load(AtomicOrdering::Acquire);
+                if raw & WRITER_BIT != 0 {
+                    spin_wait(&mut spins);
+                    continue;
+                }
+                if raw > u32::MAX / 2 {
+                    std::process::abort();
+                }
+                if self
+                    .ref_count
+                    .compare_exchange_weak(
+                        raw,
+                        raw + 1,
+                        AtomicOrdering::Relaxed,
+                        AtomicOrdering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    record_shared_op();
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Releases one strong reference; returns true when the last owner went.
+    #[inline]
+    fn release_ref(&self) -> bool {
+        if let Some(_local) = self.enter_local() {
+            record_local_op();
+            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
+            let count = raw & COUNT_MASK;
+            let next = count.saturating_sub(1);
+            self.ref_count
+                .store((raw & WRITER_BIT) | next, AtomicOrdering::Release);
+            next == 0
+        } else {
+            self.promote();
+            let mut spins = 0u32;
+            loop {
+                let raw = self.ref_count.load(AtomicOrdering::Acquire);
+                if raw & WRITER_BIT != 0 {
+                    spin_wait(&mut spins);
+                    continue;
+                }
+                let count = raw & COUNT_MASK;
+                let next = count.saturating_sub(1);
+                if self
+                    .ref_count
+                    .compare_exchange_weak(
+                        raw,
+                        next,
+                        AtomicOrdering::Release,
+                        AtomicOrdering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    record_shared_op();
+                    if next == 0 {
+                        fence(AtomicOrdering::Acquire);
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Claims the last strong count for `into_inner`, leaving zero on success.
+    #[inline]
+    fn take_unique(&self) -> bool {
+        if let Some(_local) = self.enter_local() {
+            record_local_op();
+            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
+            let unique = (raw & WRITER_BIT) == 0 && (raw & COUNT_MASK) == 1;
+            if unique {
+                self.ref_count.store(0, AtomicOrdering::Release);
+            }
+            unique
+        } else {
+            self.promote();
+            let mut spins = 0u32;
+            loop {
+                let raw = self.ref_count.load(AtomicOrdering::Acquire);
+                if raw != 1 {
+                    return false;
+                }
+                if self
+                    .ref_count
+                    .compare_exchange(1, 0, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+                    .is_ok()
+                {
+                    record_shared_op();
+                    return true;
+                }
+                spin_wait(&mut spins);
+            }
+        }
+    }
+
+    #[inline]
+    fn add_weak(&self) {
+        if let Some(_local) = self.enter_local() {
+            record_local_op();
+            let next = self.weak_count.load(AtomicOrdering::Relaxed) + 1;
+            if next > u32::MAX / 2 {
+                std::process::abort();
+            }
+            self.weak_count.store(next, AtomicOrdering::Relaxed);
+        } else {
+            self.promote();
+            record_shared_op();
+            self.weak_count.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// Releases one weak reference; returns true when the header should free.
+    #[inline]
+    fn release_weak(&self) -> bool {
+        if let Some(_local) = self.enter_local() {
+            record_local_op();
+            let previous = self.weak_count.load(AtomicOrdering::Relaxed);
+            let next = previous.saturating_sub(1);
+            self.weak_count.store(next, AtomicOrdering::Release);
+            next == 0
+        } else {
+            self.promote();
+            record_shared_op();
+            if self.weak_count.fetch_sub(1, AtomicOrdering::Release) == 1 {
+                fence(AtomicOrdering::Acquire);
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Takes the exclusive in-place write bit when this header has exactly one
+    /// strong owner and no external weak observers are mid-upgrade.
+    #[inline]
+    fn try_lock_exclusive(&self) -> bool {
+        if let Some(_local) = self.enter_local() {
+            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
+            let unique = (raw & WRITER_BIT) == 0 && (raw & COUNT_MASK) == 1;
+            if unique {
+                self.ref_count
+                    .store(1 | WRITER_BIT, AtomicOrdering::Relaxed);
+                record_local_op();
+            }
+            return unique;
+        }
+        self.promote();
+        let raw = self.ref_count.load(AtomicOrdering::Acquire);
+        if raw != 1 {
+            return false;
+        }
+        if self
+            .ref_count
+            .compare_exchange(
+                1,
+                1 | WRITER_BIT,
+                AtomicOrdering::Acquire,
+                AtomicOrdering::Relaxed,
+            )
+            .is_ok()
+        {
+            record_shared_op();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Releases the exclusive write bit taken by [`RcHeader::try_lock_exclusive`].
+    #[inline]
+    fn unlock_exclusive(&self) {
+        if let Some(_local) = self.enter_local() {
+            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
+            if raw & WRITER_BIT != 0 {
+                self.ref_count
+                    .store(raw & COUNT_MASK, AtomicOrdering::Release);
+                record_local_op();
+            }
+            return;
+        }
+        self.promote();
+        let mut spins = 0u32;
+        loop {
+            let raw = self.ref_count.load(AtomicOrdering::Acquire);
+            if raw & WRITER_BIT == 0 {
+                return;
+            }
+            if self
+                .ref_count
+                .compare_exchange(
+                    raw,
+                    raw & COUNT_MASK,
+                    AtomicOrdering::Release,
+                    AtomicOrdering::Relaxed,
+                )
+                .is_ok()
+            {
+                record_shared_op();
+                return;
+            }
+            spin_wait(&mut spins);
         }
     }
 
     /// The number of [`Shared`] handles keeping the payload alive.
     pub fn ref_count(&self) -> u32 {
-        self.ref_count.load(AtomicOrdering::Acquire)
+        if let Some(_local) = self.enter_local() {
+            let raw = self.ref_count.load(AtomicOrdering::Relaxed);
+            raw & COUNT_MASK
+        } else {
+            let raw = self.wait_shared_count();
+            raw & COUNT_MASK
+        }
+    }
+
+    /// The number of weak handles, including the implicit weak owned by the
+    /// strong handles.
+    pub fn weak_ref_count(&self) -> u32 {
+        if let Some(_local) = self.enter_local() {
+            self.weak_count.load(AtomicOrdering::Relaxed)
+        } else {
+            self.promote();
+            self.weak_count.load(AtomicOrdering::Acquire)
+        }
     }
 
     /// Whether exactly one [`Shared`] handle owns the payload.
@@ -183,6 +632,7 @@ impl<T> Shared<T> {
         // initialised first, then the payload at the computed offset.
         unsafe {
             header.write(RcHeader::new(type_id));
+            (*header).bind_current_thread();
             let pointer = raw.add(offset) as *mut T;
             pointer.write(value);
             Self {
@@ -214,10 +664,15 @@ impl<T> Shared<T> {
         self.header().is_unique()
     }
 
+    /// Promotes this allocation's header to shared atomic counting.
+    pub fn promote(&self) {
+        self.header().promote();
+    }
+
     /// A mutable borrow, if this is the only owner and no external weak exists.
     pub fn try_get_mut(this: &mut Self) -> Result<&mut T, SharedBorrowError> {
         let header = this.header();
-        if header.ref_count() == 1 && header.weak_count.load(AtomicOrdering::Acquire) == 1 {
+        if header.ref_count() == 1 && header.weak_ref_count() == 1 {
             // SAFETY: one strong handle and only its implicit weak handle, so
             // no other reference can observe the payload while this borrow
             // lives.
@@ -241,8 +696,7 @@ impl<T> Shared<T> {
         // strong handle is not enough to hand out `&mut T`: an external weak
         // must force the copy just as `Arc::make_mut` documents.
         let header = this.header();
-        let borrowable =
-            header.ref_count() == 1 && header.weak_count.load(AtomicOrdering::Acquire) == 1;
+        let borrowable = header.ref_count() == 1 && header.weak_ref_count() == 1;
         if !borrowable {
             *this = Self::new_typed((**this).clone(), this.header().type_id());
         }
@@ -257,7 +711,7 @@ impl<T> Shared<T> {
         // SAFETY: `header` is valid for as long as `this` lives, and the weak
         // count keeps it valid after the payload is dropped.
         unsafe {
-            (*header).weak_count.fetch_add(1, AtomicOrdering::Relaxed);
+            (*header).add_weak();
         }
         SharedWeak {
             header: unsafe { NonNull::new_unchecked(header) },
@@ -285,17 +739,13 @@ impl<T> Shared<T> {
         // SAFETY: the header belongs to this allocation and stays valid until
         // the last weak handle is released below.
         unsafe {
-            if (*header)
-                .ref_count
-                .compare_exchange(1, 0, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
-                .is_err()
-            {
+            if !(*header).take_unique() {
                 return Err(this);
             }
             let value = std::ptr::read(this.pointer.as_ptr());
             // The payload has moved out; release the implicit weak handle the
             // strong owner held. If no weak handle remains, free the header.
-            if (*header).weak_count.fetch_sub(1, AtomicOrdering::Release) == 1 {
+            if (*header).release_weak() {
                 let (layout, _) = allocation_layout::<T>();
                 alloc::dealloc(header as *mut u8, layout);
             }
@@ -311,10 +761,7 @@ impl<T> Clone for Shared<T> {
         // SAFETY: `header` is valid while this handle is alive. Overflow is
         // refused the same way `Arc` refuses it.
         unsafe {
-            let previous = (*header).ref_count.fetch_add(1, AtomicOrdering::Relaxed);
-            if previous > u32::MAX / 2 {
-                std::process::abort();
-            }
+            (*header).add_ref();
         }
         Self {
             pointer: self.pointer,
@@ -328,12 +775,11 @@ impl<T> Drop for Shared<T> {
         let header = header_of(self.pointer.as_ptr());
         // SAFETY: the header is valid and owned by the last strong handle.
         unsafe {
-            if (*header).ref_count.fetch_sub(1, AtomicOrdering::Release) == 1 {
-                fence(AtomicOrdering::Acquire);
+            if (*header).release_ref() {
                 std::ptr::drop_in_place(self.pointer.as_ptr());
                 // Release the implicit weak handle the strong owner held. If no
                 // external weak remains, this frees the whole allocation.
-                if (*header).weak_count.fetch_sub(1, AtomicOrdering::Release) == 1 {
+                if (*header).release_weak() {
                     let (layout, _) = allocation_layout::<T>();
                     alloc::dealloc(header as *mut u8, layout);
                 }
@@ -415,8 +861,46 @@ impl<T> SharedWeak<T> {
     /// The live owning handle, or `None` once the last owner has dropped.
     pub fn upgrade(&self) -> Option<Shared<T>> {
         let header = self.header.as_ptr();
-        let mut count = unsafe { (*header).ref_count.load(AtomicOrdering::Acquire) };
+        // SAFETY: the weak handle keeps the header alive.
+        let mut spins = 0u32;
         loop {
+            if let Some(_local) = unsafe { (*header).enter_local() } {
+                let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Relaxed) };
+                if raw & WRITER_BIT != 0 {
+                    spin_wait(&mut spins);
+                    continue;
+                }
+                let count = raw & COUNT_MASK;
+                if count == 0 {
+                    return None;
+                }
+                if count > u32::MAX / 2 {
+                    std::process::abort();
+                }
+                record_local_op();
+                unsafe {
+                    (*header)
+                        .ref_count
+                        .store(count + 1, AtomicOrdering::Relaxed);
+                    return Some(Shared {
+                        pointer: NonNull::new_unchecked(value_of::<T>(header)),
+                        _owns: PhantomData,
+                    });
+                }
+            }
+            break;
+        }
+        unsafe {
+            (*header).promote();
+        }
+        spins = 0;
+        loop {
+            let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Acquire) };
+            if raw & WRITER_BIT != 0 {
+                spin_wait(&mut spins);
+                continue;
+            }
+            let count = raw & COUNT_MASK;
             if count == 0 {
                 return None;
             }
@@ -425,19 +909,20 @@ impl<T> SharedWeak<T> {
             }
             match unsafe {
                 (*header).ref_count.compare_exchange_weak(
-                    count,
-                    count + 1,
+                    raw,
+                    raw + 1,
                     AtomicOrdering::Acquire,
                     AtomicOrdering::Acquire,
                 )
             } {
                 Ok(_) => {
+                    record_shared_op();
                     return Some(Shared {
                         pointer: unsafe { NonNull::new_unchecked(value_of::<T>(header)) },
                         _owns: PhantomData,
                     });
                 }
-                Err(observed) => count = observed,
+                Err(_) => continue,
             }
         }
     }
@@ -464,9 +949,7 @@ impl<T> Clone for SharedWeak<T> {
     fn clone(&self) -> Self {
         // SAFETY: the header is valid while this weak handle exists.
         unsafe {
-            (*self.header.as_ptr())
-                .weak_count
-                .fetch_add(1, AtomicOrdering::Relaxed);
+            (*self.header.as_ptr()).add_weak();
         }
         Self {
             header: self.header,
@@ -480,11 +963,366 @@ impl<T> Drop for SharedWeak<T> {
         // SAFETY: this handle holds one weak count. Reaching zero proves the
         // strong count already reached zero, so the payload was dropped.
         unsafe {
-            if (*self.header.as_ptr())
-                .weak_count
-                .fetch_sub(1, AtomicOrdering::Release)
-                == 1
-            {
+            if (*self.header.as_ptr()).release_weak() {
+                let (layout, _) = allocation_layout::<T>();
+                alloc::dealloc(self.header.as_ptr() as *mut u8, layout);
+            }
+        }
+    }
+}
+
+/// A thread-local friendly owning handle with an intrusive reference header.
+///
+/// This is the reference-counted handle used by `Value`'s heap nodes. An
+/// allocation starts in local mode: clone, drop and uniqueness queries update
+/// its counts with plain loads and stores instead of atomic read-modify-write
+/// instructions. When the value crosses a Send boundary (`channel` or
+/// `parallel`) the graph is promoted explicitly, and any handle touched from a
+/// different thread promotes itself before touching the counts.
+pub struct HeapRc<T> {
+    pointer: NonNull<T>,
+    _owns: PhantomData<RcHeader>,
+}
+
+// SAFETY: promotion makes counts atomic before another thread observes them;
+// the payload is Send + Sync, matching the `Sync` contract of the header.
+unsafe impl<T: Send + Sync> Send for HeapRc<T> {}
+unsafe impl<T: Send + Sync> Sync for HeapRc<T> {}
+
+impl<T> HeapRc<T> {
+    /// A new allocation with [`TYPE_HOST`] identity.
+    pub fn new(value: T) -> Self {
+        Self::new_typed(value, TYPE_HOST)
+    }
+
+    /// A new allocation with an explicit container type identity.
+    pub fn new_typed(value: T, type_id: u16) -> Self {
+        let (layout, offset) = allocation_layout::<T>();
+        // SAFETY: `layout` has non-zero size because the header is non-zero.
+        let raw = unsafe { alloc::alloc(layout) };
+        if raw.is_null() {
+            alloc::handle_alloc_error(layout);
+        }
+        let header = raw as *mut RcHeader;
+        // SAFETY: `raw` is a fresh allocation of the right layout. The header is
+        // initialised first, then the payload at the computed offset.
+        unsafe {
+            header.write(RcHeader::new(type_id));
+            (*header).bind_current_thread();
+            let pointer = raw.add(offset) as *mut T;
+            pointer.write(value);
+            Self {
+                pointer: NonNull::new_unchecked(pointer),
+                _owns: PhantomData,
+            }
+        }
+    }
+
+    /// The header immediately before this payload.
+    pub fn header(&self) -> &RcHeader {
+        // SAFETY: every `HeapRc` was built by `new_typed`, which placed a
+        // header before the payload, and the header outlives the payload.
+        unsafe { &*header_of(self.pointer.as_ptr()) }
+    }
+
+    /// The payload address, as a raw pointer.
+    pub fn as_ptr(this: &Self) -> *const T {
+        this.pointer.as_ptr()
+    }
+
+    /// Consumes the handle without releasing it, returning its raw pointer.
+    ///
+    /// Reconstruct the handle with [`HeapRc::from_raw`].
+    pub fn into_raw(this: Self) -> *const T {
+        let pointer = this.pointer.as_ptr();
+        std::mem::forget(this);
+        pointer
+    }
+
+    /// Reconstructs a handle from a raw pointer produced by
+    /// [`HeapRc::into_raw`].
+    ///
+    /// # Safety
+    ///
+    /// The pointer must come from one live `HeapRc` handle that has not already
+    /// been reconstructed, and the ownership is transferred to the result.
+    pub unsafe fn from_raw(pointer: *const T) -> Self {
+        Self {
+            pointer: NonNull::new_unchecked(pointer as *mut T),
+            _owns: PhantomData,
+        }
+    }
+
+    /// Adds one strong count without constructing a handle first.
+    ///
+    /// # Safety
+    ///
+    /// The pointer must refer to a live allocation whose strong count is at
+    /// least one and which was created by [`HeapRc::into_raw`] or retained via
+    /// [`std::mem::ManuallyDrop`].
+    pub unsafe fn increment_strong_count(pointer: *const T) {
+        let header = header_of(pointer);
+        (*header).add_ref();
+    }
+
+    /// The number of owning handles to this allocation.
+    pub fn strong_count(&self) -> usize {
+        self.header().ref_count() as usize
+    }
+
+    /// Whether this is the only owning handle to the allocation.
+    pub fn is_unique(&self) -> bool {
+        self.header().is_unique()
+    }
+
+    /// Promotes the underlying allocation to shared atomic counting.
+    pub fn promote(&self) {
+        self.header().promote();
+    }
+
+    /// Takes an exclusive in-place write lock when this is the only strong
+    /// handle. The caller must call [`HeapRc::unlock_exclusive`] after the
+    /// payload mutation completes.
+    pub fn try_lock_exclusive(&self) -> bool {
+        self.header().try_lock_exclusive()
+    }
+
+    /// Releases an exclusive write lock taken by
+    /// [`HeapRc::try_lock_exclusive`].
+    pub fn unlock_exclusive(&self) {
+        self.header().unlock_exclusive();
+    }
+
+    /// A non-owning handle that can later observe whether the payload is live.
+    pub fn downgrade(this: &Self) -> HeapWeak<T> {
+        let header = header_of(this.pointer.as_ptr());
+        // SAFETY: `header` is valid for as long as `this` lives, and the weak
+        // count keeps it valid after the payload is dropped. A weak handle may
+        // later be used from another thread; its first operation promotes the
+        // header through the synchronized local-inflight handshake.
+        unsafe {
+            (*header).add_weak();
+        }
+        HeapWeak {
+            header: unsafe { NonNull::new_unchecked(header) },
+            _marker: PhantomData,
+        }
+    }
+
+    /// Whether two handles name the same allocation.
+    pub fn ptr_eq(left: &Self, right: &Self) -> bool {
+        std::ptr::eq(left.pointer.as_ptr(), right.pointer.as_ptr())
+    }
+
+    /// Moves the payload out when this is the only owning handle.
+    pub fn into_inner(this: Self) -> std::result::Result<T, Self> {
+        let header = header_of(this.pointer.as_ptr());
+        // SAFETY: the header belongs to this allocation and stays valid until
+        // the last weak handle is released below.
+        unsafe {
+            if !(*header).take_unique() {
+                return Err(this);
+            }
+            let value = std::ptr::read(this.pointer.as_ptr());
+            if (*header).release_weak() {
+                let (layout, _) = allocation_layout::<T>();
+                alloc::dealloc(header as *mut u8, layout);
+            }
+            std::mem::forget(this);
+            Ok(value)
+        }
+    }
+
+    /// Alias of [`HeapRc::into_inner`] matching `Arc::try_unwrap`.
+    pub fn try_unwrap(this: Self) -> std::result::Result<T, Self> {
+        Self::into_inner(this)
+    }
+}
+
+impl<T> Clone for HeapRc<T> {
+    fn clone(&self) -> Self {
+        let header = header_of(self.pointer.as_ptr());
+        // SAFETY: `header` is valid while this handle is alive.
+        unsafe {
+            (*header).add_ref();
+        }
+        Self {
+            pointer: self.pointer,
+            _owns: PhantomData,
+        }
+    }
+}
+
+impl<T> Drop for HeapRc<T> {
+    fn drop(&mut self) {
+        let header = header_of(self.pointer.as_ptr());
+        // SAFETY: the header is valid and owned by this handle.
+        unsafe {
+            if (*header).release_ref() {
+                std::ptr::drop_in_place(self.pointer.as_ptr());
+                if (*header).release_weak() {
+                    let (layout, _) = allocation_layout::<T>();
+                    alloc::dealloc(header as *mut u8, layout);
+                }
+            }
+        }
+    }
+}
+
+impl<T> Deref for HeapRc<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: the strong handle guarantees the payload is live.
+        unsafe { &*self.pointer.as_ptr() }
+    }
+}
+
+impl<T> AsRef<T> for HeapRc<T> {
+    fn as_ref(&self) -> &T {
+        self
+    }
+}
+
+impl<T> fmt::Debug for HeapRc<T>
+where
+    T: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&**self, f)
+    }
+}
+
+/// A non-owning handle corresponding to [`HeapRc`].
+pub struct HeapWeak<T> {
+    header: NonNull<RcHeader>,
+    _marker: PhantomData<T>,
+}
+
+// SAFETY: the only shared state is the atomic header after promotion.
+unsafe impl<T: Send + Sync> Send for HeapWeak<T> {}
+unsafe impl<T: Send + Sync> Sync for HeapWeak<T> {}
+
+impl<T> HeapWeak<T> {
+    /// The live owning handle, or `None` once the last owner has dropped.
+    pub fn upgrade(&self) -> Option<HeapRc<T>> {
+        let header = self.header.as_ptr();
+        // SAFETY: the weak handle keeps the header alive.
+        let mut spins = 0u32;
+        loop {
+            if let Some(_local) = unsafe { (*header).enter_local() } {
+                let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Relaxed) };
+                if raw & WRITER_BIT != 0 {
+                    spin_wait(&mut spins);
+                    continue;
+                }
+                let count = raw & COUNT_MASK;
+                if count == 0 {
+                    return None;
+                }
+                if count > u32::MAX / 2 {
+                    std::process::abort();
+                }
+                record_local_op();
+                unsafe {
+                    (*header)
+                        .ref_count
+                        .store(count + 1, AtomicOrdering::Relaxed);
+                    return Some(HeapRc {
+                        pointer: NonNull::new_unchecked(value_of::<T>(header)),
+                        _owns: PhantomData,
+                    });
+                }
+            }
+            break;
+        }
+        unsafe {
+            (*header).promote();
+        }
+        spins = 0;
+        loop {
+            let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Acquire) };
+            if raw & WRITER_BIT != 0 {
+                spin_wait(&mut spins);
+                continue;
+            }
+            let count = raw & COUNT_MASK;
+            if count == 0 {
+                return None;
+            }
+            if count > u32::MAX / 2 {
+                std::process::abort();
+            }
+            match unsafe {
+                (*header).ref_count.compare_exchange_weak(
+                    raw,
+                    raw + 1,
+                    AtomicOrdering::Acquire,
+                    AtomicOrdering::Acquire,
+                )
+            } {
+                Ok(_) => {
+                    record_shared_op();
+                    return Some(HeapRc {
+                        pointer: unsafe { NonNull::new_unchecked(value_of::<T>(header)) },
+                        _owns: PhantomData,
+                    });
+                }
+                Err(_) => continue,
+            }
+        }
+    }
+
+    /// The number of owning handles, without upgrading.
+    pub fn strong_count(&self) -> usize {
+        // SAFETY: the weak count keeps the header allocation alive.
+        unsafe { (*self.header.as_ptr()).ref_count() as usize }
+    }
+
+    /// The payload address, without upgrading.
+    pub fn as_ptr(&self) -> *const T {
+        value_of::<T>(self.header.as_ptr())
+    }
+
+    /// The type identity of the allocation.
+    pub fn type_id(&self) -> u16 {
+        // SAFETY: the header outlives every weak handle.
+        unsafe { (*self.header.as_ptr()).type_id() }
+    }
+
+    /// Promotes the underlying allocation to shared atomic counting.
+    pub fn promote(&self) {
+        // SAFETY: the header outlives every weak handle.
+        unsafe { (*self.header.as_ptr()).promote() }
+    }
+}
+
+impl<T> fmt::Debug for HeapWeak<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeapWeak")
+            .field("pointer", &self.header)
+            .finish()
+    }
+}
+
+impl<T> Clone for HeapWeak<T> {
+    fn clone(&self) -> Self {
+        // SAFETY: the header is valid while this weak handle exists.
+        unsafe {
+            (*self.header.as_ptr()).add_weak();
+        }
+        Self {
+            header: self.header,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<T> Drop for HeapWeak<T> {
+    fn drop(&mut self) {
+        // SAFETY: this handle holds one weak count.
+        unsafe {
+            if (*self.header.as_ptr()).release_weak() {
                 let (layout, _) = allocation_layout::<T>();
                 alloc::dealloc(self.header.as_ptr() as *mut u8, layout);
             }
@@ -532,6 +1370,49 @@ mod tests {
             "the old allocation is no longer strongly owned"
         );
         drop(weak);
+    }
+
+    #[test]
+    fn edge_local_section_unwind_clears_inflight_flag() {
+        let shared = Shared::new_typed(vec![1_u8, 2, 3], TYPE_LIST);
+        let header = shared.header();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _local = header
+                .enter_local()
+                .expect("the creating thread enters its own local section");
+            panic!("simulated panic inside a local count update");
+        }))
+        .is_err();
+        assert!(panicked, "the simulated local operation should unwind");
+        assert_eq!(
+            header.local_inflight.load(AtomicOrdering::SeqCst),
+            0,
+            "an unwinding local section must release the inflight flag"
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                header.promote();
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("promotion must not block on a stale inflight flag");
+        });
+        assert_eq!(shared.strong_count(), 1);
+    }
+
+    #[test]
+    fn edge_local_weak_release_saturates_instead_of_panicking() {
+        let header = RcHeader::new(TYPE_HOST);
+        header.bind_current_thread();
+        assert!(header.release_weak(), "the initial implicit weak releases");
+        assert!(
+            header.release_weak(),
+            "an extra release saturates at zero instead of underflowing"
+        );
+        assert_eq!(header.weak_ref_count(), 0);
     }
 
     #[test]

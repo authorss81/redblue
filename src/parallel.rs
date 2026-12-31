@@ -585,6 +585,9 @@ impl ChunkOutputGate {
 
 /// Reads the child functions of a `parallel.run` call.
 pub(crate) fn parse_tasks(args: &[Value]) -> Result<Vec<FunctionValue>, ParallelFailure> {
+    for value in args {
+        value.promote_for_send();
+    }
     let values: Vec<&Value> = if args.len() == 1 {
         match args[0].kind_ref() {
             Some(ValueKind::List(items)) => items.iter().collect(),
@@ -653,6 +656,11 @@ pub(crate) fn parse_collection_call(
             if method == "reduce" { "2 or 3" } else { "2" },
             args.len()
         )));
+    }
+    // Parallel collection is a Send boundary: promote every input value graph
+    // before it is cloned into worker chunks.
+    for value in args {
+        value.promote_for_send();
     }
     let items = match args[0].kind() {
         ValueKind::List(list) => list.iter().cloned().collect(),

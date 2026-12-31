@@ -619,10 +619,14 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
             _ => {}
         }
     }
-    if matches!(op, BinaryOp::Add) {
-        if let (Some(a), Some(b)) = (left.as_text(), right.as_text()) {
-            return Ok(Value::Text(crate::value::SmallString::concat(a, b)));
+    if matches!(op, BinaryOp::Add) && left.as_text().is_some() && right.as_text().is_some() {
+        let mut left = left;
+        if left.try_concat_text(&right) {
+            return Ok(left);
         }
+        let a = left.as_text().expect("checked text above");
+        let b = right.as_text().expect("checked text above");
+        return Ok(Value::Text(crate::value::SmallString::concat(a, b)));
     }
     match op {
         BinaryOp::Add => match ((left).into_kind(), (right).into_kind()) {
