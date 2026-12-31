@@ -220,6 +220,174 @@ int main(void) {
 }
 """,
     },
+    {
+        "name": "awfy_mandelbrot",
+        "expected": "3963",
+        "native": "auto",
+        "rbl": """set size to 100
+set total to 0
+set y to 0
+while y < size
+    set x to 0
+    while x < size
+        set cr to (2.0 * x / size) - 1.5
+        set ci to (2.0 * y / size) - 1.0
+        set zr to 0.0
+        set zi to 0.0
+        set i to 0
+        set escaped to 0
+        while i < 50
+            set zr2 to zr * zr
+            set zi2 to zi * zi
+            if zr2 + zi2 > 4.0 then
+                set escaped to 1
+                break
+            end
+            set zi to 2.0 * zr * zi + ci
+            set zr to zr2 - zi2 + cr
+            set i to i + 1
+        end
+        if escaped == 0 then
+            set total to total + 1
+        end
+        set x to x + 1
+    end
+    set y to y + 1
+end
+say total
+""",
+        "rs": """use std::hint::black_box;
+fn main() {
+    let size = black_box(100i64);
+    let mut total: i64 = 0;
+    let mut y: i64 = 0;
+    while y < size {
+        let mut x: i64 = 0;
+        while x < size {
+            let cr = (2.0 * (x as f64) / (size as f64)) - 1.5;
+            let ci = (2.0 * (y as f64) / (size as f64)) - 1.0;
+            let mut zr = 0.0f64;
+            let mut zi = 0.0f64;
+            let mut i: i64 = 0;
+            let mut escaped: i64 = 0;
+            while i < 50 {
+                let zr2 = zr * zr;
+                let zi2 = zi * zi;
+                if zr2 + zi2 > 4.0 {
+                    escaped = 1;
+                    break;
+                }
+                zi = 2.0 * zr * zi + ci;
+                zr = zr2 - zi2 + cr;
+                i += 1;
+            }
+            if escaped == 0 {
+                total += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    println!("{}", total);
+}
+""",
+        "c": """#include <stdio.h>
+int main(void) {
+    volatile long long size = 100;
+    long long total = 0;
+    for (long long y = 0; y < size; y++) {
+        for (long long x = 0; x < size; x++) {
+            double cr = (2.0 * (double)x / (double)size) - 1.5;
+            double ci = (2.0 * (double)y / (double)size) - 1.0;
+            double zr = 0.0, zi = 0.0;
+            int escaped = 0;
+            for (int i = 0; i < 50; i++) {
+                double zr2 = zr * zr;
+                double zi2 = zi * zi;
+                if (zr2 + zi2 > 4.0) {
+                    escaped = 1;
+                    break;
+                }
+                zi = 2.0 * zr * zi + ci;
+                zr = zr2 - zi2 + cr;
+            }
+            if (!escaped) total++;
+        }
+    }
+    printf("%lld\\n", total);
+    return 0;
+}
+""",
+    },
+    {
+        "name": "kostya_matmul",
+        "expected": "-2874482688",
+        "native": "auto",
+        "rbl": """set n to 32
+set total to 0
+set i to 0
+while i < n
+    set j to 0
+    while j < n
+        set acc to 0
+        set k to 0
+        while k < n
+            set a to (i - k) * (i + k)
+            set b to (k - j) * (k + j)
+            set acc to acc + a * b
+            set k to k + 1
+        end
+        set total to total + acc
+        set j to j + 1
+    end
+    set i to i + 1
+end
+say total
+""",
+        "rs": """use std::hint::black_box;
+fn main() {
+    let n = black_box(32i64);
+    let mut total: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let mut j: i64 = 0;
+        while j < n {
+            let mut acc: i64 = 0;
+            let mut k: i64 = 0;
+            while k < n {
+                let a = (i - k) * (i + k);
+                let b = (k - j) * (k + j);
+                acc += a * b;
+                k += 1;
+            }
+            total += acc;
+            j += 1;
+        }
+        i += 1;
+    }
+    println!("{}", total);
+}
+""",
+        "c": """#include <stdio.h>
+int main(void) {
+    volatile long long n = 32;
+    long long total = 0;
+    for (long long i = 0; i < n; i++) {
+        for (long long j = 0; j < n; j++) {
+            long long acc = 0;
+            for (long long k = 0; k < n; k++) {
+                long long a = (i - k) * (i + k);
+                long long b = (k - j) * (k + j);
+                acc += a * b;
+            }
+            total += acc;
+        }
+    }
+    printf("%lld\\n", total);
+    return 0;
+}
+""",
+    },
 ]
 
 
@@ -344,15 +512,23 @@ def main() -> int:
                     f"{args.rb} build --native exited {build.returncode}: {build.stderr.strip()}"
                 )
             build_text = build.stdout + build.stderr
-            wanted_codegen = (
-                "Codegen: aot-native"
-                if bm["native"] == "aot"
-                else "Codegen: bytecode-fallback"
-            )
-            if wanted_codegen not in build_text:
-                gate_failures.append(
-                    f"{name}: build did not report {wanted_codegen!r}:\n{build_text.strip()}"
+            if bm["native"] == "auto":
+                codegen_kind = (
+                    "aot-native"
+                    if "Codegen: aot-native" in build_text
+                    else ("bytecode-fallback" if "Codegen: bytecode-fallback" in build_text else "unknown")
                 )
+            else:
+                wanted_codegen = (
+                    "Codegen: aot-native"
+                    if bm["native"] == "aot"
+                    else "Codegen: bytecode-fallback"
+                )
+                codegen_kind = "aot-native" if bm["native"] == "aot" else "bytecode-fallback"
+                if wanted_codegen not in build_text:
+                    gate_failures.append(
+                        f"{name}: build did not report {wanted_codegen!r}:\n{build_text.strip()}"
+                    )
 
             rb_med, rb_all = measure([args.rb, "run", str(rbl_path)], expected, args.runs)
             interp_med, interp_all = measure(
@@ -443,6 +619,7 @@ def main() -> int:
                 {
                     "name": name,
                     "expected": expected,
+                    "codegen": codegen_kind,
                     "rb_median_s": round(rb_med, 4),
                     "interp_median_s": round(interp_med, 4),
                     "aot_median_s": round(aot_med, 4),
