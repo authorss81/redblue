@@ -465,6 +465,10 @@ impl ChannelState {
         wait: Option<&WaitControl<'_>>,
         program: Option<&ChannelProgram>,
     ) -> Result<(), ChannelFailure> {
+        // The channel is a Send boundary: promote the entire value graph to
+        // shared atomic counting before another thread can observe it. This is
+        // a no-op for an already-promoted graph.
+        value.promote_for_send();
         let payload_bytes = value_bytes(&value);
         if payload_bytes > MAX_CHANNEL_BUFFER_BYTES {
             return Err(limit(format!(
