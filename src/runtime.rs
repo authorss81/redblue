@@ -43,21 +43,18 @@ use crate::value::{CapturedScope, Fields, Shared, Value, ValueKind, ValueKindOpt
 /// as fields of the enum's record, so `Option.None` and `Option.None()` name
 /// the same value; every variant is a method on the enum type, so
 /// `Option.Some(5)` constructs one.
-pub(crate) fn enum_object_body(variants: &[EnumVariant]) -> Vec<Stmt> {
-    fn variant_record(variant: &EnumVariant, params: &[String]) -> Expr {
+pub(crate) fn enum_object_body(variants: &[EnumVariant], span: Span) -> Vec<Stmt> {
+    fn variant_record(variant: &EnumVariant, params: &[String], span: Span) -> Expr {
         let mut fields = vec![("variant".to_string(), Expr::Text(variant.name.clone()))];
         if params.len() == 1 {
-            fields.push((
-                "value".to_string(),
-                Expr::Variable(params[0].clone(), Span::unknown()),
-            ));
+            fields.push(("value".to_string(), Expr::Variable(params[0].clone(), span)));
         } else if params.len() > 1 {
             fields.push((
                 "values".to_string(),
                 Expr::List(
                     params
                         .iter()
-                        .map(|param| Expr::Variable(param.clone(), Span::unknown()))
+                        .map(|param| Expr::Variable(param.clone(), span))
                         .collect(),
                 ),
             ));
@@ -70,10 +67,10 @@ pub(crate) fn enum_object_body(variants: &[EnumVariant]) -> Vec<Stmt> {
         let params: Vec<String> = (0..variant.payload.len())
             .map(|index| format!("value_{}", index + 1))
             .collect();
-        let record = variant_record(variant, &params);
+        let record = variant_record(variant, &params, span);
         if variant.payload.is_empty() {
             body.push(Stmt {
-                span: Span::unknown(),
+                span,
                 statement: Statement::Has {
                     name: variant.name.clone(),
                     default: Some(record.clone()),
@@ -81,13 +78,13 @@ pub(crate) fn enum_object_body(variants: &[EnumVariant]) -> Vec<Stmt> {
             });
         }
         body.push(Stmt {
-            span: Span::unknown(),
+            span,
             statement: Statement::Method {
                 name: variant.name.clone(),
                 type_params: Vec::new(),
                 params,
                 body: vec![Stmt {
-                    span: Span::unknown(),
+                    span,
                     statement: Statement::Return(Some(record)),
                 }],
                 cache: None,
@@ -8067,6 +8064,75 @@ pub(crate) fn json_stringify(value: &Value) -> std::result::Result<String, Strin
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn edge_enum_lowering_threads_declaration_span_into_generated_nodes() {
+        let span = Span::new(7, 3);
+        let variants = vec![
+            EnumVariant {
+                name: "Some".to_string(),
+                payload: vec![crate::parser::TypeExpr::Number],
+            },
+            EnumVariant {
+                name: "Pair".to_string(),
+                payload: vec![
+                    crate::parser::TypeExpr::Number,
+                    crate::parser::TypeExpr::Text,
+                ],
+            },
+            EnumVariant {
+                name: "None".to_string(),
+                payload: Vec::new(),
+            },
+        ];
+        let body = enum_object_body(&variants, span);
+        assert_eq!(body.len(), 4, "one method per variant plus one unit field");
+        for stmt in &body {
+            assert_eq!(
+                stmt.span, span,
+                "every lowered statement must carry the enum declaration span"
+            );
+            match &stmt.statement {
+                Statement::Has {
+                    default: Some(Expr::Record(fields)),
+                    ..
+                } => {
+                    for (_, value) in fields {
+                        assert_record_variables_have_span(value, span);
+                    }
+                }
+                Statement::Method {
+                    body: method_body, ..
+                } => {
+                    let [return_stmt] = method_body.as_slice() else {
+                        panic!("each lowered variant method must have exactly one return");
+                    };
+                    assert_eq!(return_stmt.span, span);
+                    let Statement::Return(Some(Expr::Record(fields))) = &return_stmt.statement
+                    else {
+                        panic!("each lowered variant method must return its variant record");
+                    };
+                    for (_, value) in fields {
+                        assert_record_variables_have_span(value, span);
+                    }
+                }
+                other => panic!("unexpected lowered enum statement: {other:?}"),
+            }
+        }
+    }
+
+    fn assert_record_variables_have_span(expr: &Expr, span: Span) {
+        match expr {
+            Expr::Variable(_, variable_span) => assert_eq!(*variable_span, span),
+            Expr::List(items) => {
+                for item in items {
+                    assert_record_variables_have_span(item, span);
+                }
+            }
+            Expr::Text(_) => {}
+            other => panic!("unexpected lower enum record value: {other:?}"),
+        }
+    }
 
     /// JSON has no literal for a number that is not finite. A host program
     /// embedding Redblue can still build one through the public `Value`, so the

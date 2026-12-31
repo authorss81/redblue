@@ -518,6 +518,178 @@ say plain<number>(1)
 }
 
 #[test]
+fn edge_explicit_method_type_args_on_unresolved_receiver_are_rejected() {
+    for call in [
+        "say b.convert<number, text>(\"ok\")",
+        "say b.convert<text>(\"ok\")",
+    ] {
+        let source = format!(
+            "\
+object Box<T>
+    has value : T
+    to can convert<U>(other : U) : U
+        give back other
+    end
+end
+set b to Box<number>.create(1)
+{call}
+"
+        );
+        let (message, span) = analyzer_failure(&source);
+        assert!(
+            message.contains("explicit type arguments"),
+            "diagnostic must explain that explicit method type arguments need a static receiver: {message}"
+        );
+        assert!(
+            message.contains("convert"),
+            "diagnostic must name the method: {message}"
+        );
+        assert!(
+            message.contains("declaring type"),
+            "diagnostic must name the actual restriction instead of claiming the type is unknown: {message}"
+        );
+        assert!(span.is_known(), "diagnostic must carry a source span");
+        assert_eq!(span.line, 8, "span should point at the call line: {span}");
+    }
+}
+
+#[test]
+fn edge_generic_value_argument_arity_is_checked_on_every_path() {
+    let cases: [(&str, &str, usize, usize); 12] = [
+        (
+            "to identity<T>(x : T) : T\n    give back x\nend\nsay identity<number>()\n",
+            "identity",
+            1,
+            0,
+        ),
+        (
+            "to identity<T>(x : T) : T\n    give back x\nend\nsay identity<number>(1, 2)\n",
+            "identity",
+            1,
+            2,
+        ),
+        (
+            "object Mapper\n    to can keep<U>(value : U) : U\n        give back value\n    end\nend\nsay Mapper.keep<number>()\n",
+            "keep",
+            1,
+            0,
+        ),
+        (
+            "object Mapper\n    to can keep<U>(value : U) : U\n        give back value\n    end\nend\nsay Mapper.keep<number>(1, 2)\n",
+            "keep",
+            1,
+            2,
+        ),
+        (
+            "object Box<T>\n    has value : T\n    to can create(seed : T) : T\n        set this.value to seed\n        give back this\n    end\nend\nset box to Box<number>.create()\n",
+            "create",
+            1,
+            0,
+        ),
+        (
+            "object Box<T>\n    has value : T\n    to can create(seed : T) : T\n        set this.value to seed\n        give back this\n    end\nend\nset box to Box<number>.create(1, 2)\n",
+            "create",
+            1,
+            2,
+        ),
+        (
+            "enum Option<T>\n    Some of T\n    None\nend\nset some to Option<number>.Some()\n",
+            "Some",
+            1,
+            0,
+        ),
+        (
+            "enum Option<T>\n    Some of T\n    None\nend\nset some to Option<number>.Some(1, 2)\n",
+            "Some",
+            1,
+            2,
+        ),
+        (
+            "to identity<T>(x : T) : T\n    give back x\nend\nsay identity()\n",
+            "identity",
+            1,
+            0,
+        ),
+        (
+            "to identity<T>(x : T) : T\n    give back x\nend\nsay identity(1, 2)\n",
+            "identity",
+            1,
+            2,
+        ),
+        (
+            "object Mapper\n    to can keep<U>(value : U) : U\n        give back value\n    end\nend\nsay Mapper.keep()\n",
+            "keep",
+            1,
+            0,
+        ),
+        (
+            "object Mapper\n    to can keep<U>(value : U) : U\n        give back value\n    end\nend\nsay Mapper.keep(1, 2)\n",
+            "keep",
+            1,
+            2,
+        ),
+    ];
+    for (source, name, declared, given) in cases {
+        let (message, span) = analyzer_failure(source);
+        assert!(
+            message.contains(name),
+            "arity diagnostic must name the declaration '{name}': {message}"
+        );
+        assert!(
+            message.contains(&format!("expects {declared} argument(s)")),
+            "arity diagnostic must report the declared count {declared}: {message}"
+        );
+        assert!(
+            message.contains(&format!("{given} argument(s) were given")),
+            "arity diagnostic must report the given count {given}: {message}"
+        );
+        assert!(span.is_known(), "diagnostic must carry a source span");
+    }
+}
+
+#[test]
+fn edge_enum_payload_mismatch_uses_call_span_and_enum_arity_names_enum() {
+    let payload_source = "\
+enum Option<T>
+    Some of T
+    None
+end
+set some to Option<number>.Some(\"hi\")
+";
+    let (message, span) = analyzer_failure(payload_source);
+    assert!(message.contains("'T'"), "message must name 'T': {message}");
+    assert!(message.contains("number"), "message: {message}");
+    assert!(message.contains("text"), "message: {message}");
+    assert_eq!(
+        span.line, 5,
+        "an enum payload mismatch must point at the call line, not the enum declaration: {span}"
+    );
+    assert!(
+        message.contains("declared at line 1"),
+        "the parameter declaration belongs in a secondary note: {message}"
+    );
+
+    let arity_source = "\
+enum Option<T>
+    Some of T
+    None
+end
+set some to Option<number and text>.Some(1)
+";
+    let (message, span) = analyzer_failure(arity_source);
+    assert!(
+        message.contains("Generic enum 'Option'"),
+        "a generic enum arity error must name an enum: {message}"
+    );
+    assert!(
+        !message.contains("Generic object"),
+        "a generic enum must not be reported as an object: {message}"
+    );
+    assert!(message.contains("'T'"), "message must name 'T': {message}");
+    assert!(span.is_known(), "diagnostic must carry a source span");
+}
+
+#[test]
 fn edge_malformed_generic_declarations_are_rejected() {
     let cases = [
         (
@@ -618,6 +790,119 @@ say Box<number>.convert<text>(\"ok\")
         names.iter().any(|name| name == "convert$text"),
         "generic method specialization block missing: {names:?}"
     );
+}
+
+#[test]
+fn edge_generic_method_specializations_stay_on_declaring_object() {
+    let source = "\
+object First
+    to can convert<U>(value : U) : U
+        give back value
+    end
+end
+object Second
+    to can convert<U>(value : U) : U
+        give back value
+    end
+end
+say First.convert<text>(\"ok\")
+say Second.convert(\"dynamic\")
+";
+    assert!(
+        front_end_error(source).is_none(),
+        "front end rejected: {:?}",
+        front_end_error(source).map(|error| error.to_string())
+    );
+    let expected = vec!["ok".to_string(), "dynamic".to_string()];
+    assert_eq!(run_interpreter(source), expected);
+    let (chunk, output) = run_bytecode(source);
+    assert_eq!(output, expected);
+    let names = block_names(&chunk);
+    assert_eq!(
+        names.iter().filter(|name| *name == "convert$text").count(),
+        1,
+        "only the declaring object may emit the specialization block: {names:?}"
+    );
+}
+
+#[test]
+fn edge_inherited_generic_method_across_extends_preserves_parity() {
+    let source = "\
+object Parent
+    to can convert<U>(value : U) : U
+        give back value
+    end
+end
+object Child extends Parent
+    to can label() : text
+        give back \"child\"
+    end
+end
+say Child.label()
+say Child.convert<number>(1)
+say Child.convert<text>(\"ok\")
+";
+    assert!(
+        front_end_error(source).is_none(),
+        "front end rejected: {:?}",
+        front_end_error(source).map(|error| error.to_string())
+    );
+    let expected = vec!["child".to_string(), "1".to_string(), "ok".to_string()];
+    assert_eq!(run_interpreter(source), expected);
+    let (chunk, output) = run_bytecode(source);
+    assert_eq!(output, expected);
+    let names = block_names(&chunk);
+    for expected_block in ["convert$number", "convert$text"] {
+        assert!(
+            names.iter().any(|name| name == expected_block),
+            "inherited method specialization {expected_block} missing: {names:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|name| *name == expected_block).count(),
+            1,
+            "inherited specialization must be emitted once on the declaring object: {names:?}"
+        );
+    }
+}
+
+#[test]
+fn edge_generic_declaration_inside_when_branches_preserves_parity() {
+    let source = "\
+set mode to \"first\"
+when mode matches \"first\" then
+    to identity<T>(x : T) : T
+        give back x
+    end
+    say identity<number>(5)
+matches \"second\" then
+    say \"second\"
+end
+set mode2 to \"other\"
+when mode2 matches \"known\" then
+    say \"known\"
+otherwise
+    to describe<T>(x : T) : T
+        give back x
+    end
+    say describe<text>(\"fallback\")
+end
+";
+    assert!(
+        front_end_error(source).is_none(),
+        "front end rejected: {:?}",
+        front_end_error(source).map(|error| error.to_string())
+    );
+    let expected = vec!["5".to_string(), "fallback".to_string()];
+    assert_eq!(run_interpreter(source), expected);
+    let (chunk, output) = run_bytecode(source);
+    assert_eq!(output, expected);
+    let names = block_names(&chunk);
+    for expected_block in ["identity$number", "describe$text"] {
+        assert!(
+            names.iter().any(|name| name == expected_block),
+            "when-branch specialization {expected_block} missing: {names:?}"
+        );
+    }
 }
 
 #[test]
@@ -732,8 +1017,8 @@ say expand<number>(1)
     let error = compile_source(source)
         .expect_err("growing recursive monomorphization must be refused, not loop forever");
     assert!(
-        matches!(error, Error::Parser(_, _)),
-        "a compile-time budget failure must be a spanned parser/compiler error: {error:?}"
+        matches!(error, Error::Analyzer(_, _)),
+        "a compile-time budget failure must be a spanned compiler/analyzer error: {error:?}"
     );
     assert!(
         error
@@ -748,6 +1033,37 @@ say expand<number>(1)
     assert!(
         error.span().is_some_and(redblue::Span::is_known),
         "failure must carry a source span: {error}"
+    );
+}
+
+#[test]
+fn edge_monomorphization_budget_points_at_instantiation_not_first_declaration() {
+    let source = "\
+to identity<T>(x : T) : T
+    give back x
+end
+to expand<T>(x : T) : T
+    give back expand<list of T>(x)
+end
+say expand<number>(1)
+";
+    assert!(
+        front_end_error(source).is_none(),
+        "the analyzer admits the recursive generic body: {:?}",
+        front_end_error(source).map(|error| error.to_string())
+    );
+    let error = compile_source(source)
+        .expect_err("growing recursive monomorphization must be refused, not loop forever");
+    assert!(
+        matches!(error, Error::Analyzer(_, _)),
+        "a compile-time budget failure must not be reported as a parse error: {error:?}"
+    );
+    let span = error
+        .span()
+        .expect("budget failure must carry a known source span");
+    assert_eq!(
+        span.line, 5,
+        "budget span must point at the recursive instantiation that crossed it, not the unrelated first declaration: {span}"
     );
 }
 

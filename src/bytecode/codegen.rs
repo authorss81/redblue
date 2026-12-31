@@ -48,6 +48,7 @@ pub fn compile(program: &Program) -> Result<Chunk> {
         unfoldable: HashSet::new(),
         module_receivers: collect_module_receivers(&program.statements),
         active_type_subst: HashMap::new(),
+        current_object: None,
         plan,
     };
 
@@ -116,8 +117,27 @@ struct GenericDecl {
 /// One concrete instantiation of a generic declaration.
 #[derive(Clone)]
 struct GenericSpec {
+    /// The declaring object for a method specialization; `None` for functions,
+    /// types and methods declared outside an object.
+    owner: Option<String>,
     base: String,
     args: Vec<TypeExpr>,
+    /// The call or instantiation that first introduced this specialization, so
+    /// a monomorphization budget error points at the code that crossed it.
+    span: Span,
+}
+
+#[derive(Clone, Copy)]
+enum SpecKind {
+    Function,
+    Type,
+    Method,
+}
+
+#[derive(Clone)]
+struct SpecRef {
+    kind: SpecKind,
+    key: String,
 }
 
 /// All generic declarations and concrete instantiations in a program.
@@ -129,13 +149,21 @@ struct GenericSpec {
 struct GenericPlan {
     functions: HashMap<String, GenericDecl>,
     types: HashMap<String, GenericDecl>,
-    methods: HashMap<String, Vec<GenericDecl>>,
+    methods: HashMap<(Option<String>, String), Vec<GenericDecl>>,
+    objects: HashSet<String>,
+    /// The `extends` parent of every declared object, used to resolve a
+    /// generic method call to the object that declares the method. Mirrors the
+    /// analyzer's own ancestry walk.
+    object_parents: HashMap<String, Option<String>>,
+    /// Every method name each object declares, generic or not, so a child's
+    /// non-generic method shadows an inherited generic method of the same name.
+    object_methods: HashMap<String, HashSet<String>>,
     function_specs: IndexMap<String, GenericSpec>,
     type_specs: IndexMap<String, GenericSpec>,
     method_specs: IndexMap<String, GenericSpec>,
-    /// The first generic declaration seen, so a monomorphization budget error
-    /// points at the declaration that started the expansion.
-    source_span: Option<Span>,
+    /// The most recently introduced specialization, used to point a
+    /// monomorphization budget error at the instantiation that crossed it.
+    last_spec: Option<SpecRef>,
 }
 
 /// The most concrete specializations one program may generate. Monomorphizing
@@ -158,7 +186,7 @@ fn substituted_type_args(
     }
 }
 
-fn record_function_spec(plan: &mut GenericPlan, name: &str, args: &[TypeExpr]) {
+fn record_function_spec(plan: &mut GenericPlan, name: &str, args: &[TypeExpr], span: Span) {
     let Some(decl) = plan.functions.get(name) else {
         return;
     };
@@ -166,15 +194,24 @@ fn record_function_spec(plan: &mut GenericPlan, name: &str, args: &[TypeExpr]) {
         return;
     }
     let key = TypeExpr::specialize_name(name, args);
-    plan.function_specs
-        .entry(key)
-        .or_insert_with(|| GenericSpec {
-            base: name.to_string(),
-            args: args.to_vec(),
+    if !plan.function_specs.contains_key(&key) {
+        plan.function_specs.insert(
+            key.clone(),
+            GenericSpec {
+                owner: None,
+                base: name.to_string(),
+                args: args.to_vec(),
+                span,
+            },
+        );
+        plan.last_spec = Some(SpecRef {
+            kind: SpecKind::Function,
+            key,
         });
+    }
 }
 
-fn record_type_spec(plan: &mut GenericPlan, name: &str, args: &[TypeExpr]) {
+fn record_type_spec(plan: &mut GenericPlan, name: &str, args: &[TypeExpr], span: Span) {
     let Some(decl) = plan.types.get(name) else {
         return;
     };
@@ -182,34 +219,130 @@ fn record_type_spec(plan: &mut GenericPlan, name: &str, args: &[TypeExpr]) {
         return;
     }
     let key = TypeExpr::specialize_name(name, args);
-    plan.type_specs.entry(key).or_insert_with(|| GenericSpec {
-        base: name.to_string(),
-        args: args.to_vec(),
-    });
+    if !plan.type_specs.contains_key(&key) {
+        plan.type_specs.insert(
+            key.clone(),
+            GenericSpec {
+                owner: None,
+                base: name.to_string(),
+                args: args.to_vec(),
+                span,
+            },
+        );
+        plan.last_spec = Some(SpecRef {
+            kind: SpecKind::Type,
+            key,
+        });
+    }
 }
 
-/// Records a concrete instantiation of a generic method. A method is checked
-/// against its own declaration when the object's body is compiled; the plan
-/// just needs to remember every distinct concrete type-argument list so a
-/// specialized method block exists for it.
-fn record_method_spec(plan: &mut GenericPlan, name: &str, args: &[TypeExpr]) {
+fn method_spec_key(owner: Option<&str>, name: &str, args: &[TypeExpr]) -> String {
+    let specialized = TypeExpr::specialize_name(name, args);
+    match owner {
+        Some(owner) => format!("{owner}::{specialized}"),
+        None => specialized,
+    }
+}
+
+fn method_call_owner(
+    receiver: &Expr,
+    current_owner: Option<&str>,
+    plan: &GenericPlan,
+) -> Option<String> {
+    match receiver {
+        Expr::TypeApplication { base, .. } => match base.as_ref() {
+            Expr::Variable(name, _) => Some(name.clone()),
+            _ => None,
+        },
+        Expr::Variable(name, _) if name == "this" => current_owner.map(str::to_string),
+        Expr::Variable(name, _) if plan.objects.contains(name) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+/// Resolves which object actually declares the generic method a call names,
+/// walking the `extends` chain from the static receiver exactly as the analyzer
+/// does. A method the receiver itself declares shadows any parent method of the
+/// same name, whether or not it is generic.
+fn resolve_method_decl_owner(
+    plan: &GenericPlan,
+    receiver: Option<&str>,
+    name: &str,
+    arity: usize,
+) -> Option<Option<String>> {
+    let Some(start) = receiver else {
+        let decls = plan.methods.get(&(None, name.to_string()))?;
+        return decls
+            .iter()
+            .any(|decl| decl.params.len() == arity)
+            .then_some(None);
+    };
+    let mut seen = HashSet::new();
+    let mut current = Some(start.to_string());
+    while let Some(owner) = current {
+        if !seen.insert(owner.clone()) {
+            break;
+        }
+        let generic = plan.methods.get(&(Some(owner.clone()), name.to_string()));
+        let declares_name = generic.is_some()
+            || plan
+                .object_methods
+                .get(&owner)
+                .is_some_and(|methods| methods.contains(name));
+        if declares_name {
+            return generic
+                .filter(|decls| decls.iter().any(|decl| decl.params.len() == arity))
+                .map(|_| Some(owner));
+        }
+        current = plan
+            .object_parents
+            .get(&owner)
+            .and_then(|parent| parent.clone());
+    }
+    None
+}
+
+/// Records a concrete instantiation of a generic method. The declaring object
+/// is part of the key so two objects with same-named generic methods do not
+/// emit each other's dead specializations or share one budget entry. A call on
+/// a child resolves to the ancestor that declares the method, so the emitted
+/// specialization lands on that ancestor and is inherited by the child.
+fn record_method_spec(
+    plan: &mut GenericPlan,
+    owner: Option<&str>,
+    name: &str,
+    args: &[TypeExpr],
+    span: Span,
+) {
     if args.iter().any(TypeExpr::contains_parameter) {
         return;
     }
-    let Some(decls) = plan.methods.get(name) else {
+    let Some(owner) = resolve_method_decl_owner(plan, owner, name, args.len()) else {
         return;
     };
-    if !decls.iter().any(|decl| decl.params.len() == args.len()) {
-        return;
+    let key = method_spec_key(owner.as_deref(), name, args);
+    if !plan.method_specs.contains_key(&key) {
+        plan.method_specs.insert(
+            key.clone(),
+            GenericSpec {
+                owner,
+                base: name.to_string(),
+                args: args.to_vec(),
+                span,
+            },
+        );
+        plan.last_spec = Some(SpecRef {
+            kind: SpecKind::Method,
+            key,
+        });
     }
-    let key = TypeExpr::specialize_name(name, args);
-    plan.method_specs.entry(key).or_insert_with(|| GenericSpec {
-        base: name.to_string(),
-        args: args.to_vec(),
-    });
 }
 
-fn collect_generic_decl_in_statements(statements: &[Stmt], plan: &mut GenericPlan) {
+fn collect_generic_decl_in_statements(
+    statements: &[Stmt],
+    plan: &mut GenericPlan,
+    owner: Option<&str>,
+) {
     for stmt in statements {
         match &stmt.statement {
             Statement::Function {
@@ -225,9 +358,6 @@ fn collect_generic_decl_in_statements(statements: &[Stmt], plan: &mut GenericPla
                 ..
             } => {
                 if !type_params.is_empty() {
-                    if plan.source_span.is_none() {
-                        plan.source_span = Some(stmt.span);
-                    }
                     plan.functions.insert(
                         name.clone(),
                         GenericDecl {
@@ -236,7 +366,7 @@ fn collect_generic_decl_in_statements(statements: &[Stmt], plan: &mut GenericPla
                         },
                     );
                 }
-                collect_generic_decl_in_statements(body, plan);
+                collect_generic_decl_in_statements(body, plan, owner);
             }
             Statement::Method {
                 name,
@@ -244,30 +374,32 @@ fn collect_generic_decl_in_statements(statements: &[Stmt], plan: &mut GenericPla
                 body,
                 ..
             } => {
+                if let Some(owner) = owner {
+                    plan.object_methods
+                        .entry(owner.to_string())
+                        .or_default()
+                        .insert(name.clone());
+                }
                 if !type_params.is_empty() {
-                    if plan.source_span.is_none() {
-                        plan.source_span = Some(stmt.span);
-                    }
                     plan.methods
-                        .entry(name.clone())
+                        .entry((owner.map(str::to_string), name.clone()))
                         .or_default()
                         .push(GenericDecl {
                             params: type_params.clone(),
                             body: body.clone(),
                         });
                 }
-                collect_generic_decl_in_statements(body, plan);
+                collect_generic_decl_in_statements(body, plan, owner);
             }
             Statement::Object {
                 name,
                 type_params,
+                extends,
                 body,
-                ..
             } => {
+                plan.objects.insert(name.clone());
+                plan.object_parents.insert(name.clone(), extends.clone());
                 if !type_params.is_empty() {
-                    if plan.source_span.is_none() {
-                        plan.source_span = Some(stmt.span);
-                    }
                     plan.types.insert(
                         name.clone(),
                         GenericDecl {
@@ -276,7 +408,7 @@ fn collect_generic_decl_in_statements(statements: &[Stmt], plan: &mut GenericPla
                         },
                     );
                 }
-                collect_generic_decl_in_statements(body, plan);
+                collect_generic_decl_in_statements(body, plan, Some(name));
             }
             Statement::Enum {
                 name,
@@ -284,14 +416,11 @@ fn collect_generic_decl_in_statements(statements: &[Stmt], plan: &mut GenericPla
                 variants,
             } => {
                 if !type_params.is_empty() {
-                    if plan.source_span.is_none() {
-                        plan.source_span = Some(stmt.span);
-                    }
                     plan.types.insert(
                         name.clone(),
                         GenericDecl {
                             params: type_params.clone(),
-                            body: crate::runtime::enum_object_body(variants),
+                            body: crate::runtime::enum_object_body(variants, stmt.span),
                         },
                     );
                 }
@@ -301,8 +430,8 @@ fn collect_generic_decl_in_statements(statements: &[Stmt], plan: &mut GenericPla
                 else_branch,
                 ..
             } => {
-                collect_generic_decl_in_statements(then_branch, plan);
-                collect_generic_decl_in_statements(else_branch, plan);
+                collect_generic_decl_in_statements(then_branch, plan, owner);
+                collect_generic_decl_in_statements(else_branch, plan, owner);
             }
             Statement::Unless { body, .. }
             | Statement::ForEach { body, .. }
@@ -314,7 +443,7 @@ fn collect_generic_decl_in_statements(statements: &[Stmt], plan: &mut GenericPla
             | Statement::Using { body, .. }
             | Statement::Module { body, .. }
             | Statement::Test { body, .. } => {
-                collect_generic_decl_in_statements(body, plan);
+                collect_generic_decl_in_statements(body, plan, owner);
             }
             Statement::Try {
                 body,
@@ -322,14 +451,20 @@ fn collect_generic_decl_in_statements(statements: &[Stmt], plan: &mut GenericPla
                 finally_body,
                 ..
             } => {
-                collect_generic_decl_in_statements(body, plan);
-                collect_generic_decl_in_statements(catch_body, plan);
-                collect_generic_decl_in_statements(finally_body, plan);
+                collect_generic_decl_in_statements(body, plan, owner);
+                collect_generic_decl_in_statements(catch_body, plan, owner);
+                collect_generic_decl_in_statements(finally_body, plan, owner);
             }
             Statement::When {
-                otherwise: Some(body),
-                ..
-            } => collect_generic_decl_in_statements(body, plan),
+                arms, otherwise, ..
+            } => {
+                for arm in arms {
+                    collect_generic_decl_in_statements(&arm.body, plan, owner);
+                }
+                if let Some(body) = otherwise {
+                    collect_generic_decl_in_statements(body, plan, owner);
+                }
+            }
             _ => {}
         }
     }
@@ -339,8 +474,10 @@ fn collect_specs_in_statements(
     statements: &[Stmt],
     subst: Option<&HashMap<String, TypeExpr>>,
     plan: &mut GenericPlan,
+    owner: Option<&str>,
 ) {
     for stmt in statements {
+        let span = stmt.span;
         match &stmt.statement {
             Statement::Say(expr)
             | Statement::Print(expr)
@@ -349,14 +486,16 @@ fn collect_specs_in_statements(
             | Statement::Constant { value: expr, .. }
             | Statement::SetProperty { value: expr, .. }
             | Statement::Return(Some(expr))
-            | Statement::GiveBack(Some(expr)) => collect_specs_in_expr(expr, subst, plan),
+            | Statement::GiveBack(Some(expr)) => {
+                collect_specs_in_expr(expr, subst, plan, owner, span)
+            }
             Statement::Send { value, channel } => {
-                collect_specs_in_expr(value, subst, plan);
-                collect_specs_in_expr(channel, subst, plan);
+                collect_specs_in_expr(value, subst, plan, owner, span);
+                collect_specs_in_expr(channel, subst, plan, owner, span);
             }
             Statement::SetMultiple { values, .. } => {
                 for value in values {
-                    collect_specs_in_expr(value, subst, plan);
+                    collect_specs_in_expr(value, subst, plan, owner, span);
                 }
             }
             Statement::If {
@@ -364,18 +503,18 @@ fn collect_specs_in_statements(
                 then_branch,
                 else_branch,
             } => {
-                collect_specs_in_expr(condition, subst, plan);
-                collect_specs_in_statements(then_branch, subst, plan);
-                collect_specs_in_statements(else_branch, subst, plan);
+                collect_specs_in_expr(condition, subst, plan, owner, span);
+                collect_specs_in_statements(then_branch, subst, plan, owner);
+                collect_specs_in_statements(else_branch, subst, plan, owner);
             }
             Statement::Unless { condition, body } => {
-                collect_specs_in_expr(condition, subst, plan);
-                collect_specs_in_statements(body, subst, plan);
+                collect_specs_in_expr(condition, subst, plan, owner, span);
+                collect_specs_in_statements(body, subst, plan, owner);
             }
             Statement::ForEach { iterable, body, .. }
             | Statement::ParallelForEach { iterable, body, .. } => {
-                collect_specs_in_expr(iterable, subst, plan);
-                collect_specs_in_statements(body, subst, plan);
+                collect_specs_in_expr(iterable, subst, plan, owner, span);
+                collect_specs_in_statements(body, subst, plan, owner);
             }
             Statement::ForRange {
                 start,
@@ -384,26 +523,26 @@ fn collect_specs_in_statements(
                 body,
                 ..
             } => {
-                collect_specs_in_expr(start, subst, plan);
-                collect_specs_in_expr(end, subst, plan);
+                collect_specs_in_expr(start, subst, plan, owner, span);
+                collect_specs_in_expr(end, subst, plan, owner, span);
                 if let Some(step) = step {
-                    collect_specs_in_expr(step, subst, plan);
+                    collect_specs_in_expr(step, subst, plan, owner, span);
                 }
-                collect_specs_in_statements(body, subst, plan);
+                collect_specs_in_statements(body, subst, plan, owner);
             }
             Statement::Repeat { count, body } => {
-                collect_specs_in_expr(count, subst, plan);
-                collect_specs_in_statements(body, subst, plan);
+                collect_specs_in_expr(count, subst, plan, owner, span);
+                collect_specs_in_statements(body, subst, plan, owner);
             }
             Statement::RepeatUntil {
                 body, condition, ..
             } => {
-                collect_specs_in_expr(condition, subst, plan);
-                collect_specs_in_statements(body, subst, plan);
+                collect_specs_in_expr(condition, subst, plan, owner, span);
+                collect_specs_in_statements(body, subst, plan, owner);
             }
             Statement::While { condition, body } => {
-                collect_specs_in_expr(condition, subst, plan);
-                collect_specs_in_statements(body, subst, plan);
+                collect_specs_in_expr(condition, subst, plan, owner, span);
+                collect_specs_in_statements(body, subst, plan, owner);
             }
             Statement::Function {
                 body,
@@ -424,16 +563,16 @@ fn collect_specs_in_statements(
                 ..
             } => {
                 for condition in needs.iter().chain(guarantees.iter()) {
-                    collect_specs_in_expr(condition, subst, plan);
+                    collect_specs_in_expr(condition, subst, plan, owner, span);
                 }
-                collect_specs_in_statements(body, subst, plan);
+                collect_specs_in_statements(body, subst, plan, owner);
             }
             Statement::Has {
                 default: Some(default),
                 ..
-            } => collect_specs_in_expr(default, subst, plan),
-            Statement::Object { body, .. } => {
-                collect_specs_in_statements(body, subst, plan);
+            } => collect_specs_in_expr(default, subst, plan, owner, span),
+            Statement::Object { name, body, .. } => {
+                collect_specs_in_statements(body, subst, plan, Some(name));
             }
             Statement::Try {
                 body,
@@ -441,31 +580,31 @@ fn collect_specs_in_statements(
                 finally_body,
                 ..
             } => {
-                collect_specs_in_statements(body, subst, plan);
-                collect_specs_in_statements(catch_body, subst, plan);
-                collect_specs_in_statements(finally_body, subst, plan);
+                collect_specs_in_statements(body, subst, plan, owner);
+                collect_specs_in_statements(catch_body, subst, plan, owner);
+                collect_specs_in_statements(finally_body, subst, plan, owner);
             }
             Statement::Using { resource, body, .. } => {
-                collect_specs_in_expr(resource, subst, plan);
-                collect_specs_in_statements(body, subst, plan);
+                collect_specs_in_expr(resource, subst, plan, owner, span);
+                collect_specs_in_statements(body, subst, plan, owner);
             }
             Statement::Module { body, .. } | Statement::Test { body, .. } => {
-                collect_specs_in_statements(body, subst, plan);
+                collect_specs_in_statements(body, subst, plan, owner);
             }
             Statement::When {
                 value,
                 arms,
                 otherwise,
             } => {
-                collect_specs_in_expr(value, subst, plan);
+                collect_specs_in_expr(value, subst, plan, owner, span);
                 for arm in arms {
                     if let Some(guard) = &arm.guard {
-                        collect_specs_in_expr(guard, subst, plan);
+                        collect_specs_in_expr(guard, subst, plan, owner, span);
                     }
-                    collect_specs_in_statements(&arm.body, subst, plan);
+                    collect_specs_in_statements(&arm.body, subst, plan, owner);
                 }
                 if let Some(body) = otherwise {
-                    collect_specs_in_statements(body, subst, plan);
+                    collect_specs_in_statements(body, subst, plan, owner);
                 }
             }
             _ => {}
@@ -477,32 +616,39 @@ fn collect_specs_in_expr(
     expr: &Expr,
     subst: Option<&HashMap<String, TypeExpr>>,
     plan: &mut GenericPlan,
+    owner: Option<&str>,
+    span: Span,
 ) {
     match expr {
         Expr::Binary { left, right, .. } => {
-            collect_specs_in_expr(left, subst, plan);
-            collect_specs_in_expr(right, subst, plan);
+            collect_specs_in_expr(left, subst, plan, owner, span);
+            collect_specs_in_expr(right, subst, plan, owner, span);
         }
-        Expr::Unary { expr, .. } => collect_specs_in_expr(expr, subst, plan),
+        Expr::Unary { expr, .. } => collect_specs_in_expr(expr, subst, plan, owner, span),
         Expr::Call {
             name,
             args,
             type_args,
         } => {
             for arg in args {
-                collect_specs_in_expr(arg, subst, plan);
+                collect_specs_in_expr(arg, subst, plan, owner, span);
             }
             if !type_args.is_empty() {
                 let concrete = substituted_type_args(type_args, subst);
-                record_function_spec(plan, name, &concrete);
+                record_function_spec(plan, name, &concrete, span);
             }
         }
-        Expr::Property { object, .. } => collect_specs_in_expr(object, subst, plan),
+        Expr::Property { object, .. } => collect_specs_in_expr(object, subst, plan, owner, span),
         Expr::TypeApplication { base, type_args } => {
-            collect_specs_in_expr(base, subst, plan);
-            if let Expr::Variable(name, _) = base.as_ref() {
+            collect_specs_in_expr(base, subst, plan, owner, span);
+            if let Expr::Variable(name, name_span) = base.as_ref() {
                 let concrete = substituted_type_args(type_args, subst);
-                record_type_spec(plan, name, &concrete);
+                let spec_span = if name_span.is_known() {
+                    *name_span
+                } else {
+                    span
+                };
+                record_type_spec(plan, name, &concrete, spec_span);
             }
         }
         Expr::MethodCall {
@@ -511,41 +657,55 @@ fn collect_specs_in_expr(
             method,
             type_args,
         } => {
-            collect_specs_in_expr(receiver, subst, plan);
+            collect_specs_in_expr(receiver, subst, plan, owner, span);
             for arg in args {
-                collect_specs_in_expr(arg, subst, plan);
+                collect_specs_in_expr(arg, subst, plan, owner, span);
             }
             if !type_args.is_empty() {
                 let concrete = substituted_type_args(type_args, subst);
-                record_method_spec(plan, method, &concrete);
+                let call_span = match receiver.as_ref() {
+                    Expr::Variable(_, receiver_span) if receiver_span.is_known() => *receiver_span,
+                    Expr::TypeApplication { base, .. } => match base.as_ref() {
+                        Expr::Variable(_, name_span) if name_span.is_known() => *name_span,
+                        _ => span,
+                    },
+                    _ => span,
+                };
+                let call_owner = method_call_owner(receiver, owner, plan);
+                record_method_spec(plan, call_owner.as_deref(), method, &concrete, call_span);
             }
         }
         Expr::Index { object, index } => {
-            collect_specs_in_expr(object, subst, plan);
-            collect_specs_in_expr(index, subst, plan);
+            collect_specs_in_expr(object, subst, plan, owner, span);
+            collect_specs_in_expr(index, subst, plan, owner, span);
         }
         Expr::InterpolatedText(parts) | Expr::List(parts) => {
             for part in parts {
-                collect_specs_in_expr(part, subst, plan);
+                collect_specs_in_expr(part, subst, plan, owner, span);
             }
         }
         Expr::Record(fields) => {
             for (_, value) in fields {
-                collect_specs_in_expr(value, subst, plan);
+                collect_specs_in_expr(value, subst, plan, owner, span);
             }
         }
-        Expr::FunctionLiteral { body, .. } => collect_specs_in_statements(body, subst, plan),
+        Expr::FunctionLiteral { body, .. } => collect_specs_in_statements(body, subst, plan, owner),
         Expr::Expect { actual, expected } => {
-            collect_specs_in_expr(actual, subst, plan);
-            collect_specs_in_expr(expected, subst, plan);
+            collect_specs_in_expr(actual, subst, plan, owner, span);
+            collect_specs_in_expr(expected, subst, plan, owner, span);
         }
-        Expr::MightFail(inner) => collect_specs_in_expr(inner, subst, plan),
+        Expr::MightFail(inner) => collect_specs_in_expr(inner, subst, plan, owner, span),
         Expr::ChannelCreate {
             capacity: Some(capacity),
-        } => collect_specs_in_expr(capacity, subst, plan),
-        Expr::ChannelReceive { channel } => collect_specs_in_expr(channel, subst, plan),
-        Expr::Spawn { call, .. } => collect_specs_in_expr(call, subst, plan),
-        Expr::Await { task } => collect_specs_in_expr(task, subst, plan),
+        } => collect_specs_in_expr(capacity, subst, plan, owner, span),
+        Expr::ChannelReceive { channel } => {
+            collect_specs_in_expr(channel, subst, plan, owner, span)
+        }
+        Expr::Spawn {
+            call,
+            span: spawn_span,
+        } => collect_specs_in_expr(call, subst, plan, owner, *spawn_span),
+        Expr::Await { task } => collect_specs_in_expr(task, subst, plan, owner, span),
         _ => {}
     }
 }
@@ -553,11 +713,12 @@ fn collect_specs_in_expr(
 impl GenericPlan {
     fn build(program: &Program) -> Result<Self> {
         let mut plan = Self::default();
-        collect_generic_decl_in_statements(&program.statements, &mut plan);
-        collect_specs_in_statements(&program.statements, None, &mut plan);
+        collect_generic_decl_in_statements(&program.statements, &mut plan, None);
+        collect_specs_in_statements(&program.statements, None, &mut plan, None);
         plan.check_specialization_budget()?;
         let mut processed_functions = HashSet::new();
         let mut processed_types = HashSet::new();
+        let mut processed_methods = HashSet::new();
         loop {
             let mut changed = false;
             let function_specs: Vec<(String, GenericSpec)> = plan
@@ -571,7 +732,7 @@ impl GenericPlan {
                 }
                 if let Some(decl) = plan.functions.get(&spec.base).cloned() {
                     let subst = type_parameter_subst(&decl.params, &spec.args);
-                    collect_specs_in_statements(&decl.body, Some(&subst), &mut plan);
+                    collect_specs_in_statements(&decl.body, Some(&subst), &mut plan, None);
                     changed = true;
                 }
                 plan.check_specialization_budget()?;
@@ -587,7 +748,12 @@ impl GenericPlan {
                 }
                 if let Some(decl) = plan.types.get(&spec.base).cloned() {
                     let subst = type_parameter_subst(&decl.params, &spec.args);
-                    collect_specs_in_statements(&decl.body, Some(&subst), &mut plan);
+                    collect_specs_in_statements(
+                        &decl.body,
+                        Some(&subst),
+                        &mut plan,
+                        Some(&spec.base),
+                    );
                     changed = true;
                 }
                 plan.check_specialization_budget()?;
@@ -598,16 +764,22 @@ impl GenericPlan {
                 .map(|(key, spec)| (key.clone(), spec.clone()))
                 .collect();
             for (key, spec) in method_specs {
-                if !processed_types.insert(format!("method:{key}")) {
+                if !processed_methods.insert(key) {
                     continue;
                 }
-                let decls = plan.methods.get(&spec.base).cloned().unwrap_or_default();
+                let decl_key = (spec.owner.clone(), spec.base.clone());
+                let decls = plan.methods.get(&decl_key).cloned().unwrap_or_default();
                 for decl in decls {
                     if decl.params.len() != spec.args.len() {
                         continue;
                     }
                     let subst = type_parameter_subst(&decl.params, &spec.args);
-                    collect_specs_in_statements(&decl.body, Some(&subst), &mut plan);
+                    collect_specs_in_statements(
+                        &decl.body,
+                        Some(&subst),
+                        &mut plan,
+                        spec.owner.as_deref(),
+                    );
                     changed = true;
                 }
                 plan.check_specialization_budget()?;
@@ -624,11 +796,20 @@ impl GenericPlan {
         if total <= MAX_GENERIC_SPECIALIZATIONS {
             return Ok(());
         }
-        Err(Error::Parser(
+        let span = self
+            .last_spec
+            .as_ref()
+            .and_then(|spec| match spec.kind {
+                SpecKind::Function => self.function_specs.get(&spec.key).map(|s| s.span),
+                SpecKind::Type => self.type_specs.get(&spec.key).map(|s| s.span),
+                SpecKind::Method => self.method_specs.get(&spec.key).map(|s| s.span),
+            })
+            .unwrap_or_else(|| Span::new(1, 1));
+        Err(Error::Analyzer(
             format!(
                 "generic monomorphization exceeded {MAX_GENERIC_SPECIALIZATIONS} concrete specializations; a recursive generic instantiation grows its type arguments without bound"
             ),
-            self.source_span.unwrap_or_else(|| Span::new(1, 1)),
+            span,
         ))
     }
 }
@@ -667,6 +848,9 @@ struct Compiler {
     /// Type-parameter bindings active while a monomorphized specialization is
     /// being compiled.
     active_type_subst: HashMap<String, TypeExpr>,
+    /// The declared object whose body is being compiled, so method
+    /// specializations are emitted only into the object that declares them.
+    current_object: Option<String>,
     /// Generic declarations and the concrete instantiations reachable from
     /// the program, used to emit mangled specialized definitions.
     plan: GenericPlan,
@@ -1913,6 +2097,7 @@ impl Compiler {
                 extends,
                 body,
             } => {
+                let previous_object = self.current_object.replace(name.clone());
                 let mut out = EmitTarget {
                     code,
                     blocks,
@@ -1920,22 +2105,27 @@ impl Compiler {
                     line,
                     column,
                 };
-                self.compile_object(name, extends.as_deref(), body, stmt.span, &mut out)?;
-                let header = GenericHeader {
-                    name,
-                    type_params,
-                    params: &[],
-                    body,
-                    span: stmt.span,
-                };
-                self.emit_type_specializations(&header, extends.as_deref(), &mut out)?;
+                let result = self
+                    .compile_object(name, extends.as_deref(), body, stmt.span, &mut out)
+                    .and_then(|()| {
+                        let header = GenericHeader {
+                            name,
+                            type_params,
+                            params: &[],
+                            body,
+                            span: stmt.span,
+                        };
+                        self.emit_type_specializations(&header, extends.as_deref(), &mut out)
+                    });
+                self.current_object = previous_object;
+                result?;
             }
             Statement::Enum {
                 name,
                 type_params,
                 variants,
             } => {
-                let body = crate::runtime::enum_object_body(variants);
+                let body = crate::runtime::enum_object_body(variants, stmt.span);
                 let mut out = EmitTarget {
                     code,
                     blocks,
@@ -2697,11 +2887,18 @@ impl Compiler {
         let specs: Vec<(String, Vec<TypeExpr>)> = self
             .plan
             .method_specs
-            .iter()
-            .filter(|(_, spec)| {
-                spec.base == header.name && spec.args.len() == header.type_params.len()
+            .values()
+            .filter(|spec| {
+                spec.owner.as_deref() == self.current_object.as_deref()
+                    && spec.base == header.name
+                    && spec.args.len() == header.type_params.len()
             })
-            .map(|(key, spec)| (key.clone(), spec.args.clone()))
+            .map(|spec| {
+                (
+                    TypeExpr::specialize_name(&spec.base, &spec.args),
+                    spec.args.clone(),
+                )
+            })
             .collect();
         let depth = out.depth;
         let line = out.line;
