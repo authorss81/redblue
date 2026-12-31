@@ -81,7 +81,7 @@ impl TypedType {
             TypeExpr::Text => TypedType::Text,
             TypeExpr::Boolean => TypedType::Bool,
             TypeExpr::Nothing => TypedType::Nothing,
-            TypeExpr::Anything => TypedType::Anything,
+            TypeExpr::Anything | TypeExpr::Parameter(_) => TypedType::Anything,
             TypeExpr::List(element) => {
                 TypedType::List(Box::new(TypedType::from_annotation(element)))
             }
@@ -1851,7 +1851,7 @@ impl<'a> FunctionLowerer<'a> {
                 let right = self.lower_expr(right, span)?;
                 self.lower_binary(op.clone(), left, right, span)
             }
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 let mut lowered = Vec::with_capacity(args.len());
                 for arg in args {
                     lowered.push(self.lower_expr(arg, span)?);
@@ -1913,6 +1913,7 @@ impl<'a> FunctionLowerer<'a> {
                 receiver,
                 method,
                 args,
+                ..
             } => {
                 let receiver = self.lower_expr(receiver, span)?;
                 let mut lowered = Vec::with_capacity(args.len());
@@ -3135,6 +3136,7 @@ fn describe_unsupported_statement(statement: &Statement) -> String {
         Statement::Import(_) => "`import`".to_string(),
         Statement::Module { .. } => "`module`".to_string(),
         Statement::Export { .. } => "`export`".to_string(),
+        Statement::Enum { .. } => "an enum declaration".to_string(),
         Statement::Test { .. } => "a test block".to_string(),
         _ => "this statement".to_string(),
     }

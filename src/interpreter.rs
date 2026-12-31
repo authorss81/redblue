@@ -3784,7 +3784,7 @@ impl Vm {
     /// expression) falls back to the ordinary call path without re-evaluating
     /// either argument.
     fn try_fast_push_set(&mut self, target: &str, value: &Expr) -> Result<bool> {
-        let Expr::Call { name, args } = value else {
+        let Expr::Call { name, args, .. } = value else {
             return Ok(false);
         };
         if name != "push" || args.len() != 2 {
@@ -4356,7 +4356,9 @@ impl Vm {
                 name,
                 extends,
                 body,
+                ..
             } => self.declare_object(name, extends.as_ref(), body),
+            Statement::Enum { .. } => Ok(Value::Nothing()),
             Statement::Using {
                 resource,
                 name,
@@ -4739,7 +4741,7 @@ impl Vm {
                 let v = self.evaluate(expr)?;
                 self.unary_op(op, v)
             }
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 let arg_values: Result<Vec<Value>> =
                     args.iter().map(|a| self.evaluate(a)).collect();
                 self.call(name, arg_values?, false)
@@ -4748,6 +4750,7 @@ impl Vm {
                 receiver,
                 method,
                 args,
+                ..
             } => self.call_method(receiver, method, args),
             Expr::Property { object, property } => {
                 if let Expr::Variable(name, _) = object.as_ref() {
@@ -6907,7 +6910,7 @@ impl Vm {
     /// called function, starts a task for it and answers its handle.
     fn evaluate_spawn(&mut self, call: &Expr) -> Result<Value> {
         match call {
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 let arg_values: Result<Vec<Value>> =
                     args.iter().map(|arg| self.evaluate(arg)).collect();
                 let arg_values = arg_values?;
@@ -6934,6 +6937,7 @@ impl Vm {
                 receiver,
                 method,
                 args,
+                ..
             } => {
                 let arg_values: Result<Vec<Value>> =
                     args.iter().map(|arg| self.evaluate(arg)).collect();

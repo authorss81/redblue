@@ -664,6 +664,7 @@ impl Formatter {
             }
             Statement::Function {
                 name,
+                type_params,
                 params,
                 body,
                 cache,
@@ -682,13 +683,14 @@ impl Formatter {
                 } else {
                     "to "
                 };
-                self.write_signature(keyword, name, params, stmt.span);
+                self.write_signature_with_types(keyword, name, type_params, params, stmt.span);
                 self.open_line(stmt.span.line);
                 self.format_contract_body(body, needs, guarantees);
                 self.write_keyword_line("end");
             }
             Statement::AsyncFunction {
                 name,
+                type_params,
                 params,
                 body,
                 cache,
@@ -702,13 +704,14 @@ impl Formatter {
                 if let Some(capacity) = cache {
                     self.write(&format!("lru_cache({capacity}) "));
                 }
-                self.write_signature("async to ", name, params, stmt.span);
+                self.write_signature_with_types("async to ", name, type_params, params, stmt.span);
                 self.open_line(stmt.span.line);
                 self.format_contract_body(body, needs, guarantees);
                 self.write_keyword_line("end");
             }
             Statement::Method {
                 name,
+                type_params,
                 params,
                 body,
                 cache,
@@ -720,7 +723,7 @@ impl Formatter {
                     self.write(&format!("lru_cache({capacity}) "));
                 }
                 let keyword = if *has_can { "to can " } else { "to " };
-                self.write_signature(keyword, name, params, stmt.span);
+                self.write_signature_with_types(keyword, name, type_params, params, stmt.span);
                 self.open_line(stmt.span.line);
                 self.format_contract_body(body, needs, guarantees);
                 self.write_keyword_line("end");
@@ -738,17 +741,44 @@ impl Formatter {
             }
             Statement::Object {
                 name,
+                type_params,
                 extends,
                 body,
             } => {
                 self.write("object ");
                 self.write(name);
+                self.write_type_params(type_params);
                 if let Some(parent) = extends {
                     self.write(" extends ");
                     self.write(parent);
                 }
                 self.open_line(stmt.span.line);
                 self.format_block(body);
+                self.write_keyword_line("end");
+            }
+            Statement::Enum {
+                name,
+                type_params,
+                variants,
+            } => {
+                self.write("enum ");
+                self.write(name);
+                self.write_type_params(type_params);
+                self.open_line(stmt.span.line);
+                for variant in variants {
+                    self.write("    ");
+                    self.write(&variant.name);
+                    if !variant.payload.is_empty() {
+                        self.write(" of ");
+                        for (index, ty) in variant.payload.iter().enumerate() {
+                            if index > 0 {
+                                self.write(" and ");
+                            }
+                            self.write(&ty.describe());
+                        }
+                    }
+                    self.newline();
+                }
                 self.write_keyword_line("end");
             }
             Statement::Module { name, body } => {
@@ -1063,9 +1093,31 @@ impl Formatter {
         Some(bound)
     }
 
-    fn write_signature(&mut self, keyword: &str, name: &str, params: &[String], span: Span) {
+    fn write_type_params(&mut self, type_params: &[String]) {
+        if type_params.is_empty() {
+            return;
+        }
+        self.write("<");
+        for (index, param) in type_params.iter().enumerate() {
+            if index > 0 {
+                self.write(", ");
+            }
+            self.write(param);
+        }
+        self.write(">");
+    }
+
+    fn write_signature_with_types(
+        &mut self,
+        keyword: &str,
+        name: &str,
+        type_params: &[String],
+        params: &[String],
+        statement_span: Span,
+    ) {
         self.write(keyword);
         self.write(name);
+        self.write_type_params(type_params);
         self.write("(");
         for (index, param) in params.iter().enumerate() {
             if index > 0 {
@@ -1073,12 +1125,28 @@ impl Formatter {
             }
             self.write(param);
             self.write_annotation(AnnotationTarget::Parameter {
-                statement: span,
+                statement: statement_span,
                 index,
             });
         }
         self.write(")");
-        self.write_annotation(AnnotationTarget::Return { statement: span });
+        self.write_annotation(AnnotationTarget::Return {
+            statement: statement_span,
+        });
+    }
+
+    fn write_call_type_args(&mut self, type_args: &[TypeExpr]) {
+        if type_args.is_empty() {
+            return;
+        }
+        self.write("<");
+        for (index, ty) in type_args.iter().enumerate() {
+            if index > 0 {
+                self.write(", ");
+            }
+            self.write(&ty.describe());
+        }
+        self.write(">");
     }
 
     /// Writes ` : <type>` for the annotation written at `target`, or nothing
@@ -1174,8 +1242,9 @@ impl Formatter {
                 }
                 self.format_expression_at(operand, PRECEDENCE_UNARY);
             }
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, type_args } => {
                 self.write(name);
+                self.write_call_type_args(type_args);
                 self.write_arguments(args);
             }
             Expr::Property { object, property } => {
@@ -1187,10 +1256,12 @@ impl Formatter {
                 receiver,
                 method,
                 args,
+                type_args,
             } => {
                 self.format_expression_at(receiver, PRECEDENCE_PRIMARY);
                 self.write(".");
                 self.write(method);
+                self.write_call_type_args(type_args);
                 self.write_arguments(args);
             }
             // `object at index` is the spelling SPEC.md § List Operations

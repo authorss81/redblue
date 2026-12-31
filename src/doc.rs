@@ -165,12 +165,18 @@ impl Writer<'_> {
             }
             Statement::Object {
                 name,
+                type_params,
                 extends,
                 body,
             } => {
+                let params = if type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", type_params.join(", "))
+                };
                 let signature = match extends {
-                    Some(base) => format!("object {name} extends {base}"),
-                    None => format!("object {name}"),
+                    Some(base) => format!("object {name}{params} extends {base}"),
+                    None => format!("object {name}{params}"),
                 };
                 self.heading(depth, &signature);
                 self.prose(stmt.span.line);
@@ -206,6 +212,22 @@ impl Writer<'_> {
             Statement::Constant { name, .. } => {
                 self.heading(depth, &format!("constant {name}"));
                 self.prose(stmt.span.line);
+            }
+            Statement::Enum {
+                name,
+                type_params,
+                variants,
+            } => {
+                let params = if type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", type_params.join(", "))
+                };
+                self.heading(depth, &format!("enum {name}{params}"));
+                self.prose(stmt.span.line);
+                for variant in variants {
+                    self.heading(depth + 1, &variant.name);
+                }
             }
             _ => {}
         }

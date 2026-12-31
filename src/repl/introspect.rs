@@ -458,6 +458,7 @@ fn statement_keyword(statement: &Statement) -> &'static str {
         Statement::Method { .. } => "to",
         Statement::Has { .. } => "has",
         Statement::Object { .. } => "object",
+        Statement::Enum { .. } => "enum",
         Statement::Try { .. } => "try",
         Statement::Test { .. } => "test",
         Statement::Import(_) => "import",
@@ -573,7 +574,7 @@ fn push_expression<'a>(
             pending.push(Pending::Expr(left));
         }
         Expr::Unary { expr, .. } => pending.push(Pending::Expr(expr)),
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             calls.push(Call {
                 receiver: None,
                 member: name.clone(),
@@ -591,6 +592,7 @@ fn push_expression<'a>(
             receiver,
             method,
             args,
+            ..
         } => {
             calls.push(Call {
                 receiver: Some(receiver_name(receiver)),
@@ -755,7 +757,8 @@ fn push_body<'a>(body: &'a [Stmt], _calls: &mut Vec<Call>, pending: &mut Vec<Pen
             | Statement::GiveBack(None)
             | Statement::Has { .. }
             | Statement::Import(_)
-            | Statement::Export { .. } => {}
+            | Statement::Export { .. }
+            | Statement::Enum { .. } => {}
         }
     }
 }

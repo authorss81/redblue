@@ -1800,6 +1800,7 @@ impl Analyzer {
                 name,
                 extends,
                 body,
+                ..
             } => {
                 self.refuse_last_value_target(name, span);
                 let name_token = self.declare_binding(name);
@@ -2003,6 +2004,10 @@ impl Analyzer {
                 self.analyze_body(body);
                 self.pop_scope();
             }
+            Statement::Enum { name, .. } => {
+                self.refuse_last_value_target(name, span);
+                self.declare_binding(name);
+            }
             Statement::Export { .. } => {}
             Statement::Expr(expr) => {
                 self.analyze_expr(expr, &span);
@@ -2184,7 +2189,7 @@ impl Analyzer {
             Expr::Unary { op: _, expr } => {
                 self.analyze_expr(expr, span);
             }
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 for arg in args {
                     self.analyze_expr(arg, span);
                     self.refuse_effectful_callable_argument(arg, span);
@@ -2212,6 +2217,7 @@ impl Analyzer {
                 receiver,
                 method,
                 args,
+                ..
             } => {
                 let module_target = match &**receiver {
                     // A bare receiver may be a module rather than a variable —
@@ -2460,6 +2466,7 @@ pub(crate) fn program_has_import(statements: &[Stmt]) -> bool {
         | Statement::Break
         | Statement::Skip
         | Statement::Has { .. }
+        | Statement::Enum { .. }
         | Statement::Export { .. }
         | Statement::Expr(_) => false,
     })
@@ -2579,6 +2586,7 @@ fn collect_later_names(
             | Statement::Break
             | Statement::Skip
             | Statement::Has { .. }
+            | Statement::Enum { .. }
             | Statement::Export { .. }
             | Statement::Expr(_) => {}
         }
@@ -2756,6 +2764,7 @@ fn collect_effect_scope(
             | Statement::Skip
             | Statement::Return(None)
             | Statement::GiveBack(None)
+            | Statement::Enum { .. }
             | Statement::Export { .. } => {}
         }
     }
@@ -2983,6 +2992,7 @@ impl EffectScan<'_> {
             | Statement::Return(None)
             | Statement::GiveBack(None)
             | Statement::Import(_)
+            | Statement::Enum { .. }
             | Statement::Export { .. } => {}
         }
     }
@@ -2998,7 +3008,7 @@ impl EffectScan<'_> {
                 self.scan_expr(right);
             }
             Expr::Unary { expr, .. } => self.scan_expr(expr),
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 if stdlib::is_effectful(name) {
                     self.info.direct = true;
                 }
@@ -3012,6 +3022,7 @@ impl EffectScan<'_> {
                 receiver,
                 method,
                 args,
+                ..
             } => {
                 self.scan_expr(receiver);
                 for arg in args {
@@ -3407,6 +3418,7 @@ impl EffectDefCollector<'_> {
                     name,
                     extends,
                     body,
+                    ..
                 } => {
                     self.object_parents.insert(name.clone(), extends.clone());
                     self.declare_binding(name, None);
@@ -3436,6 +3448,9 @@ impl EffectDefCollector<'_> {
                     if let Some(expr) = default {
                         self.collect_expr(expr, current_object);
                     }
+                }
+                Statement::Enum { .. } => {
+                    self.declare_binding("__enum_placeholder_never_used", None);
                 }
                 Statement::Break
                 | Statement::Skip
