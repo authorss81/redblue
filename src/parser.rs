@@ -888,9 +888,10 @@ pub fn module_public_names(body: &[Stmt]) -> Vec<String> {
 ///
 /// A file with no `export` at all keeps the blanket surface it has always had:
 /// every public declaration. `export all` asks for the same surface explicitly,
-/// minus the declarations the module marked `private`. An explicit
-/// `export a, b` publishes exactly the names it lists, so a public declaration
-/// left off the list stays inside the module.
+/// minus the declarations the module marked `private`. Explicit `export`
+/// statements publish exactly the names they list, accumulated across every
+/// statement, so a public declaration left off the lists stays inside the
+/// module.
 pub fn module_file_published_names(body: &[Stmt]) -> Vec<String> {
     match module_exports(body) {
         None | Some((_, true)) => module_public_names(body),
@@ -921,27 +922,41 @@ pub fn module_private_names(body: &[Stmt]) -> Vec<String> {
     names
 }
 
-/// What a module body's last `export` says: the names it lists, and whether it
-/// says `all`. `None` is a body with no `export` at all.
+/// What a module body's `export` statements say: every name they list, in
+/// first-seen order, and whether any of them says `all`. `None` is a body with
+/// no `export` at all.
 ///
-/// The *last* `export` is what counts, because that is the one written where
-/// the declaration closes — the position `docs/GRAMMAR.md` § 3.1 gives it.
+/// Multiple `export` statements accumulate rather than replacing earlier ones,
+/// so a module writing one `export` per declaration keeps every member it
+/// names. A name listed more than once is published once.
 ///
-/// The one rule for reading it, shared by the tree-walking VM (which reports a
-/// bad `export` when the declaration runs) and by the compiler (which has to put
-/// the same names in the file), so the two cannot disagree about which `export`
-/// counts.
+/// The one rule for reading them, shared by the tree-walking VM (which reports
+/// a bad `export` when the declaration runs) and by the compiler (which has to
+/// put the same names in the file), so the two cannot disagree about what a
+/// module publishes.
 pub fn module_exports(body: &[Stmt]) -> Option<(Vec<String>, bool)> {
-    let mut found = None;
+    let mut found = false;
+    let mut names = Vec::new();
+    let mut all = false;
     for stmt in body {
-        if let Statement::Export { names, all } = &stmt.statement {
-            found = Some((names.clone(), *all));
+        if let Statement::Export {
+            names: listed,
+            all: export_all,
+        } = &stmt.statement
+        {
+            found = true;
+            all |= *export_all;
+            for name in listed {
+                if !names.contains(name) {
+                    names.push(name.clone());
+                }
+            }
         }
     }
-    found
+    found.then_some((names, all))
 }
 
-/// The refusal a module body's last `export` list provokes, if any.
+/// The refusal a module body's accumulated `export` list provokes, if any.
 ///
 /// This is the same check `Vm::declare_module` makes before running a
 /// declared module: an explicit list may name only public
@@ -949,10 +964,7 @@ pub fn module_exports(body: &[Stmt]) -> Option<(Vec<String>, bool)> {
 /// compiler call this so a file cannot silently accept an export list naming a
 /// private helper instead of refusing it with the SPEC-mandated message.
 pub fn module_export_error(name: &str, body: &[Stmt]) -> Option<String> {
-    let (names, all) = module_exports(body)?;
-    if all {
-        return None;
-    }
+    let (names, _) = module_exports(body)?;
     let declared = module_declared_names(body);
     let objects = module_object_names(body);
     let private = module_private_names(body);

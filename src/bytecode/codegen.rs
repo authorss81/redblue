@@ -1850,10 +1850,11 @@ impl Compiler {
     ///
     /// The names are decided here, from the same two rules the tree-walking VM
     /// reads them with —
-    /// [`module_exports`](crate::parser::module_exports) for which `export`
-    /// counts and [`module_declared_names`](crate::parser::module_declared_names)
-    /// for what the module defines — so the file says what that VM would have
-    /// said for itself. `export all` is expanded to one `EXPORT` per declared
+    /// [`module_exports`](crate::parser::module_exports) for the names the
+    /// `export` statements accumulate and
+    /// [`module_declared_names`](crate::parser::module_declared_names) for what
+    /// the module defines — so the file says what that VM would have said for
+    /// itself. `export all` is expanded to one `EXPORT` per declared
     /// name rather than written as a flag: the names are in the file either way,
     /// and this way a reader of the disassembly sees the list the declaration
     /// publishes.
@@ -1881,36 +1882,48 @@ impl Compiler {
         let declared = crate::parser::module_declared_names(body);
         let objects = crate::parser::module_object_names(body);
         let private = crate::parser::module_private_names(body);
+        // Every explicit name is validated even when `export all` also appears:
+        // `all` supersedes which names are published, not whether an explicit
+        // export is allowed to name a private or non-exportable declaration.
+        for exported in &names {
+            if declared.contains(exported) && private.contains(exported) {
+                // The tree-walking VM refuses this when the declaration
+                // runs, with these exact words; a compiled file has no
+                // tree left to ask, so the refusal is made here.
+                return Err(Error::Runtime(
+                    format!("Module '{module}' exports '{exported}', which is private"),
+                    span,
+                ));
+            }
+            if !declared.contains(exported) && objects.contains(exported) {
+                return Err(Error::Runtime(
+                    format!(
+                        "Module '{module}' exports '{exported}', which is an object declaration and cannot be exported"
+                    ),
+                    span,
+                ));
+            }
+        }
         // `export all` names nothing, so the list it publishes is the declared
         // one minus what the module marked `private` — which is what the
         // tree-walking VM publishes for it. A private declaration is the
         // module's own and a blanket export cannot take it out of the module.
         let names = if all {
-            declared
+            let mut published: Vec<String> = declared
                 .iter()
                 .filter(|member| !private.contains(member))
                 .cloned()
-                .collect()
-        } else {
-            for exported in &names {
-                if declared.contains(exported) && private.contains(exported) {
-                    // The tree-walking VM refuses this when the declaration
-                    // runs, with these exact words; a compiled file has no
-                    // tree left to ask, so the refusal is made here.
-                    return Err(Error::Runtime(
-                        format!("Module '{module}' exports '{exported}', which is private"),
-                        span,
-                    ));
-                }
-                if !declared.contains(exported) && objects.contains(exported) {
-                    return Err(Error::Runtime(
-                        format!(
-                            "Module '{module}' exports '{exported}', which is an object declaration and cannot be exported"
-                        ),
-                        span,
-                    ));
+                .collect();
+            // An explicit name the module does not define still carries
+            // `NO_CONST` so the VM refuses it when the declaration runs, exactly
+            // as it does without `export all`.
+            for exported in names {
+                if !declared.contains(&exported) && !objects.contains(&exported) {
+                    published.push(exported);
                 }
             }
+            published
+        } else {
             names
         };
         for name in names {
@@ -1921,7 +1934,7 @@ impl Compiler {
                 code,
                 Opcode::Export,
                 index,
-                if all || known { 0 } else { NO_CONST },
+                if known { 0 } else { NO_CONST },
                 line,
                 column,
             );

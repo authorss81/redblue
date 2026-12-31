@@ -2205,10 +2205,12 @@ fn analyze(source: &str, stop: Option<usize>) -> Result<Analysis, String> {
                     }
                 }
             }
-            // A module's last `export` decides which of its top-level names it
-            // publishes, exactly as `parser::module_exports` and the runtime's
-            // `declare_module` read it. Outside a module declaration an
-            // `export` publishes nothing and is ignored.
+            // A module's `export` statements decide which of its top-level
+            // names it publishes, exactly as `parser::module_exports` and the
+            // runtime's `declare_module` read them: names accumulate across
+            // statements and any `all` publishes the whole public surface.
+            // Outside a module declaration an `export` publishes nothing and
+            // is ignored.
             TokenKind::Export => {
                 if let Some(owner) = frames.last().and_then(|frame| frame.module) {
                     let mut names = Vec::new();
@@ -2229,7 +2231,15 @@ fn analyze(source: &str, stop: Option<usize>) -> Result<Analysis, String> {
                             _ => cursor += 1,
                         }
                     }
-                    module_exports.insert(owner, (names, all));
+                    let entry = module_exports
+                        .entry(owner)
+                        .or_insert_with(|| (Vec::new(), false));
+                    for name in names {
+                        if !entry.0.contains(&name) {
+                            entry.0.push(name);
+                        }
+                    }
+                    entry.1 |= all;
                 }
             }
             TokenKind::Has => {
