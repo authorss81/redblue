@@ -465,6 +465,9 @@ impl Linter {
             Expr::Unary { expr, .. } => {
                 self.analyze_expr(expr);
             }
+            Expr::TypeApplication { base, .. } => {
+                self.analyze_expr(base);
+            }
             Expr::Call { name, args, .. } => {
                 self.use_name(name);
                 for arg in args {

@@ -1831,6 +1831,7 @@ impl<'a> FunctionLowerer<'a> {
                 self.emit_value(span, TypedIrOp::ConstBool(*flag), TypedType::Bool)
             }
             Expr::Nothing => self.emit_value(span, TypedIrOp::ConstNothing, TypedType::Nothing),
+            Expr::TypeApplication { base, .. } => self.lower_expr(base, span),
             Expr::Variable(name, _) => {
                 if let Some(value) = self.env.get(name) {
                     Ok(*value)

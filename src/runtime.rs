@@ -45,10 +45,7 @@ use crate::value::{CapturedScope, Fields, Shared, Value, ValueKind, ValueKindOpt
 /// `Option.Some(5)` constructs one.
 pub(crate) fn enum_object_body(variants: &[EnumVariant]) -> Vec<Stmt> {
     fn variant_record(variant: &EnumVariant, params: &[String]) -> Expr {
-        let mut fields = vec![(
-            "variant".to_string(),
-            Expr::Text(variant.name.clone()),
-        )];
+        let mut fields = vec![("variant".to_string(), Expr::Text(variant.name.clone()))];
         if params.len() == 1 {
             fields.push((
                 "value".to_string(),

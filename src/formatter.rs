@@ -1198,6 +1198,10 @@ impl Formatter {
             Expr::YesNo(b) => self.write(if *b { "yes" } else { "no" }),
             Expr::Nothing => self.write("nothing"),
             Expr::Variable(name, _) => self.write(name),
+            Expr::TypeApplication { base, type_args } => {
+                self.format_expression_at(base, precedence);
+                self.write_call_type_args(type_args);
+            }
             Expr::Binary { op, left, right } => {
                 // Every level above binds left to right, so the left side needs
                 // parentheses only when it is looser than this operator, and the
@@ -1242,7 +1246,11 @@ impl Formatter {
                 }
                 self.format_expression_at(operand, PRECEDENCE_UNARY);
             }
-            Expr::Call { name, args, type_args } => {
+            Expr::Call {
+                name,
+                args,
+                type_args,
+            } => {
                 self.write(name);
                 self.write_call_type_args(type_args);
                 self.write_arguments(args);

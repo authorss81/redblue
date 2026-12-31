@@ -4358,7 +4358,10 @@ impl Vm {
                 body,
                 ..
             } => self.declare_object(name, extends.as_ref(), body),
-            Statement::Enum { .. } => Ok(Value::Nothing()),
+            Statement::Enum { name, variants, .. } => {
+                let body = crate::runtime::enum_object_body(variants);
+                self.declare_object(name, None, &body)
+            }
             Statement::Using {
                 resource,
                 name,
@@ -4722,6 +4725,7 @@ impl Vm {
             Expr::Text(s) => Ok(Value::Text(s.as_str())),
             Expr::YesNo(b) => Ok(Value::YesNo(*b)),
             Expr::Nothing => Ok(Value::Nothing()),
+            Expr::TypeApplication { base, .. } => self.evaluate(base),
             Expr::Variable(name, _) => self.get_var(name).ok_or_else(|| {
                 if name == "$_" {
                     Error::Runtime(
@@ -5179,6 +5183,19 @@ impl Vm {
                 .map(str::to_string)
                 .unwrap_or_else(|| name.clone()),
             Expr::Variable(name, _) => name.clone(),
+            Expr::TypeApplication { base, .. } => match base.as_ref() {
+                Expr::Variable(name, _) => name.clone(),
+                _ => {
+                    let this = self.evaluate(receiver)?;
+                    return Err(Error::Runtime(
+                        format!(
+                            "Cannot call method '{}' on {}, which is not an object",
+                            method, this
+                        ),
+                        self.span(),
+                    ));
+                }
+            },
             _ => {
                 let this = self.evaluate(receiver)?;
                 // `xs.map(f)` is the method spelling of the higher-order builtin,

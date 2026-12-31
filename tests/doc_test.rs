@@ -424,3 +424,34 @@ fn edge_cli_malformed_source_reports_doc_error() {
         "the failure must name the missing end, got: {stderr}"
     );
 }
+
+#[test]
+fn doc_renders_enum_variant_payload_types() {
+    let source = "\
+enum Option<T>
+    Some of T
+    None
+end
+enum Pair
+    Both of number and text
+end
+";
+    let markdown = redblue::doc::generate(source).expect("valid source");
+
+    assert!(
+        markdown.contains("## `enum Option<T>`"),
+        "generic enum heading missing:\n{markdown}"
+    );
+    assert!(
+        markdown.contains("### `Some of T`"),
+        "variant payload type must be documented:\n{markdown}"
+    );
+    assert!(
+        markdown.contains("### `None`"),
+        "unit variant heading missing:\n{markdown}"
+    );
+    assert!(
+        markdown.contains("### `Both of number and text`"),
+        "multi-type variant payload must be documented:\n{markdown}"
+    );
+}

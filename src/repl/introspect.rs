@@ -574,6 +574,7 @@ fn push_expression<'a>(
             pending.push(Pending::Expr(left));
         }
         Expr::Unary { expr, .. } => pending.push(Pending::Expr(expr)),
+        Expr::TypeApplication { base, .. } => pending.push(Pending::Expr(base)),
         Expr::Call { name, args, .. } => {
             calls.push(Call {
                 receiver: None,

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 use crate::error::Result;
 use crate::lexer::Lexer;
-use crate::parser::{self, Statement, Stmt};
+use crate::parser::{self, Statement, Stmt, TypeExpr};
 
 /// Renders the API reference for `source` as Markdown.
 ///
@@ -226,7 +226,21 @@ impl Writer<'_> {
                 self.heading(depth, &format!("enum {name}{params}"));
                 self.prose(stmt.span.line);
                 for variant in variants {
-                    self.heading(depth + 1, &variant.name);
+                    let signature = if variant.payload.is_empty() {
+                        variant.name.clone()
+                    } else {
+                        format!(
+                            "{} of {}",
+                            variant.name,
+                            variant
+                                .payload
+                                .iter()
+                                .map(TypeExpr::describe)
+                                .collect::<Vec<_>>()
+                                .join(" and ")
+                        )
+                    };
+                    self.heading(depth + 1, &signature);
                 }
             }
             _ => {}

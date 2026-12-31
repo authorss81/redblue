@@ -170,6 +170,11 @@ pub struct Analyzer {
     /// with that scope, leaving the outer function's signature intact for every
     /// call outside it.
     function_signatures: Vec<HashMap<String, TypeSignature>>,
+    /// Type parameters of each declared generic object and enum, so an
+    /// instantiation such as `Box<number>` can be checked for arity and its
+    /// methods for concrete argument types.
+    generic_objects: HashMap<String, Vec<String>>,
+    generic_enums: HashMap<String, Vec<String>>,
     /// Method signatures, keyed first by the object that declares the method
     /// and then by the method name.
     ///
@@ -242,6 +247,15 @@ pub struct Analyzer {
     forward_effectful_callables: Vec<HashSet<String>>,
 }
 
+/// The concrete type arguments written on a receiver, when it is a
+/// `Box<number>` type application.
+fn receiver_type_application_args(expr: &Expr) -> Option<&[TypeExpr]> {
+    match expr {
+        Expr::TypeApplication { type_args, .. } => Some(type_args.as_slice()),
+        _ => None,
+    }
+}
+
 /// A statement's position, which is what an annotation is keyed by.
 type StmtKey = (usize, usize);
 
@@ -252,6 +266,8 @@ struct TypeSignature {
     params: Vec<Option<(TypeExpr, Span)>>,
     /// The declared return type, and the span of the colon that introduced it.
     returns: Option<(TypeExpr, Span)>,
+    /// The generic type parameters the declaration carries, in source order.
+    type_params: Vec<String>,
 }
 
 impl Analyzer {
@@ -309,6 +325,8 @@ impl Analyzer {
             typed_scopes: vec![HashMap::new()],
             function_signatures: vec![HashMap::new()],
             method_signatures: HashMap::new(),
+            generic_objects: HashMap::new(),
+            generic_enums: HashMap::new(),
             field_types: HashMap::new(),
             object_parents: HashMap::new(),
             object_scopes: HashMap::new(),
@@ -440,6 +458,8 @@ impl Analyzer {
         // which would report contradictions against a declaration that program
         // does not contain or hide a shadow that it does.
         self.method_signatures.clear();
+        self.generic_objects.clear();
+        self.generic_enums.clear();
         self.field_types.clear();
         self.object_parents.clear();
         self.object_scopes.clear();
@@ -537,6 +557,7 @@ impl Analyzer {
         TypeSignature {
             params,
             returns: self.return_annotations.get(&key).cloned(),
+            type_params: Vec::new(),
         }
     }
 
@@ -654,9 +675,27 @@ impl Analyzer {
                 }
                 TypeExpr::List(Box::new(element.unwrap_or(TypeExpr::Anything)))
             }
-            Expr::Call { name, .. } => self
+            Expr::Call {
+                name, type_args, ..
+            } => self
                 .function_signature(name)
-                .and_then(|signature| signature.returns)
+                .and_then(|signature| {
+                    let (ty, span) = signature.returns?;
+                    if !type_args.is_empty()
+                        && !signature.type_params.is_empty()
+                        && type_args.len() == signature.type_params.len()
+                    {
+                        let subst: HashMap<String, TypeExpr> = signature
+                            .type_params
+                            .iter()
+                            .cloned()
+                            .zip(type_args.iter().cloned())
+                            .collect();
+                        Some((ty.substitute(&subst), span))
+                    } else {
+                        Some((ty, span))
+                    }
+                })
                 .map(|(ty, _)| ty)
                 .unwrap_or(TypeExpr::Anything),
             _ => TypeExpr::Anything,
@@ -679,6 +718,138 @@ impl Analyzer {
                         index + 1,
                         name,
                         declared.describe(),
+                        actual.describe()
+                    ),
+                    *annotation_span,
+                );
+            }
+        }
+    }
+
+    /// Checks the explicit type arguments against a declaration's parameter
+    /// list, then checks each value argument against the substituted parameter
+    /// type. Reports an arity mismatch in terms of the declared parameters, so
+    /// the diagnostic names the generic parameter that is wrong.
+    fn check_call_signature(
+        &mut self,
+        kind: &str,
+        name: &str,
+        signature: &TypeSignature,
+        type_args: &[TypeExpr],
+        args: &[Expr],
+        span: Span,
+    ) {
+        if type_args.is_empty() {
+            // A generic declaration can also be called through the dynamic
+            // path, where no explicit type arguments were written and the
+            // uninstantiated parameter is the gradual unknown.
+            self.check_arguments(name, signature, args);
+            return;
+        }
+        if !self.check_type_args_arity(kind, name, &signature.type_params, type_args, span) {
+            return;
+        }
+        let subst: HashMap<String, TypeExpr> = signature
+            .type_params
+            .iter()
+            .cloned()
+            .zip(type_args.iter().cloned())
+            .collect();
+        self.check_generic_arguments(name, signature, &subst, span, args);
+    }
+
+    /// Reports an arity mismatch between the written type arguments and the
+    /// declaration's generic type parameters. A non-generic declaration given
+    /// type arguments is the zero-parameter case of the same check.
+    fn check_type_args_arity(
+        &mut self,
+        kind: &str,
+        name: &str,
+        params: &[String],
+        type_args: &[TypeExpr],
+        span: Span,
+    ) -> bool {
+        if params.is_empty() {
+            if type_args.is_empty() {
+                return true;
+            }
+            self.add_error(
+                &format!(
+                    "'{}' is not a generic {} but was given {} type argument(s)",
+                    name,
+                    kind,
+                    type_args.len()
+                ),
+                span,
+            );
+            return false;
+        }
+        if type_args.len() != params.len() {
+            let names = params
+                .iter()
+                .map(|parameter| format!("'{}'", parameter))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.add_error(
+                &format!(
+                    "Generic {} '{}' declares {} type parameter(s) ({}), but {} type argument(s) were given",
+                    kind,
+                    name,
+                    params.len(),
+                    names,
+                    type_args.len()
+                ),
+                span,
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Checks value arguments against parameter annotations after substituting
+    /// a generic instantiation. The message names the declared type parameter
+    /// as well as the concrete type it was instantiated as.
+    fn check_generic_arguments(
+        &mut self,
+        name: &str,
+        signature: &TypeSignature,
+        subst: &HashMap<String, TypeExpr>,
+        _span: Span,
+        args: &[Expr],
+    ) {
+        for (index, (arg, declared)) in args.iter().zip(signature.params.iter()).enumerate() {
+            let Some((declared, annotation_span)) = declared else {
+                continue;
+            };
+            let concrete = declared.substitute(subst);
+            let actual = self.infer_type(arg);
+            if !actual.admits(&concrete) {
+                let parameters = declared.parameters();
+                let note = if parameters.is_empty() {
+                    String::new()
+                } else {
+                    let names = parameters
+                        .iter()
+                        .map(|parameter| format!("'{}'", parameter))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if concrete != *declared {
+                        format!(
+                            " (type parameter {} instantiated as {})",
+                            names,
+                            concrete.describe()
+                        )
+                    } else {
+                        format!(" (type parameter {})", names)
+                    }
+                };
+                self.add_error(
+                    &format!(
+                        "Argument {} of '{}' is declared as {}{}, but the value is {}",
+                        index + 1,
+                        name,
+                        declared.describe(),
+                        note,
                         actual.describe()
                     ),
                     *annotation_span,
@@ -1663,6 +1834,7 @@ impl Analyzer {
             }
             Statement::Function {
                 name,
+                type_params,
                 params,
                 body,
                 needs,
@@ -1671,6 +1843,7 @@ impl Analyzer {
             }
             | Statement::AsyncFunction {
                 name,
+                type_params,
                 params,
                 body,
                 needs,
@@ -1682,7 +1855,8 @@ impl Analyzer {
                 self.declare(name);
                 self.mark_effectful_callable(name, effectful_callable);
                 self.functions.insert(name.clone(), params.clone());
-                let signature = self.declared_signature(span, params);
+                let mut signature = self.declared_signature(span, params);
+                signature.type_params = type_params.clone();
                 if let Some(scope) = self.function_signatures.last_mut() {
                     scope.insert(name.clone(), signature.clone());
                 }
@@ -1731,6 +1905,7 @@ impl Analyzer {
             }
             Statement::Method {
                 name,
+                type_params,
                 params,
                 body,
                 needs,
@@ -1738,7 +1913,8 @@ impl Analyzer {
                 ..
             } => {
                 self.refuse_last_value_target(name, span);
-                let signature = self.declared_signature(span, params);
+                let mut signature = self.declared_signature(span, params);
+                signature.type_params = type_params.clone();
                 if let Some(object) = self.current_object.clone() {
                     self.method_signatures
                         .entry(object)
@@ -1798,12 +1974,17 @@ impl Analyzer {
             }
             Statement::Object {
                 name,
+                type_params,
                 extends,
                 body,
                 ..
             } => {
                 self.refuse_last_value_target(name, span);
                 let name_token = self.declare_binding(name);
+                if !type_params.is_empty() {
+                    self.generic_objects
+                        .insert(name.clone(), type_params.clone());
+                }
                 self.object_parents.insert(name.clone(), extends.clone());
                 self.object_scopes
                     .insert(name.clone(), self.current_scope_id());
@@ -2004,9 +2185,48 @@ impl Analyzer {
                 self.analyze_body(body);
                 self.pop_scope();
             }
-            Statement::Enum { name, .. } => {
+            Statement::Enum {
+                name,
+                type_params,
+                variants,
+            } => {
                 self.refuse_last_value_target(name, span);
-                self.declare_binding(name);
+                let name_token = self.declare_binding(name);
+                if !type_params.is_empty() {
+                    self.generic_enums.insert(name.clone(), type_params.clone());
+                }
+                self.object_parents.insert(name.clone(), None);
+                self.object_scopes
+                    .insert(name.clone(), self.current_scope_id());
+                self.object_tokens.insert(name.clone(), name_token);
+                let body = crate::runtime::enum_object_body(variants);
+                self.push_scope();
+                self.declare("this");
+                let previous_object = self.current_object.replace(name.clone());
+                self.analyze_deferred_body(&body);
+                self.current_object = previous_object;
+                self.pop_scope();
+                // A variant's payload types are the enum's declared variant
+                // types, carried by substitution when the enum is instantiated:
+                // `Option<number>.Some("text")` reports that `'T'` was
+                // instantiated as number. The lowered constructor methods carry
+                // no annotations of their own, so record the signatures here.
+                let variants_map = self.method_signatures.entry(name.clone()).or_default();
+                for variant in variants {
+                    let params = variant
+                        .payload
+                        .iter()
+                        .map(|ty| Some((ty.clone(), span)))
+                        .collect();
+                    variants_map.insert(
+                        variant.name.clone(),
+                        TypeSignature {
+                            params,
+                            returns: None,
+                            type_params: Vec::new(),
+                        },
+                    );
+                }
             }
             Statement::Export { .. } => {}
             Statement::Expr(expr) => {
@@ -2034,6 +2254,16 @@ impl Analyzer {
                     Some(name.clone())
                 }
             }
+            Expr::TypeApplication { base, .. } => match base.as_ref() {
+                Expr::Variable(name, _) if self.object_parents.contains_key(name) => {
+                    if self.object_name_is_shadowed(name) {
+                        None
+                    } else {
+                        Some(name.clone())
+                    }
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -2189,7 +2419,26 @@ impl Analyzer {
             Expr::Unary { op: _, expr } => {
                 self.analyze_expr(expr, span);
             }
-            Expr::Call { name, args, .. } => {
+            Expr::TypeApplication { base, type_args } => {
+                self.analyze_expr(base, span);
+                if let Expr::Variable(name, _) = &**base {
+                    let params = self
+                        .generic_objects
+                        .get(name)
+                        .or_else(|| self.generic_enums.get(name))
+                        .cloned();
+                    if let Some(params) = params {
+                        self.check_type_args_arity("object", name, &params, type_args, *span);
+                    } else if !type_args.is_empty() && self.object_parents.contains_key(name) {
+                        self.check_type_args_arity("object", name, &[], type_args, *span);
+                    }
+                }
+            }
+            Expr::Call {
+                name,
+                args,
+                type_args,
+            } => {
                 for arg in args {
                     self.analyze_expr(arg, span);
                     self.refuse_effectful_callable_argument(arg, span);
@@ -2204,7 +2453,7 @@ impl Analyzer {
                 }
                 // Function existence is checked at runtime for builtins
                 if let Some(signature) = self.function_signature(name) {
-                    self.check_arguments(name, &signature, args);
+                    self.check_call_signature("function", name, &signature, type_args, args, *span);
                 }
             }
             Expr::Property { object, property } => {
@@ -2217,7 +2466,7 @@ impl Analyzer {
                 receiver,
                 method,
                 args,
-                ..
+                type_args: method_type_args,
             } => {
                 let module_target = match &**receiver {
                     // A bare receiver may be a module rather than a variable —
@@ -2281,7 +2530,41 @@ impl Analyzer {
                         self.refuse_known_parallel_effect(&format!("{object}.{method}"), *span);
                     }
                     if let Some(signature) = self.resolve_method_signature(&object, method) {
-                        self.check_arguments(method, &signature, args);
+                        let mut subst = HashMap::new();
+                        if let Some(type_args) = receiver_type_application_args(receiver) {
+                            if let Some(params) = self
+                                .generic_objects
+                                .get(&object)
+                                .or_else(|| self.generic_enums.get(&object))
+                                .cloned()
+                            {
+                                if type_args.len() == params.len() {
+                                    for (param, argument) in params.iter().zip(type_args) {
+                                        subst.insert(param.clone(), argument.clone());
+                                    }
+                                }
+                            }
+                        }
+                        if !method_type_args.is_empty()
+                            && self.check_type_args_arity(
+                                "method",
+                                method,
+                                &signature.type_params,
+                                method_type_args,
+                                *span,
+                            )
+                        {
+                            for (param, argument) in
+                                signature.type_params.iter().zip(method_type_args)
+                            {
+                                subst.insert(param.clone(), argument.clone());
+                            }
+                        }
+                        if subst.is_empty() {
+                            self.check_arguments(method, &signature, args);
+                        } else {
+                            self.check_generic_arguments(method, &signature, &subst, *span, args);
+                        }
                     }
                 }
             }
@@ -2785,6 +3068,9 @@ fn collect_effect_scope_expr(
         Expr::Unary { expr, .. } | Expr::Property { object: expr, .. } => {
             collect_effect_scope_expr(expr, declared_modules, imports);
         }
+        Expr::TypeApplication { base, .. } => {
+            collect_effect_scope_expr(base, declared_modules, imports);
+        }
         Expr::Call { args, .. } => {
             for arg in args {
                 collect_effect_scope_expr(arg, declared_modules, imports);
@@ -3008,6 +3294,7 @@ impl EffectScan<'_> {
                 self.scan_expr(right);
             }
             Expr::Unary { expr, .. } => self.scan_expr(expr),
+            Expr::TypeApplication { base, .. } => self.scan_expr(base),
             Expr::Call { name, args, .. } => {
                 if stdlib::is_effectful(name) {
                     self.info.direct = true;
@@ -3449,8 +3736,8 @@ impl EffectDefCollector<'_> {
                         self.collect_expr(expr, current_object);
                     }
                 }
-                Statement::Enum { .. } => {
-                    self.declare_binding("__enum_placeholder_never_used", None);
+                Statement::Enum { name, .. } => {
+                    self.declare_binding(name, None);
                 }
                 Statement::Break
                 | Statement::Skip
@@ -3475,6 +3762,9 @@ impl EffectDefCollector<'_> {
             }
             Expr::Unary { expr, .. } | Expr::Property { object: expr, .. } => {
                 self.collect_expr(expr, current_object);
+            }
+            Expr::TypeApplication { base, .. } => {
+                self.collect_expr(base, current_object);
             }
             Expr::Call { args, .. } => {
                 for arg in args {

@@ -1712,6 +1712,7 @@ fn edge_a_program_nested_past_the_block_limit_is_refused() {
             span: Span::new(1, 1),
             statement: redblue::parser::Statement::Function {
                 name: "deep".to_string(),
+                type_params: Vec::new(),
                 params: Vec::new(),
                 body: statements,
                 cache: None,

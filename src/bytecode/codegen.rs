@@ -10,13 +10,13 @@
 //! captured scope. Resolving names to slots is a later stage and a version
 //! bump.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
 
 use crate::error::{Error, Result, Span};
 use crate::interpreter::ANONYMOUS_FUNCTION;
-use crate::parser::{BinaryOp, Expr, Pattern, Program, Statement, Stmt, UnaryOp};
+use crate::parser::{BinaryOp, Expr, Pattern, Program, Statement, Stmt, TypeExpr, UnaryOp};
 
 use crate::bytecode::format::{Block, BlockKind, Chunk, Constant, Instruction, MAX_BLOCK_DEPTH};
 use crate::bytecode::opcode::Opcode;
@@ -41,11 +41,14 @@ const USING_RESOURCE: &str = "$using_resource";
 
 /// Compiles a program that has already passed the frontend.
 pub fn compile(program: &Program) -> Result<Chunk> {
+    let plan = GenericPlan::build(program)?;
     let mut compiler = Compiler {
         constants: Vec::new(),
         names: IndexMap::new(),
         unfoldable: HashSet::new(),
         module_receivers: collect_module_receivers(&program.statements),
+        active_type_subst: HashMap::new(),
+        plan,
     };
 
     let main = compiler.block(
@@ -102,6 +105,534 @@ enum BodyKind {
     ObjectDeclarations,
 }
 
+/// A generic declaration discovered before compilation: its type parameter
+/// names and the body that is cloned into each specialization.
+#[derive(Clone)]
+struct GenericDecl {
+    params: Vec<String>,
+    body: Vec<Stmt>,
+}
+
+/// One concrete instantiation of a generic declaration.
+#[derive(Clone)]
+struct GenericSpec {
+    base: String,
+    args: Vec<TypeExpr>,
+}
+
+/// All generic declarations and concrete instantiations in a program.
+///
+/// The plan is a fixed point: a specialization's body may itself contain a call
+/// with concrete type arguments after its own type parameters are substituted,
+/// and that call becomes another specialization until nothing new appears.
+#[derive(Default)]
+struct GenericPlan {
+    functions: HashMap<String, GenericDecl>,
+    types: HashMap<String, GenericDecl>,
+    methods: HashMap<String, Vec<GenericDecl>>,
+    function_specs: IndexMap<String, GenericSpec>,
+    type_specs: IndexMap<String, GenericSpec>,
+    method_specs: IndexMap<String, GenericSpec>,
+    /// The first generic declaration seen, so a monomorphization budget error
+    /// points at the declaration that started the expansion.
+    source_span: Option<Span>,
+}
+
+/// The most concrete specializations one program may generate. Monomorphizing
+/// a recursive generic that grows its type arguments without bound would
+/// otherwise keep discovering fresh specializations forever; the budget turns
+/// that into a spanned compile error instead of an unbounded compile.
+const MAX_GENERIC_SPECIALIZATIONS: usize = 128;
+
+fn type_parameter_subst(params: &[String], args: &[TypeExpr]) -> HashMap<String, TypeExpr> {
+    params.iter().cloned().zip(args.iter().cloned()).collect()
+}
+
+fn substituted_type_args(
+    args: &[TypeExpr],
+    subst: Option<&HashMap<String, TypeExpr>>,
+) -> Vec<TypeExpr> {
+    match subst {
+        Some(subst) if !subst.is_empty() => args.iter().map(|ty| ty.substitute(subst)).collect(),
+        _ => args.to_vec(),
+    }
+}
+
+fn record_function_spec(plan: &mut GenericPlan, name: &str, args: &[TypeExpr]) {
+    let Some(decl) = plan.functions.get(name) else {
+        return;
+    };
+    if decl.params.len() != args.len() || args.iter().any(TypeExpr::contains_parameter) {
+        return;
+    }
+    let key = TypeExpr::specialize_name(name, args);
+    plan.function_specs
+        .entry(key)
+        .or_insert_with(|| GenericSpec {
+            base: name.to_string(),
+            args: args.to_vec(),
+        });
+}
+
+fn record_type_spec(plan: &mut GenericPlan, name: &str, args: &[TypeExpr]) {
+    let Some(decl) = plan.types.get(name) else {
+        return;
+    };
+    if decl.params.len() != args.len() || args.iter().any(TypeExpr::contains_parameter) {
+        return;
+    }
+    let key = TypeExpr::specialize_name(name, args);
+    plan.type_specs.entry(key).or_insert_with(|| GenericSpec {
+        base: name.to_string(),
+        args: args.to_vec(),
+    });
+}
+
+/// Records a concrete instantiation of a generic method. A method is checked
+/// against its own declaration when the object's body is compiled; the plan
+/// just needs to remember every distinct concrete type-argument list so a
+/// specialized method block exists for it.
+fn record_method_spec(plan: &mut GenericPlan, name: &str, args: &[TypeExpr]) {
+    if args.iter().any(TypeExpr::contains_parameter) {
+        return;
+    }
+    let Some(decls) = plan.methods.get(name) else {
+        return;
+    };
+    if !decls.iter().any(|decl| decl.params.len() == args.len()) {
+        return;
+    }
+    let key = TypeExpr::specialize_name(name, args);
+    plan.method_specs.entry(key).or_insert_with(|| GenericSpec {
+        base: name.to_string(),
+        args: args.to_vec(),
+    });
+}
+
+fn collect_generic_decl_in_statements(statements: &[Stmt], plan: &mut GenericPlan) {
+    for stmt in statements {
+        match &stmt.statement {
+            Statement::Function {
+                name,
+                type_params,
+                body,
+                ..
+            }
+            | Statement::AsyncFunction {
+                name,
+                type_params,
+                body,
+                ..
+            } => {
+                if !type_params.is_empty() {
+                    if plan.source_span.is_none() {
+                        plan.source_span = Some(stmt.span);
+                    }
+                    plan.functions.insert(
+                        name.clone(),
+                        GenericDecl {
+                            params: type_params.clone(),
+                            body: body.clone(),
+                        },
+                    );
+                }
+                collect_generic_decl_in_statements(body, plan);
+            }
+            Statement::Method {
+                name,
+                type_params,
+                body,
+                ..
+            } => {
+                if !type_params.is_empty() {
+                    if plan.source_span.is_none() {
+                        plan.source_span = Some(stmt.span);
+                    }
+                    plan.methods
+                        .entry(name.clone())
+                        .or_default()
+                        .push(GenericDecl {
+                            params: type_params.clone(),
+                            body: body.clone(),
+                        });
+                }
+                collect_generic_decl_in_statements(body, plan);
+            }
+            Statement::Object {
+                name,
+                type_params,
+                body,
+                ..
+            } => {
+                if !type_params.is_empty() {
+                    if plan.source_span.is_none() {
+                        plan.source_span = Some(stmt.span);
+                    }
+                    plan.types.insert(
+                        name.clone(),
+                        GenericDecl {
+                            params: type_params.clone(),
+                            body: body.clone(),
+                        },
+                    );
+                }
+                collect_generic_decl_in_statements(body, plan);
+            }
+            Statement::Enum {
+                name,
+                type_params,
+                variants,
+            } => {
+                if !type_params.is_empty() {
+                    if plan.source_span.is_none() {
+                        plan.source_span = Some(stmt.span);
+                    }
+                    plan.types.insert(
+                        name.clone(),
+                        GenericDecl {
+                            params: type_params.clone(),
+                            body: crate::runtime::enum_object_body(variants),
+                        },
+                    );
+                }
+            }
+            Statement::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_generic_decl_in_statements(then_branch, plan);
+                collect_generic_decl_in_statements(else_branch, plan);
+            }
+            Statement::Unless { body, .. }
+            | Statement::ForEach { body, .. }
+            | Statement::ParallelForEach { body, .. }
+            | Statement::ForRange { body, .. }
+            | Statement::Repeat { body, .. }
+            | Statement::RepeatUntil { body, .. }
+            | Statement::While { body, .. }
+            | Statement::Using { body, .. }
+            | Statement::Module { body, .. }
+            | Statement::Test { body, .. } => {
+                collect_generic_decl_in_statements(body, plan);
+            }
+            Statement::Try {
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                collect_generic_decl_in_statements(body, plan);
+                collect_generic_decl_in_statements(catch_body, plan);
+                collect_generic_decl_in_statements(finally_body, plan);
+            }
+            Statement::When {
+                otherwise: Some(body),
+                ..
+            } => collect_generic_decl_in_statements(body, plan),
+            _ => {}
+        }
+    }
+}
+
+fn collect_specs_in_statements(
+    statements: &[Stmt],
+    subst: Option<&HashMap<String, TypeExpr>>,
+    plan: &mut GenericPlan,
+) {
+    for stmt in statements {
+        match &stmt.statement {
+            Statement::Say(expr)
+            | Statement::Print(expr)
+            | Statement::Expr(expr)
+            | Statement::Set { value: expr, .. }
+            | Statement::Constant { value: expr, .. }
+            | Statement::SetProperty { value: expr, .. }
+            | Statement::Return(Some(expr))
+            | Statement::GiveBack(Some(expr)) => collect_specs_in_expr(expr, subst, plan),
+            Statement::Send { value, channel } => {
+                collect_specs_in_expr(value, subst, plan);
+                collect_specs_in_expr(channel, subst, plan);
+            }
+            Statement::SetMultiple { values, .. } => {
+                for value in values {
+                    collect_specs_in_expr(value, subst, plan);
+                }
+            }
+            Statement::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                collect_specs_in_expr(condition, subst, plan);
+                collect_specs_in_statements(then_branch, subst, plan);
+                collect_specs_in_statements(else_branch, subst, plan);
+            }
+            Statement::Unless { condition, body } => {
+                collect_specs_in_expr(condition, subst, plan);
+                collect_specs_in_statements(body, subst, plan);
+            }
+            Statement::ForEach { iterable, body, .. }
+            | Statement::ParallelForEach { iterable, body, .. } => {
+                collect_specs_in_expr(iterable, subst, plan);
+                collect_specs_in_statements(body, subst, plan);
+            }
+            Statement::ForRange {
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                collect_specs_in_expr(start, subst, plan);
+                collect_specs_in_expr(end, subst, plan);
+                if let Some(step) = step {
+                    collect_specs_in_expr(step, subst, plan);
+                }
+                collect_specs_in_statements(body, subst, plan);
+            }
+            Statement::Repeat { count, body } => {
+                collect_specs_in_expr(count, subst, plan);
+                collect_specs_in_statements(body, subst, plan);
+            }
+            Statement::RepeatUntil {
+                body, condition, ..
+            } => {
+                collect_specs_in_expr(condition, subst, plan);
+                collect_specs_in_statements(body, subst, plan);
+            }
+            Statement::While { condition, body } => {
+                collect_specs_in_expr(condition, subst, plan);
+                collect_specs_in_statements(body, subst, plan);
+            }
+            Statement::Function {
+                body,
+                needs,
+                guarantees,
+                ..
+            }
+            | Statement::AsyncFunction {
+                body,
+                needs,
+                guarantees,
+                ..
+            }
+            | Statement::Method {
+                body,
+                needs,
+                guarantees,
+                ..
+            } => {
+                for condition in needs.iter().chain(guarantees.iter()) {
+                    collect_specs_in_expr(condition, subst, plan);
+                }
+                collect_specs_in_statements(body, subst, plan);
+            }
+            Statement::Has {
+                default: Some(default),
+                ..
+            } => collect_specs_in_expr(default, subst, plan),
+            Statement::Object { body, .. } => {
+                collect_specs_in_statements(body, subst, plan);
+            }
+            Statement::Try {
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                collect_specs_in_statements(body, subst, plan);
+                collect_specs_in_statements(catch_body, subst, plan);
+                collect_specs_in_statements(finally_body, subst, plan);
+            }
+            Statement::Using { resource, body, .. } => {
+                collect_specs_in_expr(resource, subst, plan);
+                collect_specs_in_statements(body, subst, plan);
+            }
+            Statement::Module { body, .. } | Statement::Test { body, .. } => {
+                collect_specs_in_statements(body, subst, plan);
+            }
+            Statement::When {
+                value,
+                arms,
+                otherwise,
+            } => {
+                collect_specs_in_expr(value, subst, plan);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        collect_specs_in_expr(guard, subst, plan);
+                    }
+                    collect_specs_in_statements(&arm.body, subst, plan);
+                }
+                if let Some(body) = otherwise {
+                    collect_specs_in_statements(body, subst, plan);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_specs_in_expr(
+    expr: &Expr,
+    subst: Option<&HashMap<String, TypeExpr>>,
+    plan: &mut GenericPlan,
+) {
+    match expr {
+        Expr::Binary { left, right, .. } => {
+            collect_specs_in_expr(left, subst, plan);
+            collect_specs_in_expr(right, subst, plan);
+        }
+        Expr::Unary { expr, .. } => collect_specs_in_expr(expr, subst, plan),
+        Expr::Call {
+            name,
+            args,
+            type_args,
+        } => {
+            for arg in args {
+                collect_specs_in_expr(arg, subst, plan);
+            }
+            if !type_args.is_empty() {
+                let concrete = substituted_type_args(type_args, subst);
+                record_function_spec(plan, name, &concrete);
+            }
+        }
+        Expr::Property { object, .. } => collect_specs_in_expr(object, subst, plan),
+        Expr::TypeApplication { base, type_args } => {
+            collect_specs_in_expr(base, subst, plan);
+            if let Expr::Variable(name, _) = base.as_ref() {
+                let concrete = substituted_type_args(type_args, subst);
+                record_type_spec(plan, name, &concrete);
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            args,
+            method,
+            type_args,
+        } => {
+            collect_specs_in_expr(receiver, subst, plan);
+            for arg in args {
+                collect_specs_in_expr(arg, subst, plan);
+            }
+            if !type_args.is_empty() {
+                let concrete = substituted_type_args(type_args, subst);
+                record_method_spec(plan, method, &concrete);
+            }
+        }
+        Expr::Index { object, index } => {
+            collect_specs_in_expr(object, subst, plan);
+            collect_specs_in_expr(index, subst, plan);
+        }
+        Expr::InterpolatedText(parts) | Expr::List(parts) => {
+            for part in parts {
+                collect_specs_in_expr(part, subst, plan);
+            }
+        }
+        Expr::Record(fields) => {
+            for (_, value) in fields {
+                collect_specs_in_expr(value, subst, plan);
+            }
+        }
+        Expr::FunctionLiteral { body, .. } => collect_specs_in_statements(body, subst, plan),
+        Expr::Expect { actual, expected } => {
+            collect_specs_in_expr(actual, subst, plan);
+            collect_specs_in_expr(expected, subst, plan);
+        }
+        Expr::MightFail(inner) => collect_specs_in_expr(inner, subst, plan),
+        Expr::ChannelCreate {
+            capacity: Some(capacity),
+        } => collect_specs_in_expr(capacity, subst, plan),
+        Expr::ChannelReceive { channel } => collect_specs_in_expr(channel, subst, plan),
+        Expr::Spawn { call, .. } => collect_specs_in_expr(call, subst, plan),
+        Expr::Await { task } => collect_specs_in_expr(task, subst, plan),
+        _ => {}
+    }
+}
+
+impl GenericPlan {
+    fn build(program: &Program) -> Result<Self> {
+        let mut plan = Self::default();
+        collect_generic_decl_in_statements(&program.statements, &mut plan);
+        collect_specs_in_statements(&program.statements, None, &mut plan);
+        plan.check_specialization_budget()?;
+        let mut processed_functions = HashSet::new();
+        let mut processed_types = HashSet::new();
+        loop {
+            let mut changed = false;
+            let function_specs: Vec<(String, GenericSpec)> = plan
+                .function_specs
+                .iter()
+                .map(|(key, spec)| (key.clone(), spec.clone()))
+                .collect();
+            for (key, spec) in function_specs {
+                if !processed_functions.insert(key) {
+                    continue;
+                }
+                if let Some(decl) = plan.functions.get(&spec.base).cloned() {
+                    let subst = type_parameter_subst(&decl.params, &spec.args);
+                    collect_specs_in_statements(&decl.body, Some(&subst), &mut plan);
+                    changed = true;
+                }
+                plan.check_specialization_budget()?;
+            }
+            let type_specs: Vec<(String, GenericSpec)> = plan
+                .type_specs
+                .iter()
+                .map(|(key, spec)| (key.clone(), spec.clone()))
+                .collect();
+            for (key, spec) in type_specs {
+                if !processed_types.insert(key) {
+                    continue;
+                }
+                if let Some(decl) = plan.types.get(&spec.base).cloned() {
+                    let subst = type_parameter_subst(&decl.params, &spec.args);
+                    collect_specs_in_statements(&decl.body, Some(&subst), &mut plan);
+                    changed = true;
+                }
+                plan.check_specialization_budget()?;
+            }
+            let method_specs: Vec<(String, GenericSpec)> = plan
+                .method_specs
+                .iter()
+                .map(|(key, spec)| (key.clone(), spec.clone()))
+                .collect();
+            for (key, spec) in method_specs {
+                if !processed_types.insert(format!("method:{key}")) {
+                    continue;
+                }
+                let decls = plan.methods.get(&spec.base).cloned().unwrap_or_default();
+                for decl in decls {
+                    if decl.params.len() != spec.args.len() {
+                        continue;
+                    }
+                    let subst = type_parameter_subst(&decl.params, &spec.args);
+                    collect_specs_in_statements(&decl.body, Some(&subst), &mut plan);
+                    changed = true;
+                }
+                plan.check_specialization_budget()?;
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(plan)
+    }
+
+    fn check_specialization_budget(&self) -> Result<()> {
+        let total = self.function_specs.len() + self.type_specs.len() + self.method_specs.len();
+        if total <= MAX_GENERIC_SPECIALIZATIONS {
+            return Ok(());
+        }
+        Err(Error::Parser(
+            format!(
+                "generic monomorphization exceeded {MAX_GENERIC_SPECIALIZATIONS} concrete specializations; a recursive generic instantiation grows its type arguments without bound"
+            ),
+            self.source_span.unwrap_or_else(|| Span::new(1, 1)),
+        ))
+    }
+}
+
 struct Compiler {
     constants: Vec<Constant>,
     /// Text constants already in the pool, so a name used a hundred times is
@@ -133,6 +664,30 @@ struct Compiler {
     /// `Module.member`; ordinary variables keep the plain load so native and
     /// JIT tiers are not forced off for every `record.field` read.
     module_receivers: HashSet<String>,
+    /// Type-parameter bindings active while a monomorphized specialization is
+    /// being compiled.
+    active_type_subst: HashMap<String, TypeExpr>,
+    /// Generic declarations and the concrete instantiations reachable from
+    /// the program, used to emit mangled specialized definitions.
+    plan: GenericPlan,
+}
+
+/// The code buffer and position a declaration is emitted at.
+struct EmitTarget<'a> {
+    code: &'a mut Vec<Instruction>,
+    blocks: &'a mut Vec<Block>,
+    depth: usize,
+    line: u32,
+    column: u32,
+}
+
+/// The pieces of a generic declaration shared by its specializations.
+struct GenericHeader<'a> {
+    name: &'a str,
+    type_params: &'a [String],
+    params: &'a [String],
+    body: &'a [Stmt],
+    span: Span,
 }
 
 /// Collects every module name, import name and import alias in the program.
@@ -309,6 +864,7 @@ fn collect_receivers_in_expr(expr: &Expr, names: &mut HashSet<String>) {
             collect_receivers_in_expr(right, names);
         }
         Expr::Unary { expr: inner, .. } => collect_receivers_in_expr(inner, names),
+        Expr::TypeApplication { base, .. } => collect_receivers_in_expr(base, names),
         Expr::Call { args, .. } => {
             for arg in args {
                 collect_receivers_in_expr(arg, names);
@@ -1120,13 +1676,13 @@ impl Compiler {
             }
             Statement::Function {
                 name,
+                type_params,
                 params,
                 body,
                 cache,
                 needs,
                 guarantees,
                 visibility: _,
-                ..
             } => {
                 if !needs.is_empty() || !guarantees.is_empty() {
                     return Err(Error::Parser(
@@ -1157,6 +1713,23 @@ impl Compiler {
                 );
                 let stored = self.text(name);
                 emit(code, Opcode::Store, stored, 0, line, column);
+                {
+                    let mut out = EmitTarget {
+                        code,
+                        blocks,
+                        depth,
+                        line,
+                        column,
+                    };
+                    let header = GenericHeader {
+                        name,
+                        type_params,
+                        params,
+                        body,
+                        span: stmt.span,
+                    };
+                    self.emit_function_specializations(&header, &mut out, false)?;
+                }
                 // The decoration is a call rather than a field on the block, so
                 // the `.rbc` format does not change: a compiled declaration is
                 // still the same instructions followed by a call that records
@@ -1179,12 +1752,12 @@ impl Compiler {
             }
             Statement::AsyncFunction {
                 name,
+                type_params,
                 params,
                 body,
                 cache,
                 needs,
                 guarantees,
-                visibility: _,
                 ..
             } => {
                 if !needs.is_empty() || !guarantees.is_empty() {
@@ -1215,6 +1788,23 @@ impl Compiler {
                 );
                 let stored = self.text(name);
                 emit(code, Opcode::Store, stored, 0, line, column);
+                {
+                    let mut out = EmitTarget {
+                        code,
+                        blocks,
+                        depth,
+                        line,
+                        column,
+                    };
+                    let header = GenericHeader {
+                        name,
+                        type_params,
+                        params,
+                        body,
+                        span: stmt.span,
+                    };
+                    self.emit_function_specializations(&header, &mut out, true)?;
+                }
                 if let Some(capacity) = cache {
                     let declared = self.text(name);
                     let capacity = self.constant(Constant::Number(*capacity as f64));
@@ -1232,6 +1822,7 @@ impl Compiler {
             }
             Statement::Method {
                 name,
+                type_params,
                 params,
                 body,
                 cache,
@@ -1266,6 +1857,23 @@ impl Compiler {
                     line,
                     column,
                 );
+                {
+                    let mut out = EmitTarget {
+                        code,
+                        blocks,
+                        depth,
+                        line,
+                        column,
+                    };
+                    let header = GenericHeader {
+                        name,
+                        type_params,
+                        params,
+                        body,
+                        span: stmt.span,
+                    };
+                    self.emit_method_specializations(&header, &mut out)?;
+                }
                 // A method inside an object is stored on the type rather than
                 // bound to a name, so its cache is attached after the object is
                 // registered; see `Statement::Object` below. One written outside
@@ -1301,80 +1909,49 @@ impl Compiler {
             }
             Statement::Object {
                 name,
+                type_params,
                 extends,
                 body,
-                ..
             } => {
-                // An object body compiles as two halves, and the split is the
-                // tree-walking VM's: `has` and `to can` go into the block that
-                // assembles the type, and everything else compiles into the
-                // *enclosing* block, after the `STORE` that binds the name.
-                //
-                // Running the rest inside the declaration's own block is what
-                // the file used to do, and it is why `object Inner` written
-                // inside `Outer`'s body reached for a declaration that was
-                // gone: the bytecode VM keeps one pending object, so the inner
-                // `DEF_OBJECT` overwrote the outer one's. With the split, the
-                // inner declaration runs after the enclosing type is registered
-                // and bound, which is the order `declare_object` uses — so
-                // `object Child extends Base` written inside `Base`'s body
-                // works, and a body whose only statements are `has` and
-                // `to can` compiles to the same bytes as before.
-                let (declarations, rest): (Vec<Stmt>, Vec<Stmt>) =
-                    body.iter().cloned().partition(|stmt| {
-                        matches!(
-                            stmt.statement,
-                            Statement::Has { .. } | Statement::Method { .. }
-                        )
-                    });
-                let cached_methods: Vec<(String, usize)> = declarations
-                    .iter()
-                    .filter_map(|stmt| match &stmt.statement {
-                        Statement::Method {
-                            name,
-                            cache: Some(capacity),
-                            ..
-                        } => Some((name.clone(), *capacity)),
-                        _ => None,
-                    })
-                    .collect();
-                let block = self.nested(
-                    Decl {
-                        kind: BlockKind::Object,
-                        name,
-                        arity: 0,
-                        params: &[],
-                        body: &declarations,
-                        span: stmt.span,
-                    },
-                    depth,
+                let mut out = EmitTarget {
+                    code,
                     blocks,
-                )?;
-                // The parent goes in as a name, interned like every other name
-                // in the program: a flag saying "this one extends something"
-                // would leave the file unable to say what.
-                let parent = match extends {
-                    Some(parent) => self.text(parent),
-                    None => NO_CONST,
+                    depth,
+                    line,
+                    column,
                 };
-                emit(code, Opcode::DefObject, block, parent, line, column);
-                let stored = self.text(name);
-                emit(code, Opcode::Store, stored, 0, line, column);
-                // The object is registered now, so each decorated method can be
-                // reached on its type and given its memory before any statement
-                // after the declaration can call it.
-                for (method, capacity) in cached_methods {
-                    let object = self.text(name);
-                    let method = self.text(&method);
-                    let capacity = self.constant(Constant::Number(capacity as f64));
-                    emit(code, Opcode::PushConst, object, 0, line, column);
-                    emit(code, Opcode::PushConst, method, 0, line, column);
-                    emit(code, Opcode::PushConst, capacity, 0, line, column);
-                    let declare = self.text(crate::stdlib::LRU_CACHE_DECLARE_METHOD);
-                    emit(code, Opcode::Call, declare, 3, line, column);
-                    emit(code, Opcode::Pop, 0, 0, line, column);
-                }
-                self.statements(&rest, code, blocks, depth, false, BodyKind::Statements)?;
+                self.compile_object(name, extends.as_deref(), body, stmt.span, &mut out)?;
+                let header = GenericHeader {
+                    name,
+                    type_params,
+                    params: &[],
+                    body,
+                    span: stmt.span,
+                };
+                self.emit_type_specializations(&header, extends.as_deref(), &mut out)?;
+            }
+            Statement::Enum {
+                name,
+                type_params,
+                variants,
+            } => {
+                let body = crate::runtime::enum_object_body(variants);
+                let mut out = EmitTarget {
+                    code,
+                    blocks,
+                    depth,
+                    line,
+                    column,
+                };
+                self.compile_object(name, None, &body, stmt.span, &mut out)?;
+                let header = GenericHeader {
+                    name,
+                    type_params,
+                    params: &[],
+                    body: &body,
+                    span: stmt.span,
+                };
+                self.emit_type_specializations(&header, None, &mut out)?;
             }
             Statement::Using {
                 resource,
@@ -1521,7 +2098,6 @@ impl Compiler {
             // rather than recording it. Inside one, the names are compiled by
             // `Compiler::module_exports` into the run of `EXPORT`s the module's
             // body block opens with, which is where the `MODULE` reads them.
-            Statement::Enum { .. } => {}
             Statement::Export { .. } => {}
             Statement::Test { name, body } => {
                 let block = self.nested(
@@ -1576,6 +2152,23 @@ impl Compiler {
                 let index = self.constant(Constant::Nothing);
                 emit(code, Opcode::PushConst, index, 0, line, column);
             }
+            Expr::TypeApplication { base, type_args } => {
+                if let Expr::Variable(name, _) = base.as_ref() {
+                    let concrete: Vec<TypeExpr> = type_args
+                        .iter()
+                        .map(|ty| ty.substitute(&self.active_type_subst))
+                        .collect();
+                    let target = if concrete.iter().any(TypeExpr::contains_parameter) {
+                        name.clone()
+                    } else {
+                        TypeExpr::specialize_name(name, &concrete)
+                    };
+                    let target = self.text(&target);
+                    emit(code, Opcode::Load, target, 0, line, column);
+                } else {
+                    self.expr(base, code, blocks, depth, line, column)?;
+                }
+            }
             Expr::Variable(name, _) => {
                 let name = self.text(name);
                 emit(code, Opcode::Load, name, 0, line, column);
@@ -1616,18 +2209,23 @@ impl Compiler {
                     column,
                 );
             }
-            Expr::Call { name, args, .. } => {
+            Expr::Call {
+                name,
+                args,
+                type_args,
+            } => {
                 for arg in args {
                     self.expr(arg, code, blocks, depth, line, column)?;
                 }
-                let name = self.text(name);
+                let callee = self.resolved_call_name(name, type_args);
+                let name = self.text(&callee);
                 emit(code, Opcode::Call, name, args.len() as u32, line, column);
             }
             Expr::MethodCall {
                 receiver,
                 method,
                 args,
-                ..
+                type_args,
             } => {
                 // A receiver that is a plain name is not loaded: `CALL_METHOD`
                 // already carries `receiver.method`, and resolves it against the
@@ -1635,13 +2233,16 @@ impl Compiler {
                 // need not exist — `json.parse` names a module, and `json` is
                 // never a variable. A receiver that is an expression is loaded,
                 // because the value is what says whether it is an object at all.
-                if !matches!(receiver.as_ref(), Expr::Variable(..)) {
+                if !matches!(
+                    receiver.as_ref(),
+                    Expr::Variable(..) | Expr::TypeApplication { .. }
+                ) {
                     self.expr(receiver, code, blocks, depth, line, column)?;
                 }
                 for arg in args {
                     self.expr(arg, code, blocks, depth, line, column)?;
                 }
-                let name = self.method_name(receiver, method);
+                let name = self.method_name(receiver, method, type_args);
                 emit(
                     code,
                     Opcode::CallMethod,
@@ -1723,11 +2324,16 @@ impl Compiler {
                 emit(code, Opcode::CallMethod, name, 1, line, column);
             }
             Expr::Spawn { call, span } => match call.as_ref() {
-                Expr::Call { name, args, .. } => {
+                Expr::Call {
+                    name,
+                    args,
+                    type_args,
+                } => {
                     for arg in args {
                         self.expr(arg, code, blocks, depth, line, column)?;
                     }
-                    let target = self.text(name);
+                    let resolved = self.resolved_call_name(name, type_args);
+                    let target = self.text(&resolved);
                     emit(code, Opcode::PushConst, target, 0, line, column);
                     let spawn = self.text(crate::stdlib::SPAWN_CALL);
                     emit(
@@ -1949,6 +2555,234 @@ impl Compiler {
         Ok(())
     }
 
+    /// Compiles one `object` (or lowered `enum`) declaration: the field and
+    /// method declarations become the type block, and any other statements in
+    /// the body run after the name is bound.
+    fn compile_object(
+        &mut self,
+        name: &str,
+        extends: Option<&str>,
+        body: &[Stmt],
+        span: Span,
+        out: &mut EmitTarget<'_>,
+    ) -> Result<()> {
+        let depth = out.depth;
+        let line = out.line;
+        let column = out.column;
+        let code = &mut *out.code;
+        let blocks = &mut *out.blocks;
+        let (declarations, rest): (Vec<Stmt>, Vec<Stmt>) = body.iter().cloned().partition(|stmt| {
+            matches!(
+                stmt.statement,
+                Statement::Has { .. } | Statement::Method { .. }
+            )
+        });
+        let cached_methods: Vec<(String, usize)> = declarations
+            .iter()
+            .filter_map(|stmt| match &stmt.statement {
+                Statement::Method {
+                    name,
+                    cache: Some(capacity),
+                    ..
+                } => Some((name.clone(), *capacity)),
+                _ => None,
+            })
+            .collect();
+        let block = self.nested(
+            Decl {
+                kind: BlockKind::Object,
+                name,
+                arity: 0,
+                params: &[],
+                body: &declarations,
+                span,
+            },
+            depth,
+            blocks,
+        )?;
+        let parent = match extends {
+            Some(parent) => self.text(parent),
+            None => NO_CONST,
+        };
+        emit(code, Opcode::DefObject, block, parent, line, column);
+        let stored = self.text(name);
+        emit(code, Opcode::Store, stored, 0, line, column);
+        for (method, capacity) in cached_methods {
+            let object = self.text(name);
+            let method = self.text(&method);
+            let capacity = self.constant(Constant::Number(capacity as f64));
+            emit(code, Opcode::PushConst, object, 0, line, column);
+            emit(code, Opcode::PushConst, method, 0, line, column);
+            emit(code, Opcode::PushConst, capacity, 0, line, column);
+            let declare = self.text(crate::stdlib::LRU_CACHE_DECLARE_METHOD);
+            emit(code, Opcode::Call, declare, 3, line, column);
+            emit(code, Opcode::Pop, 0, 0, line, column);
+        }
+        self.statements(&rest, code, blocks, depth, false, BodyKind::Statements)?;
+        Ok(())
+    }
+
+    /// Compiles a mangled specialized definition for every concrete
+    /// instantiation of a generic function declaration.
+    fn emit_function_specializations(
+        &mut self,
+        header: &GenericHeader<'_>,
+        out: &mut EmitTarget<'_>,
+        async_function: bool,
+    ) -> Result<()> {
+        if header.type_params.is_empty() {
+            return Ok(());
+        }
+        let specs: Vec<(String, Vec<TypeExpr>)> = self
+            .plan
+            .function_specs
+            .iter()
+            .filter(|(_, spec)| {
+                spec.base == header.name && spec.args.len() == header.type_params.len()
+            })
+            .map(|(key, spec)| (key.clone(), spec.args.clone()))
+            .collect();
+        let depth = out.depth;
+        let line = out.line;
+        let column = out.column;
+        let code = &mut *out.code;
+        let blocks = &mut *out.blocks;
+        for (mangled, args) in specs {
+            let subst = type_parameter_subst(header.type_params, &args);
+            let previous = std::mem::replace(&mut self.active_type_subst, subst);
+            let block = self.nested(
+                Decl {
+                    kind: BlockKind::Function,
+                    name: &mangled,
+                    arity: header.params.len(),
+                    params: header.params,
+                    body: header.body,
+                    span: header.span,
+                },
+                depth,
+                blocks,
+            )?;
+            self.active_type_subst = previous;
+            emit(
+                code,
+                Opcode::DefFunction,
+                block,
+                header.params.len() as u32,
+                line,
+                column,
+            );
+            let stored = self.text(&mangled);
+            emit(code, Opcode::Store, stored, 0, line, column);
+            if async_function {
+                let declared = self.text(&mangled);
+                emit(code, Opcode::PushConst, declared, 0, line, column);
+                let declare = self.text(crate::stdlib::ASYNC_DECLARE);
+                emit(code, Opcode::Call, declare, 1, line, column);
+                emit(code, Opcode::Pop, 0, 0, line, column);
+            }
+        }
+        Ok(())
+    }
+
+    /// Compiles mangled specialized method blocks for concrete instantiations
+    /// of a generic method declaration.
+    fn emit_method_specializations(
+        &mut self,
+        header: &GenericHeader<'_>,
+        out: &mut EmitTarget<'_>,
+    ) -> Result<()> {
+        if header.type_params.is_empty() {
+            return Ok(());
+        }
+        let specs: Vec<(String, Vec<TypeExpr>)> = self
+            .plan
+            .method_specs
+            .iter()
+            .filter(|(_, spec)| {
+                spec.base == header.name && spec.args.len() == header.type_params.len()
+            })
+            .map(|(key, spec)| (key.clone(), spec.args.clone()))
+            .collect();
+        let depth = out.depth;
+        let line = out.line;
+        let column = out.column;
+        let code = &mut *out.code;
+        let blocks = &mut *out.blocks;
+        for (mangled, args) in specs {
+            let mut subst = self.active_type_subst.clone();
+            subst.extend(type_parameter_subst(header.type_params, &args));
+            let previous = std::mem::replace(&mut self.active_type_subst, subst);
+            let block = self.nested(
+                Decl {
+                    kind: BlockKind::Method,
+                    name: &mangled,
+                    arity: header.params.len(),
+                    params: header.params,
+                    body: header.body,
+                    span: header.span,
+                },
+                depth,
+                blocks,
+            )?;
+            self.active_type_subst = previous;
+            emit(
+                code,
+                Opcode::DefMethod,
+                block,
+                header.params.len() as u32,
+                line,
+                column,
+            );
+        }
+        Ok(())
+    }
+
+    /// Compiles a mangled specialized object (or lowered enum) declaration for
+    /// every concrete instantiation of a generic type declaration.
+    fn emit_type_specializations(
+        &mut self,
+        header: &GenericHeader<'_>,
+        extends: Option<&str>,
+        out: &mut EmitTarget<'_>,
+    ) -> Result<()> {
+        if header.type_params.is_empty() {
+            return Ok(());
+        }
+        let specs: Vec<(String, Vec<TypeExpr>)> = self
+            .plan
+            .type_specs
+            .iter()
+            .filter(|(_, spec)| {
+                spec.base == header.name && spec.args.len() == header.type_params.len()
+            })
+            .map(|(key, spec)| (key.clone(), spec.args.clone()))
+            .collect();
+        for (mangled, args) in specs {
+            let subst = type_parameter_subst(header.type_params, &args);
+            let previous = std::mem::replace(&mut self.active_type_subst, subst);
+            self.compile_object(&mangled, extends, header.body, header.span, out)?;
+            self.active_type_subst = previous;
+        }
+        Ok(())
+    }
+
+    /// The specialized name for a call with explicit type arguments, or the
+    /// base name when there are none or a parameter is still unresolved.
+    fn resolved_call_name(&self, name: &str, type_args: &[TypeExpr]) -> String {
+        if type_args.is_empty() {
+            return name.to_string();
+        }
+        let concrete: Vec<TypeExpr> = type_args
+            .iter()
+            .map(|ty| ty.substitute(&self.active_type_subst))
+            .collect();
+        if concrete.iter().any(TypeExpr::contains_parameter) {
+            name.to_string()
+        } else {
+            TypeExpr::specialize_name(name, &concrete)
+        }
+    }
+
     /// The name a `CALL_METHOD` carries: the dotted `receiver.method` when the
     /// receiver is a name, and the bare method name when it is not.
     ///
@@ -1962,10 +2796,42 @@ impl Compiler {
     /// the runtime answers the one call the language has for such a receiver,
     /// `[1, 2, 3].map(f)`, and refuses the rest; see
     /// [`crate::bytecode::vm::BytecodeVm::call_method`].
-    fn method_name(&mut self, receiver: &Expr, method: &str) -> u32 {
+    fn method_name(&mut self, receiver: &Expr, method: &str, type_args: &[TypeExpr]) -> u32 {
+        let resolved_method = if type_args.is_empty() {
+            method.to_string()
+        } else {
+            let concrete: Vec<TypeExpr> = type_args
+                .iter()
+                .map(|ty| ty.substitute(&self.active_type_subst))
+                .collect();
+            if concrete.iter().any(TypeExpr::contains_parameter) {
+                method.to_string()
+            } else {
+                TypeExpr::specialize_name(method, &concrete)
+            }
+        };
         match receiver {
-            Expr::Variable(name, _) => self.text(&format!("{name}.{method}")),
-            _ => self.text(method),
+            Expr::Variable(name, _) => self.text(&format!("{name}.{resolved_method}")),
+            Expr::TypeApplication {
+                base,
+                type_args: receiver_args,
+            } => {
+                if let Expr::Variable(name, _) = base.as_ref() {
+                    let concrete: Vec<TypeExpr> = receiver_args
+                        .iter()
+                        .map(|ty| ty.substitute(&self.active_type_subst))
+                        .collect();
+                    let target = if concrete.iter().any(TypeExpr::contains_parameter) {
+                        name.clone()
+                    } else {
+                        TypeExpr::specialize_name(name, &concrete)
+                    };
+                    self.text(&format!("{target}.{resolved_method}"))
+                } else {
+                    self.text(&resolved_method)
+                }
+            }
+            _ => self.text(&resolved_method),
         }
     }
 

@@ -306,6 +306,9 @@ pub fn value_bytes(value: &Value) -> usize {
                         pending.push(Pending::Expression(left));
                     }
                     Expr::Unary { expr, .. } => pending.push(Pending::Expression(expr)),
+                    Expr::TypeApplication { base, .. } => {
+                        pending.push(Pending::Expression(base));
+                    }
                     Expr::Call { name, args, .. } => {
                         bytes += name.len();
                         pending.extend(args.iter().map(Pending::Expression));

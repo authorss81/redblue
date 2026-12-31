@@ -770,22 +770,43 @@ impl TypeExpr {
 
     /// A deterministic ASCII spelling of a type used to mangle specialized
     /// monomorphized definitions and keys.
+    ///
+    /// Composite constructor names are tagged and their components are
+    /// length-prefixed, so different trees never collapse to the same spelling:
+    /// `list of a<number>` (`list_of_generic#1:a#1:6:number`) and
+    /// `list_of_a<number>` (`generic#9:list_of_a#1:6:number`), or
+    /// `a_b<number>` and `a<b<number>>`, stay distinct. `$` is reserved for the
+    /// separator between top-level type arguments in
+    /// [`TypeExpr::specialize_name`], so it is escaped inside name components.
     pub fn mangle(&self) -> String {
+        fn sequence(tag: &str, parts: &[String]) -> String {
+            let mut out = String::from(tag);
+            for part in parts {
+                let escaped = part.replace('$', "~24");
+                out.push('#');
+                out.push_str(&escaped.len().to_string());
+                out.push(':');
+                out.push_str(&escaped);
+            }
+            out
+        }
         match self {
             TypeExpr::Number => "number".to_string(),
             TypeExpr::Text => "text".to_string(),
             TypeExpr::Boolean => "yes_no".to_string(),
             TypeExpr::Nothing => "nothing".to_string(),
             TypeExpr::Anything => "anything".to_string(),
-            TypeExpr::Parameter(name) => name.clone(),
+            TypeExpr::Parameter(name) => sequence("param", std::slice::from_ref(name)),
             TypeExpr::List(element) => format!("list_of_{}", element.mangle()),
             TypeExpr::Generic(name, arguments) => {
-                let args: Vec<String> = arguments.iter().map(TypeExpr::mangle).collect();
-                format!("{name}_{}", args.join("_"))
+                let mut parts = Vec::with_capacity(arguments.len() + 1);
+                parts.push(name.clone());
+                parts.extend(arguments.iter().map(TypeExpr::mangle));
+                sequence("generic", &parts)
             }
             TypeExpr::Union(members) => {
-                let members: Vec<String> = members.iter().map(TypeExpr::mangle).collect();
-                members.join("_or_")
+                let parts: Vec<String> = members.iter().map(TypeExpr::mangle).collect();
+                sequence("union", &parts)
             }
         }
     }
@@ -1192,6 +1213,10 @@ enum BlockStarter {
 
 /// A parsed callable: name, generic type parameters, parameters, `needs`
 /// clauses, `guarantees` clauses, and body.
+/// The body pieces a callable parser collects: parameters, `needs` clauses,
+/// `guarantees` clauses and the body statements.
+type ParsedCallableParts = (Vec<String>, Vec<Expr>, Vec<Expr>, Vec<Stmt>);
+
 struct ParsedCallable {
     name: String,
     type_params: Vec<String>,
@@ -3916,7 +3941,7 @@ impl Parser {
         let type_params = self.parse_type_parameters()?;
         let saved_params = self.active_type_params.len();
         self.active_type_params.extend(type_params.iter().cloned());
-        let result = (|| -> Result<(Vec<String>, Vec<Expr>, Vec<Expr>, Vec<Stmt>)> {
+        let result = (|| -> Result<ParsedCallableParts> {
             // Parse parameters
             let params = self.parse_optional_params(owner)?;
 
@@ -3963,7 +3988,10 @@ impl Parser {
     /// untouched.
     fn parse_type_parameters(&mut self) -> Result<Vec<String>> {
         let mut params = Vec::new();
-        if matches!(self.current().map(|token| &token.kind), Some(TokenKind::Less)) {
+        if matches!(
+            self.current().map(|token| &token.kind),
+            Some(TokenKind::Less)
+        ) {
             self.advance();
             loop {
                 match self.current() {
@@ -4041,7 +4069,7 @@ impl Parser {
                         return Err(Error::Parser(
                             expected_name("type parameter name after 'of'", self.current()),
                             self.span(),
-                        ))
+                        ));
                     }
                 }
                 match self.current().map(|token| &token.kind) {
@@ -4115,22 +4143,14 @@ impl Parser {
     /// of the colon that introduced it. `None` when the next token is anything
     /// else, including when there is no type to read.
     fn parse_optional_annotation(&mut self) -> Result<Option<(TypeExpr, Span)>> {
-        let colon = matches!(
+        if !matches!(
             self.current().map(|token| &token.kind),
             Some(TokenKind::Colon)
-        );
-        let english_of = matches!(
-            self.current(),
-            Some(Token {
-                kind: TokenKind::Identifier(word),
-                ..
-            }) if word == "of"
-        );
-        if !colon && !english_of {
+        ) {
             return Ok(None);
         }
         let span = self.span();
-        self.advance(); // consume ':' or 'of'
+        self.advance(); // consume ':'
         let ty = self.parse_type_expression()?;
         Ok(Some((ty, span)))
     }
@@ -4182,143 +4202,150 @@ impl Parser {
     /// takes exactly one argument and `or` reads for the enclosing type.
     fn parse_primary_type_in(&mut self, argument: bool) -> Result<TypeExpr> {
         let span = self.span();
-        let kind =
-            match self.current().map(|token| &token.kind) {
-                Some(TokenKind::Nothing) => {
-                    self.advance();
-                    Some(TypeExpr::Nothing)
-                }
-                Some(TokenKind::Identifier(name)) if name == "number" => {
-                    self.advance();
-                    Some(TypeExpr::Number)
-                }
-                Some(TokenKind::Identifier(name)) if name == "text" => {
-                    self.advance();
-                    Some(TypeExpr::Text)
-                }
-                Some(TokenKind::Identifier(name)) if name == "anything" => {
-                    self.advance();
-                    Some(TypeExpr::Anything)
-                }
-                Some(TokenKind::Identifier(name))
-                    if self.active_type_params.iter().any(|parameter| parameter == name)
-                        && !matches!(self.current_at(1), Some(TokenKind::Identifier(word)) if word == "of")
-                        && !matches!(self.current_at(1), Some(TokenKind::Less)) =>
-                {
-                    let name = name.clone();
-                    self.advance();
-                    Some(TypeExpr::Parameter(name))
-                }
-                Some(TokenKind::LeftParen) => {
-                    self.advance(); // consume '('
-                    self.enter_type_nesting()?;
-                    let grouped = self.parse_type_expression();
-                    self.leave_nesting(1);
-                    let grouped = grouped?;
-                    if !matches!(
-                        self.current().map(|token| &token.kind),
-                        Some(TokenKind::RightParen)
-                    ) {
-                        return Err(Error::Parser(
-                            "Expected ')' to close a grouped type ('(stack of number and \
+        let kind = match self.current().map(|token| &token.kind) {
+            Some(TokenKind::Nothing) => {
+                self.advance();
+                Some(TypeExpr::Nothing)
+            }
+            Some(TokenKind::Identifier(name)) if name == "number" => {
+                self.advance();
+                Some(TypeExpr::Number)
+            }
+            Some(TokenKind::Identifier(name)) if name == "text" => {
+                self.advance();
+                Some(TypeExpr::Text)
+            }
+            Some(TokenKind::Identifier(name)) if name == "anything" => {
+                self.advance();
+                Some(TypeExpr::Anything)
+            }
+            Some(TokenKind::Identifier(name))
+                if self
+                    .active_type_params
+                    .iter()
+                    .any(|parameter| parameter == name)
+                    && !matches!(self.current_at(1), Some(TokenKind::Identifier(word)) if word == "of")
+                    && !matches!(self.current_at(1), Some(TokenKind::Less)) =>
+            {
+                let name = name.clone();
+                self.advance();
+                Some(TypeExpr::Parameter(name))
+            }
+            Some(TokenKind::LeftParen) => {
+                self.advance(); // consume '('
+                self.enter_type_nesting()?;
+                let grouped = self.parse_type_expression();
+                self.leave_nesting(1);
+                let grouped = grouped?;
+                if !matches!(
+                    self.current().map(|token| &token.kind),
+                    Some(TokenKind::RightParen)
+                ) {
+                    return Err(Error::Parser(
+                        "Expected ')' to close a grouped type ('(stack of number and \
                              text)')"
-                                .to_string(),
-                            self.span(),
-                        ));
-                    }
-                    self.advance(); // consume ')'
-                    Some(grouped)
+                            .to_string(),
+                        self.span(),
+                    ));
                 }
-                Some(TokenKind::Identifier(name)) if name == "list" => {
-                    self.advance();
-                    match self.current() {
-                        Some(Token {
-                            kind: TokenKind::Identifier(of),
-                            ..
-                        }) if of == "of" => {
-                            self.advance();
-                        }
-                        _ => return Err(Error::Parser(
+                self.advance(); // consume ')'
+                Some(grouped)
+            }
+            Some(TokenKind::Identifier(name)) if name == "list" => {
+                self.advance();
+                match self.current() {
+                    Some(Token {
+                        kind: TokenKind::Identifier(of),
+                        ..
+                    }) if of == "of" => {
+                        self.advance();
+                    }
+                    _ => {
+                        return Err(Error::Parser(
                             "Expected 'of' after 'list' to spell a list type ('list of number')"
                                 .to_string(),
                             self.span(),
-                        )),
+                        ))
                     }
-                    self.enter_type_nesting()?;
-                    let element = if argument {
-                        self.parse_generic_argument()
-                    } else {
-                        self.parse_primary_type()
-                    };
-                    self.leave_nesting(1);
-                    Some(TypeExpr::List(Box::new(element?)))
                 }
-                // Any other name followed by `of` is a generic instantiation:
-                // `stack of number`, `pair of text and number`. `record` and
-                // `function` are still refused as type forms, so they are not
-                // generic names.
-                Some(TokenKind::Identifier(name))
-                    if name != "record"
-                        && name != "function"
-                        && matches!(
-                            self.current_at(1),
-                            Some(TokenKind::Identifier(of)) if of == "of"
-                        ) =>
-                {
-                    let name = name.clone();
-                    self.advance(); // the type name
-                    self.advance(); // consume 'of'
-                    self.enter_type_nesting()?;
-                    let arguments = if argument {
-                        // A bare nested instantiation takes exactly one
-                        // argument: the next `and` belongs to the enclosing
-                        // list. Group it in parentheses to write more.
-                        self.parse_generic_argument().map(|only| vec![only])
-                    } else {
-                        self.parse_generic_arguments()
-                    };
-                    self.leave_nesting(1);
-                    Some(TypeExpr::Generic(name, arguments?))
+                self.enter_type_nesting()?;
+                let element = if argument {
+                    self.parse_generic_argument()
+                } else {
+                    self.parse_primary_type()
+                };
+                self.leave_nesting(1);
+                Some(TypeExpr::List(Box::new(element?)))
+            }
+            // Any other name followed by `of` is a generic instantiation:
+            // `stack of number`, `pair of text and number`. `record` and
+            // `function` are still refused as type forms, so they are not
+            // generic names.
+            Some(TokenKind::Identifier(name))
+                if name != "record"
+                    && name != "function"
+                    && matches!(
+                        self.current_at(1),
+                        Some(TokenKind::Identifier(of)) if of == "of"
+                    ) =>
+            {
+                let name = name.clone();
+                self.advance(); // the type name
+                self.advance(); // consume 'of'
+                self.enter_type_nesting()?;
+                let arguments = if argument {
+                    // A bare nested instantiation takes exactly one
+                    // argument: the next `and` belongs to the enclosing
+                    // list. Group it in parentheses to write more.
+                    self.parse_generic_argument().map(|only| vec![only])
+                } else {
+                    self.parse_generic_arguments()
+                };
+                self.leave_nesting(1);
+                Some(TypeExpr::Generic(name, arguments?))
+            }
+            Some(TokenKind::Identifier(name))
+                if name != "record"
+                    && name != "function"
+                    && matches!(self.current_at(1), Some(TokenKind::Less)) =>
+            {
+                let name = name.clone();
+                self.advance(); // the type name
+                self.advance(); // consume '<'
+                self.enter_type_nesting()?;
+                let arguments = self.parse_angle_type_arguments();
+                self.leave_nesting(1);
+                let arguments = arguments?;
+                if !matches!(
+                    self.current().map(|token| &token.kind),
+                    Some(TokenKind::Greater)
+                ) {
+                    return Err(Error::Parser(
+                        "Expected '>' to close a generic type".to_string(),
+                        self.span(),
+                    ));
                 }
-                Some(TokenKind::Identifier(name))
-                    if name != "record"
-                        && name != "function"
-                        && matches!(self.current_at(1), Some(TokenKind::Less)) =>
-                {
-                    let name = name.clone();
-                    self.advance(); // the type name
-                    self.advance(); // consume '<'
-                    self.enter_type_nesting()?;
-                    let arguments = self.parse_angle_type_arguments();
-                    self.leave_nesting(1);
-                    let arguments = arguments?;
-                    if !matches!(self.current().map(|token| &token.kind), Some(TokenKind::Greater)) {
-                        return Err(Error::Parser(
-                            "Expected '>' to close a generic type".to_string(),
-                            self.span(),
-                        ));
-                    }
-                    self.advance(); // consume '>'
-                    Some(TypeExpr::Generic(name, arguments))
+                self.advance(); // consume '>'
+                Some(TypeExpr::Generic(name, arguments))
+            }
+            Some(TokenKind::YesNo(true)) => {
+                self.advance();
+                let slash = matches!(
+                    self.current().map(|token| &token.kind),
+                    Some(TokenKind::Slash)
+                );
+                if !slash || !matches!(self.current_at(1), Some(TokenKind::YesNo(false))) {
+                    return Err(Error::Parser(
+                        "Expected '/no' after 'yes' to spell the yes/no type".to_string(),
+                        self.span(),
+                    ));
                 }
-                Some(TokenKind::YesNo(true)) => {
-                    self.advance();
-                    let slash = matches!(
-                        self.current().map(|token| &token.kind),
-                        Some(TokenKind::Slash)
-                    );
-                    if !slash || !matches!(self.current_at(1), Some(TokenKind::YesNo(false))) {
-                        return Err(Error::Parser(
-                            "Expected '/no' after 'yes' to spell the yes/no type".to_string(),
-                            self.span(),
-                        ));
-                    }
-                    self.advance(); // consume '/'
-                    self.advance(); // consume 'no'
-                    Some(TypeExpr::Boolean)
-                }
-                _ => None,
-            };
+                self.advance(); // consume '/'
+                self.advance(); // consume 'no'
+                Some(TypeExpr::Boolean)
+            }
+            _ => None,
+        };
         match kind {
             Some(ty) => Ok(ty),
             None => {
@@ -4636,36 +4663,44 @@ impl Parser {
                     }
                 };
                 self.advance();
-                let payload = if matches!(self.current().map(|t| &t.kind), Some(TokenKind::LeftParen)) {
-                    self.advance();
-                    let mut types = Vec::new();
-                    if !matches!(self.current().map(|t| &t.kind), Some(TokenKind::RightParen)) {
-                        types.push(self.parse_type_expression()?);
-                        while matches!(self.current().map(|t| &t.kind), Some(TokenKind::Comma)) {
+                let payload =
+                    if matches!(self.current().map(|t| &t.kind), Some(TokenKind::LeftParen)) {
+                        self.advance();
+                        let mut types = Vec::new();
+                        if !matches!(self.current().map(|t| &t.kind), Some(TokenKind::RightParen)) {
+                            types.push(self.parse_type_expression()?);
+                            while matches!(self.current().map(|t| &t.kind), Some(TokenKind::Comma))
+                            {
+                                self.advance();
+                                types.push(self.parse_type_expression()?);
+                            }
+                        }
+                        self.expect(&TokenKind::RightParen)?;
+                        types
+                    } else if matches!(
+                        self.current(),
+                        Some(Token {
+                            kind: TokenKind::Identifier(word),
+                            ..
+                        }) if word == "of" || word == "with"
+                    ) {
+                        self.advance();
+                        let mut types = vec![self.parse_type_expression()?];
+                        while matches!(
+                            self.current().map(|t| &t.kind),
+                            Some(TokenKind::And) | Some(TokenKind::Comma)
+                        ) {
                             self.advance();
                             types.push(self.parse_type_expression()?);
                         }
-                    }
-                    self.expect(&TokenKind::RightParen)?;
-                    types
-                } else if matches!(
-                    self.current(),
-                    Some(Token {
-                        kind: TokenKind::Identifier(word),
-                        ..
-                    }) if word == "of" || word == "with"
-                ) {
-                    self.advance();
-                    let mut types = vec![self.parse_type_expression()?];
-                    while matches!(self.current().map(|t| &t.kind), Some(TokenKind::And) | Some(TokenKind::Comma)) {
-                        self.advance();
-                        types.push(self.parse_type_expression()?);
-                    }
-                    types
-                } else {
-                    Vec::new()
-                };
-                variants.push(EnumVariant { name: variant, payload });
+                        types
+                    } else {
+                        Vec::new()
+                    };
+                variants.push(EnumVariant {
+                    name: variant,
+                    payload,
+                });
                 match self.current().map(|t| &t.kind) {
                     Some(TokenKind::Comma) => {
                         self.advance();
@@ -5618,7 +5653,7 @@ impl Parser {
     /// line continues with an actual call shape — `name(...)` or
     /// `receiver.method(...)`. A worded index such as `spawn at 0` remains an
     /// ordinary expression on the variable `spawn`.
-    fn spawn_expression_ahead(&self) -> bool {
+    fn spawn_expression_ahead(&mut self) -> bool {
         if !self.is_word_ahead(0, "spawn") {
             return false;
         }
@@ -5636,15 +5671,46 @@ impl Parser {
         if *line != first.line || self.at_index_ahead_at(1) {
             return false;
         }
-        if self.current_at(2) == Some(&TokenKind::LeftParen) {
+        let mut suffix = self.pos + 2;
+        if matches!(self.current_at(2), Some(TokenKind::Dot))
+            && matches!(self.current_at(3), Some(TokenKind::Identifier(_)))
+        {
+            suffix += 2;
+        }
+        if self.tokens.get(suffix).map(|token| &token.kind) == Some(&TokenKind::LeftParen) {
             return true;
         }
-        matches!(self.current_at(2), Some(TokenKind::Dot))
-            && matches!(self.current_at(3), Some(TokenKind::Identifier(_)))
-            && self.current_at(4) == Some(&TokenKind::LeftParen)
+        let is_angle = matches!(
+            self.tokens.get(suffix).map(|token| &token.kind),
+            Some(TokenKind::Less)
+        );
+        let starts_generic = is_angle
+            || matches!(
+                self.tokens.get(suffix),
+                Some(Token {
+                    kind: TokenKind::Identifier(word),
+                    ..
+                }) if word == "of"
+            );
+        if !starts_generic {
+            return false;
+        }
+        if is_angle && !self.token_attached_to_previous(suffix) {
+            return false;
+        }
+        let saved = self.pos;
+        self.pos = suffix;
+        let parsed = self.parse_call_type_args();
+        let followed_by_call = matches!(
+            self.current().map(|token| &token.kind),
+            Some(TokenKind::LeftParen)
+        ) && (!is_angle || self.token_attached_to_previous(self.pos));
+        self.pos = saved;
+        parsed.is_ok() && followed_by_call
     }
 
     fn parse_unary(&mut self) -> Result<Expr> {
+        let spawn_ahead = self.spawn_expression_ahead();
         if let Some(token) = self.current() {
             match &token.kind {
                 TokenKind::Not => {
@@ -5676,7 +5742,7 @@ impl Parser {
                         task: Box::new(task),
                     });
                 }
-                TokenKind::Identifier(word) if word == "spawn" && self.spawn_expression_ahead() => {
+                TokenKind::Identifier(word) if word == "spawn" && spawn_ahead => {
                     let span = token.span();
                     self.advance(); // consume 'spawn'
                     self.enter_nesting()?;
@@ -5770,18 +5836,31 @@ impl Parser {
         )
     }
 
-    /// Whether the current position starts explicit type arguments for a
-    /// generic call: either `callee<A, B>(...)` or `callee of A and B(...)`.
-    /// The check speculatively parses the arguments and requires `(` after
-    /// them, so an ordinary comparison (`a < b`) is never mistaken for one.
-    fn call_type_args_ahead(&mut self) -> bool {
-        self.generic_suffix_ahead(true)
+    /// Whether the token at `index` touches the token before it on the same
+    /// line, with neither whitespace nor a newline between them.
+    fn token_attached_to_previous(&self, index: usize) -> bool {
+        if index == 0 {
+            return false;
+        }
+        let (Some(previous), Some(current)) = (self.tokens.get(index - 1), self.tokens.get(index))
+        else {
+            return false;
+        };
+        previous.end_line == current.line && previous.end_column == current.column
     }
 
     /// Whether explicit type arguments appear here and are followed by `(` (a
     /// generic call) or, when `dot_allowed`, by `.` (a generic type receiver).
+    ///
+    /// A terse angle suffix is only a generic suffix when it is written tight
+    /// against the callee and its following `(`/`.`: otherwise a valid
+    /// comparison chain such as `a < number > (d)` would be read as a generic
+    /// call merely because `number` is a type word that is not reserved.
     fn generic_suffix_ahead(&mut self, dot_allowed: bool) -> bool {
-        let is_angle = matches!(self.current().map(|token| &token.kind), Some(TokenKind::Less));
+        let is_angle = matches!(
+            self.current().map(|token| &token.kind),
+            Some(TokenKind::Less)
+        );
         let is_of = matches!(
             self.current(),
             Some(Token {
@@ -5792,20 +5871,33 @@ impl Parser {
         if !is_angle && !is_of {
             return false;
         }
+        if is_angle && !self.token_attached_to_previous(self.pos) {
+            return false;
+        }
         let saved = self.pos;
         let outcome = self.parse_call_type_args();
-        let ahead = matches!(self.current().map(|token| &token.kind), Some(TokenKind::LeftParen))
-            || (dot_allowed
-                && matches!(self.current().map(|token| &token.kind), Some(TokenKind::Dot)));
+        let after_tight = !is_angle || self.token_attached_to_previous(self.pos);
+        let ahead = after_tight
+            && (matches!(
+                self.current().map(|token| &token.kind),
+                Some(TokenKind::LeftParen)
+            ) || (dot_allowed
+                && matches!(
+                    self.current().map(|token| &token.kind),
+                    Some(TokenKind::Dot)
+                )));
         self.pos = saved;
         outcome.is_ok() && ahead
     }
 
     /// Parses the explicit type arguments of a generic call. Caller must have
-    /// established [`Parser::call_type_args_ahead`] or be prepared for an
+    /// established [`Parser::generic_suffix_ahead`] or be prepared for an
     /// error when the syntax is malformed.
     fn parse_call_type_args(&mut self) -> Result<Vec<TypeExpr>> {
-        let angle = matches!(self.current().map(|token| &token.kind), Some(TokenKind::Less));
+        let angle = matches!(
+            self.current().map(|token| &token.kind),
+            Some(TokenKind::Less)
+        );
         let english_of = matches!(
             self.current(),
             Some(Token {
@@ -6484,7 +6576,10 @@ impl Parser {
 /// ordinary identifiers; this only rules out the builtin type vocabulary and
 /// words that cannot be a type name here.
 fn is_type_parameter_name(name: &str) -> bool {
-    !matches!(name, "number" | "text" | "anything" | "list" | "of" | "yes" | "no")
+    !matches!(
+        name,
+        "number" | "text" | "anything" | "list" | "of" | "yes" | "no"
+    )
 }
 
 /// How to name a token the parser had no rule for.
@@ -6990,6 +7085,15 @@ pub fn describe_expr(expr: &Expr) -> String {
         }
         Expr::Nothing => "nothing".to_string(),
         Expr::Variable(name, _) => name.clone(),
+        Expr::TypeApplication { base, type_args } => format!(
+            "{} of {}",
+            describe_expr(base),
+            type_args
+                .iter()
+                .map(TypeExpr::describe)
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ),
         Expr::Binary { op, left, right } => {
             let symbol = match op {
                 BinaryOp::Add => "+",
