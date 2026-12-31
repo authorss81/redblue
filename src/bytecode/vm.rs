@@ -696,6 +696,13 @@ struct PendingListCall {
     kind: PendingListKind,
     accumulator: Option<Value>,
     current: Option<Value>,
+    /// The consumed receiver node kept as an empty list shell so a unique
+    /// `map`/`filter` can restore the transformed items into the same node and
+    /// reuse its buffer. `None` means the receiver was shared and the call must
+    /// build a fresh result list without mutating the alias.
+    reuse_receiver: Option<Value>,
+    /// Number of items a unique in-place `filter` has compacted so far.
+    write: usize,
 }
 
 /// How many times a loop's `ADD` site must see the same numeric kind before
@@ -8010,35 +8017,41 @@ impl BytecodeVm {
         // VM asks the same `stdlib::list_operation` before its own call into
         // `stdlib::builtin`; see [`crate::interpreter::Vm::call`].
         if let Some(operation) = crate::stdlib::list_operation(name) {
-            let [first, rest @ ..] = args.as_slice() else {
+            if args.is_empty() || args[0].as_list().is_none() {
                 return Err(Error::Runtime(
                     format!("{operation} requires a list and a function"),
                     self.span(),
                 ));
-            };
-            let Some(items) = first.as_list() else {
-                return Err(Error::Runtime(
-                    format!("{operation} requires a list and a function"),
-                    self.span(),
-                ));
-            };
+            }
+            // The arguments were popped off the stack for this call, so the
+            // receiver can be moved into the transform and rewrite its buffer
+            // in place when the program holds no other handle to it.
+            let receiver = std::mem::replace(&mut args[0], Value::Nothing());
             match operation {
                 "map" => {
-                    let function = crate::stdlib::map_function(rest)
+                    let function = crate::stdlib::map_function(&args[1..])
                         .map_err(|message| Error::Runtime(message, self.span()))?
                         .clone();
-                    self.start_map(frame, items.clone(), function)?;
+                    self.start_map(frame, receiver, function)?;
                 }
                 "filter" => {
-                    let function = crate::stdlib::list_function("filter", rest)
+                    let function = crate::stdlib::list_function("filter", &args[1..])
                         .map_err(|message| Error::Runtime(message, self.span()))?
                         .clone();
-                    self.start_filter(frame, items.clone(), function)?;
+                    self.start_filter(frame, receiver, function)?;
                 }
                 "reduce" => {
-                    let (function, initial) = crate::stdlib::reduce_parts(rest)
+                    let (function, initial) = crate::stdlib::reduce_parts(&args[1..])
                         .map_err(|message| Error::Runtime(message, self.span()))?;
-                    self.start_reduce(frame, items.clone(), function.clone(), initial.cloned())?;
+                    let function = function.clone();
+                    let initial = initial.cloned();
+                    let items = receiver.into_list().ok_or_else(|| {
+                        Error::Runtime(
+                            "reduce requires a list and a function".to_string(),
+                            self.span(),
+                        )
+                    })?;
+                    self.start_reduce(frame, items, function, initial)?;
                 }
                 _ => {
                     return Err(Error::Runtime(
@@ -8251,18 +8264,18 @@ impl BytecodeVm {
             let receiver = self.pop()?;
             return match dotted.as_str() {
                 "map" => {
-                    let Some(items) = receiver.as_list() else {
+                    if receiver.as_list().is_none() {
                         return Err(Error::Runtime(
                             format!(
                                 "Cannot call method '{dotted}' on {receiver}, which is not an object"
                             ),
                             self.span(),
                         ));
-                    };
-                    let items = items.clone();
+                    }
                     let function = crate::stdlib::map_function(&args)
-                        .map_err(|message| Error::Runtime(message, self.span()))?;
-                    self.start_map(frame, items, function.clone())?;
+                        .map_err(|message| Error::Runtime(message, self.span()))?
+                        .clone();
+                    self.start_map(frame, receiver, function)?;
                     self.advance(frame);
                     Ok(())
                 }
@@ -8409,15 +8422,14 @@ impl BytecodeVm {
                 // VM asks it in the same place; see
                 // [`crate::interpreter::Vm::call_method`].
                 if method == "map" {
-                    let mapped = self
+                    let receiver = self
                         .get_var(receiver_name)
-                        .as_ref()
-                        .and_then(Value::as_list)
-                        .cloned();
-                    if let Some(items) = mapped {
+                        .filter(|value| value.as_list().is_some());
+                    if let Some(receiver) = receiver {
                         let function = crate::stdlib::map_function(&args)
-                            .map_err(|message| Error::Runtime(message, self.span()))?;
-                        self.start_map(frame, items, function.clone())?;
+                            .map_err(|message| Error::Runtime(message, self.span()))?
+                            .clone();
+                        self.start_map(frame, receiver, function)?;
                         self.advance(frame);
                         return Ok(());
                     }
@@ -8471,18 +8483,75 @@ impl BytecodeVm {
     /// Each element is one [`Self::call_function`], so the call-depth budget is
     /// charged and released exactly as it is for a call a program writes, and
     /// [`Self::unwind_frame`] is what hands the next element its turn.
-    fn start_map(&mut self, frame: usize, items: SmallList, function: FunctionValue) -> Result<()> {
-        self.start_list_call(frame, items, function, PendingListKind::Map, None, 0)
+    fn start_map(&mut self, frame: usize, receiver: Value, function: FunctionValue) -> Result<()> {
+        self.start_transforming_list_call(frame, receiver, function, PendingListKind::Map)
     }
 
-    /// Starts `filter(list, predicate)`.
+    /// Starts `filter(list, predicate)`, reusing the receiver node and buffer
+    /// when this call holds the only handle to it.
     fn start_filter(
         &mut self,
         frame: usize,
-        items: SmallList,
+        receiver: Value,
         function: FunctionValue,
     ) -> Result<()> {
-        self.start_list_call(frame, items, function, PendingListKind::Filter, None, 0)
+        self.start_transforming_list_call(frame, receiver, function, PendingListKind::Filter)
+    }
+
+    /// Starts a consuming `map`/`filter` transform.
+    ///
+    /// When the receiver is uniquely owned, its list storage is taken out of
+    /// the node into the pending call and restored at completion, so answers
+    /// overwrite or compact the existing buffer rather than allocating a new
+    /// result list. A shared receiver is consumed into a copied handle and the
+    /// result is a fresh list, preserving copy-on-write for other bindings.
+    fn start_transforming_list_call(
+        &mut self,
+        frame: usize,
+        mut receiver: Value,
+        function: FunctionValue,
+        kind: PendingListKind,
+    ) -> Result<()> {
+        let operation = match kind {
+            PendingListKind::Map => "map",
+            PendingListKind::Filter => "filter",
+            PendingListKind::Reduce => "reduce",
+        };
+        let (items, reuse_receiver) = match receiver.take_unique_list_items() {
+            Some(items) => (items, Some(receiver)),
+            None => {
+                let items = receiver.into_list().ok_or_else(|| {
+                    Error::Runtime(
+                        format!("{operation} requires a list and a function"),
+                        self.span(),
+                    )
+                })?;
+                (items, None)
+            }
+        };
+        if items.is_empty() {
+            let value = match reuse_receiver {
+                Some(mut shell) => match shell.put_unique_list_items(items) {
+                    Ok(()) => shell,
+                    Err(items) => Value::list(items.to_vec()),
+                },
+                None => Value::list(Vec::new()),
+            };
+            self.push(value);
+            return Ok(());
+        }
+        self.frames[frame].pending_list_call = Some(PendingListCall {
+            items,
+            next: 0,
+            results: Vec::new(),
+            function,
+            kind,
+            accumulator: None,
+            current: None,
+            reuse_receiver,
+            write: 0,
+        });
+        self.run_list_call(frame)
     }
 
     /// Starts `reduce(list, function)`, `reduce(list, function, start)` or
@@ -8565,6 +8634,8 @@ impl BytecodeVm {
             kind,
             accumulator,
             current: None,
+            reuse_receiver: None,
+            write: 0,
         });
         self.run_list_call(frame)
     }
@@ -8586,10 +8657,25 @@ impl BytecodeVm {
         };
         let current = call.current.take();
         match call.kind {
-            PendingListKind::Map => call.results.push(value),
+            PendingListKind::Map => {
+                if call.reuse_receiver.is_some() {
+                    let index = call.next.saturating_sub(1);
+                    let _ = call.items.set_index(index, value);
+                } else {
+                    call.results.push(value);
+                }
+            }
             PendingListKind::Filter => {
                 if value.is_truthy() {
-                    if let Some(item) = current {
+                    if call.reuse_receiver.is_some() {
+                        let index = call.next.saturating_sub(1);
+                        if call.write != index {
+                            if let Some(item) = current {
+                                let _ = call.items.set_index(call.write, item);
+                            }
+                        }
+                        call.write += 1;
+                    } else if let Some(item) = current {
                         call.results.push(item);
                     }
                 }
@@ -8616,9 +8702,31 @@ impl BytecodeVm {
                     let kind = call.kind;
                     let results = std::mem::take(&mut call.results);
                     let accumulator = call.accumulator.take();
+                    let reuse_receiver = call.reuse_receiver.take();
+                    let items = std::mem::replace(
+                        &mut call.items,
+                        SmallList::from_values(std::iter::empty()),
+                    );
+                    let write = call.write;
                     self.frames[frame].pending_list_call = None;
                     let value = match kind {
-                        PendingListKind::Map | PendingListKind::Filter => Value::list(results),
+                        PendingListKind::Map => match reuse_receiver {
+                            Some(mut shell) => match shell.put_unique_list_items(items) {
+                                Ok(()) => shell,
+                                Err(items) => Value::list(items.to_vec()),
+                            },
+                            None => Value::list(results),
+                        },
+                        PendingListKind::Filter => match reuse_receiver {
+                            Some(mut shell) => {
+                                let kept = items.into_taken(write);
+                                match shell.put_unique_list_items(kept) {
+                                    Ok(()) => shell,
+                                    Err(kept) => Value::list(kept.to_vec()),
+                                }
+                            }
+                            None => Value::list(results),
+                        },
                         PendingListKind::Reduce => accumulator.unwrap_or(Value::Nothing()),
                     };
                     self.push(value);
