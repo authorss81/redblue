@@ -467,8 +467,9 @@ impl ChannelState {
     ) -> Result<(), ChannelFailure> {
         // The channel is a Send boundary: promote the entire value graph to
         // shared atomic counting before another thread can observe it. This is
-        // a no-op for an already-promoted graph.
-        value.promote_for_send();
+        // a no-op for an already-promoted graph, and it runs only once a send
+        // has passed every validation check below so a rejected send leaves the
+        // sender's value on its local fast path.
         let payload_bytes = value_bytes(&value);
         if payload_bytes > MAX_CHANNEL_BUFFER_BYTES {
             return Err(limit(format!(
@@ -489,6 +490,7 @@ impl ChannelState {
             }
             match inner.capacity {
                 Some(capacity) if inner.buffer.len() < capacity => {
+                    value.promote_for_send();
                     self.push_buffered(&mut inner, value, payload_bytes)?;
                     if let Some(waiter) = inner.receivers.pop_front() {
                         wake_waiter(&waiter, program);
@@ -496,6 +498,7 @@ impl ChannelState {
                     return Ok(());
                 }
                 None if inner.buffer.len() < MAX_UNBOUNDED_CHANNEL_ITEMS => {
+                    value.promote_for_send();
                     self.push_buffered(&mut inner, value, payload_bytes)?;
                     if let Some(waiter) = inner.receivers.pop_front() {
                         wake_waiter(&waiter, program);
@@ -1309,6 +1312,30 @@ mod tests {
             Some(text) => text.to_string(),
             None => panic!("expected text, got {value:?}"),
         }
+    }
+
+    #[test]
+    fn edge_rejected_channel_send_leaves_local_value_unpromoted() {
+        let channel = ChannelState::new(Some(1));
+        channel.close().expect("closing an empty channel succeeds");
+        let local = Value::list(vec![
+            Value::Text("rejected local text".to_string()),
+            Value::Number(1.0),
+            Value::Number(2.0),
+        ]);
+        let before_promotions = crate::intrusive::rc_promotion_operations();
+        let failure = channel
+            .send(local.clone())
+            .expect_err("a closed channel must reject the send");
+        assert!(
+            matches!(&failure, ChannelFailure::Runtime(message) if message.contains("closed")),
+            "the rejection should name the closed channel: {failure:?}"
+        );
+        assert_eq!(
+            crate::intrusive::rc_promotion_operations(),
+            before_promotions,
+            "a rejected send must not promote the sender's local value graph"
+        );
     }
 
     #[test]

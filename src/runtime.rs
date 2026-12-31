@@ -619,10 +619,7 @@ pub fn binary_op(span: Span, op: &BinaryOp, left: Value, right: Value) -> Result
             _ => {}
         }
     }
-    if matches!(op, BinaryOp::Add)
-        && left.as_text().is_some()
-        && right.as_text().is_some()
-    {
+    if matches!(op, BinaryOp::Add) && left.as_text().is_some() && right.as_text().is_some() {
         let mut left = left;
         if left.try_concat_text(&right) {
             return Ok(left);

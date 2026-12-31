@@ -3198,10 +3198,8 @@ impl SmallList {
                 }
                 NumericData::Floats(floats) => {
                     let old = Value::Number(floats[index]);
-                    let values: Vec<Value> = floats
-                        .iter()
-                        .map(|&number| Value::Number(number))
-                        .collect();
+                    let values: Vec<Value> =
+                        floats.iter().map(|&number| Value::Number(number)).collect();
                     (old, values)
                 }
             };
@@ -3212,7 +3210,10 @@ impl SmallList {
         }
         if self.is_heap() {
             let items: &mut Shared<Vec<Value>> = unsafe { &mut self.repr.heap };
-            return Some(std::mem::replace(&mut Shared::make_mut(items)[index], value));
+            return Some(std::mem::replace(
+                &mut Shared::make_mut(items)[index],
+                value,
+            ));
         }
         let inline = unsafe { &mut self.repr.inline };
         let old = unsafe { inline.items[index].assume_init_read() };
@@ -3579,7 +3580,10 @@ impl Value {
 
     /// Restores a list into a node that [`Value::take_unique_list_items`] left
     /// holding an empty placeholder.
-    pub(crate) fn put_unique_list_items(&mut self, items: SmallList) -> std::result::Result<(), SmallList> {
+    pub(crate) fn put_unique_list_items(
+        &mut self,
+        items: SmallList,
+    ) -> std::result::Result<(), SmallList> {
         let Some(pointer) = self.heap_ptr() else {
             return Err(items);
         };
@@ -3608,7 +3612,22 @@ impl Value {
 
     /// Maps every element of a list, reusing the list node and buffer in place
     /// when this value is its only owner and copying for a shared handle.
-    pub fn into_mapped<F>(mut self, mut f: F) -> Result<Value>
+    ///
+    /// Errors are reported with [`Span::unknown`]. Callers that have a source
+    /// span should use [`Value::into_mapped_at`] instead.
+    pub fn into_mapped<F>(self, f: F) -> Result<Value>
+    where
+        F: FnMut(Value) -> Result<Value>,
+    {
+        self.into_mapped_at(Span::unknown(), f)
+    }
+
+    /// Maps every element of a list, reusing the list node and buffer in place
+    /// when this value is its only owner and copying for a shared handle.
+    ///
+    /// The type-mismatch refusal names `span`, so an engine wiring this call
+    /// into `map` reports the call site rather than an unknown location.
+    pub fn into_mapped_at<F>(mut self, span: Span, mut f: F) -> Result<Value>
     where
         F: FnMut(Value) -> Result<Value>,
     {
@@ -3618,7 +3637,7 @@ impl Value {
                 _ => {
                     return Err(Error::Runtime(
                         "map requires a list and a function".to_string(),
-                        Span::unknown(),
+                        span,
                     ))
                 }
             };
@@ -3644,7 +3663,22 @@ impl Value {
 
     /// Filters a list, compacting the existing buffer in place when this value
     /// is its only owner and copying for a shared handle.
-    pub fn into_filtered<F>(mut self, mut predicate: F) -> Result<Value>
+    ///
+    /// Errors are reported with [`Span::unknown`]. Callers that have a source
+    /// span should use [`Value::into_filtered_at`] instead.
+    pub fn into_filtered<F>(self, predicate: F) -> Result<Value>
+    where
+        F: FnMut(Value) -> Result<bool>,
+    {
+        self.into_filtered_at(Span::unknown(), predicate)
+    }
+
+    /// Filters a list, compacting the existing buffer in place when this value
+    /// is its only owner and copying for a shared handle.
+    ///
+    /// The type-mismatch refusal names `span`, so an engine wiring this call
+    /// into `filter` reports the call site rather than an unknown location.
+    pub fn into_filtered_at<F>(mut self, span: Span, mut predicate: F) -> Result<Value>
     where
         F: FnMut(Value) -> Result<bool>,
     {
@@ -3654,7 +3688,7 @@ impl Value {
                 _ => {
                     return Err(Error::Runtime(
                         "filter requires a list and a function".to_string(),
-                        Span::unknown(),
+                        span,
                     ))
                 }
             };

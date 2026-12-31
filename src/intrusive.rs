@@ -16,13 +16,13 @@
 
 use std::alloc::{self, Layout};
 use std::borrow::Borrow;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::cell::Cell;
 use std::sync::atomic::{
     fence, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering as AtomicOrdering,
 };
@@ -36,17 +36,20 @@ pub const TYPE_HOST: u16 = 0;
 /// The identity recorded for a language heap value (`CycleCell`).
 pub const TYPE_CYCLE: u16 = 3;
 
-/// The header is in thread-local mode: counts belong to the thread that
-/// created the allocation and are updated with plain loads and stores.
-const MODE_LOCAL: u8 = 0;
-/// The header has been promoted: counts are updated with atomic read-modify-
-/// write instructions and may be shared across threads.
-const MODE_SHARED: u8 = 1;
+/// The low bit of the owner word's high bit marks a promoted (shared) header.
+/// The remaining bits hold the token of the thread that created the allocation
+/// while it is still in local mode.
+const OWNER_SHARED_BIT: u64 = 1 << 63;
 
 /// Set in the strong count while one thread holds an exclusive in-place write
 /// borrow of the payload. The low 31 bits are the reference count.
 const WRITER_BIT: u32 = 1 << 31;
 const COUNT_MASK: u32 = !WRITER_BIT;
+
+/// How many tight spin iterations run before a waiting operation yields the
+/// CPU. Waiting for promotion or an in-place writer is normally nanoseconds,
+/// but a preempted holder must not turn a waiter into an unbounded busy loop.
+const SPIN_YIELD_THRESHOLD: u32 = 64;
 
 thread_local! {
     static THREAD_TOKEN: u64 = NEXT_THREAD_TOKEN.fetch_add(1, AtomicOrdering::Relaxed);
@@ -56,9 +59,10 @@ thread_local! {
 }
 
 static NEXT_THREAD_TOKEN: AtomicU64 = AtomicU64::new(1);
-/// Number of shared (promoted) atomic read-modify-write operations. This is a
-/// diagnostic counter for tests and benchmarks; it is only touched once an
-/// allocation has been promoted out of local mode.
+/// Number of shared-mode reference-count read-modify-write operations observed
+/// process-wide. Local-mode count updates do not touch this counter; the local
+/// fast path still performs its promotion-handshake ordering store, which is a
+/// separate cost from a shared-mode count RMW.
 static SHARED_RMW_OPS: AtomicUsize = AtomicUsize::new(0);
 /// Number of local-to-shared promotions performed.
 static PROMOTION_OPS: AtomicUsize = AtomicUsize::new(0);
@@ -66,6 +70,18 @@ static PROMOTION_OPS: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 fn current_thread_token() -> u64 {
     THREAD_TOKEN.with(|token| *token)
+}
+
+/// One tight spin or yield step while waiting for another thread's header
+/// operation to finish.
+#[inline]
+fn spin_wait(spins: &mut u32) {
+    if *spins < SPIN_YIELD_THRESHOLD {
+        *spins += 1;
+        std::hint::spin_loop();
+    } else {
+        std::thread::yield_now();
+    }
 }
 
 /// Local-mode reference-count operations observed on this thread.
@@ -78,7 +94,13 @@ pub fn reset_local_rc_fast_path_operations() {
     LOCAL_FAST_OPS.with(|ops| ops.set(0));
 }
 
-/// Shared-mode atomic RMW operations observed process-wide.
+/// Shared-mode reference-count atomic read-modify-write operations observed
+/// process-wide.
+///
+/// This counter only records the count updates taken by promoted headers (the
+/// shared branch). The local fast path avoids those shared count RMWs, though
+/// it still performs its promotion-handshake ordering store; see
+/// [`RcHeader::enter_local`].
 pub fn shared_rc_atomic_operations() -> usize {
     SHARED_RMW_OPS.load(AtomicOrdering::Relaxed)
 }
@@ -95,7 +117,19 @@ fn record_local_op() {
 
 #[inline]
 fn record_shared_op() {
-    SHARED_RMW_OPS.fetch_add(1, AtomicOrdering::Relaxed);
+    let previous = SHARED_RMW_OPS.fetch_add(1, AtomicOrdering::Relaxed);
+    if std::env::var_os("RB_TRACE_SHARED").is_some() {
+        let name = std::thread::current().name().map(|n| n.to_string());
+        eprintln!(
+            "SHARED_OP {} thread={:?} token={}",
+            previous + 1,
+            name,
+            current_thread_token()
+        );
+        if name.as_deref() == Some("edge_local_heap_clone_and_drop_perform_zero_shared_atomic_operations") {
+            eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        }
+    }
 }
 
 /// The intrusive header stored immediately before every shared payload.
@@ -112,11 +146,27 @@ pub struct RcHeader {
     mark: AtomicU8,
     /// Set while the owning thread is performing a plain-load/store count
     /// update in local mode. A promoting thread waits for zero before it
-    /// starts atomic count operations, and a local operation re-checks `mode`
-    /// after raising it so promotion cannot race a count update.
+    /// starts atomic count operations, and a local operation re-checks the
+    /// owner word after raising it so promotion cannot race a count update.
     local_inflight: AtomicU32,
+    /// The owning thread token while local; the high bit marks promotion to
+    /// shared atomic counting. Packing mode and owner into one word removes one
+    /// load from the local fast path.
     owner: AtomicU64,
-    mode: AtomicU8,
+}
+
+/// Guard that clears the local `inflight` flag on every exit path, including a
+/// panic while a count is being updated. Without it a panicking local
+/// operation would leave the flag set forever and wedge any promoter.
+struct LocalSection<'a> {
+    header: &'a RcHeader,
+}
+
+impl Drop for LocalSection<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.header.local_inflight.store(0, AtomicOrdering::Release);
+    }
 }
 
 impl RcHeader {
@@ -130,14 +180,14 @@ impl RcHeader {
             mark: AtomicU8::new(0),
             local_inflight: AtomicU32::new(0),
             owner: AtomicU64::new(0),
-            mode: AtomicU8::new(MODE_LOCAL),
         }
     }
 
     /// Binds a freshly created header to the current thread's local fast path.
     #[inline]
     fn bind_current_thread(&self) {
-        self.owner.store(current_thread_token(), AtomicOrdering::Relaxed);
+        self.owner
+            .store(current_thread_token(), AtomicOrdering::Relaxed);
     }
 
     /// Promotes a local header to shared atomic counting.
@@ -145,70 +195,77 @@ impl RcHeader {
     /// Promotion is idempotent and is performed at explicit Send boundaries
     /// (channel and parallel transfer) or the first time another thread touches
     /// the handle. After promotion every count operation is an atomic RMW.
+    ///
+    /// The promotion CAS is `SeqCst`, paired with the local fast path's
+    /// `SeqCst` inflight store and owner re-check, so either the local operation
+    /// observes promotion and falls back to the atomic path or promotion
+    /// observes the inflight flag and waits until the local count update has
+    /// finished. Waiting yields after a short spin so a descheduled holder
+    /// cannot pin a core.
     #[inline]
     pub fn promote(&self) {
-        if self.mode.load(AtomicOrdering::SeqCst) == MODE_LOCAL
-            && self
-                .mode
-                .compare_exchange(
-                    MODE_LOCAL,
-                    MODE_SHARED,
-                    AtomicOrdering::SeqCst,
-                    AtomicOrdering::SeqCst,
-                )
-                .is_ok()
-        {
-            PROMOTION_OPS.fetch_add(1, AtomicOrdering::Relaxed);
+        let mut current = self.owner.load(AtomicOrdering::Acquire);
+        while current & OWNER_SHARED_BIT == 0 {
+            match self.owner.compare_exchange_weak(
+                current,
+                current | OWNER_SHARED_BIT,
+                AtomicOrdering::SeqCst,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => {
+                    PROMOTION_OPS.fetch_add(1, AtomicOrdering::Relaxed);
+                    break;
+                }
+                Err(observed) => current = observed,
+            }
         }
+        let mut spins = 0u32;
         while self.local_inflight.load(AtomicOrdering::SeqCst) != 0 {
-            std::hint::spin_loop();
+            spin_wait(&mut spins);
         }
     }
 
     /// Enters the local fast path when this thread owns a still-local header.
     ///
-    /// The inflight flag is raised before the mode is re-checked, so a
+    /// The inflight flag is raised before the owner word is re-checked, so a
     /// concurrent promotion either observes the flag and waits, or wins first
     /// and makes this operation fall back to the atomic path without touching a
-    /// count.
+    /// count. The store and re-check are `SeqCst` to close the store-buffering
+    /// window against the promoter's `SeqCst` CAS on the same owner word; the
+    /// exit store only needs `Release` because it publishes the finished count
+    /// update to the promoter's `SeqCst` load of the inflight flag.
     #[inline]
-    fn enter_local(&self) -> bool {
-        if self.mode.load(AtomicOrdering::SeqCst) == MODE_LOCAL
-            && self.owner.load(AtomicOrdering::Relaxed) == current_thread_token()
-        {
-            self.local_inflight
-                .store(1, AtomicOrdering::SeqCst);
-            if self.mode.load(AtomicOrdering::SeqCst) == MODE_LOCAL {
-                return true;
-            }
-            self.local_inflight
-                .store(0, AtomicOrdering::SeqCst);
+    fn enter_local(&self) -> Option<LocalSection<'_>> {
+        let token = current_thread_token();
+        let state = self.owner.load(AtomicOrdering::Acquire);
+        if state & OWNER_SHARED_BIT != 0 || state != token {
+            return None;
         }
-        false
-    }
-
-    #[inline]
-    fn leave_local(&self) {
-        self.local_inflight
-            .store(0, AtomicOrdering::SeqCst);
+        self.local_inflight.store(1, AtomicOrdering::SeqCst);
+        if self.owner.load(AtomicOrdering::SeqCst) & OWNER_SHARED_BIT == 0 {
+            return Some(LocalSection { header: self });
+        }
+        self.local_inflight.store(0, AtomicOrdering::Release);
+        None
     }
 
     /// Promotes if needed and waits for an in-place writer to finish.
     #[inline]
     fn wait_shared_count(&self) -> u32 {
         self.promote();
+        let mut spins = 0u32;
         loop {
             let raw = self.ref_count.load(AtomicOrdering::Acquire);
             if raw & WRITER_BIT == 0 {
                 return raw;
             }
-            std::hint::spin_loop();
+            spin_wait(&mut spins);
         }
     }
 
     #[inline]
     fn add_ref(&self) {
-        if self.enter_local() {
+        if let Some(_local) = self.enter_local() {
             record_local_op();
             let raw = self.ref_count.load(AtomicOrdering::Relaxed);
             let next = (raw & COUNT_MASK) + 1;
@@ -217,13 +274,13 @@ impl RcHeader {
             }
             self.ref_count
                 .store((raw & WRITER_BIT) | next, AtomicOrdering::Relaxed);
-            self.leave_local();
         } else {
             self.promote();
+            let mut spins = 0u32;
             loop {
                 let raw = self.ref_count.load(AtomicOrdering::Acquire);
                 if raw & WRITER_BIT != 0 {
-                    std::hint::spin_loop();
+                    spin_wait(&mut spins);
                     continue;
                 }
                 if raw > u32::MAX / 2 {
@@ -249,23 +306,21 @@ impl RcHeader {
     /// Releases one strong reference; returns true when the last owner went.
     #[inline]
     fn release_ref(&self) -> bool {
-        if self.enter_local() {
+        if let Some(_local) = self.enter_local() {
             record_local_op();
             let raw = self.ref_count.load(AtomicOrdering::Relaxed);
             let count = raw & COUNT_MASK;
             let next = count.saturating_sub(1);
-            self.ref_count.store(
-                (raw & WRITER_BIT) | next,
-                AtomicOrdering::Release,
-            );
-            self.leave_local();
+            self.ref_count
+                .store((raw & WRITER_BIT) | next, AtomicOrdering::Release);
             next == 0
         } else {
             self.promote();
+            let mut spins = 0u32;
             loop {
                 let raw = self.ref_count.load(AtomicOrdering::Acquire);
                 if raw & WRITER_BIT != 0 {
-                    std::hint::spin_loop();
+                    spin_wait(&mut spins);
                     continue;
                 }
                 let count = raw & COUNT_MASK;
@@ -294,17 +349,17 @@ impl RcHeader {
     /// Claims the last strong count for `into_inner`, leaving zero on success.
     #[inline]
     fn take_unique(&self) -> bool {
-        if self.enter_local() {
+        if let Some(_local) = self.enter_local() {
             record_local_op();
             let raw = self.ref_count.load(AtomicOrdering::Relaxed);
             let unique = (raw & WRITER_BIT) == 0 && (raw & COUNT_MASK) == 1;
             if unique {
                 self.ref_count.store(0, AtomicOrdering::Release);
             }
-            self.leave_local();
             unique
         } else {
             self.promote();
+            let mut spins = 0u32;
             loop {
                 let raw = self.ref_count.load(AtomicOrdering::Acquire);
                 if raw != 1 {
@@ -312,31 +367,26 @@ impl RcHeader {
                 }
                 if self
                     .ref_count
-                    .compare_exchange(
-                        1,
-                        0,
-                        AtomicOrdering::AcqRel,
-                        AtomicOrdering::Acquire,
-                    )
+                    .compare_exchange(1, 0, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
                     .is_ok()
                 {
                     record_shared_op();
                     return true;
                 }
+                spin_wait(&mut spins);
             }
         }
     }
 
     #[inline]
     fn add_weak(&self) {
-        if self.enter_local() {
+        if let Some(_local) = self.enter_local() {
             record_local_op();
             let next = self.weak_count.load(AtomicOrdering::Relaxed) + 1;
             if next > u32::MAX / 2 {
                 std::process::abort();
             }
             self.weak_count.store(next, AtomicOrdering::Relaxed);
-            self.leave_local();
         } else {
             self.promote();
             record_shared_op();
@@ -347,12 +397,11 @@ impl RcHeader {
     /// Releases one weak reference; returns true when the header should free.
     #[inline]
     fn release_weak(&self) -> bool {
-        if self.enter_local() {
+        if let Some(_local) = self.enter_local() {
             record_local_op();
             let previous = self.weak_count.load(AtomicOrdering::Relaxed);
-            let next = previous - 1;
+            let next = previous.saturating_sub(1);
             self.weak_count.store(next, AtomicOrdering::Release);
-            self.leave_local();
             next == 0
         } else {
             self.promote();
@@ -370,7 +419,7 @@ impl RcHeader {
     /// strong owner and no external weak observers are mid-upgrade.
     #[inline]
     fn try_lock_exclusive(&self) -> bool {
-        if self.enter_local() {
+        if let Some(_local) = self.enter_local() {
             let raw = self.ref_count.load(AtomicOrdering::Relaxed);
             let unique = (raw & WRITER_BIT) == 0 && (raw & COUNT_MASK) == 1;
             if unique {
@@ -378,7 +427,6 @@ impl RcHeader {
                     .store(1 | WRITER_BIT, AtomicOrdering::Relaxed);
                 record_local_op();
             }
-            self.leave_local();
             return unique;
         }
         self.promote();
@@ -406,17 +454,17 @@ impl RcHeader {
     /// Releases the exclusive write bit taken by [`RcHeader::try_lock_exclusive`].
     #[inline]
     fn unlock_exclusive(&self) {
-        if self.enter_local() {
+        if let Some(_local) = self.enter_local() {
             let raw = self.ref_count.load(AtomicOrdering::Relaxed);
             if raw & WRITER_BIT != 0 {
                 self.ref_count
                     .store(raw & COUNT_MASK, AtomicOrdering::Release);
                 record_local_op();
             }
-            self.leave_local();
             return;
         }
         self.promote();
+        let mut spins = 0u32;
         loop {
             let raw = self.ref_count.load(AtomicOrdering::Acquire);
             if raw & WRITER_BIT == 0 {
@@ -435,14 +483,14 @@ impl RcHeader {
                 record_shared_op();
                 return;
             }
+            spin_wait(&mut spins);
         }
     }
 
     /// The number of [`Shared`] handles keeping the payload alive.
     pub fn ref_count(&self) -> u32 {
-        if self.enter_local() {
+        if let Some(_local) = self.enter_local() {
             let raw = self.ref_count.load(AtomicOrdering::Relaxed);
-            self.leave_local();
             raw & COUNT_MASK
         } else {
             let raw = self.wait_shared_count();
@@ -453,10 +501,8 @@ impl RcHeader {
     /// The number of weak handles, including the implicit weak owned by the
     /// strong handles.
     pub fn weak_ref_count(&self) -> u32 {
-        if self.enter_local() {
-            let count = self.weak_count.load(AtomicOrdering::Relaxed);
-            self.leave_local();
-            count
+        if let Some(_local) = self.enter_local() {
+            self.weak_count.load(AtomicOrdering::Relaxed)
         } else {
             self.promote();
             self.weak_count.load(AtomicOrdering::Acquire)
@@ -814,28 +860,26 @@ impl<T> SharedWeak<T> {
     pub fn upgrade(&self) -> Option<Shared<T>> {
         let header = self.header.as_ptr();
         // SAFETY: the weak handle keeps the header alive.
+        let mut spins = 0u32;
         loop {
-            if unsafe { (*header).enter_local() } {
+            if let Some(_local) = unsafe { (*header).enter_local() } {
                 let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Relaxed) };
                 if raw & WRITER_BIT != 0 {
-                    unsafe { (*header).leave_local() };
-                    std::hint::spin_loop();
+                    spin_wait(&mut spins);
                     continue;
                 }
                 let count = raw & COUNT_MASK;
                 if count == 0 {
-                    unsafe { (*header).leave_local() };
                     return None;
                 }
                 if count > u32::MAX / 2 {
                     std::process::abort();
                 }
+                record_local_op();
                 unsafe {
-                    record_local_op();
                     (*header)
                         .ref_count
                         .store(count + 1, AtomicOrdering::Relaxed);
-                    (*header).leave_local();
                     return Some(Shared {
                         pointer: NonNull::new_unchecked(value_of::<T>(header)),
                         _owns: PhantomData,
@@ -847,10 +891,11 @@ impl<T> SharedWeak<T> {
         unsafe {
             (*header).promote();
         }
+        spins = 0;
         loop {
             let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Acquire) };
             if raw & WRITER_BIT != 0 {
-                std::hint::spin_loop();
+                spin_wait(&mut spins);
                 continue;
             }
             let count = raw & COUNT_MASK;
@@ -1161,28 +1206,26 @@ impl<T> HeapWeak<T> {
     pub fn upgrade(&self) -> Option<HeapRc<T>> {
         let header = self.header.as_ptr();
         // SAFETY: the weak handle keeps the header alive.
+        let mut spins = 0u32;
         loop {
-            if unsafe { (*header).enter_local() } {
+            if let Some(_local) = unsafe { (*header).enter_local() } {
                 let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Relaxed) };
                 if raw & WRITER_BIT != 0 {
-                    unsafe { (*header).leave_local() };
-                    std::hint::spin_loop();
+                    spin_wait(&mut spins);
                     continue;
                 }
                 let count = raw & COUNT_MASK;
                 if count == 0 {
-                    unsafe { (*header).leave_local() };
                     return None;
                 }
                 if count > u32::MAX / 2 {
                     std::process::abort();
                 }
+                record_local_op();
                 unsafe {
-                    record_local_op();
                     (*header)
                         .ref_count
                         .store(count + 1, AtomicOrdering::Relaxed);
-                    (*header).leave_local();
                     return Some(HeapRc {
                         pointer: NonNull::new_unchecked(value_of::<T>(header)),
                         _owns: PhantomData,
@@ -1194,10 +1237,11 @@ impl<T> HeapWeak<T> {
         unsafe {
             (*header).promote();
         }
+        spins = 0;
         loop {
             let raw = unsafe { (*header).ref_count.load(AtomicOrdering::Acquire) };
             if raw & WRITER_BIT != 0 {
-                std::hint::spin_loop();
+                spin_wait(&mut spins);
                 continue;
             }
             let count = raw & COUNT_MASK;
@@ -1324,6 +1368,49 @@ mod tests {
             "the old allocation is no longer strongly owned"
         );
         drop(weak);
+    }
+
+    #[test]
+    fn edge_local_section_unwind_clears_inflight_flag() {
+        let shared = Shared::new_typed(vec![1_u8, 2, 3], TYPE_LIST);
+        let header = shared.header();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _local = header
+                .enter_local()
+                .expect("the creating thread enters its own local section");
+            panic!("simulated panic inside a local count update");
+        }))
+        .is_err();
+        assert!(panicked, "the simulated local operation should unwind");
+        assert_eq!(
+            header.local_inflight.load(AtomicOrdering::SeqCst),
+            0,
+            "an unwinding local section must release the inflight flag"
+        );
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                header.promote();
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("promotion must not block on a stale inflight flag");
+        });
+        assert_eq!(shared.strong_count(), 1);
+    }
+
+    #[test]
+    fn edge_local_weak_release_saturates_instead_of_panicking() {
+        let header = RcHeader::new(TYPE_HOST);
+        header.bind_current_thread();
+        assert!(header.release_weak(), "the initial implicit weak releases");
+        assert!(
+            header.release_weak(),
+            "an extra release saturates at zero instead of underflowing"
+        );
+        assert_eq!(header.weak_ref_count(), 0);
     }
 
     #[test]
