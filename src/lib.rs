@@ -607,6 +607,10 @@ mod run_engine_tests {
 
     #[test]
     fn edge_file_run_propagates_concurrent_leak_verifier_refusal() {
+        // Opening a leak window snapshots the indirect side table; serialize
+        // with unit tests that deliberately imbalance it while holding the
+        // indirect-table lock, so the baseline cannot observe a test fixture.
+        let _indirect_table = value::lock_indirect_table_tests();
         let dir = std::path::Path::new("target/tmp/phase341");
         std::fs::create_dir_all(dir).expect("scratch directory");
         let path = dir.join("concurrent_leak_window.rbl");

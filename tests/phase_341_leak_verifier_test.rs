@@ -13,8 +13,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::ManuallyDrop;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 
 use redblue::{
     collect_cycles, leak_verification_rc_operations, leak_verification_snapshot, run_isolated_in,
@@ -553,6 +553,49 @@ fn edge_cli_leak_verify_reports_runtime_error_with_zero_leaks() {
 }
 
 #[test]
+fn edge_cli_leak_verify_reports_runtime_error_and_leak_together() {
+    let _guard = serial();
+    let dir = Path::new("target/tmp/phase341");
+    std::fs::create_dir_all(dir).expect("scratch directory");
+    let path = dir.join("runtime_error_and_leak.rbl");
+    // `sys.exit(7)` records a requested status, but the catch recovers so the
+    // program can fail with a real runtime diagnostic while still leaking.
+    // The combined error-and-leak arm must report both diagnostics and exit
+    // with the error status (1), not the stale requested status (7).
+    std::fs::write(
+        &path,
+        "set win to window.open(\"leak\", 1, 1)\n\
+         try\n\
+             sys.exit(7)\n\
+         catch failure\n\
+             1 / 0\n\
+         end\n",
+    )
+    .expect("write runtime-error-and-leak scratch program");
+    let path = path.to_string_lossy().into_owned();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rb"))
+        .env_remove("REDBLUE_LEAK_VERIFY")
+        .args(["run", "--allow-window", "--leak-verify", &path])
+        .output()
+        .expect("rb run --leak-verify should start");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the error status must win over the requested sys.exit(7): {stderr}"
+    );
+    assert!(
+        stderr.contains("Division by zero"),
+        "the original runtime diagnostic must be preserved: {stderr}"
+    );
+    assert!(
+        stderr.contains("Memory leak detected at exit"),
+        "the detected leak must also be reported alongside the runtime error: {stderr}"
+    );
+}
+
+#[test]
 fn edge_cli_leak_verify_flag_and_env_fail_loudly_on_leak() {
     let _guard = serial();
     let dir = Path::new("target/tmp/phase341");
@@ -765,4 +808,173 @@ fn failure_report_treats_only_new_indirect_imbalance_and_identity_additions_as_l
     let imbalance_report = LeakReport::between(balanced_baseline, newly_unbalanced);
     assert!(imbalance_report.indirect_unbalanced);
     assert!(!imbalance_report.is_clean());
+}
+
+#[test]
+fn edge_worker_mutating_node_while_owner_snapshots_is_safe() {
+    let _guard = serial();
+    let verification = LeakVerification::start().expect("leak verifier window should open");
+    let mut value = Value::record(Fields::new());
+    assert!(value.set_field("seed", Value::Number(0.0)));
+
+    let start = Arc::new(Barrier::new(2));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mutations = Arc::new(AtomicUsize::new(0));
+    let worker_start = Arc::clone(&start);
+    let worker_stop = Arc::clone(&stop);
+    let worker_mutations = Arc::clone(&mutations);
+
+    let worker = std::thread::spawn(move || {
+        worker_start.wait();
+        let mut round = 0usize;
+        while !worker_stop.load(Ordering::Acquire) {
+            let mut write = value.kind_mut();
+            *write = if round % 2 == 0 {
+                ValueKind::Text(format!("worker-{round}").into())
+            } else {
+                ValueKind::Builtin(format!("worker-{round}"))
+            };
+            drop(write);
+            worker_mutations.fetch_add(1, Ordering::Release);
+            round += 1;
+        }
+        value
+    });
+
+    start.wait();
+    for _ in 0..256 {
+        let snapshot = verification.snapshot();
+        for kind in snapshot.nodes_by_kind.keys() {
+            assert!(
+                matches!(
+                    *kind,
+                    "nothing"
+                        | "number"
+                        | "text"
+                        | "yes/no"
+                        | "list"
+                        | "record"
+                        | "object"
+                        | "function"
+                        | "builtin"
+                        | "date"
+                        | "duration"
+                        | "decimal"
+                        | "bigint"
+                ),
+                "snapshot observed an invalid node kind: {kind}"
+            );
+        }
+    }
+    stop.store(true, Ordering::Release);
+    let value = worker.join().expect("mutating worker should finish");
+    assert!(
+        mutations.load(Ordering::Acquire) > 0,
+        "the worker must have mutated the shared value while the owner was snapshotting"
+    );
+
+    drop(value);
+    collect_cycles();
+    let report = verification.finish().unwrap_or_else(|report| {
+        panic!(
+            "concurrent node mutations during snapshots leaked: {}",
+            report.summary()
+        )
+    });
+    assert!(report.is_clean(), "{}", report.summary());
+}
+
+#[test]
+fn edge_mutated_fresh_node_is_untracked_until_kind_mut_drops() {
+    let _guard = serial();
+    let verification = LeakVerification::start().expect("leak verifier window should open");
+    let mut value = Value::record(Fields::new());
+    let before = verification.snapshot();
+    assert_eq!(
+        before.nodes_by_kind.get("record"),
+        Some(&1),
+        "the freshly constructed record node must be tracked: {before:?}"
+    );
+
+    {
+        let mut write = value.kind_mut();
+        *write = ValueKind::Builtin("pending".to_string());
+        let during = verification.snapshot();
+        assert_eq!(
+            during.live_nodes,
+            0,
+            "a fresh node being mutated must not be visible to a concurrent snapshot: {}",
+            during.live_node_kinds.len()
+        );
+        assert!(
+            !during.nodes_by_kind.contains_key("builtin"),
+            "a fresh node being mutated must not be counted by kind before its guard drops"
+        );
+    }
+
+    let after = verification.snapshot();
+    assert_eq!(
+        after.nodes_by_kind.get("builtin"),
+        Some(&1),
+        "the completed mutation must be published once the guard drops"
+    );
+    drop(value);
+    collect_cycles();
+    let report = verification
+        .finish()
+        .unwrap_or_else(|report| panic!("completed mutation leaked: {}", report.summary()));
+    assert!(report.is_clean(), "{}", report.summary());
+}
+
+#[test]
+fn edge_worker_mutation_during_finish_reports_leaked_node() {
+    let _guard = serial();
+    let verification = LeakVerification::start().expect("leak verifier window should open");
+    let leaked = ManuallyDrop::new(Value::record(Fields::new()));
+    let mut value = Value::Text("ready");
+
+    let start = Arc::new(Barrier::new(2));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_start = Arc::clone(&start);
+    let worker_stop = Arc::clone(&stop);
+    let worker = std::thread::spawn(move || {
+        worker_start.wait();
+        let mut round = 0usize;
+        while !worker_stop.load(Ordering::Acquire) {
+            let mut write = value.kind_mut();
+            *write = if round % 2 == 0 {
+                ValueKind::Text(format!("finish-{round}").into())
+            } else {
+                ValueKind::Builtin(format!("finish-{round}"))
+            };
+            drop(write);
+            round += 1;
+        }
+        value
+    });
+
+    start.wait();
+    for _ in 0..64 {
+        let _ = verification.snapshot();
+    }
+    let report = verification
+        .finish()
+        .expect_err("a live record node during concurrent worker mutations must be reported");
+    stop.store(true, Ordering::Release);
+    let value = worker.join().expect("mutating worker should finish");
+    drop(value);
+    assert_eq!(
+        report.new_live_nodes_by_kind.get("record"),
+        Some(&1),
+        "the leaked record must still be counted exactly once: {}",
+        report.summary()
+    );
+    assert!(
+        report.new_live_nodes >= 1,
+        "the report must include the new live node identity: {}",
+        report.summary()
+    );
+
+    drop(ManuallyDrop::into_inner(leaked));
+    collect_cycles();
 }

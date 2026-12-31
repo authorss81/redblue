@@ -1339,7 +1339,7 @@ When executing any optimization phase, the agent must adhere to the following pr
   verifier is disabled). The verifier remains off by default behind a single
   initial `LEAK_TRACKING_ENABLED` atomic load on heap paths and no load on
   inline scalars.
-* **Tests**: `tests/phase_341_leak_verifier_test.rs` (15 tests), plus unit
+* **Tests**: `tests/phase_341_leak_verifier_test.rs` (20 tests), plus unit
   coverage for indirect-entry/unbalanced-counter snapshots, identity-replaced
   entries and CLI flag/environment parsing; all existing NaN-boxing,
   cycle-collector and library suites remain green.
