@@ -277,6 +277,7 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
         (
             Statement::Function {
                 name: n1,
+                type_params: tp1,
                 params: p1,
                 body: b1,
                 cache: c1,
@@ -286,6 +287,7 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
             },
             Statement::Function {
                 name: n2,
+                type_params: tp2,
                 params: p2,
                 body: b2,
                 cache: c2,
@@ -295,6 +297,7 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
             },
         ) => {
             n1 == n2
+                && tp1 == tp2
                 && p1 == p2
                 && c1 == c2
                 && v1 == v2
@@ -305,6 +308,7 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
         (
             Statement::Method {
                 name: n1,
+                type_params: tp1,
                 params: p1,
                 body: b1,
                 cache: c1,
@@ -314,6 +318,7 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
             },
             Statement::Method {
                 name: n2,
+                type_params: tp2,
                 params: p2,
                 body: b2,
                 cache: c2,
@@ -323,6 +328,7 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
             },
         ) => {
             n1 == n2
+                && tp1 == tp2
                 && p1 == p2
                 && c1 == c2
                 && h1 == h2
@@ -343,15 +349,17 @@ fn same_statement(a: &Statement, b: &Statement) -> bool {
         (
             Statement::Object {
                 name: n1,
+                type_params: tp1,
                 extends: x1,
                 body: b1,
             },
             Statement::Object {
                 name: n2,
+                type_params: tp2,
                 extends: x2,
                 body: b2,
             },
-        ) => n1 == n2 && same_optional_string(x1, x2) && same_stmts(b1, b2),
+        ) => n1 == n2 && tp1 == tp2 && same_optional_string(x1, x2) && same_stmts(b1, b2),
         (
             Statement::Try {
                 body: b1,
@@ -419,9 +427,18 @@ fn same_expr(a: &Expr, b: &Expr) -> bool {
         (Expr::Unary { op: o1, expr: e1 }, Expr::Unary { op: o2, expr: e2 }) => {
             same_unary_op(o1, o2) && same_expr(e1, e2)
         }
-        (Expr::Call { name: n1, args: a1 }, Expr::Call { name: n2, args: a2 }) => {
-            n1 == n2 && same_exprs(a1, a2)
-        }
+        (
+            Expr::Call {
+                name: n1,
+                args: a1,
+                type_args: ta1,
+            },
+            Expr::Call {
+                name: n2,
+                args: a2,
+                type_args: ta2,
+            },
+        ) => n1 == n2 && same_exprs(a1, a2) && ta1 == ta2,
         (
             Expr::Property {
                 object: o1,
@@ -437,13 +454,15 @@ fn same_expr(a: &Expr, b: &Expr) -> bool {
                 receiver: r1,
                 method: m1,
                 args: a1,
+                type_args: ta1,
             },
             Expr::MethodCall {
                 receiver: r2,
                 method: m2,
                 args: a2,
+                type_args: ta2,
             },
-        ) => same_expr(r1, r2) && m1 == m2 && same_exprs(a1, a2),
+        ) => same_expr(r1, r2) && m1 == m2 && same_exprs(a1, a2) && ta1 == ta2,
         (
             Expr::Index {
                 object: o1,

@@ -960,7 +960,7 @@ fn edge_length_of_this_is_one_worded_length() {
         "object Thing\n    has xs default [1, 2, 3]\n    to can measure()\n        give back length of this\n    end\nend\n",
     );
     match handed_back(method_body(&program, "Thing", "measure")) {
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             assert_eq!(name, "length", "`length of this` must be the length call");
             assert_eq!(args.len(), 1, "`length of this` must take one operand");
             assert!(
@@ -1340,7 +1340,7 @@ fn edge_this_after_by_is_a_labelled_argument() {
     let source = "object Thing\n    has sep default \",\"\n    to can parts()\n        give back split(\"a,b,c\", by this.sep)\n    end\nend\nsay Thing.parts()\n";
     let program = parse(source);
     match handed_back(method_body(&program, "Thing", "parts")) {
-        Expr::Call { name, args } => {
+        Expr::Call { name, args, .. } => {
             assert_eq!(name, "split", "the labelled call must be `split`");
             assert_eq!(
                 args.len(),

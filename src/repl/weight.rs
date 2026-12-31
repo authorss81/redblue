@@ -219,6 +219,12 @@ pub fn value_bytes(value: &Value) -> usize {
                         pending.extend(body.iter().map(Pending::Statement));
                     }
                     Statement::Break | Statement::Skip => {}
+                    Statement::Enum { name, variants, .. } => {
+                        bytes += name.len();
+                        for variant in variants {
+                            bytes += variant.name.len();
+                        }
+                    }
                     Statement::Return(value) | Statement::GiveBack(value) => {
                         if let Some(value) = value {
                             pending.push(Pending::Expression(value));
@@ -246,6 +252,7 @@ pub fn value_bytes(value: &Value) -> usize {
                         name,
                         extends,
                         body,
+                        ..
                     } => {
                         bytes += name.len();
                         if let Some(extends) = extends {
@@ -299,7 +306,10 @@ pub fn value_bytes(value: &Value) -> usize {
                         pending.push(Pending::Expression(left));
                     }
                     Expr::Unary { expr, .. } => pending.push(Pending::Expression(expr)),
-                    Expr::Call { name, args } => {
+                    Expr::TypeApplication { base, .. } => {
+                        pending.push(Pending::Expression(base));
+                    }
+                    Expr::Call { name, args, .. } => {
                         bytes += name.len();
                         pending.extend(args.iter().map(Pending::Expression));
                     }
@@ -311,6 +321,7 @@ pub fn value_bytes(value: &Value) -> usize {
                         receiver,
                         method,
                         args,
+                        ..
                     } => {
                         bytes += method.len();
                         pending.push(Pending::Expression(receiver));

@@ -3784,7 +3784,7 @@ impl Vm {
     /// expression) falls back to the ordinary call path without re-evaluating
     /// either argument.
     fn try_fast_push_set(&mut self, target: &str, value: &Expr) -> Result<bool> {
-        let Expr::Call { name, args } = value else {
+        let Expr::Call { name, args, .. } = value else {
             return Ok(false);
         };
         if name != "push" || args.len() != 2 {
@@ -4356,7 +4356,12 @@ impl Vm {
                 name,
                 extends,
                 body,
+                ..
             } => self.declare_object(name, extends.as_ref(), body),
+            Statement::Enum { name, variants, .. } => {
+                let body = crate::runtime::enum_object_body(variants);
+                self.declare_object(name, None, &body)
+            }
             Statement::Using {
                 resource,
                 name,
@@ -4720,6 +4725,7 @@ impl Vm {
             Expr::Text(s) => Ok(Value::Text(s.as_str())),
             Expr::YesNo(b) => Ok(Value::YesNo(*b)),
             Expr::Nothing => Ok(Value::Nothing()),
+            Expr::TypeApplication { base, .. } => self.evaluate(base),
             Expr::Variable(name, _) => self.get_var(name).ok_or_else(|| {
                 if name == "$_" {
                     Error::Runtime(
@@ -4739,7 +4745,7 @@ impl Vm {
                 let v = self.evaluate(expr)?;
                 self.unary_op(op, v)
             }
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 let arg_values: Result<Vec<Value>> =
                     args.iter().map(|a| self.evaluate(a)).collect();
                 self.call(name, arg_values?, false)
@@ -4748,6 +4754,7 @@ impl Vm {
                 receiver,
                 method,
                 args,
+                ..
             } => self.call_method(receiver, method, args),
             Expr::Property { object, property } => {
                 if let Expr::Variable(name, _) = object.as_ref() {
@@ -5176,6 +5183,19 @@ impl Vm {
                 .map(str::to_string)
                 .unwrap_or_else(|| name.clone()),
             Expr::Variable(name, _) => name.clone(),
+            Expr::TypeApplication { base, .. } => match base.as_ref() {
+                Expr::Variable(name, _) => name.clone(),
+                _ => {
+                    let this = self.evaluate(receiver)?;
+                    return Err(Error::Runtime(
+                        format!(
+                            "Cannot call method '{}' on {}, which is not an object",
+                            method, this
+                        ),
+                        self.span(),
+                    ));
+                }
+            },
             _ => {
                 let this = self.evaluate(receiver)?;
                 // `xs.map(f)` is the method spelling of the higher-order builtin,
@@ -6907,7 +6927,7 @@ impl Vm {
     /// called function, starts a task for it and answers its handle.
     fn evaluate_spawn(&mut self, call: &Expr) -> Result<Value> {
         match call {
-            Expr::Call { name, args } => {
+            Expr::Call { name, args, .. } => {
                 let arg_values: Result<Vec<Value>> =
                     args.iter().map(|arg| self.evaluate(arg)).collect();
                 let arg_values = arg_values?;
@@ -6934,6 +6954,7 @@ impl Vm {
                 receiver,
                 method,
                 args,
+                ..
             } => {
                 let arg_values: Result<Vec<Value>> =
                     args.iter().map(|arg| self.evaluate(arg)).collect();

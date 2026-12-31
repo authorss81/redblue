@@ -33,8 +33,72 @@ use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::{Error, LimitKind, Result, Span};
 use crate::lexer::Lexer;
-use crate::parser::{BinaryOp, Expr, Program, Statement, Stmt, UnaryOp};
+use crate::parser::{BinaryOp, EnumVariant, Expr, Program, Statement, Stmt, UnaryOp};
 use crate::value::{CapturedScope, Fields, Shared, Value, ValueKind, ValueKindOption};
+
+/// Lowers an `enum` declaration to the object-shaped body both engines run.
+///
+/// A variant is a record carrying `variant` plus, for a payload variant,
+/// `value` (one payload) or `values` (several). Unit variants are also bound
+/// as fields of the enum's record, so `Option.None` and `Option.None()` name
+/// the same value; every variant is a method on the enum type, so
+/// `Option.Some(5)` constructs one.
+pub(crate) fn enum_object_body(variants: &[EnumVariant]) -> Vec<Stmt> {
+    fn variant_record(variant: &EnumVariant, params: &[String]) -> Expr {
+        let mut fields = vec![("variant".to_string(), Expr::Text(variant.name.clone()))];
+        if params.len() == 1 {
+            fields.push((
+                "value".to_string(),
+                Expr::Variable(params[0].clone(), Span::unknown()),
+            ));
+        } else if params.len() > 1 {
+            fields.push((
+                "values".to_string(),
+                Expr::List(
+                    params
+                        .iter()
+                        .map(|param| Expr::Variable(param.clone(), Span::unknown()))
+                        .collect(),
+                ),
+            ));
+        }
+        Expr::Record(fields)
+    }
+
+    let mut body = Vec::new();
+    for variant in variants {
+        let params: Vec<String> = (0..variant.payload.len())
+            .map(|index| format!("value_{}", index + 1))
+            .collect();
+        let record = variant_record(variant, &params);
+        if variant.payload.is_empty() {
+            body.push(Stmt {
+                span: Span::unknown(),
+                statement: Statement::Has {
+                    name: variant.name.clone(),
+                    default: Some(record.clone()),
+                },
+            });
+        }
+        body.push(Stmt {
+            span: Span::unknown(),
+            statement: Statement::Method {
+                name: variant.name.clone(),
+                type_params: Vec::new(),
+                params,
+                body: vec![Stmt {
+                    span: Span::unknown(),
+                    statement: Statement::Return(Some(record)),
+                }],
+                cache: None,
+                has_can: true,
+                needs: Vec::new(),
+                guarantees: Vec::new(),
+            },
+        });
+    }
+    body
+}
 
 /// Parses a module file into the program its top level declares.
 ///
