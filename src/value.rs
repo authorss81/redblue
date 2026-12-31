@@ -3257,11 +3257,12 @@ impl Value {
     /// For a heap-backed value the handle is shared, and the collector may hold
     /// a weak handle to any cycle-capable node, so this always copies the
     /// variant into a fresh node before handing out the write. The fresh node is
-    /// not registered until the returned `KindMut` is dropped, so no collector
-    /// can reach it while the caller still holds the `&mut`. That is what keeps
-    /// a write through one binding from reaching a clone, and it is why the
-    /// only writer goes through [`Value::append`] rather than holding onto a
-    /// `&mut` across a read.
+    /// neither registered for cycle collection nor published to the leak
+    /// verifier until the returned `KindMut` is dropped, so no collector or
+    /// leak snapshot can reach it while the caller still holds the `&mut`. That
+    /// is what keeps a write through one binding from reaching a clone, and it
+    /// is why the only writer goes through [`Value::append`] rather than holding
+    /// onto a `&mut` across a read.
     ///
     /// An inline scalar has no node to copy: the guard holds the scalar variant
     /// in a scratch value and writes it back into the same word on drop, so
@@ -3272,7 +3273,6 @@ impl Value {
             let kind = self.kind();
             let previous = self.take_heap_handle();
             let fresh = Arc::new(CycleCell::new(kind));
-            track_live_heap_node(&fresh);
             self.0 = Value::encode_heap_ptr(Arc::into_raw(fresh));
             drop(previous);
             return KindMut {
@@ -3619,6 +3619,20 @@ static INDIRECT_HEAP_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static FORCED_INDIRECT_HEAP_NODE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static INDIRECT_HEAP_NODES: OnceLock<Mutex<IndirectHeapNodes>> = OnceLock::new();
 
+/// Serializes unit tests that fabricate indirect side-table state (including a
+/// deliberate counter/table imbalance) with any test that opens a leak
+/// verification window, whose baseline snapshot reads that state.
+#[cfg(test)]
+static INDIRECT_TABLE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquires the indirect side-table test lock.
+#[cfg(test)]
+pub(crate) fn lock_indirect_table_tests() -> MutexGuard<'static, ()> {
+    INDIRECT_TABLE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn indirect_heap_nodes() -> &'static Mutex<IndirectHeapNodes> {
     INDIRECT_HEAP_NODES.get_or_init(|| {
         Mutex::new(IndirectHeapNodes {
@@ -3747,13 +3761,14 @@ impl Drop for CycleCell {
     }
 }
 
-/// A mutable borrow of a [`Value`]'s variant that registers the new node for
-/// cycle collection when the borrow ends.
+/// A mutable borrow of a [`Value`]'s variant that publishes the new node to
+/// cycle collection and leak tracking when the borrow ends.
 ///
 /// [`Value::kind_mut`] copies a heap-backed variant into a fresh, unregistered
-/// node, so while this guard is alive no collector can see the node being
-/// written; an inline scalar stays inline in the value's word and is held in
-/// the guard's scratch variant instead. Dropping the guard writes the scratch
+/// node, so while this guard is alive neither a collector nor a leak snapshot
+/// can see the node being written; an inline scalar stays inline in the value's
+/// word and is held in the guard's scratch variant instead. Dropping the guard
+/// writes the scratch
 /// scalar back (encoding a heap node only if the variant actually changed to a
 /// heap kind) and publishes any heap node to a later collection. A guard that
 /// published a cycle-capable node also arms the next end-of-run pass. A write
@@ -3781,8 +3796,9 @@ impl std::ops::Deref for KindMut<'_> {
             .value
             .heap_ptr()
             .expect("kind_mut installs a heap node for a heap-backed value");
-        // SAFETY: the fresh node is owned by this value and is not published
-        // to the collector until this guard drops.
+        // SAFETY: the fresh node is owned by this value and is not published to
+        // the collector or the leak verifier until this guard drops, so no
+        // other thread can read its cell while this shared borrow is live.
         unsafe { &*(*pointer).get() }
     }
 }
@@ -3798,19 +3814,30 @@ impl std::ops::DerefMut for KindMut<'_> {
             .expect("kind_mut installs a heap node for a heap-backed value");
         // SAFETY: `kind_mut` installed an unregistered node behind `value`,
         // and this guard is the only handle to it; no collector can upgrade a
-        // weak handle that does not exist yet.
+        // weak handle that does not exist yet and no leak snapshot can read a
+        // node that has not been tracked yet.
         unsafe { &mut *(*pointer).get() }
     }
 }
 
 impl Drop for KindMut<'_> {
     fn drop(&mut self) {
+        // A heap-backed guard owns a fresh node that `kind_mut` deliberately
+        // kept out of leak tracking until the write finished. A promoted inline
+        // scalar already went through `encode_heap_arc`, which tracked it after
+        // its payload was fully written.
+        let fresh_heap_node = self.inline.is_none();
         if let Some(kind) = self.inline.take() {
             *self.value = Value::encode_kind_unregistered(kind);
         }
         let cycle_capable = self.value.with_kind(is_cycle_node);
         let address = self.value.heap_address();
         let _ = self.value.with_heap_arc(register_cycle_node);
+        if fresh_heap_node {
+            // Publish only after the mutation is complete, so a concurrent
+            // snapshot can never read this cell while `deref_mut` holds it.
+            let _ = self.value.with_heap_arc(track_live_heap_node);
+        }
         if cycle_capable {
             // A write can close a cycle, and the cycle can then be torn down
             // without any release hook call. Arm the end-of-run pass
@@ -8850,14 +8877,6 @@ mod representation_invariants_tests {
         );
     }
 
-    static INDIRECT_TABLE_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn indirect_table_test_lock() -> MutexGuard<'static, ()> {
-        INDIRECT_TABLE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// Releases a fabricated or forced side-table entry even if an assertion
     /// unwinds, so a failing test cannot leave a bogus address behind for the
     /// rest of the test binary.
@@ -8874,7 +8893,7 @@ mod representation_invariants_tests {
         if usize::BITS <= 51 {
             return;
         }
-        let _serial = indirect_table_test_lock();
+        let _serial = lock_indirect_table_tests();
         let before = INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst);
         let address = (usize::MAX & !7) as u64;
         assert_eq!(
@@ -8916,7 +8935,7 @@ mod representation_invariants_tests {
         if usize::BITS <= 51 {
             return;
         }
-        let _serial = indirect_table_test_lock();
+        let _serial = lock_indirect_table_tests();
         let before = INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst);
         let first_address = (usize::MAX & !7) as u64;
         let second_address = first_address - 8;
@@ -8983,7 +9002,7 @@ mod representation_invariants_tests {
 
     #[test]
     fn edge_indirect_heap_values_round_trip_and_release_their_slot() {
-        let _serial = indirect_table_test_lock();
+        let _serial = lock_indirect_table_tests();
         let before = INDIRECT_HEAP_NODE_COUNT.load(Ordering::SeqCst);
         let handle = Arc::new(CycleCell::new(ValueKind::Text(SmallString::from(
             "fallback",
@@ -9068,7 +9087,7 @@ mod representation_invariants_tests {
         if usize::BITS <= 51 {
             return;
         }
-        let _serial = indirect_table_test_lock();
+        let _serial = lock_indirect_table_tests();
         let baseline = leak_verification_snapshot();
         let address = (usize::MAX & !7) as u64;
         let pointer = address as usize as *const CycleCell;
@@ -9106,7 +9125,7 @@ mod representation_invariants_tests {
         if usize::BITS <= 51 {
             return;
         }
-        let _serial = indirect_table_test_lock();
+        let _serial = lock_indirect_table_tests();
         let address = (usize::MAX & !7) as u64;
         let pointer = address as usize as *const CycleCell;
         let baseline = {
@@ -9138,7 +9157,7 @@ mod representation_invariants_tests {
 
     #[test]
     fn edge_leak_snapshot_detects_an_unbalanced_indirect_counter() {
-        let _serial = indirect_table_test_lock();
+        let _serial = lock_indirect_table_tests();
         let baseline = leak_verification_snapshot();
         INDIRECT_HEAP_NODE_COUNT.fetch_add(1, Ordering::SeqCst);
         let _guard = IndirectCounterGuard;
@@ -9167,7 +9186,7 @@ mod representation_invariants_tests {
         if usize::BITS <= 51 {
             return;
         }
-        let _serial = indirect_table_test_lock();
+        let _serial = lock_indirect_table_tests();
         let top = (usize::MAX & !0xfff) as u64;
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
         let workers: Vec<_> = (0..4u64)
