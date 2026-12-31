@@ -4359,7 +4359,8 @@ impl Vm {
                 ..
             } => self.declare_object(name, extends.as_ref(), body),
             Statement::Enum { name, variants, .. } => {
-                let body = crate::runtime::enum_object_body(variants);
+                let span = self.span();
+                let body = crate::runtime::enum_object_body(variants, span);
                 self.declare_object(name, None, &body)
             }
             Statement::Using {

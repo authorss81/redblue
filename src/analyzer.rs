@@ -742,7 +742,13 @@ impl Analyzer {
         if type_args.is_empty() {
             // A generic declaration can also be called through the dynamic
             // path, where no explicit type arguments were written and the
-            // uninstantiated parameter is the gradual unknown.
+            // uninstantiated parameter is the gradual unknown. Its value
+            // arity is still a declared fact, so check it on this path too.
+            if !signature.type_params.is_empty()
+                && !self.check_generic_value_arity(name, signature, args, span)
+            {
+                return;
+            }
             self.check_arguments(name, signature, args);
             return;
         }
@@ -809,14 +815,42 @@ impl Analyzer {
     /// Checks value arguments against parameter annotations after substituting
     /// a generic instantiation. The message names the declared type parameter
     /// as well as the concrete type it was instantiated as.
+    /// Reports a value-argument arity mismatch for a generic declaration. Only
+    /// generic call paths consult this, so non-generic diagnostics keep their
+    /// existing gradual behaviour.
+    fn check_generic_value_arity(
+        &mut self,
+        name: &str,
+        signature: &TypeSignature,
+        args: &[Expr],
+        span: Span,
+    ) -> bool {
+        if args.len() != signature.params.len() {
+            self.add_error(
+                &format!(
+                    "Declaration '{}' expects {} argument(s), but {} argument(s) were given",
+                    name,
+                    signature.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+            return false;
+        }
+        true
+    }
+
     fn check_generic_arguments(
         &mut self,
         name: &str,
         signature: &TypeSignature,
         subst: &HashMap<String, TypeExpr>,
-        _span: Span,
+        span: Span,
         args: &[Expr],
     ) {
+        if !self.check_generic_value_arity(name, signature, args, span) {
+            return;
+        }
         for (index, (arg, declared)) in args.iter().zip(signature.params.iter()).enumerate() {
             let Some((declared, annotation_span)) = declared else {
                 continue;
@@ -843,16 +877,25 @@ impl Analyzer {
                         format!(" (type parameter {})", names)
                     }
                 };
+                let declaration_note = if annotation_span.is_known() && *annotation_span != span {
+                    format!(
+                        " (declared at line {}, column {})",
+                        annotation_span.line, annotation_span.column
+                    )
+                } else {
+                    String::new()
+                };
                 self.add_error(
                     &format!(
-                        "Argument {} of '{}' is declared as {}{}, but the value is {}",
+                        "Argument {} of '{}' is declared as {}{}, but the value is {}{}",
                         index + 1,
                         name,
                         declared.describe(),
                         note,
-                        actual.describe()
+                        actual.describe(),
+                        declaration_note
                     ),
-                    *annotation_span,
+                    span,
                 );
             }
         }
@@ -2199,7 +2242,7 @@ impl Analyzer {
                 self.object_scopes
                     .insert(name.clone(), self.current_scope_id());
                 self.object_tokens.insert(name.clone(), name_token);
-                let body = crate::runtime::enum_object_body(variants);
+                let body = crate::runtime::enum_object_body(variants, span);
                 self.push_scope();
                 self.declare("this");
                 let previous_object = self.current_object.replace(name.clone());
@@ -2240,10 +2283,16 @@ impl Analyzer {
 
     /// The object a method receiver statically names, if the analyzer can tell.
     ///
-    /// Only a receiver that is the object itself — `Box.add(..)`, or `this` in
-    /// a method body — names an object. A list, a record, a module or any other
-    /// expression has an unknown receiver type, and the gradual rule is silence
-    /// rather than checking it against some unrelated object's declaration.
+    /// Only a receiver that is the object itself — `Box.add(..)`,
+    /// `Box<number>.add(..)`, or `this` in a method body — names an object. A
+    /// list, a record, a module, a variable holding an instance, or any other
+    /// expression has no statically named object receiver at the call site; the
+    /// gradual rule is silence rather than checking it against some unrelated
+    /// object's declaration. Explicit method type arguments need this named
+    /// receiver (a method on an object instance is called through its declaring
+    /// type, e.g. `Box<number>.convert<text>(..)`) because the runtime resolves
+    /// a dotted method call against the receiver's type name, not against the
+    /// value a variable holds.
     fn receiver_object(&self, receiver: &Expr) -> Option<String> {
         match receiver {
             Expr::Variable(name, _) if name == "this" => self.current_object.clone(),
@@ -2422,15 +2471,20 @@ impl Analyzer {
             Expr::TypeApplication { base, type_args } => {
                 self.analyze_expr(base, span);
                 if let Expr::Variable(name, _) = &**base {
+                    let kind = if self.generic_enums.contains_key(name) {
+                        "enum"
+                    } else {
+                        "object"
+                    };
                     let params = self
                         .generic_objects
                         .get(name)
                         .or_else(|| self.generic_enums.get(name))
                         .cloned();
                     if let Some(params) = params {
-                        self.check_type_args_arity("object", name, &params, type_args, *span);
+                        self.check_type_args_arity(kind, name, &params, type_args, *span);
                     } else if !type_args.is_empty() && self.object_parents.contains_key(name) {
-                        self.check_type_args_arity("object", name, &[], type_args, *span);
+                        self.check_type_args_arity(kind, name, &[], type_args, *span);
                     }
                 }
             }
@@ -2560,12 +2614,40 @@ impl Analyzer {
                                 subst.insert(param.clone(), argument.clone());
                             }
                         }
+                        let is_generic_declaration = !signature.type_params.is_empty()
+                            || self.generic_objects.contains_key(&object)
+                            || self.generic_enums.contains_key(&object);
                         if subst.is_empty() {
-                            self.check_arguments(method, &signature, args);
+                            if !is_generic_declaration
+                                || self.check_generic_value_arity(method, &signature, args, *span)
+                            {
+                                self.check_arguments(method, &signature, args);
+                            }
                         } else {
                             self.check_generic_arguments(method, &signature, &subst, *span, args);
                         }
+                    } else if !method_type_args.is_empty() {
+                        self.add_error(
+                            &format!(
+                                "Object '{object}' declares no method '{method}' to instantiate with explicit type arguments"
+                            ),
+                            *span,
+                        );
                     }
+                } else if !method_type_args.is_empty() {
+                    // Explicit method type arguments need the declaring type
+                    // to resolve the method signature and its type parameters.
+                    // A literal object or type application names it; a variable
+                    // holding an instance or a chained expression does not, so
+                    // the diagnostic names the actual restriction — call the
+                    // method on its declaring type — rather than pretending the
+                    // receiver has no declared type at all.
+                    self.add_error(
+                        &format!(
+                            "Cannot verify explicit type arguments for method '{method}' because the receiver does not statically name its declaring type; call the method on its declaring type"
+                        ),
+                        *span,
+                    );
                 }
             }
             Expr::Index { object, index } => {
