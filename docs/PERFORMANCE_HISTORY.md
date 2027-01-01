@@ -1397,12 +1397,23 @@ When executing any optimization phase, the agent must adhere to the following pr
 
   The standard suite medians stayed within run-to-run noise, so the Layer 2
   gain is measured directly by the zero-atomic-operation/zero-allocation
-  counters above rather than by these allocation-light benchmarks. A focused
-  300,000-iteration heap clone/drop loop measured **1.1406 s** on `v0.59.1` vs
-  **1.3163 s** on this tree (0.87×); this trade-off comes from the
-  promotion-safe local-mode handshake and TLS owner check, and wall-clock
-  recovery is deferred to Layer 4 static RC elision/borrow inference rather
-  than weakening cross-thread promotion soundness.
+  counters above rather than by these allocation-light benchmarks.
+  The full-suite table was recorded on the earlier EPYC 9V45 runner; the
+  focused clone/drop benchmark below was re-measured back-to-back on the
+  current runner after review round 1 (AMD EPYC 7763 64-Core Processor, 4
+  online vCPUs, `rustc 1.101.0 (4fe83d837 2026-12-22)`). A standalone
+  5,000,000-iteration `Shared<Vec<u8>>` clone/drop loop compiled with
+  `rustc -O -C target-cpu=native` against `v0.59.1`'s `src/intrusive.rs` and
+  this tree, interleaved over 7 runs, measured medians of **22.69 ms** on
+  `v0.59.1` vs **25.41 ms** on this tree (0.89×). The local count read/write
+  itself is plain (zero shared-mode fetch_add/fetch_sub RMWs); the protocol
+  uses one relaxed owner probe, one 32-bit `swap` to claim the in-flight bit,
+  and one `Release` store on exit, with no `SeqCst` operations and no second
+  handshake word. The remaining ~11% overhead over the baseline's bare
+  atomic increment/decrement is the TLS owner check and the promotion
+  handshake required for lazy cross-thread promotion; wall-clock recovery is
+  deferred to Layer 4 static RC elision/borrow inference rather than
+  weakening cross-thread promotion soundness.
 * **Reproduction**:
   ```bash
   cargo test --test phase_342_memory_layer2_test

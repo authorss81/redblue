@@ -585,9 +585,6 @@ impl ChunkOutputGate {
 
 /// Reads the child functions of a `parallel.run` call.
 pub(crate) fn parse_tasks(args: &[Value]) -> Result<Vec<FunctionValue>, ParallelFailure> {
-    for value in args {
-        value.promote_for_send();
-    }
     let values: Vec<&Value> = if args.len() == 1 {
         match args[0].kind_ref() {
             Some(ValueKind::List(items)) => items.iter().collect(),
@@ -628,6 +625,13 @@ pub(crate) fn parse_tasks(args: &[Value]) -> Result<Vec<FunctionValue>, Parallel
             }
         }
     }
+    // The parallel worker spawn is a Send boundary: promote every input value
+    // graph only after all validation and capacity checks passed, so a rejected
+    // call leaves the caller's values on their local fast path (matching the
+    // channel send policy).
+    for value in args {
+        value.promote_for_send();
+    }
     Ok(functions)
 }
 
@@ -656,11 +660,6 @@ pub(crate) fn parse_collection_call(
             if method == "reduce" { "2 or 3" } else { "2" },
             args.len()
         )));
-    }
-    // Parallel collection is a Send boundary: promote every input value graph
-    // before it is cloned into worker chunks.
-    for value in args {
-        value.promote_for_send();
     }
     let items = match args[0].kind() {
         ValueKind::List(list) => list.iter().cloned().collect(),
@@ -692,6 +691,12 @@ pub(crate) fn parse_collection_call(
     } else {
         None
     };
+    // Parallel collection is a Send boundary: promote every input value graph
+    // after validation succeeded so a rejected call leaves the caller's values
+    // on their local fast path (matching the channel send policy).
+    for value in args {
+        value.promote_for_send();
+    }
     Ok(CollectionCall {
         items,
         function,
@@ -1392,6 +1397,45 @@ mod tests {
         nested.consume(5);
         assert_eq!(nested.used(), 4);
         assert_eq!(nested.remaining(), 0);
+    }
+
+    #[test]
+    fn edge_rejected_parallel_calls_leave_inputs_on_local_fast_path() {
+        let record = Value::record(crate::value::Fields::from([(
+            "value".to_string(),
+            Value::Number(1.0),
+        )]));
+        assert!(!record.is_promoted_for_test());
+        assert!(parse_tasks(std::slice::from_ref(&record)).is_err());
+        assert!(
+            !record.is_promoted_for_test(),
+            "a rejected parallel.run must not promote its rejected input"
+        );
+
+        let non_function_list = Value::list(vec![Value::Number(1.0)]);
+        assert!(!non_function_list.is_promoted_for_test());
+        let list_args = [non_function_list.clone()];
+        assert!(parse_tasks(&list_args).is_err());
+        assert!(
+            !non_function_list.is_promoted_for_test(),
+            "a parallel.run list with a non-function must stay local"
+        );
+
+        let list = Value::list(vec![Value::Number(1.0)]);
+        assert!(!list.is_promoted_for_test());
+        let bad_callback = [list.clone(), Value::Number(42.0)];
+        assert!(parse_collection_call("map", &bad_callback).is_err());
+        assert!(
+            !list.is_promoted_for_test(),
+            "a rejected parallel.map must not promote its list argument"
+        );
+
+        let not_a_list = [record.clone(), Value::Number(42.0)];
+        assert!(parse_collection_call("map", &not_a_list).is_err());
+        assert!(
+            !record.is_promoted_for_test(),
+            "a parallel.map non-list first argument must stay local"
+        );
     }
 
     #[test]

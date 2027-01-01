@@ -8642,7 +8642,7 @@ impl BytecodeVm {
 
     /// Carries the finished callee's `value` on to the call `frame` started.
     fn advance_list_call(&mut self, frame: usize, value: Value) -> Result<()> {
-        self.record_list_answer(frame, value);
+        self.record_list_answer(frame, value)?;
         self.run_list_call(frame)
     }
 
@@ -8651,16 +8651,30 @@ impl BytecodeVm {
     /// A filter keeps the item it asked about rather than the predicate's
     /// answer, so the current item is remembered beside the call. A reduce
     /// replaces its accumulator; a map appends the answer.
-    fn record_list_answer(&mut self, frame: usize, value: Value) {
+    fn record_list_answer(&mut self, frame: usize, value: Value) -> Result<()> {
+        let span = self.span();
         let Some(call) = self.frames[frame].pending_list_call.as_mut() else {
-            return;
+            return Ok(());
         };
         let current = call.current.take();
         match call.kind {
             PendingListKind::Map => {
                 if call.reuse_receiver.is_some() {
-                    let index = call.next.saturating_sub(1);
-                    let _ = call.items.set_index(index, value);
+                    let index = call.next.checked_sub(1).ok_or_else(|| {
+                        Error::Runtime(
+                            "map recorded an answer before any item was requested".to_string(),
+                            span,
+                        )
+                    })?;
+                    if call.items.set_index(index, value).is_none() {
+                        return Err(Error::Runtime(
+                            format!(
+                                "map result index {index} is out of bounds for list length {}",
+                                call.items.len()
+                            ),
+                            span,
+                        ));
+                    }
                 } else {
                     call.results.push(value);
                 }
@@ -8668,20 +8682,44 @@ impl BytecodeVm {
             PendingListKind::Filter => {
                 if value.is_truthy() {
                     if call.reuse_receiver.is_some() {
-                        let index = call.next.saturating_sub(1);
-                        if call.write != index {
-                            if let Some(item) = current {
-                                let _ = call.items.set_index(call.write, item);
-                            }
+                        let index = call.next.checked_sub(1).ok_or_else(|| {
+                            Error::Runtime(
+                                "filter recorded an answer before any item was requested"
+                                    .to_string(),
+                                span,
+                            )
+                        })?;
+                        let item = current.ok_or_else(|| {
+                            Error::Runtime(
+                                "filter recorded an answer without a current item".to_string(),
+                                span,
+                            )
+                        })?;
+                        if call.write != index && call.items.set_index(call.write, item).is_none() {
+                            return Err(Error::Runtime(
+                                format!(
+                                    "filter compaction index {} is out of bounds for list length {}",
+                                    call.write,
+                                    call.items.len()
+                                ),
+                                span,
+                            ));
                         }
                         call.write += 1;
-                    } else if let Some(item) = current {
+                    } else {
+                        let item = current.ok_or_else(|| {
+                            Error::Runtime(
+                                "filter recorded an answer without a current item".to_string(),
+                                span,
+                            )
+                        })?;
                         call.results.push(item);
                     }
                 }
             }
             PendingListKind::Reduce => call.accumulator = Some(value),
         }
+        Ok(())
     }
 
     /// Runs the next element of `frame`'s higher-order call, looping over cache
@@ -8746,11 +8784,11 @@ impl BytecodeVm {
             };
             if function.is_async() {
                 let handle = self.spawn_function_task(function, args)?;
-                self.record_list_answer(frame, handle);
+                self.record_list_answer(frame, handle)?;
                 continue;
             }
             if let Some(answer) = function.cached(&args) {
-                self.record_list_answer(frame, answer);
+                self.record_list_answer(frame, answer)?;
                 continue;
             }
             return self.call_function(&function.name, &function, &args, None);

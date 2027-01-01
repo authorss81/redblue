@@ -23,9 +23,7 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{
-    fence, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering as AtomicOrdering,
-};
+use std::sync::atomic::{fence, AtomicU32, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 
 /// The type identity recorded for a record's field storage.
 pub const TYPE_RECORD: u16 = 1;
@@ -36,10 +34,14 @@ pub const TYPE_HOST: u16 = 0;
 /// The identity recorded for a language heap value (`CycleCell`).
 pub const TYPE_CYCLE: u16 = 3;
 
-/// The low bit of the owner word's high bit marks a promoted (shared) header.
-/// The remaining bits hold the token of the thread that created the allocation
-/// while it is still in local mode.
-const OWNER_SHARED_BIT: u64 = 1 << 63;
+/// The high bit of the owner word marks a promoted (shared) header. The next
+/// bit marks that the owning thread is currently performing a local count
+/// update; promotion waits for that bit to clear before doing atomic counts.
+/// The remaining 30 bits hold the token of the thread that created the
+/// allocation while it is still in local mode. Folding mode, handshake and
+/// owner into one 32-bit word keeps the header at 16 bytes.
+const OWNER_SHARED_BIT: u32 = 1 << 31;
+const OWNER_INFLIGHT_BIT: u32 = 1 << 30;
 
 /// Set in the strong count while one thread holds an exclusive in-place write
 /// borrow of the payload. The low 31 bits are the reference count.
@@ -52,24 +54,41 @@ const COUNT_MASK: u32 = !WRITER_BIT;
 const SPIN_YIELD_THRESHOLD: u32 = 64;
 
 thread_local! {
-    static THREAD_TOKEN: u64 = NEXT_THREAD_TOKEN.fetch_add(1, AtomicOrdering::Relaxed);
+    /// Zero means this thread has not yet claimed its token; claiming happens on
+    /// first use so the TLS initializer stays `const` and the hot path avoids
+    /// the lazy-initialization branch.
+    static THREAD_TOKEN: Cell<u32> = const { Cell::new(0) };
     /// Number of reference-count fast-path operations performed on this thread
     /// while the allocation was still in local mode.
     static LOCAL_FAST_OPS: Cell<usize> = const { Cell::new(0) };
 }
 
-static NEXT_THREAD_TOKEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_THREAD_TOKEN: AtomicU32 = AtomicU32::new(1);
 /// Number of shared-mode reference-count read-modify-write operations observed
 /// process-wide. Local-mode count updates do not touch this counter; the local
-/// fast path still performs its promotion-handshake ordering store, which is a
-/// separate cost from a shared-mode count RMW.
+/// fast path still claims its in-flight handshake bit with one atomic swap,
+/// which is a separate cost from a shared-mode count RMW.
 static SHARED_RMW_OPS: AtomicUsize = AtomicUsize::new(0);
 /// Number of local-to-shared promotions performed.
 static PROMOTION_OPS: AtomicUsize = AtomicUsize::new(0);
 
 #[inline]
-fn current_thread_token() -> u64 {
-    THREAD_TOKEN.with(|token| *token)
+fn current_thread_token() -> u32 {
+    THREAD_TOKEN.with(|slot| {
+        let token = slot.get();
+        if token != 0 {
+            return token;
+        }
+        let assigned = NEXT_THREAD_TOKEN.fetch_add(1, AtomicOrdering::Relaxed);
+        if assigned == 0 || assigned >= OWNER_INFLIGHT_BIT {
+            // Thread tokens share the owner word with the mode/handshake bits;
+            // no process can create a billion live threads in practice, and
+            // aborting is safer than aliasing a reserved bit if it ever did.
+            std::process::abort();
+        }
+        slot.set(assigned);
+        assigned
+    })
 }
 
 /// One tight spin or yield step while waiting for another thread's header
@@ -99,7 +118,7 @@ pub fn reset_local_rc_fast_path_operations() {
 ///
 /// This counter only records the count updates taken by promoted headers (the
 /// shared branch). The local fast path avoids those shared count RMWs, though
-/// it still performs its promotion-handshake ordering store; see
+/// it still claims its in-flight handshake bit with one atomic swap; see
 /// `RcHeader::enter_local`.
 pub fn shared_rc_atomic_operations() -> usize {
     SHARED_RMW_OPS.load(AtomicOrdering::Relaxed)
@@ -132,28 +151,42 @@ pub struct RcHeader {
     type_id: u16,
     flags: AtomicU8,
     mark: AtomicU8,
-    /// Set while the owning thread is performing a plain-load/store count
-    /// update in local mode. A promoting thread waits for zero before it
-    /// starts atomic count operations, and a local operation re-checks the
-    /// owner word after raising it so promotion cannot race a count update.
-    local_inflight: AtomicU32,
-    /// The owning thread token while local; the high bit marks promotion to
-    /// shared atomic counting. Packing mode and owner into one word removes one
-    /// load from the local fast path.
-    owner: AtomicU64,
+    /// The owning thread token while local, with [`OWNER_SHARED_BIT`] marking
+    /// promotion to shared atomic counting and [`OWNER_INFLIGHT_BIT`] marking a
+    /// local in-progress count update. Packing mode, handshake and owner into
+    /// one word lets the local fast path enter with a single swap.
+    owner: AtomicU32,
 }
 
-/// Guard that clears the local `inflight` flag on every exit path, including a
+/// Guard that clears the local in-flight bit on every exit path, including a
 /// panic while a count is being updated. Without it a panicking local
-/// operation would leave the flag set forever and wedge any promoter.
+/// operation would leave the bit set forever and wedge any promoter.
 struct LocalSection<'a> {
     header: &'a RcHeader,
+    token: u32,
 }
 
 impl Drop for LocalSection<'_> {
     #[inline]
     fn drop(&mut self) {
-        self.header.local_inflight.store(0, AtomicOrdering::Release);
+        // Only the owning thread writes the token while the in-flight bit is
+        // set; promotion never modifies the word until the bit clears.
+        self.header.owner.store(self.token, AtomicOrdering::Release);
+    }
+}
+
+/// Guard that clears `WRITER_BIT` on every exit path, including a panic while
+/// an in-place payload mutation runs. Without it a panicking mutation would
+/// leave the write bit set forever and make every weak upgrade or shared count
+/// operation spin indefinitely.
+pub struct ExclusiveWriteGuard<'a> {
+    header: &'a RcHeader,
+}
+
+impl Drop for ExclusiveWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.header.unlock_exclusive();
     }
 }
 
@@ -166,8 +199,7 @@ impl RcHeader {
             type_id,
             flags: AtomicU8::new(0),
             mark: AtomicU8::new(0),
-            local_inflight: AtomicU32::new(0),
-            owner: AtomicU64::new(0),
+            owner: AtomicU32::new(0),
         }
     }
 
@@ -184,56 +216,67 @@ impl RcHeader {
     /// (channel and parallel transfer) or the first time another thread touches
     /// the handle. After promotion every count operation is an atomic RMW.
     ///
-    /// The promotion CAS is `SeqCst`, paired with the local fast path's
-    /// `SeqCst` inflight store and owner re-check, so either the local operation
-    /// observes promotion and falls back to the atomic path or promotion
-    /// observes the inflight flag and waits until the local count update has
-    /// finished. Waiting yields after a short spin so a descheduled holder
-    /// cannot pin a core.
+    /// Promotion and the local fast path contend on the same owner word: the
+    /// local path claims the in-flight bit with a swap, and promotion can only
+    /// claim the shared bit while that bit is clear. That single-word handshake
+    /// is the whole protocol, so neither side needs sequentially-consistent
+    /// ordering or a second flag word. Waiting yields after a short spin so a
+    /// descheduled holder cannot pin a core.
     #[inline]
     pub fn promote(&self) {
-        let mut current = self.owner.load(AtomicOrdering::Acquire);
-        while current & OWNER_SHARED_BIT == 0 {
-            match self.owner.compare_exchange_weak(
-                current,
-                current | OWNER_SHARED_BIT,
-                AtomicOrdering::SeqCst,
-                AtomicOrdering::Relaxed,
-            ) {
-                Ok(_) => {
-                    PROMOTION_OPS.fetch_add(1, AtomicOrdering::Relaxed);
-                    break;
-                }
-                Err(observed) => current = observed,
-            }
-        }
         let mut spins = 0u32;
-        while self.local_inflight.load(AtomicOrdering::SeqCst) != 0 {
+        loop {
+            let current = self.owner.load(AtomicOrdering::Acquire);
+            if current & OWNER_SHARED_BIT != 0 {
+                return;
+            }
+            if current & OWNER_INFLIGHT_BIT == 0
+                && self
+                    .owner
+                    .compare_exchange_weak(
+                        current,
+                        current | OWNER_SHARED_BIT,
+                        AtomicOrdering::AcqRel,
+                        AtomicOrdering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                PROMOTION_OPS.fetch_add(1, AtomicOrdering::Relaxed);
+                return;
+            }
             spin_wait(&mut spins);
         }
     }
 
     /// Enters the local fast path when this thread owns a still-local header.
     ///
-    /// The inflight flag is raised before the owner word is re-checked, so a
-    /// concurrent promotion either observes the flag and waits, or wins first
-    /// and makes this operation fall back to the atomic path without touching a
-    /// count. The store and re-check are `SeqCst` to close the store-buffering
-    /// window against the promoter's `SeqCst` CAS on the same owner word; the
-    /// exit store only needs `Release` because it publishes the finished count
-    /// update to the promoter's `SeqCst` load of the inflight flag.
+    /// The relaxed probe keeps promoted or foreign-owned headers off the
+    /// atomic swap entirely. When the probe sees this thread's token, an
+    /// `Acquire` swap claims the in-flight bit. A concurrent promotion may win
+    /// the owner word between probe and swap; the swap then sees the promoted
+    /// state, restores it, and this operation falls back to the atomic path
+    /// without touching a count. Otherwise promotion observes the in-flight bit
+    /// and waits for the exit `Release` store that publishes the finished count
+    /// update.
     #[inline]
     fn enter_local(&self) -> Option<LocalSection<'_>> {
         let token = current_thread_token();
-        let state = self.owner.load(AtomicOrdering::Acquire);
-        if state & OWNER_SHARED_BIT != 0 || state != token {
+        if self.owner.load(AtomicOrdering::Relaxed) != token {
             return None;
         }
-        self.local_inflight.store(1, AtomicOrdering::SeqCst);
-        if self.owner.load(AtomicOrdering::SeqCst) & OWNER_SHARED_BIT == 0 {
-            return Some(LocalSection { header: self });
+        let previous = self
+            .owner
+            .swap(token | OWNER_INFLIGHT_BIT, AtomicOrdering::Acquire);
+        if previous == token {
+            return Some(LocalSection {
+                header: self,
+                token,
+            });
         }
-        self.local_inflight.store(0, AtomicOrdering::Release);
+        // A concurrent promoter promoted the header first. Restore its state;
+        // its acquire/release handshake is unaffected because this branch never
+        // touched the reference counts.
+        self.owner.store(previous, AtomicOrdering::Release);
         None
     }
 
@@ -439,6 +482,17 @@ impl RcHeader {
         }
     }
 
+    /// Takes the exclusive write bit and returns a guard that releases it on
+    /// drop, including during unwinding.
+    #[inline]
+    fn lock_exclusive_guard(&self) -> Option<ExclusiveWriteGuard<'_>> {
+        if self.try_lock_exclusive() {
+            Some(ExclusiveWriteGuard { header: self })
+        } else {
+            None
+        }
+    }
+
     /// Releases the exclusive write bit taken by [`RcHeader::try_lock_exclusive`].
     #[inline]
     fn unlock_exclusive(&self) {
@@ -508,6 +562,12 @@ impl RcHeader {
     /// The container type identity this allocation was created with.
     pub fn type_id(&self) -> u16 {
         self.type_id
+    }
+
+    /// Whether this header has switched to shared atomic counting.
+    #[cfg(test)]
+    pub(crate) fn is_promoted_for_test(&self) -> bool {
+        self.owner.load(AtomicOrdering::Relaxed) & OWNER_SHARED_BIT != 0
     }
 
     /// The engine's per-allocation flag byte.
@@ -1079,6 +1139,12 @@ impl<T> HeapRc<T> {
         self.header().unlock_exclusive();
     }
 
+    /// Takes the exclusive write lock and returns a guard that releases it on
+    /// drop, including while unwinding a panic from an in-place mutation.
+    pub fn try_lock_exclusive_guard(&self) -> Option<ExclusiveWriteGuard<'_>> {
+        self.header().lock_exclusive_guard()
+    }
+
     /// A non-owning handle that can later observe whether the payload is live.
     pub fn downgrade(this: &Self) -> HeapWeak<T> {
         let header = header_of(this.pointer.as_ptr());
@@ -1371,7 +1437,7 @@ mod tests {
         .is_err();
         assert!(panicked, "the simulated local operation should unwind");
         assert_eq!(
-            header.local_inflight.load(AtomicOrdering::SeqCst),
+            header.owner.load(AtomicOrdering::SeqCst) & OWNER_INFLIGHT_BIT,
             0,
             "an unwinding local section must release the inflight flag"
         );
@@ -1387,6 +1453,35 @@ mod tests {
                 .expect("promotion must not block on a stale inflight flag");
         });
         assert_eq!(shared.strong_count(), 1);
+    }
+
+    #[test]
+    fn edge_promotion_races_local_count_updates_without_losing_references() {
+        for _ in 0..64 {
+            let shared = Shared::new_typed(vec![1_u8, 2, 3], TYPE_LIST);
+            let header = shared.header();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    header.promote();
+                });
+                barrier.wait();
+                for _ in 0..128 {
+                    header.add_ref();
+                    assert!(
+                        !header.release_ref(),
+                        "a racing promotion must never lose a local count update"
+                    );
+                }
+            });
+            assert_eq!(
+                shared.strong_count(),
+                1,
+                "promotion must preserve the original owner count exactly"
+            );
+            assert_eq!(*shared, vec![1, 2, 3]);
+        }
     }
 
     #[test]

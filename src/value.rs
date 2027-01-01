@@ -3427,16 +3427,14 @@ impl Value {
     /// strong handle exists; the caller then follows the copy-on-write path.
     fn with_unique_kind_mut<R>(&mut self, mutate: impl FnOnce(&mut ValueKind) -> R) -> Option<R> {
         let pointer = self.heap_ptr()?;
-        let locked = self
-            .with_heap_arc(|node| node.try_lock_exclusive())
-            .unwrap_or(false);
-        if !locked {
-            return None;
-        }
+        // SAFETY: this value owns one strong handle, so reconstructing the
+        // handle without taking ownership is valid for the lifetime of the lock.
+        let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
+        let guard = handle.try_lock_exclusive_guard()?;
         // SAFETY: the exclusive write bit proves no other strong handle exists
-        // and blocks weak upgrades until the lock is released below.
+        // and blocks weak upgrades until the guard is dropped.
         let result = mutate(unsafe { &mut *(*pointer).get() });
-        let _ = self.with_heap_arc(|node| node.unlock_exclusive());
+        drop(guard);
         let cycle_capable = self.with_kind(is_cycle_node);
         let address = self.heap_address();
         let _ = self.with_heap_arc(register_cycle_node);
@@ -3560,21 +3558,18 @@ impl Value {
     /// placeholder in the owning node so the node itself can be reused.
     pub(crate) fn take_unique_list_items(&mut self) -> Option<SmallList> {
         let pointer = self.heap_ptr()?;
-        if !self
-            .with_heap_arc(|node| node.try_lock_exclusive())
-            .unwrap_or(false)
-        {
-            return None;
-        }
+        // SAFETY: this value owns one strong handle, so reconstructing the
+        // handle without taking ownership is valid for the lifetime of the lock.
+        let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
+        let guard = handle.try_lock_exclusive_guard()?;
         // SAFETY: the exclusive lock proves no other strong handle or weak
         // upgrade can reach the cell while this borrow is live.
         let kind = unsafe { &mut *(*pointer).get() };
         let ValueKind::List(items) = kind else {
-            let _ = self.with_heap_arc(|node| node.unlock_exclusive());
             return None;
         };
         let taken = std::mem::replace(items, SmallList::from_values(std::iter::empty()));
-        let _ = self.with_heap_arc(|node| node.unlock_exclusive());
+        drop(guard);
         Some(taken)
     }
 
@@ -3587,20 +3582,19 @@ impl Value {
         let Some(pointer) = self.heap_ptr() else {
             return Err(items);
         };
-        if !self
-            .with_heap_arc(|node| node.try_lock_exclusive())
-            .unwrap_or(false)
-        {
+        // SAFETY: this value owns one strong handle, so reconstructing the
+        // handle without taking ownership is valid for the lifetime of the lock.
+        let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
+        let Some(guard) = handle.try_lock_exclusive_guard() else {
             return Err(items);
-        }
+        };
         // SAFETY: exclusive ownership was just re-established.
         let kind = unsafe { &mut *(*pointer).get() };
         if !matches!(kind, ValueKind::List(_)) {
-            let _ = self.with_heap_arc(|node| node.unlock_exclusive());
             return Err(items);
         }
         *kind = ValueKind::List(items);
-        let _ = self.with_heap_arc(|node| node.unlock_exclusive());
+        drop(guard);
         let cycle_capable = self.with_kind(is_cycle_node);
         let address = self.heap_address();
         let _ = self.with_heap_arc(register_cycle_node);
@@ -3814,6 +3808,14 @@ impl Value {
         let _ = self.with_heap_arc(register_cycle_node);
     }
 
+    /// Whether this value's heap header has already been promoted to shared
+    /// atomic counting.
+    #[cfg(test)]
+    pub(crate) fn is_promoted_for_test(&self) -> bool {
+        self.with_heap_arc(|node| node.header().is_promoted_for_test())
+            .unwrap_or(false)
+    }
+
     /// Promotes every heap node and shared container reachable from this value
     /// to atomic shared counting.
     ///
@@ -3855,6 +3857,12 @@ impl Value {
                     }
                 }
                 ValueKind::Function(function) => {
+                    // A `CapturedScope` (and the `function.captured` /
+                    // `module_scope` lists holding it) is a `std::sync::Arc`
+                    // over an `IndexMap<String, Value>`, not a `Shared`/`HeapRc`
+                    // container with an intrusive local header, so its own
+                    // storage is already atomic and only the child values need
+                    // promotion.
                     for scope in function.captured.iter() {
                         for child in scope.values() {
                             stack.push(child.clone());
@@ -9890,5 +9898,27 @@ mod representation_invariants_tests {
         let other = Value::list(vec![Value::Number(1.0)]);
         assert!(!list.ptr_eq(&other));
         assert!(!Value::Number(1.0).ptr_eq(&list));
+    }
+
+    #[test]
+    fn edge_unique_mutation_unwind_releases_exclusive_write_lock() {
+        let mut value = Value::list(vec![Value::Number(1.0)]);
+        let identity = value.heap_identity().expect("list has a heap node");
+        let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            value.with_unique_kind_mut(|_| panic!("simulated in-place mutation panic"));
+        }))
+        .is_err();
+        assert!(panicked, "the simulated mutation should unwind");
+        let weak = cycle_weak(&value).expect("a list has a weak cycle handle");
+        assert!(
+            weak.upgrade().is_some(),
+            "an unwound mutation must clear WRITER_BIT so weak upgrades do not spin"
+        );
+        assert!(value.append(Value::Number(2.0)));
+        assert_eq!(
+            value.heap_identity(),
+            Some(identity),
+            "the node must be writable in place again after the guard unwinds"
+        );
     }
 }
