@@ -1355,9 +1355,12 @@ When executing any optimization phase, the agent must adhere to the following pr
 
 ### Phase 342: MEM-001 Layer 2 — Thread-Local Non-Atomic Rc, Send-Boundary Promotion & Perceus Reuse (FBIP)
 
-* **Hardware**: AMD EPYC 9V45 96-Core Processor (4 online vCPUs), Linux
-  7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`, release
-  `rb` builds from the same machine.
+* **Hardware (current host)**: Intel Xeon Platinum 8370C (4 online vCPUs),
+  Linux 7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`.
+* **Prior-host benchmark table**: the full-suite table below was recorded on a
+  prior host (AMD EPYC 9V45 96-Core Processor, 4 online vCPUs), Linux
+  7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`; absolute
+  times are not comparable to the current host.
 * **Local-mode RC and Send-boundary evidence** (`tests/phase_342_memory_layer2_test.rs`):
   * A single-thread heap `Record`, `List`, `Text`, and `Object` cloned and
     dropped 128 times performs **0 shared atomic fetch_add/fetch_sub operations**
@@ -1395,8 +1398,9 @@ When executing any optimization phase, the agent must adhere to the following pr
     `set_index`/`map`/`filter`, record/object field writes, and text append;
     unique in-place mutations return clean `Error::Runtime` failures for
     out-of-bounds/type-mismatched inputs rather than panicking.
-* **Same-machine benchmark delta** (release `rb`, `--runs 3 --no-c`, medians in
-  seconds; baseline tag `v0.59.1` vs current tree with package version `v0.59.2`):
+* **Prior-host same-machine benchmark delta** (release `rb`, `--runs 3 --no-c`,
+  medians in seconds; baseline tag `v0.59.1` vs current tree with package
+  version `v0.59.2`; recorded on the prior EPYC 9V45 host described above):
 
   | Benchmark | `rb run` JIT before | `rb run` JIT after | `--interpreter` before | `--interpreter` after | AOT before | AOT after |
   |---|---:|---:|---:|---:|---:|---:|
@@ -1410,10 +1414,10 @@ When executing any optimization phase, the agent must adhere to the following pr
   The standard suite medians stayed within run-to-run noise, so the Layer 2
   gain is measured directly by the zero-atomic-operation/zero-allocation
   counters above rather than by these allocation-light benchmarks.
-  The full-suite table was recorded on the earlier EPYC 9V45 runner; the
-  focused clone/drop benchmark below was re-measured back-to-back on the
-  current runner (Intel Xeon Platinum 8370C, 4 online vCPUs, Linux
-  7.0.0-1024-azure x86_64, `rustc 1.101.0 (4fe83d837 2026-12-22)`). A
+  The full-suite table above is from the prior EPYC 9V45 host; the focused
+  clone/drop benchmark below was re-measured back-to-back on the current host
+  (Intel Xeon Platinum 8370C, 4 online vCPUs, Linux 7.0.0-1024-azure x86_64,
+  `rustc 1.101.0 (4fe83d837 2026-12-22)`). A
   standalone 5,000,000-iteration `Shared<Vec<u8>>` clone/drop loop compiled
   with `rustc -O -C target-cpu=native` against `v0.59.1`'s `src/intrusive.rs`
   and this tree, interleaved (alternating order) over 9 measured rounds after
@@ -1423,8 +1427,8 @@ When executing any optimization phase, the agent must adhere to the following pr
   `[23.441, 23.487, 23.533, 23.541, 23.582, 23.628, 23.716, 23.813, 23.849]`
   ms; baseline
   `[60.507, 60.527, 60.562, 60.567, 60.586, 60.591, 60.595, 60.619, 60.645]`
-  ms. (The previous review-round runner was a different 4-vCPU EPYC host, so
-  absolute times are not comparable across hosts; the current runner measures
+  ms. (An earlier review-round runner was a different 4-vCPU EPYC host, so
+  absolute times are not comparable across hosts; the current host measures
   both implementations back-to-back.)
 * **Disassembly evidence (steady-state local fast path)**:
   `objdump -d --no-show-raw-insn /tmp/bench342` shows the owner-biased branch

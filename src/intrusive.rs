@@ -42,8 +42,13 @@ const OWNER_WRITER_BIT: u32 = 1 << 30;
 const OWNER_DETACHED_BIT: u32 = 1 << 29;
 const OWNER_CLAIMED_BIT: u32 = 1 << 28;
 const OWNER_GATE_BIT: u32 = 1 << 27;
-const OWNER_STATE_MASK: u32 =
-    OWNER_SHARED_BIT | OWNER_WRITER_BIT | OWNER_DETACHED_BIT | OWNER_CLAIMED_BIT | OWNER_GATE_BIT;
+const OWNER_PENDING_DESTROY_BIT: u32 = 1 << 26;
+const OWNER_STATE_MASK: u32 = OWNER_SHARED_BIT
+    | OWNER_WRITER_BIT
+    | OWNER_DETACHED_BIT
+    | OWNER_CLAIMED_BIT
+    | OWNER_GATE_BIT
+    | OWNER_PENDING_DESTROY_BIT;
 const OWNER_TOKEN_MASK: u32 = !OWNER_STATE_MASK;
 
 /// Upper bound for either half of the biased strong count. Signed shared deltas
@@ -153,17 +158,19 @@ enum StrongRelease {
 /// The strong count is biased to the creating thread: `local_count` is only
 /// written by that thread with plain relaxed load/store instructions (no
 /// read-modify-write), while `shared_delta` is a signed atomic counter used by
-/// every other thread (and by the owner once the header is promoted). The sum
-/// of the two counters is always the real number of strong owners, even when a
-/// handle moves across threads, which is what makes the biased fast path sound
-/// without a per-operation handshake.
+/// every other thread (and by the owner once the header is promoted). Both
+/// halves are signed: a handle counted by another thread can later be dropped
+/// by the owner (and vice versa), so one half may pass through zero while the
+/// other compensates. The signed sum of the two counters is always the real
+/// number of strong owners, even when a handle moves across threads, which is
+/// what makes the biased fast path sound without a per-operation handshake.
 ///
 /// The layout is C-compatible and 16-byte aligned so the payload that follows
 /// it keeps ordinary alignment. The `type_id`, `flags` and `mark` bytes are the
 /// engine's own metadata; they are never read by ordinary value operations.
 #[repr(C, align(16))]
 pub struct RcHeader {
-    local_count: AtomicU32,
+    local_count: AtomicI32,
     shared_delta: AtomicI32,
     weak_count: AtomicU32,
     owner: AtomicU32,
@@ -197,12 +204,14 @@ struct LocalSection {
 /// or shared count operation spin indefinitely.
 pub struct ExclusiveWriteGuard<'a> {
     header: &'a RcHeader,
+    finish_pending: fn(&RcHeader),
 }
 
 impl Drop for ExclusiveWriteGuard<'_> {
     #[inline]
     fn drop(&mut self) {
         self.header.unlock_exclusive();
+        (self.finish_pending)(self.header);
     }
 }
 
@@ -210,7 +219,7 @@ impl RcHeader {
     /// A header for one owner and the implicit weak handle that owner holds.
     pub const fn new(type_id: u16) -> Self {
         Self {
-            local_count: AtomicU32::new(1),
+            local_count: AtomicI32::new(1),
             shared_delta: AtomicI32::new(0),
             weak_count: AtomicU32::new(1),
             owner: AtomicU32::new(0),
@@ -269,8 +278,8 @@ impl RcHeader {
     /// torn observation across counters; a quiescent header is never negative.
     #[inline]
     fn total_strong(&self) -> i64 {
-        let local = self.local_count.load(AtomicOrdering::Acquire) as i64;
-        let shared = self.shared_delta.load(AtomicOrdering::Acquire) as i64;
+        let local = i64::from(self.local_count.load(AtomicOrdering::Acquire));
+        let shared = i64::from(self.shared_delta.load(AtomicOrdering::Acquire));
         local + shared
     }
 
@@ -280,14 +289,24 @@ impl RcHeader {
     /// clone/drop fast path never does.
     #[inline]
     fn total_strong_ordered(&self) -> i64 {
-        let local = self.local_count.fetch_add(0, AtomicOrdering::SeqCst) as i64;
-        let shared = self.shared_delta.fetch_add(0, AtomicOrdering::SeqCst) as i64;
+        let local = i64::from(self.local_count.fetch_add(0, AtomicOrdering::SeqCst));
+        let shared = i64::from(self.shared_delta.fetch_add(0, AtomicOrdering::SeqCst));
         local + shared
     }
 
     #[inline]
     fn check_strong_bound(total: i64) {
         if !(0..=MAX_STRONG).contains(&total) {
+            std::process::abort();
+        }
+    }
+
+    /// Overflow guard for a single signed counter half. One half may be
+    /// negative while the other compensates, so only the upper bound is an
+    /// overflow error.
+    #[inline]
+    fn check_strong_half_overflow(next: i64) {
+        if next > MAX_STRONG {
             std::process::abort();
         }
     }
@@ -376,10 +395,10 @@ impl RcHeader {
         if Self::owner_is_biased(w, token) {
             // Biased fast path: only this thread writes `local_count`, so a
             // plain relaxed load/store pair is a data-race-free non-RMW update.
-            let value = self.local_count.load(AtomicOrdering::Relaxed);
-            let next = i64::from(value) + 1;
-            Self::check_strong_bound(next);
-            self.local_count.store(next as u32, AtomicOrdering::Relaxed);
+            let value = i64::from(self.local_count.load(AtomicOrdering::Relaxed));
+            let next = value + 1;
+            Self::check_strong_half_overflow(next);
+            self.local_count.store(next as i32, AtomicOrdering::Relaxed);
             record_local_op();
             return;
         }
@@ -388,10 +407,10 @@ impl RcHeader {
             // handle must not spin on the write bit forever; update the same
             // counter the lock's owner state uses and return.
             if w & OWNER_TOKEN_MASK == token && w & OWNER_SHARED_BIT == 0 {
-                let value = self.local_count.load(AtomicOrdering::Relaxed);
-                let next = i64::from(value) + 1;
-                Self::check_strong_bound(next);
-                self.local_count.store(next as u32, AtomicOrdering::Relaxed);
+                let value = i64::from(self.local_count.load(AtomicOrdering::Relaxed));
+                let next = value + 1;
+                Self::check_strong_half_overflow(next);
+                self.local_count.store(next as i32, AtomicOrdering::Relaxed);
                 record_local_op();
             } else if w & OWNER_TOKEN_MASK == token {
                 self.local_count.fetch_add(1, AtomicOrdering::AcqRel);
@@ -462,9 +481,9 @@ impl RcHeader {
         let token = current_thread_token();
         let w = self.owner.load(AtomicOrdering::Relaxed);
         if Self::owner_is_biased(w, token) {
-            let raw = self.local_count.load(AtomicOrdering::Relaxed);
-            let next = raw.saturating_sub(1);
-            self.local_count.store(next, AtomicOrdering::Release);
+            let raw = i64::from(self.local_count.load(AtomicOrdering::Relaxed));
+            let next = raw - 1;
+            self.local_count.store(next as i32, AtomicOrdering::Release);
             record_local_op();
             if next > 0 {
                 // Another local strong handle remains, so this drop can never
@@ -484,9 +503,9 @@ impl RcHeader {
             // Dropping a clone while the same thread holds the exclusive guard
             // must not spin or tear down the payload the guard is mutating.
             if w & OWNER_TOKEN_MASK == token && w & OWNER_SHARED_BIT == 0 {
-                let raw = self.local_count.load(AtomicOrdering::Relaxed);
-                let next = raw.saturating_sub(1);
-                self.local_count.store(next, AtomicOrdering::Release);
+                let raw = i64::from(self.local_count.load(AtomicOrdering::Relaxed));
+                let next = raw - 1;
+                self.local_count.store(next as i32, AtomicOrdering::Release);
                 record_local_op();
             } else if w & OWNER_TOKEN_MASK == token {
                 self.local_count.fetch_sub(1, AtomicOrdering::AcqRel);
@@ -495,7 +514,17 @@ impl RcHeader {
                 self.shared_delta.fetch_sub(1, AtomicOrdering::AcqRel);
                 record_shared_op();
             }
-            // The guard's own strong handle keeps the count at least one.
+            // The exclusive write bit blocks weak upgrades and other threads'
+            // count updates, but the guard does not itself own a strong handle.
+            // If this release consumed the last owner, defer the payload drop
+            // until the guard clears WRITER_BIT so the guard holder never sees
+            // its payload destroyed underneath a live mutable borrow.
+            if self.total_strong_ordered() <= 0 {
+                self.owner.fetch_or(
+                    OWNER_PENDING_DESTROY_BIT | OWNER_CLAIMED_BIT,
+                    AtomicOrdering::AcqRel,
+                );
+            }
             return StrongRelease::None;
         }
         // Shared/promoted or non-owner path: pin the header with a temporary
@@ -708,9 +737,12 @@ impl RcHeader {
     /// Takes the exclusive write bit and returns a guard that releases it on
     /// drop, including during unwinding.
     #[inline]
-    fn lock_exclusive_guard(&self) -> Option<ExclusiveWriteGuard<'_>> {
+    fn lock_exclusive_guard<T>(&self) -> Option<ExclusiveWriteGuard<'_>> {
         if self.try_lock_exclusive() {
-            Some(ExclusiveWriteGuard { header: self })
+            Some(ExclusiveWriteGuard {
+                header: self,
+                finish_pending: Self::finish_pending_destroy::<T>,
+            })
         } else {
             None
         }
@@ -719,11 +751,42 @@ impl RcHeader {
     /// Locks a header that may carry the detached-bit placeholder for a list
     /// transform's put-back phase.
     #[inline]
-    pub(crate) fn lock_detached_guard(&self) -> Option<ExclusiveWriteGuard<'_>> {
+    pub(crate) fn lock_detached_guard<T>(&self) -> Option<ExclusiveWriteGuard<'_>> {
         if self.try_lock_exclusive_inner(true) {
-            Some(ExclusiveWriteGuard { header: self })
+            Some(ExclusiveWriteGuard {
+                header: self,
+                finish_pending: Self::finish_pending_destroy::<T>,
+            })
         } else {
             None
+        }
+    }
+
+    /// Completes a payload destruction deferred by a strong release that
+    /// happened while this header's exclusive write guard was held.
+    fn finish_pending_destroy<T>(&self) {
+        if self.owner.load(AtomicOrdering::Acquire) & OWNER_PENDING_DESTROY_BIT == 0 {
+            return;
+        }
+        let previous = self
+            .owner
+            .fetch_and(!OWNER_PENDING_DESTROY_BIT, AtomicOrdering::AcqRel);
+        if previous & OWNER_PENDING_DESTROY_BIT == 0 {
+            return;
+        }
+        let header = self as *const RcHeader as *mut RcHeader;
+        // SAFETY: the last strong release recorded the pending destroy while
+        // holding WRITER_BIT, so no strong handle remains, no weak upgrade can
+        // succeed (CLAIMED_BIT is set), and the payload is still initialized at
+        // its allocation offset. The implicit weak handle is still held until
+        // it is released below, so the header is alive here.
+        unsafe {
+            std::ptr::drop_in_place(value_of::<T>(header));
+            let free = self.release_weak_atomic();
+            if free {
+                let (layout, _) = allocation_layout::<T>();
+                alloc::dealloc(header as *mut u8, layout);
+            }
         }
     }
 
@@ -835,14 +898,16 @@ impl RcHeader {
         }
         let base = state & !OWNER_GATE_BIT;
         if Self::owner_is_biased(base, token) {
-            let previous = self.local_count.load(AtomicOrdering::Relaxed);
-            if previous == 0 {
+            let total = self.total_strong_ordered();
+            if total <= 0 {
                 self.leave_gate();
                 return false;
             }
-            let next = i64::from(previous) + 1;
-            Self::check_strong_bound(next);
-            self.local_count.store(next as u32, AtomicOrdering::Release);
+            Self::check_strong_bound(total + 1);
+            let previous = i64::from(self.local_count.load(AtomicOrdering::Relaxed));
+            let next = previous + 1;
+            Self::check_strong_half_overflow(next);
+            self.local_count.store(next as i32, AtomicOrdering::Release);
             record_local_op();
             self.leave_gate();
             return true;
@@ -1012,7 +1077,7 @@ impl<T> Shared<T> {
     /// A mutable borrow, if this is the only owner and no external weak exists.
     pub fn try_get_mut(this: &mut Self) -> Result<&mut T, SharedBorrowError> {
         let header = this.header();
-        let Some(guard) = header.lock_exclusive_guard() else {
+        let Some(guard) = header.lock_exclusive_guard::<T>() else {
             return Err(SharedBorrowError);
         };
         // The exclusive write bit atomically established uniqueness and blocks
@@ -1043,7 +1108,7 @@ impl<T> Shared<T> {
         // strong handle is not enough to hand out `&mut T`: an external weak
         // must force the copy just as `Arc::make_mut` documents.
         let header = this.header();
-        let borrowable = if let Some(guard) = header.lock_exclusive_guard() {
+        let borrowable = if let Some(guard) = header.lock_exclusive_guard::<T>() {
             let unique_and_unwatched = header.weak_ref_count() == 1;
             drop(guard);
             unique_and_unwatched
@@ -1405,13 +1470,20 @@ impl<T> HeapRc<T> {
     /// Releases an exclusive write lock taken by
     /// [`HeapRc::try_lock_exclusive`].
     pub fn unlock_exclusive(&self) {
-        self.header().unlock_exclusive();
+        let header = self.header();
+        header.unlock_exclusive();
+        header.finish_pending_destroy::<T>();
     }
 
     /// Takes the exclusive write lock and returns a guard that releases it on
     /// drop, including while unwinding a panic from an in-place mutation.
     pub fn try_lock_exclusive_guard(&self) -> Option<ExclusiveWriteGuard<'_>> {
-        self.header().lock_exclusive_guard()
+        self.header().lock_exclusive_guard::<T>()
+    }
+
+    /// Locks a detached list-transform shell header for its put-back phase.
+    pub(crate) fn lock_detached_guard(&self) -> Option<ExclusiveWriteGuard<'_>> {
+        self.header().lock_detached_guard::<T>()
     }
 
     /// A non-owning handle that can later observe whether the payload is live.
@@ -1780,7 +1852,7 @@ mod tests {
         let weak = Shared::downgrade(&handle);
         let guard = handle
             .header()
-            .lock_exclusive_guard()
+            .lock_exclusive_guard::<Vec<u8>>()
             .expect("a unique shared handle grants the exclusive guard");
         assert!(
             weak.upgrade().is_none(),
@@ -1842,6 +1914,301 @@ mod tests {
             assert_eq!(shared.strong_count(), 1);
             assert_eq!(*shared, vec![1, 2, 3]);
         }
+    }
+
+    #[test]
+    fn edge_owner_drop_of_cross_thread_clone_preserves_counts() {
+        for _ in 0..64 {
+            let shared = Shared::new_typed(vec![1_u8, 2, 3], TYPE_LIST);
+            let weak = Shared::downgrade(&shared);
+            let holder = std::sync::Arc::new(shared);
+            let producer = std::sync::Arc::clone(&holder);
+            let from_worker = std::thread::spawn(move || (*producer).clone())
+                .join()
+                .expect("worker joins");
+            assert_eq!(
+                holder.strong_count(),
+                2,
+                "the worker clone must be visible to the owner"
+            );
+            let original = std::sync::Arc::try_unwrap(holder)
+                .map_err(|_| ())
+                .expect("the owner is the only Arc holder");
+            // Dropping the owner's local handle while the worker's shared
+            // count is live zeroes `local_count`; dropping the worker's handle
+            // on the owner thread then takes the signed local count negative
+            // while the total stays exact.
+            drop(original);
+            assert_eq!(from_worker.strong_count(), 1);
+            assert_eq!(*from_worker, vec![1, 2, 3]);
+            drop(from_worker);
+            assert_eq!(weak.strong_count(), 0);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    struct DropCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn edge_negative_local_count_still_tracks_exact_strong_owners() {
+        for _ in 0..32 {
+            let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let shared = Shared::new_typed(DropCounter(std::sync::Arc::clone(&dropped)), TYPE_LIST);
+            let weak = Shared::downgrade(&shared);
+            let holder = std::sync::Arc::new(shared);
+            let producer = std::sync::Arc::clone(&holder);
+            let (first, second) = std::thread::spawn(move || {
+                let one = (*producer).clone();
+                let two = (*producer).clone();
+                (one, two)
+            })
+            .join()
+            .expect("worker joins");
+            let original = std::sync::Arc::try_unwrap(holder)
+                .map_err(|_| ())
+                .expect("the owner is the only Arc holder");
+            drop(original);
+            assert_eq!(first.strong_count(), 2);
+            drop(first);
+            assert_eq!(
+                second.strong_count(),
+                1,
+                "a negative local half plus a live shared half must sum to one"
+            );
+            assert_eq!(
+                dropped.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the payload must stay alive while one signed-sum owner remains"
+            );
+            let same_thread_clone = second.clone();
+            assert_eq!(second.strong_count(), 2);
+            drop(same_thread_clone);
+            assert_eq!(second.strong_count(), 1);
+            assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 0);
+            drop(second);
+            assert_eq!(
+                dropped.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the payload drops exactly once when the signed sum reaches zero"
+            );
+            assert_eq!(weak.strong_count(), 0);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn edge_biased_weak_upgrade_observes_live_signed_shared_delta() {
+        for (extra_drops, expected_total) in [(0usize, 3usize), (1, 2), (2, 1)] {
+            let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let shared = Shared::new_typed(DropCounter(std::sync::Arc::clone(&dropped)), TYPE_LIST);
+            let weak = Shared::downgrade(&shared);
+            let (owner_handle, worker_handles) = std::thread::spawn(move || {
+                let guard = shared
+                    .header()
+                    .lock_exclusive_guard::<DropCounter>()
+                    .expect("a unique handle grants the exclusive guard");
+                let mut handles = Vec::new();
+                for _ in 0..3 {
+                    handles.push(shared.clone());
+                }
+                assert!(
+                    !shared.header().is_promoted_for_test(),
+                    "cross-thread clones under the write guard must update shared_delta without promotion"
+                );
+                assert_eq!(shared.strong_count(), 4);
+                drop(guard);
+                (shared, handles)
+            })
+            .join()
+            .expect("worker joins");
+
+            assert!(!owner_handle.header().is_promoted_for_test());
+            assert_eq!(weak.strong_count(), 4);
+            // Drop the owner's local handle: local_count reaches zero while
+            // the shared_delta clones keep the payload live.
+            drop(owner_handle);
+            assert_eq!(weak.strong_count(), 3);
+            let mut handles = worker_handles;
+            for _ in 0..extra_drops {
+                drop(handles.pop().expect("a worker clone handle remains"));
+            }
+            assert!(
+                !handles[0].header().is_promoted_for_test(),
+                "the header must stay owner-biased with a live shared_delta"
+            );
+            assert_eq!(weak.strong_count(), expected_total);
+            assert_eq!(
+                dropped.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the payload stays alive while the signed total is positive"
+            );
+
+            // Owner-biased clone must accept a negative local half while the
+            // signed total is positive (only overflow is an abort condition).
+            let probe = handles[0].clone();
+            assert_eq!(weak.strong_count(), expected_total + 1);
+            drop(probe);
+            assert_eq!(weak.strong_count(), expected_total);
+
+            let upgraded = weak
+                .upgrade()
+                .expect("owner-biased weak upgrade must see the live shared_delta total");
+            assert_eq!(weak.strong_count(), expected_total + 1);
+            assert_eq!(upgraded.strong_count(), expected_total + 1);
+            assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 0);
+            drop(upgraded);
+            assert_eq!(weak.strong_count(), expected_total);
+
+            drop(handles);
+            assert_eq!(weak.strong_count(), 0);
+            assert_eq!(
+                dropped.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the payload drops exactly once when the signed total reaches zero"
+            );
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn failure_owner_borrow_is_rejected_while_cross_thread_alias_lives() {
+        let shared = Shared::new_typed(vec![1_u8, 2, 3], TYPE_LIST);
+        let holder = std::sync::Arc::new(shared);
+        let producer = std::sync::Arc::clone(&holder);
+        let alias = std::thread::spawn(move || (*producer).clone())
+            .join()
+            .expect("worker joins");
+        let mut original = std::sync::Arc::try_unwrap(holder)
+            .map_err(|_| ())
+            .expect("the owner is the only Arc holder");
+        let borrow = Shared::try_get_mut(&mut original);
+        assert!(
+            borrow.is_err(),
+            "an owner-thread borrow must be rejected while a cross-thread alias lives"
+        );
+        assert_eq!(borrow.err(), Some(SharedBorrowError));
+        drop(original);
+        assert_eq!(alias.strong_count(), 1);
+        drop(alias);
+    }
+
+    #[test]
+    fn edge_cross_thread_alias_release_after_owner_drop_reclaims_payload_once() {
+        for _ in 0..32 {
+            let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let weak = {
+                let shared =
+                    Shared::new_typed(DropCounter(std::sync::Arc::clone(&dropped)), TYPE_HOST);
+                let weak = Shared::downgrade(&shared);
+                let holder = std::sync::Arc::new(shared);
+                let producer = std::sync::Arc::clone(&holder);
+                let alias = std::thread::spawn(move || (*producer).clone())
+                    .join()
+                    .expect("worker joins");
+                let original = std::sync::Arc::try_unwrap(holder)
+                    .map_err(|_| ())
+                    .expect("the owner is the only Arc holder");
+                drop(original);
+                assert_eq!(alias.strong_count(), 1);
+                std::thread::spawn(move || drop(alias))
+                    .join()
+                    .expect("releaser joins");
+                weak
+            };
+            assert_eq!(
+                dropped.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "cross-thread release after the owner dropped reclaims the payload once"
+            );
+            assert_eq!(weak.strong_count(), 0);
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn edge_dropping_last_handle_under_exclusive_guard_defers_payload_drop() {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = Shared::new_typed(DropCounter(std::sync::Arc::clone(&dropped)), TYPE_HOST);
+        let weak = Shared::downgrade(&shared);
+        // SAFETY: the weak handle keeps the header alive while the guard is
+        // held, and the guard's generic parameter matches the allocation.
+        let guard = unsafe {
+            (*weak.header.as_ptr())
+                .lock_exclusive_guard::<DropCounter>()
+                .expect("the sole strong handle grants the exclusive guard")
+        };
+        drop(shared);
+        assert_eq!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the payload must stay intact until the guard releases WRITER_BIT"
+        );
+        assert_eq!(weak.strong_count(), 0);
+        drop(guard);
+        assert_eq!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the deferred destroy must drop the payload exactly once"
+        );
+        assert_eq!(weak.strong_count(), 0);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn edge_dropping_foreign_token_handle_under_exclusive_guard_defers_payload_drop() {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared = Shared::new_typed(DropCounter(std::sync::Arc::clone(&dropped)), TYPE_HOST);
+        let weak = Shared::downgrade(&shared);
+        let owner_dropped = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let holder = std::sync::Arc::new(shared);
+            let producer = std::sync::Arc::clone(&holder);
+            let from_worker = std::thread::spawn(move || (*producer).clone())
+                .join()
+                .expect("worker joins");
+            let original = std::sync::Arc::try_unwrap(holder)
+                .map_err(|_| ())
+                .expect("the owner is the only Arc holder");
+            drop(original);
+            owner_dropped.store(1, std::sync::atomic::Ordering::SeqCst);
+            // The worker holds the sole strong handle, created by the owner's
+            // thread, so its guarded drop decrements shared_delta rather than
+            // local_count and still reaches a zero signed total.
+            std::thread::scope(|scope| {
+                let weak_ref = &weak;
+                let dropped_ref = &dropped;
+                scope.spawn(move || {
+                    // SAFETY: the weak handle keeps the header alive and the
+                    // guard generic matches the allocation.
+                    let guard = unsafe {
+                        (*weak_ref.header.as_ptr())
+                            .lock_exclusive_guard::<DropCounter>()
+                            .expect("the sole strong handle grants the exclusive guard")
+                    };
+                    drop(from_worker);
+                    assert_eq!(
+                        dropped_ref.load(std::sync::atomic::Ordering::SeqCst),
+                        0,
+                        "the guarded foreign-token drop must defer the payload destroy"
+                    );
+                    drop(guard);
+                });
+            });
+        }
+        assert_eq!(owner_dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the deferred destroy drops the payload exactly once"
+        );
+        assert_eq!(weak.strong_count(), 0);
+        assert!(weak.upgrade().is_none());
     }
 
     fn header_add_drop<T>(shared: &Shared<T>) {

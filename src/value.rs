@@ -3593,7 +3593,7 @@ impl Value {
         // SAFETY: this value owns one strong handle, so reconstructing the
         // handle without taking ownership is valid for the lifetime of the lock.
         let handle = unsafe { ManuallyDrop::new(HeapRc::from_raw(pointer)) };
-        let Some(guard) = handle.header().lock_detached_guard() else {
+        let Some(guard) = handle.lock_detached_guard() else {
             return Err(items);
         };
         // SAFETY: exclusive ownership was just re-established.
