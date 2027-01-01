@@ -26,7 +26,7 @@
 //! with [`LowerError::TooLarge`] and the VM falls back to interpretation
 //! instead of running unbounded verification work in one step.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::bytecode::format::{loop_sites, Block, Constant, Instruction, LoopSite};
@@ -265,6 +265,36 @@ pub enum IrOp {
         operands: Vec<ValueId>,
         aux: u32,
     },
+    /// Initializes an integer-indexed loop sequence for the native iterator
+    /// table (`GET_ITER` / `GET_RANGE`).
+    IterSetup {
+        opcode: Opcode,
+        operands: Vec<ValueId>,
+        aux: u32,
+        iterator: u32,
+    },
+    /// Draws the next value of an iterator loop, binds the loop variable and
+    /// returns whether the loop body has a turn to run.
+    IterNext {
+        name: u32,
+        iterator: u32,
+    },
+    /// Builds a list from the operand values.
+    BuildList { operands: Vec<ValueId> },
+    /// Builds a record from alternating key/value operand values.
+    BuildRecord { operands: Vec<ValueId> },
+    /// Joins the operand values as text.
+    BuildText { operands: Vec<ValueId> },
+    /// Indexes a list by a number.
+    Index { object: ValueId, index: ValueId },
+    /// Reads a property off a record or object.
+    LoadProperty { object: ValueId, name: u32 },
+    /// Writes a property on a record or object.
+    SetProperty {
+        object: ValueId,
+        value: ValueId,
+        name: u32,
+    },
     /// Declares a read-only constant binding.
     DeclareConst { name: u32, value: ValueId },
 }
@@ -330,6 +360,18 @@ fn lower_block_internal(
 
     let loop_tops = loop_top_stores(code);
     let sites = loop_sites(block);
+    let iterator_sites: BTreeMap<usize, (u32, usize)> = sites
+        .iter()
+        .filter(|site| site.iterator)
+        .enumerate()
+        .map(|(index, site)| (site.top as usize, (index as u32, site.exit as usize)))
+        .collect();
+    let iterator_for_setup: BTreeMap<usize, u32> = sites
+        .iter()
+        .filter(|site| site.iterator)
+        .enumerate()
+        .map(|(index, site)| ((site.top as usize).saturating_sub(1), index as u32))
+        .collect();
     let break_targets = break_skip_targets(code, &sites)?;
     let starts = block_starts(code, &break_targets, &sites);
     if starts.len() > MAX_LOWERED_BLOCKS {
@@ -348,7 +390,7 @@ fn lower_block_internal(
     };
     let block_count = starts.len();
 
-    let edges = block_edges(code, len, &starts, &break_targets, &block_of)?;
+    let edges = block_edges(code, len, &starts, &break_targets, &sites, &block_of)?;
     let depths = stack_depths(code, len, &starts, &loop_tops, &edges, allow_calls)?;
 
     let mut predecessors: Vec<Vec<BlockId>> = vec![Vec::new(); block_count];
@@ -441,7 +483,27 @@ fn lower_block_internal(
                     stack.push(result);
                 }
                 Opcode::Store => {
-                    if loop_tops[offset] {
+                    if let Some(&(iterator, exit)) = iterator_sites.get(&offset) {
+                        let result = allocate(&mut next_value);
+                        instructions[block_id].push(IrInstruction {
+                            offset: offset_u32,
+                            result: Some(result),
+                            op: IrOp::IterNext {
+                                name: instruction.arg,
+                                iterator,
+                            },
+                        });
+                        let body = block_of(offset + 1)?;
+                        let exit = block_of(exit)?;
+                        terminator = Some(IrTerminator::Branch {
+                            condition: result,
+                            if_true: body,
+                            if_false: exit,
+                        });
+                        outgoing[block_id].push((body, stack.clone()));
+                        outgoing[block_id].push((exit, stack.clone()));
+                        break;
+                    } else if loop_tops[offset] {
                         instructions[block_id].push(IrInstruction {
                             offset: offset_u32,
                             result: None,
@@ -579,26 +641,123 @@ fn lower_block_internal(
                 }
                 Opcode::GetIter => {
                     let values = pop_values(&mut stack, 1, offset_u32, opcode)?;
-                    instructions[block_id].push(IrInstruction {
-                        offset: offset_u32,
-                        result: None,
-                        op: IrOp::LoopSetup {
-                            opcode,
-                            operands: values,
-                            aux: instruction.aux,
-                        },
-                    });
+                    if let Some(&iterator) = iterator_for_setup.get(&offset) {
+                        instructions[block_id].push(IrInstruction {
+                            offset: offset_u32,
+                            result: None,
+                            op: IrOp::IterSetup {
+                                opcode,
+                                operands: values,
+                                aux: instruction.aux,
+                                iterator,
+                            },
+                        });
+                    } else {
+                        instructions[block_id].push(IrInstruction {
+                            offset: offset_u32,
+                            result: None,
+                            op: IrOp::LoopSetup {
+                                opcode,
+                                operands: values,
+                                aux: instruction.aux,
+                            },
+                        });
+                    }
                 }
                 Opcode::GetRange => {
                     let count = instruction.aux as usize;
                     let values = pop_values(&mut stack, count, offset_u32, opcode)?;
+                    if let Some(&iterator) = iterator_for_setup.get(&offset) {
+                        instructions[block_id].push(IrInstruction {
+                            offset: offset_u32,
+                            result: None,
+                            op: IrOp::IterSetup {
+                                opcode,
+                                operands: values,
+                                aux: instruction.aux,
+                                iterator,
+                            },
+                        });
+                    } else {
+                        instructions[block_id].push(IrInstruction {
+                            offset: offset_u32,
+                            result: None,
+                            op: IrOp::LoopSetup {
+                                opcode,
+                                operands: values,
+                                aux: instruction.aux,
+                            },
+                        });
+                    }
+                }
+                Opcode::BuildList => {
+                    let count = instruction.arg as usize;
+                    let values = pop_values(&mut stack, count, offset_u32, opcode)?;
+                    let result = allocate(&mut next_value);
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: Some(result),
+                        op: IrOp::BuildList { operands: values },
+                    });
+                    stack.push(result);
+                }
+                Opcode::BuildRecord => {
+                    let count = instruction.arg as usize * 2;
+                    let values = pop_values(&mut stack, count, offset_u32, opcode)?;
+                    let result = allocate(&mut next_value);
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: Some(result),
+                        op: IrOp::BuildRecord { operands: values },
+                    });
+                    stack.push(result);
+                }
+                Opcode::BuildText => {
+                    let count = instruction.arg as usize;
+                    let values = pop_values(&mut stack, count, offset_u32, opcode)?;
+                    let result = allocate(&mut next_value);
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: Some(result),
+                        op: IrOp::BuildText { operands: values },
+                    });
+                    stack.push(result);
+                }
+                Opcode::Index => {
+                    let values = pop_values(&mut stack, 2, offset_u32, opcode)?;
+                    let result = allocate(&mut next_value);
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: Some(result),
+                        op: IrOp::Index {
+                            object: values[0],
+                            index: values[1],
+                        },
+                    });
+                    stack.push(result);
+                }
+                Opcode::LoadProperty => {
+                    let values = pop_values(&mut stack, 1, offset_u32, opcode)?;
+                    let result = allocate(&mut next_value);
+                    instructions[block_id].push(IrInstruction {
+                        offset: offset_u32,
+                        result: Some(result),
+                        op: IrOp::LoadProperty {
+                            object: values[0],
+                            name: instruction.arg,
+                        },
+                    });
+                    stack.push(result);
+                }
+                Opcode::SetProperty => {
+                    let values = pop_values(&mut stack, 2, offset_u32, opcode)?;
                     instructions[block_id].push(IrInstruction {
                         offset: offset_u32,
                         result: None,
-                        op: IrOp::LoopSetup {
-                            opcode,
-                            operands: values,
-                            aux: instruction.aux,
+                        op: IrOp::SetProperty {
+                            object: values[0],
+                            value: values[1],
+                            name: instruction.arg,
                         },
                     });
                 }
@@ -777,6 +936,12 @@ fn validate_instructions(
                 | Opcode::Not
                 | Opcode::GetIter
                 | Opcode::GetRange
+                | Opcode::BuildList
+                | Opcode::BuildRecord
+                | Opcode::BuildText
+                | Opcode::Index
+                | Opcode::LoadProperty
+                | Opcode::SetProperty
                 | Opcode::Jump
                 | Opcode::JumpIfFalse
                 | Opcode::Break
@@ -788,7 +953,13 @@ fn validate_instructions(
         }
         let names_constant = matches!(
             opcode,
-            Opcode::PushConst | Opcode::Load | Opcode::Store | Opcode::Drop | Opcode::DeclareConst
+            Opcode::PushConst
+                | Opcode::Load
+                | Opcode::Store
+                | Opcode::Drop
+                | Opcode::DeclareConst
+                | Opcode::LoadProperty
+                | Opcode::SetProperty
         ) || (opcode == Opcode::Call && allow_calls);
         if names_constant && instruction.arg as usize >= constants.len() {
             return Err(LowerError::ConstantOutOfBounds {
@@ -882,6 +1053,9 @@ fn block_starts(
     for site in sites {
         if !site.iterator {
             starts.insert(site.top as usize);
+        } else {
+            starts.insert(site.top as usize);
+            starts.insert(site.top as usize + 1);
         }
     }
     for (index, instruction) in code.iter().enumerate() {
@@ -910,12 +1084,26 @@ fn block_edges(
     len: usize,
     starts: &[usize],
     break_targets: &[Option<usize>],
+    sites: &[LoopSite],
     block_of: &impl Fn(usize) -> Result<BlockId, LowerError>,
 ) -> Result<Vec<Vec<BlockId>>, LowerError> {
     let mut edges = Vec::with_capacity(starts.len());
     for (block_id, &start) in starts.iter().enumerate() {
         let end = starts.get(block_id + 1).copied().unwrap_or(len);
         let mut successors = Vec::new();
+        if end > start {
+            if let Some(site) = sites
+                .iter()
+                .find(|site| site.iterator && site.top as usize == end - 1)
+            {
+                successors.push(block_of(end)?);
+                successors.push(block_of(site.exit as usize)?);
+                successors.sort_unstable();
+                successors.dedup();
+                edges.push(successors);
+                continue;
+            }
+        }
         let last = if end > start {
             Some(code[end - 1])
         } else {
@@ -991,6 +1179,11 @@ fn stack_effect(
         Opcode::Neg | Opcode::Not => Ok((1, 1)),
         Opcode::GetIter => Ok((1, 0)),
         Opcode::GetRange => Ok((instruction.aux as usize, 0)),
+        Opcode::BuildList | Opcode::BuildText => Ok((instruction.arg as usize, 1)),
+        Opcode::BuildRecord => Ok((instruction.arg as usize * 2, 1)),
+        Opcode::Index => Ok((2, 1)),
+        Opcode::SetProperty => Ok((2, 0)),
+        Opcode::LoadProperty => Ok((1, 1)),
         Opcode::Jump => Ok((0, 0)),
         Opcode::Break | Opcode::Skip => Ok((0, 0)),
         Opcode::JumpIfFalse | Opcode::Return => Ok((1, 0)),
@@ -1140,6 +1333,12 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
                                 | IrOp::Unary { .. }
                                 | IrOp::Call { .. }
                                 | IrOp::Parameter(_)
+                                | IrOp::IterNext { .. }
+                                | IrOp::BuildList { .. }
+                                | IrOp::BuildRecord { .. }
+                                | IrOp::BuildText { .. }
+                                | IrOp::Index { .. }
+                                | IrOp::LoadProperty { .. }
                         )
                     })
                     .count()
@@ -1220,6 +1419,12 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
                     | IrOp::Unary { .. }
                     | IrOp::Call { .. }
                     | IrOp::Parameter(_)
+                    | IrOp::IterNext { .. }
+                    | IrOp::BuildList { .. }
+                    | IrOp::BuildRecord { .. }
+                    | IrOp::BuildText { .. }
+                    | IrOp::Index { .. }
+                    | IrOp::LoadProperty { .. }
             );
             match (instruction.result, produces) {
                 (Some(result), true) => define(result, block_index, position + 1)?,
@@ -1417,7 +1622,16 @@ pub fn verify_function(function: &IrFunction) -> Result<(), LowerError> {
                 | IrOp::Say(value)
                 | IrOp::Print(value)
                 | IrOp::DeclareConst { value, .. } => vec![*value],
-                IrOp::LoopSetup { operands, .. } => operands.clone(),
+                IrOp::LoopSetup { operands, .. } | IrOp::IterSetup { operands, .. } => {
+                    operands.clone()
+                }
+                IrOp::BuildList { operands }
+                | IrOp::BuildRecord { operands }
+                | IrOp::BuildText { operands } => operands.clone(),
+                IrOp::Index { object, index } => vec![*object, *index],
+                IrOp::LoadProperty { object, .. } => vec![*object],
+                IrOp::SetProperty { object, value, .. } => vec![*object, *value],
+                IrOp::IterNext { .. } => Vec::new(),
             };
             for value in uses {
                 check_use(value, block_index, position, false)?;

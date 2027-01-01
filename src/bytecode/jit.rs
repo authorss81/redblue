@@ -32,7 +32,10 @@ use crate::bytecode::opcode::Opcode;
 use crate::error::{Error, LimitKind, Result as RedblueResult, Span};
 use crate::parser::{BinaryOp, UnaryOp};
 use crate::runtime;
-use crate::value::{Value, ValueKind};
+use crate::value::{
+    expect_for_each_list, expect_range_number, expect_repeat_count, finite_number, range_has_next,
+    Fields, SmallList, Value, ValueKind,
+};
 
 /// Tag bit for an inline signed integer (`(n << 1) | 1`).
 const TAG_INT: i64 = 1;
@@ -1669,9 +1672,18 @@ fn ir_op_operands(op: &IrOp) -> Vec<ValueId> {
         | IrOp::Pop(value)
         | IrOp::Say(value)
         | IrOp::Print(value)
-        | IrOp::Unary { operand: value, .. } => vec![*value],
+        | IrOp::Unary { operand: value, .. }
+        | IrOp::LoadProperty { object: value, .. } => vec![*value],
         IrOp::Binary { left, right, .. } => vec![*left, *right],
-        IrOp::Call { args, .. } | IrOp::LoopSetup { operands: args, .. } => args.clone(),
+        IrOp::Index { object, index } => vec![*object, *index],
+        IrOp::SetProperty { object, value, .. } => vec![*object, *value],
+        IrOp::Call { args, .. }
+        | IrOp::LoopSetup { operands: args, .. }
+        | IrOp::IterSetup { operands: args, .. }
+        | IrOp::BuildList { operands: args }
+        | IrOp::BuildRecord { operands: args }
+        | IrOp::BuildText { operands: args } => args.clone(),
+        IrOp::IterNext { .. } => Vec::new(),
     }
 }
 
@@ -3261,6 +3273,68 @@ struct RuntimeState {
     /// Number of SSA value slots in the values table (bound for recycling
     /// root scans).
     value_capacity: usize,
+    iterators: Vec<Option<NativeSequence>>,
+    iterator_iterations: Vec<usize>,
+    iterator_kinds: Vec<&'static str>,
+}
+
+enum NativeSequence {
+    Each { items: SmallList, index: usize },
+    Range { current: f64, end: f64, step: f64 },
+    Repeat { remaining: i64 },
+}
+
+impl NativeSequence {
+    fn peek(&self) -> Option<Value> {
+        match self {
+            NativeSequence::Each { items, index } => items.value_at(*index),
+            NativeSequence::Range {
+                current, end, step,
+            } => {
+                if range_has_next(*current, *end, *step) {
+                    Some(Value::Number(*current))
+                } else {
+                    None
+                }
+            }
+            NativeSequence::Repeat { remaining } => {
+                if *remaining > 0 {
+                    Some(Value::Nothing())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn take(&mut self, span: Span) -> RedblueResult<Option<Value>> {
+        match self {
+            NativeSequence::Each { items, index } => {
+                let Some(value) = items.value_at(*index) else {
+                    return Ok(None);
+                };
+                *index += 1;
+                Ok(Some(value))
+            }
+            NativeSequence::Range {
+                current, end, step,
+            } => {
+                if !range_has_next(*current, *end, *step) {
+                    return Ok(None);
+                }
+                let value = *current;
+                *current = finite_number(*current + *step, span)?;
+                Ok(Some(Value::Number(value)))
+            }
+            NativeSequence::Repeat { remaining } => {
+                if *remaining <= 0 {
+                    return Ok(None);
+                }
+                *remaining -= 1;
+                Ok(Some(Value::Nothing()))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3299,6 +3373,27 @@ impl RuntimeState {
         let mut float_free_slots = vec![0i64; initial_float_capacity];
         let float_free_data = float_free_slots.as_mut_ptr();
         let float_mark = vec![0u32; initial_float_capacity];
+        let mut iterator_kinds: Vec<&'static str> = Vec::new();
+        for block in &program.function.blocks {
+            for instruction in &block.instructions {
+                if let IrOp::IterSetup {
+                    opcode, aux, iterator, ..
+                } = &instruction.op
+                {
+                    let kind = match opcode {
+                        Opcode::GetIter => "for each",
+                        Opcode::GetRange if *aux == 1 => "repeat",
+                        Opcode::GetRange => "for each from",
+                        _ => "for each",
+                    };
+                    let index = *iterator as usize;
+                    if index >= iterator_kinds.len() {
+                        iterator_kinds.resize(index + 1, "for each");
+                    }
+                    iterator_kinds[index] = kind;
+                }
+            }
+        }
         let mut state = Self {
             error_flag: 0,
             int_fast_path_hits: 0,
@@ -3346,6 +3441,9 @@ impl RuntimeState {
             float_mark,
             float_generation: 0,
             value_capacity: program.function.value_count as usize,
+            iterators: (0..iterator_kinds.len()).map(|_| None).collect(),
+            iterator_iterations: vec![0; iterator_kinds.len()],
+            iterator_kinds,
         };
         let constant_span = state.span_for_offset(0);
         for (index, constant) in program.constants.iter().enumerate() {
