@@ -685,6 +685,9 @@ fn value_bytes(value: &Value) -> usize {
             | ValueKind::BigInt(_) => {
                 total = total.saturating_add(32);
             }
+            ValueKind::Weak(_) => {
+                total = total.saturating_add(16);
+            }
             ValueKind::Text(text) => {
                 total = total.saturating_add(text.len());
             }

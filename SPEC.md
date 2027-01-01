@@ -2068,6 +2068,23 @@ line ending, so `to_list("a\tb\r\nc")` is `["a", "b", "c"]`. A single word with
 no whitespace, such as `to_list("ab")`, is a one-element list `["ab"]`. A list
 is answered unchanged, and any other kind of value is refused by name.
 
+#### Weak references
+
+```redblue
+set w to weak(record)
+say is_alive(w)        // yes while another strong owner exists
+set strong to upgrade(w)  // the record, or nothing once it has been freed
+```
+
+`weak(value)` builds a non-owning reference to a heap-backed value (a list,
+record, object, function, text, date, duration, decimal or bigint). It never
+keeps the target alive, so a parent/child cycle broken by a weak child pointer
+reclaims as soon as the strong owner is released. `upgrade(w)` returns the
+target value while it is alive and `nothing` once the last strong owner has
+been released; `is_alive(w)` answers `yes` or `no`. Calling `weak` on an inline
+scalar (`nothing`, a number or `yes`/`no`), or passing a non-weak value to
+`upgrade` or `is_alive`, is a clean runtime error naming the builtin.
+
 ### network
 
 ```redblue

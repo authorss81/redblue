@@ -61,6 +61,7 @@ impl Typed {
             ValueKind::Duration(duration) => Typed::Opaque(format!("Duration {duration:?}")),
             ValueKind::Decimal(decimal) => Typed::Opaque(format!("Decimal {decimal}")),
             ValueKind::BigInt(bigint) => Typed::Opaque(format!("BigInt {bigint}")),
+            ValueKind::Weak(weak) => Typed::Opaque(format!("Weak {}", weak.is_alive())),
         }
     }
 

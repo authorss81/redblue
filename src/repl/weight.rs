@@ -59,6 +59,7 @@ pub fn value_bytes(value: &Value) -> usize {
                 Some(ValueKind::BigInt(bigint)) => {
                     bytes += std::mem::size_of::<crate::bigint::BigInt>() + bigint.to_string().len()
                 }
+                Some(ValueKind::Weak(_)) => bytes += std::mem::size_of::<usize>() * 2,
                 Some(ValueKind::Text(text)) => bytes += text.len(),
                 Some(ValueKind::Builtin(name)) => bytes += name.len(),
                 Some(kind @ ValueKind::List(items)) => {
