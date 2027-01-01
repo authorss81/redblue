@@ -4773,13 +4773,90 @@ pub(crate) struct CycleTestLock {
     _guard: MutexGuard<'static, ()>,
 }
 
+/// Name of the last test thread that held [`CYCLE_TEST_SERIAL`], reported when
+/// a later test finds roots left in the shared handoff queue.
+#[cfg(test)]
+static CYCLE_TEST_OWNER: Mutex<Option<String>> = Mutex::new(None);
+
+/// Serialises every cycle-registry test and asserts that the shared handoff
+/// queue starts empty for each guarded test.
+///
+/// Test builds exercise the same unconditional cross-thread publication as
+/// production. Isolation is enforced here, not by turning publication off: a
+/// guarded test that leaves purple roots in `SHARED_PURPLE_BUFFER` fails the
+/// next test's acquisition with the owning test's name in the panic message.
 #[cfg(test)]
 pub(crate) fn cycle_test_lock() -> CycleTestLock {
-    CycleTestLock {
-        _guard: CYCLE_TEST_SERIAL
+    let guard = CYCLE_TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = std::thread::current()
+        .name()
+        .unwrap_or("<unnamed>")
+        .to_string();
+    let leaked = {
+        let mut shared = lock_shared_purple_buffer();
+        let count = shared.roots.len();
+        if count > 0 {
+            *shared = PurpleBuffer::default();
+        }
+        count
+    };
+    if leaked > 0 {
+        let owner = CYCLE_TEST_OWNER
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .unwrap_or_else(|| "<none>".to_string());
+        panic!(
+            "cycle test isolation violation: {current} acquired the serialized cycle-test lock \
+             while SHARED_PURPLE_BUFFER still held {leaked} purple root(s) left behind by {owner}"
+        );
     }
+    *CYCLE_TEST_OWNER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(current);
+    CycleTestLock { _guard: guard }
+}
+
+#[cfg(test)]
+impl Drop for CycleTestLock {
+    /// Drains this test thread's private purple buffer while the serial lock is
+    /// still held.
+    ///
+    /// A test may finish with ordinary buffered candidates, and libtest drops
+    /// the test closure's locals before the worker thread's TLS destructor
+    /// runs. Clearing this thread's own buffer here keeps those candidates out
+    /// of `SHARED_PURPLE_BUFFER` when the worker thread exits after the lock is
+    /// released. The shared queue is deliberately left untouched: roots
+    /// published there by a child thread or a misbehaving test remain visible
+    /// and make the next [`cycle_test_lock`] acquisition fail loudly.
+    fn drop(&mut self) {
+        let _ = with_thread_purple(|buffer| *buffer = PurpleBuffer::default());
+    }
+}
+
+/// Whether this thread may publish purple roots to the shared handoff queue.
+///
+/// Production and unit-test builds share the same policy: publication is always
+/// enabled so tests exercise the handoff path that ships. Test isolation is an
+/// explicit invariant of [`cycle_test_lock`], not a compile-time switch.
+#[cfg(test)]
+fn purple_handoff_allowed() -> bool {
+    true
+}
+
+/// Marks a test thread that deliberately relies on cross-thread purple-root
+/// publication from a child thread.
+///
+/// Publication is unconditional in every build, so this only asserts that the
+/// policy stays enabled in the test build.
+#[cfg(test)]
+pub(crate) fn enable_purple_handoff_for_thread() {
+    assert!(
+        purple_handoff_allowed(),
+        "cross-thread purple handoff must stay enabled in unit-test builds"
+    );
 }
 
 impl Drop for ThreadCycleRegistry {
@@ -8322,6 +8399,7 @@ mod cycle_registry_tests {
             after_write,
             "a write must register its node before the write returns"
         );
+        collect_cycles_locked();
     }
 
     #[test]
@@ -8828,6 +8906,7 @@ mod cycle_registry_tests {
         let _ = take_cycle_candidates();
 
         let releasing = std::thread::spawn(move || {
+            enable_purple_handoff_for_thread();
             note_released_value(function);
         });
         releasing
@@ -9007,6 +9086,7 @@ mod cycle_registry_tests {
         let keep_alive = Value::record(Fields::new());
         let clone = keep_alive.clone();
         let kept = std::thread::spawn(move || {
+            enable_purple_handoff_for_thread();
             buffer_purple_root(&heap_arc(&clone));
             let _ = take_cycle_candidates();
             clone
@@ -9914,6 +9994,95 @@ mod cycle_registry_tests {
             watch.upgrade().is_none(),
             "the continuation must reclaim the large cycle on the explicit drain"
         );
+    }
+
+    #[test]
+    fn edge_test_thread_teardown_publishes_through_the_production_handoff() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+        assert_eq!(purple_roots_buffered(), 0);
+
+        let leaked = Value::record(Fields::new());
+        let leaked_clone = leaked.clone();
+        std::thread::spawn(move || {
+            buffer_purple_root(&heap_arc(&leaked_clone));
+        })
+        .join()
+        .expect("worker thread should finish");
+        assert_eq!(
+            purple_roots_buffered(),
+            1,
+            "a test thread's teardown must publish its root through the shared handoff queue"
+        );
+        collect_cycles_locked();
+        assert_eq!(purple_roots_buffered(), 0);
+
+        let handed = Value::record(Fields::new());
+        let handed_clone = handed.clone();
+        std::thread::spawn(move || {
+            buffer_purple_root(&heap_arc(&handed_clone));
+        })
+        .join()
+        .expect("handoff worker thread should finish");
+        assert_eq!(
+            purple_roots_buffered(),
+            1,
+            "a child thread's handoff root must enter the shared queue"
+        );
+
+        drop(leaked);
+        drop(handed);
+        collect_cycles_locked();
+        assert_eq!(purple_roots_buffered(), 0);
+    }
+
+    #[test]
+    fn edge_child_thread_deferred_roots_enter_shared_queue_and_busy_step_refuses() {
+        let _serial = test_lock();
+        let _ = take_cycle_candidates();
+        collect_cycles_locked();
+        assert_eq!(purple_roots_buffered(), 0);
+
+        let held = lock_cycle_collection();
+        let refused = try_collect_cycles_step();
+        assert!(
+            refused.is_err(),
+            "a busy collector must refuse a bounded step"
+        );
+        drop(held);
+
+        let report = std::thread::spawn(|| {
+            enable_purple_handoff_for_thread();
+            let (cycle, _watch) = raw_cycle_over_budget();
+            buffer_purple_root(&heap_arc(&cycle));
+            drop(cycle);
+            let live = Value::record(Fields::new());
+            let live_clone = live.clone();
+            buffer_purple_root(&heap_arc(&live_clone));
+            drop(live_clone);
+            let report = collect_cycles_step_locked();
+            drop(live);
+            report
+        })
+        .join()
+        .expect("bounded-step worker thread should finish");
+        assert!(
+            report.sweep_pending,
+            "the over-budget cycle must park in the continuation"
+        );
+        assert!(
+            report.deferred > 0,
+            "the live root behind the parked sweep must stay deferred for a later step"
+        );
+        assert_eq!(
+            purple_roots_buffered(),
+            1,
+            "a bounded step's deferred live root must be handed to the shared queue"
+        );
+
+        collect_cycles_locked();
+        assert_eq!(purple_roots_buffered(), 0);
     }
 
     #[test]

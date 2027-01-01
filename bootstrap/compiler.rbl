@@ -1,11 +1,11 @@
-// bootstrap/compiler.rb — bootstrap stage S2.
+// bootstrap/compiler.rbl — bootstrap stage S2.
 //
 // `rb compile` is stage 1: `src/lexer.rs` -> `src/parser.rs` ->
 // `src/bytecode/codegen.rs` -> `Chunk::encode`. This file is stage 2: the same
 // four stages, written in Redblue, so that a Redblue program can produce a
 // `.rbc`.
 //
-//     rb run bootstrap/compiler.rb <input.rb> <output.rbc>
+//     rb run bootstrap/compiler.rbl <input.rb> <output.rbc>
 //
 // The only claim this file may make is byte-for-byte equality with stage 1 for
 // every program both accept. `tests/bootstrap_selfhost_test.rs` is what checks
@@ -98,7 +98,7 @@ to main()
     set main_args to sys.argv()
     if length(main_args) is not 2 then
         if length(main_args) is not 3 then
-            refuse(0, "usage: rb run bootstrap/compiler.rb <input.rb> <output.rbc> [fold-count]")
+            refuse(0, "usage: rb run bootstrap/compiler.rbl <input.rb> <output.rbc> [fold-count]")
         end
     end
     set main_source to read_source(main_args[0])
@@ -142,7 +142,7 @@ end
 // outcome worse than a crash.
 to refuse(line, message)
     set refuse_stop_here to 0
-    console.error("bootstrap/compiler.rb: " + to_text(line) + ": " + message)
+    console.error("bootstrap/compiler.rbl: " + to_text(line) + ": " + message)
     set refuse_stop_here to [0]
     say refuse_stop_here[1]
 end
@@ -768,19 +768,147 @@ end
 // `parallel`, `that`, `wait` and `when` are ordinary identifiers in stage 1
 // (`tests/keyword_reservation_test.rs`) and must lex as `id` here too.
 to keyword_of(word)
-    set keyword_of_words to 0
-    set keyword_of_kinds to 0
-    set keyword_of_kind to 0
-    set keyword_of_i to 0
-    set keyword_of_words to ["set", "constant", "to", "is", "if", "then", "else", "end", "unless", "for", "each", "in", "from", "times", "while", "repeat", "until", "break", "skip", "return", "give", "back", "might", "fail", "say", "print", "try", "catch", "finally", "and", "or", "not", "mod", "yes", "no", "nothing", "module", "import", "export", "as", "test", "expect", "object", "has", "can", "this", "extends"]
-    set keyword_of_kinds to ["set", "constant", "to", "is", "if", "then", "else", "end", "unless", "for", "each", "in", "from", "times", "while", "repeat", "until", "break", "skip", "return", "giveback", "giveback", "mightfail", "mightfail", "say", "print", "try", "catch", "finally", "and", "or", "not", "mod", "yes", "no", "nothing", "module", "import", "export", "as", "test", "expect", "object", "has", "can", "this", "extends"]
     set keyword_of_kind to "id"
-    set keyword_of_i to 0
-    while keyword_of_i < length(keyword_of_words)
-        if keyword_of_words[keyword_of_i] is word then
-            set keyword_of_kind to keyword_of_kinds[keyword_of_i]
-        end
-        set keyword_of_i to keyword_of_i + 1
+    if word is "set" then
+        set keyword_of_kind to "set"
+    end
+    if word is "constant" then
+        set keyword_of_kind to "constant"
+    end
+    if word is "to" then
+        set keyword_of_kind to "to"
+    end
+    if word is "is" then
+        set keyword_of_kind to "is"
+    end
+    if word is "if" then
+        set keyword_of_kind to "if"
+    end
+    if word is "then" then
+        set keyword_of_kind to "then"
+    end
+    if word is "else" then
+        set keyword_of_kind to "else"
+    end
+    if word is "end" then
+        set keyword_of_kind to "end"
+    end
+    if word is "unless" then
+        set keyword_of_kind to "unless"
+    end
+    if word is "for" then
+        set keyword_of_kind to "for"
+    end
+    if word is "each" then
+        set keyword_of_kind to "each"
+    end
+    if word is "in" then
+        set keyword_of_kind to "in"
+    end
+    if word is "from" then
+        set keyword_of_kind to "from"
+    end
+    if word is "times" then
+        set keyword_of_kind to "times"
+    end
+    if word is "while" then
+        set keyword_of_kind to "while"
+    end
+    if word is "repeat" then
+        set keyword_of_kind to "repeat"
+    end
+    if word is "until" then
+        set keyword_of_kind to "until"
+    end
+    if word is "break" then
+        set keyword_of_kind to "break"
+    end
+    if word is "skip" then
+        set keyword_of_kind to "skip"
+    end
+    if word is "return" then
+        set keyword_of_kind to "return"
+    end
+    if word is "give" then
+        set keyword_of_kind to "giveback"
+    end
+    if word is "back" then
+        set keyword_of_kind to "giveback"
+    end
+    if word is "might" then
+        set keyword_of_kind to "mightfail"
+    end
+    if word is "fail" then
+        set keyword_of_kind to "mightfail"
+    end
+    if word is "say" then
+        set keyword_of_kind to "say"
+    end
+    if word is "print" then
+        set keyword_of_kind to "print"
+    end
+    if word is "try" then
+        set keyword_of_kind to "try"
+    end
+    if word is "catch" then
+        set keyword_of_kind to "catch"
+    end
+    if word is "finally" then
+        set keyword_of_kind to "finally"
+    end
+    if word is "and" then
+        set keyword_of_kind to "and"
+    end
+    if word is "or" then
+        set keyword_of_kind to "or"
+    end
+    if word is "not" then
+        set keyword_of_kind to "not"
+    end
+    if word is "mod" then
+        set keyword_of_kind to "mod"
+    end
+    if word is "yes" then
+        set keyword_of_kind to "yes"
+    end
+    if word is "no" then
+        set keyword_of_kind to "no"
+    end
+    if word is "nothing" then
+        set keyword_of_kind to "nothing"
+    end
+    if word is "module" then
+        set keyword_of_kind to "module"
+    end
+    if word is "import" then
+        set keyword_of_kind to "import"
+    end
+    if word is "export" then
+        set keyword_of_kind to "export"
+    end
+    if word is "as" then
+        set keyword_of_kind to "as"
+    end
+    if word is "test" then
+        set keyword_of_kind to "test"
+    end
+    if word is "expect" then
+        set keyword_of_kind to "expect"
+    end
+    if word is "object" then
+        set keyword_of_kind to "object"
+    end
+    if word is "has" then
+        set keyword_of_kind to "has"
+    end
+    if word is "can" then
+        set keyword_of_kind to "can"
+    end
+    if word is "this" then
+        set keyword_of_kind to "this"
+    end
+    if word is "extends" then
+        set keyword_of_kind to "extends"
     end
     give back keyword_of_kind
 end
@@ -982,7 +1110,7 @@ to parse_statements(tokens, pos, depth, body)
     while token_kind(tokens, pos) is not "eof"
         set parse_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos), token_column(tokens, pos))
         if parse_statements_r[0] is not nothing then
-            set body to push(body, parse_statements_r[0])
+            append("body", parse_statements_r[0])
         end
         set pos to skip_newlines(tokens, parse_statements_r[1])
     end
@@ -1439,187 +1567,148 @@ to parse_terse_ret(tokens, pos, line, column)
     give back parse_terse_ret_out
 end
 
-// Whether the statement at `pos` is an expression rather than one of the
-// keyword or terse-alias statements `parse_statement` handles. A pure function
-// of the token stream, re-read after a nested parse for the reason
-// `is_statement_keyword` is.
-to is_expression_statement(tokens, pos)
-    set is_expression_statement_yes to no
-    if is_statement_keyword(tokens, pos) is no then
-        set is_expression_statement_yes to yes
-    end
-    if token_kind(tokens, pos) is "id" then
-        if word_at(tokens, pos) is "let" then
-            if terse_let_alias_ahead(tokens, pos) is yes then
-                set is_expression_statement_yes to no
-            end
-        end
-        if word_at(tokens, pos) is "ret" then
-            if terse_ret_alias_ahead(tokens, pos) is yes then
-                set is_expression_statement_yes to no
-            end
-        end
-        if word_at(tokens, pos) is "fn" then
-            if terse_fn_alias_ahead(tokens, pos) is yes then
-                set is_expression_statement_yes to no
-            end
-        end
-        if word_at(tokens, pos) is "when" then
-            if when_statement_ahead(tokens, pos) is yes then
-                set is_expression_statement_yes to no
-            end
-        end
-    end
-    give back is_expression_statement_yes
-end
-
 // The statement dispatch of `Parser::parse_statement_inner`, one flat branch per
 // keyword so that no branch nests inside another. `line` is a parameter because
 // the line is needed after the branch's own parse has run.
 to parse_statement(tokens, pos, depth, line, column)
     set parse_statement_stmt to nothing
     set parse_statement_pos to pos
+    set parse_statement_kind to token_kind(tokens, pos)
 
-    // The terse positional aliases phase 163 added to the Rust parser, using
-    // the same lookahead as `Parser::terse_let_ahead` / `terse_ret_ahead`.
-    // Outside those statement shapes `let` and `ret` stay ordinary names, so
-    // they fall through to the expression parser like any other identifier.
-    if token_kind(tokens, pos) is "id" then
-        if word_at(tokens, pos) is "let" then
+    // Dispatch on the token kind once, as a single exclusive chain so a nested
+    // statement parse cannot make a later arm read a stale kind. The terse
+    // positional aliases phase 163 added to the Rust parser use the same
+    // lookahead as `Parser::terse_let_ahead` / `terse_ret_ahead`. Outside those
+    // statement shapes `let` and `ret` stay ordinary names, so they fall
+    // through to the expression parser like any other identifier.
+    if parse_statement_kind is "say" then
+        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
+        set parse_statement_stmt to {s: "say", l: line, col: column, e: parse_statement_r[0]}
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "set" then
+        set parse_statement_r to parse_set(tokens, pos + 1, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "skip" then
+        set parse_statement_stmt to {s: "skip", l: line, col: column}
+        set parse_statement_pos to pos + 1
+    else if parse_statement_kind is "print" then
+        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
+        set parse_statement_stmt to {s: "print", l: line, col: column, e: parse_statement_r[0]}
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "constant" then
+        set parse_statement_r to parse_constant(tokens, pos + 1, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "import" then
+        set parse_statement_r to parse_import(tokens, pos + 1)
+        set parse_statement_stmt to {s: "import", l: line, col: column, items: parse_statement_r[0]}
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "if" then
+        set parse_statement_r to parse_if(tokens, pos, depth, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "unless" then
+        set parse_statement_r to parse_unless(tokens, pos, depth, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "for" then
+        set parse_statement_r to parse_for(tokens, pos, depth, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "repeat" then
+        set parse_statement_r to parse_repeat(tokens, pos, depth, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "while" then
+        set parse_statement_r to parse_while(tokens, pos, depth, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "break" then
+        set parse_statement_stmt to {s: "break", l: line, col: column}
+        set parse_statement_pos to pos + 1
+    else if parse_statement_kind is "return" or parse_statement_kind is "giveback" then
+        set parse_statement_r to parse_return(tokens, pos, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "to" then
+        set parse_statement_r to parse_function(tokens, pos, depth, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "object" then
+        set parse_statement_r to parse_object(tokens, pos, depth, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "try" then
+        set parse_statement_r to parse_try(tokens, pos, depth, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "module" then
+        set parse_statement_r to parse_module(tokens, pos, depth, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "export" then
+        set parse_statement_r to parse_export(tokens, pos + 1, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "test" then
+        set parse_statement_r to parse_test(tokens, pos, depth, line, column)
+        set parse_statement_stmt to parse_statement_r[0]
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "expect" then
+        set parse_statement_r to parse_expect(tokens, pos + 1)
+        set parse_statement_stmt to {s: "expr", l: line, col: column, e: {k: "expect", a: parse_statement_r[0][0], b: parse_statement_r[0][1]}}
+        set parse_statement_pos to parse_statement_r[1]
+    else if parse_statement_kind is "nl" then
+        set parse_statement_pos to pos + 1
+    else if parse_statement_kind is "id" then
+        set parse_statement_word to word_at(tokens, pos)
+        if parse_statement_word is "let" then
             if terse_let_alias_ahead(tokens, pos) is yes then
                 set parse_statement_r to parse_terse_set(tokens, pos, line, column)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
+            else
+                set parse_statement_r to parse_expression(tokens, pos, 0, 0)
+                set parse_statement_stmt to {s: "expr", l: line, col: column, e: parse_statement_r[0]}
+                set parse_statement_pos to parse_statement_r[1]
             end
-        end
-        if word_at(tokens, pos) is "ret" then
+        else if parse_statement_word is "ret" then
             if terse_ret_alias_ahead(tokens, pos) is yes then
                 set parse_statement_r to parse_terse_ret(tokens, pos, line, column)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
+            else
+                set parse_statement_r to parse_expression(tokens, pos, 0, 0)
+                set parse_statement_stmt to {s: "expr", l: line, col: column, e: parse_statement_r[0]}
+                set parse_statement_pos to parse_statement_r[1]
             end
-        end
-        if word_at(tokens, pos) is "fn" then
+        else if parse_statement_word is "fn" then
             if terse_fn_alias_ahead(tokens, pos) is yes then
                 set parse_statement_r to parse_function(tokens, pos, depth, line, column)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
+            else
+                set parse_statement_r to parse_expression(tokens, pos, 0, 0)
+                set parse_statement_stmt to {s: "expr", l: line, col: column, e: parse_statement_r[0]}
+                set parse_statement_pos to parse_statement_r[1]
             end
-        end
-        if word_at(tokens, pos) is "when" then
+        else if parse_statement_word is "when" then
             if when_statement_ahead(tokens, pos) is yes then
                 set parse_statement_r to parse_when(tokens, pos, depth, line, column)
                 set parse_statement_stmt to parse_statement_r[0]
                 set parse_statement_pos to parse_statement_r[1]
+            else
+                set parse_statement_r to parse_expression(tokens, pos, 0, 0)
+                set parse_statement_stmt to {s: "expr", l: line, col: column, e: parse_statement_r[0]}
+                set parse_statement_pos to parse_statement_r[1]
             end
+        else
+            set parse_statement_r to parse_expression(tokens, pos, 0, 0)
+            set parse_statement_stmt to {s: "expr", l: line, col: column, e: parse_statement_r[0]}
+            set parse_statement_pos to parse_statement_r[1]
         end
-    end
-
-    if token_kind(tokens, pos) is "say" then
-        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
-        set parse_statement_stmt to {s: "say", l: line, col: column, e: parse_statement_r[0]}
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "print" then
-        set parse_statement_r to parse_expression(tokens, pos + 1, 0, 0)
-        set parse_statement_stmt to {s: "print", l: line, col: column, e: parse_statement_r[0]}
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "set" then
-        set parse_statement_r to parse_set(tokens, pos + 1, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "constant" then
-        set parse_statement_r to parse_constant(tokens, pos + 1, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "import" then
-        set parse_statement_r to parse_import(tokens, pos + 1)
-        set parse_statement_stmt to {s: "import", l: line, col: column, items: parse_statement_r[0]}
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "if" then
-        set parse_statement_r to parse_if(tokens, pos, depth, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "unless" then
-        set parse_statement_r to parse_unless(tokens, pos, depth, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "for" then
-        set parse_statement_r to parse_for(tokens, pos, depth, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "repeat" then
-        set parse_statement_r to parse_repeat(tokens, pos, depth, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "while" then
-        set parse_statement_r to parse_while(tokens, pos, depth, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "break" then
-        set parse_statement_stmt to {s: "break", l: line, col: column}
-        set parse_statement_pos to pos + 1
-    end
-    if token_kind(tokens, pos) is "skip" then
-        set parse_statement_stmt to {s: "skip", l: line, col: column}
-        set parse_statement_pos to pos + 1
-    end
-    if token_kind(tokens, pos) is "return" or token_kind(tokens, pos) is "giveback" then
-        set parse_statement_r to parse_return(tokens, pos, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "to" then
-        set parse_statement_r to parse_function(tokens, pos, depth, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "object" then
-        set parse_statement_r to parse_object(tokens, pos, depth, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "try" then
-        set parse_statement_r to parse_try(tokens, pos, depth, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "module" then
-        set parse_statement_r to parse_module(tokens, pos, depth, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "export" then
-        set parse_statement_r to parse_export(tokens, pos + 1, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "test" then
-        set parse_statement_r to parse_test(tokens, pos, depth, line, column)
-        set parse_statement_stmt to parse_statement_r[0]
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "expect" then
-        set parse_statement_r to parse_expect(tokens, pos + 1)
-        set parse_statement_stmt to {s: "expr", l: line, col: column, e: {k: "expect", a: parse_statement_r[0][0], b: parse_statement_r[0][1]}}
-        set parse_statement_pos to parse_statement_r[1]
-    end
-    if token_kind(tokens, pos) is "nl" then
-        set parse_statement_pos to pos + 1
-    end
-    // Whether any branch above ran, decided by re-reading the token rather than
-    // by a flag: a nested `parse_statement` would have overwritten the flag,
-    // because a name a Redblue function assigns is one program-wide name.
-    if is_expression_statement(tokens, pos) is yes then
+    else
         set parse_statement_r to parse_expression(tokens, pos, 0, 0)
         set parse_statement_stmt to {s: "expr", l: line, col: column, e: parse_statement_r[0]}
         set parse_statement_pos to parse_statement_r[1]
@@ -1627,81 +1716,6 @@ to parse_statement(tokens, pos, depth, line, column)
 
     set parse_statement_out to [parse_statement_stmt, parse_statement_pos]
     give back parse_statement_out
-end
-
-// Whether the statement at `pos` begins with a keyword this dispatcher reads,
-// rather than with an expression. A pure function of the token stream, so that
-// asking it after a nested parse gives the same answer as asking it before one.
-to is_statement_keyword(tokens, pos)
-    set is_statement_keyword_k to token_kind(tokens, pos)
-    set is_statement_keyword_yes to no
-    if is_statement_keyword_k is "say" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "print" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "set" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "constant" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "import" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "if" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "unless" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "for" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "repeat" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "while" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "break" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "skip" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "return" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "giveback" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "to" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "object" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "try" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "module" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "export" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "test" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "expect" then
-        set is_statement_keyword_yes to yes
-    end
-    if is_statement_keyword_k is "nl" then
-        set is_statement_keyword_yes to yes
-    end
-    give back is_statement_keyword_yes
 end
 
 // `give back` with no value, or the expression after it. Split out because a
@@ -1972,32 +1986,26 @@ to parse_import(tokens, pos)
 end
 
 to parse_import_more(tokens, pos, items)
-    set parse_import_more_out to nothing
-    if token_kind(tokens, pos) is "comma" then
-        if token_kind(tokens, pos + 1) is not "id" then
-            refuse(token_line(tokens, pos + 1), "expected a module name")
+    while token_kind(tokens, pos) is "comma"
+        set pos to pos + 1
+        if token_kind(tokens, pos) is not "id" then
+            refuse(token_line(tokens, pos), "expected a module name")
         end
-        set parse_import_more_k to token_kind(tokens, pos + 2)
-        set parse_import_more_tail to nothing
+        set parse_import_more_name to tokens[pos].b
+        set parse_import_more_alias to []
+        set parse_import_more_k to token_kind(tokens, pos + 1)
         if parse_import_more_k is "as" or parse_import_more_k is "to" then
-            if token_kind(tokens, pos + 3) is not "id" then
-                refuse(token_line(tokens, pos + 2), "expected an alias name")
+            if token_kind(tokens, pos + 2) is not "id" then
+                refuse(token_line(tokens, pos + 1), "expected an alias name")
             end
-            set parse_import_more_tail to tokens[pos + 3].b
+            set parse_import_more_alias to tokens[pos + 2].b
+            set pos to pos + 3
+        else
+            set pos to pos + 1
         end
-        if type_of(parse_import_more_tail) is "nothing" then
-            set parse_import_more_next to push(items, {n: tokens[pos + 1].b, a: []})
-            set parse_import_more_out to parse_import_more(tokens, pos + 3, parse_import_more_next)
-        end
-        if type_of(parse_import_more_tail) is not "nothing" then
-            set parse_import_more_next to push(items, {n: tokens[pos + 1].b, a: parse_import_more_tail})
-            set parse_import_more_out to parse_import_more(tokens, pos + 4, parse_import_more_next)
-        end
+        append("items", {n: parse_import_more_name, a: parse_import_more_alias})
     end
-    if type_of(parse_import_more_out) is "nothing" then
-        set parse_import_more_out to [items, pos]
-    end
-    give back parse_import_more_out
+    give back [items, pos]
 end
 
 // The `{ statement } end` tail every block form shares: every statement up to the
@@ -2022,7 +2030,7 @@ to parse_block_statements(tokens, pos, depth, stops, body, done)
             else
                 set parse_block_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos), token_column(tokens, pos))
                 if parse_block_statements_r[0] is not nothing then
-                    set body to push(body, parse_block_statements_r[0])
+                    append("body", parse_block_statements_r[0])
                 end
                 set pos to skip_newlines(tokens, parse_block_statements_r[1])
             end
@@ -2260,9 +2268,9 @@ end
 to parse_when_arms(tokens, pos, depth, line, column, value, arms)
     set pos to skip_newlines(tokens, pos)
     while word_at(tokens, pos) is "matches"
-        set parse_when_arms_step to parse_when_arms_after_arm(tokens, arms, parse_when_arm(tokens, pos + 1, depth, line))
-        set arms to parse_when_arms_step[0]
-        set pos to parse_when_arms_step[1]
+        set parse_when_arms_arm to parse_when_arm(tokens, pos + 1, depth, line)
+        append("arms", parse_when_arms_arm[0])
+        set pos to skip_newlines(tokens, parse_when_arms_arm[1])
     end
     if word_at(tokens, pos) is "otherwise" then
         give back parse_when_otherwise(tokens, skip_newlines(tokens, pos + 1), depth, line, column, value, arms)
@@ -2272,12 +2280,6 @@ to parse_when_arms(tokens, pos, depth, line, column, value, arms)
     end
     set parse_when_arms_end to expect_kind(tokens, pos, "end")
     give back [{s: "when", l: line, col: column, v: value, arms: arms, o: [], ho: no}, parse_when_arms_end]
-end
-
-// The arm result is a parameter, and this helper never recurses, so a nested
-// `when` in the arm body cannot overwrite the outer arm's parse result.
-to parse_when_arms_after_arm(tokens, arms, arm_r)
-    give back [push(arms, arm_r[0]), skip_newlines(tokens, arm_r[1])]
 end
 
 // One `matches` arm, as `[arm record, position after its body]`.
@@ -2331,21 +2333,15 @@ to parse_when_arm_statements(tokens, pos, depth, body, done)
         if at_when_arm_end(tokens, pos) then
             set done to yes
         else
-            set parse_when_arm_statements_step to parse_when_arm_statements_after(tokens, body, parse_statement(tokens, pos, depth, token_line(tokens, pos), token_column(tokens, pos)))
-            set body to parse_when_arm_statements_step[0]
-            set pos to parse_when_arm_statements_step[1]
+            set parse_when_arm_statements_r to parse_statement(tokens, pos, depth, token_line(tokens, pos), token_column(tokens, pos))
+            set parse_when_arm_statements_next to skip_newlines(tokens, parse_when_arm_statements_r[1])
+            if parse_when_arm_statements_r[0] is not nothing then
+                append("body", parse_when_arm_statements_r[0])
+            end
+            set pos to parse_when_arm_statements_next
         end
     end
     give back [body, pos]
-end
-
-// The statement result is a parameter, so a nested `when` in that statement
-// cannot overwrite the outer body accumulator or continuation.
-to parse_when_arm_statements_after(tokens, body, stmt_r)
-    if stmt_r[0] is nothing then
-        give back [body, skip_newlines(tokens, stmt_r[1])]
-    end
-    give back [push(body, stmt_r[0]), skip_newlines(tokens, stmt_r[1])]
 end
 
 to at_when_arm_end(tokens, pos)
@@ -2477,27 +2473,22 @@ to parse_list_pattern_items(tokens, pos, depth, items, rest, done)
                 set pos to pos + 1
                 set done to yes
             else
-                set parse_list_pattern_items_step to parse_list_pattern_items_after(tokens, items, parse_pattern_at(tokens, pos, depth + 1))
-                set items to parse_list_pattern_items_step[0]
-                set pos to parse_list_pattern_items_step[1]
+                set parse_list_pattern_items_step to parse_pattern_at(tokens, pos, depth + 1)
+                append("items", parse_list_pattern_items_step[0])
+                set parse_list_pattern_items_p to skip_newlines(tokens, parse_list_pattern_items_step[1])
+                if token_kind(tokens, parse_list_pattern_items_p) is "comma" then
+                    set pos to parse_list_pattern_items_p + 1
+                else
+                    if token_kind(tokens, parse_list_pattern_items_p) is "rbrack" then
+                        set pos to parse_list_pattern_items_p
+                    else
+                        refuse(token_line(tokens, parse_list_pattern_items_p), "Expected ',' or ']' after a list pattern element")
+                    end
+                end
             end
         end
     end
     give back [{pk: "list", items: items, rest: rest}, pos]
-end
-
-// The parsed element is a parameter and this helper never recurses, so a nested
-// pattern cannot overwrite the element the outer list is appending.
-to parse_list_pattern_items_after(tokens, items, item_r)
-    set parse_list_pattern_items_after_items to push(items, item_r[0])
-    set parse_list_pattern_items_after_pos to skip_newlines(tokens, item_r[1])
-    if token_kind(tokens, parse_list_pattern_items_after_pos) is "comma" then
-        give back [parse_list_pattern_items_after_items, parse_list_pattern_items_after_pos + 1]
-    end
-    if token_kind(tokens, parse_list_pattern_items_after_pos) is "rbrack" then
-        give back [parse_list_pattern_items_after_items, parse_list_pattern_items_after_pos]
-    end
-    refuse(token_line(tokens, parse_list_pattern_items_after_pos), "Expected ',' or ']' after a list pattern element")
 end
 
 to parse_record_pattern(tokens, pos, depth)
@@ -2529,26 +2520,21 @@ to parse_record_pattern_fields(tokens, pos, depth, fields, key, done)
             if token_kind(tokens, pos) is not "colon" then
                 refuse(token_line(tokens, pos), "Expected ':' after '" + bytes.text(key) + "' in a record pattern")
             end
-            set parse_record_pattern_fields_step to parse_record_pattern_fields_after(tokens, key, fields, parse_pattern_at(tokens, skip_newlines(tokens, pos + 1), depth + 1))
-            set fields to parse_record_pattern_fields_step[0]
-            set pos to parse_record_pattern_fields_step[1]
+            set parse_record_pattern_fields_step to parse_pattern_at(tokens, skip_newlines(tokens, pos + 1), depth + 1)
+            append("fields", {k: key, p: parse_record_pattern_fields_step[0]})
+            set parse_record_pattern_fields_p to skip_newlines(tokens, parse_record_pattern_fields_step[1])
+            if token_kind(tokens, parse_record_pattern_fields_p) is "comma" then
+                set pos to parse_record_pattern_fields_p + 1
+            else
+                if token_kind(tokens, parse_record_pattern_fields_p) is "rbrace" then
+                    set pos to parse_record_pattern_fields_p
+                else
+                    refuse(token_line(tokens, parse_record_pattern_fields_p), "Expected ',' or '}' after a record pattern field")
+                end
+            end
         end
     end
     give back [{pk: "record", fields: fields}, pos]
-end
-
-// The parsed field value is a parameter and this helper never recurses, so a
-// nested pattern cannot overwrite the outer field name or fields list.
-to parse_record_pattern_fields_after(tokens, key, fields, value_r)
-    set parse_record_pattern_fields_after_fields to push(fields, {k: key, p: value_r[0]})
-    set parse_record_pattern_fields_after_pos to skip_newlines(tokens, value_r[1])
-    if token_kind(tokens, parse_record_pattern_fields_after_pos) is "comma" then
-        give back [parse_record_pattern_fields_after_fields, parse_record_pattern_fields_after_pos + 1]
-    end
-    if token_kind(tokens, parse_record_pattern_fields_after_pos) is "rbrace" then
-        give back [parse_record_pattern_fields_after_fields, parse_record_pattern_fields_after_pos]
-    end
-    refuse(token_line(tokens, parse_record_pattern_fields_after_pos), "Expected ',' or '}' after a record pattern field")
 end
 
 // Pattern binding names, in traversal order, for the duplicate-binding check.
@@ -2704,23 +2690,18 @@ end
 // The `(a, b)` of a callable, when it has one. The list is optional, so
 // `to f give back 1 end` and `to f() give back 1 end` are the same function.
 to parse_callable_args(tokens, pos, depth, line, column, kind, name, params)
-    set parse_callable_args_out to nothing
-    if token_kind(tokens, pos) is "id" then
-        set parse_callable_args_next to push(params, tokens[pos].b)
+    while token_kind(tokens, pos) is "id"
+        append("params", tokens[pos].b)
         set parse_callable_args_p to pos + 1
         if token_kind(tokens, parse_callable_args_p) is "comma" then
-            set parse_callable_args_out to parse_callable_args(tokens, parse_callable_args_p + 1, depth, line, column, kind, name, parse_callable_args_next)
-        end
-        if type_of(parse_callable_args_out) is "nothing" then
-            set parse_callable_args_q to expect_kind(tokens, parse_callable_args_p, "rparen")
-            set parse_callable_args_out to parse_callable_finish(tokens, parse_callable_args_q, depth, line, column, kind, name, parse_callable_args_next)
+            set pos to parse_callable_args_p + 1
+        else
+            set pos to parse_callable_args_p
+            break
         end
     end
-    if type_of(parse_callable_args_out) is "nothing" then
-        set parse_callable_args_q to expect_kind(tokens, pos, "rparen")
-        set parse_callable_args_out to parse_callable_finish(tokens, parse_callable_args_q, depth, line, column, kind, name, params)
-    end
-    give back parse_callable_args_out
+    set parse_callable_args_q to expect_kind(tokens, pos, "rparen")
+    give back parse_callable_finish(tokens, parse_callable_args_q, depth, line, column, kind, name, params)
 end
 
 to parse_callable_finish(tokens, pos, depth, line, column, kind, name, params)
@@ -2772,27 +2753,33 @@ to parse_object_parent(tokens, pos, depth, line, column, name)
 end
 
 to parse_object_body(tokens, pos, depth, line, column, name, parent)
-    give back parse_object_statements(tokens, skip_newlines(tokens, pos), depth, line, column, name, parent, [])
+    give back parse_object_statements(tokens, skip_newlines(tokens, pos), depth, line, column, name, parent, [], no)
 end
 
-to parse_object_statements(tokens, pos, depth, line, column, name, parent, body)
-    set parse_object_statements_p to skip_newlines(tokens, pos)
-    set parse_object_statements_out to nothing
-    if token_kind(tokens, parse_object_statements_p) is "end" then
-        set parse_object_statements_out to parse_object_finish(tokens, parse_object_statements_p + 1, line, column, name, parent, body)
-    end
-    if token_kind(tokens, parse_object_statements_p) is "eof" then
-        refuse(line, "expected 'end' to close the object")
-    end
-    if type_of(parse_object_statements_out) is "nothing" then
-        set parse_object_statements_r to parse_object_member(tokens, parse_object_statements_p, depth, line)
-        set parse_object_statements_next to body
-        if parse_object_statements_r[0] is not nothing then
-            set parse_object_statements_next to push(body, parse_object_statements_r[0])
+// The object's members are collected in a loop, not a call per member: the
+// body can hold more members than the call-depth limit, and `append` grows the
+// member list in place instead of copying it once per member. `pos`, `body`
+// and `done` stay parameters so a nested object decoded by a member parse has
+// its own loop state.
+to parse_object_statements(tokens, pos, depth, line, column, name, parent, body, done)
+    while done is no
+        set parse_object_statements_p to skip_newlines(tokens, pos)
+        set parse_object_statements_k to token_kind(tokens, parse_object_statements_p)
+        if parse_object_statements_k is "end" then
+            set done to yes
+        else
+            if parse_object_statements_k is "eof" then
+                refuse(line, "expected 'end' to close the object")
+            else
+                set parse_object_statements_r to parse_object_member(tokens, parse_object_statements_p, depth, line)
+                if parse_object_statements_r[0] is not nothing then
+                    append("body", parse_object_statements_r[0])
+                end
+                set pos to parse_object_statements_r[1]
+            end
         end
-        set parse_object_statements_out to parse_object_statements(tokens, parse_object_statements_r[1], depth, line, column, name, parent, parse_object_statements_next)
     end
-    give back parse_object_statements_out
+    give back parse_object_finish(tokens, parse_object_statements_p + 1, line, column, name, parent, body)
 end
 
 // One member of an object body: a `has`, a `to can`, or an ordinary statement.
@@ -3386,27 +3373,20 @@ end
 
 // `(a, b)` — the arguments of a call, with the position after the `)`.
 to parse_arguments(tokens, pos, depth, args)
-    set parse_arguments_out to nothing
-    if token_kind(tokens, pos) is "rparen" then
-        set parse_arguments_out to [args, pos + 1]
-    end
-    if token_kind(tokens, pos) is "eof" then
-        set parse_arguments_out to [args, pos]
-    end
-    if type_of(parse_arguments_out) is "nothing" then
+    while token_kind(tokens, pos) is not "rparen" and token_kind(tokens, pos) is not "eof"
         set parse_arguments_arg to parse_expression(tokens, pos, 0, depth + 1)
-        set parse_arguments_next to push(args, parse_arguments_arg[0])
+        append("args", parse_arguments_arg[0])
         set parse_arguments_p to parse_arguments_arg[1]
-        set parse_arguments_more to nothing
         if token_kind(tokens, parse_arguments_p) is "comma" then
-            set parse_arguments_more to parse_arguments(tokens, parse_arguments_p + 1, depth, parse_arguments_next)
+            set pos to parse_arguments_p + 1
+        else
+            give back [args, expect_kind(tokens, parse_arguments_p, "rparen")]
         end
-        if type_of(parse_arguments_more) is "nothing" then
-            set parse_arguments_more to [parse_arguments_next, expect_kind(tokens, parse_arguments_p, "rparen")]
-        end
-        set parse_arguments_out to parse_arguments_more
     end
-    give back parse_arguments_out
+    if token_kind(tokens, pos) is "rparen" then
+        set pos to pos + 1
+    end
+    give back [args, pos]
 end
 
 // `receiver.method(args)` and `name(args)` are one expression each: which of
@@ -3657,61 +3637,51 @@ to parse_parenthesised(tokens, pos, depth)
     give back parse_parenthesised_out
 end
 
-// `[a, b, ]` — the items, and the position of the `]`. Built by tail recursion
-// with the list as a parameter.
+// `[a, b, ]` — the items, and the position of the `]`. Built by a loop with
+// `append` growing the list in place, for the reason `parse_statements` gives:
+// a list literal can hold more items than the call-depth limit, and pushing a
+// copy once per item would cost n^2 copies.
 to parse_list_items(tokens, pos, depth, items)
-    set parse_list_items_out to nothing
-    if token_kind(tokens, pos) is "rbrack" then
-        set parse_list_items_out to [items, pos]
-    end
-    if token_kind(tokens, pos) is "eof" then
-        set parse_list_items_out to [items, pos]
-    end
-    if type_of(parse_list_items_out) is "nothing" then
+    while token_kind(tokens, pos) is not "rbrack" and token_kind(tokens, pos) is not "eof"
         set parse_list_items_item to parse_expression(tokens, pos, 0, depth + 1)
-        set parse_list_items_next to push(items, parse_list_items_item[0])
+        append("items", parse_list_items_item[0])
         set parse_list_items_p to parse_list_items_item[1]
-        // A second name for the outcome, because the first was overwritten by
-        // the parse above: a name a Redblue function assigns is one
-        // program-wide name, and this function recurses.
-        set parse_list_items_more to nothing
         if token_kind(tokens, parse_list_items_p) is "comma" then
-            set parse_list_items_more to parse_list_items(tokens, parse_list_items_p + 1, depth, parse_list_items_next)
+            set pos to parse_list_items_p + 1
+        else
+            set pos to parse_list_items_p
+            break
         end
-        if type_of(parse_list_items_more) is "nothing" then
-            set parse_list_items_more to [parse_list_items_next, parse_list_items_p]
-        end
-        set parse_list_items_out to parse_list_items_more
     end
-    give back parse_list_items_out
+    give back [items, pos]
 end
 
-// `{key: value, ...}` — the fields, and the position of the `}`.
+// `{key: value, ...}` — the fields, and the position of the `}`. Built by a
+// loop with `append` growing the field list in place, for the reason
+// `parse_list_items` gives.
 to parse_record_fields(tokens, pos, depth, fields)
-    set parse_record_fields_out to nothing
-    if token_kind(tokens, pos) is "rbrace" then
-        set parse_record_fields_out to [fields, pos]
-    end
-    if token_kind(tokens, pos) is "eof" then
-        set parse_record_fields_out to [fields, pos]
-    end
-    if type_of(parse_record_fields_out) is "nothing" then
+    while token_kind(tokens, pos) is not "rbrace" and token_kind(tokens, pos) is not "eof"
         if token_kind(tokens, pos) is not "id" then
             refuse(token_line(tokens, pos), "expected a field name")
         end
-        set parse_record_fields_value to parse_expression(tokens, expect_kind(tokens, pos + 1, "colon"), 0, depth + 1)
-        set parse_record_fields_next to push(fields, {k: tokens[pos].b, v: parse_record_fields_value[0]})
-        set parse_record_fields_p to parse_record_fields_value[1]
-        set parse_record_fields_more to nothing
+        set parse_record_fields_step_r to parse_record_fields_step(tokens, pos, depth, tokens[pos].b)
+        append("fields", parse_record_fields_step_r[0])
+        set parse_record_fields_p to parse_record_fields_step_r[1]
         if token_kind(tokens, parse_record_fields_p) is "comma" then
-            set parse_record_fields_more to parse_record_fields(tokens, parse_record_fields_p + 1, depth, parse_record_fields_next)
+            set pos to parse_record_fields_p + 1
+        else
+            set pos to parse_record_fields_p
+            break
         end
-        if type_of(parse_record_fields_more) is "nothing" then
-            set parse_record_fields_more to [parse_record_fields_next, parse_record_fields_p]
-        end
-        set parse_record_fields_out to parse_record_fields_more
     end
-    give back parse_record_fields_out
+    give back [fields, pos]
+end
+
+// The key is a parameter, so a nested record literal parsed as the value cannot
+// overwrite the outer field's name.
+to parse_record_fields_step(tokens, pos, depth, key)
+    set parse_record_fields_step_value to parse_expression(tokens, expect_kind(tokens, pos + 1, "colon"), 0, depth + 1)
+    give back [{k: key, v: parse_record_fields_step_value[0]}, parse_record_fields_step_value[1]]
 end
 // ---------------------------------------------------------------------------
 // Code generation
@@ -3787,7 +3757,8 @@ to compile_block(body, kind, name, arity, params, depth, code_start, jumps_start
     set G_JUMPS to compile_block_jumps[1]
     set G_BLOCKS to outer_blocks
     set compile_block_patched to apply_patches(compile_block_code[0], compile_block_jumps[0], code_start)
-    set compile_block_final to insert_drops(compile_block_patched, kind, params, name)
+    set compile_block_dropped to insert_drops(compile_block_patched, kind, params, name)
+    set compile_block_final to thread_jumps(compile_block_dropped)
     give back {k: kind, n: name, a: arity, ps: params, code: compile_block_final, b: compile_block_own_blocks}
 end
 
@@ -4098,9 +4069,9 @@ to take_from(xs, start)
     set take_from_i to 0
     while take_from_i < length(xs)
         if take_from_i < start then
-            set take_from_kept to push(take_from_kept, xs[take_from_i])
+            append("take_from_kept", xs[take_from_i])
         else
-            set take_from_taken to push(take_from_taken, xs[take_from_i])
+            append("take_from_taken", xs[take_from_i])
         end
         set take_from_i to take_from_i + 1
     end
@@ -4182,6 +4153,76 @@ to apply_patches(code, patches, start)
         set apply_patches_i to apply_patches_i + 1
     end
     give back G_PATCHED
+end
+
+// Points every `JUMP` or `JUMP_IF_FALSE` whose target is a forward
+// unconditional `JUMP` straight at that jump's destination. The nested-branch
+// shape can leave an outer branch's jump aiming at another branch's trailing
+// jump, which only forwards to the same place. A loop's back-edge jump is part
+// of the loop protocol (a failing `for each` condition jumps to it so the loop
+// variable is drawn again), so only a forward `JUMP` is followed. The follow
+// loop advances strictly forward, so its target cannot revisit a chain member;
+// the only cyclic shape is a terminal backward `JUMP` whose destination is
+// already on that chain, and an out-of-range target is left unchanged.
+// `MIGHT_FAIL` names a handler boundary rather than a branch, so it is left
+// alone. The result is a fresh list in the shape `apply_patches` returns.
+to thread_jumps(code)
+    set thread_jumps_out to []
+    set thread_jumps_i to 0
+    while thread_jumps_i < length(code)
+        set thread_jumps_instr to code[thread_jumps_i]
+        set thread_jumps_arg to thread_jumps_instr.a
+        if (thread_jumps_instr.o is 34) or (thread_jumps_instr.o is 35) then
+            // JUMP, JUMP_IF_FALSE
+            set thread_jumps_original to thread_jumps_arg
+            set thread_jumps_target to thread_jumps_arg
+            set thread_jumps_chain to []
+            set thread_jumps_cyclic to no
+            if (thread_jumps_original > thread_jumps_i) and (thread_jumps_original < length(code)) then
+                append("thread_jumps_chain", thread_jumps_i)
+                set thread_jumps_more to yes
+                // Only forward unconditional `JUMP`s are followed, so the
+                // target strictly increases and cannot revisit a chain member.
+                while thread_jumps_more
+                    if thread_jumps_target < 0 then
+                        set thread_jumps_more to no
+                    else if thread_jumps_target >= length(code) then
+                        set thread_jumps_more to no
+                    else if code[thread_jumps_target].o is not 34 then
+                        set thread_jumps_more to no
+                    else if code[thread_jumps_target].a <= thread_jumps_target then
+                        set thread_jumps_more to no
+                    else
+                        append("thread_jumps_chain", thread_jumps_target)
+                        set thread_jumps_target to code[thread_jumps_target].a
+                    end
+                end
+                // Only a terminal backward `JUMP` into this forward chain
+                // closes a cycle; restore the original target in that case.
+                if thread_jumps_target >= 0 then
+                    if thread_jumps_target < length(code) then
+                        if code[thread_jumps_target].o is 34 then
+                            if code[thread_jumps_target].a < thread_jumps_target then
+                                if contains(thread_jumps_chain, code[thread_jumps_target].a) then
+                                    set thread_jumps_cyclic to yes
+                                end
+                            end
+                        end
+                    end
+                end
+                if thread_jumps_cyclic is yes then
+                    set thread_jumps_arg to thread_jumps_original
+                else if (thread_jumps_target < 0) or (thread_jumps_target > length(code)) then
+                    set thread_jumps_arg to thread_jumps_original
+                else
+                    set thread_jumps_arg to thread_jumps_target
+                end
+            end
+        end
+        append("thread_jumps_out", {o: thread_jumps_instr.o, a: thread_jumps_arg, x: thread_jumps_instr.x, l: thread_jumps_instr.l, c: thread_jumps_instr.c})
+        set thread_jumps_i to thread_jumps_i + 1
+    end
+    give back thread_jumps_out
 end
 
 // The pool index `raw` already has, or `-1` when it has none. The drop pass asks
@@ -4685,7 +4726,9 @@ to compile_module(stmt, depth, code_start, jumps_start, outer_blocks)
     set G_CODE to compile_module_code[1]
     set G_JUMPS to compile_module_jumps[1]
     set G_BLOCKS to outer_blocks
-    append("G_BLOCKS", {k: 7, n: stmt.n, a: 0, ps: [], code: apply_patches(compile_module_code[0], compile_module_jumps[0], code_start), b: compile_module_own_blocks})
+    set compile_module_patched to apply_patches(compile_module_code[0], compile_module_jumps[0], code_start)
+    set compile_module_final to thread_jumps(compile_module_patched)
+    append("G_BLOCKS", {k: 7, n: stmt.n, a: 0, ps: [], code: compile_module_final, b: compile_module_own_blocks})
     emit(47, length(G_BLOCKS) - 1, 0, compile_module_line, compile_module_column)
 end
 

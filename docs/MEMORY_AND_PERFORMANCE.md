@@ -71,13 +71,13 @@ To achieve maximum throughput while maintaining zero cognitive overhead for the 
 
 ### 5.1 Is it possible?
 **Yes. It is already partially implemented.**
-In `bootstrap/compiler.rb`, Redblue includes a **140 KB full bytecode compiler written entirely in Redblue**.
+In `bootstrap/compiler.rbl`, Redblue includes a **140 KB full bytecode compiler written entirely in Redblue**.
 
 ### 5.2 The 5-Stage Bootstrap Ladder (`docs/BOOTSTRAP.md`)
 1. **Stage 0 (S0)**: Rust tree-walking interpreter runs Redblue scripts.
 2. **Stage 1 (S1)**: Rust bytecode compiler (`rb compile`) compiles Redblue source into `.rbc` bytecode.
-3. **Stage 2 (S2)**: `bootstrap/compiler.rb` (written in Redblue) runs on the VM to compile input programs into `.rbc`.
-4. **Stage 3 (S3 - Fixed Point)**: `bootstrap/compiler.rb` compiles itself. Stage 1 `.rbc` and Stage 2 `.rbc` must be **100% byte-for-byte identical**.
+3. **Stage 2 (S2)**: `bootstrap/compiler.rbl` (written in Redblue) runs on the VM to compile input programs into `.rbc`.
+4. **Stage 3 (S3 - Fixed Point)**: `bootstrap/compiler.rbl` compiles itself. Stage 1 `.rbc` and Stage 2 `.rbc` must be **100% byte-for-byte identical**.
 5. **Stage 4 (S4 - Production Self-Hosting)**: The compiler binary shipped in releases is produced directly by the self-hosted compiler.
 
 ---
@@ -114,5 +114,5 @@ To bridge the gap between "basic educational language" and "production real-worl
 ### Horizon 4: Engine Hardening & Full Bootstrap (Post Phase 126)
 - **Memory Phase A**: Implement `SmallVec` and `TinyString` inlining for zero-allocation loops.
 - **Memory Phase B**: Cycle-detection pass to eliminate circular reference leaks.
-- **Bootstrap S3/S4**: Close the bootstrap loop so `bootstrap/compiler.rb` produces identical bytecode to the Rust compiler.
+- **Bootstrap S3/S4**: Close the bootstrap loop so `bootstrap/compiler.rbl` produces identical bytecode to the Rust compiler.
 - **Native Backend (Phase 109)**: LLVM / Cranelift code generation for C-speed native machine code binaries.

@@ -1068,7 +1068,7 @@ fn stage2_compile_result(name: &str, source: &str) -> Result<Vec<u8>, String> {
             ))
         }
     }
-    let compiler = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rb");
+    let compiler = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/compiler.rbl");
     let run = Command::new(env!("CARGO_BIN_EXE_rb"))
         .arg("run")
         .arg(&compiler)
@@ -1181,7 +1181,7 @@ fn edge_stage2_refuses_malformed_multiple_assignment() {
         .expect_err("stage 2 must refuse the same malformed multiple assignment");
     assert!(
         stage2_error.contains(&format!(
-            "bootstrap/compiler.rb: {stage1_line}: Multiple assignment has 2 names but 1 values"
+            "bootstrap/compiler.rbl: {stage1_line}: Multiple assignment has 2 names but 1 values"
         )),
         "stage 2 must report the arity mismatch at stage 1's line with stage 1's \
          wording, got:\n{stage2_error}"
@@ -1206,7 +1206,7 @@ fn edge_stage2_refuses_malformed_multiple_assignment() {
             .expect_err("stage 2 must refuse the same duplicated name");
     assert!(
         stage2_duplicate.contains(&format!(
-            "bootstrap/compiler.rb: {stage1_duplicate_line}: Multiple assignment declares 'a' more than once"
+            "bootstrap/compiler.rbl: {stage1_duplicate_line}: Multiple assignment declares 'a' more than once"
         )),
         "stage 2 must report the duplicate at stage 1's line with stage 1's \
          wording, got:\n{stage2_duplicate}"
