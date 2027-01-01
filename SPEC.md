@@ -2445,6 +2445,13 @@ say time.format(time.date(2024, 2, 9))   // 2024-02-09 00:00:00
 say time.parse("2024-01-01T12:00:00+02:00") // 2024-01-01 10:00:00
 say time.unix("2024-01-01 00:00:00")     // 1704067200
 say time.from_unix(1704067200)           // 2024-01-01 00:00:00
+say is_number(time.monotonic_ns())       // yes
+say time.elapsed_ms() >= 0                // yes
+say to_text(time.in_zone(0, "America/New_York")) // 1969-12-31 19:00:00
+say to_text(time.to_zone(0, "UTC"))      // 1970-01-01 00:00:00
+say time.offset_seconds(0, "America/New_York") // -18000
+say time.is_dst(0, "America/New_York")   // no
+say length(time.zones()) is greater than 20 // yes
 ```
 
 `time.now()` is a record of `seconds` and `nanoseconds` since
@@ -2460,26 +2467,33 @@ instant, read as UTC wherever it runs. A date that holds a fractional second
 answers a fractional number of seconds rather than dropping it, so
 `time.unix(time.parse("2024-02-29T23:59:58.5Z"))` is `1709251198.5`.
 `time.from_unix(seconds)` is the inverse and turns such seconds into a date
-value. A fractional number is floored, so the date is the whole second that
-contains the instant: `time.from_unix(-0.5)` is `1969-12-31 23:59:59` and
-`time.from_unix(-1.9)` is `1969-12-31 23:59:58`. `time.format` floors a
-fractional number the same way, so both builtins name the same second for the
-same input. Flooring applies only to converting a number into the legacy
-whole-second date; a date value that holds a fraction is still returned as a
-fractional timestamp by `time.unix`. For compatibility with the layout it read
-before `time.parse` existed, `time.unix` also accepts
+value, preserving the sub-second part to nanosecond precision. A fractional
+number is split with Euclidean floor division: the whole second is the floor
+and the remainder is its non-negative fraction, so `time.from_unix(-0.5)` is
+`1969-12-31 23:59:59.500` with `.nanosecond` equal to `500000000`,
+`time.from_unix(-1.9)` is `1969-12-31 23:59:58.100`, and
+`time.unix(time.from_unix(-0.5))` answers `-0.5`. `time.format` names the same
+instant and writes the fraction only when the layout asks for it (`%f` or
+`%.f`); its default layout remains `%Y-%m-%d %H:%M:%S`, which still names the
+whole second that contains the instant. For compatibility with the layout it
+read before `time.parse` existed, `time.unix` also accepts
 `YYYY-MM-DD HH:MM:SS` with one- or two-digit month, day, hour, minute and
 second fields, and a leap second (`:60`) in that layout answers the second it
 always did. The shared window ends at `10000-01-01T00:00:00Z`; a fraction in
 that final second is past the end, so `time.unix` refuses it instead of
 answering a number `time.format` will not take.
 
-`time.sleep` is the one call in this section that blocks — the other three are
-computed and returned immediately, so `time.format` and `time.unix` cost no wall
-time whatever the clock says. A program that wants a timer rather than a pause
-has to read the clock itself — `time.now()` twice and `time.sleep` between them.
-The calls that block besides `time.sleep` are `network.get` and `network.post`,
-which wait for a response.
+Two monotonic clocks measure elapsed time without following wall-clock changes:
+`time.monotonic_ns()` answers nanoseconds since a fixed process origin and never
+moves backwards, and `time.elapsed_ms()` answers milliseconds since the same
+origin (or, given one earlier monotonic reading, the milliseconds elapsed since
+that reading). `time.sleep` is the one call in this section that blocks — the
+other calls are computed and returned immediately, so `time.format` and
+`time.unix` cost no wall time whatever the clock says. A program that wants a
+timer rather than a pause has to read the clock itself — `time.now()` twice and
+`time.sleep` between them, or two `time.monotonic_ns()` readings. The calls that
+block besides `time.sleep` are `network.get` and `network.post`, which wait for
+a response.
 
 #### Dates and durations
 
@@ -2557,12 +2571,28 @@ months are calendar units, not fixed spans:
 
 **Timezone stance.** A date is *timezone-naive*: it has no zone, no offset and
 no daylight-saving rule. The components are the same reading everywhere, so
-`2024-03-10` is not a 23-hour day and `2024-11-03` is not a 25-hour day — adding
-24 hours always lands on the same clock time on the next calendar day. Programs
-that need a zone, an offset, or a conversion to local time must carry that
-information themselves; this phase deliberately defines the zone-free value
-first. A zone-free text is read as UTC by `time.parse` and `time.unix`; an
+`2024-03-10` is not a 23-hour day and `2024-11-03` is not a 25-hour day
+— adding 24 hours always lands on the same clock time on the next calendar
+day. A zone-free text is read as UTC by `time.parse` and `time.unix`; an
 explicit offset in `time.parse` is applied to the reading.
+
+The runtime embeds 117 common IANA timezone names so programs can ask for zone rules without carrying them by hand. Each zone carries its standard offset and its
+current or recent DST rule family; the table is a documented subset of tzdata rather than the full historical database. Pre-1970 offsets, rare historical rule changes,
+Africa/Casablanca's Ramadan UTC+0 suspension (Casablanca is modelled as fixed UTC+1), Asia/Almaty's pre-March-2024 offset (Almaty is modelled as fixed UTC+5 throughout), and
+Europe/Dublin's negative-DST label are simplified. `time.in_zone(instant, "America/New_York")` answers the local wall-clock date an instant (a date, number or ISO text) has in
+that zone; `time.format(instant, layout, "Europe/Berlin")` writes that local reading at the zone's offset, including `%z` and `%:z`. The inverse is
+`time.to_zone(local_date, "America/New_York")`: it reads a bare wall-clock date (a date value, number or zone-free ISO text) in that zone and answers the corresponding UTC
+instant; ISO text carrying an explicit `Z` or `±HH:MM` offset is refused with a catchable `Runtime` error rather than reinterpreted as a wall clock. In a spring-forward gap
+(for example `2024-03-10 02:30` in New York) no local time exists and the call is a catchable error naming the zone and the time; in an autumn fall-back hour the earlier
+instant is chosen deterministically. `time.offset_seconds(instant, "America/New_York")` answers the offset east of UTC at that instant and
+`time.is_dst(instant, "America/New_York")` answers whether daylight saving time is in effect; both accept the instant and zone in either order.
+`time.zones()` answers the sorted list of embedded IANA names, starting with `UTC`-style canonicals such as `America/New_York`, `Europe/Berlin`, `Asia/Tokyo` and `UTC`.
+An unknown zone name is a catchable `Runtime` error naming the invalid zone.
+All timezone lookups validate the zone name before reading the instant, and every refusal is a catchable `Runtime` error;
+none of these calls panics, reads host tzdata, or changes behaviour between the tree-walking and bytecode engines.
+Both `time.in_zone` and `time.to_zone` accept the date and zone arguments in either order, as do `time.offset_seconds` and `time.is_dst`,
+and `time.in_zone` takes an optional third layout string that renders the local reading with its offset.
+No timezone call consults the network or the process locale.
 
 `time.parse` accepts these ISO-8601 shapes, and nothing else:
 

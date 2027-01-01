@@ -731,20 +731,21 @@ fn edge_time_from_unix_agrees_with_time_unix_on_literal_instants() {
 #[test]
 fn edge_time_from_unix_floors_a_fractional_second_like_time_format() {
     // Both builtins floor a fractional number of seconds, matching POSIX
-    // `timespec`: the whole second is the one that contains the instant, so a
+    // `timespec`: the whole second is the one that contains the instant, and
+    // the non-negative remainder is the fractional part of that second. A
     // negative fraction moves one second earlier than the epoch rather than
-    // staying in the epoch second.
+    // staying in the epoch second, and phase-317 keeps the sub-second digits.
     assert_eq!(
         eval_text("to_text(time.from_unix(1.9))"),
-        "1970-01-01 00:00:01"
+        "1970-01-01 00:00:01.900"
     );
     assert_eq!(
         eval_text("to_text(time.from_unix(-1.9))"),
-        "1969-12-31 23:59:58"
+        "1969-12-31 23:59:58.100"
     );
     assert_eq!(
         eval_text("to_text(time.from_unix(-0.5))"),
-        "1969-12-31 23:59:59"
+        "1969-12-31 23:59:59.500"
     );
     assert_eq!(
         eval_text("to_text(time.from_unix(0))"),
@@ -753,7 +754,12 @@ fn edge_time_from_unix_floors_a_fractional_second_like_time_format() {
     assert_eq!(
         eval_text("time.format(-0.5, \"%Y-%m-%d %H:%M:%S\")"),
         "1969-12-31 23:59:59",
-        "the formatter must name the same second as from_unix"
+        "the whole-second layout names the same second as from_unix"
+    );
+    assert_eq!(
+        eval_text("time.format(-0.5, \"%Y-%m-%d %H:%M:%S%.f\")"),
+        "1969-12-31 23:59:59.500",
+        "a fractional layout names the exact instant from_unix built"
     );
 }
 
@@ -765,26 +771,32 @@ fn edge_time_format_of_a_fractional_number_floors_like_posix() {
     for (timestamp, expected, what) in [
         (
             "0.5",
-            "1970-01-01 00:00:00",
+            "1970-01-01 00:00:00.500",
             "a positive fraction under one",
         ),
-        ("1.9", "1970-01-01 00:00:01", "a positive fraction over one"),
+        (
+            "1.9",
+            "1970-01-01 00:00:01.900",
+            "a positive fraction over one",
+        ),
         (
             "-0.5",
-            "1969-12-31 23:59:59",
+            "1969-12-31 23:59:59.500",
             "a negative fraction under one",
         ),
         (
             "-1.9",
-            "1969-12-31 23:59:58",
+            "1969-12-31 23:59:58.100",
             "a negative fraction over one",
         ),
         ("-0.0", "1970-01-01 00:00:00", "negative zero at the epoch"),
     ] {
         assert_eq!(
-            eval_text(&format!("time.format({timestamp}, \"%Y-%m-%d %H:%M:%S\")")),
+            eval_text(&format!(
+                "time.format({timestamp}, \"%Y-%m-%d %H:%M:%S%.f\")"
+            )),
             expected,
-            "time.format({timestamp}) must floor the instant: {}",
+            "time.format({timestamp}) must name the exact instant: {}",
             what
         );
         assert_eq!(
@@ -812,7 +824,15 @@ fn edge_time_unix_keeps_a_pre_epoch_fraction_even_though_from_unix_floors() {
              \"%Y-%m-%d %H:%M:%S\")"
         ),
         "1969-12-31 23:59:59",
-        "a pre-epoch date value holds the second it names"
+        "a whole-second layout drops only the displayed fraction"
+    );
+    assert_eq!(
+        eval_text(
+            "time.format(time.parse(\"1969-12-31T23:59:59.5Z\"), \
+             \"%Y-%m-%d %H:%M:%S%.f\")"
+        ),
+        "1969-12-31 23:59:59.500",
+        "the date value still holds the pre-epoch fraction"
     );
 }
 
@@ -1055,15 +1075,21 @@ fn edge_time_unix_preserves_a_parsed_fraction() {
 fn edge_time_unix_keeps_a_near_one_fraction_inside_its_second() {
     assert!(yes(
         "set stamp to time.unix(time.parse(\"2024-02-29T23:59:58.999999999Z\"))\n\
+         set returned to time.from_unix(stamp)\n\
          stamp is greater than or equal to 1709251198 and \
          stamp is less than 1709251199 and \
-         time.from_unix(stamp) is time.datetime(2024, 2, 29, 23, 59, 58)"
+         returned.year is 2024 and returned.month is 2 and returned.day is 29 and \
+         returned.hour is 23 and returned.minute is 59 and returned.second is 58 and \
+         returned.nanosecond is greater than 0"
     ));
     assert!(yes(
         "set edge to time.unix(time.parse(\"9999-12-31T23:59:59.999999999Z\"))\n\
+         set returned_edge to time.from_unix(edge)\n\
          edge is greater than or equal to 253402300799 and \
          edge is less than 253402300800 and \
-         time.from_unix(edge) is time.datetime(9999, 12, 31, 23, 59, 59)"
+         returned_edge.year is 9999 and returned_edge.month is 12 and returned_edge.day is 31 and \
+         returned_edge.hour is 23 and returned_edge.minute is 59 and returned_edge.second is 59 and \
+         returned_edge.nanosecond is greater than 0"
     ));
 }
 
@@ -1507,10 +1533,10 @@ fn edge_time_parse_layout_agrees_across_engines() {
 #[test]
 fn edge_time_from_unix_floors_a_pre_epoch_fraction() {
     for (timestamp, expected) in [
-        ("-0.5", "1969-12-31 23:59:59"),
-        ("-0.001", "1969-12-31 23:59:59"),
+        ("-0.5", "1969-12-31 23:59:59.500"),
+        ("-0.001", "1969-12-31 23:59:59.999"),
         ("-1.0", "1969-12-31 23:59:59"),
-        ("-1.9", "1969-12-31 23:59:58"),
+        ("-1.9", "1969-12-31 23:59:58.100"),
         ("-0.0", "1970-01-01 00:00:00"),
     ] {
         assert_eq!(

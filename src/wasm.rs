@@ -1733,6 +1733,16 @@ fn wasi_host() -> MutexGuard<'static, WasiHost> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The process-global WASI host's monotonic clock, in nanoseconds.
+///
+/// This is the single source for `time.monotonic_ns()` in a WebAssembly
+/// build: it moves only when the host advances the monotonic clock, so
+/// installing, changing or clearing the wall clock cannot move it at all.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn host_monotonic_ns() -> u64 {
+    wasi_host().clock().monotonic_now()
+}
+
 /// A host-supplied byte string, bounded before it is ever read.
 ///
 /// A null pointer of any length, a negative length, or a length past

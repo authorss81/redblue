@@ -415,6 +415,13 @@ pub const MODULE_MEMBERS: &[(&str, &[&str])] = &[
             "add_hours",
             "add_minutes",
             "add_seconds",
+            "monotonic_ns",
+            "elapsed_ms",
+            "in_zone",
+            "to_zone",
+            "offset_seconds",
+            "is_dst",
+            "zones",
         ],
     ),
 ];
@@ -960,6 +967,13 @@ fn builtins_full() -> HashMap<String, Value> {
         "time_add_hours",
         "time_add_minutes",
         "time_add_seconds",
+        "time_monotonic_ns",
+        "time_elapsed_ms",
+        "time_in_zone",
+        "time_to_zone",
+        "time_offset_seconds",
+        "time_is_dst",
+        "time_zones",
     ] {
         globals.insert(name.to_string(), Value::Builtin(name.to_string()));
     }
@@ -3019,6 +3033,13 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "time_add_hours",
     "time_add_minutes",
     "time_add_seconds",
+    "time_monotonic_ns",
+    "time_elapsed_ms",
+    "time_in_zone",
+    "time_to_zone",
+    "time_offset_seconds",
+    "time_is_dst",
+    "time_zones",
     "json_parse",
     "json_stringify",
     "csv_parse",
@@ -3549,6 +3570,34 @@ pub const BUILTIN_SIGNATURES: &[(&str, &str)] = &[
         "time_add_seconds(date, number) -> the date that many seconds later",
     ),
     (
+        "time_monotonic_ns",
+        "time_monotonic_ns() -> number; monotonic nanoseconds since a fixed origin, never moving backwards",
+    ),
+    (
+        "time_elapsed_ms",
+        "time_elapsed_ms() or time_elapsed_ms(number) -> number; milliseconds since the origin or since that monotonic reading",
+    ),
+    (
+        "time_in_zone",
+        "time_in_zone(date or number or text, text, optional text) -> date in that IANA zone, or text in the optional layout",
+    ),
+    (
+        "time_to_zone",
+        "time_to_zone(date or number or text, text) -> date; the bare local wall time read in that IANA zone, as UTC",
+    ),
+    (
+        "time_offset_seconds",
+        "time_offset_seconds(date or number or text, text) -> number; seconds east of UTC at that instant in that IANA zone",
+    ),
+    (
+        "time_is_dst",
+        "time_is_dst(date or number or text, text) -> yes/no; whether daylight saving time is in effect in that IANA zone",
+    ),
+    (
+        "time_zones",
+        "time_zones() -> list of text; every embedded IANA timezone name, sorted",
+    ),
+    (
         "json_parse",
         "json_parse(text) -> the record, list or value it holds",
     ),
@@ -4062,6 +4111,8 @@ pub const EFFECTFUL_BUILTINS: &[&str] = &[
     "bytes_write",
     "time_now",
     "time_sleep",
+    "time_monotonic_ns",
+    "time_elapsed_ms",
     "input",
     "console_log",
     "console_error",
